@@ -473,24 +473,48 @@ fn list_filter(
     Ok(filter)
 }
 
+fn column_width<'a>(min: usize, values: impl Iterator<Item = &'a str>) -> usize {
+    values
+        .map(|value| value.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(min)
+}
+
 fn task_rows(tasks: &[TaskSummary]) -> Vec<String> {
     let show_priority = tasks.iter().any(|t| t.priority != Priority::Normal);
-    let mut rows = Vec::new();
-    for t in tasks {
-        let key = t.key.to_string();
-        if show_priority {
+    let rows = tasks
+        .iter()
+        .map(|t| {
             let priority = if t.priority == Priority::Normal {
                 ""
             } else {
                 priority_label(t.priority)
             };
-            let row = format!("{:<10} {:<8} {:<5} {}", key, t.state, priority, t.title);
-            rows.push(row);
-        } else {
-            rows.push(format!("{:<10} {:<8} {}", key, t.state, t.title));
-        }
-    }
-    rows
+            (
+                t.key.to_string(),
+                t.state.as_str(),
+                priority,
+                t.title.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let key_width = column_width(10, rows.iter().map(|(key, _, _, _)| key.as_str()));
+    let state_width = column_width(8, rows.iter().map(|(_, state, _, _)| *state));
+    let priority_width = column_width(5, rows.iter().map(|(_, _, priority, _)| *priority));
+
+    rows.into_iter()
+        .map(|(key, state, priority, title)| {
+            if show_priority {
+                format!(
+                    "{:<key_width$} {:<state_width$} {:<priority_width$} {}",
+                    key, state, priority, title
+                )
+            } else {
+                format!("{:<key_width$} {:<state_width$} {}", key, state, title)
+            }
+        })
+        .collect()
 }
 
 fn print_task_rows(tasks: &[TaskSummary]) {
@@ -1260,9 +1284,104 @@ pub(crate) fn jiff_now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_description_tags, extract_tags, parse_project_config};
-    use cadet_core::BackendError;
+    use super::{extract_description_tags, extract_tags, parse_project_config, task_rows};
+    use cadet_core::{BackendError, FieldValue, Priority, TaskKey};
+    use cadet_store_sqlite::TaskSummary;
+    use std::collections::BTreeMap;
     use std::path::Path;
+
+    fn task(key: &str, state: &str, priority: Priority, title: &str) -> TaskSummary {
+        TaskSummary {
+            uid: format!("uid-{}", key.replace('-', "_")),
+            key: TaskKey::parse(key).unwrap(),
+            title: title.to_string(),
+            state: state.to_string(),
+            due: None,
+            priority,
+            tags: Vec::new(),
+            fields: BTreeMap::<String, FieldValue>::new(),
+        }
+    }
+
+    fn byte_column(row: &str, value: &str) -> usize {
+        row.find(value)
+            .unwrap_or_else(|| panic!("missing {value:?} in row {row:?}"))
+    }
+
+    fn char_column(row: &str, value: &str) -> usize {
+        row[..byte_column(row, value)].chars().count()
+    }
+
+    #[test]
+    fn task_rows_aligns_titles_to_the_widest_state_by_character_count() {
+        let wide_state = "待機中待機中待機中";
+        let rows = task_rows(&[
+            task("T-1", "todo", Priority::Normal, "short-title"),
+            task("T-2", wide_state, Priority::Normal, "wide-title"),
+        ]);
+
+        let short_title_column = char_column(&rows[0], "short-title");
+        let wide_title_column = char_column(&rows[1], "wide-title");
+        assert_eq!(
+            short_title_column,
+            wide_title_column,
+            "title columns differed: {short_title_column} != {wide_title_column}\n{}",
+            rows.join("\n")
+        );
+        assert_eq!(
+            short_title_column - char_column(&rows[0], "todo"),
+            wide_state.chars().count() + 1,
+            "short state was not padded to the widest state\n{}",
+            rows.join("\n")
+        );
+    }
+
+    #[test]
+    fn task_rows_aligns_states_to_the_widest_key() {
+        let wide_key = "LONGPREFIX-1";
+        let rows = task_rows(&[
+            task(wide_key, "todo", Priority::Normal, "wide-key"),
+            task("T-2", "todo", Priority::Normal, "short-key"),
+        ]);
+
+        let wide_state_column = byte_column(&rows[0], "todo");
+        let short_state_column = byte_column(&rows[1], "todo");
+        assert_eq!(
+            wide_state_column,
+            short_state_column,
+            "state columns differed: {wide_state_column} != {short_state_column}\n{}",
+            rows.join("\n")
+        );
+        assert_eq!(
+            wide_state_column,
+            wide_key.len() + 1,
+            "state column should follow the widest key\n{}",
+            rows.join("\n")
+        );
+    }
+
+    #[test]
+    fn task_rows_preserves_fitting_rows_and_edges() {
+        assert_eq!(task_rows(&[]), Vec::<String>::new());
+        assert_eq!(
+            task_rows(&[task("T-1", "todo", Priority::Normal, "plain")]),
+            vec!["T-1        todo     plain"]
+        );
+        assert_eq!(
+            task_rows(&[task("LONGPREFIX-1", "reviewing", Priority::Normal, "solo")]),
+            vec!["LONGPREFIX-1 reviewing solo"]
+        );
+        assert_eq!(
+            task_rows(&[
+                task("T-1", "todo", Priority::High, "urgent"),
+                task("T-2", "todo", Priority::Normal, "ordinary"),
+            ]),
+            vec![
+                "T-1        todo     high  urgent",
+                "T-2        todo           ordinary",
+            ]
+        );
+    }
 
     #[test]
     fn parse_project_config_names_a_relative_config_path() {

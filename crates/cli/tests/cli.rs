@@ -877,11 +877,13 @@ fn a_degenerate_id_names_itself_in_the_prefix_error() {
         .stderr(predicates::str::contains("--prefix"));
 }
 
-/// A harness for the field-flags / `set` / `ls`-filter tests below. Its
-/// project always uses prefix `T`, since those tests address tasks as
-/// `T-1` — asserted here rather than relied on by convention, so a harness
-/// change that drifts the prefix fails at the harness, not at some unrelated
-/// assertion three lines into a test.
+/// A harness for the field-flags / `set` / `ls`-filter tests below.
+/// `project_harness` uses prefix `T`, since those tests address tasks as
+/// `T-1`; the alignment tests reach for a wider one through
+/// `project_harness_with_prefix`. Whichever is used, the prefix is asserted
+/// at construction rather than relied on by convention, so a harness change
+/// that drifts it fails at the harness, not at some unrelated assertion
+/// three lines into a test.
 struct ProjectHarness {
     home: tempfile::TempDir,
     vault: tempfile::TempDir,
@@ -900,6 +902,10 @@ impl ProjectHarness {
 }
 
 fn project_harness() -> ProjectHarness {
+    project_harness_with_prefix("T")
+}
+
+fn project_harness_with_prefix(prefix: &str) -> ProjectHarness {
     let h = ProjectHarness {
         home: tempfile::tempdir().unwrap(),
         vault: tempfile::tempdir().unwrap(),
@@ -911,18 +917,44 @@ fn project_harness() -> ProjectHarness {
         "--path",
         h.vault.path().to_str().unwrap(),
         "--prefix",
-        "T",
+        prefix,
         "--name",
         "Proj",
     ])
     .assert()
     .success();
     let toml = std::fs::read_to_string(h.vault.path().join("project.toml")).unwrap();
+    let expected_prefix = format!("prefix = \"{prefix}\"");
     assert!(
-        toml.contains("prefix = \"T\""),
-        "project_harness must create its project with prefix T: {toml}"
+        toml.contains(&expected_prefix),
+        "project_harness_with_prefix must create its project with prefix {prefix}: {toml}"
     );
     h
+}
+
+fn project_harness_with_prefix_and_states(prefix: &str, states: &[&str]) -> ProjectHarness {
+    let h = project_harness_with_prefix(prefix);
+    write_project_states(&h, states);
+    h
+}
+
+fn write_project_states(h: &ProjectHarness, states: &[&str]) {
+    let path = h.vault.path().join("project.toml");
+    let toml = std::fs::read_to_string(&path).unwrap();
+    let rendered_states = states
+        .iter()
+        .map(|state| format!("\"{state}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let replacement = format!("states = [{rendered_states}]");
+    let rewritten = toml.replace(
+        r#"states = ["todo", "doing", "blocked", "done"]"#,
+        &replacement,
+    );
+    // The rewrite has to change the file: asking for the template's own states
+    // is a caller mistake, not a configured workflow.
+    assert_ne!(rewritten, toml, "states were not rewritten: {toml}");
+    std::fs::write(&path, rewritten).unwrap();
 }
 
 fn project_harness_with_field(name: &str, ty: &str) -> ProjectHarness {
@@ -1756,6 +1788,63 @@ fn stdout_of(cmd: Command) -> String {
     String::from_utf8(out).unwrap()
 }
 
+fn byte_column(row: &str, value: &str) -> usize {
+    row.find(value)
+        .unwrap_or_else(|| panic!("missing {value:?} in row {row:?}"))
+}
+
+fn listing_row<'a>(out: &'a str, title: &str) -> &'a str {
+    out.lines()
+        .find(|line| line.contains(title))
+        .unwrap_or_else(|| panic!("missing row for {title:?} in output:\n{out}"))
+}
+
+fn assert_listing_columns(
+    out: &str,
+    expected_rows: &[(String, String, String)],
+    priority_column: bool,
+) {
+    let lines = out.lines().count();
+    assert_eq!(lines, expected_rows.len(), "{out:?}");
+
+    let widest_key = expected_rows
+        .iter()
+        .map(|(key, _, _)| key.len())
+        .max()
+        .unwrap_or(0)
+        .max(10);
+    let widest_state = expected_rows
+        .iter()
+        .map(|(_, state, _)| state.len())
+        .max()
+        .unwrap_or(0)
+        .max(8);
+    let expected_state_column = widest_key + 1;
+    let expected_title_column =
+        expected_state_column + widest_state + 1 + if priority_column { 6 } else { 0 };
+
+    let mut state_columns = Vec::new();
+    let mut title_columns = Vec::new();
+    for (_, state, title) in expected_rows {
+        let row = listing_row(out, title);
+        state_columns.push(byte_column(row, state));
+        title_columns.push(byte_column(row, title));
+    }
+
+    assert!(
+        state_columns
+            .iter()
+            .all(|column| *column == expected_state_column),
+        "state columns should all be {expected_state_column}: {state_columns:?}\n{out}"
+    );
+    assert!(
+        title_columns
+            .iter()
+            .all(|column| *column == expected_title_column),
+        "title columns should all be {expected_title_column}: {title_columns:?}\n{out}"
+    );
+}
+
 /// The line `show` prints for `label`, panicking with the whole output when
 /// there is none — a plain `contains("nm")` would pass on a task whose title
 /// happened to contain the value, which is exactly the confusion this
@@ -1888,6 +1977,133 @@ fn ls_stays_compact_when_no_task_has_a_priority() {
     h.cadet(&["add", "plain"]).assert().success();
     let out = stdout_of(h.cadet(&["ls"]));
     assert_eq!(out, "T-1        todo     plain\n", "{out:?}");
+}
+
+#[test]
+fn ls_aligns_columns_with_long_keys_and_states_when_priority_is_hidden() {
+    let h = project_harness_with_prefix_and_states("LONGPREFIX", &["todo", "reviewing", "done"]);
+    for i in 1..=9 {
+        h.cadet(&["add", &format!("item-{i:02}")])
+            .assert()
+            .success();
+    }
+    h.cadet(&["add", "item-10", "--state", "reviewing"])
+        .assert()
+        .success();
+
+    let expected = (1..=10)
+        .map(|i| {
+            (
+                format!("LONGPREFIX-{i}"),
+                if i == 10 { "reviewing" } else { "todo" }.to_string(),
+                format!("item-{i:02}"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let out = stdout_of(h.cadet(&["ls"]));
+    assert_listing_columns(&out, &expected, false);
+}
+
+#[test]
+fn ls_aligns_columns_with_long_keys_and_states_when_priority_is_shown() {
+    let h = project_harness_with_prefix_and_states("LONGPREFIX", &["todo", "reviewing", "done"]);
+    for i in 1..=9 {
+        h.cadet(&["add", &format!("item-{i:02}")])
+            .assert()
+            .success();
+    }
+    h.cadet(&[
+        "add",
+        "item-10",
+        "--state",
+        "reviewing",
+        "--priority",
+        "high",
+    ])
+    .assert()
+    .success();
+
+    let expected = (1..=10)
+        .map(|i| {
+            (
+                format!("LONGPREFIX-{i}"),
+                if i == 10 { "reviewing" } else { "todo" }.to_string(),
+                format!("item-{i:02}"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let out = stdout_of(h.cadet(&["ls"]));
+    assert_listing_columns(&out, &expected, true);
+}
+
+#[test]
+fn ls_keeps_exact_output_for_fitting_rows_without_priority() {
+    let h = project_harness();
+    h.cadet(&["add", "first"]).assert().success();
+    h.cadet(&["add", "second"]).assert().success();
+    let out = stdout_of(h.cadet(&["ls"]));
+    assert_eq!(
+        out, "T-1        todo     first\nT-2        todo     second\n",
+        "{out:?}"
+    );
+}
+
+#[test]
+fn ls_keeps_exact_output_for_fitting_rows_with_priority() {
+    let h = project_harness();
+    h.cadet(&["add", "urgent", "--priority", "high"])
+        .assert()
+        .success();
+    h.cadet(&["add", "ordinary"]).assert().success();
+    let out = stdout_of(h.cadet(&["ls"]));
+    assert_eq!(
+        out, "T-1        todo     high  urgent\nT-2        todo           ordinary\n",
+        "{out:?}"
+    );
+}
+
+#[test]
+fn ls_handles_empty_and_single_row_listings() {
+    let empty = project_harness();
+    assert_eq!(stdout_of(empty.cadet(&["ls"])), "no tasks\n");
+
+    let single =
+        project_harness_with_prefix_and_states("LONGPREFIX", &["todo", "reviewing", "done"]);
+    single
+        .cadet(&["add", "solo", "--state", "reviewing"])
+        .assert()
+        .success();
+    assert_eq!(
+        stdout_of(single.cadet(&["ls"])),
+        "LONGPREFIX-1 reviewing solo\n"
+    );
+}
+
+#[test]
+fn ls_json_is_unchanged_for_long_keys_and_states() {
+    let h = project_harness_with_prefix_and_states("LONGPREFIX", &["todo", "reviewing", "done"]);
+    h.cadet(&[
+        "add",
+        "json-item",
+        "--state",
+        "reviewing",
+        "--priority",
+        "high",
+    ])
+    .assert()
+    .success();
+
+    let output = h.cadet(&["ls", "--json"]).output().unwrap();
+    assert!(output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["schema_version"], 1);
+    let tasks = json["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["project"], "proj");
+    assert_eq!(tasks[0]["key"], "LONGPREFIX-1");
+    assert_eq!(tasks[0]["title"], "json-item");
+    assert_eq!(tasks[0]["state"], "reviewing");
+    assert_eq!(tasks[0]["priority"], "high");
 }
 
 /// `--force` re-registers a project; it must not silently redefine what a
