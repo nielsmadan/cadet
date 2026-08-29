@@ -473,8 +473,9 @@ fn list_filter(
     Ok(filter)
 }
 
-fn print_task_rows(tasks: &[TaskSummary]) {
+fn task_rows(tasks: &[TaskSummary]) -> Vec<String> {
     let show_priority = tasks.iter().any(|t| t.priority != Priority::Normal);
+    let mut rows = Vec::new();
     for t in tasks {
         let key = t.key.to_string();
         if show_priority {
@@ -483,10 +484,18 @@ fn print_task_rows(tasks: &[TaskSummary]) {
             } else {
                 priority_label(t.priority)
             };
-            println!("{:<10} {:<8} {:<5} {}", key, t.state, priority, t.title);
+            let row = format!("{:<10} {:<8} {:<5} {}", key, t.state, priority, t.title);
+            rows.push(row);
         } else {
-            println!("{:<10} {:<8} {}", key, t.state, t.title);
+            rows.push(format!("{:<10} {:<8} {}", key, t.state, t.title));
         }
+    }
+    rows
+}
+
+fn print_task_rows(tasks: &[TaskSummary]) {
+    for row in task_rows(tasks) {
+        println!("{row}");
     }
 }
 
