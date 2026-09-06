@@ -48,6 +48,37 @@ pub enum BackendError {
     Unsupported { capability: String },
 }
 
+/// Per-write policy, stated by the caller in the same breath as the write.
+/// Nothing here is task data: a `Task` says what the task is, and this says
+/// how a backend should reconcile that against whatever its storage already
+/// holds for the task.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PutOptions {
+    /// Whether the caller's spelling of `task.due` is authoritative.
+    ///
+    /// `Task` carries `due` as one string, and a backend cannot tell from
+    /// that string alone whether the caller is *setting* the date or merely
+    /// carrying forward the one it read a moment ago. The difference matters
+    /// to a backend that stores author-written text: `MarkdownBackend`
+    /// normalizes a parseable `due` on read, so a file spelt `due: 2026-8-10`
+    /// hands out `2026-08-10`, and writing that back on an unrelated edit
+    /// would rewrite a line the author wrote and Cadet was never asked to
+    /// touch.
+    ///
+    /// `false` — the default — therefore means "I am not changing `due`":
+    /// keep whatever text is stored whenever it denotes the same day.
+    /// Preserving is the safe default because the cost of guessing wrong the
+    /// other way is editing a byte of the user's own file for no reason, on
+    /// every state change forever. `App::add_with` passes `true` for every
+    /// task it mints, whose every field is the caller's own statement, and
+    /// `App::update` passes it only when the change set carries a `due`.
+    ///
+    /// A backend storing no author text — `LocalDbBackend`, or any foreign
+    /// implementation with a typed date column — has nothing to preserve and
+    /// can ignore this.
+    pub normalize_due_spelling: bool,
+}
+
 impl BackendError {
     pub fn malformed_project_config(path: &Path, reason: impl std::fmt::Display) -> Self {
         match std::path::absolute(path) {
@@ -70,7 +101,12 @@ pub trait Backend {
     fn save_project(&self, cfg: ProjectConfig) -> Result<(), BackendError>;
 
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError>;
-    fn put(&self, task: Task, expected: Option<Revision>) -> Result<Revision, BackendError>;
+    fn put(
+        &self,
+        task: Task,
+        expected: Option<Revision>,
+        options: PutOptions,
+    ) -> Result<Revision, BackendError>;
     fn delete(&self, uid: TaskUid, expected: Option<Revision>) -> Result<(), BackendError>;
 
     /// Stamps `uid`, `key` and timestamps into a task-shaped file that has none.

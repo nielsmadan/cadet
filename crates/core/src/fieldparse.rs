@@ -78,17 +78,24 @@ pub fn parse_field_value(def: &FieldDef, raw: &str) -> Result<FieldValue, CoreEr
     })
 }
 
-/// Deliberately shallow: `YYYY-MM-DD` optionally followed by a time. Dates are
-/// stored as the string the user typed (`Task::due` is an `Option<String>`),
+/// Deliberately shallow: `YYYY-MM-DD` optionally followed by a time. A field
+/// value keeps the text the user typed (`FieldValue::Date` wraps a `String`),
 /// so this rejects obvious nonsense without claiming to be a calendar.
 ///
-/// This is the shared gate for every date-shaped value Cadet writes, `due`
-/// included — not only declared custom fields of type `Date`/`DateTime`.
+/// Cadet reaches it only through `parse_field_value`, so it gates declared
+/// custom fields of type `Date`/`DateTime` and nothing else. `due` answers to
+/// `validate_due`, which demands exact equality with `canonical_due_date` — a
+/// separate and narrower rule, so widening this shape check cannot widen what
+/// Cadet accepts for `due`.
+///
+/// Nothing normalizes a declared `Date` field on read the way Markdown reads
+/// normalize `due`: the file's own text reaches `FieldValue::Date` unchecked,
+/// so a spelling this gate would have rejected still arrives from a hand edit,
+/// and `TaskFilter` then compares it as raw text.
 pub fn is_date_like(s: &str) -> bool {
-    // Check for valid separator (T or space), and if present, ensure there's content after it.
     let parts: Vec<&str> = s.splitn(2, ['T', ' ']).collect();
     if parts.len() == 2 && parts[1].is_empty() {
-        return false; // "2026-08-10T" or "2026-08-10 " are invalid
+        return false;
     }
 
     let d = parts[0];
@@ -98,7 +105,6 @@ pub fn is_date_like(s: &str) -> bool {
         return false;
     }
 
-    // Validate year is 4 digits, month is 01-12, day is 01-31
     if let (Some(y), Some(m), Some(d)) = (y, m, day) {
         if y.len() != 4 || !y.chars().all(|c| c.is_ascii_digit()) {
             return false;
@@ -110,7 +116,6 @@ pub fn is_date_like(s: &str) -> bool {
             return false;
         }
 
-        // Parse and validate month (01-12) and day (01-31)
         if let (Ok(month), Ok(day_num)) = (m.parse::<u32>(), d.parse::<u32>()) {
             return (1..=12).contains(&month) && (1..=31).contains(&day_num);
         }

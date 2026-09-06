@@ -1,7 +1,7 @@
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_core::{
-    Backend, BackendError, ChangeSet, Cursor, FieldValue, Priority, Task, TaskKey, TaskUid,
-    conformance,
+    Backend, BackendError, ChangeSet, Cursor, FieldValue, Priority, PutOptions, Task, TaskKey,
+    TaskUid, conformance,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -75,6 +75,7 @@ fn local_db_satisfies_the_conformance_suite() {
     conformance::assert_stale_revision_is_rejected(&b, task(2, "stale"));
     conformance::assert_delete_removes_the_task(&b, task(3, "delete me"));
     conformance::assert_scan_detects_a_change(&b, task(4, "watch me"));
+    conformance::assert_default_put_carries_the_task_forward(&b, task(5, "carried forward"));
 }
 
 #[test]
@@ -107,7 +108,7 @@ fn malformed_project_config_reports_config_path_for_load_and_snapshot_scan() {
     let (dir, _uid) = {
         let (dir, b) = backend();
         let t = task(1, "stored before config broke");
-        b.put(t.clone(), None).unwrap();
+        b.put(t.clone(), None, PutOptions::default()).unwrap();
         (dir, t.uid)
     };
     let config_path = dir.path().join("t.toml");
@@ -182,7 +183,7 @@ fn get_coerces_a_field_whose_declared_type_changed_since_it_was_written() {
     let (dir, uid) = {
         let (dir, b) = backend();
         let t = task(1, "typed");
-        b.put(t.clone(), None).unwrap();
+        b.put(t.clone(), None, PutOptions::default()).unwrap();
         (dir, t.uid)
     };
 
@@ -216,7 +217,7 @@ fn get_drops_a_field_whose_declaration_was_removed() {
     let (dir, uid) = {
         let (dir, b) = backend();
         let t = task(1, "declared");
-        b.put(t.clone(), None).unwrap();
+        b.put(t.clone(), None, PutOptions::default()).unwrap();
         (dir, t.uid)
     };
 
@@ -245,7 +246,7 @@ fn an_ordinary_edit_while_a_field_is_undeclared_does_not_delete_it() {
     let (dir, uid) = {
         let (dir, b) = backend();
         let t = task(1, "keeps its fields");
-        b.put(t.clone(), None).unwrap();
+        b.put(t.clone(), None, PutOptions::default()).unwrap();
         (dir, t.uid)
     };
 
@@ -264,7 +265,7 @@ fn an_ordinary_edit_while_a_field_is_undeclared_does_not_delete_it() {
             t.fields
         );
         t.title = "renamed while undeclared".into();
-        b2.put(t, None).unwrap();
+        b2.put(t, None, PutOptions::default()).unwrap();
     }
 
     // ...then the declaration comes back.
@@ -289,7 +290,7 @@ fn local_db_deltas_reconstruct_the_snapshot() {
 fn a_cursor_below_the_prune_floor_falls_back_to_a_full_snapshot() {
     let (_d, b) = backend();
     let t = task(1, "first");
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
     b.delete(t.uid.clone(), None).unwrap();
 
     // Presenting a current cursor prunes tombstones at or below it.
@@ -311,7 +312,7 @@ fn a_cursor_below_the_prune_floor_falls_back_to_a_full_snapshot() {
 fn a_cursor_above_head_falls_back_without_poisoning_the_floor() {
     let (_d, b) = backend();
     let t = task(1, "first");
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
 
     // Establish a real, legitimately-issued cursor.
     let legitimate = match b.scan(Some(Cursor(b"0".to_vec()))).unwrap() {
@@ -345,7 +346,7 @@ fn a_cursor_above_head_falls_back_without_poisoning_the_floor() {
 fn scan_reports_the_uid_as_the_locator() {
     let (_d, b) = backend();
     let t = task(1, "locatable");
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
     match b.scan(None).unwrap() {
         cadet_core::ChangeSet::Snapshot {
             snapshot, tasks, ..

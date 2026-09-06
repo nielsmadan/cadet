@@ -51,6 +51,25 @@ fn write_task_file(root: &Path, name: &str, uid: &TaskUid, title: &str) {
     .unwrap();
 }
 
+fn write_task_file_with_due(root: &Path, name: &str, uid: &TaskUid, due: Option<&str>) {
+    let due = due
+        .map(|value| format!("due: {value}\n"))
+        .unwrap_or_default();
+    std::fs::write(
+        root.join(name),
+        format!(
+            "---\nuid: {}\nkey: P-1\ntitle: Task\nstate: todo\ncreated: 1970-01-01T00:00:00Z\nupdated: 1970-01-01T00:00:00Z\n{due}---\nbody\n",
+            uid.as_str()
+        ),
+    )
+    .unwrap();
+}
+
+fn frontmatter_line<'a>(raw: &'a str, key: &str) -> &'a str {
+    let prefix = format!("{key}:");
+    raw.lines().find(|line| line.starts_with(&prefix)).unwrap()
+}
+
 fn write_malformed_task_file(root: &Path, name: &str) {
     std::fs::write(
         root.join(name),
@@ -279,7 +298,7 @@ fn path_for_still_skips_malformed_task_files_before_the_target() {
     let (d, b) = setup();
     write_malformed_task_file(d.path(), "aaa-broken.md");
     let target = task("Target");
-    b.put(target.clone(), None).unwrap();
+    b.put(target.clone(), None, PutOptions::default()).unwrap();
 
     let got = b.get(target.uid.clone()).unwrap().unwrap();
 
@@ -311,7 +330,7 @@ fn scan_observes_malformed_task_files_as_adoption_candidates() {
 fn put_then_get_round_trips() {
     let (_d, b) = setup();
     let t = task("Buy milk");
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
     let got = b.get(t.uid.clone()).unwrap().unwrap();
     assert_eq!(got.title, "Buy milk");
     assert_eq!(got.state, "todo");
@@ -319,14 +338,359 @@ fn put_then_get_round_trips() {
 }
 
 #[test]
+fn read_normalizes_parseable_due_dates() {
+    let (d, b) = setup();
+    let cases = [
+        ("plain.md", "2026-8-10", "2026-08-10"),
+        ("quoted.md", "\"2026-8-10\"", "2026-08-10"),
+        ("canonical.md", "2026-08-10", "2026-08-10"),
+    ];
+
+    for (name, due, expected) in cases {
+        let uid = TaskUid::generate();
+        write_task_file_with_due(d.path(), name, &uid, Some(due));
+
+        let got = b.get(uid).unwrap().unwrap();
+
+        assert_eq!(got.due.as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn read_keeps_unparseable_due_and_scan_returns_the_task() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    write_task_file_with_due(d.path(), "banana.md", &uid, Some("banana"));
+
+    let got = b.get(uid.clone()).unwrap().unwrap();
+    assert_eq!(got.due.as_deref(), Some("banana"));
+
+    match b.scan(None).unwrap() {
+        ChangeSet::Snapshot { tasks, .. } => {
+            let scanned = tasks.values().find(|task| task.uid == uid).unwrap();
+            assert_eq!(scanned.due.as_deref(), Some("banana"));
+        }
+        _ => panic!("fs backend must return a Snapshot"),
+    }
+}
+
+fn write_task_file_with_due_block(root: &Path, name: &str, uid: &TaskUid, due_block: &str) {
+    std::fs::write(
+        root.join(name),
+        format!(
+            "---\nuid: {}\nkey: P-1\ntitle: Task\nstate: todo\ncreated: 1970-01-01T00:00:00Z\nupdated: 1970-01-01T00:00:00Z\n{due_block}---\nbody\n",
+            uid.as_str()
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn read_treats_a_blank_due_as_absent() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    write_task_file_with_due(d.path(), "blank.md", &uid, Some(""));
+
+    let got = b.get(uid).unwrap().unwrap();
+
+    assert_eq!(got.due, None);
+}
+
+#[test]
+fn read_treats_a_block_list_due_as_absent() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    write_task_file_with_due_block(d.path(), "listed.md", &uid, "due:\n  - 2026-08-10\n");
+
+    let got = b.get(uid).unwrap().unwrap();
+
+    assert_eq!(got.due, None);
+}
+
+/// The fixture spells the line `due:` with no trailing space on purpose.
+/// `splice` emits `due: ` for `("due", Some(String::new()))`, so a fixture
+/// written that way cannot tell an omitted edit from an emitted empty one.
+#[test]
+fn write_preserves_a_blank_due_line_on_state_change() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    let path = d.path().join("blank.md");
+    write_task_file_with_due_block(d.path(), "blank.md", &uid, "due:\n");
+
+    let mut got = b.get(uid).unwrap().unwrap();
+    got.state = "done".into();
+    b.put(got, None, PutOptions::default()).unwrap();
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(frontmatter_line(&after, "due"), "due:");
+    assert_eq!(frontmatter_line(&after, "state"), "state: done");
+}
+
+/// A `due` Cadet never read is a `due` Cadet must not rewrite: `splice`
+/// removing the key would take its indented continuation lines with it, so a
+/// plain state change would erase a date the author hand-wrote in a shape
+/// Cadet does not itself emit.
+#[test]
+fn write_preserves_a_block_list_due_on_state_change() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    let path = d.path().join("listed.md");
+    write_task_file_with_due_block(d.path(), "listed.md", &uid, "due:\n  - 2026-08-10\n");
+
+    let mut got = b.get(uid).unwrap().unwrap();
+    got.state = "done".into();
+    b.put(got, None, PutOptions::default()).unwrap();
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.contains("\ndue:\n  - 2026-08-10\n"), "{after}");
+    assert_eq!(frontmatter_line(&after, "state"), "state: done");
+}
+
+#[test]
+fn write_an_explicit_due_replaces_a_block_list_due() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    let path = d.path().join("listed.md");
+    write_task_file_with_due_block(d.path(), "listed.md", &uid, "due:\n  - 2026-08-10\n");
+
+    let mut got = b.get(uid.clone()).unwrap().unwrap();
+    got.due = Some("2026-08-11".into());
+    b.put(
+        got,
+        None,
+        PutOptions {
+            normalize_due_spelling: true,
+        },
+    )
+    .unwrap();
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(frontmatter_line(&after, "due"), "due: 2026-08-11");
+    assert_eq!(
+        b.get(uid).unwrap().unwrap().due.as_deref(),
+        Some("2026-08-11")
+    );
+}
+
+#[test]
+fn read_keeps_missing_due_absent() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    write_task_file_with_due(d.path(), "no-due.md", &uid, None);
+
+    let got = b.get(uid).unwrap().unwrap();
+
+    assert_eq!(got.due, None);
+}
+
+#[test]
+fn reading_non_padded_due_does_not_rewrite_the_file() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    let path = d.path().join("hand-written.md");
+    write_task_file_with_due(d.path(), "hand-written.md", &uid, Some("2026-8-10"));
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let got = b.get(uid).unwrap().unwrap();
+
+    assert_eq!(got.due.as_deref(), Some("2026-08-10"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+}
+
+#[test]
+fn write_preserves_unquoted_non_padded_due_on_state_change() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    let path = d.path().join("hand-written.md");
+    write_task_file_with_due(d.path(), "hand-written.md", &uid, Some("2026-8-10"));
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let mut got = b.get(uid).unwrap().unwrap();
+    got.state = "done".into();
+    b.put(got, None, PutOptions::default()).unwrap();
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        frontmatter_line(&after, "due"),
+        frontmatter_line(&before, "due")
+    );
+}
+
+#[test]
+fn write_keeps_an_aligned_due_value_and_normalizes_its_padding() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    let path = d.path().join("aligned.md");
+    write_task_file_with_due(d.path(), "aligned.md", &uid, Some("  2026-8-10"));
+    assert_eq!(
+        frontmatter_line(&std::fs::read_to_string(&path).unwrap(), "due"),
+        "due:   2026-8-10"
+    );
+
+    let mut got = b.get(uid.clone()).unwrap().unwrap();
+    got.state = "done".into();
+    b.put(got, None, PutOptions::default()).unwrap();
+
+    // Frontmatter-wide: `splice` re-emits every value it carries forward as
+    // `key: value`, so column alignment is lost on any write (bead ca-7lho).
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(frontmatter_line(&after, "due"), "due: 2026-8-10");
+    assert_eq!(
+        b.get(uid).unwrap().unwrap().due.as_deref(),
+        Some("2026-08-10")
+    );
+}
+
+#[test]
+fn write_preserves_quoted_non_padded_due_on_state_change() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    let path = d.path().join("quoted.md");
+    write_task_file_with_due(d.path(), "quoted.md", &uid, Some("\"2026-8-10\""));
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let mut got = b.get(uid).unwrap().unwrap();
+    got.state = "done".into();
+    b.put(got, None, PutOptions::default()).unwrap();
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        frontmatter_line(&after, "due"),
+        frontmatter_line(&before, "due")
+    );
+}
+
+#[test]
+fn write_explicit_canonical_due_replaces_equivalent_raw_spelling() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    let path = d.path().join("normalize.md");
+    write_task_file_with_due(d.path(), "normalize.md", &uid, Some("\"2026-8-10\""));
+
+    let mut got = b.get(uid).unwrap().unwrap();
+    got.due = Some("2026-08-10".into());
+    b.put(
+        got,
+        None,
+        PutOptions {
+            normalize_due_spelling: true,
+        },
+    )
+    .unwrap();
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(frontmatter_line(&after, "due"), "due: 2026-08-10");
+}
+
+#[test]
+fn write_changed_due_as_new_canonical_value() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    let path = d.path().join("rescheduled.md");
+    write_task_file_with_due(d.path(), "rescheduled.md", &uid, Some("\"2026-8-10\""));
+
+    let mut got = b.get(uid).unwrap().unwrap();
+    got.state = "done".into();
+    got.due = Some("2026-08-11".into());
+    b.put(
+        got,
+        None,
+        PutOptions {
+            normalize_due_spelling: true,
+        },
+    )
+    .unwrap();
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(frontmatter_line(&after, "due"), "due: 2026-08-11");
+}
+
+/// The preserve branch's own fall-through: the caller did not set `due`, but
+/// the value it carries no longer denotes the day the file spells, so the
+/// file's text is not a spelling of it and cannot be kept.
+#[test]
+fn write_carried_forward_due_replaces_a_file_date_it_no_longer_matches() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    let path = d.path().join("drifted.md");
+    write_task_file_with_due(d.path(), "drifted.md", &uid, Some("\"2026-8-10\""));
+
+    let mut got = b.get(uid).unwrap().unwrap();
+    got.state = "done".into();
+    got.due = Some("2026-08-11".into());
+    b.put(got, None, PutOptions::default()).unwrap();
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(frontmatter_line(&after, "due"), "due: 2026-08-11");
+}
+
+#[test]
+fn write_unquoted_unparseable_due_keeps_current_bytes_on_state_change() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    let path = d.path().join("banana.md");
+    write_task_file_with_due(d.path(), "banana.md", &uid, Some("banana"));
+
+    let mut got = b.get(uid).unwrap().unwrap();
+    got.state = "done".into();
+    b.put(got, None, PutOptions::default()).unwrap();
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        frontmatter_line(&after, "due"),
+        "due: banana",
+        "read_task passes an unparseable due through, so put's fall-through writes the same text"
+    );
+}
+
+#[test]
+fn write_quoted_unparseable_due_loses_quotes_on_state_change() {
+    let (d, b) = setup();
+    let uid = TaskUid::generate();
+    let path = d.path().join("quoted-banana.md");
+    write_task_file_with_due(d.path(), "quoted-banana.md", &uid, Some("\"banana\""));
+
+    let mut got = b.get(uid).unwrap().unwrap();
+    got.state = "done".into();
+    b.put(got, None, PutOptions::default()).unwrap();
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        frontmatter_line(&after, "due"),
+        "due: banana",
+        "quoted malformed due values keep the pre-existing write behavior"
+    );
+}
+
+#[test]
+fn write_fresh_canonical_due_unchanged() {
+    let (d, b) = setup();
+    let mut t = task("Fresh canonical");
+    t.due = Some("2026-08-10".into());
+
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
+
+    let path = d
+        .path()
+        .join(b.location_of(t.uid.clone()).unwrap().unwrap());
+    let raw = std::fs::read_to_string(path).unwrap();
+    assert_eq!(frontmatter_line(&raw, "due"), "due: 2026-08-10");
+    assert_eq!(
+        b.get(t.uid.clone()).unwrap().unwrap().due.as_deref(),
+        Some("2026-08-10")
+    );
+}
+
+#[test]
 fn put_replaces_an_existing_body() {
     let (d, b) = setup();
     let mut t = task("Editable");
     t.body = "\nOld body.\n".into();
-    let revision = b.put(t.clone(), None).unwrap();
+    let revision = b.put(t.clone(), None, PutOptions::default()).unwrap();
 
     t.body = "\nNew body.\n".into();
-    b.put(t.clone(), Some(revision)).unwrap();
+    b.put(t.clone(), Some(revision), PutOptions::default())
+        .unwrap();
 
     let path = d
         .path()
@@ -344,7 +708,7 @@ fn yaml_sensitive_strings_are_escaped_and_round_trip() {
         "owner".into(),
         FieldValue::Str(r#"team: "core" at C:\desk"#.into()),
     );
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
 
     let path = d
         .path()
@@ -367,7 +731,7 @@ fn yaml_sensitive_strings_are_escaped_and_round_trip() {
 fn an_existing_unquoted_colon_title_is_normalized_on_write() {
     let (d, b) = setup();
     let t = task("bug: broken frontmatter");
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
     let path = d
         .path()
         .join(b.location_of(t.uid.clone()).unwrap().unwrap());
@@ -379,7 +743,7 @@ fn an_existing_unquoted_colon_title_is_normalized_on_write() {
 
     let loaded = b.get(t.uid.clone()).unwrap().unwrap();
     assert_eq!(loaded.title, t.title);
-    b.put(loaded, None).unwrap();
+    b.put(loaded, None, PutOptions::default()).unwrap();
     let normalized = std::fs::read_to_string(path).unwrap();
     assert!(
         normalized.contains("title: \"bug: broken frontmatter\""),
@@ -390,7 +754,8 @@ fn an_existing_unquoted_colon_title_is_normalized_on_write() {
 #[test]
 fn put_writes_a_readable_slug_filename() {
     let (d, b) = setup();
-    b.put(task("Buy Oat Milk"), None).unwrap();
+    b.put(task("Buy Oat Milk"), None, PutOptions::default())
+        .unwrap();
     assert!(d.path().join("buy-oat-milk.md").exists());
 }
 
@@ -398,14 +763,14 @@ fn put_writes_a_readable_slug_filename() {
 fn stale_expected_revision_is_rejected() {
     let (_d, b) = setup();
     let t = task("x");
-    let rev = b.put(t.clone(), None).unwrap();
+    let rev = b.put(t.clone(), None, PutOptions::default()).unwrap();
     let mut t2 = t.clone();
     t2.title = "y".into();
-    b.put(t2, Some(rev.clone())).unwrap();
+    b.put(t2, Some(rev.clone()), PutOptions::default()).unwrap();
     let mut t3 = t.clone();
     t3.title = "z".into();
     assert!(matches!(
-        b.put(t3, Some(rev)),
+        b.put(t3, Some(rev), PutOptions::default()),
         Err(BackendError::RevisionMismatch)
     ));
 }
@@ -413,8 +778,8 @@ fn stale_expected_revision_is_rejected() {
 #[test]
 fn scan_returns_a_complete_snapshot_with_parsed_tasks() {
     let (_d, b) = setup();
-    b.put(task("one"), None).unwrap();
-    b.put(task("two"), None).unwrap();
+    b.put(task("one"), None, PutOptions::default()).unwrap();
+    b.put(task("two"), None, PutOptions::default()).unwrap();
     match b.scan(None).unwrap() {
         ChangeSet::Snapshot {
             snapshot, tasks, ..
@@ -439,7 +804,7 @@ fn scan_returns_a_complete_snapshot_with_parsed_tasks() {
 #[test]
 fn a_placeholder_file_makes_the_snapshot_incomplete() {
     let (d, b) = setup();
-    b.put(task("real"), None).unwrap();
+    b.put(task("real"), None, PutOptions::default()).unwrap();
     // An evicted iCloud file is represented by a `.name.icloud` sidecar.
     std::fs::write(d.path().join("evicted.md"), "---\nstate: todo\n---\n").unwrap();
     std::fs::write(d.path().join(".evicted.md.icloud"), "").unwrap();
@@ -495,7 +860,7 @@ fn adopt_stamps_uid_and_key_into_an_existing_file() {
 fn unknown_keys_survive_a_write() {
     let (d, b) = setup();
     let t = task("x");
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
     let path = d.path().join("x.md");
     let raw = std::fs::read_to_string(&path).unwrap();
     let with_extras = raw.replace(
@@ -506,7 +871,7 @@ fn unknown_keys_survive_a_write() {
 
     let mut t2 = b.get(t.uid.clone()).unwrap().unwrap();
     t2.state = "done".into();
-    b.put(t2, None).unwrap();
+    b.put(t2, None, PutOptions::default()).unwrap();
 
     let after = std::fs::read_to_string(&path).unwrap();
     assert!(
@@ -527,7 +892,7 @@ fn unknown_keys_survive_a_write() {
 fn an_unmanaged_block_list_survives_a_write() {
     let (d, b) = setup();
     let t = task("has block list");
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
     let path = d.path().join("has-block-list.md");
     let raw = std::fs::read_to_string(&path).unwrap();
     std::fs::write(
@@ -538,7 +903,7 @@ fn an_unmanaged_block_list_survives_a_write() {
 
     let mut t2 = b.get(t.uid.clone()).unwrap().unwrap();
     t2.state = "done".into();
-    b.put(t2, None).unwrap();
+    b.put(t2, None, PutOptions::default()).unwrap();
 
     assert!(
         std::fs::read_to_string(&path)
@@ -552,7 +917,7 @@ fn an_unmanaged_block_list_survives_a_write() {
 fn an_unmanaged_nested_map_survives_a_write() {
     let (d, b) = setup();
     let t = task("has nested map");
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
     let path = d.path().join("has-nested-map.md");
     let raw = std::fs::read_to_string(&path).unwrap();
     std::fs::write(
@@ -566,7 +931,7 @@ fn an_unmanaged_nested_map_survives_a_write() {
 
     let mut t2 = b.get(t.uid.clone()).unwrap().unwrap();
     t2.state = "done".into();
-    b.put(t2, None).unwrap();
+    b.put(t2, None, PutOptions::default()).unwrap();
 
     assert!(
         std::fs::read_to_string(&path)
@@ -580,7 +945,7 @@ fn an_unmanaged_nested_map_survives_a_write() {
 fn an_unmanaged_scalar_key_does_not_break_validation() {
     let (d, b) = setup();
     let t = task("has scalar");
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
     let path = d.path().join("has-scalar.md");
     let raw = std::fs::read_to_string(&path).unwrap();
     std::fs::write(
@@ -599,7 +964,7 @@ fn a_declared_field_removed_from_the_task_is_removed_from_the_file() {
     let (d, b) = setup();
     let mut t = task("has an amount");
     t.fields.insert("estimate".into(), FieldValue::Int(8));
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
     let path = d.path().join("has-an-amount.md");
     assert!(
         std::fs::read_to_string(&path)
@@ -609,7 +974,7 @@ fn a_declared_field_removed_from_the_task_is_removed_from_the_file() {
 
     let mut t2 = t.clone();
     t2.fields.clear();
-    b.put(t2, None).unwrap();
+    b.put(t2, None, PutOptions::default()).unwrap();
 
     assert!(
         !std::fs::read_to_string(&path).unwrap().contains("estimate"),
@@ -626,7 +991,7 @@ fn a_declared_field_removed_from_the_task_is_removed_from_the_file() {
 fn a_declared_field_with_a_mismatched_shape_is_preserved_not_deleted() {
     let (d, b) = setup();
     let t = task("hand edited");
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
     let path = d.path().join("hand-edited.md");
     let raw = std::fs::read_to_string(&path).unwrap();
     // `estimate` is declared `int` and `owner` declared `str`; neither can
@@ -642,7 +1007,7 @@ fn a_declared_field_with_a_mismatched_shape_is_preserved_not_deleted() {
 
     let mut t2 = b.get(t.uid.clone()).unwrap().unwrap();
     t2.state = "done".into();
-    b.put(t2, None).unwrap();
+    b.put(t2, None, PutOptions::default()).unwrap();
 
     let after = std::fs::read_to_string(&path).unwrap();
     assert!(
@@ -667,7 +1032,7 @@ fn list_items_containing_commas_round_trip_intact() {
             r#"C:\tmp,"quoted""#.into(),
         ]),
     );
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
 
     let got = b.get(t.uid.clone()).unwrap().unwrap();
     assert_eq!(
@@ -685,7 +1050,7 @@ fn tags_containing_commas_round_trip_intact() {
     let (_d, b) = setup();
     let mut t = task("tag commas");
     t.tags = vec!["has,comma".into(), "plain".into()];
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
 
     let got = b.get(t.uid.clone()).unwrap().unwrap();
     assert_eq!(got.tags, vec!["has,comma".to_string(), "plain".to_string()]);
@@ -702,7 +1067,7 @@ fn yaml_sensitive_tags_are_quoted_and_round_trip() {
         "#hash".into(),
         "true".into(),
     ];
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
 
     let path = d
         .path()
@@ -719,7 +1084,7 @@ fn yaml_sensitive_tags_are_quoted_and_round_trip() {
 fn delete_removes_the_file() {
     let (d, b) = setup();
     let t = task("gone");
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
     b.delete(t.uid, None).unwrap();
     assert!(!d.path().join("gone.md").exists());
 }
@@ -735,7 +1100,7 @@ fn custom_fields_round_trip_through_put_and_get() {
         "labels".into(),
         FieldValue::List(vec!["a".into(), "b".into()]),
     );
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
 
     let got = b.get(t.uid.clone()).unwrap().unwrap();
     assert_eq!(
@@ -755,7 +1120,7 @@ fn removing_a_custom_field_removes_it_from_the_file() {
     let mut t = task("has field");
     t.fields
         .insert("owner".into(), FieldValue::Str("alice".into()));
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
     let path = d.path().join("has-field.md");
     assert!(
         std::fs::read_to_string(&path)
@@ -765,7 +1130,7 @@ fn removing_a_custom_field_removes_it_from_the_file() {
 
     let mut t2 = t.clone();
     t2.fields.clear();
-    b.put(t2, None).unwrap();
+    b.put(t2, None, PutOptions::default()).unwrap();
 
     assert!(
         !std::fs::read_to_string(&path).unwrap().contains("owner"),
@@ -778,7 +1143,7 @@ fn a_typed_custom_field_passes_validation_after_a_round_trip() {
     let (_d, b) = setup();
     let mut t = task("typed");
     t.fields.insert("estimate".into(), FieldValue::Int(3));
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
 
     let got = b.get(t.uid.clone()).unwrap().unwrap();
     let cfg = b.load_project().unwrap();
@@ -791,9 +1156,9 @@ fn an_unreadable_file_does_not_abort_the_scan() {
     use std::os::unix::fs::PermissionsExt;
 
     let (d, b) = setup();
-    b.put(task("one"), None).unwrap();
-    b.put(task("two"), None).unwrap();
-    b.put(task("three"), None).unwrap();
+    b.put(task("one"), None, PutOptions::default()).unwrap();
+    b.put(task("two"), None, PutOptions::default()).unwrap();
+    b.put(task("three"), None, PutOptions::default()).unwrap();
 
     let locked = d.path().join("locked.md");
     std::fs::write(&locked, "---\nstate: todo\ntitle: locked\n---\nbody\n").unwrap();
@@ -824,7 +1189,7 @@ fn put_with_an_expected_revision_on_a_missing_task_is_rejected() {
     let t = task("never written");
     let bogus_rev = revision(&t);
     assert!(matches!(
-        b.put(t, Some(bogus_rev)),
+        b.put(t, Some(bogus_rev), PutOptions::default()),
         Err(BackendError::RevisionMismatch)
     ));
 }
@@ -833,13 +1198,13 @@ fn put_with_an_expected_revision_on_a_missing_task_is_rejected() {
 fn changing_a_title_does_not_rename_the_file() {
     let (d, b) = setup();
     let t = task("Original Title");
-    b.put(t.clone(), None).unwrap();
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
     let path = d.path().join("original-title.md");
     assert!(path.exists());
 
     let mut t2 = t.clone();
     t2.title = "Renamed Title".into();
-    b.put(t2, None).unwrap();
+    b.put(t2, None, PutOptions::default()).unwrap();
 
     assert!(path.exists(), "the file must not be renamed");
     assert!(!d.path().join("renamed-title.md").exists());
@@ -889,4 +1254,5 @@ fn fs_backend_satisfies_the_conformance_suite() {
     assert_stale_revision_is_rejected(&b, task("Stale revision"));
     assert_delete_removes_the_task(&b, task("Deletable"));
     assert_scan_detects_a_change(&b, task("Changeable"));
+    assert_default_put_carries_the_task_forward(&b, task("Carried forward"));
 }

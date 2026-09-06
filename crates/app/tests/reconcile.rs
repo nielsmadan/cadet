@@ -42,6 +42,14 @@ impl Fixture {
     }
 }
 
+fn rewrite_due_line(f: &Fixture, filename: &str, due_line: &str) {
+    let path = f.vault_path.join(filename);
+    let src = std::fs::read_to_string(&path).unwrap();
+    let edited = src.replacen("state: todo\n", &format!("state: todo\n{due_line}"), 1);
+    assert_ne!(src, edited, "the fixture must actually gain a `due` line");
+    std::fs::write(&path, edited).unwrap();
+}
+
 fn fixture() -> Fixture {
     let vault = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
@@ -863,8 +871,9 @@ impl cadet_core::Backend for IncompleteBackend {
         &self,
         task: cadet_core::Task,
         expected: Option<cadet_core::Revision>,
+        options: cadet_core::PutOptions,
     ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
-        self.inner.put(task, expected)
+        self.inner.put(task, expected, options)
     }
     fn delete(
         &self,
@@ -1346,6 +1355,10 @@ fn doctor_reports_a_renumber_that_an_earlier_command_performed() {
 /// `possible_duplicate_of` — a file silently lost its identity and said
 /// nothing. `possible_duplicate_of` was dead plumbing: read back by the
 /// backend, never written by production code.
+///
+/// The `due` here is what makes this the coverage for `adopt`'s breadcrumb
+/// `put`: it passes `PutOptions::default()`, so the hand-written spelling has
+/// to survive a write the user never asked for.
 #[test]
 fn a_copy_given_a_fresh_identity_records_what_it_was_copied_from() {
     let f = fixture();
@@ -1354,7 +1367,7 @@ fn a_copy_given_a_fresh_identity_records_what_it_was_copied_from() {
         std::fs::write(
             f.vault_path.join(name),
             format!(
-                "---\nuid: {shared}\nkey: P-1\ntitle: twin\nstate: todo\ncreated: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\n---\n"
+                "---\nuid: {shared}\nkey: P-1\ntitle: twin\nstate: todo\ncreated: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\ndue: 2026-8-10\n---\n"
             ),
         )
         .unwrap();
@@ -1372,6 +1385,10 @@ fn a_copy_given_a_fresh_identity_records_what_it_was_copied_from() {
     assert!(
         !copy.contains(&format!("uid: {shared}")),
         "the copy must have a fresh uid of its own:\n{copy}"
+    );
+    assert!(
+        copy.contains("\ndue: 2026-8-10\n"),
+        "the breadcrumb write carries `due` forward; it does not re-spell it:\n{copy}"
     );
     let kept = std::fs::read_to_string(f.vault_path.join("a.md")).unwrap();
     assert!(
@@ -1566,7 +1583,7 @@ fn set_state_still_works_when_due_on_disk_is_already_malformed() {
     let t = f.app.add("hand edited due").unwrap();
     let path = f.vault_path.join("hand-edited-due.md");
     let src = std::fs::read_to_string(&path).unwrap();
-    let with_bad_due = src.replacen("state: todo\n", "state: todo\ndue: 2026-8-10\n", 1);
+    let with_bad_due = src.replacen("state: todo\n", "state: todo\ndue: banana\n", 1);
     assert_ne!(
         src, with_bad_due,
         "test setup must actually inject a bad due line"
@@ -1578,7 +1595,42 @@ fn set_state_still_works_when_due_on_disk_is_already_malformed() {
         .set_state(&t.key, "doing")
         .expect("a pre-existing bad `due` on disk must not block an unrelated transition");
     assert_eq!(after.state, "doing");
-    assert_eq!(after.due.as_deref(), Some("2026-8-10"), "due is left alone");
+    assert_eq!(after.due.as_deref(), Some("banana"), "due is left alone");
+}
+
+/// The headline guarantee of read-time `due` normalization: it must cost the
+/// author nothing. `App::update` is the layer that could regress it — it is
+/// the only caller that decides whether a write is *setting* `due` — so the
+/// preserve path is pinned here rather than only at the backend, and byte for
+/// byte, quotes included.
+#[test]
+fn an_unrelated_update_leaves_a_handwritten_due_line_untouched() {
+    let f = fixture();
+    let t = f.app.add("preserve due").unwrap();
+    let path = f.vault_path.join("preserve-due.md");
+    let src = std::fs::read_to_string(&path).unwrap();
+    let handwritten = src.replacen("state: todo\n", "state: todo\ndue: \"2026-8-10\"\n", 1);
+    assert_ne!(
+        src, handwritten,
+        "test setup must actually inject a handwritten due line"
+    );
+    std::fs::write(&path, handwritten).unwrap();
+
+    let after = f
+        .app
+        .update(
+            &t.key,
+            cadet_app::TaskChanges {
+                state: Some("doing".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    assert_eq!(after.state, "doing");
+    assert_eq!(after.due.as_deref(), Some("2026-08-10"));
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("\ndue: \"2026-8-10\"\n"), "{raw}");
 }
 
 #[test]
@@ -1941,7 +1993,7 @@ fn a_delta_with_one_upsert_colliding_against_an_already_cached_task_does_not_bri
         fields: Default::default(),
         body: String::new(),
     };
-    cadet_core::Backend::put(&raw, collider, None).unwrap();
+    cadet_core::Backend::put(&raw, collider, None, cadet_core::PutOptions::default()).unwrap();
 
     let r = app
         .reconcile(2_000)
@@ -2100,4 +2152,349 @@ fn a_stranded_state_sorts_last() {
         .map(|s| s.key.to_string())
         .collect();
     assert_eq!(keys, vec![b.to_string(), a.to_string()]);
+}
+
+/// `App::add_with` is the one caller that passes `normalize_due_spelling:
+/// true` unconditionally, and the slug-collision fallback is the only shape
+/// that can tell. `{slug}.md` already existing pushes the write onto
+/// `{slug}-{key}.md`, and that file carries a `due` the read path cannot read,
+/// so preserving would omit the `due` edit and the minted task's own date
+/// would never reach the file.
+#[test]
+fn add_writes_its_own_due_onto_a_colliding_file() {
+    let f = fixture();
+    std::fs::write(f.vault_path.join("collide.md"), "an ordinary note\n").unwrap();
+    // Deliberately not a task — no `uid:` for `read_task` to find, so `add`
+    // lands on a plain note rather than splicing over a real task's identity.
+    std::fs::write(
+        f.vault_path.join("collide-P-1.md"),
+        "---\ntitle: a note of my own\ndue:\n  - 2026-01-05\n---\nbody\n",
+    )
+    .unwrap();
+
+    let t = f
+        .app
+        .add_with(cadet_app::TaskDraft {
+            title: "collide".into(),
+            due: Some("2026-08-10".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert_eq!(t.key.to_string(), "P-1");
+    let src = std::fs::read_to_string(f.vault_path.join("collide-P-1.md")).unwrap();
+    assert!(src.contains("\ndue: 2026-08-10\n"), "{src}");
+    assert_eq!(
+        f.app.get_by_key(&t.key).unwrap().due.as_deref(),
+        Some("2026-08-10")
+    );
+}
+
+/// `App::move_tasks` passes `PutOptions::default()` because it is not setting
+/// `due`. Nothing else pins that: the conformance helper proves the backend
+/// honours the default, not that this caller still asks for it.
+#[test]
+fn a_bulk_state_move_leaves_a_handwritten_due_spelling_alone() {
+    let f = fixture();
+    let t = f.app.add("movable").unwrap();
+    rewrite_due_line(&f, "movable.md", "due: 2026-8-10\n");
+
+    let moved = f
+        .app
+        .move_tasks(std::slice::from_ref(&t.key), "doing")
+        .unwrap();
+
+    assert_eq!(moved, 1);
+    let src = std::fs::read_to_string(f.vault_path.join("movable.md")).unwrap();
+    assert!(src.contains("\ndue: 2026-8-10\n"), "{src}");
+    assert!(src.contains("\nstate: doing\n"), "{src}");
+    assert_eq!(
+        f.app.get_by_key(&t.key).unwrap().due.as_deref(),
+        Some("2026-08-10"),
+        "the bytes are only half of it — the preserved text must still read \
+         back as the calendar day it names"
+    );
+}
+
+/// The renumber writes in `reconcile` pass `PutOptions::default()` for the
+/// same reason, and a renumber rewrites a task the user never asked to edit —
+/// the one place a silent re-spelling would be easiest to miss.
+#[test]
+fn a_renumber_leaves_a_handwritten_due_spelling_alone() {
+    let f = fixture();
+    for (n, title, created) in [
+        (1, "mine", "2026-01-01T00:00:00Z"),
+        (2, "theirs", "2026-01-02T00:00:00Z"),
+    ] {
+        std::fs::write(
+            f.vault_path.join(format!("{title}.md")),
+            format!(
+                "---\nuid: 01ARZ3NDEKTSV4RRFFQ69G5F0{n}\nkey: P-1\ntitle: {title}\nstate: todo\ncreated: {created}\nupdated: {created}\ndue: 2026-8-10\n---\n"
+            ),
+        )
+        .unwrap();
+    }
+    f.app.reconcile(0).unwrap();
+
+    assert_eq!(f.app.reconcile(60_001).unwrap().renumbered, 1);
+
+    let loser = std::fs::read_to_string(f.vault_path.join("theirs.md")).unwrap();
+    assert!(loser.contains("\nkey: P-2\n"), "{loser}");
+    assert!(loser.contains("\ndue: 2026-8-10\n"), "{loser}");
+    assert_eq!(
+        f.app
+            .get_by_key(&cadet_core::TaskKey::new("P", 2))
+            .unwrap()
+            .due
+            .as_deref(),
+        Some("2026-08-10"),
+        "the bytes are only half of it — the preserved text must still read \
+         back as the calendar day it names"
+    );
+}
+
+/// The renumber writes in `apply_delta` pass `PutOptions::default()` for the
+/// same reason again, and nothing could reach them: `reconcile` only takes the
+/// delta arm for a backend whose `scan` serves one, and the workspace's only
+/// such backend is `LocalDbBackend`, which stores no author-written text and
+/// ignores `options` entirely. Through it the option is invisible whatever
+/// `reconcile` asks for.
+///
+/// So this stands in for a Delta-serving backend that does have author text to
+/// lose, with the two halves `MarkdownBackend` has and `LocalDbBackend` does
+/// not: `due` reaches the model in its canonical spelling, and a write that
+/// does not ask for normalization leaves the stored text alone while it still
+/// names the task's day. `expected` has to be checked here rather than passed
+/// down, because a revision the caller took from this canonical view would
+/// never match `inner`'s own raw row.
+struct DeltaBackendPreservingDueSpelling {
+    inner: LocalDbBackend,
+}
+
+impl DeltaBackendPreservingDueSpelling {
+    fn canonical(mut task: cadet_core::Task) -> cadet_core::Task {
+        if let Some(due) = task.due.as_deref()
+            && let Ok(day) = cadet_core::canonical_due_date(due)
+        {
+            task.due = Some(day);
+        }
+        task
+    }
+}
+
+impl cadet_core::Backend for DeltaBackendPreservingDueSpelling {
+    fn load_project(&self) -> Result<cadet_core::ProjectConfig, cadet_core::BackendError> {
+        self.inner.load_project()
+    }
+
+    fn save_project(&self, cfg: cadet_core::ProjectConfig) -> Result<(), cadet_core::BackendError> {
+        self.inner.save_project(cfg)
+    }
+
+    fn get(
+        &self,
+        uid: cadet_core::TaskUid,
+    ) -> Result<Option<cadet_core::Task>, cadet_core::BackendError> {
+        Ok(self.inner.get(uid)?.map(Self::canonical))
+    }
+
+    fn put(
+        &self,
+        mut task: cadet_core::Task,
+        expected: Option<cadet_core::Revision>,
+        options: cadet_core::PutOptions,
+    ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
+        let stored = self.inner.get(task.uid.clone())?;
+        if let Some(want) = expected {
+            let current = stored
+                .clone()
+                .map(Self::canonical)
+                .map(|t| cadet_core::revision(&t));
+            if current != Some(want) {
+                return Err(cadet_core::BackendError::RevisionMismatch);
+            }
+        }
+        if !options.normalize_due_spelling
+            && let Some(text) = stored.as_ref().and_then(|t| t.due.as_deref())
+            && cadet_core::canonical_due_date(text).ok() == task.due
+        {
+            task.due = Some(text.to_string());
+        }
+        self.inner.put(task, None, options)
+    }
+
+    fn delete(
+        &self,
+        uid: cadet_core::TaskUid,
+        expected: Option<cadet_core::Revision>,
+    ) -> Result<(), cadet_core::BackendError> {
+        self.inner.delete(uid, expected)
+    }
+
+    fn adopt(
+        &self,
+        path: String,
+        uid: cadet_core::TaskUid,
+        key: cadet_core::TaskKey,
+        now: jiff::Timestamp,
+    ) -> Result<cadet_core::Task, cadet_core::BackendError> {
+        self.inner.adopt(path, uid, key, now)
+    }
+
+    fn scan(
+        &self,
+        since: Option<cadet_core::Cursor>,
+    ) -> Result<cadet_core::ChangeSet, cadet_core::BackendError> {
+        Ok(match self.inner.scan(since)? {
+            cadet_core::ChangeSet::Snapshot {
+                snapshot,
+                tasks,
+                cursor,
+            } => cadet_core::ChangeSet::Snapshot {
+                snapshot,
+                tasks: tasks
+                    .into_iter()
+                    .map(|(k, t)| (k, Self::canonical(t)))
+                    .collect(),
+                cursor,
+            },
+            cadet_core::ChangeSet::Delta {
+                upserts,
+                deletes,
+                cursor,
+            } => cadet_core::ChangeSet::Delta {
+                upserts: upserts.into_iter().map(Self::canonical).collect(),
+                deletes,
+                cursor,
+            },
+        })
+    }
+}
+
+/// An `App` over `DeltaBackendPreservingDueSpelling`, plus a plain handle onto
+/// the same database. Assertions read through the plain handle: what is at
+/// stake is the stored text, and the wrapper's own `get` canonicalizes it away.
+fn delta_due_fixture(dir: &tempfile::TempDir) -> (App, LocalDbBackend) {
+    std::fs::write(dir.path().join("p.toml"), CFG).unwrap();
+    let db_path = dir.path().join("p.db");
+    let app = App::new(
+        Box::new(DeltaBackendPreservingDueSpelling {
+            inner: LocalDbBackend::open(&db_path).unwrap(),
+        }),
+        SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+    (app, LocalDbBackend::open(&db_path).unwrap())
+}
+
+fn arriving_task(key: &cadet_core::TaskKey, title: &str, created_ms: i64) -> cadet_core::Task {
+    cadet_core::Task {
+        uid: cadet_core::TaskUid::generate(),
+        key: key.clone(),
+        title: title.into(),
+        state: "todo".into(),
+        created: jiff::Timestamp::from_millisecond(created_ms).unwrap(),
+        updated: jiff::Timestamp::from_millisecond(created_ms).unwrap(),
+        due: Some("2026-8-10".into()),
+        priority: cadet_core::Priority::Normal,
+        tags: vec![],
+        renumbered_from: None,
+        possible_duplicate_of: None,
+        fields: Default::default(),
+        body: String::new(),
+    }
+}
+
+fn stored_due(raw: &LocalDbBackend, uid: &cadet_core::TaskUid) -> Option<String> {
+    cadet_core::Backend::get(raw, uid.clone())
+        .unwrap()
+        .unwrap()
+        .due
+}
+
+fn stored_key(raw: &LocalDbBackend, uid: &cadet_core::TaskUid) -> cadet_core::TaskKey {
+    cadet_core::Backend::get(raw, uid.clone())
+        .unwrap()
+        .unwrap()
+        .key
+}
+
+/// `apply_delta`'s first renumber write: two upserts in one delta claiming the
+/// same key, which `resolve_duplicates` settles before either reaches the cache.
+#[test]
+fn a_delta_renumbering_two_arrivals_leaves_their_due_spelling_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_due_fixture(&dir);
+    app.add("resident").unwrap();
+    app.reconcile(1_000).unwrap();
+
+    let contested = cadet_core::TaskKey::new("P", 5);
+    let theirs = arriving_task(&contested, "theirs", 1);
+    let mine = arriving_task(&contested, "mine", 2);
+    for t in [&theirs, &mine] {
+        cadet_core::Backend::put(&raw, t.clone(), None, cadet_core::PutOptions::default()).unwrap();
+    }
+
+    assert_eq!(
+        app.reconcile(2_000).unwrap().renumbered,
+        1,
+        "one of the two arrivals must have been renumbered"
+    );
+    assert_eq!(
+        stored_key(&raw, &theirs.uid),
+        contested,
+        "the older arrival must keep the contested key"
+    );
+    assert_eq!(
+        stored_key(&raw, &mine.uid),
+        cadet_core::TaskKey::new("P", 6),
+        "the renumbered arrival must have been written back under its new key"
+    );
+    for t in [&theirs, &mine] {
+        assert_eq!(
+            stored_due(&raw, &t.uid).as_deref(),
+            Some("2026-8-10"),
+            "`{}` must keep the spelling it arrived with",
+            t.title
+        );
+    }
+}
+
+/// `apply_delta`'s second renumber write: one upsert colliding against a task
+/// the cache already holds, which `resolve_duplicates` cannot see at all
+/// because only the newcomer is in the batch.
+#[test]
+fn a_delta_renumbering_one_arrival_leaves_its_due_spelling_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_due_fixture(&dir);
+    let resident = app.add("resident").unwrap();
+    app.reconcile(1_000).unwrap();
+
+    let collider = arriving_task(&resident.key, "collider", 1);
+    cadet_core::Backend::put(
+        &raw,
+        collider.clone(),
+        None,
+        cadet_core::PutOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        app.reconcile(2_000).unwrap().renumbered,
+        1,
+        "the incoming collider must be the one renumbered"
+    );
+    assert_eq!(
+        app.get_by_key(&cadet_core::TaskKey::new("P", 2))
+            .unwrap()
+            .uid,
+        collider.uid,
+        "the collider must be the task that moved to P-2"
+    );
+    assert_eq!(
+        stored_due(&raw, &collider.uid).as_deref(),
+        Some("2026-8-10"),
+        "the collider must keep the spelling it arrived with"
+    );
 }

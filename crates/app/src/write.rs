@@ -34,12 +34,22 @@ pub struct TaskChanges {
     pub fields: BTreeMap<String, Option<FieldValue>>,
 }
 
-/// `due` is read straight off frontmatter with no validation and compared as
-/// a plain string by `TaskFilter`, which is calendar-correct only when the
-/// format is fixed-width — a task written with `due: 2026-8-10` sorts and
-/// filters wrong forever after. `add_with` and `update` are the only two places
-/// Cadet ever writes `due`, so this is the one place that has to parse it as a
-/// real calendar date.
+/// `due` is compared as a plain string by `TaskFilter`, which is
+/// calendar-correct only when the format is fixed-width — a task written with
+/// `due: 2026-8-10` sorts and filters wrong wherever nothing re-spells it on
+/// read. `add_with` and `update` are the only two places Cadet ever chooses a
+/// new `due` — every other write carries the stored one forward — so this is
+/// the one place that has to parse it as a real calendar date.
+/// `MarkdownBackend::read_task` normalizing a parseable `due` is a
+/// Markdown-only second line of defence for what a hand edit puts in a file;
+/// `LocalDbBackend` does no such thing, and this check is the only reason its
+/// rows stay canonical.
+///
+/// Exact equality with `canonical_due_date` is required, so widening that
+/// parser still rejects non-canonical writes. What that guarantees is only
+/// that a stored `due` is its own canonical form, not that it is fixed-width:
+/// an expanded year like `-002026-08-10` is its own canonical form, so this
+/// gate lets Cadet write one, and those sort by ASCII against each other.
 fn validate_due(due: &Option<String>) -> Result<(), CoreError> {
     if let Some(d) = due
         && !matches!(canonical_due_date(d), Ok(canonical) if canonical == *d)
@@ -181,7 +191,19 @@ impl App {
         };
         validate_due(&task.due)?;
         validate_task(&task, &cfg)?;
-        self.backend.put(task.clone(), None)?;
+        // Every field of a task this call minted is the caller's statement,
+        // `due` included, so its spelling is authoritative. The slug-collision
+        // fallback can land a new task on a pre-existing `.md` file, and
+        // preserving there would let that file's `due` bytes win: one this
+        // task's date matches imposes its own spelling, and one the read path
+        // cannot read suppresses the new `due` entirely.
+        self.backend.put(
+            task.clone(),
+            None,
+            PutOptions {
+                normalize_due_spelling: true,
+            },
+        )?;
         self.index.bump_high_water(&self.project, next)?;
         self.refresh_cache_or_warn();
         let paths = self.location(&task.uid);
@@ -258,6 +280,7 @@ impl App {
         }
         let expected = revision(&task);
         let state_changed = changes.state.is_some();
+        let normalize_due_spelling = changes.due.is_some();
 
         if let Some(title) = changes.title {
             task.title = title;
@@ -290,7 +313,13 @@ impl App {
         task.updated = Self::now();
 
         validate_task(&task, &cfg)?;
-        self.backend.put(task.clone(), Some(expected))?;
+        self.backend.put(
+            task.clone(),
+            Some(expected),
+            PutOptions {
+                normalize_due_spelling,
+            },
+        )?;
         self.refresh_cache_or_warn();
         let message = if state_changed {
             format!("{} -> {}", task.key, task.state)
@@ -330,7 +359,8 @@ impl App {
             let expected = revision(&task);
             task.state = to_state.to_string();
             task.updated = now;
-            self.backend.put(task.clone(), Some(expected))?;
+            self.backend
+                .put(task.clone(), Some(expected), PutOptions::default())?;
             paths.extend(self.location(&task.uid));
             moved += 1;
         }
@@ -379,7 +409,8 @@ impl App {
             let expected = revision(task);
             task.state = "done".to_string();
             task.updated = now;
-            self.backend.put(task.clone(), Some(expected))?;
+            self.backend
+                .put(task.clone(), Some(expected), PutOptions::default())?;
             paths.extend(self.location(&task.uid));
         }
         match tasks.as_slice() {

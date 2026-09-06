@@ -43,11 +43,17 @@ pub fn resolve_due(spec: &str, today: jiff::civil::Date) -> Result<String, CoreE
     Ok(date.to_string())
 }
 
+/// The lenient reader, for values that are already on disk or typed as a
+/// filter bound. It accepts the unpadded `2026-8-10` that `resolve_due`
+/// deliberately rejects on the write path.
 pub fn canonical_due_date(spec: &str) -> Result<String, CoreError> {
-    spec.trim()
-        .parse::<jiff::civil::Date>()
+    let spec = spec.trim();
+    if let Ok(date) = spec.parse::<jiff::civil::Date>() {
+        return Ok(date.to_string());
+    }
+    parse_unpadded_ymd(spec)
         .map(|date| date.to_string())
-        .map_err(|_| bad())
+        .ok_or_else(bad)
 }
 
 pub fn select_due_for_new_task<'a>(
@@ -99,6 +105,25 @@ fn parse_month_day(spec: &str) -> Option<(i8, i8)> {
     Some((*month, day.parse().ok()?))
 }
 
+fn parse_unpadded_ymd(spec: &str) -> Option<jiff::civil::Date> {
+    let mut parts = spec.split('-');
+    let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    if year.len() != 4
+        || !(1..=2).contains(&month.len())
+        || !(1..=2).contains(&day.len())
+        || !year.bytes().all(|b| b.is_ascii_digit())
+        || !month.bytes().all(|b| b.is_ascii_digit())
+        || !day.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    // jiff's ISO grammar requires two-digit month/day fields.
+    jiff::civil::Date::new(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?).ok()
+}
+
 fn next_month_day(today: jiff::civil::Date, month: i8, day: i8) -> Option<jiff::civil::Date> {
     let mut year = today.year();
     loop {
@@ -141,6 +166,17 @@ mod tests {
         s.parse().unwrap()
     }
 
+    fn assert_rejected(result: Result<String, CoreError>, spec: &str) {
+        match result {
+            Err(CoreError::FieldType { field, expected }) => assert_eq!(
+                (field.as_str(), expected.as_str()),
+                ("due", EXPECTED),
+                "{spec:?}"
+            ),
+            other => panic!("{spec:?} must be rejected as a due date, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_literal_date_passes_through() {
         assert_eq!(
@@ -151,8 +187,74 @@ mod tests {
 
     #[test]
     fn canonical_dates_normalize_other_jiff_spellings() {
+        assert_eq!(canonical_due_date("2026-08-10").unwrap(), "2026-08-10");
         assert_eq!(canonical_due_date("20260810").unwrap(), "2026-08-10");
         assert_eq!(canonical_due_date("+002026-08-10").unwrap(), "2026-08-10");
+    }
+
+    /// The time-bearing and zoned half of the grammar
+    /// `docs/backends/markdown.md` publishes, spelled out so the doc and the
+    /// parser cannot drift apart. `-002026-08-10` is its own canonical form:
+    /// a negative expanded year keeps its sign and width.
+    #[test]
+    fn canonical_dates_accept_time_bearing_and_zoned_spellings() {
+        for spec in [
+            "2026-08-10T14:30",
+            "2026-08-10 14:30",
+            "2026-08-10[America/New_York]",
+            "2026-08-10T00:00:00+02:00",
+        ] {
+            assert_eq!(canonical_due_date(spec).unwrap(), "2026-08-10", "{spec:?}");
+        }
+        assert_eq!(
+            canonical_due_date("-002026-08-10").unwrap(),
+            "-002026-08-10"
+        );
+    }
+
+    /// The one time-bearing spelling `jiff::civil::Date` turns down, and the
+    /// exact shape of Cadet's own `created:`/`updated:` lines — so it is the
+    /// one a hand edit is most likely to paste into `due:`, where it falls
+    /// through to raw text instead of becoming a date.
+    #[test]
+    fn canonical_dates_reject_a_zulu_offset() {
+        assert_rejected(
+            canonical_due_date("2026-08-10T00:00:00Z"),
+            "2026-08-10T00:00:00Z",
+        );
+    }
+
+    #[test]
+    fn canonical_dates_accept_unpadded_calendar_spellings() {
+        assert_eq!(canonical_due_date("2026-8-10").unwrap(), "2026-08-10");
+        assert_eq!(canonical_due_date("2026-08-1").unwrap(), "2026-08-01");
+        assert_eq!(canonical_due_date("2026-8-1").unwrap(), "2026-08-01");
+    }
+
+    #[test]
+    fn canonical_dates_reject_invalid_unpadded_calendar_spellings() {
+        for spec in [
+            "banana",
+            "",
+            "   ",
+            "2026-2-31",
+            "2026-13-1",
+            "2026-8-",
+            "-2026-8-10",
+            "2026-8-10x",
+            "26-8-10",
+            "2026-0-10",
+            "2026-8-0",
+            "2026-00-10",
+            "2026- 8-10",
+        ] {
+            assert_rejected(canonical_due_date(spec), spec);
+        }
+    }
+
+    #[test]
+    fn resolve_due_still_rejects_unpadded_literal_dates() {
+        assert_rejected(resolve_due("2026-8-10", d("2026-08-05")), "2026-8-10");
     }
 
     #[test]
@@ -214,7 +316,7 @@ mod tests {
             "10/8",
             "aug 1 0",
         ] {
-            assert!(resolve_due(spec, d("2026-08-05")).is_err(), "{spec:?}");
+            assert_rejected(resolve_due(spec, d("2026-08-05")), spec);
         }
     }
 

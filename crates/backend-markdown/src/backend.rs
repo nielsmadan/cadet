@@ -1,9 +1,12 @@
-use crate::frontmatter::{parse_frontmatter, render_list, render_string, replace_body, splice};
+use crate::frontmatter::{
+    Frontmatter, parse_frontmatter, render_list, render_string, replace_body, splice,
+};
 use crate::probe::{Probe, probe};
 use crate::slug::slugify;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldType, FieldValue, Observed, Priority,
-    ProjectConfig, Revision, Snapshot, Task, TaskKey, TaskUid, revision,
+    ProjectConfig, PutOptions, Revision, Snapshot, Task, TaskKey, TaskUid, canonical_due_date,
+    revision,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -94,6 +97,22 @@ fn coerce_field(ty: &FieldType, raw: &str) -> FieldValue {
     }
 }
 
+/// The `due` text `read_task` can actually read off `fm`, and `None` when
+/// there is no date there to read: an absent key, a blank `due:`, or a block
+/// list or nested map, which `Frontmatter::get` never returns a scalar for.
+///
+/// The write path needs the same answer the read path reached, so both go
+/// through here: a `due` this returns `None` for never became `task.due`, and
+/// so a write carrying `due` forward has nothing to say about those bytes.
+///
+/// A blank `due:` is no due at all rather than `Some("")`: an empty string
+/// sorts ahead of every real date under `ORDER BY due IS NULL, due` and
+/// matches every `--due-before` bound, which is the lexical-comparison defect
+/// canonicalisation exists to prevent.
+fn readable_due(fm: &Frontmatter) -> Option<&str> {
+    fm.get("due").filter(|decoded| !decoded.trim().is_empty())
+}
+
 impl MarkdownBackend {
     pub fn new(root: PathBuf) -> Self {
         Self {
@@ -172,7 +191,9 @@ impl MarkdownBackend {
             state: fm.get("state").unwrap_or("todo").to_string(),
             created: ts("created"),
             updated: ts("updated"),
-            due: fm.get("due").map(str::to_string),
+            // Dates that parse reach the cache, ORDER BY, and TaskFilter in fixed-width form.
+            due: readable_due(&fm)
+                .map(|raw| canonical_due_date(raw).unwrap_or_else(|_| raw.to_string())),
             priority: match fm.get("priority") {
                 Some("high") => Priority::High,
                 Some("low") => Priority::Low,
@@ -252,7 +273,12 @@ impl Backend for MarkdownBackend {
         }
     }
 
-    fn put(&self, task: Task, expected: Option<Revision>) -> Result<Revision, BackendError> {
+    fn put(
+        &self,
+        task: Task,
+        expected: Option<Revision>,
+        options: PutOptions,
+    ) -> Result<Revision, BackendError> {
         let existing = self.path_for(&task.uid)?;
         // A caller holding `expected` believes the task already exists at
         // some known revision. If it is not on disk at all (e.g. it was
@@ -293,6 +319,36 @@ impl Backend for MarkdownBackend {
             }
         };
         let base = std::fs::read_to_string(&path).unwrap_or_default();
+        let fm = parse_frontmatter(&base);
+        // The outer `Option` is whether `due` is edited at all; the inner one
+        // is `splice`'s "write this" / "remove the key".
+        //
+        // A `due` key on disk that `readable_due` returns `None` for — a block
+        // list, a nested map, a blank `due:` — never became `task.due`, so a
+        // write that is only carrying `due` forward is indistinguishable here
+        // from one clearing it, exactly as for a declared custom field whose
+        // on-disk shape does not match its type (see the removal loop below).
+        // Emitting `("due", None)` would make `splice` delete the header line
+        // *and every indented continuation line under it*, so `cadet done` on
+        // a hand-written `due:` block list would erase it. Omit the entry and
+        // those bytes are never touched.
+        let due_edit = if options.normalize_due_spelling {
+            Some(task.due.clone())
+        } else {
+            match fm.as_ref() {
+                Some(fm) if fm.keys().any(|k| k == "due") && readable_due(fm).is_none() => None,
+                // Decide equivalence from decoded text, but write raw text to preserve quoted dates.
+                Some(fm) => Some(match (&task.due, readable_due(fm), fm.raw("due")) {
+                    (Some(due), Some(decoded), Some(raw))
+                        if canonical_due_date(decoded).ok().as_deref() == Some(due.as_str()) =>
+                    {
+                        Some(raw.to_string())
+                    }
+                    _ => task.due.clone(),
+                }),
+                None => Some(task.due.clone()),
+            }
+        };
         let mut edits: Vec<(String, Option<String>)> = vec![
             ("uid".to_string(), Some(task.uid.as_str().to_string())),
             ("key".to_string(), Some(task.key.to_string())),
@@ -300,7 +356,9 @@ impl Backend for MarkdownBackend {
             ("state".to_string(), Some(task.state.clone())),
             ("created".to_string(), Some(task.created.to_string())),
             ("updated".to_string(), Some(task.updated.to_string())),
-            ("due".to_string(), task.due.clone()),
+        ];
+        edits.extend(due_edit.map(|v| ("due".to_string(), v)));
+        edits.extend([
             (
                 "priority".to_string(),
                 Some(
@@ -330,7 +388,7 @@ impl Backend for MarkdownBackend {
                     .as_ref()
                     .map(|u| u.as_str().to_string()),
             ),
-        ];
+        ]);
         // A *declared* custom-field key that is on disk but absent from
         // `task.fields` must be removed, or deleting a field in memory
         // would never delete it on disk (`splice` only touches keys it is
@@ -339,7 +397,7 @@ impl Backend for MarkdownBackend {
         // `task.fields` in the first place (see the comment there), so it
         // must never be a candidate for removal here either.
         let cfg = self.config()?;
-        if let Some(fm) = parse_frontmatter(&base) {
+        if let Some(fm) = fm.as_ref() {
             for def in &cfg.fields {
                 let k = def.name.as_str();
                 if task.fields.contains_key(k) {

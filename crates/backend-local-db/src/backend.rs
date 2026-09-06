@@ -1,7 +1,7 @@
 use crate::schema;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldType, FieldValue, Observed, Priority,
-    ProjectConfig, Revision, Snapshot, Task, TaskKey, TaskUid, revision,
+    ProjectConfig, PutOptions, Revision, Snapshot, Task, TaskKey, TaskUid, revision,
 };
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
@@ -457,7 +457,14 @@ impl Backend for LocalDbBackend {
         }))
     }
 
-    fn put(&self, task: Task, expected: Option<Revision>) -> Result<Revision, BackendError> {
+    /// `options` is ignored: rows carry no author-written text, so
+    /// `normalize_due_spelling` has nothing to preserve either way.
+    fn put(
+        &self,
+        task: Task,
+        expected: Option<Revision>,
+        _options: PutOptions,
+    ) -> Result<Revision, BackendError> {
         if let Some(want) = &expected {
             let current = self
                 .get(task.uid.clone())?
@@ -724,7 +731,7 @@ mod tests {
         t.fields.insert("a".into(), FieldValue::Int(1));
         t.fields.insert("boom".into(), FieldValue::Int(2));
 
-        let err = b.put(t.clone(), None).unwrap_err();
+        let err = b.put(t.clone(), None, PutOptions::default()).unwrap_err();
         assert!(matches!(err, BackendError::Io(_)), "{err:?}");
 
         assert!(
@@ -748,7 +755,7 @@ mod tests {
         let (_dir, b) = backend();
         let mut t = task(1);
         t.fields.insert("a".into(), FieldValue::Int(1));
-        b.put(t.clone(), None).unwrap();
+        b.put(t.clone(), None, PutOptions::default()).unwrap();
 
         b.conn
             .execute_batch(
@@ -780,10 +787,10 @@ mod tests {
     fn a_failed_scan_prune_does_not_desync_the_floor_from_the_tombstones() {
         let (_dir, b) = backend();
         let t1 = task(1);
-        b.put(t1.clone(), None).unwrap(); // seq 1
+        b.put(t1.clone(), None, PutOptions::default()).unwrap(); // seq 1
         b.delete(t1.uid.clone(), None).unwrap(); // seq 2, tombstone(seq=2)
         let t2 = task(2);
-        b.put(t2.clone(), None).unwrap(); // seq 3
+        b.put(t2.clone(), None, PutOptions::default()).unwrap(); // seq 3
         b.delete(t2.uid.clone(), None).unwrap(); // seq 4, tombstone(seq=4)
 
         b.conn

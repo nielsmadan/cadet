@@ -1,6 +1,9 @@
 use assert_cmd::Command;
+use cadet_core::{IndexEntry, Priority, Task, TaskKey, TaskUid, revision};
+use cadet_store_sqlite::SqliteIndex;
 use predicates::prelude::PredicateBooleanExt;
 use serde_json::Value;
+use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
@@ -974,6 +977,155 @@ fn project_harness_with_fields(defs: &[(&str, &str)]) -> ProjectHarness {
     h
 }
 
+fn ls_json_tasks(h: &ProjectHarness, filters: &[&str]) -> Vec<Value> {
+    let mut args = vec!["ls", "--json"];
+    args.extend_from_slice(filters);
+    let output = h.cadet(&args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    json["tasks"].as_array().unwrap().clone()
+}
+
+fn task_keys(tasks: &[Value]) -> Vec<&str> {
+    tasks
+        .iter()
+        .map(|task| task["key"].as_str().unwrap())
+        .collect()
+}
+
+fn rewrite_due_line(
+    h: &ProjectHarness,
+    filename: &str,
+    from: &str,
+    to: &str,
+) -> std::path::PathBuf {
+    let path = h.vault.path().join(filename);
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let rewritten = raw.replace(&format!("due: {from}"), &format!("due: {to}"));
+    assert_ne!(
+        rewritten, raw,
+        "due line was not rewritten in {filename}: {raw}"
+    );
+    std::fs::write(&path, rewritten).unwrap();
+    path
+}
+
+/// The frontmatter block only — a `due:` line in the body is not a field, and
+/// `None` is the honest answer when the field is absent.
+fn frontmatter_line<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}:");
+    raw.strip_prefix("---\n")?
+        .lines()
+        .take_while(|line| *line != "---")
+        .find(|line| line.starts_with(&prefix))
+}
+
+/// A task carrying a `due` line no Cadet write would ever produce: unpadded
+/// and quoted. Anything that survives a write here survives every spelling.
+fn handwritten_due_harness(title: &str, filename: &str) -> ProjectHarness {
+    let h = project_harness();
+    h.cadet(&["add", title]).assert().success();
+    let path = h.vault.path().join(filename);
+    let src = h.read_task(filename);
+    let handwritten = src.replacen("state: todo\n", "state: todo\ndue: \"2026-8-10\"\n", 1);
+    assert_ne!(
+        src, handwritten,
+        "test setup must actually inject a handwritten due line"
+    );
+    std::fs::write(&path, handwritten).unwrap();
+    h
+}
+
+fn hand_edited_due_fixture() -> ProjectHarness {
+    let h = project_harness();
+    h.cadet(&["add", "december", "--due", "2026-12-01"])
+        .assert()
+        .success();
+    h.cadet(&["add", "january", "--due", "2026-01-05"])
+        .assert()
+        .success();
+    h.cadet(&["add", "august", "--due", "2026-08-10"])
+        .assert()
+        .success();
+    rewrite_due_line(&h, "august.md", "2026-08-10", "2026-8-10");
+    h
+}
+
+fn show_json_task(h: &ProjectHarness, key: &str) -> Value {
+    let output = h.cadet(&["show", key, "--json"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    json["task"].clone()
+}
+
+fn task_from_show_json(task: &Value, due: &str) -> Task {
+    assert!(task["fields"].as_object().unwrap().is_empty());
+    Task {
+        uid: TaskUid::parse(task["uid"].as_str().unwrap()).unwrap(),
+        key: TaskKey::parse(task["key"].as_str().unwrap()).unwrap(),
+        title: task["title"].as_str().unwrap().to_string(),
+        state: task["state"].as_str().unwrap().to_string(),
+        created: task["created"].as_str().unwrap().parse().unwrap(),
+        updated: task["updated"].as_str().unwrap().parse().unwrap(),
+        due: Some(due.to_string()),
+        priority: match task["priority"].as_str().unwrap() {
+            "high" => Priority::High,
+            "low" => Priority::Low,
+            _ => Priority::Normal,
+        },
+        tags: task["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tag| tag.as_str().unwrap().to_string())
+            .collect(),
+        renumbered_from: task["renumbered_from"].as_str().and_then(TaskKey::parse),
+        possible_duplicate_of: task["possible_duplicate_of"]
+            .as_str()
+            .and_then(TaskUid::parse),
+        fields: BTreeMap::new(),
+        body: task["body"].as_str().unwrap().to_string(),
+    }
+}
+
+fn index(h: &ProjectHarness) -> SqliteIndex {
+    SqliteIndex::open(&h.home.path().join("index.db")).unwrap()
+}
+
+fn seed_pre_normalisation_cache(h: &ProjectHarness, path: &str, task: &Task) {
+    let index = index(h);
+    index
+        .apply(
+            "proj",
+            &[IndexEntry {
+                uid: task.uid.clone(),
+                path: path.to_string(),
+                revision: revision(task),
+                first_seen_ms: 0,
+            }],
+        )
+        .unwrap();
+    index
+        .cache_tasks("proj", std::slice::from_ref(task))
+        .unwrap();
+}
+
+fn cached_due(h: &ProjectHarness, key: &str) -> Option<String> {
+    index(h)
+        .find_by_key("proj", &TaskKey::parse(key).unwrap())
+        .unwrap()
+        .expect("the cache must hold the task")
+        .due
+}
+
 #[test]
 fn add_accepts_every_reserved_field() {
     let h = project_harness();
@@ -1303,7 +1455,59 @@ fn set_with_an_empty_value_clears_the_field() {
         .success();
     h.cadet(&["set", "T-1", "due="]).assert().success();
     let src = h.read_task("clearable.md");
-    assert!(!src.contains("due: 2026-08-10"), "{src}");
+    assert_eq!(frontmatter_line(&src, "due"), None, "{src}");
+    assert_eq!(show_json_task(&h, "T-1")["due"], Value::Null);
+}
+
+/// Clearing has to reach a `due` Cadet did not write, or a hand-edited file
+/// keeps a field the user just asked to drop.
+#[test]
+fn set_with_an_empty_value_clears_a_handwritten_due() {
+    let h = handwritten_due_harness("clearable", "clearable.md");
+    h.cadet(&["set", "T-1", "due="]).assert().success();
+    let src = h.read_task("clearable.md");
+    assert_eq!(frontmatter_line(&src, "due"), None, "{src}");
+    assert_eq!(show_json_task(&h, "T-1")["due"], Value::Null);
+}
+
+/// The headline guarantee, at the layer users type at: a write that does not
+/// set `due` leaves the author's spelling alone, quotes included.
+#[test]
+fn set_of_another_field_leaves_a_handwritten_due_line_untouched() {
+    let h = handwritten_due_harness("preserve due", "preserve-due.md");
+    h.cadet(&["set", "T-1", "priority=high"]).assert().success();
+
+    let src = h.read_task("preserve-due.md");
+    assert_eq!(frontmatter_line(&src, "due"), Some(r#"due: "2026-8-10""#));
+    assert_eq!(frontmatter_line(&src, "priority"), Some("priority: high"));
+    assert_eq!(
+        show_json_task(&h, "T-1")["due"].as_str(),
+        Some("2026-08-10")
+    );
+}
+
+/// `done` reaches the backend through the batch writer, not `set`'s path, so
+/// the preserve guarantee has to be pinned there separately.
+#[test]
+fn done_leaves_a_handwritten_due_line_untouched() {
+    let h = handwritten_due_harness("finish me", "finish-me.md");
+    h.cadet(&["done", "T-1"]).assert().success();
+
+    let src = h.read_task("finish-me.md");
+    assert_eq!(frontmatter_line(&src, "state"), Some("state: done"));
+    assert_eq!(frontmatter_line(&src, "due"), Some(r#"due: "2026-8-10""#));
+}
+
+#[test]
+fn set_due_canonicalizes_equivalent_handwritten_due() {
+    let h = handwritten_due_harness("normalize due", "normalize-due.md");
+
+    h.cadet(&["set", "T-1", "due=2026-08-10"])
+        .assert()
+        .success();
+
+    let src = h.read_task("normalize-due.md");
+    assert_eq!(frontmatter_line(&src, "due"), Some("due: 2026-08-10"));
 }
 
 #[test]
@@ -1330,6 +1534,120 @@ fn ls_filters_by_due_window() {
         .assert()
         .success()
         .stdout(predicates::str::contains("soon").and(predicates::str::contains("later").not()));
+}
+
+#[test]
+fn hand_edited_non_padded_due_sorts_and_filters_by_calendar_date() {
+    let h = hand_edited_due_fixture();
+
+    let tasks = ls_json_tasks(&h, &[]);
+    assert_eq!(task_keys(&tasks), vec!["T-2", "T-3", "T-1"]);
+    assert_eq!(tasks[1]["due"].as_str(), Some("2026-08-10"));
+
+    let included = ls_json_tasks(&h, &["--due-before", "2026-09-01"]);
+    assert_eq!(task_keys(&included), vec!["T-2", "T-3"]);
+
+    let excluded = ls_json_tasks(&h, &["--due-before", "2026-08-01"]);
+    assert_eq!(task_keys(&excluded), vec!["T-2"]);
+}
+
+/// The bound is a typed value, not stored text: `ls` has to normalize what
+/// the user typed the same way it normalizes what it read off disk.
+#[test]
+fn a_non_padded_due_before_bound_filters_by_calendar_date() {
+    let h = hand_edited_due_fixture();
+    let tasks = ls_json_tasks(&h, &["--due-before", "2026-9-1"]);
+    assert_eq!(task_keys(&tasks), vec!["T-2", "T-3"]);
+}
+
+#[test]
+fn reading_a_hand_edited_due_leaves_the_file_byte_identical() {
+    let h = hand_edited_due_fixture();
+    let hand_edited = h.vault.path().join("august.md");
+    let before = std::fs::read(&hand_edited).unwrap();
+
+    let tasks = ls_json_tasks(&h, &[]);
+    h.cadet(&["show", "T-3"]).assert().success();
+
+    let august = tasks
+        .iter()
+        .find(|task| task["key"].as_str() == Some("T-3"))
+        .unwrap();
+    assert_eq!(august["due"].as_str(), Some("2026-08-10"));
+    assert_eq!(std::fs::read(&hand_edited).unwrap(), before);
+}
+
+#[test]
+fn canonical_due_files_keep_existing_json_order_and_values() {
+    let h = project_harness();
+    h.cadet(&["add", "december", "--due", "2026-12-01"])
+        .assert()
+        .success();
+    h.cadet(&["add", "january", "--due", "2026-01-05"])
+        .assert()
+        .success();
+    h.cadet(&["add", "august", "--due", "2026-08-10"])
+        .assert()
+        .success();
+
+    let tasks = ls_json_tasks(&h, &[]);
+    assert_eq!(task_keys(&tasks), vec!["T-2", "T-3", "T-1"]);
+    let due: Vec<_> = tasks.iter().map(|task| task["due"].as_str()).collect();
+    assert_eq!(
+        due,
+        vec![Some("2026-01-05"), Some("2026-08-10"), Some("2026-12-01")]
+    );
+}
+
+#[test]
+fn unparseable_hand_edited_due_still_lists() {
+    let h = project_harness();
+    h.cadet(&["add", "bad date", "--due", "2026-08-10"])
+        .assert()
+        .success();
+    let path = rewrite_due_line(&h, "bad-date.md", "2026-08-10", "banana");
+    let before = std::fs::read(&path).unwrap();
+
+    let tasks = ls_json_tasks(&h, &[]);
+
+    assert_eq!(task_keys(&tasks), vec!["T-1"]);
+    assert_eq!(tasks[0]["title"].as_str(), Some("bad date"));
+    assert_eq!(tasks[0]["due"].as_str(), Some("banana"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn first_ls_against_a_pre_normalisation_cache_does_not_rewrite_the_file() {
+    let h = project_harness();
+    h.cadet(&["add", "upgrade cached", "--due", "2026-08-10"])
+        .assert()
+        .success();
+    let task = task_from_show_json(&show_json_task(&h, "T-1"), "2026-8-10");
+    let path = rewrite_due_line(&h, "upgrade-cached.md", "2026-08-10", "2026-8-10");
+    seed_pre_normalisation_cache(&h, "upgrade-cached.md", &task);
+    assert_eq!(
+        cached_due(&h, "T-1").as_deref(),
+        Some("2026-8-10"),
+        "the seed must leave the cache holding the pre-normalisation spelling"
+    );
+
+    let before = std::fs::read(&path).unwrap();
+    let tasks = ls_json_tasks(&h, &[]);
+
+    assert_eq!(task_keys(&tasks), vec!["T-1"]);
+    assert_eq!(tasks[0]["due"].as_str(), Some("2026-08-10"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn add_due_still_rejects_non_padded_dates() {
+    let h = project_harness();
+    h.cadet(&["add", "x", "--due", "2026-8-10"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "expects a date such as 2026-08-10",
+        ));
 }
 
 #[test]

@@ -30,6 +30,16 @@ impl Frontmatter {
         }
     }
 
+    /// The scalar's text as the file spells it, trimmed but not quote-decoded.
+    /// `get` returns the decoded value; this returns what a byte-preserving
+    /// write has to put back.
+    pub fn raw(&self, key: &str) -> Option<&str> {
+        match self.values.get(key)? {
+            Value::Scalar { raw, .. } => Some(raw.as_str()),
+            Value::List(_) | Value::Nested => None,
+        }
+    }
+
     /// Returns `key` as a list of strings: the items of a block list, or
     /// the parsed elements of an inline `[a, b]` / comma-separated
     /// scalar. Empty if the key is absent, an empty scalar, or a nested
@@ -453,6 +463,32 @@ Body text here.\n";
         let fm = parse_frontmatter(&doc).unwrap();
         assert_eq!(fm.get("title"), Some(title));
         assert_eq!(fm.get("owner"), Some("Niels's desk"));
+    }
+
+    #[test]
+    fn raw_scalar_returns_the_header_value_before_quote_decoding() {
+        let fm = parse_frontmatter("---\ndue: 2026-8-10\n---\n").unwrap();
+        assert_eq!(fm.raw("due"), Some("2026-8-10"));
+        assert_eq!(fm.get("due"), Some("2026-8-10"));
+
+        let quoted = parse_frontmatter("---\ndue: \"2026-8-10\"\n---\n").unwrap();
+        assert_eq!(quoted.raw("due"), Some("\"2026-8-10\""));
+        assert_eq!(quoted.get("due"), Some("2026-8-10"));
+
+        let inline = parse_frontmatter("---\ntags: [home, errands]\n---\n").unwrap();
+        assert_eq!(inline.raw("tags"), Some("[home, errands]"));
+        assert_eq!(inline.list("tags"), vec!["home", "errands"]);
+    }
+
+    #[test]
+    fn raw_scalar_returns_none_for_block_values_and_absent_keys() {
+        let fm =
+            parse_frontmatter("---\ntags:\n  - home\n  - errands\nmeta:\n  owner: alice\n---\n")
+                .unwrap();
+
+        assert_eq!(fm.raw("tags"), None);
+        assert_eq!(fm.raw("meta"), None);
+        assert_eq!(fm.raw("due"), None);
     }
 
     #[test]

@@ -530,8 +530,11 @@ impl App {
             let Some(task) = parsed.get(&change.path) else {
                 continue;
             };
-            self.backend
-                .put(task.clone(), Some(change.on_disk.clone()))?;
+            self.backend.put(
+                task.clone(),
+                Some(change.on_disk.clone()),
+                PutOptions::default(),
+            )?;
             self.index
                 .bump_high_water(&self.project, change.to.number)?;
             report.renumbered += 1;
@@ -571,7 +574,8 @@ impl App {
             next += 1;
             task.renumbered_from = Some(task.key.clone());
             task.key = TaskKey::new(prefix.clone(), next);
-            self.backend.put(task.clone(), Some(on_disk))?;
+            self.backend
+                .put(task.clone(), Some(on_disk), PutOptions::default())?;
             self.index.bump_high_water(&self.project, next)?;
             report.renumbered += 1;
         }
@@ -807,9 +811,11 @@ impl App {
                 )?;
                 continue;
             }
-            let written = self
-                .backend
-                .put(task.clone(), Some(change.on_disk.clone()))?;
+            let written = self.backend.put(
+                task.clone(),
+                Some(change.on_disk.clone()),
+                PutOptions::default(),
+            )?;
             self.index
                 .bump_high_water(&self.project, change.to.number)?;
             self.index
@@ -901,7 +907,8 @@ impl App {
         // record.
         if let Some(source) = duplicate_of {
             task.possible_duplicate_of = Some(source.clone());
-            self.backend.put(task.clone(), None)?;
+            self.backend
+                .put(task.clone(), None, PutOptions::default())?;
         }
 
         self.index.bump_high_water(&self.project, next)?;
@@ -1131,8 +1138,12 @@ terminal = ["done"]
 
         let b = foreign_task(1, "B duplicates A");
         let c = foreign_task(2, "C already holds P-2");
-        app.backend.put(b.clone(), None).unwrap();
-        app.backend.put(c.clone(), None).unwrap();
+        app.backend
+            .put(b.clone(), None, PutOptions::default())
+            .unwrap();
+        app.backend
+            .put(c.clone(), None, PutOptions::default())
+            .unwrap();
 
         app.reconcile(2_000).unwrap();
 

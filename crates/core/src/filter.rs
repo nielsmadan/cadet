@@ -77,7 +77,18 @@ impl TaskFilter {
             return false;
         }
         // ISO-8601 dates sort lexicographically in date order, so a string
-        // comparison is a date comparison. Undated tasks match neither bound.
+        // comparison is a date comparison. That holds only while `due` is
+        // canonical `YYYY-MM-DD` on BOTH sides. Three places push it there:
+        // `validate_due` requires every spelling Cadet itself writes to be its
+        // own canonical form, `MarkdownBackend::read_task` normalizes a
+        // hand-written scalar that names a calendar date, and — since
+        // `due_before`/`due_after` are public — `check_date_bound` and
+        // `DueBucket::bounds` canonicalize every bound the CLI accepts.
+        // Canonical is not fixed-width: an expanded year like `-002026-08-10`
+        // is its own canonical form, so `validate_due` lets Cadet write one,
+        // and those sort by ASCII against each other. So does a `due` none of
+        // the three reached, where ASCII order is not date order. Undated
+        // tasks match neither bound.
         if let Some(b) = &self.due_before {
             match m.due {
                 Some(d) if d < b.as_str() => {}

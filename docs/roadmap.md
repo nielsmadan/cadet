@@ -5,7 +5,7 @@ These items are current limitations, not implemented behavior.
 ## Highest priority
 
 - Local-database writes still call a full snapshot refresh and rebuild the complete cache, leaving the stored cursor stale and making writes much slower than reads.
-- Read-time due dates are compared and sorted lexically without normalization, so a hand-written non-padded date can sort incorrectly or disappear from a range filter.
+- Read-time normalization reaches only the Markdown backend's parseable `due` scalars, so local-database rows and an unparseable `due` are still compared and sorted as raw text, declared `Date` fields are compared as raw text for equality alone, and all three stay canonical only while every write goes through Cadet.
 - Duplicate frontmatter keys use the last value and read-time workflow state is not validated against the project configuration.
 - Key allocation increments an unchecked `u32` and can wrap on adversarial imported data.
 
