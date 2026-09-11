@@ -71,21 +71,11 @@ pub fn assert_stale_revision_is_rejected(b: &dyn Backend, mut task: Task) {
 /// on its own merits: a title that ends its own frontmatter line is pathological
 /// whatever stores it.
 ///
-/// `due` is a fourth known divergence, and the reason the assertion below
-/// compares calendar days rather than bytes: `MarkdownBackend::read_task`
-/// canonicalises a parseable date, so a task written with `due: 2026-8-10`
-/// reads back as `2026-08-10` there and as `2026-8-10` from local-db. Both are
-/// conforming — the contract is that the *day* survives — and `task.due` is
-/// deliberately set to a non-canonical spelling here so that a backend which
-/// loses the day, rather than merely re-spelling it, cannot pass.
-///
-/// `due: Some(String::new())` is a fifth, and diverges the other way: the
-/// Markdown backend writes a blank `due:` line and reads it back as `None`,
-/// while local-db returns `Some("")`. Markdown round-tripped it before
-/// read-time normalization; dropping it is deliberate, because an empty
-/// string sorts ahead of every real date and matches every `--due-before`
-/// bound. `validate_due` rejects it, so only a direct `Backend::put` can
-/// reach it, and the assertion below overwrites `due` before it could look.
+/// `due` is a fourth divergence, and why the assertion below compares calendar
+/// days rather than bytes: Markdown canonicalises a parseable date on read,
+/// local-db does not. The fixture is deliberately non-canonical so a backend
+/// that loses the day cannot pass. A blank `due:` is a fifth, reading back as
+/// `None` from Markdown and `Some("")` from local-db.
 ///
 /// The consequence, which the CLI guards hide rather than resolve: a direct
 /// `Backend::put` with a padded title, or an empty tag, still diverges between
@@ -152,27 +142,12 @@ pub fn assert_round_trip(b: &dyn Backend, mut task: Task) {
     );
 }
 
-/// What every plain `put` in `app` assumes: `PutOptions::default()` writes the
-/// task it is handed and changes nothing else about it.
-///
-/// `App::move_tasks`, `App::complete_tasks`, `App::adopt`'s duplicate
-/// breadcrumb and every renumber write in `reconcile` share one shape — read
-/// a task, change one field, write it straight back — and pass the default
-/// options because they are not setting `due`. They therefore depend on two
-/// properties neither call site states: a backend must not read the default as
-/// "no `due` was supplied" and drop the value, and a backend that re-spells
-/// `due` on read must not drift the date a little further on every such write.
-///
-/// The `due` here is deliberately non-canonical. Canonical text survives both
-/// backends untouched, which is precisely the fixture bias that lets a `due`
-/// defect sit unnoticed.
-///
-/// What it does not catch, since the helper compares the day rather than the
-/// bytes: a backend that re-spells the author's line to another spelling of
-/// the same day. `MarkdownBackend` still passes with its whole preserve branch
-/// deleted, and `LocalDbBackend` stores no author text and ignores `options`
-/// entirely. Preservation itself is pinned at the call sites in `app` and in
-/// `backend-markdown`'s own suite.
+/// `PutOptions::default()` writes the task it is handed and changes nothing
+/// else. Every read-modify-write in `app` depends on it: a backend must not
+/// read the default as "no `due` was supplied" and drop the value, nor drift
+/// the date on each such write. The fixture is deliberately non-canonical,
+/// since canonical text survives both backends untouched. Preserving the
+/// author's exact spelling is pinned in `backend-markdown`'s own suite.
 pub fn assert_default_put_carries_the_task_forward(b: &dyn Backend, mut task: Task) {
     task.due = Some("2026-8-10".to_string());
     b.put(task.clone(), None, PutOptions::default()).unwrap();
@@ -341,10 +316,9 @@ pub fn assert_deltas_reconstruct_the_snapshot(b: &dyn Backend, seed: Task, serve
     }
 }
 
-/// Whether two `due` values name the same calendar day. A backend may hand a
-/// date back in its own spelling — `MarkdownBackend` canonicalises on read —
-/// so raw string equality would over-specify the contract. A value that does
-/// not parse names no day at all, and has to come back byte for byte.
+/// Whether two `due` values name the same calendar day. A backend may return
+/// its own spelling, so string equality would over-specify the contract. A
+/// value that does not parse names no day and must come back byte for byte.
 fn same_day(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
         (None, None) => true,

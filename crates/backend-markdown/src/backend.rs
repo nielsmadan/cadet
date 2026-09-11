@@ -97,18 +97,10 @@ fn coerce_field(ty: &FieldType, raw: &str) -> FieldValue {
     }
 }
 
-/// The `due` text `read_task` can actually read off `fm`, and `None` when
-/// there is no date there to read: an absent key, a blank `due:`, or a block
-/// list or nested map, which `Frontmatter::get` never returns a scalar for.
-///
-/// The write path needs the same answer the read path reached, so both go
-/// through here: a `due` this returns `None` for never became `task.due`, and
-/// so a write carrying `due` forward has nothing to say about those bytes.
-///
-/// A blank `due:` is no due at all rather than `Some("")`: an empty string
-/// sorts ahead of every real date under `ORDER BY due IS NULL, due` and
-/// matches every `--due-before` bound, which is the lexical-comparison defect
-/// canonicalisation exists to prevent.
+/// The `due` text `read_task` can read off `fm`, and `None` when there is no
+/// scalar date there. Both paths go through here so a write carrying `due`
+/// forward agrees with what the read produced. A blank `due:` is `None`, not
+/// `Some("")`, which would sort ahead of every real date.
 fn readable_due(fm: &Frontmatter) -> Option<&str> {
     fm.get("due").filter(|decoded| !decoded.trim().is_empty())
 }
@@ -321,17 +313,10 @@ impl Backend for MarkdownBackend {
         let base = std::fs::read_to_string(&path).unwrap_or_default();
         let fm = parse_frontmatter(&base);
         // The outer `Option` is whether `due` is edited at all; the inner one
-        // is `splice`'s "write this" / "remove the key".
-        //
-        // A `due` key on disk that `readable_due` returns `None` for — a block
-        // list, a nested map, a blank `due:` — never became `task.due`, so a
-        // write that is only carrying `due` forward is indistinguishable here
-        // from one clearing it, exactly as for a declared custom field whose
-        // on-disk shape does not match its type (see the removal loop below).
-        // Emitting `("due", None)` would make `splice` delete the header line
-        // *and every indented continuation line under it*, so `cadet done` on
-        // a hand-written `due:` block list would erase it. Omit the entry and
-        // those bytes are never touched.
+        // is `splice`'s "write this" / "remove the key". Emitting `("due",
+        // None)` makes `splice` delete the header line and every indented
+        // continuation under it, so omit the entry rather than clear a `due`
+        // that only failed to parse.
         let due_edit = if options.normalize_due_spelling {
             Some(task.due.clone())
         } else {

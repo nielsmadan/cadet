@@ -34,22 +34,9 @@ pub struct TaskChanges {
     pub fields: BTreeMap<String, Option<FieldValue>>,
 }
 
-/// `due` is compared as a plain string by `TaskFilter`, which is
-/// calendar-correct only when the format is fixed-width — a task written with
-/// `due: 2026-8-10` sorts and filters wrong wherever nothing re-spells it on
-/// read. `add_with` and `update` are the only two places Cadet ever chooses a
-/// new `due` — every other write carries the stored one forward — so this is
-/// the one place that has to parse it as a real calendar date.
-/// `MarkdownBackend::read_task` normalizing a parseable `due` is a
-/// Markdown-only second line of defence for what a hand edit puts in a file;
-/// `LocalDbBackend` does no such thing, and this check is the only reason its
-/// rows stay canonical.
-///
-/// Exact equality with `canonical_due_date` is required, so widening that
-/// parser still rejects non-canonical writes. What that guarantees is only
-/// that a stored `due` is its own canonical form, not that it is fixed-width:
-/// an expanded year like `-002026-08-10` is its own canonical form, so this
-/// gate lets Cadet write one, and those sort by ASCII against each other.
+/// `TaskFilter` compares `due` as a plain string, so every `due` Cadet writes
+/// must be its own canonical form. This is the only gate on that: `add_with`
+/// and `update` are the only places Cadet chooses a new `due`.
 fn validate_due(due: &Option<String>) -> Result<(), CoreError> {
     if let Some(d) = due
         && !matches!(canonical_due_date(d), Ok(canonical) if canonical == *d)
@@ -191,12 +178,8 @@ impl App {
         };
         validate_due(&task.due)?;
         validate_task(&task, &cfg)?;
-        // Every field of a task this call minted is the caller's statement,
-        // `due` included, so its spelling is authoritative. The slug-collision
-        // fallback can land a new task on a pre-existing `.md` file, and
-        // preserving there would let that file's `due` bytes win: one this
-        // task's date matches imposes its own spelling, and one the read path
-        // cannot read suppresses the new `due` entirely.
+        // The slug-collision fallback can land a new task on an existing file,
+        // where preserving would let that file's `due` bytes win.
         self.backend.put(
             task.clone(),
             None,

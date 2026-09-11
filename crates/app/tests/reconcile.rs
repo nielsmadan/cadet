@@ -2190,9 +2190,9 @@ fn add_writes_its_own_due_onto_a_colliding_file() {
     );
 }
 
-/// `App::move_tasks` passes `PutOptions::default()` because it is not setting
-/// `due`. Nothing else pins that: the conformance helper proves the backend
-/// honours the default, not that this caller still asks for it.
+/// Pins that `App::move_tasks` still passes the default options. The
+/// conformance helper proves the backend honours them, not that this caller
+/// asks for them.
 #[test]
 fn a_bulk_state_move_leaves_a_handwritten_due_spelling_alone() {
     let f = fixture();
@@ -2253,12 +2253,9 @@ fn a_renumber_leaves_a_handwritten_due_spelling_alone() {
     );
 }
 
-/// The renumber writes in `apply_delta` pass `PutOptions::default()` for the
-/// same reason again, and nothing could reach them: `reconcile` only takes the
-/// delta arm for a backend whose `scan` serves one, and the workspace's only
-/// such backend is `LocalDbBackend`, which stores no author-written text and
-/// ignores `options` entirely. Through it the option is invisible whatever
-/// `reconcile` asks for.
+/// The `apply_delta` renumber writes pass the default options too. No backend
+/// in the workspace can observe it: the delta arm is only taken for
+/// `LocalDbBackend`, which stores no author text and ignores `options`.
 ///
 /// So this stands in for a Delta-serving backend that does have author text to
 /// lose, with the two halves `MarkdownBackend` has and `LocalDbBackend` does

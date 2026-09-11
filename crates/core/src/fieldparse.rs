@@ -82,16 +82,8 @@ pub fn parse_field_value(def: &FieldDef, raw: &str) -> Result<FieldValue, CoreEr
 /// value keeps the text the user typed (`FieldValue::Date` wraps a `String`),
 /// so this rejects obvious nonsense without claiming to be a calendar.
 ///
-/// Cadet reaches it only through `parse_field_value`, so it gates declared
-/// custom fields of type `Date`/`DateTime` and nothing else. `due` answers to
-/// `validate_due`, which demands exact equality with `canonical_due_date` — a
-/// separate and narrower rule, so widening this shape check cannot widen what
-/// Cadet accepts for `due`.
-///
-/// Nothing normalizes a declared `Date` field on read the way Markdown reads
-/// normalize `due`: the file's own text reaches `FieldValue::Date` unchecked,
-/// so a spelling this gate would have rejected still arrives from a hand edit,
-/// and `TaskFilter` then compares it as raw text.
+/// Reached only through `parse_field_value`, so it gates declared `Date` and
+/// `DateTime` fields and nothing else. `due` answers to `validate_due`.
 pub fn is_date_like(s: &str) -> bool {
     let parts: Vec<&str> = s.splitn(2, ['T', ' ']).collect();
     if parts.len() == 2 && parts[1].is_empty() {

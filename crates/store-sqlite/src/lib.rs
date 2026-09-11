@@ -570,12 +570,7 @@ impl SqliteIndex {
         all: bool,
         terminal: &[String],
     ) -> Result<Vec<TaskSummary>, IndexError> {
-        // This text sort is a date sort only while `due` is canonical
-        // `YYYY-MM-DD`. Nothing normalizes these rows on read: they are
-        // canonical only because `validate_due` gates the `App` writes that set
-        // `due` and `MarkdownBackend::read_task` re-spells what a hand edit put
-        // in a file. A `due` neither reached sorts by ASCII, the gap
-        // `docs/roadmap.md` records.
+        // Sorting `due` as text is a date sort only while it is canonical.
         let mut st = self.conn.prepare(
             "SELECT uid, project, key_num, key_prefix, title, state, due, priority
              FROM tasks WHERE project = ?1
