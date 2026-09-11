@@ -1,7 +1,11 @@
 # Cadet
-Cadet is a Rust workspace containing the `cadet` CLI and its core, backend, storage, and app crates.
+
+Tasks that live in your files. Cadet is a Rust workspace containing the `cadet` CLI and its
+core, backend, storage, and app crates. The Markdown backend reads and writes hand-editable
+task files; the local-database backend stores tasks only Cadet writes.
 
 ## Commands
+
 | Command | Description |
 |---------|-------------|
 | `just setup` | Prepare dependencies and hooks, then run doctor. |
@@ -9,5 +13,53 @@ Cadet is a Rust workspace containing the `cadet` CLI and its core, backend, stor
 | `just run <args>` | Run the `cadet` CLI without installing it. |
 | `just check` | Run the CI test, clippy, and formatting checks. |
 
+`just check` is the gate: tests, clippy with `-D warnings`, and `cargo fmt --check`. Run
+it before calling any change done. `just test`, `just lint`, and `just format` run the parts.
+`just run ls --all` exercises the dev build without installing.
+
 ## Gotchas
+
 - Cadet resolves its registry home in order: `$CADET_HOME`, `$XDG_CONFIG_HOME/cadet`, then `~/.config/cadet`.
+
+## Comments
+
+Default to zero comments. Names and signatures are the documentation.
+
+Never write `///` doc blocks, multi-paragraph docstrings, or multi-line comment blocks. Do
+not narrate what a change does, restate what the code already says, or explain why some
+alternative was rejected. That belongs in the commit message.
+
+Reserve a single terse `//` line for what a careful reader would otherwise get wrong: a
+workaround for a specific bug, a surprising invariant, an ordering that has to hold. Never
+comment on what is not there.
+
+This governs new code. Leave existing comments alone unless asked to change them.
+
+## Commits
+
+Three types, no scopes: `feat` when a user notices something new, `fix` when something was
+broken, `chore` for everything else. Write `feat: add the json flag`, never `feat(cli):`.
+
+Subject only. Add a body only when asked, and then say what was done, in at most four
+sentences.
+
+## Tests
+
+Assert what the code does, not what it does not do. An assertion that some string is
+absent passes for every wrong implementation that also happens not to print it. A negative
+assertion earns its place only when the absence is the behaviour under test and names the
+specific thing that would otherwise have happened.
+
+`crates/core/src/conformance.rs` holds the suite both backends must satisfy. Behaviour that
+every backend shares belongs there rather than duplicated per backend.
+
+## The Markdown file contract
+
+Reading a task file never changes its bytes, and a write that does not set a field keeps
+the author's own text for that field. `docs/backends/markdown.md` states the contract in
+full; keep it true and keep it current when you change the backend.
+
+## Docs
+
+`docs/roadmap.md` records current limitations, not planned work. When you find a real gap
+you are not fixing, add it there in the style of its neighbours.
