@@ -155,7 +155,7 @@ impl App {
 
     pub fn add_with(&self, draft: TaskDraft) -> Result<Task, AppError> {
         let cfg = self.backend.load_project()?;
-        let next = self.index.high_water(&self.project)? + 1;
+        let next = self.mint_next(self.index.high_water(&self.project)?)?;
         let now = Self::now();
         let task = Task {
             uid: TaskUid::generate(),

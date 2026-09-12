@@ -17,12 +17,21 @@ pub struct Resolution {
     pub renumbered_from: Option<TaskKey>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("no key number above {floor} is available")]
+pub struct KeyNumbersExhausted {
+    pub floor: u32,
+}
+
 /// Order-independent resolution of duplicate keys across a complete scan.
 /// `high_water` is the highest key number ever allocated for this project.
 /// The counter's floor is the greater of `high_water` and the maximum key
 /// number present in `candidates`, so renumbering can never collide with a
 /// key already visible in this batch. Spec §5.
-pub fn resolve_collisions(candidates: Vec<Candidate>, high_water: u32) -> Vec<Resolution> {
+pub fn resolve_collisions(
+    candidates: Vec<Candidate>,
+    high_water: u32,
+) -> Result<Vec<Resolution>, KeyNumbersExhausted> {
     let observed_max = candidates
         .iter()
         .map(|c| c.task.key.number)
@@ -62,7 +71,9 @@ pub fn resolve_collisions(candidates: Vec<Candidate>, high_water: u32) -> Vec<Re
             });
         }
         for loser in it {
-            next += 1;
+            next = next
+                .checked_add(1)
+                .ok_or(KeyNumbersExhausted { floor: next })?;
             out.push(Resolution {
                 path: loser.path,
                 new_key: Some(TaskKey::new(key.prefix.clone(), next)),
@@ -70,7 +81,7 @@ pub fn resolve_collisions(candidates: Vec<Candidate>, high_water: u32) -> Vec<Re
             });
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -102,7 +113,8 @@ mod tests {
 
     #[test]
     fn no_collision_leaves_keys_untouched() {
-        let out = resolve_collisions(vec![cand(1, 10, "a.md", "x"), cand(2, 20, "b.md", "y")], 2);
+        let out = resolve_collisions(vec![cand(1, 10, "a.md", "x"), cand(2, 20, "b.md", "y")], 2)
+            .unwrap();
         assert!(out.iter().all(|r| r.new_key.is_none()));
     }
 
@@ -111,7 +123,8 @@ mod tests {
         let out = resolve_collisions(
             vec![cand(4, 200, "b.md", "y"), cand(4, 100, "a.md", "x")],
             4,
-        );
+        )
+        .unwrap();
         let keeper = out.iter().find(|r| r.path == "a.md").unwrap();
         let loser = out.iter().find(|r| r.path == "b.md").unwrap();
         assert!(keeper.new_key.is_none());
@@ -124,8 +137,8 @@ mod tests {
         let a = cand(4, 100, "a.md", "x");
         let b = cand(4, 200, "b.md", "y");
         let c = cand(4, 300, "c.md", "z");
-        let fwd = resolve_collisions(vec![a.clone(), b.clone(), c.clone()], 4);
-        let rev = resolve_collisions(vec![c, b, a], 4);
+        let fwd = resolve_collisions(vec![a.clone(), b.clone(), c.clone()], 4).unwrap();
+        let rev = resolve_collisions(vec![c, b, a], 4).unwrap();
         let norm = |mut v: Vec<Resolution>| {
             v.sort_by(|x, y| x.path.cmp(&y.path));
             v.into_iter()
@@ -147,7 +160,7 @@ mod tests {
         z.task.uid = uid.clone();
         let mut a = cand(4, 100, "a.md", "same");
         a.task.uid = uid;
-        let out = resolve_collisions(vec![z, a], 4);
+        let out = resolve_collisions(vec![z, a], 4).unwrap();
         let keeper = out.iter().find(|r| r.new_key.is_none()).unwrap();
         assert_eq!(keeper.path, "a.md");
     }
@@ -157,9 +170,31 @@ mod tests {
         let out = resolve_collisions(
             vec![cand(4, 100, "a.md", "x"), cand(4, 200, "b.md", "y")],
             40,
-        );
+        )
+        .unwrap();
         let loser = out.iter().find(|r| r.path == "b.md").unwrap();
         assert_eq!(loser.new_key, Some(TaskKey::new("P", 41)));
+    }
+
+    #[test]
+    fn renumbering_fails_when_the_floor_is_the_largest_key_number() {
+        let err = resolve_collisions(
+            vec![cand(4, 100, "a.md", "x"), cand(4, 200, "b.md", "y")],
+            u32::MAX,
+        )
+        .unwrap_err();
+        assert_eq!(err.floor, u32::MAX);
+    }
+
+    #[test]
+    fn renumbering_one_below_the_largest_key_number_succeeds() {
+        let out = resolve_collisions(
+            vec![cand(4, 100, "a.md", "x"), cand(4, 200, "b.md", "y")],
+            u32::MAX - 1,
+        )
+        .unwrap();
+        let loser = out.iter().find(|r| r.path == "b.md").unwrap();
+        assert_eq!(loser.new_key, Some(TaskKey::new("P", u32::MAX)));
     }
 
     #[test]
@@ -180,13 +215,15 @@ mod tests {
         let order1 = resolve_collisions(
             vec![a.clone(), b.clone(), c.clone(), d.clone(), e.clone()],
             4,
-        );
+        )
+        .unwrap();
         let order2 = resolve_collisions(
             vec![e.clone(), d.clone(), c.clone(), b.clone(), a.clone()],
             4,
-        );
+        )
+        .unwrap();
         // Interleaved: alternates between the two groups.
-        let order3 = resolve_collisions(vec![d, a, e, b, c], 4);
+        let order3 = resolve_collisions(vec![d, a, e, b, c], 4).unwrap();
 
         let n1 = norm(order1);
         assert_eq!(n1, norm(order2));
@@ -202,7 +239,8 @@ mod tests {
                 cand(4, 200, "b.md", "y"),
             ],
             4,
-        );
+        )
+        .unwrap();
         let b = out.iter().find(|r| r.path == "b.md").unwrap();
         let c = out.iter().find(|r| r.path == "c.md").unwrap();
         assert_eq!(b.new_key, Some(TaskKey::new("P", 5)));
@@ -211,10 +249,10 @@ mod tests {
 
     #[test]
     fn empty_input_and_single_candidate_are_no_ops() {
-        let out = resolve_collisions(vec![], 5);
+        let out = resolve_collisions(vec![], 5).unwrap();
         assert!(out.is_empty());
 
-        let out = resolve_collisions(vec![cand(1, 10, "a.md", "x")], 5);
+        let out = resolve_collisions(vec![cand(1, 10, "a.md", "x")], 5).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].new_key, None);
     }
@@ -228,7 +266,8 @@ mod tests {
                 cand(5, 50, "live.md", "w"),
             ],
             4,
-        );
+        )
+        .unwrap();
         let loser = out.iter().find(|r| r.path == "b.md").unwrap();
         assert_ne!(loser.new_key, Some(TaskKey::new("P", 5)));
         let live = out.iter().find(|r| r.path == "live.md").unwrap();

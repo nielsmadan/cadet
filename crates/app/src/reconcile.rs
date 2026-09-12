@@ -94,6 +94,10 @@ pub enum AppError {
     Core(#[from] CoreError),
     #[error(transparent)]
     Git(#[from] crate::git::GitError),
+    #[error(
+        "project `{project}` has no task key numbers left: the next key would have to be above {exhausted}, the largest a key number can be"
+    )]
+    KeySpaceExhausted { project: String, exhausted: u32 },
     #[error("no task with key {0}")]
     NoSuchKey(String),
 }
@@ -131,6 +135,14 @@ impl App {
     pub fn clear_index(&self) -> Result<(), AppError> {
         self.index.clear(&self.project)?;
         Ok(())
+    }
+
+    pub(crate) fn mint_next(&self, from: u32) -> Result<u32, AppError> {
+        from.checked_add(1)
+            .ok_or_else(|| AppError::KeySpaceExhausted {
+                project: self.project.clone(),
+                exhausted: from,
+            })
     }
 
     /// Standing renumber state, for `cadet doctor`.
@@ -310,12 +322,6 @@ impl App {
                 }
                 Outcome::Adopt { path } => {
                     report.adopted += 1;
-                    // Clear the pending-adoption record for this path. Paths, unlike
-                    // uids, are reused — delete a file and create another at the same
-                    // name and a stale `since_ms` would let the newcomer adopt with no
-                    // grace period at all. Same bug class as `clear_pending_deletion`,
-                    // on the adoption side.
-                    self.index.clear_pending(&self.project, path)?;
                     match observed_by_path(path).and_then(|o| o.uid.clone()) {
                         // The observed file already carries a valid uid — the index
                         // just doesn't recognise it (e.g. right after `clear_index`).
@@ -335,6 +341,13 @@ impl App {
                         }
                         None => self.adopt(path, now_ms, &mut entries, &mut parsed, None)?,
                     }
+                    // The pending row must survive any failed adoption attempt.
+                    // Clear the pending-adoption record for this path. Paths, unlike
+                    // uids, are reused — delete a file and create another at the same
+                    // name and a stale `since_ms` would let the newcomer adopt with no
+                    // grace period at all. Same bug class as `clear_pending_deletion`,
+                    // on the adoption side.
+                    self.index.clear_pending(&self.project, path)?;
                 }
                 Outcome::Update { uid, path } => {
                     report.updated += 1;
@@ -386,17 +399,18 @@ impl App {
                 }
                 Outcome::Copy { source, path } => {
                     report.copies += 1;
-                    // Same reason `Adopt` clears it: this path's pending
-                    // record has served its purpose, and paths are reused. A
-                    // stale row would grant whatever file appears here next
-                    // an adoption with no grace period at all.
-                    self.index.clear_pending(&self.project, path)?;
                     // A file that silently lost its identity must say so.
                     // This is the only path that hands a file a uid it did
                     // not have before, and it is not the renumber path, so
                     // `renumbered_from` never gets written here — without
                     // this the copy carries no breadcrumb at all.
                     self.adopt(path, now_ms, &mut entries, &mut parsed, Some(source))?;
+                    // The pending row must survive any failed adoption attempt.
+                    // Same reason `Adopt` clears it: this path's pending
+                    // record has served its purpose, and paths are reused. A
+                    // stale row would grant whatever file appears here next
+                    // an adoption with no grace period at all.
+                    self.index.clear_pending(&self.project, path)?;
                 }
                 Outcome::PendingDeletion { uid } => {
                     report.pending_deletion += 1;
@@ -571,7 +585,7 @@ impl App {
                 continue;
             }
             let on_disk = revision(task);
-            next += 1;
+            next = self.mint_next(next)?;
             task.renumbered_from = Some(task.key.clone());
             task.key = TaskKey::new(prefix.clone(), next);
             self.backend
@@ -731,7 +745,12 @@ impl App {
         // duplicate it was never taught to resolve.
         let high_water = self.index.high_water(&self.project)?;
         let mut out = DuplicateResolution::default();
-        for r in resolve_collisions(collision_candidates(parsed), high_water) {
+        for r in resolve_collisions(collision_candidates(parsed), high_water).map_err(|e| {
+            AppError::KeySpaceExhausted {
+                project: self.project.clone(),
+                exhausted: e.floor,
+            }
+        })? {
             let (Some(new_key), Some(from)) = (r.new_key, r.renumbered_from) else {
                 out.settled.push(r.path);
                 continue;
@@ -892,7 +911,7 @@ impl App {
         duplicate_of: Option<&TaskUid>,
     ) -> Result<(), AppError> {
         let cfg = self.backend.load_project()?;
-        let next = self.index.high_water(&self.project)? + 1;
+        let next = self.mint_next(self.index.high_water(&self.project)?)?;
         let uid = TaskUid::generate();
         let key = TaskKey::new(cfg.prefix.clone(), next);
         let now = jiff::Timestamp::from_millisecond(now_ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH);

@@ -50,6 +50,55 @@ fn rewrite_due_line(f: &Fixture, filename: &str, due_line: &str) {
     std::fs::write(&path, edited).unwrap();
 }
 
+fn task_file(uid: &str, key_number: u32, title: &str, created: &str) -> String {
+    format!(
+        "---\nuid: {uid}\nkey: P-{key_number}\ntitle: {title}\nstate: todo\ncreated: {created}\nupdated: {created}\n---\n"
+    )
+}
+
+fn plant_task_file(
+    f: &Fixture,
+    filename: &str,
+    uid: &str,
+    key_number: u32,
+    title: &str,
+    created: &str,
+) {
+    std::fs::write(
+        f.vault_path.join(filename),
+        task_file(uid, key_number, title, created),
+    )
+    .unwrap();
+}
+
+fn markdown_file_count(f: &Fixture) -> usize {
+    std::fs::read_dir(&f.vault_path)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                == Some("md")
+        })
+        .count()
+}
+
+fn assert_key_space_exhausted(err: &AppError, exhausted: u32) {
+    match err {
+        AppError::KeySpaceExhausted {
+            project,
+            exhausted: actual,
+        } => {
+            assert_eq!(project.as_str(), "p");
+            assert_eq!(*actual, exhausted);
+        }
+        other => panic!("expected KeySpaceExhausted, got {other:?}"),
+    }
+}
+
 fn fixture() -> Fixture {
     let vault = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
@@ -208,6 +257,49 @@ fn a_mint_after_adopting_foreign_files_does_not_reuse_a_key() {
     assert_eq!(fresh.key.to_string(), "P-3");
 }
 
+#[test]
+fn add_fails_when_task_key_numbers_are_exhausted() {
+    let f = fixture();
+    plant_task_file(
+        &f,
+        "max.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F50",
+        u32::MAX,
+        "max",
+        "2026-01-01T00:00:00Z",
+    );
+    f.app.reconcile(0).unwrap();
+
+    let err = f.app.add("mine").unwrap_err();
+    assert_key_space_exhausted(&err, u32::MAX);
+    assert_eq!(
+        err.to_string(),
+        "project `p` has no task key numbers left: the next key would have to be above \
+         4294967295, the largest a key number can be"
+    );
+    assert_eq!(markdown_file_count(&f), 1);
+    let tasks = f.app.list(true).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].key.to_string(), "P-4294967295");
+}
+
+#[test]
+fn add_one_below_the_largest_task_key_number_succeeds() {
+    let f = fixture();
+    plant_task_file(
+        &f,
+        "almost.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F51",
+        u32::MAX - 1,
+        "almost",
+        "2026-01-01T00:00:00Z",
+    );
+    f.app.reconcile(0).unwrap();
+
+    let added = f.app.add("mine").unwrap();
+    assert_eq!(added.key, cadet_core::TaskKey::new("P", u32::MAX));
+}
+
 /// Two devices that have not synced can both allocate P-1. Both tasks are
 /// legitimate: the later one is renumbered and records `renumbered_from`
 /// (spec §5), and until then neither is unreachable.
@@ -283,6 +375,30 @@ fn two_tasks_claiming_one_key_are_renumbered() {
 }
 
 #[test]
+fn duplicate_tasks_fail_when_collision_resolution_exhausts_key_numbers() {
+    let f = fixture();
+    plant_task_file(
+        &f,
+        "mine.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F52",
+        u32::MAX,
+        "mine",
+        "2026-01-01T00:00:00Z",
+    );
+    plant_task_file(
+        &f,
+        "theirs.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F53",
+        u32::MAX,
+        "theirs",
+        "2026-01-02T00:00:00Z",
+    );
+
+    let err = f.app.reconcile(0).unwrap_err();
+    assert_key_space_exhausted(&err, u32::MAX);
+}
+
+#[test]
 fn list_returns_non_terminal_tasks() {
     let f = fixture();
     let a = f.app.add("open one").unwrap();
@@ -323,6 +439,32 @@ fn a_hand_written_note_is_adopted_after_the_grace_period() {
     assert!(raw.contains("uid: "), "adoption must write uid back");
     assert!(raw.contains("key: P-"), "adoption must write key back");
     assert!(raw.contains("Hand made"), "the original title must survive");
+}
+
+#[test]
+fn hand_written_note_adoption_fails_when_task_key_numbers_are_exhausted() {
+    let f = fixture();
+    plant_task_file(
+        &f,
+        "max.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F54",
+        u32::MAX,
+        "max",
+        "2026-01-01T00:00:00Z",
+    );
+    let note = "---\nstate: todo\ntitle: Hand made\n---\nx\n";
+    std::fs::write(f.vault_path.join("note.md"), note).unwrap();
+
+    f.app.reconcile(0).unwrap();
+    let err = f.app.reconcile(60_001).unwrap_err();
+    assert_key_space_exhausted(&err, u32::MAX);
+    assert_eq!(
+        std::fs::read_to_string(f.vault_path.join("note.md")).unwrap(),
+        note
+    );
+
+    let err = f.app.reconcile(60_002).unwrap_err();
+    assert_key_space_exhausted(&err, u32::MAX);
 }
 
 #[test]
@@ -836,6 +978,42 @@ fn a_path_reused_after_a_copy_does_not_inherit_instant_adoption() {
         "a stale pending row must not grant instant adoption at a reused path"
     );
     assert_eq!(r.pending_adoption, 1);
+}
+
+#[test]
+fn a_path_reused_after_adopting_an_existing_uid_does_not_inherit_instant_adoption() {
+    let f = fixture();
+    let note = "---\nstate: todo\ntitle: Hand made\n---\nx\n";
+    let note_path = f.vault_path.join("note.md");
+    std::fs::write(&note_path, note).unwrap();
+    assert_eq!(f.app.reconcile(0).unwrap().pending_adoption, 1);
+
+    plant_task_file(
+        &f,
+        "note.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F42",
+        7,
+        "Identified",
+        "2026-01-01T00:00:00Z",
+    );
+    assert_eq!(f.app.reconcile(1_000).unwrap().adopted, 1);
+    assert!(
+        std::fs::read_to_string(&note_path)
+            .unwrap()
+            .contains("uid: 01ARZ3NDEKTSV4RRFFQ69G5F42"),
+        "the uid the file arrived with is the identity that gets registered"
+    );
+
+    // Byte-identical to the first note on purpose: a pending row only grants
+    // instant adoption while the revision it recorded still matches.
+    std::fs::write(&note_path, note).unwrap();
+    assert_eq!(
+        f.app.reconcile(100_000).unwrap().pending_adoption,
+        1,
+        "the successor at this path starts its own grace period"
+    );
+    assert_eq!(f.app.reconcile(159_000).unwrap().pending_adoption, 1);
+    assert_eq!(f.app.reconcile(160_001).unwrap().adopted, 1);
 }
 
 /// A backend that reports every scan as incomplete, wrapping a real
@@ -1395,6 +1573,37 @@ fn a_copy_given_a_fresh_identity_records_what_it_was_copied_from() {
         kept.contains(&format!("uid: {shared}")),
         "the original must keep the uid:\n{kept}"
     );
+}
+
+#[test]
+fn duplicate_breadcrumb_adoption_fails_when_task_key_numbers_are_exhausted() {
+    let f = fixture();
+    let shared = "01ARZ3NDEKTSV4RRFFQ69G5F55";
+    let twin = format!(
+        "---\nuid: {shared}\nkey: P-1\ntitle: twin\nstate: todo\ncreated: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\ndue: 2026-8-10\n---\n"
+    );
+    for name in ["a.md", "b.md"] {
+        std::fs::write(f.vault_path.join(name), &twin).unwrap();
+    }
+    plant_task_file(
+        &f,
+        "max.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F56",
+        u32::MAX,
+        "max",
+        "2026-01-02T00:00:00Z",
+    );
+
+    f.app.reconcile(0).unwrap();
+    let err = f.app.reconcile(60_001).unwrap_err();
+    assert_key_space_exhausted(&err, u32::MAX);
+    assert_eq!(
+        std::fs::read_to_string(f.vault_path.join("b.md")).unwrap(),
+        twin
+    );
+
+    let err = f.app.reconcile(60_002).unwrap_err();
+    assert_key_space_exhausted(&err, u32::MAX);
 }
 
 /// D8: `path_for` aborted on `Permission denied` and on `Malformed` where
@@ -2368,6 +2577,16 @@ impl cadet_core::Backend for DeltaBackendPreservingDueSpelling {
     }
 }
 
+fn delta_key_fixture(dir: &tempfile::TempDir, mark: u32) -> (App, LocalDbBackend) {
+    std::fs::write(dir.path().join("p.toml"), CFG).unwrap();
+    let db_path = dir.path().join("p.db");
+    let backend = LocalDbBackend::open(&db_path).unwrap();
+    let index = SqliteIndex::open_in_memory().unwrap();
+    index.bump_high_water("p", mark).unwrap();
+    let app = App::new(Box::new(backend), index, None, "p".into());
+    (app, LocalDbBackend::open(&db_path).unwrap())
+}
+
 /// An `App` over `DeltaBackendPreservingDueSpelling`, plus a plain handle onto
 /// the same database. Assertions read through the plain handle: what is at
 /// stake is the stored text, and the wrapper's own `get` canonicalizes it away.
@@ -2493,5 +2712,44 @@ fn a_delta_renumbering_one_arrival_leaves_its_due_spelling_alone() {
         stored_due(&raw, &collider.uid).as_deref(),
         Some("2026-8-10"),
         "the collider must keep the spelling it arrived with"
+    );
+}
+
+#[test]
+fn a_delta_renumbering_one_arrival_fails_when_task_key_numbers_are_exhausted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_key_fixture(&dir, u32::MAX - 1);
+    let resident = app.add("resident").unwrap();
+    assert_eq!(resident.key, cadet_core::TaskKey::new("P", u32::MAX));
+    app.reconcile(1_000).unwrap();
+
+    let collider = arriving_task(&resident.key, "collider", 1);
+    cadet_core::Backend::put(
+        &raw,
+        collider.clone(),
+        None,
+        cadet_core::PutOptions::default(),
+    )
+    .unwrap();
+
+    let err = app.reconcile(2_000).unwrap_err();
+    assert_key_space_exhausted(&err, u32::MAX);
+    assert_eq!(
+        stored_key(&raw, &collider.uid),
+        cadet_core::TaskKey::new("P", u32::MAX)
+    );
+    assert_eq!(
+        stored_key(&raw, &resident.uid),
+        cadet_core::TaskKey::new("P", u32::MAX)
+    );
+    let tasks = match cadet_core::Backend::scan(&raw, None).unwrap() {
+        cadet_core::ChangeSet::Snapshot { tasks, .. } => tasks,
+        _ => panic!("expected a snapshot"),
+    };
+    assert_eq!(tasks.len(), 2);
+    assert!(
+        tasks
+            .values()
+            .all(|task| task.key == cadet_core::TaskKey::new("P", u32::MAX))
     );
 }
