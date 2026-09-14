@@ -243,6 +243,10 @@ fn ls_json_keeps_reconcile_warnings_on_stderr() {
     assert!(stderr.contains("ready to adopt"), "stderr was: {stderr:?}");
 }
 
+fn plant_task_file(e: &Env, filename: &str, uid: &str, title: &str, created: &str) {
+    plant_task_file_in_state(e, filename, uid, title, created, "todo");
+}
+
 fn plant_task_file_in_state(
     e: &Env,
     filename: &str,
@@ -297,6 +301,10 @@ const KEY_EXHAUSTED: &str = "moving 1 duplicate(s) off PERS-4294967295 needs mor
 const KEY_EXHAUSTED_THEIRS: &str = "moving 1 duplicate(s) off PERS-4294967295 needs more task \
                          key numbers than the 0 left above 4294967295 — `theirs` keeps the \
                          duplicate key until that is resolved";
+
+const KEY_EXHAUSTED_ESCAPED_TITLE: &str = "moving 1 duplicate(s) off PERS-4294967295 needs more \
+                         task key numbers than the 0 left above 4294967295 — `mi\\u{000D}ne` \
+                         keeps the duplicate key until that is resolved";
 
 const THEIRS_HIDDEN: &str = "2 tasks claim key PERS-4294967295 — `theirs` is hidden from the \
                          list until that is resolved";
@@ -426,6 +434,26 @@ fn rm_at_the_key_ceiling_prints_each_warning_exactly_once() {
             "{warning:?} in stderr: {stderr:?}"
         );
     }
+}
+
+#[test]
+fn a_control_character_in_a_held_title_is_escaped_without_disturbing_its_siblings() {
+    let e = env_at_the_key_ceiling();
+    plant_task_file(
+        &e,
+        "mine.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F52",
+        "\"mi\\rne\"",
+        "2026-01-01T00:00:00Z",
+    );
+
+    cadet(&e.home)
+        .arg("ls")
+        .assert()
+        .success()
+        .stderr(predicates::str::contains(KEY_EXHAUSTED_ESCAPED_TITLE))
+        .stderr(predicates::str::contains(KEY_EXHAUSTED_THEIRS))
+        .stderr(predicates::str::contains(THEIRS_HIDDEN));
 }
 
 #[test]
@@ -4509,6 +4537,74 @@ fn edit_on_a_local_db_project_refuses_without_launching_an_editor() {
         !scratch.path().join("ran").exists(),
         "an unsupported backend must not launch an editor"
     );
+}
+
+fn body_of(e: &Env, key: &str, body: &str) {
+    let f = std::fs::read_dir(&e.vault)
+        .unwrap()
+        .filter_map(|d| {
+            let p = d.unwrap().path();
+            let s = std::fs::read_to_string(&p).ok()?;
+            s.contains(&format!("key: {key}")).then_some((p, s))
+        })
+        .next()
+        .unwrap();
+    std::fs::write(&f.0, format!("{}{body}", f.1)).unwrap();
+}
+
+#[test]
+fn show_prints_a_multi_line_body_across_the_lines_its_author_wrote() {
+    let e = env();
+    cadet(&e.home)
+        .args(["add", "with a body"])
+        .assert()
+        .success();
+    body_of(&e, "PERS-1", "first para\n\n- bullet one\n- bullet two\n");
+
+    cadet(&e.home)
+        .args(["show", "PERS-1"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "first para\n\n- bullet one\n- bullet two",
+        ));
+}
+
+#[test]
+fn show_escapes_a_carriage_return_in_a_body_and_keeps_the_line_break_after_it() {
+    let e = env();
+    cadet(&e.home)
+        .args(["add", "with a body"])
+        .assert()
+        .success();
+    body_of(&e, "PERS-1", "keep\rOVERWRITE\nsecond line\n");
+
+    cadet(&e.home)
+        .args(["show", "PERS-1"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "keep\\u{000D}OVERWRITE\nsecond line",
+        ));
+}
+
+#[test]
+fn ls_escapes_a_control_character_in_a_hand_written_state() {
+    let e = env();
+    cadet(&e.home).args(["add", "alpha"]).assert().success();
+    std::fs::write(
+        e.vault.join("hider.md"),
+        "---\nuid: 01ARZ3NDEKTSV4RRFFQ69G5FAV\nkey: PERS-9\ntitle: hider\n\
+         state: \"todo\u{001B}[2J\"\ncreated: 2026-01-01T00:00:00Z\n\
+         updated: 2026-01-01T00:00:00Z\n---\n",
+    )
+    .unwrap();
+
+    cadet(&e.home)
+        .args(["ls"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("todo\\u{001B}[2J"));
 }
 
 #[cfg(unix)]

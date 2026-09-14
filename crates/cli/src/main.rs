@@ -335,9 +335,38 @@ pub(crate) fn print_warnings(app: &App) {
     let mut shown = shown.lock().unwrap_or_else(|e| e.into_inner());
     for w in app.drain_warnings() {
         if shown.insert((app.project().to_string(), w.clone())) {
-            eprintln!("⚠ {w}");
+            eprintln!("⚠ {}", terminal_safe(&w));
         }
     }
+}
+
+/// A warning is the only notice some rows get, and a title or path is
+/// whatever the user typed — a carriage return or an ANSI escape carried
+/// through would erase the lines naming the other held rows.
+fn terminal_safe(s: &str) -> String {
+    escaped(s, "")
+}
+
+/// A body prints last and in its own block, so a line break there is layout
+/// the author meant rather than a row forged above the real ones.
+fn terminal_safe_body(s: &str) -> String {
+    escaped(s, "\n\t")
+}
+
+fn escaped(s: &str, keep: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            c if keep.contains(c) => out.push(c),
+            c if c.is_control()
+                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') =>
+            {
+                out.push_str(&format!("\\u{{{:04X}}}", c as u32))
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// `App` never exposes its backend outside the crate (see `write.rs`), so the
@@ -502,14 +531,14 @@ fn task_rows(tasks: &[TaskSummary]) -> Vec<String> {
             };
             (
                 t.key.to_string(),
-                t.state.as_str(),
+                terminal_safe(&t.state),
                 priority,
-                t.title.as_str(),
+                terminal_safe(&t.title),
             )
         })
         .collect::<Vec<_>>();
     let key_width = column_width(10, rows.iter().map(|(key, _, _, _)| key.as_str()));
-    let state_width = column_width(8, rows.iter().map(|(_, state, _, _)| *state));
+    let state_width = column_width(8, rows.iter().map(|(_, state, _, _)| state.as_str()));
     let priority_width = column_width(5, rows.iter().map(|(_, _, priority, _)| *priority));
 
     rows.into_iter()
@@ -1056,7 +1085,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let command = match prepared {
         Prepared::Add(draft) => {
             let t = app.add_with(draft)?;
-            println!("{}  {}", t.key, t.title);
+            println!("{}  {}", t.key, terminal_safe(&t.title));
             print_warnings(&app);
             return Ok(());
         }
@@ -1082,7 +1111,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
             }
             let t = app.update(&k, changes)?;
-            println!("{}  {}", t.key, t.title);
+            println!("{}  {}", t.key, terminal_safe(&t.title));
             print_warnings(&app);
         }
         Cmd::Ls {
@@ -1145,7 +1174,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 return Ok(());
             }
-            println!("{}  {}", t.key, t.title);
+            println!("{}  {}", t.key, terminal_safe(&t.title));
             let mut rows = vec![("state".to_string(), t.state.clone())];
             // `normal` is every task's default, so a line for it would appear
             // on every task and say nothing.
@@ -1166,9 +1195,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             for (name, value) in &t.fields {
                 rows.push((name.clone(), render_field_value(value)));
             }
+            // Every label and value here is hand-written frontmatter, which
+            // nothing validates at read time.
+            let rows: Vec<(String, String)> = rows
+                .into_iter()
+                .map(|(label, value)| (terminal_safe(&label), terminal_safe(&value)))
+                .collect();
             print_labelled(&rows);
             if !t.body.trim().is_empty() {
-                println!("\n{}", t.body.trim());
+                println!("\n{}", terminal_safe_body(t.body.trim()));
             }
         }
         Cmd::Done { keys } => {
@@ -1269,7 +1304,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             let stranded = app.stranded()?;
             if !stranded.is_empty() {
-                let mut states: Vec<&str> = stranded.iter().map(|s| s.state.as_str()).collect();
+                let mut states: Vec<String> =
+                    stranded.iter().map(|s| terminal_safe(&s.state)).collect();
                 states.sort_unstable();
                 states.dedup();
                 println!(
