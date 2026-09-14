@@ -315,11 +315,30 @@ fn known_states(wf: &Workflow) -> String {
     wf.states.join(", ")
 }
 
-/// The tasks currently in `state`, with a fresh index behind them.
+/// The tasks currently in `state`, with a fresh index behind them. The
+/// callers rewrite the workflow around what this returns, so a listing short
+/// by a held row would strand that task in a state nothing declares.
 fn tasks_in(reg: &Registry, project: &Project, state: &str) -> Result<Vec<TaskKey>, String> {
     let app = crate::open_app(reg, project).map_err(|e| e.to_string())?;
-    app.reconcile(crate::jiff_now_ms())
+    let report = app
+        .reconcile(crate::jiff_now_ms())
         .map_err(|e| e.to_string())?;
+    crate::print_warnings(&app);
+    if report.held_from_list > 0 {
+        return Err(format!(
+            "{} task(s) are held back from the list, so the tasks in `{state}` cannot be \
+             enumerated — resolve the duplicate key(s) above first and run this again",
+            report.held_from_list
+        ));
+    }
+    // A rejected scan reports no holds at all, so the count above cannot
+    // speak for a listing this pass never assembled.
+    if report.scan_rejected.is_some() {
+        return Err(format!(
+            "the scan was rejected, so the tasks in `{state}` cannot be enumerated — fix the \
+             unreadable file(s) named above and run this again"
+        ));
+    }
     let filter = TaskFilter {
         states: vec![state.to_string()],
         ..Default::default()
@@ -335,6 +354,7 @@ fn tasks_in(reg: &Registry, project: &Project, state: &str) -> Result<Vec<TaskKe
 fn move_them(reg: &Registry, project: &Project, keys: &[TaskKey], to: &str) -> Result<(), String> {
     let app = crate::open_app(reg, project).map_err(|e| e.to_string())?;
     let moved = app.move_tasks(keys, to).map_err(|e| e.to_string())?;
+    crate::print_warnings(&app);
     println!("moved {moved} task(s) to `{to}`");
     Ok(())
 }
@@ -448,6 +468,10 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
                     "`{to}` already exists — use `cadet project state rm {from} --move-to {to}` to merge them"
                 ));
             }
+            // Enumerated before the widened workflow lands, or a refusal here
+            // leaves `to` declared and defeats the retry it asks for.
+            let holders = tasks_in(reg, &f.project, &from)?;
+
             // The new name is declared before any task moves into it, because
             // a move into an undeclared state is exactly what strands tasks.
             // That leaves both names declared for the duration of the move; if
@@ -465,7 +489,6 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             }
             write_workflow(&mut f, &widened)?;
 
-            let holders = tasks_in(reg, &f.project, &from)?;
             if !holders.is_empty() {
                 move_them(reg, &f.project, &holders, &to)?;
             }

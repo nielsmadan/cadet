@@ -13,6 +13,12 @@ pub struct ReconcileReport {
     pub deleted: usize,
     pub renumbered: usize,
     pub pending_renumber: usize,
+    /// Rows this pass kept out of the task list: a duplicate group nothing
+    /// could renumber, or a delta row dropped from the batch.
+    pub held_from_list: usize,
+    /// Notes this pass could not turn into tasks because key numbers ran out.
+    /// Not a task yet, so not a row missing from any listing.
+    pub held_adoptions: usize,
     /// `None` when the scan was trusted. The reason matters to the user:
     /// "a large number of tasks disappeared" and "one file could not be read"
     /// call for completely different responses.
@@ -176,6 +182,27 @@ impl App {
         w.push(message);
     }
 
+    fn report_unsettled(&self, resolved: &DuplicateResolution) {
+        for copy in &resolved.copies {
+            self.warn(duplicate_identity_warning(copy));
+        }
+        for group in &resolved.unresolved {
+            let needed = group.members.len() as u64 - 1;
+            for member in &group.members {
+                self.warn(unresolvable_duplicate_warning(
+                    group.floor,
+                    needed,
+                    &group.key,
+                    &member.task.title,
+                ));
+            }
+        }
+    }
+
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
     /// Takes and clears every warning queued since the last drain. Intended
     /// for a caller (the CLI) to poll after a write.
     pub fn drain_warnings(&self) -> Vec<String> {
@@ -296,6 +323,7 @@ impl App {
         }
 
         let mut report = ReconcileReport::default();
+        let mut adoption_held = false;
         if let Some(Outcome::ScanRejected { reason }) = outcomes
             .iter()
             .find(|o| matches!(o, Outcome::ScanRejected { .. }))
@@ -321,8 +349,7 @@ impl App {
                     }
                 }
                 Outcome::Adopt { path } => {
-                    report.adopted += 1;
-                    match observed_by_path(path).and_then(|o| o.uid.clone()) {
+                    let adopted = match observed_by_path(path).and_then(|o| o.uid.clone()) {
                         // The observed file already carries a valid uid — the index
                         // just doesn't recognise it (e.g. right after `clear_index`).
                         // Register the existing identity as-is: `self.adopt` calls
@@ -338,16 +365,24 @@ impl App {
                                     first_seen_ms: now_ms,
                                 });
                             }
+                            true
                         }
                         None => self.adopt(path, now_ms, &mut entries, &mut parsed, None)?,
+                    };
+                    if !adopted {
+                        adoption_held = true;
+                        report.held_adoptions += 1;
                     }
-                    // The pending row must survive any failed adoption attempt.
-                    // Clear the pending-adoption record for this path. Paths, unlike
-                    // uids, are reused — delete a file and create another at the same
-                    // name and a stale `since_ms` would let the newcomer adopt with no
-                    // grace period at all. Same bug class as `clear_pending_deletion`,
-                    // on the adoption side.
-                    self.index.clear_pending(&self.project, path)?;
+                    if adopted {
+                        report.adopted += 1;
+                        // The pending row must survive any failed adoption attempt.
+                        // Clear the pending-adoption record for this path. Paths, unlike
+                        // uids, are reused — delete a file and create another at the same
+                        // name and a stale `since_ms` would let the newcomer adopt with no
+                        // grace period at all. Same bug class as `clear_pending_deletion`,
+                        // on the adoption side.
+                        self.index.clear_pending(&self.project, path)?;
+                    }
                 }
                 Outcome::Update { uid, path } => {
                     report.updated += 1;
@@ -398,19 +433,26 @@ impl App {
                     parsed.remove(path);
                 }
                 Outcome::Copy { source, path } => {
-                    report.copies += 1;
                     // A file that silently lost its identity must say so.
                     // This is the only path that hands a file a uid it did
                     // not have before, and it is not the renumber path, so
                     // `renumbered_from` never gets written here — without
                     // this the copy carries no breadcrumb at all.
-                    self.adopt(path, now_ms, &mut entries, &mut parsed, Some(source))?;
-                    // The pending row must survive any failed adoption attempt.
-                    // Same reason `Adopt` clears it: this path's pending
-                    // record has served its purpose, and paths are reused. A
-                    // stale row would grant whatever file appears here next
-                    // an adoption with no grace period at all.
-                    self.index.clear_pending(&self.project, path)?;
+                    let adopted =
+                        self.adopt(path, now_ms, &mut entries, &mut parsed, Some(source))?;
+                    if !adopted {
+                        adoption_held = true;
+                        report.held_adoptions += 1;
+                    }
+                    if adopted {
+                        report.copies += 1;
+                        // The pending row must survive any failed adoption attempt.
+                        // Same reason `Adopt` clears it: this path's pending
+                        // record has served its purpose, and paths are reused. A
+                        // stale row would grant whatever file appears here next
+                        // an adoption with no grace period at all.
+                        self.index.clear_pending(&self.project, path)?;
+                    }
                 }
                 Outcome::PendingDeletion { uid } => {
                     report.pending_deletion += 1;
@@ -435,6 +477,7 @@ impl App {
         }
 
         let resolved = self.resolve_duplicates(&mut parsed, &prefix)?;
+        self.report_unsettled(&resolved);
         self.apply_renumbers(
             now_ms,
             snap.complete,
@@ -468,12 +511,16 @@ impl App {
             .iter()
             .filter_map(|o| o.uid.as_ref().map(TaskUid::as_str))
             .collect();
-        let cached = self.assemble_cache(
+        let (cached, hidden) = self.assemble_cache(
             snap.complete,
             parsed,
             &observed_uids,
             cached_by_uid.values(),
         )?;
+        report.held_from_list += hidden.len();
+        for notice in hidden {
+            self.warn(notice);
+        }
         if !cache_matches(cached.len(), cached.iter(), &cached_by_uid) {
             self.index.cache_tasks(&self.project, &cached)?;
         }
@@ -485,7 +532,13 @@ impl App {
         // `backend-markdown` always returns `None` here, so this is a no-op
         // for it. Last, mirroring `apply_delta`: a failure before this line
         // just repeats the same (idempotent) snapshot next time.
-        if let Some(c) = snap_cursor {
+        // A refused pass holds the cursor for `apply_delta`'s reason at the
+        // matching guard below; the next scan asks from zero and warns again.
+        // A held adoption is the third such pass: its file is still unstamped.
+        if !resolved.refused()
+            && !adoption_held
+            && let Some(c) = snap_cursor
+        {
             self.index.set_cursor(&self.project, &c)?;
         }
         Ok(report)
@@ -526,7 +579,9 @@ impl App {
             .into_iter()
             .map(|t| (t.uid.as_str().to_string(), t))
             .collect();
+        let delivered: Vec<TaskUid> = parsed.values().map(|t| t.uid.clone()).collect();
         let resolved = self.resolve_duplicates(&mut parsed, &prefix)?;
+        self.report_unsettled(&resolved);
         // `resolve_duplicates` fills both halves of a `DuplicateResolution`,
         // so both arms have to spend both. This is `apply_renumbers`'s opening
         // loop, which the snapshot arm runs for exactly the same reason: a
@@ -540,65 +595,96 @@ impl App {
         for path in &resolved.settled {
             self.index.clear_pending_renumber(&self.project, path)?;
         }
-        for change in &resolved.changes {
-            let Some(task) = parsed.get(&change.path) else {
+
+        // Counted before anything is written, so the whole batch fits or none of
+        // it runs: at the ceiling a later mint would otherwise fail with earlier
+        // renumbers already persisted.
+        let mut colliding: Vec<String> = Vec::new();
+        for (id, task) in parsed.iter() {
+            let Some(existing) = self.index.find_by_key(&self.project, &task.key)? else {
                 continue;
             };
-            self.backend.put(
-                task.clone(),
-                Some(change.on_disk.clone()),
-                PutOptions::default(),
-            )?;
-            self.index
-                .bump_high_water(&self.project, change.to.number)?;
-            report.renumbered += 1;
+            if existing.uid != task.uid.as_str() {
+                colliding.push(id.clone());
+            }
         }
-        // A duplicate can also arrive one upsert at a time: this task's key
-        // may collide with a DIFFERENT uid the cache already holds from an
-        // earlier delta — `resolve_duplicates` only sees this batch, so it
-        // cannot catch that. Renumber only the incoming task: it is the one
-        // task in this collision we have a full, real record for (fresh from
-        // the backend); the already-cached task is only a display summary,
-        // not enough to safely rewrite without risking real data loss.
-        //
-        // The counter's floor is `resolve_collisions`'s, carried across rather
-        // than reinvented: the greater of the stored high-water mark and the
-        // maximum key number in this batch. `high_water + 1` alone hands the
-        // loser a number a legitimate task in the SAME batch is already
-        // holding — neither the batch's own `resolve_duplicates` (both keys
-        // were distinct when it ran) nor `find_by_key` (the other task is not
-        // cached yet) can see that, and the collision only surfaces as a
-        // `tasks_unique_key` abort after the rename has already been written
-        // to the store.
-        let mut next = self.index.high_water(&self.project)?.max(
+        // `resolve_collisions`'s floor, read after resolution so the losers'
+        // fresh numbers are already in it.
+        let floor = self.index.high_water(&self.project)?.max(
             parsed
                 .values()
                 .map(|t| t.key.number)
                 .max()
                 .unwrap_or_default(),
         );
-        for task in parsed.values_mut() {
-            let Some(existing) = self.index.find_by_key(&self.project, &task.key)? else {
-                continue;
-            };
-            if existing.uid == task.uid.as_str() {
-                continue;
+        let needed = colliding.len() as u64;
+        let held_back = needed > u64::from(u32::MAX - floor);
+
+        if held_back {
+            // A held row has to leave `parsed`, not merely keep its key: this
+            // arm hands `assemble_cache` an empty `previously_cached`, so the
+            // resident holding the key is never a candidate and the survivor
+            // would reach `cache_upsert_tasks` and abort on `tasks_unique_key`.
+            // The renumbered rows go too — their files still carry the old key
+            // on disk, so caching the new one would show a key the file never
+            // received.
+            let mut dropped: std::collections::BTreeSet<String> =
+                colliding.iter().cloned().collect();
+            dropped.extend(resolved.changes.iter().map(|c| c.path.clone()));
+            for id in &dropped {
+                if let Some(task) = parsed.remove(id) {
+                    self.warn(held_back_warning(floor, needed, &task.title));
+                    report.held_from_list += 1;
+                }
             }
-            let on_disk = revision(task);
-            next = self.mint_next(next)?;
-            task.renumbered_from = Some(task.key.clone());
-            task.key = TaskKey::new(prefix.clone(), next);
-            self.backend
-                .put(task.clone(), Some(on_disk), PutOptions::default())?;
-            self.index.bump_high_water(&self.project, next)?;
-            report.renumbered += 1;
+        } else {
+            for change in &resolved.changes {
+                let Some(task) = parsed.get(&change.path) else {
+                    continue;
+                };
+                self.backend.put(
+                    task.clone(),
+                    Some(change.on_disk.clone()),
+                    PutOptions::default(),
+                )?;
+                self.index
+                    .bump_high_water(&self.project, change.to.number)?;
+                report.renumbered += 1;
+            }
+            // A duplicate can also arrive one upsert at a time: this task's key
+            // may collide with a DIFFERENT uid the cache already holds from an
+            // earlier delta — `resolve_duplicates` only sees this batch, so it
+            // cannot catch that. Renumber only the incoming task: it is the one
+            // task in this collision we have a full, real record for (fresh from
+            // the backend); the already-cached task is only a display summary,
+            // not enough to safely rewrite without risking real data loss.
+            let mut next = floor;
+            for id in &colliding {
+                let Some(task) = parsed.get_mut(id) else {
+                    continue;
+                };
+                let on_disk = revision(task);
+                next = self.mint_next(next)?;
+                task.renumbered_from = Some(task.key.clone());
+                task.key = TaskKey::new(prefix.clone(), next);
+                self.backend
+                    .put(task.clone(), Some(on_disk), PutOptions::default())?;
+                self.index.bump_high_water(&self.project, next)?;
+                report.renumbered += 1;
+            }
         }
 
-        if let Some(max) = parsed
-            .values()
-            .filter(|t| t.key.prefix == prefix)
-            .map(|t| t.key.number)
-            .max()
+        // Outside both arms: a row the hold did not name still reaches the
+        // cache, and a mark below its key hands the same number out again. A
+        // refused pass is the exception — it held its cursor to retry, so it
+        // must leave the mark exactly where it found it or the ceiling it
+        // reported becomes permanent.
+        if !resolved.refused()
+            && let Some(max) = parsed
+                .values()
+                .filter(|t| t.key.prefix == prefix)
+                .map(|t| t.key.number)
+                .max()
         {
             self.index.bump_high_water(&self.project, max)?;
         }
@@ -656,12 +742,26 @@ impl App {
         // says what changed and the rest of the cache is left standing — so
         // the `complete` flag and the observed-uid set have nothing to gate
         // and are passed at their most conservative.
-        let swept = self.assemble_cache(
+        let (swept, hidden) = self.assemble_cache(
             false,
             parsed,
             &std::collections::BTreeSet::new(),
             std::iter::empty(),
         )?;
+        report.held_from_list += hidden.len();
+        for notice in hidden {
+            self.warn(notice);
+        }
+        // `cache_upsert_tasks` only ever upserts, so a row this pass held back
+        // would stay listed from an earlier pass under a key its file no
+        // longer carries, while the warning says it is gone.
+        let kept: std::collections::BTreeSet<&TaskUid> = swept.iter().map(|t| &t.uid).collect();
+        let forget: Vec<TaskUid> = delivered
+            .iter()
+            .filter(|uid| !kept.contains(uid))
+            .cloned()
+            .collect();
+        self.index.cache_forget_tasks(&self.project, &forget)?;
         // Touch only what changed. `cache_tasks` replaces a whole project and
         // would need every task re-read from the backend to rebuild — one
         // query per cached task, which is worse than the single scan this
@@ -675,7 +775,11 @@ impl App {
         // reaps it rather than leaving it to read as "already mid grace
         // period" forever.
         self.index.reap_orphans(&self.project, None)?;
-        self.index.set_cursor(&self.project, &cursor)?;
+        // Advancing over a pass that held rows would consume the delta: the next
+        // scan returns nothing and the row is silently missing from then on.
+        if !held_back && !resolved.refused() {
+            self.index.set_cursor(&self.project, &cursor)?;
+        }
         Ok(report)
     }
 
@@ -714,7 +818,7 @@ impl App {
         for (path, task) in parsed.iter() {
             by_uid.entry(&task.uid).or_default().push(path);
         }
-        let mut copies: Vec<String> = Vec::new();
+        let mut copies: Vec<DuplicateCopy> = Vec::new();
         for (uid, paths) in by_uid {
             if paths.len() < 2 {
                 continue;
@@ -726,16 +830,15 @@ impl App {
                 .unwrap_or_else(|| paths[0].clone());
             for path in paths {
                 if path != &keeper {
-                    self.warn(format!(
-                        "{path} carries the same identity as {keeper} — it stays out of the task \
-                         list until `cadet adopt` gives it one of its own"
-                    ));
-                    copies.push(path.clone());
+                    copies.push(DuplicateCopy {
+                        path: path.clone(),
+                        keeper: keeper.clone(),
+                    });
                 }
             }
         }
-        for path in copies {
-            parsed.remove(&path);
+        for copy in &copies {
+            parsed.remove(&copy.path);
         }
 
         // One task per key, over EVERY parsed task — a foreign prefix and the
@@ -744,13 +847,22 @@ impl App {
         // to be total over exactly that domain or it hands the index a
         // duplicate it was never taught to resolve.
         let high_water = self.index.high_water(&self.project)?;
-        let mut out = DuplicateResolution::default();
-        for r in resolve_collisions(collision_candidates(parsed), high_water).map_err(|e| {
-            AppError::KeySpaceExhausted {
-                project: self.project.clone(),
-                exhausted: e.floor,
-            }
-        })? {
+        let outcome = resolve_collisions(collision_candidates(parsed), high_water);
+        // A member of an unresolved group kept the key it came with, and the
+        // number it was queued to move to can never be minted, so a standing
+        // `pending_renumbers` row for it is obsolete in `settled`'s sense.
+        let settled = outcome
+            .unresolved
+            .iter()
+            .flat_map(|g| g.members.iter().map(|m| m.path.clone()))
+            .collect();
+        let mut out = DuplicateResolution {
+            copies,
+            unresolved: outcome.unresolved,
+            settled,
+            ..Default::default()
+        };
+        for r in outcome.resolutions {
             let (Some(new_key), Some(from)) = (r.new_key, r.renumbered_from) else {
                 out.settled.push(r.path);
                 continue;
@@ -864,7 +976,7 @@ impl App {
         parsed: std::collections::BTreeMap<String, Task>,
         observed_uids: &std::collections::BTreeSet<&str>,
         previously_cached: impl Iterator<Item = &'a TaskSummary>,
-    ) -> Result<Vec<Task>, AppError> {
+    ) -> Result<(Vec<Task>, Vec<String>), AppError> {
         let pending_deletions = self.index.view(&self.project)?.pending_deletions;
         let mut candidates: Vec<Task> = parsed.into_values().collect();
         candidates.extend(carry_absent_tasks(
@@ -874,29 +986,39 @@ impl App {
             complete,
         ));
 
+        let mut uid_claims: std::collections::BTreeMap<TaskUid, usize> =
+            std::collections::BTreeMap::new();
+        let mut key_claims: std::collections::BTreeMap<TaskKey, usize> =
+            std::collections::BTreeMap::new();
+        for task in &candidates {
+            *uid_claims.entry(task.uid.clone()).or_default() += 1;
+            *key_claims.entry(task.key.clone()).or_default() += 1;
+        }
+
         let mut uids: std::collections::BTreeSet<TaskUid> = std::collections::BTreeSet::new();
         let mut keys: std::collections::BTreeSet<TaskKey> = std::collections::BTreeSet::new();
         let mut out = Vec::with_capacity(candidates.len());
+        let mut hidden = Vec::new();
         for task in candidates {
             if !uids.insert(task.uid.clone()) {
-                self.warn(format!(
-                    "two tasks share the identity {} — `{}` is hidden from the list until that is \
-                     resolved",
-                    task.uid.as_str(),
-                    task.title
+                hidden.push(shared_identity_warning(
+                    uid_claims.get(&task.uid).copied().unwrap_or(2),
+                    &task.uid,
+                    &task.title,
                 ));
                 continue;
             }
             if !keys.insert(task.key.clone()) {
-                self.warn(format!(
-                    "two tasks claim key {} — `{}` is hidden from the list until that is resolved",
-                    task.key, task.title
+                hidden.push(duplicate_key_warning(
+                    key_claims.get(&task.key).copied().unwrap_or(2),
+                    &task.key,
+                    &task.title,
                 ));
                 continue;
             }
             out.push(task);
         }
-        Ok(out)
+        Ok((out, hidden))
     }
 
     /// Stamps `uid` and `key` into a file that lacks them. The only case where
@@ -909,9 +1031,21 @@ impl App {
         entries: &mut Vec<IndexEntry>,
         parsed: &mut std::collections::BTreeMap<String, Task>,
         duplicate_of: Option<&TaskUid>,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         let cfg = self.backend.load_project()?;
-        let next = self.mint_next(self.index.high_water(&self.project)?)?;
+        // Ahead of `Backend::adopt`: §5 lets Cadet write this file only in order
+        // to adopt it, and a hold must not half-perform that.
+        let next = match self.mint_next(self.index.high_water(&self.project)?) {
+            Ok(next) => next,
+            Err(AppError::KeySpaceExhausted { exhausted, .. }) => {
+                self.warn(format!(
+                    "no task key number is left above {exhausted} — {path} stays unadopted \
+                     until that is resolved"
+                ));
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
         let uid = TaskUid::generate();
         let key = TaskKey::new(cfg.prefix.clone(), next);
         let now = jiff::Timestamp::from_millisecond(now_ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
@@ -938,7 +1072,7 @@ impl App {
             first_seen_ms: now_ms,
         });
         parsed.insert(path.to_string(), task);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -970,12 +1104,71 @@ pub(crate) struct KeyChange {
     on_disk: Revision,
 }
 
+pub(crate) struct DuplicateCopy {
+    path: String,
+    keeper: String,
+}
+
 #[derive(Default)]
 pub(crate) struct DuplicateResolution {
     /// Paths that kept the key they came with. Any `pending_renumbers` row
     /// still held for one of them is obsolete.
     settled: Vec<String>,
     changes: Vec<KeyChange>,
+    copies: Vec<DuplicateCopy>,
+    unresolved: Vec<UnresolvedGroup>,
+}
+
+impl DuplicateResolution {
+    fn refused(&self) -> bool {
+        !self.unresolved.is_empty()
+    }
+}
+
+fn duplicate_identity_warning(copy: &DuplicateCopy) -> String {
+    format!(
+        "{} carries the same identity as {} — it stays out of the task list until `cadet adopt` \
+         gives it one of its own",
+        copy.path, copy.keeper
+    )
+}
+
+// Says how many numbers are actually left, not that none are: a batch can
+// need more than remain while the ceiling itself is still some way off.
+fn held_back_warning(floor: u32, needed: u64, title: &str) -> String {
+    let left = u64::from(u32::MAX - floor);
+    format!(
+        "moving {needed} duplicate(s) needs more task key numbers than the {left} left above \
+         {floor} — `{title}` is held back from the list until that is resolved"
+    )
+}
+
+fn shared_identity_warning(claims: usize, uid: &TaskUid, title: &str) -> String {
+    format!(
+        "{claims} tasks share the identity {} — `{title}` is hidden from the list until that is \
+         resolved",
+        uid.as_str()
+    )
+}
+
+fn duplicate_key_warning(claims: usize, key: &TaskKey, title: &str) -> String {
+    format!(
+        "{claims} tasks claim key {key} — `{title}` is hidden from the list until that is resolved"
+    )
+}
+
+// Every member of an unresolved group keeps the key it came with, so unlike
+// `held_back_warning`'s site none of them is necessarily absent from the
+// listing — `assemble_cache` names the one it drops. Its `floor` is
+// `resolve_collisions`'s running counter rather than `apply_delta`'s mark;
+// the two render one sentence and agree only because a group that does not
+// fit spends nothing.
+fn unresolvable_duplicate_warning(floor: u32, needed: u64, key: &TaskKey, title: &str) -> String {
+    let left = u64::from(u32::MAX - floor);
+    format!(
+        "moving {needed} duplicate(s) off {key} needs more task key numbers than the {left} left \
+         above {floor} — `{title}` keeps the duplicate key until that is resolved"
+    )
 }
 
 /// Task placeholders for every uid the project's index currently has

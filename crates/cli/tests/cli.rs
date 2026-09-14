@@ -243,6 +243,255 @@ fn ls_json_keeps_reconcile_warnings_on_stderr() {
     assert!(stderr.contains("ready to adopt"), "stderr was: {stderr:?}");
 }
 
+fn plant_task_file_in_state(
+    e: &Env,
+    filename: &str,
+    uid: &str,
+    title: &str,
+    created: &str,
+    state: &str,
+) {
+    std::fs::write(
+        e.vault.join(filename),
+        format!(
+            "---\nuid: {uid}\nkey: PERS-4294967295\ntitle: {title}\nstate: {state}\n\
+             created: {created}\nupdated: {created}\n---\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn env_at_the_key_ceiling() -> Env {
+    env_at_the_key_ceiling_in_state("todo")
+}
+
+fn env_at_the_key_ceiling_in_state(state: &str) -> Env {
+    let e = env();
+    cadet(&e.home)
+        .args(["add", "Buy oat milk"])
+        .assert()
+        .success();
+    plant_task_file_in_state(
+        &e,
+        "mine.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F52",
+        "mine",
+        "2026-01-01T00:00:00Z",
+        state,
+    );
+    plant_task_file_in_state(
+        &e,
+        "theirs.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F53",
+        "theirs",
+        "2026-01-02T00:00:00Z",
+        state,
+    );
+    e
+}
+
+const KEY_EXHAUSTED: &str = "moving 1 duplicate(s) off PERS-4294967295 needs more task key \
+                         numbers than the 0 left above 4294967295 — `mine` keeps the duplicate \
+                         key until that is resolved";
+
+const KEY_EXHAUSTED_THEIRS: &str = "moving 1 duplicate(s) off PERS-4294967295 needs more task \
+                         key numbers than the 0 left above 4294967295 — `theirs` keeps the \
+                         duplicate key until that is resolved";
+
+const THEIRS_HIDDEN: &str = "2 tasks claim key PERS-4294967295 — `theirs` is hidden from the \
+                         list until that is resolved";
+
+fn held_back_refusal(state: &str) -> String {
+    format!(
+        "1 task(s) are held back from the list, so the tasks in `{state}` cannot be enumerated \
+         — resolve the duplicate key(s) above first and run this again"
+    )
+}
+
+#[test]
+fn ls_at_the_key_ceiling_lists_what_it_can_and_says_why_the_duplicate_stands() {
+    let e = env_at_the_key_ceiling();
+
+    let output = cadet(&e.home)
+        .arg("ls")
+        .assert()
+        .success()
+        .stderr(predicates::str::contains(KEY_EXHAUSTED))
+        .stderr(predicates::str::contains(THEIRS_HIDDEN))
+        .get_output()
+        .stdout
+        .clone();
+
+    let stdout = String::from_utf8(output).unwrap();
+    assert!(stdout.contains("Buy oat milk"), "stdout was: {stdout:?}");
+    assert_eq!(
+        listing_row(&stdout, "mine")
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["PERS-4294967295", "todo", "mine"],
+    );
+}
+
+#[test]
+fn doctor_repair_state_at_the_key_ceiling_refuses_and_leaves_both_states_on_disk() {
+    let e = env_at_the_key_ceiling_in_state("bogus");
+
+    cadet(&e.home)
+        .args(["doctor", "repair-state", "bogus", "todo"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains(held_back_refusal("bogus")));
+
+    for file in ["mine.md", "theirs.md"] {
+        let raw = std::fs::read_to_string(e.vault.join(file)).unwrap();
+        assert!(raw.contains("\nstate: bogus\n"), "{file} was: {raw:?}");
+    }
+}
+
+#[test]
+fn project_state_rm_at_the_key_ceiling_refuses() {
+    let e = env_at_the_key_ceiling_in_state("blocked");
+
+    cadet(&e.home)
+        .args(["project", "state", "rm", "blocked"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains(held_back_refusal("blocked")));
+}
+
+#[test]
+fn project_state_rename_at_the_key_ceiling_refuses_the_same_way_twice() {
+    let e = env_at_the_key_ceiling_in_state("blocked");
+    let config = e.vault.join("project.toml");
+    let before = std::fs::read(&config).unwrap();
+
+    for _ in 0..2 {
+        cadet(&e.home)
+            .args(["project", "state", "rename", "blocked", "stuck"])
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains(held_back_refusal("blocked")));
+        assert_eq!(std::fs::read(&config).unwrap(), before);
+    }
+}
+
+#[test]
+fn adopt_at_the_key_ceiling_with_nothing_pending_reports_nothing_adopted() {
+    let e = env_at_the_key_ceiling();
+
+    cadet(&e.home)
+        .arg("adopt")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("adopted 0 note(s)"))
+        .stderr(predicates::str::contains(THEIRS_HIDDEN));
+}
+
+#[test]
+fn adopt_at_the_key_ceiling_counts_only_the_note_it_could_not_adopt() {
+    let e = env_at_the_key_ceiling();
+    std::fs::write(
+        e.vault.join("note.md"),
+        "---\nstate: todo\ntitle: Hand made\n---\nbody\n",
+    )
+    .unwrap();
+
+    cadet(&e.home)
+        .arg("adopt")
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains(THEIRS_HIDDEN))
+        .stderr(predicates::str::contains(
+            "no task key number is left above 4294967295 — note.md stays unadopted until that \
+             is resolved",
+        ))
+        .stderr(predicates::str::contains(
+            "no note could be adopted — 1 note(s) are held back until the key number(s) above \
+             are resolved",
+        ));
+}
+
+#[test]
+fn rm_at_the_key_ceiling_prints_each_warning_exactly_once() {
+    let e = env_at_the_key_ceiling();
+
+    let output = cadet(&e.home).args(["rm", "PERS-1"]).output().unwrap();
+
+    assert!(output.status.success(), "rm should succeed: {output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    for warning in [KEY_EXHAUSTED, KEY_EXHAUSTED_THEIRS, THEIRS_HIDDEN] {
+        assert_eq!(
+            stderr.matches(warning).count(),
+            1,
+            "{warning:?} in stderr: {stderr:?}"
+        );
+    }
+}
+
+#[test]
+fn show_at_the_key_ceiling_still_prints_the_task() {
+    let e = env_at_the_key_ceiling();
+
+    cadet(&e.home)
+        .args(["show", "PERS-1"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Buy oat milk"))
+        .stderr(predicates::str::contains(KEY_EXHAUSTED));
+}
+
+#[test]
+fn doctor_at_the_key_ceiling_still_reports_the_renumber_state() {
+    let e = env_at_the_key_ceiling();
+
+    cadet(&e.home)
+        .arg("doctor")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "renumbered: 0  pending renumber: 0",
+        ))
+        .stderr(predicates::str::contains(KEY_EXHAUSTED));
+}
+
+#[test]
+fn rm_and_undo_at_the_key_ceiling_both_complete() {
+    let e = env_at_the_key_ceiling();
+
+    cadet(&e.home)
+        .args(["rm", "PERS-1"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("PERS-1 removed"))
+        .stderr(predicates::str::contains(KEY_EXHAUSTED));
+    cadet(&e.home)
+        .arg("undo")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("reverted"))
+        .stderr(predicates::str::contains(KEY_EXHAUSTED));
+    cadet(&e.home)
+        .arg("ls")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Buy oat milk"));
+}
+
+#[test]
+fn add_at_the_key_ceiling_fails_with_the_exhaustion_error() {
+    let e = env_at_the_key_ceiling();
+
+    cadet(&e.home)
+        .args(["add", "mine"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains(KEY_EXHAUSTED))
+        .stderr(predicates::str::contains(
+            "project `personal` has no task key numbers left: the next key would have to be \
+             above 4294967295, the largest a key number can be",
+        ));
+}
+
 #[test]
 fn ls_all_projects_json_flattens_tasks_with_project_identity() {
     let h = harness();
@@ -4260,4 +4509,58 @@ fn edit_on_a_local_db_project_refuses_without_launching_an_editor() {
         !scratch.path().join("ran").exists(),
         "an unsupported backend must not launch an editor"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn project_state_rename_refuses_while_the_scan_is_rejected() {
+    let e = env();
+    cadet(&e.home).args(["add", "keeper"]).assert().success();
+    cadet(&e.home).args(["add", "second"]).assert().success();
+    let Some(_locked) = LockedFile::new(
+        &e.vault.join(
+            std::fs::read_dir(&e.vault)
+                .unwrap()
+                .map(|d| d.unwrap().file_name())
+                .find(|n| n.to_string_lossy().contains("keeper"))
+                .unwrap(),
+        ),
+    ) else {
+        return;
+    };
+
+    cadet(&e.home)
+        .args(["project", "state", "rename", "todo", "parked"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "the scan was rejected, so the tasks in `todo` cannot be enumerated",
+        ));
+
+    let toml = std::fs::read_to_string(e.vault.join("project.toml")).unwrap();
+    assert!(toml.contains("\"todo\""), "{toml}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mutating_command_still_names_the_hidden_duplicate_while_the_scan_is_rejected() {
+    let e = env_at_the_key_ceiling();
+    cadet(&e.home).args(["ls"]).assert().success();
+    let Some(_locked) = LockedFile::new(
+        &e.vault.join(
+            std::fs::read_dir(&e.vault)
+                .unwrap()
+                .map(|d| d.unwrap().file_name())
+                .find(|n| n.to_string_lossy().contains("oat"))
+                .unwrap(),
+        ),
+    ) else {
+        return;
+    };
+
+    cadet(&e.home)
+        .args(["set", "PERS-4294967295", "priority=high"])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains(THEIRS_HIDDEN));
 }

@@ -86,6 +86,27 @@ fn markdown_file_count(f: &Fixture) -> usize {
         .count()
 }
 
+fn held_back_at_the_ceiling(title: &str) -> String {
+    format!(
+        "moving 1 duplicate(s) needs more task key numbers than the 0 left above 4294967295 — \
+         `{title}` is held back from the list until that is resolved"
+    )
+}
+
+fn held_back_one_below_the_ceiling(title: &str) -> String {
+    format!(
+        "moving 2 duplicate(s) needs more task key numbers than the 1 left above 4294967294 — \
+         `{title}` is held back from the list until that is resolved"
+    )
+}
+
+fn keeps_the_duplicate_key_at_the_ceiling(title: &str) -> String {
+    format!(
+        "moving 1 duplicate(s) off P-4294967295 needs more task key numbers than the 0 left \
+         above 4294967295 — `{title}` keeps the duplicate key until that is resolved"
+    )
+}
+
 fn assert_key_space_exhausted(err: &AppError, exhausted: u32) {
     match err {
         AppError::KeySpaceExhausted {
@@ -375,27 +396,180 @@ fn two_tasks_claiming_one_key_are_renumbered() {
 }
 
 #[test]
-fn duplicate_tasks_fail_when_collision_resolution_exhausts_key_numbers() {
+fn duplicate_tasks_warn_and_keep_one_listed_when_key_numbers_are_exhausted() {
     let f = fixture();
-    plant_task_file(
-        &f,
-        "mine.md",
-        "01ARZ3NDEKTSV4RRFFQ69G5F52",
-        u32::MAX,
-        "mine",
-        "2026-01-01T00:00:00Z",
-    );
-    plant_task_file(
-        &f,
-        "theirs.md",
-        "01ARZ3NDEKTSV4RRFFQ69G5F53",
-        u32::MAX,
-        "theirs",
-        "2026-01-02T00:00:00Z",
+    let planted = [
+        (
+            "mine.md",
+            "01ARZ3NDEKTSV4RRFFQ69G5F52",
+            "mine",
+            "2026-01-01T00:00:00Z",
+        ),
+        (
+            "theirs.md",
+            "01ARZ3NDEKTSV4RRFFQ69G5F53",
+            "theirs",
+            "2026-01-02T00:00:00Z",
+        ),
+    ];
+    for (filename, uid, title, created) in planted {
+        plant_task_file(&f, filename, uid, u32::MAX, title, created);
+    }
+
+    f.app.reconcile(0).unwrap();
+
+    let listed: Vec<String> = f
+        .app
+        .list(true)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.title)
+        .collect();
+    assert_eq!(listed, vec!["mine".to_string()]);
+
+    let warnings = f.app.drain_warnings();
+    for title in ["mine", "theirs"] {
+        assert!(
+            warnings.contains(&keeps_the_duplicate_key_at_the_ceiling(title)),
+            "the exhaustion must name every member of the duplicate group, got {warnings:?}"
+        );
+    }
+    assert!(
+        warnings.contains(
+            &"2 tasks claim key P-4294967295 — `theirs` is hidden from the list until that \
+              is resolved"
+                .to_string()
+        ),
+        "the hidden row must also be reported as a duplicate, got {warnings:?}"
     );
 
-    let err = f.app.reconcile(0).unwrap_err();
-    assert_key_space_exhausted(&err, u32::MAX);
+    for (filename, uid, title, created) in planted {
+        assert_eq!(
+            std::fs::read_to_string(f.vault_path.join(filename)).unwrap(),
+            task_file(uid, u32::MAX, title, created),
+            "a warned duplicate must leave {filename} byte-for-byte as it was planted"
+        );
+    }
+}
+
+#[test]
+fn a_duplicate_group_that_fits_is_resolved_while_a_larger_one_keeps_its_key() {
+    let f = fixture();
+    let planted = [
+        (
+            "anchor.md",
+            "01ARZ3NDEKTSV4RRFFQ69G5FB0",
+            u32::MAX - 2,
+            "anchor",
+            "2026-01-01T00:00:00Z",
+        ),
+        (
+            "pair-one.md",
+            "01ARZ3NDEKTSV4RRFFQ69G5FB1",
+            4,
+            "pair one",
+            "2026-01-01T00:00:00Z",
+        ),
+        (
+            "pair-two.md",
+            "01ARZ3NDEKTSV4RRFFQ69G5FB2",
+            4,
+            "pair two",
+            "2026-01-02T00:00:00Z",
+        ),
+        (
+            "trio-one.md",
+            "01ARZ3NDEKTSV4RRFFQ69G5FB3",
+            5,
+            "trio one",
+            "2026-01-01T00:00:00Z",
+        ),
+        (
+            "trio-two.md",
+            "01ARZ3NDEKTSV4RRFFQ69G5FB4",
+            5,
+            "trio two",
+            "2026-01-02T00:00:00Z",
+        ),
+        (
+            "trio-three.md",
+            "01ARZ3NDEKTSV4RRFFQ69G5FB5",
+            5,
+            "trio three",
+            "2026-01-03T00:00:00Z",
+        ),
+    ];
+    for (filename, uid, key, title, created) in planted {
+        plant_task_file(&f, filename, uid, key, title, created);
+    }
+
+    // `anchor` leaves exactly two numbers free: the pair needs one, the trio needs two.
+    f.app.reconcile(0).unwrap();
+    f.app.drain_warnings();
+    let report = f.app.reconcile(60_001).unwrap();
+    assert_eq!(report.renumbered, 1);
+    assert_eq!(report.held_from_list, 2);
+
+    let moved = std::fs::read_to_string(f.vault_path.join("pair-two.md")).unwrap();
+    assert!(
+        moved.contains("key: P-4294967294"),
+        "the group that fits must spend the first free number:\n{moved}"
+    );
+    assert!(
+        moved.contains("renumbered_from: P-4"),
+        "the renumbered file must record the key it gave up:\n{moved}"
+    );
+
+    for (filename, uid, key, title, created) in planted {
+        if filename == "pair-two.md" {
+            continue;
+        }
+        assert_eq!(
+            std::fs::read_to_string(f.vault_path.join(filename)).unwrap(),
+            task_file(uid, key, title, created),
+            "{filename} must still carry the key it was planted with"
+        );
+    }
+
+    let keeps = |title: &str| {
+        format!(
+            "moving 2 duplicate(s) off P-5 needs more task key numbers than the 1 left above \
+             4294967294 — `{title}` keeps the duplicate key until that is resolved"
+        )
+    };
+    let hidden = |title: &str| {
+        format!("3 tasks claim key P-5 — `{title}` is hidden from the list until that is resolved")
+    };
+    let mut warnings = f.app.drain_warnings();
+    warnings.sort();
+    assert_eq!(
+        warnings,
+        vec![
+            hidden("trio three"),
+            hidden("trio two"),
+            keeps("trio one"),
+            keeps("trio three"),
+            keeps("trio two"),
+        ]
+    );
+
+    let mut listed: Vec<(String, String)> = f
+        .app
+        .list(true)
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.title, s.key.to_string()))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec![
+            ("anchor".to_string(), "P-4294967293".to_string()),
+            ("pair one".to_string(), "P-4".to_string()),
+            ("pair two".to_string(), "P-4294967294".to_string()),
+            ("trio one".to_string(), "P-5".to_string()),
+        ]
+    );
 }
 
 #[test]
@@ -442,7 +616,7 @@ fn a_hand_written_note_is_adopted_after_the_grace_period() {
 }
 
 #[test]
-fn hand_written_note_adoption_fails_when_task_key_numbers_are_exhausted() {
+fn hand_written_note_adoption_is_held_when_task_key_numbers_are_exhausted() {
     let f = fixture();
     plant_task_file(
         &f,
@@ -454,17 +628,40 @@ fn hand_written_note_adoption_fails_when_task_key_numbers_are_exhausted() {
     );
     let note = "---\nstate: todo\ntitle: Hand made\n---\nx\n";
     std::fs::write(f.vault_path.join("note.md"), note).unwrap();
+    let unadopted = "no task key number is left above 4294967295 — note.md stays unadopted until \
+                     that is resolved"
+        .to_string();
 
     f.app.reconcile(0).unwrap();
-    let err = f.app.reconcile(60_001).unwrap_err();
-    assert_key_space_exhausted(&err, u32::MAX);
-    assert_eq!(
-        std::fs::read_to_string(f.vault_path.join("note.md")).unwrap(),
-        note
-    );
+    f.app.drain_warnings();
 
-    let err = f.app.reconcile(60_002).unwrap_err();
-    assert_key_space_exhausted(&err, u32::MAX);
+    for now in [60_001, 60_002] {
+        let r = f.app.reconcile(now).unwrap();
+        assert_eq!(r.adopted, 0, "the note must not be adopted at t={now}");
+        // A cleared pending row would restart the grace period here, and this
+        // pass would be counting the note as newly pending instead.
+        assert_eq!(
+            r.pending_adoption, 0,
+            "the pending row must have survived at t={now}"
+        );
+        assert_eq!(
+            f.app.drain_warnings(),
+            vec![unadopted.clone()],
+            "the hold must be reported on every pass"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.vault_path.join("note.md")).unwrap(),
+            note
+        );
+        let listed: Vec<String> = f
+            .app
+            .list(true)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.title)
+            .collect();
+        assert_eq!(listed, vec!["max".to_string()]);
+    }
 }
 
 #[test]
@@ -1495,6 +1692,39 @@ fn a_pending_renumber_row_does_not_outlive_its_file() {
     );
 }
 
+#[test]
+fn a_group_that_becomes_unresolvable_clears_the_renumber_it_can_no_longer_mint() {
+    let f = fixture();
+    f.app.add("keeper").unwrap();
+    plant_task_file(
+        &f,
+        "dup.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F42",
+        1,
+        "dup",
+        "2099-01-01T00:00:00Z",
+    );
+    f.app.reconcile(0).unwrap();
+    assert_eq!(f.app.renumber_status().unwrap().pending, 1);
+
+    plant_task_file(
+        &f,
+        "ceiling.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F43",
+        u32::MAX,
+        "ceiling",
+        "2099-01-02T00:00:00Z",
+    );
+    let report = f.app.reconcile(100_000).unwrap();
+
+    assert_eq!(report.renumbered, 0);
+    assert_eq!(
+        f.app.renumber_status().unwrap().pending,
+        0,
+        "the queued number can never be minted, so the row is obsolete"
+    );
+}
+
 /// D7: `report.renumbered` counts what THIS reconcile pass did, and the pass
 /// that does the renumbering is whichever command reconciles first — almost
 /// never `doctor`. The user's diagnostic therefore reported 0 for a renumber
@@ -1576,7 +1806,7 @@ fn a_copy_given_a_fresh_identity_records_what_it_was_copied_from() {
 }
 
 #[test]
-fn duplicate_breadcrumb_adoption_fails_when_task_key_numbers_are_exhausted() {
+fn duplicate_breadcrumb_adoption_is_held_when_task_key_numbers_are_exhausted() {
     let f = fixture();
     let shared = "01ARZ3NDEKTSV4RRFFQ69G5F55";
     let twin = format!(
@@ -1593,17 +1823,41 @@ fn duplicate_breadcrumb_adoption_fails_when_task_key_numbers_are_exhausted() {
         "max",
         "2026-01-02T00:00:00Z",
     );
+    let unadopted =
+        "no task key number is left above 4294967295 — b.md stays unadopted until that \
+                     is resolved"
+            .to_string();
 
     f.app.reconcile(0).unwrap();
-    let err = f.app.reconcile(60_001).unwrap_err();
-    assert_key_space_exhausted(&err, u32::MAX);
-    assert_eq!(
-        std::fs::read_to_string(f.vault_path.join("b.md")).unwrap(),
-        twin
-    );
+    f.app.drain_warnings();
 
-    let err = f.app.reconcile(60_002).unwrap_err();
-    assert_key_space_exhausted(&err, u32::MAX);
+    for now in [60_001, 60_002] {
+        let r = f.app.reconcile(now).unwrap();
+        assert_eq!(r.copies, 0, "the copy must not be adopted at t={now}");
+        // A cleared pending row would restart the grace period here, and this
+        // pass would be counting the copy as newly pending instead.
+        assert_eq!(
+            r.pending_adoption, 0,
+            "the pending row must have survived at t={now}"
+        );
+        assert!(
+            f.app.drain_warnings().contains(&unadopted),
+            "the hold must be reported on every pass"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.vault_path.join("b.md")).unwrap(),
+            twin
+        );
+        let mut listed: Vec<String> = f
+            .app
+            .list(true)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.title)
+            .collect();
+        listed.sort();
+        assert_eq!(listed, vec!["max".to_string(), "twin".to_string()]);
+    }
 }
 
 /// D8: `path_for` aborted on `Permission denied` and on `Malformed` where
@@ -2622,6 +2876,19 @@ fn arriving_task(key: &cadet_core::TaskKey, title: &str, created_ms: i64) -> cad
     }
 }
 
+// `assemble_cache` keeps a group's first member in uid order, so the survivor has to be fixed.
+fn arriving_task_with_uid(
+    uid: &str,
+    key: &cadet_core::TaskKey,
+    title: &str,
+    created_ms: i64,
+) -> cadet_core::Task {
+    cadet_core::Task {
+        uid: cadet_core::TaskUid::parse(uid).unwrap(),
+        ..arriving_task(key, title, created_ms)
+    }
+}
+
 fn stored_due(raw: &LocalDbBackend, uid: &cadet_core::TaskUid) -> Option<String> {
     cadet_core::Backend::get(raw, uid.clone())
         .unwrap()
@@ -2716,12 +2983,13 @@ fn a_delta_renumbering_one_arrival_leaves_its_due_spelling_alone() {
 }
 
 #[test]
-fn a_delta_renumbering_one_arrival_fails_when_task_key_numbers_are_exhausted() {
+fn a_delta_renumbering_one_arrival_is_held_when_task_key_numbers_are_exhausted() {
     let dir = tempfile::tempdir().unwrap();
     let (app, raw) = delta_key_fixture(&dir, u32::MAX - 1);
     let resident = app.add("resident").unwrap();
     assert_eq!(resident.key, cadet_core::TaskKey::new("P", u32::MAX));
     app.reconcile(1_000).unwrap();
+    app.drain_warnings();
 
     let collider = arriving_task(&resident.key, "collider", 1);
     cadet_core::Backend::put(
@@ -2732,8 +3000,11 @@ fn a_delta_renumbering_one_arrival_fails_when_task_key_numbers_are_exhausted() {
     )
     .unwrap();
 
-    let err = app.reconcile(2_000).unwrap_err();
-    assert_key_space_exhausted(&err, u32::MAX);
+    assert_eq!(app.reconcile(2_000).unwrap().renumbered, 0);
+    assert_eq!(
+        app.drain_warnings(),
+        vec![held_back_at_the_ceiling("collider")]
+    );
     assert_eq!(
         stored_key(&raw, &collider.uid),
         cadet_core::TaskKey::new("P", u32::MAX)
@@ -2752,4 +3023,626 @@ fn a_delta_renumbering_one_arrival_fails_when_task_key_numbers_are_exhausted() {
             .values()
             .all(|task| task.key == cadet_core::TaskKey::new("P", u32::MAX))
     );
+    // The held row must be out of `parsed` before `assemble_cache`, or
+    // `cache_upsert_tasks` trades the exhaustion error for a `tasks_unique_key`
+    // abort on the resident's key.
+    assert_eq!(
+        app.get_by_key(&cadet_core::TaskKey::new("P", u32::MAX))
+            .unwrap()
+            .uid,
+        resident.uid
+    );
+}
+
+fn stored_renumbered_from(
+    raw: &LocalDbBackend,
+    uid: &cadet_core::TaskUid,
+) -> Option<cadet_core::TaskKey> {
+    cadet_core::Backend::get(raw, uid.clone())
+        .unwrap()
+        .unwrap()
+        .renumbered_from
+}
+
+#[test]
+fn two_delta_colliders_on_one_resident_key_apply_nothing_at_the_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_key_fixture(&dir, u32::MAX - 2);
+    let contested = cadet_core::TaskKey::new("P", u32::MAX - 1);
+    let resident = app.add("resident").unwrap();
+    assert_eq!(resident.key, contested);
+    app.reconcile(1_000).unwrap();
+    app.drain_warnings();
+
+    let theirs = arriving_task(&contested, "theirs", 1);
+    let mine = arriving_task(&contested, "mine", 2);
+    for t in [&theirs, &mine] {
+        cadet_core::Backend::put(&raw, t.clone(), None, cadet_core::PutOptions::default()).unwrap();
+    }
+
+    let assert_nothing_applied = || {
+        for t in [&theirs, &mine, &resident] {
+            assert_eq!(
+                stored_key(&raw, &t.uid),
+                contested,
+                "`{}` must still be stored under the key it came with",
+                t.title
+            );
+            assert_eq!(
+                stored_renumbered_from(&raw, &t.uid),
+                None,
+                "`{}` must carry no renumber breadcrumb",
+                t.title
+            );
+        }
+        let stored = match cadet_core::Backend::scan(&raw, None).unwrap() {
+            cadet_core::ChangeSet::Snapshot { tasks, .. } => tasks,
+            _ => panic!("expected a snapshot"),
+        };
+        assert_eq!(stored.len(), 3);
+        assert!(stored.values().all(|t| t.key == contested));
+        assert_eq!(
+            app.get_by_key(&contested).unwrap().uid,
+            resident.uid,
+            "the cache must hold the resident alone under the contested key"
+        );
+        let listed: Vec<String> = app
+            .list(true)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.title)
+            .collect();
+        assert_eq!(listed, vec!["resident".to_string()]);
+    };
+
+    let report = app.reconcile(2_000).unwrap();
+    assert_eq!(report.renumbered, 0);
+    let first = app.drain_warnings();
+    for t in [&theirs, &mine] {
+        assert!(
+            first.contains(&held_back_at_the_ceiling(&t.title)),
+            "`{}` must be named as held back, got {first:?}",
+            t.title
+        );
+    }
+    assert_nothing_applied();
+
+    assert_eq!(app.reconcile(3_000).unwrap().renumbered, 0);
+    assert_eq!(
+        app.drain_warnings(),
+        first,
+        "the delta must be re-delivered, so the same rows are named again"
+    );
+    assert_nothing_applied();
+
+    assert_eq!(
+        app.add("after").unwrap().key,
+        cadet_core::TaskKey::new("P", u32::MAX),
+        "the high-water mark must still be one below the ceiling"
+    );
+}
+
+#[test]
+fn one_delta_collider_on_one_resident_key_renumbers_when_the_budget_exactly_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_key_fixture(&dir, u32::MAX - 2);
+    let contested = cadet_core::TaskKey::new("P", u32::MAX - 1);
+    let resident = app.add("resident").unwrap();
+    assert_eq!(resident.key, contested);
+    app.reconcile(1_000).unwrap();
+    app.drain_warnings();
+
+    let collider = arriving_task(&contested, "collider", 1);
+    cadet_core::Backend::put(
+        &raw,
+        collider.clone(),
+        None,
+        cadet_core::PutOptions::default(),
+    )
+    .unwrap();
+
+    let report = app.reconcile(2_000).unwrap();
+    assert_eq!(report.renumbered, 1);
+    assert_eq!(report.held_from_list, 0);
+    assert_eq!(
+        stored_key(&raw, &collider.uid),
+        cadet_core::TaskKey::new("P", u32::MAX),
+        "the last free number must be spent on the collider"
+    );
+    assert_eq!(
+        stored_renumbered_from(&raw, &collider.uid),
+        Some(contested.clone())
+    );
+    assert_eq!(stored_key(&raw, &resident.uid), contested);
+    assert_eq!(stored_renumbered_from(&raw, &resident.uid), None);
+    assert_eq!(app.drain_warnings(), Vec::<String>::new());
+    let mut listed: Vec<String> = app
+        .list(true)
+        .unwrap()
+        .into_iter()
+        .map(|s| format!("{} {}", s.key, s.title))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec![
+            "P-4294967294 resident".to_string(),
+            "P-4294967295 collider".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn a_read_at_the_budget_boundary_holds_back_instead_of_aborting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_key_fixture(&dir, u32::MAX - 3);
+    let first = app.add("resident one").unwrap();
+    let second = app.add("resident two").unwrap();
+    assert_eq!(first.key, cadet_core::TaskKey::new("P", u32::MAX - 2));
+    assert_eq!(second.key, cadet_core::TaskKey::new("P", u32::MAX - 1));
+    app.reconcile(1_000).unwrap();
+    app.drain_warnings();
+
+    // One number left, two colliders: only the budget check keeps the second mint off the ceiling.
+    let one = arriving_task(&first.key, "collider one", 1);
+    let two = arriving_task(&second.key, "collider two", 2);
+    for t in [&one, &two] {
+        cadet_core::Backend::put(&raw, t.clone(), None, cadet_core::PutOptions::default()).unwrap();
+    }
+
+    let report = app
+        .reconcile(2_000)
+        .expect("a read must hold back rather than propagate KeySpaceExhausted");
+    assert_eq!(report.renumbered, 0);
+    assert_eq!(report.held_from_list, 2);
+    let mut warnings = app.drain_warnings();
+    warnings.sort();
+    assert_eq!(
+        warnings,
+        vec![
+            held_back_one_below_the_ceiling("collider one"),
+            held_back_one_below_the_ceiling("collider two"),
+        ]
+    );
+
+    for (collider, resident) in [(&one, &first), (&two, &second)] {
+        assert_eq!(stored_key(&raw, &collider.uid), resident.key);
+        assert_eq!(stored_renumbered_from(&raw, &collider.uid), None);
+        assert_eq!(app.get_by_key(&resident.key).unwrap().uid, resident.uid);
+    }
+
+    assert_eq!(
+        app.add("after").unwrap().key,
+        cadet_core::TaskKey::new("P", u32::MAX),
+        "the held pass must leave the last number mintable"
+    );
+    assert_key_space_exhausted(&app.add("beyond").unwrap_err(), u32::MAX);
+}
+
+#[test]
+fn a_batch_hold_at_the_ceiling_is_reported_again_on_the_next_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_key_fixture(&dir, u32::MAX);
+    let contested = cadet_core::TaskKey::new("P", u32::MAX);
+    let theirs = arriving_task_with_uid("01ARZ3NDEKTSV4RRFFQ69G5FA1", &contested, "theirs", 1);
+    let mine = arriving_task_with_uid("01ARZ3NDEKTSV4RRFFQ69G5FA2", &contested, "mine", 2);
+    for t in [&theirs, &mine] {
+        cadet_core::Backend::put(&raw, t.clone(), None, cadet_core::PutOptions::default()).unwrap();
+    }
+
+    // No index row holds the contested key, so this lands in the refusal arm
+    // shared with the snapshot path rather than the budget branch.
+    // The second pass is the assertion: an advanced cursor would hand it an
+    // empty delta, and the row would be missing from the list from here on with
+    // nothing said about it.
+    for now in [1_000, 2_000] {
+        assert_eq!(app.reconcile(now).unwrap().renumbered, 0);
+        let warnings = app.drain_warnings();
+        for t in [&theirs, &mine] {
+            assert!(
+                warnings.contains(&keeps_the_duplicate_key_at_the_ceiling(&t.title)),
+                "the pass at t={now} must name `{}`, got {warnings:?}",
+                t.title
+            );
+            assert_eq!(stored_key(&raw, &t.uid), contested);
+        }
+        let listed: Vec<String> = app
+            .list(true)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.title)
+            .collect();
+        assert_eq!(
+            listed,
+            vec!["theirs".to_string()],
+            "the lower uid keeps the key and stays listed at t={now}"
+        );
+        // R-1's invariant, and the reason the refusal arm has a message of its
+        // own: whichever member the pass drops is the only one told it is gone.
+        // Each pass owes the message of the arm it takes — `assemble_cache`
+        // hides the extra row on the first pass, and once one member is cached
+        // the second reaches `apply_delta`'s budget branch and holds it back.
+        let absence = if now == 1_000 {
+            "2 tasks claim key P-4294967295 — `mine` is hidden from the list until that is \
+             resolved"
+                .to_string()
+        } else {
+            held_back_at_the_ceiling("mine")
+        };
+        assert!(
+            warnings.contains(&absence),
+            "the pass at t={now} must report `mine` absent as {absence:?}, got {warnings:?}"
+        );
+        assert!(
+            !warnings.iter().any(|w| {
+                w.contains("`theirs`")
+                    && (w.contains("is hidden from the list")
+                        || w.contains("is held back from the list"))
+            }),
+            "the listed member must not be reported absent, got {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn a_snapshot_hold_at_the_ceiling_is_reported_again_on_the_next_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, raw) = delta_key_fixture(&dir, u32::MAX);
+    let innocent = arriving_task(&cadet_core::TaskKey::new("P", 1), "innocent", 1);
+    cadet_core::Backend::put(
+        &raw,
+        innocent.clone(),
+        None,
+        cadet_core::PutOptions::default(),
+    )
+    .unwrap();
+    // Each served delta raises `prune_floor` to the cursor it answered, so two
+    // passes leave it above zero. That is what later sends a scan with no
+    // stored cursor down the full-snapshot path instead of `apply_delta`.
+    first.reconcile(1_000).unwrap();
+    first.reconcile(2_000).unwrap();
+    first.drain_warnings();
+
+    let contested = cadet_core::TaskKey::new("P", u32::MAX);
+    let theirs = arriving_task_with_uid("01ARZ3NDEKTSV4RRFFQ69G5FA3", &contested, "theirs", 2);
+    let mine = arriving_task_with_uid("01ARZ3NDEKTSV4RRFFQ69G5FA4", &contested, "mine", 3);
+    for t in [&theirs, &mine] {
+        cadet_core::Backend::put(&raw, t.clone(), None, cadet_core::PutOptions::default()).unwrap();
+    }
+
+    // The arm under test, asserted rather than assumed: without this the test
+    // would still pass while exercising `apply_delta`'s own (already guarded)
+    // cursor advance, and would pin nothing about the snapshot path.
+    match cadet_core::Backend::scan(&raw, Some(cadet_core::Cursor(b"0".to_vec()))).unwrap() {
+        cadet_core::ChangeSet::Snapshot { cursor, .. } => assert!(
+            cursor.is_some(),
+            "the fallback snapshot must carry the resume point this test is about"
+        ),
+        cadet_core::ChangeSet::Delta { .. } => {
+            panic!("a cursor below `prune_floor` must fall back to a full snapshot")
+        }
+    }
+
+    // A fresh index over the same database: no stored cursor, so every pass
+    // asks from zero and lands on the snapshot arm above.
+    let (app, _) = delta_key_fixture(&dir, u32::MAX);
+    for now in [3_000, 4_000] {
+        assert_eq!(app.reconcile(now).unwrap().renumbered, 0);
+        let warnings = app.drain_warnings();
+        for t in [&theirs, &mine] {
+            assert!(
+                warnings.contains(&keeps_the_duplicate_key_at_the_ceiling(&t.title)),
+                "the pass at t={now} must name `{}`, got {warnings:?}",
+                t.title
+            );
+            assert_eq!(stored_key(&raw, &t.uid), contested);
+        }
+        assert_eq!(
+            app.get_by_key(&cadet_core::TaskKey::new("P", 1))
+                .unwrap()
+                .uid,
+            innocent.uid,
+            "a row the hold did not name must still reach the cache"
+        );
+        assert_eq!(
+            app.get_by_key(&contested).unwrap().uid,
+            theirs.uid,
+            "the lower uid keeps the contested key at t={now}"
+        );
+        // On this arm the hidden-row warning is the user's only notice that a
+        // row went missing, so it has to repeat alongside the exhaustion one.
+        assert!(
+            warnings.contains(
+                &"2 tasks claim key P-4294967295 — `mine` is hidden from the list until that \
+                  is resolved"
+                    .to_string()
+            ),
+            "the pass at t={now} must report `mine` hidden, got {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn a_delta_hold_at_the_ceiling_still_caches_the_rows_it_did_not_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_key_fixture(&dir, u32::MAX - 1);
+    let resident = app.add("resident").unwrap();
+    assert_eq!(resident.key, cadet_core::TaskKey::new("P", u32::MAX));
+    app.reconcile(1_000).unwrap();
+    app.drain_warnings();
+
+    let free = cadet_core::TaskKey::new("P", 7);
+    let collider = arriving_task(&resident.key, "collider", 1);
+    let innocent = arriving_task(&free, "innocent", 2);
+    for t in [&collider, &innocent] {
+        cadet_core::Backend::put(&raw, t.clone(), None, cadet_core::PutOptions::default()).unwrap();
+    }
+
+    app.reconcile(2_000).unwrap();
+
+    assert_eq!(
+        app.get_by_key(&free).unwrap().uid,
+        innocent.uid,
+        "a row the hold did not name must still reach the cache"
+    );
+    assert_eq!(
+        app.get_by_key(&resident.key).unwrap().uid,
+        resident.uid,
+        "the resident must keep the contested key"
+    );
+    let mut listed: Vec<String> = app
+        .list(true)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.title)
+        .collect();
+    listed.sort();
+    assert_eq!(listed, vec!["innocent".to_string(), "resident".to_string()]);
+    assert_eq!(
+        app.drain_warnings(),
+        vec![held_back_at_the_ceiling("collider")]
+    );
+
+    assert_eq!(stored_key(&raw, &collider.uid), resident.key);
+    assert_eq!(stored_renumbered_from(&raw, &collider.uid), None);
+    assert_eq!(stored_key(&raw, &innocent.uid), free);
+    assert_eq!(stored_key(&raw, &resident.uid), resident.key);
+    assert_key_space_exhausted(&app.add("after").unwrap_err(), u32::MAX);
+}
+
+#[test]
+fn a_budget_hold_still_bumps_the_mark_past_the_rows_it_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_key_fixture(&dir, u32::MAX - 4);
+    let first = app.add("resident one").unwrap();
+    let second = app.add("resident two").unwrap();
+    assert_eq!(first.key, cadet_core::TaskKey::new("P", u32::MAX - 3));
+    assert_eq!(second.key, cadet_core::TaskKey::new("P", u32::MAX - 2));
+    app.reconcile(1_000).unwrap();
+    app.drain_warnings();
+
+    let survivor_key = cadet_core::TaskKey::new("P", u32::MAX - 1);
+    let one = arriving_task(&first.key, "collider one", 1);
+    let two = arriving_task(&second.key, "collider two", 2);
+    let survivor = arriving_task(&survivor_key, "survivor", 3);
+    for t in [&one, &two, &survivor] {
+        cadet_core::Backend::put(&raw, t.clone(), None, cadet_core::PutOptions::default()).unwrap();
+    }
+
+    let report = app.reconcile(2_000).unwrap();
+    assert_eq!(report.renumbered, 0);
+    assert_eq!(report.held_from_list, 2);
+    let mut warnings = app.drain_warnings();
+    warnings.sort();
+    assert_eq!(
+        warnings,
+        vec![
+            held_back_one_below_the_ceiling("collider one"),
+            held_back_one_below_the_ceiling("collider two"),
+        ]
+    );
+    assert_eq!(app.get_by_key(&survivor_key).unwrap().uid, survivor.uid);
+
+    assert_eq!(
+        app.add("after").unwrap().key,
+        cadet_core::TaskKey::new("P", u32::MAX),
+        "the mark must have moved past the row the hold left in the cache"
+    );
+    let mut keys: Vec<String> = app
+        .list(true)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.key.to_string())
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "P-4294967292".to_string(),
+            "P-4294967293".to_string(),
+            "P-4294967294".to_string(),
+            "P-4294967295".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn a_refused_pass_leaves_the_mark_where_it_found_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_key_fixture(&dir, 5);
+    let free = cadet_core::TaskKey::new("P", 9);
+    let innocent = arriving_task(&free, "innocent", 1);
+    let contested = cadet_core::TaskKey::new("P", u32::MAX);
+    let theirs = arriving_task_with_uid("01ARZ3NDEKTSV4RRFFQ69G5FC1", &contested, "theirs", 2);
+    let mine = arriving_task_with_uid("01ARZ3NDEKTSV4RRFFQ69G5FC2", &contested, "mine", 3);
+    for t in [&innocent, &theirs, &mine] {
+        cadet_core::Backend::put(&raw, t.clone(), None, cadet_core::PutOptions::default()).unwrap();
+    }
+
+    assert_eq!(app.reconcile(1_000).unwrap().held_from_list, 1);
+    let mut warnings = app.drain_warnings();
+    warnings.sort();
+    assert_eq!(
+        warnings,
+        vec![
+            "2 tasks claim key P-4294967295 — `mine` is hidden from the list until that is \
+             resolved"
+                .to_string(),
+            keeps_the_duplicate_key_at_the_ceiling("mine"),
+            keeps_the_duplicate_key_at_the_ceiling("theirs"),
+        ]
+    );
+
+    for t in [&theirs, &mine] {
+        cadet_core::Backend::delete(&raw, t.uid.clone(), None).unwrap();
+    }
+
+    let report = app.reconcile(2_000).unwrap();
+    assert_eq!(report.deleted, 2);
+    assert_eq!(report.held_from_list, 0);
+    assert_eq!(app.drain_warnings(), Vec::<String>::new());
+    assert_eq!(
+        app.list(true)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.title)
+            .collect::<Vec<String>>(),
+        vec!["innocent".to_string()]
+    );
+    assert_eq!(
+        app.add("after").unwrap().key,
+        cadet_core::TaskKey::new("P", 10),
+        "the ceiling a refused pass reported must not outlive the rows that caused it"
+    );
+}
+
+#[test]
+fn a_row_a_later_pass_holds_back_stops_being_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_key_fixture(&dir, u32::MAX - 1);
+    let resident = app.add("resident").unwrap();
+    assert_eq!(resident.key, cadet_core::TaskKey::new("P", u32::MAX));
+    let free = cadet_core::TaskKey::new("P", 7);
+    let wanderer = arriving_task(&free, "wanderer", 1);
+    cadet_core::Backend::put(
+        &raw,
+        wanderer.clone(),
+        None,
+        cadet_core::PutOptions::default(),
+    )
+    .unwrap();
+    app.reconcile(1_000).unwrap();
+    app.drain_warnings();
+    assert_eq!(app.get_by_key(&free).unwrap().uid, wanderer.uid);
+
+    let moved = cadet_core::Task {
+        key: resident.key.clone(),
+        ..wanderer.clone()
+    };
+    cadet_core::Backend::put(&raw, moved, None, cadet_core::PutOptions::default()).unwrap();
+
+    assert_eq!(app.reconcile(2_000).unwrap().held_from_list, 1);
+    assert_eq!(
+        app.drain_warnings(),
+        vec![held_back_at_the_ceiling("wanderer")]
+    );
+    assert_eq!(
+        app.list(true)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.title)
+            .collect::<Vec<String>>(),
+        vec!["resident".to_string()],
+        "a row reported held back must leave the list the earlier pass put it in"
+    );
+}
+
+#[test]
+fn a_three_member_duplicate_group_at_the_ceiling_keeps_one_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_key_fixture(&dir, u32::MAX);
+    let contested = cadet_core::TaskKey::new("P", u32::MAX);
+    let members = [
+        arriving_task_with_uid("01ARZ3NDEKTSV4RRFFQ69G5FD1", &contested, "first", 1),
+        arriving_task_with_uid("01ARZ3NDEKTSV4RRFFQ69G5FD2", &contested, "second", 2),
+        arriving_task_with_uid("01ARZ3NDEKTSV4RRFFQ69G5FD3", &contested, "third", 3),
+    ];
+    for t in &members {
+        cadet_core::Backend::put(&raw, t.clone(), None, cadet_core::PutOptions::default()).unwrap();
+    }
+
+    let report = app.reconcile(1_000).unwrap();
+    assert_eq!(report.renumbered, 0);
+    assert_eq!(report.held_from_list, 2);
+    let keeps = |title: &str| {
+        format!(
+            "moving 2 duplicate(s) off P-4294967295 needs more task key numbers than the 0 left \
+             above 4294967295 — `{title}` keeps the duplicate key until that is resolved"
+        )
+    };
+    let hidden = |title: &str| {
+        format!(
+            "3 tasks claim key P-4294967295 — `{title}` is hidden from the list until that is \
+             resolved"
+        )
+    };
+    let mut warnings = app.drain_warnings();
+    warnings.sort();
+    assert_eq!(
+        warnings,
+        vec![
+            hidden("second"),
+            hidden("third"),
+            keeps("first"),
+            keeps("second"),
+            keeps("third"),
+        ]
+    );
+    for t in &members {
+        assert_eq!(stored_key(&raw, &t.uid), contested);
+        assert_eq!(stored_renumbered_from(&raw, &t.uid), None);
+    }
+    assert_eq!(
+        app.list(true)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.title)
+            .collect::<Vec<String>>(),
+        vec!["first".to_string()]
+    );
+}
+
+#[test]
+fn a_pass_with_nothing_to_renumber_at_the_ceiling_is_silent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_key_fixture(&dir, u32::MAX - 1);
+    let resident = app.add("resident").unwrap();
+    assert_eq!(resident.key, cadet_core::TaskKey::new("P", u32::MAX));
+    app.reconcile(1_000).unwrap();
+    app.drain_warnings();
+
+    let free = cadet_core::TaskKey::new("P", 3);
+    let arrival = arriving_task(&free, "arrival", 1);
+    cadet_core::Backend::put(
+        &raw,
+        arrival.clone(),
+        None,
+        cadet_core::PutOptions::default(),
+    )
+    .unwrap();
+
+    let report = app.reconcile(2_000).unwrap();
+    assert_eq!(report.adopted, 1);
+    assert_eq!(report.renumbered, 0);
+    assert_eq!(report.held_from_list, 0);
+    assert_eq!(app.drain_warnings(), Vec::<String>::new());
+    assert_eq!(app.get_by_key(&free).unwrap().uid, arrival.uid);
+    let mut listed: Vec<String> = app
+        .list(true)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.title)
+        .collect();
+    listed.sort();
+    assert_eq!(listed, vec!["arrival".to_string(), "resident".to_string()]);
 }

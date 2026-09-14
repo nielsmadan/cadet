@@ -87,12 +87,19 @@ impl App {
                 .filter_map(|o| o.uid.as_ref().map(TaskUid::as_str))
                 .collect();
             let previously_cached = self.index.list_tasks(&self.project, true, &[])?;
-            let cached = self.assemble_cache(
+            // Queued, not dropped: a rejected pre-command reconcile returns
+            // before it assembles anything, so this is the only pass that
+            // sees these rows. Text the pre-command reconcile already warned
+            // is identical, and the CLI dedups it per invocation.
+            let (cached, hidden) = self.assemble_cache(
                 snapshot.complete,
                 tasks,
                 &observed,
                 previously_cached.iter(),
             )?;
+            for notice in hidden {
+                self.warn(notice);
+            }
             self.index.cache_tasks(&self.project, &cached)?;
         }
         Ok(())

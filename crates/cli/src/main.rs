@@ -325,9 +325,18 @@ fn parse_key(app: &App, raw: &str) -> Result<TaskKey, Box<dyn std::error::Error>
 
 /// The library deliberately never prints — a caller (here, the CLI) drains
 /// whatever a mutating command queued and decides how to show it.
-fn print_warnings(app: &App) {
+// Keyed by project because `held_back_warning` names no key, so two projects
+// can queue identical text about different rows.
+pub(crate) fn print_warnings(app: &App) {
+    static SHOWN: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
+    > = std::sync::OnceLock::new();
+    let shown = SHOWN.get_or_init(Default::default);
+    let mut shown = shown.lock().unwrap_or_else(|e| e.into_inner());
     for w in app.drain_warnings() {
-        eprintln!("⚠ {w}");
+        if shown.insert((app.project().to_string(), w.clone())) {
+            eprintln!("⚠ {w}");
+        }
     }
 }
 
@@ -1196,14 +1205,41 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             let r = app.adopt_pending(now)?;
+            print_warnings(&app);
+            // "adopted 0 note(s)" over a run that held every note back is the
+            // same fake success the local-db gate above rules out.
+            if r.adopted + r.copies == 0 && r.held_adoptions > 0 {
+                return Err(format!(
+                    "no note could be adopted — {} note(s) are held back until the key \
+                     number(s) above are resolved",
+                    r.held_adoptions
+                )
+                .into());
+            }
             // A forced `PendingCopy` lands in `copies`, not `adopted` — both
             // are notes the user just asked to be given an identity.
             println!("adopted {} note(s)", r.adopted + r.copies);
-            print_warnings(&app);
         }
         Cmd::Doctor {
             cmd: Some(DoctorCmd::RepairState { from, to }),
         } => {
+            if report.held_from_list > 0 {
+                return Err(format!(
+                    "{} task(s) are held back from the list, so the tasks in `{from}` cannot be \
+                     enumerated — resolve the duplicate key(s) above first and run this again",
+                    report.held_from_list
+                )
+                .into());
+            }
+            // A rejected scan reports no holds at all, so the count above
+            // cannot speak for a listing this pass never assembled.
+            if report.scan_rejected.is_some() {
+                return Err(format!(
+                    "the scan was rejected, so the tasks in `{from}` cannot be enumerated — \
+                     fix the unreadable file(s) named above and run this again"
+                )
+                .into());
+            }
             let filter = TaskFilter {
                 states: vec![from.clone()],
                 ..Default::default()

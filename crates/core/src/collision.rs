@@ -17,10 +17,19 @@ pub struct Resolution {
     pub renumbered_from: Option<TaskKey>,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("no key number above {floor} is available")]
-pub struct KeyNumbersExhausted {
+#[derive(Debug, Clone)]
+pub struct UnresolvedGroup {
+    pub key: TaskKey,
+    /// Highest number already spoken for when this group was reached, so the
+    /// caller can say how many were actually left rather than claiming none.
     pub floor: u32,
+    pub members: Vec<Candidate>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CollisionOutcome {
+    pub resolutions: Vec<Resolution>,
+    pub unresolved: Vec<UnresolvedGroup>,
 }
 
 /// Order-independent resolution of duplicate keys across a complete scan.
@@ -28,10 +37,13 @@ pub struct KeyNumbersExhausted {
 /// The counter's floor is the greater of `high_water` and the maximum key
 /// number present in `candidates`, so renumbering can never collide with a
 /// key already visible in this batch. Spec §5.
-pub fn resolve_collisions(
-    candidates: Vec<Candidate>,
-    high_water: u32,
-) -> Result<Vec<Resolution>, KeyNumbersExhausted> {
+///
+/// Partial by design: a group with no numbers left for its losers is reported
+/// in `unresolved` and spends nothing, rather than aborting the whole call.
+/// It spending nothing is what frees those numbers, so a later group can be
+/// given a number it could not otherwise have had. Each group is measured
+/// against the same unadvanced counter, so more than one can go unresolved.
+pub fn resolve_collisions(candidates: Vec<Candidate>, high_water: u32) -> CollisionOutcome {
     let observed_max = candidates
         .iter()
         .map(|c| c.task.key.number)
@@ -39,16 +51,18 @@ pub fn resolve_collisions(
         .unwrap_or(0);
     let mut next = high_water.max(observed_max);
 
+    // Ordered by key, not insertion: near the ceiling the running budget
+    // decides which groups fit, so insertion order would reach the candidates.
     let mut groups: BTreeMap<TaskKey, Vec<Candidate>> = BTreeMap::new();
     for c in candidates {
         groups.entry(c.task.key.clone()).or_default().push(c);
     }
 
-    let mut out = Vec::new();
+    let mut out = CollisionOutcome::default();
 
     for (key, mut group) in groups {
         if group.len() == 1 {
-            out.push(Resolution {
+            out.resolutions.push(Resolution {
                 path: group.remove(0).path,
                 new_key: None,
                 renumbered_from: None,
@@ -62,26 +76,34 @@ pub fn resolve_collisions(
                 .then_with(|| canonical_projection(&a.task).cmp(&canonical_projection(&b.task)))
                 .then_with(|| a.path.cmp(&b.path))
         });
+        // Whole group or none of it: numbering some of the losers leaves the
+        // key duplicated anyway and spends numbers a later group could use.
+        if group.len() as u64 - 1 > u64::from(u32::MAX - next) {
+            out.unresolved.push(UnresolvedGroup {
+                key,
+                floor: next,
+                members: group,
+            });
+            continue;
+        }
         let mut it = group.into_iter();
         if let Some(keeper) = it.next() {
-            out.push(Resolution {
+            out.resolutions.push(Resolution {
                 path: keeper.path,
                 new_key: None,
                 renumbered_from: None,
             });
         }
         for loser in it {
-            next = next
-                .checked_add(1)
-                .ok_or(KeyNumbersExhausted { floor: next })?;
-            out.push(Resolution {
+            next = next.checked_add(1).expect("group budget checked above");
+            out.resolutions.push(Resolution {
                 path: loser.path,
                 new_key: Some(TaskKey::new(key.prefix.clone(), next)),
                 renumbered_from: Some(key.clone()),
             });
         }
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -111,20 +133,26 @@ mod tests {
         }
     }
 
+    fn settled(out: CollisionOutcome) -> Vec<Resolution> {
+        assert!(out.unresolved.is_empty(), "expected every group to fit");
+        out.resolutions
+    }
+
     #[test]
     fn no_collision_leaves_keys_untouched() {
-        let out = resolve_collisions(vec![cand(1, 10, "a.md", "x"), cand(2, 20, "b.md", "y")], 2)
-            .unwrap();
+        let out = settled(resolve_collisions(
+            vec![cand(1, 10, "a.md", "x"), cand(2, 20, "b.md", "y")],
+            2,
+        ));
         assert!(out.iter().all(|r| r.new_key.is_none()));
     }
 
     #[test]
     fn earlier_created_keeps_the_key() {
-        let out = resolve_collisions(
+        let out = settled(resolve_collisions(
             vec![cand(4, 200, "b.md", "y"), cand(4, 100, "a.md", "x")],
             4,
-        )
-        .unwrap();
+        ));
         let keeper = out.iter().find(|r| r.path == "a.md").unwrap();
         let loser = out.iter().find(|r| r.path == "b.md").unwrap();
         assert!(keeper.new_key.is_none());
@@ -137,8 +165,8 @@ mod tests {
         let a = cand(4, 100, "a.md", "x");
         let b = cand(4, 200, "b.md", "y");
         let c = cand(4, 300, "c.md", "z");
-        let fwd = resolve_collisions(vec![a.clone(), b.clone(), c.clone()], 4).unwrap();
-        let rev = resolve_collisions(vec![c, b, a], 4).unwrap();
+        let fwd = settled(resolve_collisions(vec![a.clone(), b.clone(), c.clone()], 4));
+        let rev = settled(resolve_collisions(vec![c, b, a], 4));
         let norm = |mut v: Vec<Resolution>| {
             v.sort_by(|x, y| x.path.cmp(&y.path));
             v.into_iter()
@@ -160,39 +188,111 @@ mod tests {
         z.task.uid = uid.clone();
         let mut a = cand(4, 100, "a.md", "same");
         a.task.uid = uid;
-        let out = resolve_collisions(vec![z, a], 4).unwrap();
+        let out = settled(resolve_collisions(vec![z, a], 4));
         let keeper = out.iter().find(|r| r.new_key.is_none()).unwrap();
         assert_eq!(keeper.path, "a.md");
     }
 
     #[test]
     fn renumbering_starts_above_the_high_water_mark() {
-        let out = resolve_collisions(
+        let out = settled(resolve_collisions(
             vec![cand(4, 100, "a.md", "x"), cand(4, 200, "b.md", "y")],
             40,
-        )
-        .unwrap();
+        ));
         let loser = out.iter().find(|r| r.path == "b.md").unwrap();
         assert_eq!(loser.new_key, Some(TaskKey::new("P", 41)));
     }
 
     #[test]
-    fn renumbering_fails_when_the_floor_is_the_largest_key_number() {
-        let err = resolve_collisions(
+    fn a_group_with_no_numbers_left_is_reported_unresolved() {
+        let out = resolve_collisions(
             vec![cand(4, 100, "a.md", "x"), cand(4, 200, "b.md", "y")],
             u32::MAX,
-        )
-        .unwrap_err();
-        assert_eq!(err.floor, u32::MAX);
+        );
+        assert!(out.resolutions.is_empty());
+        assert_eq!(out.unresolved.len(), 1);
+        assert_eq!(out.unresolved[0].key, TaskKey::new("P", 4));
+        assert_eq!(out.unresolved[0].floor, u32::MAX);
+        let mut paths: Vec<&str> = out.unresolved[0]
+            .members
+            .iter()
+            .map(|m| m.path.as_str())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["a.md", "b.md"]);
+    }
+
+    #[test]
+    fn a_group_that_fits_is_resolved_while_one_that_does_not_is_reported() {
+        // Two numbers left: `P-4` needs one and gets it; `P-5` needs two.
+        let out = resolve_collisions(
+            vec![
+                cand(4, 100, "a1.md", "x"),
+                cand(4, 200, "a2.md", "y"),
+                cand(5, 100, "b1.md", "p"),
+                cand(5, 200, "b2.md", "q"),
+                cand(5, 300, "b3.md", "r"),
+            ],
+            u32::MAX - 2,
+        );
+        let a2 = out
+            .resolutions
+            .iter()
+            .find(|r| r.path == "a2.md")
+            .expect("the group that fits is resolved");
+        assert_eq!(a2.new_key, Some(TaskKey::new("P", u32::MAX - 1)));
+        assert_eq!(a2.renumbered_from, Some(TaskKey::new("P", 4)));
+        assert_eq!(out.unresolved.len(), 1);
+        assert_eq!(out.unresolved[0].key, TaskKey::new("P", 5));
+        assert_eq!(out.unresolved[0].members.len(), 3);
+    }
+
+    #[test]
+    fn a_group_too_large_to_fit_spends_nothing() {
+        // `P-4` needs two numbers and one is left, so `P-9`'s single loser
+        // still gets it.
+        let out = resolve_collisions(
+            vec![
+                cand(4, 100, "a1.md", "x"),
+                cand(4, 200, "a2.md", "y"),
+                cand(4, 300, "a3.md", "z"),
+                cand(9, 100, "b1.md", "p"),
+                cand(9, 200, "b2.md", "q"),
+            ],
+            u32::MAX - 1,
+        );
+        let b2 = out
+            .resolutions
+            .iter()
+            .find(|r| r.path == "b2.md")
+            .expect("the later group still fits");
+        assert_eq!(b2.new_key, Some(TaskKey::new("P", u32::MAX)));
+        assert_eq!(out.unresolved.len(), 1);
+        assert_eq!(out.unresolved[0].key, TaskKey::new("P", 4));
+    }
+
+    #[test]
+    fn a_group_that_exactly_fits_is_renumbered() {
+        let out = settled(resolve_collisions(
+            vec![
+                cand(4, 100, "a.md", "x"),
+                cand(4, 200, "b.md", "y"),
+                cand(4, 300, "c.md", "z"),
+            ],
+            u32::MAX - 2,
+        ));
+        let b = out.iter().find(|r| r.path == "b.md").unwrap();
+        let c = out.iter().find(|r| r.path == "c.md").unwrap();
+        assert_eq!(b.new_key, Some(TaskKey::new("P", u32::MAX - 1)));
+        assert_eq!(c.new_key, Some(TaskKey::new("P", u32::MAX)));
     }
 
     #[test]
     fn renumbering_one_below_the_largest_key_number_succeeds() {
-        let out = resolve_collisions(
+        let out = settled(resolve_collisions(
             vec![cand(4, 100, "a.md", "x"), cand(4, 200, "b.md", "y")],
             u32::MAX - 1,
-        )
-        .unwrap();
+        ));
         let loser = out.iter().find(|r| r.path == "b.md").unwrap();
         assert_eq!(loser.new_key, Some(TaskKey::new("P", u32::MAX)));
     }
@@ -212,18 +312,16 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let order1 = resolve_collisions(
+        let order1 = settled(resolve_collisions(
             vec![a.clone(), b.clone(), c.clone(), d.clone(), e.clone()],
             4,
-        )
-        .unwrap();
-        let order2 = resolve_collisions(
+        ));
+        let order2 = settled(resolve_collisions(
             vec![e.clone(), d.clone(), c.clone(), b.clone(), a.clone()],
             4,
-        )
-        .unwrap();
+        ));
         // Interleaved: alternates between the two groups.
-        let order3 = resolve_collisions(vec![d, a, e, b, c], 4).unwrap();
+        let order3 = settled(resolve_collisions(vec![d, a, e, b, c], 4));
 
         let n1 = norm(order1);
         assert_eq!(n1, norm(order2));
@@ -232,15 +330,14 @@ mod tests {
 
     #[test]
     fn losers_are_renumbered_in_sorted_order() {
-        let out = resolve_collisions(
+        let out = settled(resolve_collisions(
             vec![
                 cand(4, 300, "c.md", "z"),
                 cand(4, 100, "a.md", "x"),
                 cand(4, 200, "b.md", "y"),
             ],
             4,
-        )
-        .unwrap();
+        ));
         let b = out.iter().find(|r| r.path == "b.md").unwrap();
         let c = out.iter().find(|r| r.path == "c.md").unwrap();
         assert_eq!(b.new_key, Some(TaskKey::new("P", 5)));
@@ -249,25 +346,24 @@ mod tests {
 
     #[test]
     fn empty_input_and_single_candidate_are_no_ops() {
-        let out = resolve_collisions(vec![], 5).unwrap();
+        let out = settled(resolve_collisions(vec![], 5));
         assert!(out.is_empty());
 
-        let out = resolve_collisions(vec![cand(1, 10, "a.md", "x")], 5).unwrap();
+        let out = settled(resolve_collisions(vec![cand(1, 10, "a.md", "x")], 5));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].new_key, None);
     }
 
     #[test]
     fn renumbering_never_collides_with_a_key_already_in_the_batch() {
-        let out = resolve_collisions(
+        let out = settled(resolve_collisions(
             vec![
                 cand(4, 200, "b.md", "y"),
                 cand(4, 100, "a.md", "x"),
                 cand(5, 50, "live.md", "w"),
             ],
             4,
-        )
-        .unwrap();
+        ));
         let loser = out.iter().find(|r| r.path == "b.md").unwrap();
         assert_ne!(loser.new_key, Some(TaskKey::new("P", 5)));
         let live = out.iter().find(|r| r.path == "live.md").unwrap();

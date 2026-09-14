@@ -467,6 +467,23 @@ impl SqliteIndex {
         Ok(())
     }
 
+    /// Drops just these tasks from the cached view, leaving `entries` and the
+    /// identity they record alone. The counterpart to `cache_upsert_tasks`
+    /// for a delta pass that decided a row must not be listed.
+    pub fn cache_forget_tasks(&self, project: &str, uids: &[TaskUid]) -> Result<(), IndexError> {
+        let tx = self.conn.unchecked_transaction()?;
+        for uid in uids {
+            for table in ["tasks", "task_tags", "task_fields"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE project = ?1 AND uid = ?2"),
+                    params![project, uid.as_str()],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Replaces just these tasks in the cached view, leaving every other
     /// cached task alone. `cache_tasks` deletes the whole project first,
     /// which a delta must not do — it describes a change, not the store.
@@ -1318,6 +1335,60 @@ mod tests {
             .unwrap();
         assert_eq!(tag_count, 0, "forget must remove the uid's tags too");
         assert_eq!(field_count, 0, "forget must remove the uid's fields too");
+    }
+
+    #[test]
+    fn cache_forget_tasks_drops_the_cached_row_but_keeps_the_identity() {
+        let i = idx();
+        let kept = entry("kept.md");
+        let forgotten = entry("forgotten.md");
+        i.apply("p", &[kept.clone(), forgotten.clone()]).unwrap();
+        let mut t = task_with_uid(forgotten.uid.clone(), 1, "forgotten");
+        t.tags = vec!["a".into()];
+        t.fields.insert("x".into(), FieldValue::Int(1));
+        i.cache_tasks("p", &[t, task_with_uid(kept.uid.clone(), 2, "kept")])
+            .unwrap();
+
+        i.cache_forget_tasks("p", std::slice::from_ref(&forgotten.uid))
+            .unwrap();
+
+        let after = i.list_tasks("p", true, &[]).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].title, "kept");
+        let tag_count: i64 = i
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_tags WHERE project = 'p' AND uid = ?1",
+                params![forgotten.uid.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tag_count, 0);
+        let entries = i.view("p").unwrap().entries;
+        assert!(
+            entries.iter().any(|e| e.uid == forgotten.uid),
+            "forgetting a cached row must leave the identity record standing"
+        );
+    }
+
+    #[test]
+    fn cache_forget_tasks_leaves_another_projects_row_alone() {
+        let i = idx();
+        let shared = entry("shared.md");
+        i.apply("p", std::slice::from_ref(&shared)).unwrap();
+        i.apply("q", std::slice::from_ref(&shared)).unwrap();
+        i.cache_tasks("p", &[task_with_uid(shared.uid.clone(), 1, "in p")])
+            .unwrap();
+        i.cache_tasks("q", &[task_with_uid(shared.uid.clone(), 1, "in q")])
+            .unwrap();
+
+        i.cache_forget_tasks("p", std::slice::from_ref(&shared.uid))
+            .unwrap();
+
+        assert_eq!(i.list_tasks("p", true, &[]).unwrap().len(), 0);
+        let q = i.list_tasks("q", true, &[]).unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].title, "in q");
     }
 
     #[test]
