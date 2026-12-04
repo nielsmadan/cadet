@@ -1,44 +1,108 @@
 # Architecture
 
+## Contents
+
+- [Source-of-truth boundary](#source-of-truth-boundary)
+- [Crates](#crates)
+- [Boundaries](#boundaries)
+- [How a command runs](#how-a-command-runs)
+- [Tests that guard the design](#tests-that-guard-the-design)
+- [Why](#why)
+
 ## Source-of-truth boundary
 
-The selected backend is authoritative for task content.
-The local SQLite index is a disposable read model: deleting it and reconciling against the same backend restores everything the backend contains.
+The selected backend is authoritative for task content. The local SQLite index is a disposable
+read model: deleting it and reconciling against the same backend restores everything the
+backend contains ([ADR 0001](decisions/0001-disposable-index.md)), apart from the key
+high-water mark ([reconcile.md](reconcile.md#gotchas)).
 
-Two pieces of local data are deliberately durable exceptions:
+Two pieces of local state are not rebuilt by reconciliation:
 
-- the project registry, which tells a fresh installation where each backend lives;
-- optional Git safety state for Markdown projects.
+- the registry (`config.toml`), which tells a fresh installation where each backend lives;
+- the git safety net of each Markdown project, whose undo history goes with it.
 
-The local-database backend is itself canonical storage, so it is not the same database as the disposable read index.
+The local-db backend is itself canonical storage, so its database is not the same thing as the
+disposable index.
 
-## Crate boundaries
+## Crates
 
-`core` owns the domain model, validation, workflow rules, identity resolution, and traits without filesystem, SQLite, or network orchestration.
-`app` owns reconciliation, writes, backend/index coordination, deletion guards, and Git side effects.
-Backend and index implementations sit behind the traits defined by Core, and the CLI remains a thin caller of App.
+| Crate | Owns | Depends on |
+|---|---|---|
+| `core` | Task model, `project.toml` parsing, validation, workflow transitions, identity resolution, key-collision resolution, revision hashing, due-date parsing, list filters, the `Backend` trait and its conformance suite | no I/O crates |
+| `backend-markdown` | One Markdown file per task; frontmatter parsing and splicing; cloud-placeholder probing | `core` |
+| `backend-local-db` | Tasks in a SQLite file, with a change sequence that serves deltas | `core`, `rusqlite` |
+| `store-sqlite` | The disposable read index shared by every project (`SqliteIndex`) | `core`, `rusqlite` |
+| `app` | `App`: reconciliation, the write path, deletion guards, the git safety net | `core`, `store-sqlite`, `backend-markdown` |
+| `cli` | The `cadet` binary: registry, project selection, argument parsing, output | all of the above |
 
-Backend values cross the trait boundary by value.
-This keeps the boundary compatible with future UniFFI consumers, which cannot implement foreign trait methods that borrow Rust values.
+`app` sees backends only through `Box<dyn Backend>`. The index has no trait: `app` holds the
+concrete `SqliteIndex`, and `core` defines only the `IndexView` and `IndexEntry` it reads
+(`crates/core/src/identity.rs`). The CLI decides which backend a project
+gets and builds the `App` in `open_app` (`crates/cli/src/main.rs:226`), and otherwise stays a
+thin caller of `App`.
 
-## Read, write, and reconcile
+## Boundaries
 
-- Reads come from the local index after reconciliation.
-- Writes validate in Core, write conditionally to the backend, refresh the index, and apply the backend's safety integration.
-- Reconciliation consumes a backend `ChangeSet` and updates the index.
+- **`core` performs no I/O.** Time comes in as arguments (`ScanClock`, a `today` date), and
+  config parsing takes a string someone else read. No filesystem, SQLite or network
+  orchestration lives there. `crates/app/tests/purity.rs` enforces this with an allow-list of
+  `core` dependencies and a scan of its source for `std` I/O.
+- **All task-file I/O goes through the backend.** `app` never touches a project folder.
+  `Backend::adopt` and `Backend::location_of` exist so reconciliation and the git safety net
+  can name files without opening them (`crates/core/src/backend.rs:94`).
+- **The `Backend` trait takes every parameter by value**, so a future Swift implementation
+  through UniFFI stays possible: UniFFI consumers cannot implement foreign trait methods that
+  borrow Rust values.
+- **`app` never prints.** Non-fatal problems queue in `App::warn`; the CLI drains them with
+  `drain_warnings` after each command (`print_warnings`, `crates/cli/src/main.rs:330`). It
+  prints each warning once per project per invocation, and escapes control and bidirectional
+  override characters in it, as it does in the titles, states, fields and bodies of its
+  plain-text output, so a hand-written value cannot rewrite the terminal.
+- **The CLI reads `project.toml` itself** for argument checks (field names, states) because
+  `App` does not expose its backend (`load_config` in `crates/cli/src/main.rs`).
 
-`ChangeSet::Snapshot` and `ChangeSet::Delta` are distinct contracts.
-A snapshot states whether it is complete and may carry a resume cursor; a delta contains only upserts, deletes, and its next cursor.
-Deletion inference is legal only from a complete snapshot.
+## How a command runs
 
-Backend revisions are content hashes over a canonical projection.
-Conditional writes detect a stale index but do not pretend the filesystem offers an atomic compare-and-swap across processes.
+1. `Registry::load` reads `config.toml` from the Cadet home
+   ([configuration.md](configuration.md)).
+2. `cadet project …` runs against the registry alone and never opens a backend, apart from
+   the state commands, which open the project to move its tasks.
+   `cadet ls --all-projects` repeats steps 5-7 for every registered project.
+3. `dirmatch::resolve` picks the project: `--project`, then `CADET_PROJECT`, then a matching
+   `dirs` pattern, then the registry default.
+4. `cadet add` turns its title shorthand, flags, defaults and any interactive wizard answers
+   into a `TaskDraft` before the backend is opened; the task itself is written after step 6.
+5. `open_app` opens `index.db`, the project's backend, and for Markdown projects a `GitNet`.
+6. `App::reconcile` brings the index up to date with the backend
+   ([reconcile.md](reconcile.md)). It runs before **every** task command, `ls` and `show`
+   included, so any command can adopt notes, renumber keys or confirm deletions.
+7. The command runs:
+   - `ls` reads the index's display cache. `show` and `edit` read the task from the backend.
+   - Writes go through `App` (`crates/app/src/write.rs`): validate in `core`, then
+     `Backend::put` with the revision the task was read at, then refresh the display cache
+     with a fresh `scan(None)`, then commit the written files to the git safety net. A failed
+     cache refresh or commit becomes a warning, never an error, because the backend write has
+     already landed and a retry would duplicate it.
+   - `undo` resets the safety net and then reconciles with immediate deletion
+     (`App::reconcile_after_undo`).
 
-## Identity
+For a Markdown project each command walks and probes every `.md` file under the project folder
+at least once, so command latency grows with the folder size.
 
-Every task has an immutable ULID `uid` and a mutable human-facing project key.
-The UID drives reconciliation and identity; renumbering a collision changes only the display key.
+## Tests that guard the design
 
-Collision resolution is whole-scan and order-independent.
-It ranks candidates using creation time, canonical content/hash, and path so every device selects the same winner from the same snapshot.
-Retired keys are not reused.
+- `crates/core/src/conformance.rs`: the contract every backend must pass (round-trip of every
+  persisted field, a default `put` carrying a task forward unchanged, stale-revision rejection,
+  scans seeing external changes, complete `scan(None)`, deletion, deltas reconstructing the
+  snapshot). Both backends' `tests/backend.rs` run it, and
+  `crates/core/tests/conformance.rs` proves it fails a deliberately broken backend.
+- `crates/app/tests/properties.rs`: deleting the index and reconciling again yields the same
+  tasks with the same keys.
+- `crates/app/tests/reconcile.rs` and `crates/cli/tests/cli.rs`: end-to-end behaviour of
+  reconciliation and of each command.
+
+## Why
+
+The domain rules live in a pure crate so they can be tested without a filesystem and reused by
+other front ends; the purity test names WASM and Swift as targets. The CLI is the only front
+end today. The larger choices are recorded in [decisions/](decisions/).

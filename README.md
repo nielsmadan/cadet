@@ -1,23 +1,70 @@
 # Cadet
 
-Cadet is a local-first task manager whose canonical data lives in a project-selected backend.
-It keeps a disposable SQLite read index so commands stay fast while backend data remains recoverable and portable.
+Cadet is a local-first task manager for the command line. Each project keeps its tasks in a
+backend chosen when the project is created:
 
-The workspace contains a pure domain crate, application orchestration, two backends, the read index, and a CLI:
+- **markdown**: a folder of notes, one file per task with YAML frontmatter. The files stay
+  hand-editable and can sit inside an Obsidian vault or a synced folder.
+- **local-db**: a single SQLite file that only Cadet writes.
 
-- `crates/core` — tasks, workflows, validation, identity, and backend/index contracts.
-- `crates/app` — reconciliation, writes, deletion safety, and optional Git safety.
-- `crates/backend-markdown` — one Markdown file per task.
-- `crates/backend-local-db` — canonical SQLite storage with cursor deltas.
-- `crates/store-sqlite` — disposable local read index.
-- `crates/cli` — the `cadet` command.
+The backend holds the real data, so it stays recoverable and portable. A local SQLite index
+keeps commands fast and can be deleted at any time: the next command rebuilds it from the
+backends.
 
-Start with [the architecture](docs/architecture.md), then read the relevant [Markdown](docs/backends/markdown.md) or [local database](docs/backends/local-db.md) backend contract.
-Deletion and collision protections are documented in [sync safety](docs/sync-safety.md); known gaps are in [the roadmap](docs/roadmap.md).
+## Install
+
+Cadet needs a Rust toolchain. `git` is optional; Markdown projects use it to record every
+change Cadet makes, which is what `cadet undo` reverts.
+
+```bash
+just install      # cargo install --path crates/cli --locked --force
+cadet --version
+```
+
+## Quick start
+
+```bash
+cadet project add demo --path ~/notes/demo/tasks
+cadet add "[bug] Fix the login redirect | Users land on a blank page" --due tomorrow --priority high
+cadet add "Write the release notes"
+cadet ls
+cadet mv DEMO-1 doing
+cadet done DEMO-2
+cadet undo
+```
+
+`[bug]` in a title becomes a tag, and the text after ` | ` becomes the task body. Tasks get keys
+such as `DEMO-1`; a command also accepts the bare number or the start of a title. The first
+project added becomes the default; `cadet project use <id>` changes it, `--project <id>` picks
+one for a single command, and `cadet project dirs <id> --add <dir>` selects a project whenever
+Cadet runs inside that directory.
+
+Run `cadet --help` or `cadet <command> --help` for every command and flag.
+
+## Documentation
+
+[docs/overview.md](docs/overview.md) indexes the design docs: architecture, reconciliation,
+storage formats and the Markdown file contract, configuration, known limitations, and the
+decision records.
 
 ## Development
 
+The workspace holds a pure domain crate, application orchestration, two backends, the read
+index, and the CLI:
+
+- `crates/core`: tasks, workflows, validation, identity, the `Backend` trait, and the index view identity resolution reads.
+- `crates/app`: reconciliation, writes, deletion safety, and the optional git safety net.
+- `crates/backend-markdown`: one Markdown file per task.
+- `crates/backend-local-db`: canonical SQLite storage with cursor deltas.
+- `crates/store-sqlite`: the disposable local read index.
+- `crates/cli`: the `cadet` command.
+
 ```bash
-just check
-just test
+just setup        # fetch dependencies, install git hooks, run doctor
+just check        # tests, clippy with -D warnings, cargo fmt --check
+just test         # tests only
+just run ls       # run the dev build without installing it
 ```
+
+Every task command reconciles first and can write to project files, so set `CADET_HOME` to a
+scratch directory before `just run`.

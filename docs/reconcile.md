@@ -1,0 +1,186 @@
+# Reconciliation
+
+How the index converges with a project's backend, and the rules that keep a half-synced folder
+from destroying data. Cadet treats an incomplete or surprising scan as uncertainty, not as
+permission to delete. Entry point: `App::reconcile_with` (`crates/app/src/reconcile.rs:237`).
+
+## Contents
+
+- [Snapshots and deltas](#snapshots-and-deltas)
+- [Identity resolution](#identity-resolution)
+- [Safety guards](#safety-guards)
+- [Key collisions and renumbering](#key-collisions-and-renumbering)
+- [Running out of key numbers](#running-out-of-key-numbers)
+- [Revisions and conditional writes](#revisions-and-conditional-writes)
+- [Explicit deletes and undo](#explicit-deletes-and-undo)
+- [Recovery](#recovery)
+- [Gotchas](#gotchas)
+- [Why](#why)
+
+## Snapshots and deltas
+
+`Backend::scan` returns a `ChangeSet` (`crates/core/src/backend.rs:11`). The two variants are
+distinct contracts:
+
+- **`Snapshot`**: every task the backend can see, a `complete` flag, and an optional resume
+  cursor. The Markdown backend always returns one, without a cursor. Only a complete snapshot
+  may establish that a task is gone.
+- **`Delta`**: upserts, deleted uids and the next cursor, nothing else. The local-db backend
+  returns one when the index holds a cursor it can still serve
+  ([storage.md](storage.md#local-db-backend)).
+
+Reconcile always passes the stored cursor, or `0` when there is none, so a delta-capable
+backend answers a first scan with everything plus a cursor.
+
+A delta is authoritative: deletes are forgotten at once and upserts are applied without any
+waiting period. The rest of this page is mostly about the snapshot path, where absence and
+newness are ambiguous.
+
+If the snapshot matches the index exactly (same uid, path and revision for every entry, nothing
+pending, display cache current) reconcile returns without writing anything.
+
+## Identity resolution
+
+Every task has an immutable ULID `uid` and a mutable human-facing key. The uid drives
+reconciliation and identity; renumbering a collision changes only the key
+([ADR 0002](decisions/0002-uid-identity-and-display-key.md)).
+
+`resolve_identity` (`crates/core/src/identity.rs:159`) is pure: it compares the snapshot with
+the index's `IndexView` and returns one `Outcome` per observation. Rows are classified in path
+order, so the result does not depend on directory walk order.
+
+| Observation | Outcome |
+|---|---|
+| Task file with no readable `uid` | `PendingAdoption`, then `Adopt` once the grace period passes: Cadet stamps a new `uid`, `key`, `created` and `updated` into the file |
+| `uid` the index has never seen | `Adopt`, registered as is; the file is not written |
+| Known `uid` at its recorded path | `Update` |
+| Known `uid` at a new path, old path gone | `Rename` |
+| `uid` already claimed by another live path | `PendingCopy`, then `Copy`: the copy gets a fresh `uid` and key plus `possible_duplicate_of` naming the original. The path the index already records keeps the `uid`; failing that, the lexicographically smallest path does |
+| Known `uid` absent from the snapshot | `PendingDeletion`, then `Delete` once the grace period passes |
+
+While a copy is pending it stays out of the task list, and a warning names it.
+
+## Safety guards
+
+These rules replace filesystem tombstones for the Markdown backend, and keep a partial sync or
+a transient directory failure from becoming mass deletion.
+
+1. **Deletion needs a complete snapshot.** If any known `uid` is absent and the snapshot is
+   incomplete, the whole scan is rejected. The Markdown backend marks a snapshot incomplete
+   when a file cannot be probed or read, or when a file is a cloud placeholder (macOS only:
+   the `SF_DATALESS` flag or a `.<name>.icloud` sidecar, `crates/backend-markdown/src/probe.rs`).
+   A file whose `uid` is missing or invalid does not make the snapshot incomplete: it is an
+   adoption candidate, so the uid it used to carry counts as absent.
+2. **A large drop is not evidence.** If more than 5 known uids **and** more than 10 % of them
+   are missing, the whole scan is rejected (`DROP_ABSOLUTE`, `DROP_FRACTION` in
+   `identity.rs`).
+3. **Grace period.** Absence must persist for `GRACE_MS` (60 s) before a deletion is
+   confirmed. Every write reconcile makes to a file it did not just write (adoption, copy,
+   renumber) needs the file observed at the same revision in two scans at least 60 s apart;
+   changed content restarts the clock. Pending state lives in the index tables `pending`,
+   `pending_deletions` and `pending_renumbers`, and stays there until a later observation
+   shows the change settled.
+
+A rejected scan applies none of its outcomes, including unrelated updates; reads keep coming
+from the existing index, and the CLI prints why. A task waiting out its deletion grace period
+stays in the list until the deletion is confirmed.
+
+`cadet adopt` turns every pending adoption and pending copy into an immediate one. It does not
+shorten deletion grace periods. `cadet doctor` reports pending adoptions, pending deletions,
+recorded and pending renumbers, and tasks stranded in states the workflow no longer declares.
+
+## Key collisions and renumbering
+
+Two files can carry the same key, for example when two machines each create the next task
+before syncing. `resolve_collisions` (`crates/core/src/collision.rs:46`) runs over every
+parsed task, whatever its prefix, so input order cannot decide the winner:
+
+- Within a group sharing a key, the earliest `created` keeps it; ties break on the canonical
+  projection and then on the path, so every machine picks the same winner from the same scan.
+- Each loser gets the next number above both the stored high-water mark and the highest key in
+  the scan, under the project's own prefix, and records the old key in `renumbered_from`.
+
+The index shows the new key immediately. On the snapshot path the file is rewritten only after
+the grace period and only from a complete snapshot; until then the task counts as a pending
+renumber. On the delta path the loser is rewritten at once, and an upsert whose key collides
+with a different uid already in the display cache is renumbered too. A task the resolver could
+not place in the display cache (a duplicate `uid` or key carried over from the previous cache)
+is dropped from the list with a warning instead of failing the command.
+
+The high-water mark is stored per project in the index and only ever rises. Each snapshot
+raises it to the highest live key with the project's prefix, so an index rebuild never mints a
+key that is on disk. A retired key is not reused while the index survives; see
+[Gotchas](#gotchas) for what deleting the index does.
+
+## Running out of key numbers
+
+Key numbers are `u32`, so the largest is 4294967295. Nothing aborts a reconcile at that
+ceiling; Cadet holds back what it cannot number and says so:
+
+- `cadet add` fails with "project … has no task key numbers left" (`App::mint_next`).
+- A note that cannot get a number stays unadopted, keeps its pending record, and is named in a
+  warning. `cadet adopt` fails when every note it tried was held.
+- A collision group is renumbered whole or not at all. A group whose losers need more numbers
+  than remain is reported unresolved and spends nothing, so a smaller group after it can still
+  fit. Every member keeps the duplicate key and gets a warning; the display cache lists one and
+  hides the rest.
+- On the delta path the batch's renumbers and its collisions with cached keys are counted
+  before anything is written. If they do not fit, every one of those rows is held back from the
+  list, its stale cached row is removed, and a warning names it.
+- A pass that leaves a group unresolved, holds rows back, or holds an adoption does not store
+  its cursor, so the next scan delivers the same rows again. On the delta path a pass with an
+  unresolved group also skips raising the high-water mark to the batch's highest key, so the
+  ceiling it reported does not become permanent.
+- `ReconcileReport::held_from_list` counts the rows a pass kept out of the list.
+  `cadet doctor repair-state`, `cadet project state rm` and `cadet project state rename` refuse
+  while it is non-zero or the scan was rejected.
+
+The remaining gaps around the ceiling are in [limitations.md](limitations.md#highest-priority).
+
+## Revisions and conditional writes
+
+A task's revision is the BLAKE3 hash of its canonical projection (`crates/core/src/canonical.rs:74`).
+The projection normalises CRLF and trailing whitespace, sorts tags, length-prefixes every value,
+and leaves out the fields Cadet rewrites itself: `key`, `updated`, `renumbered_from` and
+`possible_duplicate_of`. Renumbering therefore never changes a revision.
+
+Every update passes the revision it read to `Backend::put`, which fails with
+`RevisionMismatch` if the stored task has changed. This detects a stale index; for the
+Markdown backend it is a re-read before the write, not an atomic compare-and-swap across
+processes.
+
+## Explicit deletes and undo
+
+- `cadet rm` deletes through the backend's write path and removes the task from the index at
+  once. It never masquerades as inferred absence and never enters the deletion grace period.
+- `cadet undo` (Markdown projects only) resets the git safety net to the commit before the
+  last one ([storage.md](storage.md#git-safety-net)), then runs
+  `App::reconcile_after_undo`: a uid seen absent for the first time is deleted immediately,
+  while a uid already counting down keeps its own grace period.
+
+## Recovery
+
+The index is a cache, so reconciliation is the primary crash-recovery mechanism. The Markdown
+backend adds atomic file replacement and the optional git safety net; the local-db backend uses
+SQLite transactions and its change log.
+
+## Gotchas
+
+- Reconcile runs only when a command runs, so the grace period in practice means "two commands
+  at least a minute apart". A new hand-written note shows up as "ready to adopt" until then.
+- Because every task command reconciles first, a read such as `cadet ls` can write to the
+  project folder (adoption, renumbering) once a grace period has passed.
+- The high-water mark lives in `index.db`. `App::clear_index` keeps it, but deleting the file
+  loses it, and the next snapshot recovers it only from the highest live key. After that, the
+  number of a deleted task above every live key can be handed out again.
+- A hand edit that breaks a task's `uid` line turns the file into an adoption candidate: after
+  the grace period its old uid is deleted from the index and the file is adopted under a new uid
+  and key.
+
+## Why
+
+Markdown projects often live in folders synced by Syncthing, Dropbox or iCloud, where files
+arrive out of order, a rename can land as create-then-delete, and a half-downloaded folder looks
+like mass deletion. Cadet has no daemon watching the files, so it treats every ambiguous
+observation as "wait and look again" rather than as permission to write or delete. See
+[ADR 0005](decisions/0005-wait-before-destructive-reconcile.md).

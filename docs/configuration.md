@@ -1,0 +1,183 @@
+# Configuration
+
+Where Cadet keeps its local state, how a command picks a project, and what `project.toml`
+declares.
+
+## Contents
+
+- [Cadet home](#cadet-home)
+- [Registry: `config.toml`](#registry-configtoml)
+- [Project selection](#project-selection)
+- [Project config: `project.toml`](#project-config-projecttoml)
+- [Due dates and defaults](#due-dates-and-defaults)
+- [Changing a workflow](#changing-a-workflow)
+
+## Cadet home
+
+Resolved by `Registry::home` (`crates/cli/src/config.rs:148`), first match wins:
+
+1. `$CADET_HOME`
+2. `$XDG_CONFIG_HOME/cadet`
+3. `~/.config/cadet`
+4. `.cadet` relative to the working directory, only when there is no home directory
+
+A variable that is empty or whitespace counts as unset. The Justfile's `conf` recipe repeats
+this order to open the registry in `$EDITOR`; keep the two in step.
+
+`~/.config` is used on macOS too, not `~/Library/Application Support`, because that is where
+command-line tools such as `git` and `gh` keep files a user edits by hand.
+
+| Path under the home | Contents | Disposable |
+|---|---|---|
+| `config.toml` | The registry | No: it is how Cadet finds every project |
+| `index.db` | The index for all projects ([storage.md](storage.md#index)) | Yes, but the key high-water mark goes with it ([reconcile.md](reconcile.md#gotchas)) |
+| `repos/<id>.git` | Git safety net per Markdown project | Yes, but `undo` history goes with it |
+| `projects/<id>.db`, `projects/<id>.toml` | Default location of a local-db project | No: this is the project's data |
+
+Set `CADET_HOME` to a scratch directory to try a dev build without touching real projects.
+
+## Registry: `config.toml`
+
+```toml
+default = "work"
+project_root = "/home/me/notes/projects"
+
+[defaults]
+due = "+7d"
+
+[workflow]
+states = ["todo", "doing", "done"]
+initial = "todo"
+terminal = ["done"]
+
+[projects.work]
+path = "/home/me/notes/projects/work/tasks"
+backend = "markdown"
+dirs = ["/home/me/code/work-app"]
+```
+
+| Key | Meaning |
+|---|---|
+| `default` | Project used when nothing else selects one. The first project added becomes the default; removing the default promotes another project |
+| `project_root` | `cadet project add` offers `<project_root>/<id>/tasks` as the path of a new Markdown project |
+| `[defaults] due` | Due specification for new tasks in every project; a project's own `[defaults]` wins |
+| `[workflow]` | Workflow copied into projects created from now on (`cadet project state set-default`). Existing projects are not affected |
+| `[projects.<id>] path` | Markdown: the project folder. Local-db: the `.db` file |
+| `[projects.<id>] backend` | `markdown` (the default when absent) or `local-db`; any other value is an error |
+| `[projects.<id>] dirs` | Directory patterns that select this project |
+
+Cadet edits this file with `toml_edit`: keys and comments it does not know survive a save, and
+the save goes through a temp file and a rename. A registry that does not parse, or an invalid
+`[workflow]` or `[defaults]` in it, stops every command with an error naming the file.
+
+Paths given to `cadet project add` and `cadet project dirs` are tilde-expanded and stored
+absolute. `cadet project rm` forgets a project and never deletes its files.
+
+## Project selection
+
+`dirmatch::resolve` (`crates/cli/src/dirmatch.rs:143`) is the only implementation; `cadet
+project which` prints its answer and the reason.
+
+1. `--project <id>`
+2. `CADET_PROJECT` (empty counts as unset)
+3. A `dirs` pattern matching the working directory
+4. The registry `default`
+
+Patterns: `*` matches within one path component and `**` across components. A pattern that
+does not end in `**` also covers everything below it. Symlinks are resolved on both sides where
+possible (so `/tmp/x` matches `/private/tmp/x` on macOS). When several projects match, the
+pattern with more literal leading components wins; a tie between two projects is an error.
+
+`cadet ls --all-projects` ignores selection and lists every registered project.
+
+## Project config: `project.toml`
+
+Markdown projects keep it in the project folder; local-db projects next to the `.db` file.
+Parsed by `ProjectConfig::parse` (`crates/core/src/config.rs:211`).
+
+```toml
+[project]
+id = "work"
+name = "Work"
+prefix = "WORK"
+
+[tasks]
+match = "frontmatter"
+
+[workflow]
+states = ["todo", "doing", "blocked", "done"]
+initial = "todo"
+terminal = ["done"]
+
+[workflow.transitions]
+todo = ["doing"]
+doing = ["blocked", "done"]
+blocked = ["doing"]
+
+[defaults]
+due = "+7d"
+
+[[fields]]
+name = "size"
+type = "enum"
+values = ["s", "m", "l"]
+required = false
+```
+
+- **`[project] prefix`** forms the keys (`WORK-12`). It is trimmed and must not be empty.
+  `cadet project add` derives it from the first four ASCII letters and digits of the id,
+  uppercased, unless `--prefix` is given. Changing it later leaves existing tasks on the old
+  prefix, which `validate_task` then rejects on write
+  ([limitations.md](limitations.md#configuration-and-commands)).
+- **`[tasks]`** is parsed but not applied ([storage.md](storage.md#which-files-are-tasks)).
+- **`[workflow]`**: `states` in display order (`cadet ls` groups by it); `initial` for new
+  tasks; `terminal` states are hidden from `cadet ls` unless `--all` or `--state` is given.
+  Without a `[workflow.transitions]` table any move is allowed; with one, a state missing
+  from it can move nowhere. Creating a task in any declared state is always allowed.
+- **`[[fields]]`**: `type` is one of `string` (or `str`), `text`, `int`, `float`, `bool`,
+  `date`, `datetime`, `enum` and `list<string>`; it defaults to `string`. An `enum` lists its
+  options under `values` (or `choices`). A field name may not repeat or reuse a built-in name:
+  `uid`, `key`, `title`, `state`, `created`, `updated`, `due`, `priority`, `tags`, `body`,
+  `renumbered_from`, `possible_duplicate_of`.
+
+`cadet done` moves a task to the state literally named `done`, so it fails in a workflow that
+does not declare one; `cadet mv <key> <state>` works with any workflow
+([limitations.md](limitations.md#configuration-and-commands)).
+
+A new project starts from the registry `[workflow]` if one is set, otherwise from the built-in
+template (`TEMPLATE` in `crates/cli/src/main.rs:191`: `todo`, `doing`, `blocked`, `done`).
+`cadet project add --force` on an existing config rewrites only `id`, `name` and `prefix` and
+keeps everything else in the file (`render_project_toml`, `crates/cli/src/project.rs:231`).
+A Markdown folder already holding more than 50 `.md` files needs `--yes` or a confirmation at
+the prompt, since every task-shaped note in it becomes a task, and a folder the scan cannot
+read completely is refused.
+
+## Due dates and defaults
+
+Wherever a due date is typed (`add --due`, `--set due=`, `set <key> due=`, `[defaults] due`),
+Cadet accepts `2026-08-10`, `today`, `tomorrow`, `10d`, `+10d`, `1w`, or a month and day such
+as `aug10` (the next such date on or after today). Other ISO 8601 spellings `jiff` parses,
+such as `20260810`, are accepted too; the unpadded `2026-8-10` is refused, although a file that
+already holds it reads as a date ([storage.md](storage.md#read)). Every form is stored as its
+canonical spelling, `YYYY-MM-DD` for an ordinary year (`resolve_due` and `validate_due`).
+Relative forms resolve against the local calendar day. A default stays relative: `+7d` in a
+config means seven days from whenever the task is created.
+
+`--due-before` and `--due-after` take a date and read it as leniently as a file does.
+
+A new task's due date is the first of: `--due` or `--set due=`, the project's `[defaults] due`,
+the registry's `[defaults] due`. `--no-due` skips all of them (`select_due_for_new_task` in
+`crates/core/src/due.rs`). A default that does not parse fails when the config is loaded.
+
+## Changing a workflow
+
+Use `cadet project state add|rm|rename|set-default` rather than editing `[workflow]` by hand.
+`rm --move-to <state>` and `rename` move the tasks first. A task whose state is no longer
+declared is stranded: every ordinary write refuses it. `cadet doctor` lists stranded tasks and
+`cadet doctor repair-state <from> <to>` moves them.
+
+`state rm`, `state rename` and `repair-state` enumerate the tasks to move from a fresh
+reconcile, and refuse when that reconcile held any row back from the list or rejected the scan
+([reconcile.md](reconcile.md#running-out-of-key-numbers)): moving around a short listing would
+strand the rows it missed. `rename` enumerates before it declares the new state, so a refusal
+leaves the workflow unchanged.

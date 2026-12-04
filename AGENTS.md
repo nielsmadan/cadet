@@ -20,6 +20,7 @@ it before calling any change done. `just test`, `just lint`, and `just format` r
 ## Gotchas
 
 - Cadet resolves its registry home in order: `$CADET_HOME`, `$XDG_CONFIG_HOME/cadet`, then `~/.config/cadet`.
+- Every task command, `cadet ls` included, reconciles first and can write to a project's files. Set `CADET_HOME` to a scratch directory before `just run`, or the dev build works on the real registry.
 
 ## Comments
 
@@ -55,11 +56,15 @@ every backend shares belongs there rather than duplicated per backend.
 
 ## The Markdown file contract
 
-Reading a task file never changes its bytes, and a write that does not set a field keeps
-the author's own text for that field. `docs/backends/markdown.md` states the contract in
-full; keep it true and keep it current when you change the backend.
+Reading a task file never changes its bytes, and a write keeps the author's own text for
+every key Cadet does not own and for a `due` it does not set. The "Markdown read and write
+contract" section of `docs/storage.md` states the contract in full; keep it true and keep it
+current when you change the backend.
 
 ## Docs
 
-`docs/roadmap.md` records current limitations, not planned work. When you find a real gap
+`docs/overview.md` indexes the design docs: architecture, reconciliation, storage formats,
+configuration, limitations, and decision records.
+
+`docs/limitations.md` records current limitations, not planned work. When you find a real gap
 you are not fixing, add it there in the style of its neighbours.

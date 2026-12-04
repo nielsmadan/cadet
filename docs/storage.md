@@ -1,0 +1,209 @@
+# Storage formats
+
+What each store holds and the invariants Cadet keeps when writing to it. Configuration files
+(`config.toml`, `project.toml`) are in [configuration.md](configuration.md).
+
+## Contents
+
+- [Markdown backend](#markdown-backend)
+- [Markdown read and write contract](#markdown-read-and-write-contract)
+- [Git safety net](#git-safety-net)
+- [Local-db backend](#local-db-backend)
+- [Index](#index)
+
+## Markdown backend
+
+`crates/backend-markdown`. A project is a folder holding `project.toml` and one Markdown file
+per task with YAML frontmatter. The folder may also hold ordinary notes.
+
+### Which files are tasks
+
+The scan walks the folder recursively, skips any entry whose name starts with `.`, and looks
+only at `.md` files. A file is a task when its first line is `---` and its frontmatter has a
+`state` key (`probe`, `crates/backend-markdown/src/probe.rs:38`). Every other file is an
+ordinary note and is ignored. A task-shaped file without a valid `uid` is an adoption candidate
+([reconcile.md](reconcile.md#identity-resolution)).
+
+`project.toml` accepts `[tasks] match`, `include` and `exclude`, but the scan does not consult
+them: every `.md` file with `state` in its frontmatter counts
+([limitations.md](limitations.md#markdown-scaling-and-recovery)).
+
+### Task file
+
+```markdown
+---
+uid: 01M90KBZMR7BQJ8VNA7CVJ7KPB
+key: DEMO-1
+title: "Fix the login redirect"
+state: doing
+created: 2026-12-04T13:19:47.352493Z
+updated: 2026-12-04T13:19:47.886119Z
+due: 2026-12-05
+priority: high
+tags: ["bug"]
+---
+
+Users land on a blank page
+```
+
+| Key | Meaning |
+|---|---|
+| `uid` | ULID; the task's permanent identity |
+| `key` | `PREFIX-N` display key; can be renumbered |
+| `title` | Written double-quoted with YAML escapes |
+| `state` | A state from the project's workflow |
+| `created`, `updated` | RFC 3339 UTC timestamps |
+| `due` | Optional calendar date; read and written as described in the [contract](#read) |
+| `priority` | `high`, `normal` or `low`; any other value reads as `normal` |
+| `tags` | Inline list of quoted strings; block lists and bare comma lists are read too; the key is removed when there are no tags |
+| `renumbered_from` | The key this task held before a collision renumbered it |
+| `possible_duplicate_of` | The `uid` this file was copied from, set when a copy got its own identity |
+| any declared field | Custom fields from `project.toml`, coerced to their declared type on read |
+
+The body is everything after the closing fence, kept verbatim.
+
+### Writing files
+
+- `Backend::put` splices frontmatter lines (`splice`, `crates/backend-markdown/src/frontmatter.rs:368`).
+  It rewrites the lines of the keys Cadet owns and of declared fields, appends missing ones at
+  the end of the block, and removes keys whose value is now empty.
+- Writes go to a sibling `<name>.md.tmp` and are renamed into place.
+- A new task is written at the top of the project folder as `<slug>.md`: the title lowercased,
+  ASCII letters and digits only, words joined by `-`, at most 40 characters, `untitled` if
+  nothing is left. If that name is taken, the file is `<slug>-<KEY>.md`.
+- A file is never renamed after it is created, even when its title changes, so links to it keep
+  working. Moving or renaming a file by hand is fine: the `uid` identifies the task.
+- Adoption adds only `uid`, `key`, `created` (an existing value is kept) and `updated`.
+
+### Reading quirks
+
+- A missing `created` reads as the Unix epoch, and an unparseable `key` as `?-0`.
+- If a frontmatter key appears twice, the last occurrence wins.
+- Scalar values are trimmed and empty list items dropped, so a padded title or an empty tag
+  does not round-trip. The CLI trims titles and tags and refuses an empty tag, so this only
+  bites direct `Backend::put` callers; local-db keeps both
+  ([limitations.md](limitations.md#backend-parity)).
+- A blank `due:` reads as no due date.
+
+## Markdown read and write contract
+
+`AGENTS.md` requires this section to stay true in full. Change it with the backend.
+
+### Read
+
+- Reading a Markdown task never changes the file's bytes.
+- Cadet reads a `due` scalar that names a calendar date as that date's canonical spelling in
+  the task model (`canonical_due_date`, `crates/core/src/due.rs:49`). That covers the extended,
+  basic, and expanded-year ISO 8601 calendar-date spellings (`2026-08-10`, `20260810`,
+  `+002026-08-10`), unpadded forms such as `2026-8-10`, and the time-bearing and zoned
+  spellings `jiff::civil::Date` parses: `2026-08-10T14:30`, `2026-08-10 14:30`,
+  `2026-08-10[America/New_York]`, and `2026-08-10T00:00:00+02:00`.
+- A trailing `Z` is the exception: `jiff::civil::Date` rejects a Zulu offset where it accepts
+  the numeric `+02:00`, so `2026-08-10T00:00:00Z` is not read as a date at all. That is the
+  exact shape of Cadet's own `created:` and `updated:` lines, so copying one of those into
+  `due:` is the realistic way to hit it, and the value falls through to raw text with no error
+  and no date ordering.
+- Cadet's model is date-granular, so a time or zone in the file is not part of the task and
+  does not survive into a `--due-before` comparison; the file keeps those bytes under the same
+  rule as any other preserved `due`.
+- The canonical spelling is `YYYY-MM-DD` for an ordinary year, but a negative expanded year is
+  its own canonical form, so `cadet set P-1 due=-002026-08-10` writes `-002026-08-10` and keeps
+  its sign and width.
+- The write path only requires a `due` to be its own canonical form, not to be fixed-width, so
+  expanded-year values sort by ASCII against each other rather than by calendar date.
+
+### Write
+
+- A later write that does not itself set `due` keeps the author's original value text,
+  including quotes, while that text still names the task's date (`PutOptions` in
+  `crates/core/src/backend.rs:54`).
+- A write that explicitly sets `due` writes the canonical form, even when the calendar date it
+  names is the one already in the file.
+- A `due` scalar that does not parse is read through unchanged and written back as that same
+  text, so a quoted unparseable value loses its quotes on the next write.
+- Cadet edits only the lines of the frontmatter keys it owns and of declared fields. It
+  preserves comments, field ordering, unknown and nested fields, line endings and the Markdown
+  body. It never parses a complete task into a generic YAML value and reserializes the file.
+- An undeclared frontmatter key is never read into the task, so Cadet can never delete it. A
+  declared field whose on-disk shape does not match its type is preserved the same way.
+- Quoting survives on the fields Cadet never rewrites and on a `due` the write path takes from
+  the file rather than from the task model, though a value taken from the file comes back with
+  the whitespace around it normalized.
+- A value Cadet re-renders loses the author's quoting: `title` comes back in Cadet's own
+  quoting, and an unparseable `due` is written bare.
+- The write path uses a temporary sibling file and rename.
+- Reconciliation never rewrites a file merely because formatting differs.
+- Filenames are cosmetic and may change independently of identity. The immutable `uid` is
+  authoritative; the human-facing key may be renumbered after deterministic collision
+  resolution ([reconcile.md](reconcile.md#key-collisions-and-renumbering)).
+
+## Git safety net
+
+`crates/app/src/git.rs`. Markdown projects only; local-db projects have none.
+
+- Each project gets a repository at `<cadet home>/repos/<project id>.git`: an external Git
+  directory whose work tree is the project folder, so the folder itself never contains `.git`.
+- The repository's `info/exclude` is seeded with `.obsidian/`, `.trash/`, `.DS_Store`, `*.swp`
+  and `*~` when it is created.
+- After every write Cadet commits exactly the files it wrote (author `cadet`), never
+  `add --all`, so the user's other notes never enter the history. `cadet edit` commits the file
+  after the editor exits.
+- `cadet undo` first commits any uncommitted edits to tracked files, then
+  `git reset --hard` to the commit before the last one. The snapshot stays reachable in the
+  reflog.
+- A failed commit (no `git`, a broken repository) is a warning; the task write still stands.
+- The safety net is a recovery aid, not the canonical task store, and never justifies rewriting
+  unrelated files.
+
+## Local-db backend
+
+`crates/backend-local-db`. Canonical project configuration and tasks in SQLite, for fast
+scratch projects and as the cursor/delta model future remote backends will follow. This
+database is the project's data, not a second copy of the [index](#index).
+
+The project's registry `path` is the `.db` file; its config is the sibling `.toml`
+(`scratch.db` pairs with `scratch.toml`). `cadet project add --backend local-db` defaults the
+path to `<cadet home>/projects/<id>.db`.
+
+- Tables (`crates/backend-local-db/src/schema.rs`): `tasks`, `task_tags`, `task_fields`,
+  `deleted` (tombstones) and `meta` (`change_seq`, `prune_floor`).
+- Every write runs in one transaction and stamps the row with the next value of a monotonic
+  `change_seq`; a delete leaves a tombstone so a later delta can remove the indexed task.
+- `scan(cursor)` returns a delta of everything with a higher sequence. It falls back to a
+  complete snapshot, which still carries a cursor, when the cursor is missing, unparseable,
+  ahead of the current sequence, or older than `prune_floor`.
+- Serving a delta prunes the tombstones the cursor has acknowledged and raises `prune_floor`,
+  so a tombstone goes only once the consumer has acknowledged a cursor beyond it. This assumes
+  a single consumer per database, which is the local index.
+- Applying every delta after a cursor must reconstruct the same state as a fresh complete
+  snapshot. That equivalence is the backend's central conformance property
+  (`assert_deltas_reconstruct_the_snapshot`, `crates/core/src/conformance.rs:235`).
+- `put` ignores `PutOptions`: rows hold no author-written text to preserve.
+- Only declared fields are reported; stored values of a field the config no longer declares are
+  kept, not deleted.
+- `Observed.path` holds the uid, since there are no files. This is a known abstraction wart:
+  treat it as an opaque locator until the contract is renamed. `adopt`, `edit` and `undo`
+  report that the backend does not support them.
+
+## Index
+
+`crates/store-sqlite`. One `index.db` in the Cadet home serves every project; each row carries
+the project id. All of it is derived from the backends (see
+[ADR 0001](decisions/0001-disposable-index.md)), except that the key high-water mark cannot be
+fully recovered ([reconcile.md](reconcile.md#gotchas)).
+
+| Tables | Purpose |
+|---|---|
+| `entries` | Last known path and revision per uid |
+| `pending`, `pending_deletions`, `pending_renumbers` | Grace-period bookkeeping for reconcile |
+| `high_water` | Highest key number allocated per project |
+| `tasks`, `task_tags`, `task_fields` | Display cache read by `ls`; unique per project and key |
+| `cursors` | Last delta cursor per project |
+
+`SqliteIndex::clear` (behind `App::clear_index`) wipes every table for a project except
+`high_water`. No command calls it; deleting `index.db` is the user-facing rebuild.
+
+`ls` sorts in SQL by due date (empty last, compared as text), then priority, then key number;
+`App::list_filtered` then groups the rows stably by the workflow's state order, with undeclared
+states last. Text order is date order only for canonical fixed-width values
+([limitations.md](limitations.md#highest-priority)).
