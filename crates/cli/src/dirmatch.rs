@@ -166,7 +166,7 @@ pub fn resolve(
         .filter(|(_, d)| matches(d, cwd))
         .map(|(p, d)| (p, d, specificity(d)))
         .collect();
-    hits.sort_by(|a, b| b.2.cmp(&a.2));
+    hits.sort_by_key(|hit| std::cmp::Reverse(hit.2));
     if let Some((best, pattern, rank)) = hits.first() {
         // A genuine tie between two different projects is ambiguous, and
         // guessing would silently write into the wrong one.
