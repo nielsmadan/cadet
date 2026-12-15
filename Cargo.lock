@@ -231,6 +231,7 @@ name = "cadet-cli"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
+ "blake3",
  "cadet-app",
  "cadet-backend-local-db",
  "cadet-backend-markdown",

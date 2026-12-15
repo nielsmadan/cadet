@@ -319,7 +319,7 @@ fn known_states(wf: &Workflow) -> String {
 /// callers rewrite the workflow around what this returns, so a listing short
 /// by a held row would strand that task in a state nothing declares.
 fn tasks_in(reg: &Registry, project: &Project, state: &str) -> Result<Vec<TaskKey>, String> {
-    let app = crate::open_app(reg, project).map_err(|e| e.to_string())?;
+    let (app, _lock) = crate::open_app(reg, project).map_err(|e| e.to_string())?;
     let report = app
         .reconcile(crate::jiff_now_ms())
         .map_err(|e| e.to_string())?;
@@ -352,7 +352,7 @@ fn tasks_in(reg: &Registry, project: &Project, state: &str) -> Result<Vec<TaskKe
 }
 
 fn move_them(reg: &Registry, project: &Project, keys: &[TaskKey], to: &str) -> Result<(), String> {
-    let app = crate::open_app(reg, project).map_err(|e| e.to_string())?;
+    let (app, _lock) = crate::open_app(reg, project).map_err(|e| e.to_string())?;
     let moved = app.move_tasks(keys, to).map_err(|e| e.to_string())?;
     crate::print_warnings(&app);
     println!("moved {moved} task(s) to `{to}`");

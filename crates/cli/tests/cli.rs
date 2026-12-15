@@ -2324,6 +2324,50 @@ fn commit_count(h: &ProjectHarness) -> u32 {
 }
 
 #[test]
+fn concurrent_markdown_adds_keep_their_keys_and_undo_independently() {
+    let h = project_harness();
+    h.cadet(&["add", "baseline"]).assert().success();
+    fill_with_notes(h.vault.path(), 64);
+
+    let start = std::sync::Barrier::new(2);
+    let add = |title| {
+        let mut cmd = h.cadet(&["add", title]);
+        start.wait();
+        let result = cmd.assert().success().stderr("");
+        let receipt = std::str::from_utf8(&result.get_output().stdout).unwrap();
+        let (key, returned_title) = receipt.trim_end().split_once("  ").unwrap();
+        assert_eq!(returned_title, title);
+        (key.to_owned(), title)
+    };
+    let receipts = std::thread::scope(|scope| {
+        let first = scope.spawn(|| add("first caller"));
+        let second = add("second caller");
+        [first.join().unwrap(), second]
+    });
+    assert_ne!(receipts[0].0, receipts[1].0);
+    assert_eq!(ls_json_tasks(&h, &[]).len(), 3);
+    for (key, title) in &receipts {
+        assert_eq!(show_json_task(&h, key)["title"], *title);
+    }
+
+    assert_eq!(commit_count(&h), 3);
+    h.cadet(&["undo"]).assert().success();
+    let remaining = ls_json_tasks(&h, &[]);
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().any(|t| t["title"] == "baseline"));
+    assert!(receipts.iter().any(|(key, title)| {
+        remaining
+            .iter()
+            .any(|t| t["key"] == *key && t["title"] == *title)
+    }));
+
+    h.cadet(&["undo"]).assert().success();
+    let remaining = ls_json_tasks(&h, &[]);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["title"], "baseline");
+}
+
+#[test]
 fn set_with_multiple_assignments_makes_exactly_one_commit() {
     let h = project_harness();
     h.cadet(&["add", "multi", "--due", "2026-08-10"])
