@@ -457,10 +457,7 @@ impl Registry {
         self.find(self.default.as_deref()?)
     }
 
-    pub fn lock_tasks(&self, project: &Project) -> std::io::Result<Option<std::fs::File>> {
-        if project.backend != BackendKind::Markdown {
-            return Ok(None);
-        }
+    pub fn lock_tasks(&self, project: &Project) -> std::io::Result<std::fs::File> {
         let dir = self.root.join("locks");
         std::fs::create_dir_all(&dir)?;
         let name = blake3::hash(project.id.as_bytes()).to_hex();
@@ -498,7 +495,7 @@ impl Registry {
             }
             std::thread::sleep(remaining.min(Duration::from_millis(50)));
         }
-        Ok(Some(file))
+        Ok(file)
     }
 
     pub fn repo_dir(&self, project: &str) -> PathBuf {

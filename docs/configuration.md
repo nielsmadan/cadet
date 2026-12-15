@@ -180,4 +180,7 @@ declared is stranded: every ordinary write refuses it. `cadet doctor` lists stra
 reconcile, and refuse when that reconcile held any row back from the list or rejected the scan
 ([reconcile.md](reconcile.md#running-out-of-key-numbers)): moving around a short listing would
 strand the rows it missed. `rename` enumerates before it declares the new state, so a refusal
-leaves the workflow unchanged.
+leaves the workflow unchanged. Within one Cadet home, a workflow edit holds the project lock while it
+checks the workflow, finds and moves affected tasks, and writes the final state list.
+Interactive removal releases the lock while asking for a destination and checks the
+workflow and tasks again after the answer.
