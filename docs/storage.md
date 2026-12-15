@@ -141,6 +141,10 @@ The body is everything after the closing fence, kept verbatim.
 
 `crates/app/src/git.rs`. Markdown projects only; local-db projects have none.
 
+- For a Markdown project in a shared Cadet home, task commands take a per-project file
+  lock under `<cadet home>/locks/` before reconciliation and hold it through the write and
+  Git commit. Concurrent adds each return the key of their own task. Interactive add
+  prompts finish before locking, and `cadet edit` releases the lock while the editor runs.
 - Each project gets a repository at `<cadet home>/repos/<project id>.git`: an external Git
   directory whose work tree is the project folder, so the folder itself never contains `.git`.
 - The repository's `info/exclude` is seeded with `.obsidian/`, `.trash/`, `.DS_Store`, `*.swp`

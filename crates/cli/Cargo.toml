@@ -13,6 +13,7 @@ cadet-app = { path = "../app" }
 cadet-backend-markdown = { path = "../backend-markdown" }
 cadet-backend-local-db = { path = "../backend-local-db" }
 cadet-store-sqlite = { path = "../store-sqlite" }
+blake3.workspace = true
 clap.workspace = true
 miette.workspace = true
 toml_edit.workspace = true

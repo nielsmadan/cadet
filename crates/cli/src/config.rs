@@ -454,6 +454,22 @@ impl Registry {
         self.find(self.default.as_deref()?)
     }
 
+    pub fn lock_tasks(&self, project: &Project) -> std::io::Result<Option<std::fs::File>> {
+        if project.backend != BackendKind::Markdown {
+            return Ok(None);
+        }
+        let dir = self.root.join("locks");
+        std::fs::create_dir_all(&dir)?;
+        let name = blake3::hash(project.id.as_bytes()).to_hex();
+        let file = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(name.as_str()))?;
+        file.lock()?;
+        Ok(Some(file))
+    }
+
     pub fn repo_dir(&self, project: &str) -> PathBuf {
         self.root.join("repos").join(format!("{project}.git"))
     }

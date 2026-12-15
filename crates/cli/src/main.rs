@@ -223,7 +223,11 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-pub(crate) fn open_app(reg: &Registry, p: &Project) -> Result<App, Box<dyn std::error::Error>> {
+pub(crate) fn open_app(
+    reg: &Registry,
+    p: &Project,
+) -> Result<(App, Option<std::fs::File>), Box<dyn std::error::Error>> {
+    let lock = reg.lock_tasks(p)?;
     let index = SqliteIndex::open(&reg.index_path())?;
     let (backend, git): (Box<dyn Backend>, Option<GitNet>) = match p.backend {
         BackendKind::Markdown => {
@@ -233,7 +237,7 @@ pub(crate) fn open_app(reg: &Registry, p: &Project) -> Result<App, Box<dyn std::
         // No work tree, so nothing for git to hold.
         BackendKind::LocalDb => (Box::new(LocalDbBackend::open(&p.path)?), None),
     };
-    Ok(App::new(backend, index, git, p.id.clone()))
+    Ok((App::new(backend, index, git, p.id.clone()), lock))
 }
 
 fn report_reconcile(report: &cadet_app::ReconcileReport) {
@@ -570,7 +574,7 @@ fn list_all_projects(
     let today = today(now)?;
     let mut groups = Vec::new();
     for project in &reg.projects {
-        let app = open_app(reg, project)?;
+        let (app, _lock) = open_app(reg, project)?;
         report_reconcile(&app.reconcile(now)?);
         print_warnings(&app);
         let filter = list_filter(project, options, today)
@@ -1072,8 +1076,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         command => Prepared::Other(command),
     };
 
+    let (app, lock) = open_app(&reg, &project)?;
     let now = jiff_now_ms();
-    let app = open_app(&reg, &project)?;
     let report = app.reconcile(now)?;
     report_reconcile(&report);
     // Reconcile runs ahead of every command, reads included, and it is where
@@ -1154,7 +1158,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Edit { key } => {
             let k = parse_key(&app, &key)?;
             let path = app.edit_path(&k)?;
+            drop(lock);
             spawn_editor(&path)?;
+            let _lock = reg.lock_tasks(&project)?;
             // A fresh clock read: editing can take minutes, and the grace
             // periods reconcile applies are measured against it.
             report_reconcile(&app.reconcile(jiff_now_ms())?);
