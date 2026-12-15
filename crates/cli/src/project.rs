@@ -262,6 +262,7 @@ pub fn render_project_toml(
 /// hand it back to `write_workflow`. Nothing formats a `[workflow]` table by
 /// hand, and nothing re-derives the state rules.
 struct WorkflowFile {
+    lock: std::fs::File,
     project: Project,
     path: PathBuf,
     doc: toml_edit::DocumentMut,
@@ -271,6 +272,7 @@ struct WorkflowFile {
 fn read_workflow(reg: &Registry, id: Option<&str>) -> Result<WorkflowFile, String> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let project = crate::dirmatch::resolve(reg, id, &cwd)?.project;
+    let lock = reg.lock_tasks(&project).map_err(|e| e.to_string())?;
     let path = project.config_path();
     let src = std::fs::read_to_string(&path)
         .map_err(|e| format!("could not read {}: {e}", path.display()))?;
@@ -282,6 +284,7 @@ fn read_workflow(reg: &Registry, id: Option<&str>) -> Result<WorkflowFile, Strin
         .ok_or_else(|| format!("{} has no [workflow] table", path.display()))?;
     let workflow = Workflow::from_toml_item(item).map_err(|e| e.to_string())?;
     Ok(WorkflowFile {
+        lock,
         project,
         path,
         doc,
@@ -318,8 +321,8 @@ fn known_states(wf: &Workflow) -> String {
 /// The tasks currently in `state`, with a fresh index behind them. The
 /// callers rewrite the workflow around what this returns, so a listing short
 /// by a held row would strand that task in a state nothing declares.
-fn tasks_in(reg: &Registry, project: &Project, state: &str) -> Result<Vec<TaskKey>, String> {
-    let (app, _lock) = crate::open_app(reg, project).map_err(|e| e.to_string())?;
+fn tasks_in(reg: &Registry, f: &WorkflowFile, state: &str) -> Result<Vec<TaskKey>, String> {
+    let app = crate::open_app(reg, &f.project, &f.lock).map_err(|e| e.to_string())?;
     let report = app
         .reconcile(crate::jiff_now_ms())
         .map_err(|e| e.to_string())?;
@@ -351,8 +354,8 @@ fn tasks_in(reg: &Registry, project: &Project, state: &str) -> Result<Vec<TaskKe
         .collect())
 }
 
-fn move_them(reg: &Registry, project: &Project, keys: &[TaskKey], to: &str) -> Result<(), String> {
-    let (app, _lock) = crate::open_app(reg, project).map_err(|e| e.to_string())?;
+fn move_them(reg: &Registry, f: &WorkflowFile, keys: &[TaskKey], to: &str) -> Result<(), String> {
+    let app = crate::open_app(reg, &f.project, &f.lock).map_err(|e| e.to_string())?;
     let moved = app.move_tasks(keys, to).map_err(|e| e.to_string())?;
     crate::print_warnings(&app);
     println!("moved {moved} task(s) to `{to}`");
@@ -422,7 +425,11 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             println!("added `{state}` — states are now: {}", known_states(&wf));
             Ok(())
         }
-        StateCmd::Rm { state, id, move_to } => {
+        StateCmd::Rm {
+            state,
+            id,
+            mut move_to,
+        } => loop {
             let mut f = read_workflow(reg, id.as_deref())?;
             let mut wf = f.workflow.clone();
             if !wf.states.contains(&state) {
@@ -440,10 +447,15 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             if wf.states.len() == 1 {
                 return Err("a workflow needs at least one state".to_string());
             }
-            let holders = tasks_in(reg, &f.project, &state)?;
+            let holders = tasks_in(reg, &f, &state)?;
             if !holders.is_empty() {
+                if move_to.is_none() && prompt::is_interactive() {
+                    drop(f);
+                    move_to = Some(resolve_destination(&wf, &state, None, holders.len())?);
+                    continue;
+                }
                 let dest = resolve_destination(&wf, &state, move_to, holders.len())?;
-                move_them(reg, &f.project, &holders, &dest)?;
+                move_them(reg, &f, &holders, &dest)?;
             }
             wf.states.retain(|s| *s != state);
             wf.terminal.retain(|s| *s != state);
@@ -453,8 +465,8 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             }
             write_workflow(&mut f, &wf)?;
             println!("removed `{state}` — states are now: {}", known_states(&wf));
-            Ok(())
-        }
+            break Ok(());
+        },
         StateCmd::Rename { from, to, id } => {
             let mut f = read_workflow(reg, id.as_deref())?;
             if !f.workflow.states.contains(&from) {
@@ -470,7 +482,7 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             }
             // Enumerated before the widened workflow lands, or a refusal here
             // leaves `to` declared and defeats the retry it asks for.
-            let holders = tasks_in(reg, &f.project, &from)?;
+            let holders = tasks_in(reg, &f, &from)?;
 
             // The new name is declared before any task moves into it, because
             // a move into an undeclared state is exactly what strands tasks.
@@ -490,7 +502,7 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             write_workflow(&mut f, &widened)?;
 
             if !holders.is_empty() {
-                move_them(reg, &f.project, &holders, &to)?;
+                move_them(reg, &f, &holders, &to)?;
             }
 
             let mut wf = widened;

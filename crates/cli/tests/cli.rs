@@ -4022,6 +4022,58 @@ fn state_add_refuses_a_name_that_is_already_a_state() {
         .stderr(predicates::str::contains("already a state"));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn state_rm_moves_tasks_added_while_the_destination_prompt_is_open() {
+    for backend in ["markdown", "local-db"] {
+        let h = harness();
+        let path = h.vault("tasks");
+        h.cadet(&[
+            "project",
+            "add",
+            "proj",
+            "--backend",
+            backend,
+            "--path",
+            &path,
+            "--prefix",
+            "T",
+        ])
+        .assert()
+        .success();
+        h.cadet(&["add", "first", "--state", "doing"])
+            .assert()
+            .success();
+        Command::new("/usr/bin/expect")
+            .env("CADET_HOME", h.home())
+            .env("CADET_BIN", assert_cmd::cargo::cargo_bin("cadet"))
+            .timeout(std::time::Duration::from_secs(15))
+            .args([
+                "-c",
+                r#"
+set timeout 5
+spawn $env(CADET_BIN) project state rm doing
+expect {
+    "Move them to which state?" {}
+    timeout {exit 1}
+    eof {exit 1}
+}
+exec $env(CADET_BIN) add second --state doing
+send "todo\r"
+expect eof
+exit [lindex [wait] 3]
+"#,
+            ])
+            .assert()
+            .success();
+        for key in ["T-1", "T-2"] {
+            let shown = stdout_of(h.cadet(&["show", key, "--json"]));
+            let task: Value = serde_json::from_str(&shown).unwrap();
+            assert_eq!(task["task"]["state"], "todo", "{backend} {key}");
+        }
+    }
+}
+
 #[test]
 fn state_rm_with_no_tasks_in_it_just_removes_it() {
     let e = env();

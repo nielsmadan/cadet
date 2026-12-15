@@ -223,11 +223,11 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-pub(crate) fn open_app(
+fn open_app(
     reg: &Registry,
     p: &Project,
-) -> Result<(App, Option<std::fs::File>), Box<dyn std::error::Error>> {
-    let lock = reg.lock_tasks(p)?;
+    _lock: &std::fs::File,
+) -> Result<App, Box<dyn std::error::Error>> {
     let index = SqliteIndex::open(&reg.index_path())?;
     let (backend, git): (Box<dyn Backend>, Option<GitNet>) = match p.backend {
         BackendKind::Markdown => {
@@ -237,7 +237,7 @@ pub(crate) fn open_app(
         // No work tree, so nothing for git to hold.
         BackendKind::LocalDb => (Box::new(LocalDbBackend::open(&p.path)?), None),
     };
-    Ok((App::new(backend, index, git, p.id.clone()), lock))
+    Ok(App::new(backend, index, git, p.id.clone()))
 }
 
 fn report_reconcile(report: &cadet_app::ReconcileReport) {
@@ -574,7 +574,8 @@ fn list_all_projects(
     let today = today(now)?;
     let mut groups = Vec::new();
     for project in &reg.projects {
-        let (app, _lock) = open_app(reg, project)?;
+        let lock = reg.lock_tasks(project)?;
+        let app = open_app(reg, project, &lock)?;
         report_reconcile(&app.reconcile(now)?);
         print_warnings(&app);
         let filter = list_filter(project, options, today)
@@ -1076,7 +1077,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         command => Prepared::Other(command),
     };
 
-    let (app, lock) = open_app(&reg, &project)?;
+    let lock = reg.lock_tasks(&project)?;
+    let app = open_app(&reg, &project, &lock)?;
     let now = jiff_now_ms();
     let report = app.reconcile(now)?;
     report_reconcile(&report);
