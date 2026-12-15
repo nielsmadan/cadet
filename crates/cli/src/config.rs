@@ -1,4 +1,7 @@
+use std::fs::TryLockError;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The project id the environment selects, if any. A blank value counts as
 /// unset: `CADET_PROJECT=` left in a shell profile means "no override", not
@@ -466,7 +469,35 @@ impl Registry {
             .create(true)
             .truncate(false)
             .open(dir.join(name.as_str()))?;
-        file.lock()?;
+        const WAIT_LIMIT: Duration = Duration::from_secs(10);
+        let deadline = Instant::now() + WAIT_LIMIT;
+        let mut announced = false;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "project `{}` is still locked; retry when the other Cadet command finishes",
+                        project.id
+                    ),
+                ));
+            }
+            if !announced {
+                eprintln!(
+                    "waiting up to {}s for the lock on project `{}`",
+                    WAIT_LIMIT.as_secs(),
+                    project.id
+                );
+                announced = true;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
         Ok(Some(file))
     }
 

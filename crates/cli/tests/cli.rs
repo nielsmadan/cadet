@@ -2324,6 +2324,33 @@ fn commit_count(h: &ProjectHarness) -> u32 {
 }
 
 #[test]
+fn a_busy_markdown_project_times_out_then_accepts_a_retry() {
+    let h = project_harness();
+    h.cadet(&["ls"]).assert().success();
+    let lock = std::fs::read_dir(h.home.path().join("locks"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let holder = std::fs::File::options()
+        .write(true)
+        .open(lock.path())
+        .unwrap();
+    holder.lock().unwrap();
+    h.cadet(&["add", "retry me"])
+        .timeout(std::time::Duration::from_secs(15))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("waiting up to 10s"))
+        .stderr(predicates::str::contains("project `proj` is still locked"));
+    drop(holder);
+    h.cadet(&["add", "retry me"])
+        .assert()
+        .success()
+        .stdout("T-1  retry me\n");
+}
+
+#[test]
 fn concurrent_markdown_adds_keep_their_keys_and_undo_independently() {
     let h = project_harness();
     h.cadet(&["add", "baseline"]).assert().success();
@@ -2333,7 +2360,12 @@ fn concurrent_markdown_adds_keep_their_keys_and_undo_independently() {
     let add = |title| {
         let mut cmd = h.cadet(&["add", title]);
         start.wait();
-        let result = cmd.assert().success().stderr("");
+        let result = cmd.assert().success();
+        let stderr = std::str::from_utf8(&result.get_output().stderr).unwrap();
+        assert!(
+            stderr.is_empty() || stderr == "waiting up to 10s for the lock on project `proj`\n",
+            "{stderr}"
+        );
         let receipt = std::str::from_utf8(&result.get_output().stdout).unwrap();
         let (key, returned_title) = receipt.trim_end().split_once("  ").unwrap();
         assert_eq!(returned_title, title);
