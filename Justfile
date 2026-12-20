@@ -63,9 +63,26 @@ format:
 
 # Everything CI runs.
 check:
+    @python3 -B -m unittest discover -s scripts -p 'test_*.py'
     @cargo test --workspace
     @cargo clippy --workspace --all-targets -- -D warnings
     @cargo fmt --check
 
 clean:
     @cargo clean
+
+[positional-arguments]
+build-release *targets:
+    @bash scripts/build-release.sh "$@"
+
+[positional-arguments]
+check-dist binaries="binaries":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    expected="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+    CADET_RELEASE_EXPECTED_VERSION="$expected" bash scripts/build-release.sh --binaries "$1"
+    echo "dist verified at version $expected"
+
+[positional-arguments]
+release *args:
+    @LEFTHOOK=0 curtains "$@"

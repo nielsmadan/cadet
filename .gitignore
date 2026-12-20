@@ -19,3 +19,6 @@ docs/superpowers/
 .codex/skills/core.gc-*
 .codex/skills/gascity.*
 .beads/interactions.jsonl
+/dist
+/.dist-stage.*
+/.dist-old.*
