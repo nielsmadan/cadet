@@ -91,6 +91,9 @@ pub fn canonical_projection(t: &Task) -> String {
     let mut tags: Vec<String> = t.tags.iter().map(|s| normalise(s)).collect();
     tags.sort();
     put_list(&mut out, "tags", &tags);
+    if !t.depends_on.is_empty() {
+        put_list(&mut out, "depends_on", &t.depends_on);
+    }
     put(&mut out, "fields", &t.fields.len().to_string());
     for (k, v) in &t.fields {
         let value = normalise(&render(v));
@@ -128,6 +131,7 @@ mod tests {
             tags: vec!["home".into()],
             renumbered_from: None,
             possible_duplicate_of: None,
+            depends_on: Vec::new(),
             fields: BTreeMap::new(),
             body: "notes\n".into(),
         }

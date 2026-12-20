@@ -166,6 +166,10 @@ impl MarkdownBackend {
     }
 
     fn read_task(&self, path: &Path) -> Result<Option<Task>, BackendError> {
+        Ok(self.read_task_with_status(path)?.map(|(task, _)| task))
+    }
+
+    fn read_task_with_status(&self, path: &Path) -> Result<Option<(Task, bool)>, BackendError> {
         if probe(path).map_err(Self::io)? != Probe::Task {
             return Ok(None);
         }
@@ -204,30 +208,36 @@ impl MarkdownBackend {
                 fields.insert(k.to_string(), coerce_field(&def.ty, v));
             }
         }
-        Ok(Some(Task {
-            uid,
-            key: fm
-                .get("key")
-                .and_then(TaskKey::parse)
-                .unwrap_or(TaskKey::new("?", 0)),
-            title: fm.get("title").unwrap_or_default().to_string(),
-            state: fm.get("state").unwrap_or("todo").to_string(),
-            created: ts("created"),
-            updated: ts("updated"),
-            // Dates that parse reach the cache, ORDER BY, and TaskFilter in fixed-width form.
-            due: readable_due(&fm)
-                .map(|raw| canonical_due_date(raw).unwrap_or_else(|_| raw.to_string())),
-            priority: match fm.get("priority") {
-                Some("high") => Priority::High,
-                Some("low") => Priority::Low,
-                _ => Priority::Normal,
+        let unsafe_dependency_target = has_ambiguous_keys(&raw, &["uid", "key", "state"])
+            || fm.get("state").is_none_or(str::is_empty);
+        Ok(Some((
+            Task {
+                uid,
+                key: fm
+                    .get("key")
+                    .and_then(TaskKey::parse)
+                    .unwrap_or(TaskKey::new("?", 0)),
+                title: fm.get("title").unwrap_or_default().to_string(),
+                state: fm.get("state").unwrap_or("todo").to_string(),
+                created: ts("created"),
+                updated: ts("updated"),
+                // Dates that parse reach the cache, ORDER BY, and TaskFilter in fixed-width form.
+                due: readable_due(&fm)
+                    .map(|raw| canonical_due_date(raw).unwrap_or_else(|_| raw.to_string())),
+                priority: match fm.get("priority") {
+                    Some("high") => Priority::High,
+                    Some("low") => Priority::Low,
+                    _ => Priority::Normal,
+                },
+                tags: fm.list("tags"),
+                renumbered_from: fm.get("renumbered_from").and_then(TaskKey::parse),
+                possible_duplicate_of: fm.get("possible_duplicate_of").and_then(TaskUid::parse),
+                depends_on: fm.dependencies(),
+                fields,
+                body: fm.body,
             },
-            tags: fm.list("tags"),
-            renumbered_from: fm.get("renumbered_from").and_then(TaskKey::parse),
-            possible_duplicate_of: fm.get("possible_duplicate_of").and_then(TaskUid::parse),
-            fields,
-            body: fm.body,
-        }))
+            unsafe_dependency_target,
+        )))
     }
 
     /// Skips a file it cannot read, exactly as `scan` does. Aborting instead
@@ -359,9 +369,14 @@ impl Backend for MarkdownBackend {
         // `put` must match it rather than falling through to a create.
         match (&expected, &existing) {
             (Some(want), Some(path)) => {
-                let current = self.read_task(path)?.ok_or(BackendError::NotFound)?;
+                let (current, unsafe_target) = self
+                    .read_task_with_status(path)?
+                    .ok_or(BackendError::NotFound)?;
                 if &revision(&current) != want {
                     return Err(BackendError::RevisionMismatch);
+                }
+                if current.state != task.state && unsafe_target {
+                    return Err(BackendError::Malformed { path: path.display().to_string(), reason: "ambiguous task UID, key or state; repair it with cadet edit before moving the task".into() });
                 }
             }
             (Some(_), None) => return Err(BackendError::RevisionMismatch),
@@ -434,6 +449,12 @@ impl Backend for MarkdownBackend {
             ("updated".to_string(), Some(task.updated.to_string())),
         ];
         edits.extend(due_edit.map(|v| ("due".to_string(), v)));
+        if fm.as_ref().map(|fm| fm.dependencies()).unwrap_or_default() != task.depends_on {
+            edits.push((
+                "depends_on".to_string(),
+                (!task.depends_on.is_empty()).then(|| render_list(&task.depends_on)),
+            ));
+        }
         edits.extend([
             (
                 "priority".to_string(),
@@ -592,9 +613,11 @@ impl Backend for MarkdownBackend {
             }
             // A task-shaped file whose uid is missing is not an error here — it
             // is a candidate for adoption, so record it with `uid: None`.
-            match self.read_task(&p) {
-                Ok(Some(t)) => {
+            match self.read_task_with_status(&p) {
+                Ok(Some((t, unsafe_dependency_target))) => {
                     observed.push(Observed {
+                        unsafe_dependency_target,
+                        unidentified_dependencies: Vec::new(),
                         uid: Some(t.uid.clone()),
                         path: rel.clone(),
                         revision: revision(&t),
@@ -605,6 +628,10 @@ impl Backend for MarkdownBackend {
                 Err(BackendError::Malformed { .. }) => match std::fs::read_to_string(&p) {
                     Ok(raw) => {
                         observed.push(Observed {
+                            unsafe_dependency_target: true,
+                            unidentified_dependencies: parse_frontmatter(&raw)
+                                .map(|fm| fm.dependencies())
+                                .unwrap_or_default(),
                             uid: None,
                             path: rel,
                             revision: Revision::from_raw(

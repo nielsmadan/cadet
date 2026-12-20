@@ -41,6 +41,7 @@ updated: 2026-12-04T13:19:47.886119Z
 due: 2026-12-05
 priority: high
 tags: ["bug"]
+depends_on: ["01M90KBZMR7BQJ8VNA7CVJ7KPC"]
 ---
 
 Users land on a blank page
@@ -56,6 +57,7 @@ Users land on a blank page
 | `due` | Optional calendar date; read and written as described in the [contract](#read) |
 | `priority` | `high`, `normal` or `low`; any other value reads as `normal` |
 | `tags` | Inline list of quoted strings; block lists and bare comma lists are read too; the key is removed when there are no tags |
+| `depends_on` | List of permanent prerequisite UIDs; absent means empty |
 | `renumbered_from` | The key this task held before a collision renumbered it |
 | `possible_duplicate_of` | The `uid` this file was copied from, set when a copy got its own identity |
 | any declared field | Custom fields from `project.toml`, coerced to their declared type on read |
@@ -133,10 +135,25 @@ The body is everything after the closing fence, kept verbatim.
   quoting, an unparseable `due` is written bare, and `state` is quoted when its spelling
   would otherwise be changed by reading it back.
 - The write path uses a temporary sibling file and rename.
+- Prerequisites are stored by UID. A relation edit splices the `depends_on` field, removing
+  the key when its last entry is removed. Unrelated edits preserve the original prerequisite
+  field, including malformed text. A malformed field remains visible as an invalid wait until
+  it is repaired.
 - Reconciliation never rewrites a file merely because formatting differs.
 - Filenames are cosmetic and may change independently of identity. The immutable `uid` is
   authoritative; the human-facing key may be renumbered after deterministic collision
   resolution ([reconcile.md](reconcile.md#key-collisions-and-renumbering)).
+
+## Upgrading a custom `depends_on` field
+
+Cadet reserves `depends_on` for prerequisites. A project with this previously declared custom
+field must rename it before it can be opened by the new version. Back up the project and
+rehearse a rename on a copy: pick an unused custom field name, rename the declaration in
+`project.toml` and preserve the existing field values under the new name. In Markdown rename
+the frontmatter key in the task files. In local-db rename the corresponding `name` in the
+canonical database's `task_fields` rows in a transaction. Keep the existing type and values.
+Rebuild the disposable index on the copy, verify the renamed field values and only then
+upgrade the project. Cadet reports the conflicting declaration and leaves the task data in place.
 
 ## Git safety net
 
@@ -172,8 +189,11 @@ The project's registry `path` is the `.db` file; its config is the sibling `.tom
 (`scratch.db` pairs with `scratch.toml`). `cadet project add --backend local-db` defaults the
 path to `<cadet home>/projects/<id>.db`.
 
-- Tables (`crates/backend-local-db/src/schema.rs`): `tasks`, `task_tags`, `task_fields`,
+- Tables (`crates/backend-local-db/src/schema.rs`): `tasks`, `task_tags`, `task_fields`, `task_dependencies`,
   `deleted` (tombstones) and `meta` (`change_seq`, `prune_floor`).
+- `task_dependencies` stores ordered UID links alongside tasks. Existing databases gain an
+  empty relation table when opened, and existing records have no prerequisites. The task
+  revision includes nonempty prerequisite lists.
 - Every write runs in one transaction and stamps the row with the next value of a monotonic
   `change_seq`; a delete leaves a tombstone so a later delta can remove the indexed task.
 - `scan(cursor)` returns a delta of everything with a higher sequence. It falls back to a
@@ -204,7 +224,7 @@ fully recovered ([reconcile.md](reconcile.md#gotchas)).
 | `entries` | Last known path and revision per uid |
 | `pending`, `pending_deletions`, `pending_renumbers` | Grace-period bookkeeping for reconcile |
 | `high_water` | Highest key number allocated per project |
-| `tasks`, `task_tags`, `task_fields` | Display cache read by `ls`; unique per project and key |
+| `tasks`, `task_tags`, `task_fields`, `task_dependencies` | Display cache read by `ls`; unique per project and key |
 | `cursors` | Last delta cursor per project |
 
 `SqliteIndex::clear` (behind `App::clear_index`) wipes every table for a project except

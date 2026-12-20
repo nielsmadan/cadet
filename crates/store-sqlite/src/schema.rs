@@ -60,6 +60,13 @@ CREATE TABLE IF NOT EXISTS task_tags (
     tag       TEXT NOT NULL,
     PRIMARY KEY (project, uid, ord)
 );
+CREATE TABLE IF NOT EXISTS task_dependencies (
+    project TEXT NOT NULL,
+    uid TEXT NOT NULL,
+    ord INTEGER NOT NULL,
+    prerequisite TEXT NOT NULL,
+    PRIMARY KEY (project, uid, ord)
+);
 CREATE TABLE IF NOT EXISTS task_fields (
     project   TEXT NOT NULL,
     uid       TEXT NOT NULL,

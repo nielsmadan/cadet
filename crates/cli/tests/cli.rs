@@ -1368,6 +1368,7 @@ fn task_from_show_json(task: &Value, due: &str) -> Task {
         possible_duplicate_of: task["possible_duplicate_of"]
             .as_str()
             .and_then(TaskUid::parse),
+        depends_on: Vec::new(),
         fields: BTreeMap::new(),
         body: task["body"].as_str().unwrap().to_string(),
     }

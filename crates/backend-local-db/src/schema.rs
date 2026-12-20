@@ -20,6 +20,12 @@ CREATE TABLE IF NOT EXISTS task_tags (
     tag  TEXT NOT NULL,
     PRIMARY KEY (uid, ord)
 );
+CREATE TABLE IF NOT EXISTS task_dependencies (
+    uid TEXT NOT NULL,
+    ord INTEGER NOT NULL,
+    prerequisite TEXT NOT NULL,
+    PRIMARY KEY (uid, ord)
+);
 CREATE TABLE IF NOT EXISTS task_fields (
     uid   TEXT NOT NULL,
     name  TEXT NOT NULL,

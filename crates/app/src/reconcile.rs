@@ -74,6 +74,7 @@ fn cache_matches<'a>(
                     && summary.due == task.due
                     && summary.priority == task.priority
                     && summary.tags == task.tags
+                    && summary.depends_on == task.depends_on
                     && summary.fields == task.fields
             })
         })
@@ -108,6 +109,8 @@ pub enum AppError {
     NoSuchKey(String),
     #[error("task no longer matches the expected identity, state, or owner")]
     ClaimConflict,
+    #[error("{0}")]
+    Dependency(String),
 }
 
 pub struct App {
@@ -1222,6 +1225,7 @@ fn task_from_summary(s: &TaskSummary) -> Task {
         tags: s.tags.clone(),
         renumbered_from: None,
         possible_duplicate_of: None,
+        depends_on: s.depends_on.clone(),
         fields: s.fields.clone(),
         body: String::new(),
     }
@@ -1289,6 +1293,7 @@ terminal = ["done"]
             tags: vec![],
             renumbered_from: None,
             possible_duplicate_of: None,
+            depends_on: Vec::new(),
             fields: std::collections::BTreeMap::new(),
             body: String::new(),
         }

@@ -16,6 +16,7 @@ enum Value {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frontmatter {
     values: BTreeMap<String, Value>,
+    dependencies: Vec<String>,
     pub body: String,
 }
 
@@ -64,6 +65,10 @@ impl Frontmatter {
             }
             Some(Value::Nested) | None => Vec::new(),
         }
+    }
+
+    pub fn dependencies(&self) -> Vec<String> {
+        self.dependencies.clone()
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &str> {
@@ -274,6 +279,28 @@ struct Entry {
 /// Walks the frontmatter block and groups each header line with the
 /// indented continuation lines that follow it, so a block list or nested
 /// map is never split from its header.
+fn dependency_key(key: &str) -> bool {
+    ["depends_on", "\"depends_on\"", "'depends_on'"].contains(&key)
+}
+
+fn trivia(line: &str) -> bool {
+    line.trim().is_empty() || line.trim_start().starts_with('#')
+}
+
+fn dependency_entry_end<S: AsRef<str>>(block: &[(S, S)], start: usize) -> usize {
+    let mut end = start;
+    for (offset, (line, _)) in block[start..].iter().enumerate() {
+        let line = line.as_ref();
+        if split_line(line).is_some() && !line.starts_with("- ") {
+            break;
+        }
+        if !trivia(line) {
+            end = start + offset + 1;
+        }
+    }
+    end
+}
+
 fn parse_entries<S: AsRef<str>>(block: &[(S, S)]) -> Vec<Entry> {
     let mut entries = Vec::new();
     let mut i = 0;
@@ -281,8 +308,12 @@ fn parse_entries<S: AsRef<str>>(block: &[(S, S)]) -> Vec<Entry> {
         let content = block[i].0.as_ref();
         if let Some((k, v)) = split_line(content) {
             let mut end = i + 1;
-            while end < block.len() && block[end].0.as_ref().starts_with(char::is_whitespace) {
-                end += 1;
+            if dependency_key(k) {
+                end = dependency_entry_end(block, end);
+            } else {
+                while end < block.len() && block[end].0.as_ref().starts_with(char::is_whitespace) {
+                    end += 1;
+                }
             }
             entries.push(Entry {
                 key: k.to_string(),
@@ -335,11 +366,77 @@ fn compute_value(header_value: &str, continuation: &[(&str, &str)]) -> Value {
     if all_list_items {
         let items = continuation
             .iter()
-            .map(|(c, _)| c.trim_start().trim_start_matches("- ").trim().to_string())
+            .map(|(c, _)| {
+                c.trim_start()
+                    .strip_prefix("- ")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            })
             .collect();
         Value::List(items)
     } else {
         Value::Nested
+    }
+}
+
+fn dependency_comment(line: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut previous_space = true;
+    for (offset, character) in line.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if quote == Some('"') && character == '\\' {
+            escaped = true;
+        } else if quote == Some(character) {
+            quote = None;
+        } else if quote.is_none() && matches!(character, '\'' | '"') {
+            quote = Some(character);
+        } else if quote.is_none() && character == '#' && previous_space {
+            return line[..offset].trim_end();
+        }
+        previous_space = character.is_whitespace();
+    }
+    line
+}
+
+fn consistent_dependency_indentation(lines: &[(&str, &str)]) -> bool {
+    let mut indentation = lines
+        .iter()
+        .filter(|(line, _)| !trivia(line))
+        .map(|(line, _)| &line[..line.len() - line.trim_start().len()]);
+    let Some(first) = indentation.next() else {
+        return true;
+    };
+    first.chars().all(|c| c == ' ') && indentation.all(|prefix| prefix == first)
+}
+
+fn dependency_list(value: &Value) -> Vec<String> {
+    let decode = |item: &str| {
+        let item = dependency_comment(item).trim();
+        decode_quoted_string(item).unwrap_or_else(|| item.to_string())
+    };
+    match value {
+        Value::List(items) => items.iter().map(|item| decode(item)).collect(),
+        Value::Scalar { raw, .. } => {
+            let Some(inner) = dependency_comment(raw)
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+            else {
+                return vec!["<malformed depends_on>".into()];
+            };
+            if inner.trim().is_empty() {
+                Vec::new()
+            } else {
+                let inner = inner.trim_end().strip_suffix(',').unwrap_or(inner);
+                split_respecting_quotes(inner)
+                    .iter()
+                    .map(|item| decode(item))
+                    .collect()
+            }
+        }
+        Value::Nested => vec!["<malformed depends_on>".into()],
     }
 }
 
@@ -349,13 +446,40 @@ pub fn parse_frontmatter(src: &str) -> Option<Frontmatter> {
     let block = &all_lines[open_idx + 1..close_idx];
     let entries = parse_entries(block);
     let mut values = BTreeMap::new();
+    let mut dependencies = Vec::new();
+    let mut dependency_keys = 0;
     for e in &entries {
         let continuation = &block[e.header_idx + 1..e.end_idx];
-        let value = compute_value(&e.header_value, continuation);
+        let value = if dependency_key(&e.key) {
+            let lines: Vec<_> = continuation
+                .iter()
+                .copied()
+                .filter(|(line, _)| !trivia(line))
+                .collect();
+            compute_value(dependency_comment(&e.header_value), &lines)
+        } else {
+            compute_value(&e.header_value, continuation)
+        };
+        if dependency_key(&e.key) {
+            dependency_keys += 1;
+            if e.key != "depends_on"
+                || dependency_keys > 1
+                || (!dependency_comment(&e.header_value).is_empty() && !continuation.is_empty())
+                || (matches!(&value, Value::List(_))
+                    && !consistent_dependency_indentation(continuation))
+            {
+                dependencies.push("<malformed depends_on>".into());
+            }
+            dependencies.extend(dependency_list(&value));
+        }
         values.insert(e.key.clone(), value);
     }
     let body = join_lines(&all_lines[close_idx + 1..]);
-    Some(Frontmatter { values, body })
+    Some(Frontmatter {
+        values,
+        dependencies,
+        body,
+    })
 }
 
 pub fn replace_body(src: &str, body: &str) -> Option<String> {
@@ -408,6 +532,19 @@ pub fn splice(src: &str, edits: &[(&str, Option<String>)]) -> String {
         let entries = parse_entries(&block);
         let found = entries.into_iter().find(|e| e.key == *key);
         match (found, value) {
+            (Some(e), value) if *key == "depends_on" => {
+                let mut replacement = Vec::new();
+                if let Some(v) = value {
+                    replacement.push((format!("{key}: {v}"), block[e.header_idx].1.clone()));
+                }
+                replacement.extend(
+                    block[e.header_idx + 1..e.end_idx]
+                        .iter()
+                        .filter(|(line, _)| trivia(line))
+                        .cloned(),
+                );
+                block.splice(e.header_idx..e.end_idx, replacement);
+            }
             (Some(e), Some(v)) => {
                 let term = block[e.header_idx].1.clone();
                 block.splice(

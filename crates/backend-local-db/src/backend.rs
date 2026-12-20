@@ -170,6 +170,17 @@ impl LocalDbBackend {
         .map_err(Self::io)
     }
 
+    fn load_dependencies(&self, uid: &TaskUid) -> Result<Vec<String>, BackendError> {
+        let mut st = self
+            .conn
+            .prepare("SELECT prerequisite FROM task_dependencies WHERE uid = ?1 ORDER BY ord")
+            .map_err(Self::io)?;
+        let rows = st
+            .query_map(params![uid.as_str()], |r| r.get::<_, String>(0))
+            .map_err(Self::io)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Self::io)
+    }
+
     fn load_tags(&self, uid: &TaskUid) -> Result<Vec<String>, BackendError> {
         let mut st = self
             .conn
@@ -236,6 +247,8 @@ impl LocalDbBackend {
                 })?;
             let rev = revision(&task);
             observed.push(Observed {
+                unsafe_dependency_target: false,
+                unidentified_dependencies: Vec::new(),
                 uid: Some(uid.clone()),
                 path: uid.as_str().to_string(),
                 revision: rev,
@@ -454,6 +467,7 @@ impl Backend for LocalDbBackend {
             .transpose()?;
         let tags = self.load_tags(&uid)?;
         let fields = self.load_fields(&uid)?;
+        let depends_on = self.load_dependencies(&uid)?;
         Ok(Some(Task {
             uid,
             key: TaskKey::new(key_prefix, key_num as u32),
@@ -466,6 +480,7 @@ impl Backend for LocalDbBackend {
             tags,
             renumbered_from,
             possible_duplicate_of,
+            depends_on,
             fields,
             body,
         }))
@@ -551,6 +566,18 @@ impl Backend for LocalDbBackend {
             .map_err(Self::io)?;
         }
 
+        tx.execute(
+            "DELETE FROM task_dependencies WHERE uid = ?1",
+            params![task.uid.as_str()],
+        )
+        .map_err(Self::io)?;
+        for (i, prerequisite) in task.depends_on.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO task_dependencies (uid, ord, prerequisite) VALUES (?1, ?2, ?3)",
+                params![task.uid.as_str(), i as i64, prerequisite],
+            )
+            .map_err(Self::io)?;
+        }
         for name in declared_and_absent {
             tx.execute(
                 "DELETE FROM task_fields WHERE uid = ?1 AND name = ?2",
@@ -589,6 +616,11 @@ impl Backend for LocalDbBackend {
         // and the tombstone insert must land together or not at all.
         let tx = self.conn.unchecked_transaction().map_err(Self::io)?;
         let seq = Self::bump_seq(&tx)?;
+        tx.execute(
+            "DELETE FROM task_dependencies WHERE uid = ?1",
+            params![uid.as_str()],
+        )
+        .map_err(Self::io)?;
         tx.execute("DELETE FROM tasks WHERE uid = ?1", params![uid.as_str()])
             .map_err(Self::io)?;
         tx.execute(
@@ -718,9 +750,36 @@ mod tests {
             tags: vec!["ok".into()],
             renumbered_from: None,
             possible_duplicate_of: None,
+            depends_on: Vec::new(),
             fields: BTreeMap::new(),
             body: String::new(),
         }
+    }
+
+    #[test]
+    fn opening_pre_dependency_database_preserves_existing_tasks() {
+        let (dir, _) = backend();
+        let path = dir.path().join("t.db");
+        let b = LocalDbBackend::open(&path).unwrap();
+        let original = task(1);
+        b.put(original.clone(), None, PutOptions::default())
+            .unwrap();
+        b.conn
+            .execute_batch("DROP TABLE task_dependencies")
+            .unwrap();
+        drop(b);
+
+        let b = LocalDbBackend::open(&path).unwrap();
+        assert_eq!(b.get(original.uid.clone()).unwrap(), Some(original.clone()));
+        let mut updated = original.clone();
+        updated.depends_on = vec![TaskUid::generate().as_str().to_string()];
+        b.put(
+            updated.clone(),
+            Some(revision(&original)),
+            PutOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(b.get(original.uid).unwrap(), Some(updated));
     }
 
     /// `put` writes a row, its tags and its fields as several statements.
@@ -744,6 +803,7 @@ mod tests {
         let mut t = task(1);
         t.fields.insert("a".into(), FieldValue::Int(1));
         t.fields.insert("boom".into(), FieldValue::Int(2));
+        t.depends_on = vec![TaskUid::generate().as_str().to_string()];
 
         let err = b.put(t.clone(), None, PutOptions::default()).unwrap_err();
         assert!(matches!(err, BackendError::Io(_)), "{err:?}");

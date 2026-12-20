@@ -161,6 +161,7 @@ fn task(title: &str) -> Task {
         tags: vec![],
         renumbered_from: None,
         possible_duplicate_of: None,
+        depends_on: Vec::new(),
         fields: BTreeMap::new(),
         body: "notes\n".into(),
     }

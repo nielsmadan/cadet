@@ -41,6 +41,42 @@ Cadet runs inside that directory.
 
 Run `cadet --help` or `cadet <command> --help` for every command and flag.
 
+## Task prerequisites
+
+Link two tasks in the same project by key:
+
+```bash
+cadet depends add FLEET-71 FLEET-52
+cadet show FLEET-71
+cadet depends remove FLEET-71 FLEET-52
+```
+
+A task waits until every direct prerequisite is in a state listed in the project's
+`workflow.terminal`. Closing or reopening the prerequisite changes the wait on the next
+read. Workflow states and existing assignments stay as they are. Add is idempotent, and
+Cadet rejects missing targets, self-links, cross-project links and cycles. Remove the
+inbound links before deleting a referenced task, including when deleting a batch.
+
+`show` and `ls` display the prerequisites and waits, including hand-edited missing or
+invalid links. Their existing versioned JSON envelopes include `depends_on` and `waits`
+arrays on each task. Each entry has `uid`, `key`, `title`, `state` and `reason`; unresolved
+metadata is `null`. `reason` is `null` for a satisfied prerequisite. Waits are entries with
+an `unfinished`, `missing`, `invalid_uid`, `ambiguous_uid`, `invalid_dependency`, `cycle` or
+`incomplete_snapshot` reason. Invalid links reachable through a prerequisite withhold the
+dependent even if that prerequisite is terminal. A missing target can be removed by its UID
+shown in `waits`. Use `cadet edit` to correct a malformed Markdown prerequisite field.
+
+`ls --eligible` restricts the inventory to tasks with satisfied prerequisites. Combine it
+with the desired workflow state and other filters to select pickup candidates.
+
+When `done` or `mv` clears the last wait on another task, the command prints `unblocked KEY`
+with its title. The dependent keeps its current state, owner and manual hold. With `--json`,
+both commands return `{"schema_version":1,"tasks":[...],"unblocked":[...]}`; each task in either
+array has `uid`, `key`, `title` and `state`. Reopening a prerequisite or completing only one
+of several outstanding prerequisites produces no newly unblocked tasks. An unavailable
+snapshot produces `unblocked: null` and a warning. A partial batch failure reports the tasks
+that were written and exits nonzero.
+
 ## Claiming work
 
 For automated pickup, declare an optional string field named `owner` in the project config:
@@ -52,7 +88,7 @@ type = "string"
 required = false
 ```
 
-Use `cadet ls --state ready --unowned --json` to list candidates, then re-read the task
+Use `cadet ls --state ready --unowned --eligible --json` to list candidates, then re-read the task
 and use its key and UID with the project's own state names. For a workflow with `ready`
 and `doing`:
 
@@ -61,8 +97,10 @@ cadet claim FLEET-1 --uid "$uid" --owner alice --from ready --to doing --json
 cadet release FLEET-1 --uid "$uid" --owner alice --from doing --to ready --json
 ```
 
-Claim succeeds only when the UID and current state match and `owner` is absent. Release
-requires the same UID and current state and an exact owner match. Both change state and
+Claim succeeds only when the UID and current state match, `owner` is absent, and the task
+currently has no prerequisite waits. Release
+requires the same UID and current state and an exact owner match, and remains available
+while prerequisites are pending. Both change state and
 owner in one write and obey the configured transition table. State names must differ and
 the owner must be nonempty, single-line and have no leading or trailing whitespace. A consumer starts work only after a
 successful claim; it must treat stale notices and all other failures as no claim. Re-read

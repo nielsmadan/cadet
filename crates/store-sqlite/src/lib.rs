@@ -23,6 +23,7 @@ pub struct TaskSummary {
     pub due: Option<String>,
     pub priority: Priority,
     pub tags: Vec<String>,
+    pub depends_on: Vec<String>,
     pub fields: BTreeMap<String, FieldValue>,
 }
 
@@ -85,7 +86,13 @@ impl SqliteIndex {
     }
 
     fn from_connection(conn: Connection) -> Result<Self, IndexError> {
-        conn.execute_batch(schema::DDL)?;
+        let had_dependency_table: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_dependencies')", [], |row| row.get(0))?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(schema::DDL)?;
+        if !had_dependency_table {
+            tx.execute("DELETE FROM cursors", [])?;
+        }
+        tx.commit()?;
         if conn.execute_batch(schema::UNIQUE_KEY_INDEX).is_err() {
             // A cache built before the constraint existed may already hold
             // the duplicate keys the constraint exists to prevent. `tasks` is
@@ -410,6 +417,13 @@ impl SqliteIndex {
             "DELETE FROM task_fields WHERE project = ?1 AND uid = ?2",
             params![project, t.uid.as_str()],
         )?;
+        conn.execute(
+            "DELETE FROM task_dependencies WHERE project = ?1 AND uid = ?2",
+            params![project, t.uid.as_str()],
+        )?;
+        for (i, prerequisite) in t.depends_on.iter().enumerate() {
+            conn.execute("INSERT INTO task_dependencies (project, uid, ord, prerequisite) VALUES (?1, ?2, ?3, ?4)", params![project, t.uid.as_str(), i as i64, prerequisite])?;
+        }
         // A plain INSERT, not `INSERT OR REPLACE`: with `tasks_unique_key`
         // in place, `OR REPLACE` would silently delete whichever task
         // already held the key and put the duplicate in its place. Keys
@@ -457,6 +471,10 @@ impl SqliteIndex {
         tx.execute("DELETE FROM tasks WHERE project = ?1", params![project])?;
         tx.execute("DELETE FROM task_tags WHERE project = ?1", params![project])?;
         tx.execute(
+            "DELETE FROM task_dependencies WHERE project = ?1",
+            params![project],
+        )?;
+        tx.execute(
             "DELETE FROM task_fields WHERE project = ?1",
             params![project],
         )?;
@@ -473,7 +491,7 @@ impl SqliteIndex {
     pub fn cache_forget_tasks(&self, project: &str, uids: &[TaskUid]) -> Result<(), IndexError> {
         let tx = self.conn.unchecked_transaction()?;
         for uid in uids {
-            for table in ["tasks", "task_tags", "task_fields"] {
+            for table in ["tasks", "task_tags", "task_fields", "task_dependencies"] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE project = ?1 AND uid = ?2"),
                     params![project, uid.as_str()],
@@ -535,6 +553,7 @@ impl SqliteIndex {
                 _ => Priority::Normal,
             },
             tags: Vec::new(),
+            depends_on: Vec::new(),
             fields: BTreeMap::new(),
         })
     }
@@ -557,6 +576,18 @@ impl SqliteIndex {
             let (uid, tag) = row?;
             if let Some(&i) = by_uid.get(uid.as_str()) {
                 out[i].tags.push(tag);
+            }
+        }
+        let mut st = self.conn.prepare(
+            "SELECT uid, prerequisite FROM task_dependencies WHERE project = ?1 ORDER BY uid, ord",
+        )?;
+        let rows = st.query_map(params![project], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (uid, prerequisite) = row?;
+            if let Some(&i) = by_uid.get(uid.as_str()) {
+                out[i].depends_on.push(prerequisite);
             }
         }
         let mut st = self
@@ -656,6 +687,7 @@ impl SqliteIndex {
             "pending_deletions",
             "task_tags",
             "task_fields",
+            "task_dependencies",
         ] {
             self.conn.execute(
                 &format!("DELETE FROM {table} WHERE project = ?1 AND uid = ?2"),
@@ -685,6 +717,7 @@ impl SqliteIndex {
             "tasks",
             "task_tags",
             "task_fields",
+            "task_dependencies",
             "cursors",
         ] {
             self.conn.execute(
@@ -881,6 +914,7 @@ mod tests {
             tags: vec![],
             renumbered_from: None,
             possible_duplicate_of: None,
+            depends_on: Vec::new(),
             fields: Default::default(),
             body: String::new(),
         }
@@ -1242,6 +1276,41 @@ mod tests {
     }
 
     #[test]
+    fn opening_pre_dependency_index_and_upserting_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let ix = SqliteIndex::open(&path).unwrap();
+        let mut item = task(1, "existing", "todo", None);
+        ix.cache_tasks("p", &[item.clone()]).unwrap();
+        ix.set_cursor("p", &Cursor(b"4".to_vec())).unwrap();
+        ix.conn
+            .execute_batch("DROP TABLE task_dependencies")
+            .unwrap();
+        drop(ix);
+
+        let ix = SqliteIndex::open(&path).unwrap();
+        assert_eq!(ix.cursor("p").unwrap(), None);
+        let found = ix.find_by_key("p", &item.key).unwrap().unwrap();
+        assert_eq!(found.uid, item.uid.as_str());
+        assert!(found.depends_on.is_empty());
+        item.depends_on = vec![TaskUid::generate().as_str().to_string()];
+        ix.cache_upsert_tasks("p", &[item.clone()]).unwrap();
+        assert_eq!(
+            ix.find_by_key("p", &item.key).unwrap().unwrap().depends_on,
+            item.depends_on
+        );
+        item.depends_on.clear();
+        ix.cache_upsert_tasks("p", &[item.clone()]).unwrap();
+        assert!(
+            ix.find_by_key("p", &item.key)
+                .unwrap()
+                .unwrap()
+                .depends_on
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn cached_tasks_round_trip_tags_and_custom_fields() {
         let ix = SqliteIndex::open_in_memory().unwrap();
         let mut t = Task {
@@ -1256,6 +1325,7 @@ mod tests {
             tags: vec!["home".into(), "errand".into()],
             renumbered_from: None,
             possible_duplicate_of: None,
+            depends_on: Vec::new(),
             fields: BTreeMap::new(),
             body: String::new(),
         };
@@ -1295,6 +1365,7 @@ mod tests {
             tags,
             renumbered_from: None,
             possible_duplicate_of: None,
+            depends_on: Vec::new(),
             fields: BTreeMap::new(),
             body: String::new(),
         };
