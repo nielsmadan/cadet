@@ -41,6 +41,40 @@ Cadet runs inside that directory.
 
 Run `cadet --help` or `cadet <command> --help` for every command and flag.
 
+## Claiming work
+
+For automated pickup, declare an optional string field named `owner` in the project config:
+
+```toml
+[[fields]]
+name = "owner"
+type = "string"
+required = false
+```
+
+Read the task key and UID from `cadet ls --json` or `cadet show <key> --json`, then use
+the project's own state names. For a workflow with `ready` and `doing`:
+
+```bash
+cadet claim FLEET-1 --uid "$uid" --owner alice --from ready --to doing --json
+cadet release FLEET-1 --uid "$uid" --owner alice --from doing --to ready --json
+```
+
+Claim succeeds only when the UID and current state match and `owner` is absent. Release
+requires the same UID and current state and an exact owner match. Both change state and
+owner in one write and obey the configured transition table. State names must differ and
+the owner must be nonempty, single-line and have no leading or trailing whitespace. A consumer starts work only after a
+successful claim; it must treat stale notices and all other failures as no claim.
+If a Markdown task has an `owner` in a non-scalar form, correct it by hand before
+claiming or updating the task.
+
+Success exits 0; `--json` returns the same versioned task object as `show --json` on
+stdout. A conflict, invalid input, disallowed transition or backend error exits nonzero,
+prints an error to stderr, and does not return a success receipt. Warnings can also appear
+on stderr after a successful write. All competing Cadet processes must use the same
+`CADET_HOME` and project ID to share the project lock. External editors and separate Cadet
+homes do not share that lock.
+
 ## Documentation
 
 [docs/overview.md](docs/overview.md) indexes the design docs: architecture, reconciliation,

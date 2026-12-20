@@ -8,7 +8,10 @@ mod prompt;
 use cadet_app::{App, GitNet, RejectReason, TaskChanges};
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::MarkdownBackend;
-use cadet_core::{Backend, BackendError, DueBucket, Priority, ProjectConfig, TaskFilter, TaskKey};
+use cadet_core::{
+    Backend, BackendError, DueBucket, FieldType, FieldValue, Priority, ProjectConfig, TaskFilter,
+    TaskKey, TaskUid,
+};
 use cadet_store_sqlite::{SqliteIndex, TaskSummary};
 use clap::{Parser, Subcommand};
 use config::{BackendKind, Project, Registry};
@@ -58,6 +61,10 @@ impl From<DueArg> for DueBucket {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Atomically take an unowned task and move it to another state
+    Claim(OwnershipArgs),
+    /// Atomically release an owned task and move it to another state
+    Release(OwnershipArgs),
     /// Manage projects
     Project {
         /// Declared only to keep clap's global `--project` out of this
@@ -175,6 +182,26 @@ enum Cmd {
     },
     /// Revert the last change
     Undo,
+}
+
+#[derive(clap::Args)]
+struct OwnershipArgs {
+    key: String,
+    /// UID from the task notice
+    #[arg(long)]
+    uid: String,
+    /// Owner taking or releasing the task
+    #[arg(long)]
+    owner: String,
+    /// Required current state
+    #[arg(long)]
+    from: String,
+    /// Destination state
+    #[arg(long)]
+    to: String,
+    /// Emit the updated task as stable machine-readable JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -1082,6 +1109,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let now = jiff_now_ms();
     let report = app.reconcile(now)?;
     report_reconcile(&report);
+    if matches!(&prepared, Prepared::Other(Cmd::Claim(_) | Cmd::Release(_)))
+        && (report.scan_rejected.is_some() || report.held_from_list > 0)
+    {
+        return Err("cannot claim or release while reconciliation is incomplete".into());
+    }
     // Reconcile runs ahead of every command, reads included, and it is where
     // a duplicate the resolver could not settle gets held back out of the
     // task list. That has to be visible on `cadet ls` too, not only after a
@@ -1099,7 +1131,58 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Prepared::Other(command) => command,
     };
 
+    let release = matches!(&command, Cmd::Release(_));
     match command {
+        Cmd::Claim(args) | Cmd::Release(args) => {
+            let cfg = load_config(&project)?.0;
+            if !cfg
+                .fields
+                .iter()
+                .any(|field| field.name == "owner" && field.ty == FieldType::Str && !field.required)
+            {
+                return Err("claim and release require an optional string owner field".into());
+            }
+            if args.owner.trim().is_empty()
+                || args.owner.trim() != args.owner
+                || args.owner.contains(['\n', '\r'])
+                || args.from == args.to
+            {
+                return Err(
+                    "owner must be nonempty, trimmed and single-line; states must differ".into(),
+                );
+            }
+            let uid = TaskUid::parse(&args.uid).ok_or("invalid task UID")?;
+            let key = parse_key(&app, &args.key)?;
+            let mut changes = TaskChanges {
+                state: Some(args.to),
+                ..Default::default()
+            };
+            changes.fields.insert(
+                "owner".into(),
+                if release {
+                    None
+                } else {
+                    Some(FieldValue::Str(args.owner.clone()))
+                },
+            );
+            let task = app.update_checked(
+                &key,
+                changes,
+                Some((&uid, &args.from, release.then_some(args.owner.as_str()))),
+            )?;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json::ShowOutput::new(json::TaskOutput::from_task(
+                        &project.id,
+                        &task
+                    )))?
+                );
+            } else {
+                println!("{}  {}", task.key, terminal_safe(&task.title));
+            }
+            print_warnings(&app);
+        }
         Cmd::Project { .. } => unreachable!("handled above"),
         Cmd::Add { .. } => unreachable!("prepared before opening the app"),
         Cmd::Set { key, assignments } => {

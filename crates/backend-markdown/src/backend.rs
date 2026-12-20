@@ -171,6 +171,8 @@ impl MarkdownBackend {
                 }
             } else if let Some(v) = fm.get(k) {
                 fields.insert(k.to_string(), coerce_field(&def.ty, v));
+            } else if k == "owner" && def.ty == FieldType::Str && fm.keys().any(|name| name == k) {
+                fields.insert(k.to_string(), FieldValue::List(fm.list(k)));
             }
         }
         Ok(Some(Task {
@@ -407,6 +409,18 @@ impl Backend for MarkdownBackend {
             }
         }
         for (name, value) in &task.fields {
+            if name == "owner"
+                && matches!(value, FieldValue::List(_))
+                && cfg
+                    .fields
+                    .iter()
+                    .any(|def| def.name == *name && def.ty == FieldType::Str)
+                && fm
+                    .as_ref()
+                    .is_some_and(|fm| fm.get(name).is_none() && fm.keys().any(|key| key == name))
+            {
+                continue;
+            }
             edits.push((name.clone(), Some(render_field_value(value))));
         }
         let edit_refs: Vec<(&str, Option<String>)> =
