@@ -107,6 +107,36 @@ fn readable_due(fm: &Frontmatter) -> Option<&str> {
 }
 
 impl MarkdownBackend {
+    fn ownership_present(raw: &str) -> Result<bool, BackendError> {
+        let fm = parse_frontmatter(raw).ok_or(BackendError::NotFound)?;
+        if has_ambiguous_keys(raw, &["uid", "key", "state", "owner"]) {
+            return Err(BackendError::UnsafeOwnership(
+                "duplicate or quoted identity, state or owner key".into(),
+            ));
+        }
+        if fm.get("state").is_none() {
+            return Err(BackendError::UnsafeOwnership(
+                "state is not a scalar".into(),
+            ));
+        }
+        if fm.keys().any(|key| key == "owner") {
+            let value = fm.raw("owner");
+            if value.is_none_or(|value| {
+                let value = value.trim();
+                value.is_empty()
+                    || value == "~"
+                    || value.eq_ignore_ascii_case("null")
+                    || value.starts_with(['[', '{', '|', '>'])
+            }) || fm.get("owner").is_some_and(|value| value.is_empty())
+            {
+                return Err(BackendError::UnsafeOwnership(
+                    "owner is empty or not a string".into(),
+                ));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
@@ -237,6 +267,32 @@ impl MarkdownBackend {
 }
 
 impl Backend for MarkdownBackend {
+    fn unowned_task_uids(&self) -> Result<Vec<TaskUid>, BackendError> {
+        let mut candidates = std::collections::BTreeMap::new();
+        for path in self.markdown_files()? {
+            if probe(&path).map_err(Self::io)? == Probe::NotMaterialised {
+                return Err(BackendError::UnsafeOwnership(
+                    "a Markdown file is not materialised".into(),
+                ));
+            }
+            match self.read_task(&path) {
+                Ok(Some(task)) => {
+                    let raw = std::fs::read_to_string(&path).map_err(Self::io)?;
+                    let unowned = matches!(Self::ownership_present(&raw), Ok(false));
+                    candidates
+                        .entry(task.uid)
+                        .and_modify(|eligible| *eligible = false)
+                        .or_insert(unowned);
+                }
+                Ok(None) | Err(BackendError::Malformed { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(candidates
+            .into_iter()
+            .filter_map(|(uid, eligible)| eligible.then_some(uid))
+            .collect())
+    }
     fn check_ownership(&self, uid: TaskUid) -> Result<(), BackendError> {
         let mut matches = Vec::new();
         for path in self.markdown_files()? {
@@ -257,36 +313,7 @@ impl Backend for MarkdownBackend {
             ));
         }
         let raw = std::fs::read_to_string(&matches[0]).map_err(Self::io)?;
-        let fm = parse_frontmatter(&raw).ok_or(BackendError::NotFound)?;
-        if has_ambiguous_keys(&raw, &["uid", "key", "state", "owner"]) {
-            return Err(BackendError::UnsafeOwnership(
-                "duplicate or quoted identity, state or owner key".into(),
-            ));
-        }
-        if fm.get("state").is_none() {
-            return Err(BackendError::UnsafeOwnership(
-                "state is not a scalar".into(),
-            ));
-        }
-        if fm.keys().any(|key| key == "owner") {
-            let value = fm.raw("owner");
-            if value.is_none_or(|value| {
-                let value = value.trim();
-                value.is_empty()
-                    || value == "~"
-                    || value.eq_ignore_ascii_case("null")
-                    || value.starts_with('[')
-                    || value.starts_with('{')
-                    || value.starts_with('|')
-                    || value.starts_with('>')
-            }) || fm.get("owner").is_some_and(|value| value.is_empty())
-            {
-                return Err(BackendError::UnsafeOwnership(
-                    "owner is empty or not a string".into(),
-                ));
-            }
-        }
-        Ok(())
+        Self::ownership_present(&raw).map(|_| ())
     }
     fn load_project(&self) -> Result<ProjectConfig, BackendError> {
         let path = self.root.join("project.toml");

@@ -428,3 +428,66 @@ fn placeholder_prevents_claiming_a_stale_copy() {
     assert_eq!(std::fs::read_to_string(original).unwrap(), owned);
     assert_eq!(std::fs::read_to_string(copy).unwrap(), stale);
 }
+
+#[test]
+fn unowned_list_excludes_malformed_owners_even_after_index_rebuild() {
+    let (home, vault) = setup(false);
+    for (name, owner) in [
+        ("bare", "owner:\n"),
+        ("quoted", "owner: \"\"\n"),
+        ("inline", "owner: [alice]\n"),
+        ("block", "owner:\n  - alice\n"),
+        ("nested", "owner:\n  name: alice\n"),
+    ] {
+        success(home.path(), &["add", name]);
+        let path = vault.path().join(format!("{name}.md"));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, raw.replacen("---\n", &format!("---\n{owner}"), 1)).unwrap();
+    }
+    let check = || {
+        let out = success(
+            home.path(),
+            &["ls", "--state", "todo", "--unowned", "--json"],
+        );
+        let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let tasks = data["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1, "{data}");
+        assert_eq!(tasks[0]["title"], "work");
+        assert_eq!(tasks[0]["key"], "T-1");
+    };
+    check();
+    std::fs::remove_file(home.path().join("index.db")).unwrap();
+    check();
+}
+
+#[test]
+fn unowned_list_supports_local_db() {
+    let (home, _vault) = setup(true);
+    success(home.path(), &["add", "owned", "--set", "owner=alice"]);
+    let output = success(home.path(), &["ls", "--unowned", "--json"]);
+    let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let tasks = data["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{data}");
+    assert_eq!(tasks[0]["title"], "work");
+}
+
+#[test]
+fn unowned_list_refuses_a_rejected_reconciliation() {
+    let (home, vault) = setup(false);
+    for i in 0..6 {
+        success(home.path(), &["add", &format!("extra-{i}")]);
+    }
+    success(home.path(), &["ls", "--json"]);
+    for i in 0..6 {
+        std::fs::remove_file(vault.path().join(format!("extra-{i}.md"))).unwrap();
+    }
+    for args in [
+        vec!["ls", "--unowned", "--json"],
+        vec!["ls", "--all-projects", "--unowned", "--json"],
+    ] {
+        let output = command(home.path(), &args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("reconciliation is incomplete"));
+    }
+}

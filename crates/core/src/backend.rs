@@ -85,6 +85,11 @@ pub trait Backend {
     fn check_ownership(&self, _uid: TaskUid) -> Result<(), BackendError> {
         Ok(())
     }
+    fn unowned_task_uids(&self) -> Result<Vec<TaskUid>, BackendError> {
+        Err(BackendError::Unsupported {
+            capability: "listing unowned tasks".into(),
+        })
+    }
     fn put(
         &self,
         task: Task,

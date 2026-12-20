@@ -52,8 +52,9 @@ type = "string"
 required = false
 ```
 
-Read the task key and UID from `cadet ls --json` or `cadet show <key> --json`, then use
-the project's own state names. For a workflow with `ready` and `doing`:
+Use `cadet ls --state ready --unowned --json` to list candidates, then re-read the task
+and use its key and UID with the project's own state names. For a workflow with `ready`
+and `doing`:
 
 ```bash
 cadet claim FLEET-1 --uid "$uid" --owner alice --from ready --to doing --json
@@ -71,6 +72,10 @@ Only an absent `owner` means unowned; empty, null, and non-scalar values must be
 corrected before claiming. Duplicate or quoted identity, state or owner keys, multiple
 Markdown files with the same UID, and cloud placeholders prevent claim and release until repaired.
 `cadet set` remains an ordinary edit and does not check claim preconditions.
+`ls --unowned` omits tasks whose owner is present or whose identity, state or owner is
+ambiguous; a cloud placeholder or a failed scan makes the command fail. It performs one
+additional backend scan and requires the optional string `owner` field above. A pending
+key renumber can still make a listed key fail on re-read; retry after reconciliation.
 
 Success exits 0; `--json` returns the same versioned task object as `show --json` on
 stdout. A conflict, invalid input, disallowed transition or backend error exits nonzero,

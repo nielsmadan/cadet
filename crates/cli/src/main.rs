@@ -5,7 +5,7 @@ mod json;
 mod project;
 mod prompt;
 
-use cadet_app::{App, GitNet, RejectReason, TaskChanges};
+use cadet_app::{App, GitNet, ReconcileReport, RejectReason, TaskChanges};
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::MarkdownBackend;
 use cadet_core::{
@@ -148,6 +148,9 @@ enum Cmd {
         /// name=value against a declared field, repeatable (AND'd)
         #[arg(long = "field")]
         fields: Vec<String>,
+        /// Only tasks with a safely absent owner
+        #[arg(long)]
+        unowned: bool,
         /// Emit stable machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -476,6 +479,27 @@ struct ListOptions {
     due_before: Option<String>,
     due_after: Option<String>,
     fields: Vec<String>,
+    unowned: bool,
+}
+
+fn filtered_tasks(
+    app: &App,
+    options: &ListOptions,
+    filter: &TaskFilter,
+) -> Result<Vec<TaskSummary>, cadet_app::AppError> {
+    let mut tasks = app.list_filtered(options.all, filter)?;
+    if options.unowned {
+        let uids = app.unowned_task_uids()?;
+        tasks.retain(|task| TaskUid::parse(&task.uid).is_some_and(|uid| uids.contains(&uid)));
+    }
+    Ok(tasks)
+}
+
+fn require_complete_ownership_scan(report: &ReconcileReport) -> Result<(), &'static str> {
+    if report.scan_rejected.is_some() || report.held_from_list > 0 {
+        return Err("cannot check ownership while reconciliation is incomplete");
+    }
+    Ok(())
 }
 
 fn list_filter(
@@ -603,11 +627,16 @@ fn list_all_projects(
     for project in &reg.projects {
         let lock = reg.lock_tasks(project)?;
         let app = open_app(reg, project, &lock)?;
-        report_reconcile(&app.reconcile(now)?);
+        let report = app.reconcile(now)?;
+        report_reconcile(&report);
+        if options.unowned {
+            require_complete_ownership_scan(&report)
+                .map_err(|error| format!("project `{}`: {error}", project.id))?;
+        }
         print_warnings(&app);
         let filter = list_filter(project, options, today)
             .map_err(|error| format!("project `{}`: {error}", project.id))?;
-        groups.push((project.id.clone(), app.list_filtered(options.all, &filter)?));
+        groups.push((project.id.clone(), filtered_tasks(&app, options, &filter)?));
     }
     if json {
         let tasks = groups
@@ -1024,6 +1053,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         due_before: None,
         due_after: None,
         fields: vec![],
+        unowned: false,
         json: false,
     });
     let command = match command {
@@ -1037,6 +1067,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             due_before,
             due_after,
             fields,
+            unowned,
             json,
         } => {
             return list_all_projects(
@@ -1050,6 +1081,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     due_before,
                     due_after,
                     fields,
+                    unowned,
                 },
                 jiff_now_ms(),
                 json,
@@ -1109,10 +1141,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let now = jiff_now_ms();
     let report = app.reconcile(now)?;
     report_reconcile(&report);
-    if matches!(&prepared, Prepared::Other(Cmd::Claim(_) | Cmd::Release(_)))
-        && (report.scan_rejected.is_some() || report.held_from_list > 0)
-    {
-        return Err("cannot claim or release while reconciliation is incomplete".into());
+    if matches!(
+        &prepared,
+        Prepared::Other(Cmd::Claim(_) | Cmd::Release(_) | Cmd::Ls { unowned: true, .. })
+    ) {
+        require_complete_ownership_scan(&report)?;
     }
     // Reconcile runs ahead of every command, reads included, and it is where
     // a duplicate the resolver could not settle gets held back out of the
@@ -1213,6 +1246,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             due_before,
             due_after,
             fields,
+            unowned,
             json,
         } => {
             let options = ListOptions {
@@ -1224,9 +1258,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 due_before,
                 due_after,
                 fields,
+                unowned,
             };
             let filter = list_filter(&project, &options, today(now)?)?;
-            let tasks = app.list_filtered(all, &filter)?;
+            let tasks = filtered_tasks(&app, &options, &filter)?;
             if json {
                 let tasks = tasks
                     .iter()

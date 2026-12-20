@@ -50,6 +50,20 @@ fn validate_due(due: &Option<String>) -> Result<(), CoreError> {
 }
 
 impl App {
+    pub fn unowned_task_uids(&self) -> Result<std::collections::BTreeSet<TaskUid>, AppError> {
+        let cfg = self.backend.load_project()?;
+        if !cfg
+            .fields
+            .iter()
+            .any(|field| field.name == "owner" && field.ty == FieldType::Str && !field.required)
+        {
+            return Err(BackendError::UnsafeOwnership(
+                "listing unowned tasks requires an optional string owner field".into(),
+            )
+            .into());
+        }
+        Ok(self.backend.unowned_task_uids()?.into_iter().collect())
+    }
     fn now() -> jiff::Timestamp {
         jiff::Timestamp::now()
     }
