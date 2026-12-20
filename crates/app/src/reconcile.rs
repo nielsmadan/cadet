@@ -106,6 +106,8 @@ pub enum AppError {
     KeySpaceExhausted { project: String, exhausted: u32 },
     #[error("no task with key {0}")]
     NoSuchKey(String),
+    #[error("task no longer matches the expected identity, state, or owner")]
+    ClaimConflict,
 }
 
 pub struct App {

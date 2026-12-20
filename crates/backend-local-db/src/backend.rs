@@ -353,6 +353,20 @@ fn parse_cursor(c: &Cursor) -> Option<i64> {
 }
 
 impl Backend for LocalDbBackend {
+    fn unowned_task_uids(&self) -> Result<Vec<TaskUid>, BackendError> {
+        match self.scan(None)? {
+            ChangeSet::Snapshot {
+                snapshot, tasks, ..
+            } if snapshot.complete => Ok(tasks
+                .into_values()
+                .filter(|task| !task.fields.contains_key("owner"))
+                .map(|task| task.uid)
+                .collect()),
+            _ => Err(BackendError::UnsafeOwnership(
+                "cannot list owners from an incomplete snapshot".into(),
+            )),
+        }
+    }
     fn load_project(&self) -> Result<ProjectConfig, BackendError> {
         let src = std::fs::read_to_string(&self.config_path).map_err(Self::io)?;
         ProjectConfig::parse(&src)

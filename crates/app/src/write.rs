@@ -50,6 +50,20 @@ fn validate_due(due: &Option<String>) -> Result<(), CoreError> {
 }
 
 impl App {
+    pub fn unowned_task_uids(&self) -> Result<std::collections::BTreeSet<TaskUid>, AppError> {
+        let cfg = self.backend.load_project()?;
+        if !cfg
+            .fields
+            .iter()
+            .any(|field| field.name == "owner" && field.ty == FieldType::Str && !field.required)
+        {
+            return Err(BackendError::UnsafeOwnership(
+                "listing unowned tasks requires an optional string owner field".into(),
+            )
+            .into());
+        }
+        Ok(self.backend.unowned_task_uids()?.into_iter().collect())
+    }
     fn now() -> jiff::Timestamp {
         jiff::Timestamp::now()
     }
@@ -226,11 +240,21 @@ impl App {
     }
 
     pub fn update(&self, key: &TaskKey, changes: TaskChanges) -> Result<Task, AppError> {
+        self.update_checked(key, changes, None)
+    }
+
+    pub fn update_checked(
+        &self,
+        key: &TaskKey,
+        changes: TaskChanges,
+        expected: Option<(&TaskUid, &str, Option<&str>)>,
+    ) -> Result<Task, AppError> {
         // A change set carrying nothing is a caller no-op, not a write: it
         // must not rewrite the file, bump `updated`, or leave a git commit
         // behind. `TaskChanges::default()` (e.g. before any field is set by
         // a CLI flag) is exactly this case.
-        if changes.title.is_none()
+        if expected.is_none()
+            && changes.title.is_none()
             && changes.state.is_none()
             && changes.due.is_none()
             && changes.priority.is_none()
@@ -242,7 +266,20 @@ impl App {
         }
 
         let cfg = self.backend.load_project()?;
+        if let Some((uid, _, _)) = expected {
+            self.backend.check_ownership(uid.clone())?;
+        }
         let mut task = self.get_by_key(key)?;
+        if let Some((uid, state, owner)) = expected {
+            let actual_owner = task.fields.get("owner");
+            let matches_owner = match owner {
+                None => actual_owner.is_none(),
+                Some(owner) => actual_owner == Some(&FieldValue::Str(owner.to_string())),
+            };
+            if &task.uid != uid || &task.key != key || task.state != state || !matches_owner {
+                return Err(AppError::ClaimConflict);
+            }
+        }
         if let Some(state) = &changes.state {
             check_transition(&cfg.workflow, &task.state, state)?;
         }

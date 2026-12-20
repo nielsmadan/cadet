@@ -5,10 +5,13 @@ mod json;
 mod project;
 mod prompt;
 
-use cadet_app::{App, GitNet, RejectReason, TaskChanges};
+use cadet_app::{App, GitNet, ReconcileReport, RejectReason, TaskChanges};
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::MarkdownBackend;
-use cadet_core::{Backend, BackendError, DueBucket, Priority, ProjectConfig, TaskFilter, TaskKey};
+use cadet_core::{
+    Backend, BackendError, DueBucket, FieldType, FieldValue, Priority, ProjectConfig, TaskFilter,
+    TaskKey, TaskUid,
+};
 use cadet_store_sqlite::{SqliteIndex, TaskSummary};
 use clap::{Parser, Subcommand};
 use config::{BackendKind, Project, Registry};
@@ -58,6 +61,10 @@ impl From<DueArg> for DueBucket {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Atomically take an unowned task and move it to another state
+    Claim(OwnershipArgs),
+    /// Atomically release an owned task and move it to another state
+    Release(OwnershipArgs),
     /// Manage projects
     Project {
         /// Declared only to keep clap's global `--project` out of this
@@ -141,6 +148,9 @@ enum Cmd {
         /// name=value against a declared field, repeatable (AND'd)
         #[arg(long = "field")]
         fields: Vec<String>,
+        /// Only tasks with a safely absent owner
+        #[arg(long)]
+        unowned: bool,
         /// Emit stable machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -175,6 +185,26 @@ enum Cmd {
     },
     /// Revert the last change
     Undo,
+}
+
+#[derive(clap::Args)]
+struct OwnershipArgs {
+    key: String,
+    /// UID from the task notice
+    #[arg(long)]
+    uid: String,
+    /// Owner taking or releasing the task
+    #[arg(long)]
+    owner: String,
+    /// Required current state
+    #[arg(long)]
+    from: String,
+    /// Destination state
+    #[arg(long)]
+    to: String,
+    /// Emit the updated task as stable machine-readable JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -449,6 +479,27 @@ struct ListOptions {
     due_before: Option<String>,
     due_after: Option<String>,
     fields: Vec<String>,
+    unowned: bool,
+}
+
+fn filtered_tasks(
+    app: &App,
+    options: &ListOptions,
+    filter: &TaskFilter,
+) -> Result<Vec<TaskSummary>, cadet_app::AppError> {
+    let mut tasks = app.list_filtered(options.all, filter)?;
+    if options.unowned {
+        let uids = app.unowned_task_uids()?;
+        tasks.retain(|task| TaskUid::parse(&task.uid).is_some_and(|uid| uids.contains(&uid)));
+    }
+    Ok(tasks)
+}
+
+fn require_complete_ownership_scan(report: &ReconcileReport) -> Result<(), &'static str> {
+    if report.scan_rejected.is_some() || report.held_from_list > 0 {
+        return Err("cannot check ownership while reconciliation is incomplete");
+    }
+    Ok(())
 }
 
 fn list_filter(
@@ -576,11 +627,16 @@ fn list_all_projects(
     for project in &reg.projects {
         let lock = reg.lock_tasks(project)?;
         let app = open_app(reg, project, &lock)?;
-        report_reconcile(&app.reconcile(now)?);
+        let report = app.reconcile(now)?;
+        report_reconcile(&report);
+        if options.unowned {
+            require_complete_ownership_scan(&report)
+                .map_err(|error| format!("project `{}`: {error}", project.id))?;
+        }
         print_warnings(&app);
         let filter = list_filter(project, options, today)
             .map_err(|error| format!("project `{}`: {error}", project.id))?;
-        groups.push((project.id.clone(), app.list_filtered(options.all, &filter)?));
+        groups.push((project.id.clone(), filtered_tasks(&app, options, &filter)?));
     }
     if json {
         let tasks = groups
@@ -997,6 +1053,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         due_before: None,
         due_after: None,
         fields: vec![],
+        unowned: false,
         json: false,
     });
     let command = match command {
@@ -1010,6 +1067,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             due_before,
             due_after,
             fields,
+            unowned,
             json,
         } => {
             return list_all_projects(
@@ -1023,6 +1081,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     due_before,
                     due_after,
                     fields,
+                    unowned,
                 },
                 jiff_now_ms(),
                 json,
@@ -1082,6 +1141,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let now = jiff_now_ms();
     let report = app.reconcile(now)?;
     report_reconcile(&report);
+    if matches!(
+        &prepared,
+        Prepared::Other(Cmd::Claim(_) | Cmd::Release(_) | Cmd::Ls { unowned: true, .. })
+    ) {
+        require_complete_ownership_scan(&report)?;
+    }
     // Reconcile runs ahead of every command, reads included, and it is where
     // a duplicate the resolver could not settle gets held back out of the
     // task list. That has to be visible on `cadet ls` too, not only after a
@@ -1099,7 +1164,58 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Prepared::Other(command) => command,
     };
 
+    let release = matches!(&command, Cmd::Release(_));
     match command {
+        Cmd::Claim(args) | Cmd::Release(args) => {
+            let cfg = load_config(&project)?.0;
+            if !cfg
+                .fields
+                .iter()
+                .any(|field| field.name == "owner" && field.ty == FieldType::Str && !field.required)
+            {
+                return Err("claim and release require an optional string owner field".into());
+            }
+            if args.owner.trim().is_empty()
+                || args.owner.trim() != args.owner
+                || args.owner.contains(['\n', '\r'])
+                || args.from == args.to
+            {
+                return Err(
+                    "owner must be nonempty, trimmed and single-line; states must differ".into(),
+                );
+            }
+            let uid = TaskUid::parse(&args.uid).ok_or("invalid task UID")?;
+            let key = parse_key(&app, &args.key)?;
+            let mut changes = TaskChanges {
+                state: Some(args.to),
+                ..Default::default()
+            };
+            changes.fields.insert(
+                "owner".into(),
+                if release {
+                    None
+                } else {
+                    Some(FieldValue::Str(args.owner.clone()))
+                },
+            );
+            let task = app.update_checked(
+                &key,
+                changes,
+                Some((&uid, &args.from, release.then_some(args.owner.as_str()))),
+            )?;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json::ShowOutput::new(json::TaskOutput::from_task(
+                        &project.id,
+                        &task
+                    )))?
+                );
+            } else {
+                println!("{}  {}", task.key, terminal_safe(&task.title));
+            }
+            print_warnings(&app);
+        }
         Cmd::Project { .. } => unreachable!("handled above"),
         Cmd::Add { .. } => unreachable!("prepared before opening the app"),
         Cmd::Set { key, assignments } => {
@@ -1130,6 +1246,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             due_before,
             due_after,
             fields,
+            unowned,
             json,
         } => {
             let options = ListOptions {
@@ -1141,9 +1258,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 due_before,
                 due_after,
                 fields,
+                unowned,
             };
             let filter = list_filter(&project, &options, today(now)?)?;
-            let tasks = app.list_filtered(all, &filter)?;
+            let tasks = filtered_tasks(&app, &options, &filter)?;
             if json {
                 let tasks = tasks
                     .iter()

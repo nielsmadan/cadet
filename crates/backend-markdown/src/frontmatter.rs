@@ -298,6 +298,20 @@ fn parse_entries<S: AsRef<str>>(block: &[(S, S)]) -> Vec<Entry> {
     entries
 }
 
+pub(crate) fn has_ambiguous_keys(src: &str, keys: &[&str]) -> bool {
+    let lines = split_lines(src);
+    let Some((open, close)) = find_fences(&lines) else {
+        return false;
+    };
+    let entries = parse_entries(&lines[open + 1..close]);
+    keys.iter().any(|key| {
+        entries.iter().filter(|entry| entry.key == *key).count() > 1
+            || entries
+                .iter()
+                .any(|entry| entry.key == format!("\"{key}\"") || entry.key == format!("'{key}'"))
+    })
+}
+
 /// Classifies a header's value: a non-empty header value is always a
 /// scalar; an empty one is a block list if every continuation line is a
 /// `- item` entry, a nested/unrecognised block if there are continuation
