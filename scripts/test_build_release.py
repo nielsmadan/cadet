@@ -88,6 +88,39 @@ printf new >"$PWD/target/$target/release/cadet"
         )
         self.assertTrue((self.repo / "dist" / "SHA256SUMS").exists())
 
+    def test_build_uses_packaged_target_directory(self):
+        self.command("rustup", f'echo "{TARGET}"')
+        self.command(
+            "cargo",
+            """
+target_dir=""
+target=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --target-dir) target_dir="$2"; shift 2 ;;
+        --target) target="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$target_dir/$target/release"
+printf fresh >"$target_dir/$target/release/cadet"
+""",
+        )
+        stale = self.repo / "target" / TARGET / "release" / "cadet"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("stale")
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", CARGO_TARGET_DIR=str(self.repo / "elsewhere"))
+        result = subprocess.run(["bash", str(self.repo / "scripts/build-release.sh"), TARGET], cwd=self.repo, env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.repo / "dist/cadet-linux-x86_64").read_text(), "fresh")
+
+    def test_unpaired_macos_target_fails_before_building(self):
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}")
+        result = subprocess.run(["bash", str(self.repo / "scripts/build-release.sh"), "aarch64-apple-darwin", TARGET], cwd=self.repo, env=env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("needs both apple-darwin targets", result.stderr)
+        self.assertEqual((self.repo / "dist/existing").read_text(), "keep")
+
     def run_assemble(self, binaries):
         env = os.environ.copy()
         env["PATH"] = f"{self.bin}:{env['PATH']}"

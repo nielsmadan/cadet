@@ -75,16 +75,12 @@ clean:
 build-release *targets:
     @bash scripts/build-release.sh "$@"
 
+[positional-arguments]
 check-dist binaries="binaries":
     #!/usr/bin/env bash
     set -euo pipefail
-    bash scripts/build-release.sh --binaries "{{binaries}}"
     expected="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-    actual="$(./dist/cadet-macos-universal --version)"
-    if [ "$actual" != "cadet $expected" ]; then
-        echo "assembled binary version $actual does not match workspace version $expected" >&2
-        exit 1
-    fi
+    CADET_RELEASE_EXPECTED_VERSION="$expected" bash scripts/build-release.sh --binaries "$1"
     echo "dist verified at version $expected"
 
 [positional-arguments]

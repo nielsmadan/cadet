@@ -16,7 +16,7 @@ class CheckDistTests(unittest.TestCase):
             (root / "scripts/build-release.sh").write_bytes((ROOT / "scripts/build-release.sh").read_bytes())
             (root / "Justfile").write_bytes((ROOT / "Justfile").read_bytes())
             (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0"\n')
-            binaries = root / "binaries"
+            binaries = root / 'binaries "$(touch injected)'
             for target in TARGETS:
                 path = binaries / f"binary-{target}" / "cadet"
                 path.parent.mkdir(parents=True)
@@ -33,10 +33,13 @@ class CheckDistTests(unittest.TestCase):
             result = run()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("dist verified at version 0.1.0", result.stdout)
+            original = (root / "dist/SHA256SUMS").read_bytes()
+            (binaries / "binary-aarch64-apple-darwin/cadet").write_text('#!/bin/sh\necho "cadet 0.1.1"\n')
             (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.2.0"\n')
             result = run()
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("does not match workspace version 0.2.0", result.stderr)
+            self.assertEqual((root / "dist/SHA256SUMS").read_bytes(), original)
 
 
 if __name__ == "__main__":

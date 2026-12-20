@@ -49,6 +49,12 @@ for target in "${targets[@]}"; do
     fi
 done
 
+if { [[ " ${targets[*]} " == *" aarch64-apple-darwin "* ]] && [[ " ${targets[*]} " != *" x86_64-apple-darwin "* ]]; } ||
+   { [[ " ${targets[*]} " == *" x86_64-apple-darwin "* ]] && [[ " ${targets[*]} " != *" aarch64-apple-darwin "* ]]; }; then
+    echo "a macOS artifact needs both apple-darwin targets" >&2
+    exit 1
+fi
+
 if command -v shasum >/dev/null 2>&1; then
     sha256() { shasum -a 256 "$@"; }
 else
@@ -76,9 +82,10 @@ fi
 stage="$(mktemp -d "$repo_root/.dist-stage.XXXXXX")"
 
 if [ -z "$binaries" ]; then
+    cd "$repo_root"
     for target in "${targets[@]}"; do
         echo "Building $target..."
-        cargo build --locked --release -p cadet-cli --target "$target"
+        cargo build --locked --release -p cadet-cli --target-dir "$repo_root/target" --target "$target"
     done
 fi
 
@@ -111,6 +118,14 @@ if [ "${#produced[@]}" -eq 0 ]; then
 fi
 
 chmod +x "${produced[@]}"
+
+if [ -n "${CADET_RELEASE_EXPECTED_VERSION:-}" ]; then
+    actual="$("$stage/cadet-macos-universal" --version)"
+    if [ "$actual" != "cadet $CADET_RELEASE_EXPECTED_VERSION" ]; then
+        echo "assembled binary version $actual does not match workspace version $CADET_RELEASE_EXPECTED_VERSION" >&2
+        exit 1
+    fi
+fi
 
 cd "$stage"
 sha256 cadet-* >SHA256SUMS

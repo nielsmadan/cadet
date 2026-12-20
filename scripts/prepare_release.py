@@ -19,9 +19,16 @@ updated, count = re.subn(
 )
 if count != 1:
     raise SystemExit("Expected one version in Cargo.toml's [workspace.package] section.")
-path.write_text(content[: package.start(1)] + updated + content[package.end(1) :])
-subprocess.run(
-    ["cargo", "update", "--offline", "--workspace"],
-    stdout=subprocess.DEVNULL,
-    check=True,
-)
+lock = Path("Cargo.lock")
+original_lock = lock.read_bytes()
+try:
+    path.write_text(content[: package.start(1)] + updated + content[package.end(1) :])
+    subprocess.run(
+        ["cargo", "update", "--offline", "--workspace"],
+        stdout=subprocess.DEVNULL,
+        check=True,
+    )
+except BaseException:
+    path.write_text(content)
+    lock.write_bytes(original_lock)
+    raise

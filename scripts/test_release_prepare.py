@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,23 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual({p["name"]: p["version"] for p in lock["package"]}, {"cli": "9.8.7", "core": "9.8.7"})
             metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--offline", "--locked", "--format-version", "1"], cwd=root, text=True))
             self.assertEqual({p["name"]: p["version"] for p in metadata["packages"]}, {"cli": "9.8.7", "core": "9.8.7"})
+
+    def test_cargo_failure_restores_manifest_and_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = '[workspace.package]\nversion = "0.1.0"\n'
+            (root / "Cargo.toml").write_text(manifest)
+            (root / "Cargo.lock").write_text("original lock")
+            tools = root / "bin"
+            tools.mkdir()
+            cargo = tools / "cargo"
+            cargo.write_text('#!/bin/sh\nprintf broken >Cargo.lock\nexit 42\n')
+            cargo.chmod(0o755)
+            env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}")
+            result = subprocess.run([sys.executable, str(SCRIPT), "0.2.0"], cwd=root, env=env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((root / "Cargo.toml").read_text(), manifest)
+            self.assertEqual((root / "Cargo.lock").read_text(), "original lock")
 
     def test_missing_version_and_invalid_input_preserve_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
