@@ -63,9 +63,30 @@ format:
 
 # Everything CI runs.
 check:
+    @python3 -B -m unittest discover -s scripts -p 'test_*.py'
     @cargo test --workspace
     @cargo clippy --workspace --all-targets -- -D warnings
     @cargo fmt --check
 
 clean:
     @cargo clean
+
+[positional-arguments]
+build-release *targets:
+    @bash scripts/build-release.sh "$@"
+
+check-dist binaries="binaries":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bash scripts/build-release.sh --binaries "{{binaries}}"
+    expected="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+    actual="$(./dist/cadet-macos-universal --version)"
+    if [ "$actual" != "cadet $expected" ]; then
+        echo "assembled binary version $actual does not match workspace version $expected" >&2
+        exit 1
+    fi
+    echo "dist verified at version $expected"
+
+[positional-arguments]
+release *args:
+    @LEFTHOOK=0 curtains "$@"

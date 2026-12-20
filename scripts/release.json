@@ -1,0 +1,20 @@
+{
+  "name": "Cadet",
+  "branch": "main",
+  "version_parts": 3,
+  "initial_version": "0.1.0",
+  "sign": true,
+  "changelog": "CHANGELOG.md",
+  "preflight": [["just", "check"]],
+  "tools": ["git", "python3", "just", "cargo"],
+  "stages": [
+    {
+      "files": ["Cargo.toml", "Cargo.lock"],
+      "commands": [["python3", "scripts/prepare_release.py", "{version}"]],
+      "message": "chore: release {version}"
+    }
+  ],
+  "repository": "nielsmadan/cadet",
+  "workflow": "release.yml",
+  "success_message": "GitHub Actions will build and publish macOS/Linux binaries and SHA256SUMS"
+}

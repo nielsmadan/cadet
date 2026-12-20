@@ -68,3 +68,19 @@ just run ls       # run the dev build without installing it
 
 Every task command reconciles first and can write to project files, so set `CADET_HOME` to a
 scratch directory before `just run`.
+
+## Release tooling
+
+`just release --dry-run` previews the curtains release; publication is performed separately.
+`just build-release` builds the four supported Rust targets, assembles a universal macOS binary
+and two Linux binaries in `dist/`, and writes `SHA256SUMS`. Pass target triples to build a
+subset; both macOS targets are required for the universal binary. The targets and any cross
+linkers must already be installed.
+
+For CI, `just check-dist binaries` assembles downloads laid out as
+`binaries/binary-<target>/cadet` for `aarch64-apple-darwin`, `x86_64-apple-darwin`,
+`aarch64-unknown-linux-gnu`, and `x86_64-unknown-linux-gnu`. Run it on macOS: it needs
+`lipo` and checks that the universal binary's `--version` matches the workspace version.
+The resulting files are `cadet-macos-universal`, `cadet-linux-aarch64`,
+`cadet-linux-x86_64`, and `SHA256SUMS`. A publishing workflow must also compare that
+version with the release tag and check each Linux binary on a compatible runner.
