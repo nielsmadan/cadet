@@ -64,7 +64,9 @@ Claim succeeds only when the UID and current state match and `owner` is absent. 
 requires the same UID and current state and an exact owner match. Both change state and
 owner in one write and obey the configured transition table. State names must differ and
 the owner must be nonempty, single-line and have no leading or trailing whitespace. A consumer starts work only after a
-successful claim; it must treat stale notices and all other failures as no claim.
+successful claim; it must treat stale notices and all other failures as no claim. Re-read
+the task and check its area, tags and scope before claiming: a release makes the same UID
+eligible again, so the UID alone does not distinguish an old notice from a fresh one.
 If a Markdown task has an `owner` in a non-scalar form, correct it by hand before
 claiming or updating the task.
 
