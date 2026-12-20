@@ -1227,6 +1227,7 @@ struct IncompleteBackend {
     /// needs (`put`, `delete`) still works, so the write lands and only the
     /// cache refresh on top of it fails.
     fail_scan: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail_put: Option<cadet_core::TaskKey>,
 }
 
 impl cadet_core::Backend for IncompleteBackend {
@@ -1248,6 +1249,11 @@ impl cadet_core::Backend for IncompleteBackend {
         expected: Option<cadet_core::Revision>,
         options: cadet_core::PutOptions,
     ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
+        if self.fail_put.as_ref() == Some(&task.key) {
+            return Err(cadet_core::BackendError::Io(
+                "injected write failure".into(),
+            ));
+        }
         self.inner.put(task, expected, options)
     }
     fn delete(
@@ -1304,6 +1310,78 @@ impl cadet_core::Backend for IncompleteBackend {
 }
 
 #[test]
+fn a_partial_completion_reports_durable_changes_and_newly_unblocked_tasks() {
+    let f = fixture();
+    let first = f.app.add("first").unwrap();
+    let second = f.app.add("second").unwrap();
+    let leaf = f.app.add("leaf").unwrap();
+    f.app
+        .change_dependency(&leaf.key, first.uid.as_str(), true)
+        .unwrap();
+    let app = App::new(
+        Box::new(IncompleteBackend {
+            inner: MarkdownBackend::new(f.vault_path.clone()),
+            incomplete: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_scan: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_put: Some(second.key.clone()),
+        }),
+        SqliteIndex::open_in_memory().unwrap(),
+        Some(GitNet::new(f.repo_dir.clone(), f.vault_path.clone())),
+        "p".into(),
+    );
+    app.reconcile(0).unwrap();
+    let report = app
+        .complete_tasks(&[first.key.clone(), second.key.clone()], true)
+        .unwrap();
+    assert!(report.error.is_some());
+    assert_eq!(
+        report
+            .tasks
+            .iter()
+            .map(|task| &task.key)
+            .collect::<Vec<_>>(),
+        vec![&first.key]
+    );
+    assert_eq!(report.unblocked.unwrap()[0].key, leaf.key);
+    assert_eq!(app.get_by_key(&first.key).unwrap().state, "done");
+    assert_eq!(app.get_by_key(&second.key).unwrap().state, "todo");
+    app.undo().unwrap();
+    assert_eq!(app.get_by_key(&first.key).unwrap().state, "todo");
+}
+
+#[test]
+fn incomplete_completion_reports_unavailable_delta_without_failing_the_write() {
+    let f = fixture();
+    let first = f.app.add("first").unwrap();
+    let leaf = f.app.add("leaf").unwrap();
+    f.app
+        .change_dependency(&leaf.key, first.uid.as_str(), true)
+        .unwrap();
+    let incomplete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app = App::new(
+        Box::new(IncompleteBackend {
+            inner: MarkdownBackend::new(f.vault_path.clone()),
+            incomplete: std::sync::Arc::clone(&incomplete),
+            fail_scan: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_put: None,
+        }),
+        SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+    app.reconcile(0).unwrap();
+    incomplete.store(true, std::sync::atomic::Ordering::Relaxed);
+    let report = app.move_task(&first.key, "done", true).unwrap();
+    assert!(report.unblocked.is_none());
+    assert_eq!(report.tasks[0].state, "done");
+    assert!(
+        app.drain_warnings()
+            .iter()
+            .any(|warning| warning.contains("unblocked tasks unavailable"))
+    );
+}
+
+#[test]
 fn an_incomplete_scan_does_not_drop_a_task_from_the_cache_on_a_write() {
     let f = fixture();
     let a = f.app.add("unseen").unwrap();
@@ -1316,6 +1394,7 @@ fn an_incomplete_scan_does_not_drop_a_task_from_the_cache_on_a_write() {
             inner: MarkdownBackend::new(f.vault_path.clone()),
             incomplete: std::sync::Arc::clone(&incomplete),
             fail_scan: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_put: None,
         }),
         SqliteIndex::open_in_memory().unwrap(),
         Some(GitNet::new(f.repo_dir.clone(), f.vault_path.clone())),
@@ -1630,6 +1709,7 @@ fn a_failed_cache_refresh_warns_instead_of_failing_a_durable_write() {
             inner: MarkdownBackend::new(f.vault_path.clone()),
             incomplete: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_scan: std::sync::Arc::clone(&fail_scan),
+            fail_put: None,
         }),
         SqliteIndex::open_in_memory().unwrap(),
         Some(GitNet::new(f.repo_dir.clone(), f.vault_path.clone())),
@@ -2453,6 +2533,7 @@ fn a_delta_with_one_upsert_colliding_against_an_already_cached_task_does_not_bri
         tags: vec![],
         renumbered_from: None,
         possible_duplicate_of: None,
+        depends_on: Vec::new(),
         fields: Default::default(),
         body: String::new(),
     };
@@ -2871,6 +2952,7 @@ fn arriving_task(key: &cadet_core::TaskKey, title: &str, created_ms: i64) -> cad
         tags: vec![],
         renumbered_from: None,
         possible_duplicate_of: None,
+        depends_on: Vec::new(),
         fields: Default::default(),
         body: String::new(),
     }

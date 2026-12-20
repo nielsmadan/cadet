@@ -13,6 +13,7 @@ pub const RESERVED_FIELDS: &[&str] = &[
     "body",
     "renumbered_from",
     "possible_duplicate_of",
+    "depends_on",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -248,6 +249,9 @@ impl ProjectConfig {
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
                     .to_string();
+                if name == "depends_on" {
+                    return Err(CoreError::LegacyDependencyField);
+                }
                 if RESERVED_FIELDS.contains(&name.as_str()) {
                     return Err(CoreError::ReservedFieldName(name));
                 }

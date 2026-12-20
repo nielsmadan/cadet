@@ -48,6 +48,7 @@ fn task(n: u32, title: &str) -> Task {
         tags: vec!["home".into(), "urgent".into()],
         renumbered_from: None,
         possible_duplicate_of: None,
+        depends_on: Vec::new(),
         fields,
         body: "some body\n".into(),
     }

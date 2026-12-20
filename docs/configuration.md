@@ -138,7 +138,8 @@ required = false
   `date`, `datetime`, `enum` and `list<string>`; it defaults to `string`. An `enum` lists its
   options under `values` (or `choices`). A field name may not repeat or reuse a built-in name:
   `uid`, `key`, `title`, `state`, `created`, `updated`, `due`, `priority`, `tags`, `body`,
-  `renumbered_from`, `possible_duplicate_of`.
+  `renumbered_from`, `possible_duplicate_of`, `depends_on`. Existing projects that declared
+  a custom `depends_on` must [rename that field before upgrading](storage.md#upgrading-a-custom-depends_on-field).
 
 `cadet done` moves a task to the state literally named `done`, so it fails in a workflow that
 does not declare one; `cadet mv <key> <state>` works with any workflow

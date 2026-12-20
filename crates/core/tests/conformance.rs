@@ -131,6 +131,7 @@ fn sample() -> Task {
         tags: vec![],
         renumbered_from: None,
         possible_duplicate_of: None,
+        depends_on: Vec::new(),
         fields: Default::default(),
         body: String::new(),
     }

@@ -9,12 +9,13 @@ use cadet_app::{App, GitNet, ReconcileReport, RejectReason, TaskChanges};
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::MarkdownBackend;
 use cadet_core::{
-    Backend, BackendError, DueBucket, FieldType, FieldValue, Priority, ProjectConfig, TaskFilter,
-    TaskKey, TaskUid,
+    Backend, BackendError, Dependency, DueBucket, FieldType, FieldValue, Priority, ProjectConfig,
+    TaskFilter, TaskKey, TaskUid,
 };
 use cadet_store_sqlite::{SqliteIndex, TaskSummary};
 use clap::{Parser, Subcommand};
 use config::{BackendKind, Project, Registry};
+use std::collections::BTreeMap;
 
 #[derive(Parser)]
 #[command(name = "cadet", version, about = "Tasks that live in your files")]
@@ -119,6 +120,11 @@ enum Cmd {
         /// name=value, repeatable. An empty value clears the field.
         assignments: Vec<String>,
     },
+    /// Manage same-project prerequisites
+    Depends {
+        #[command(subcommand)]
+        cmd: DependsCmd,
+    },
     /// List tasks
     Ls {
         /// List tasks from every configured project
@@ -151,6 +157,9 @@ enum Cmd {
         /// Only tasks with a safely absent owner
         #[arg(long)]
         unowned: bool,
+        /// Only tasks whose prerequisites are satisfied
+        #[arg(long)]
+        eligible: bool,
         /// Emit stable machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -168,9 +177,18 @@ enum Cmd {
     Done {
         #[arg(required = true)]
         keys: Vec<String>,
+        /// Emit the completed and newly unblocked tasks as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Move a task to a state
-    Mv { key: String, state: String },
+    Mv {
+        key: String,
+        state: String,
+        /// Emit the moved and newly unblocked tasks as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove one or more tasks
     Rm {
         #[arg(required = true)]
@@ -185,6 +203,14 @@ enum Cmd {
     },
     /// Revert the last change
     Undo,
+}
+
+#[derive(Subcommand)]
+enum DependsCmd {
+    /// Add a prerequisite by task key
+    Add { key: String, prerequisite: String },
+    /// Remove a prerequisite by key or the UID of an unavailable task
+    Remove { key: String, prerequisite: String },
 }
 
 #[derive(clap::Args)]
@@ -480,19 +506,29 @@ struct ListOptions {
     due_after: Option<String>,
     fields: Vec<String>,
     unowned: bool,
+    eligible: bool,
+}
+
+struct ListedTasks {
+    rows: Vec<TaskSummary>,
+    dependencies: BTreeMap<String, Vec<Dependency>>,
 }
 
 fn filtered_tasks(
     app: &App,
     options: &ListOptions,
     filter: &TaskFilter,
-) -> Result<Vec<TaskSummary>, cadet_app::AppError> {
+) -> Result<ListedTasks, cadet_app::AppError> {
     let mut tasks = app.list_filtered(options.all, filter)?;
     if options.unowned {
         let uids = app.unowned_task_uids()?;
         tasks.retain(|task| TaskUid::parse(&task.uid).is_some_and(|uid| uids.contains(&uid)));
     }
-    Ok(tasks)
+    let dependencies = app.list_dependencies(&mut tasks, options.eligible)?;
+    Ok(ListedTasks {
+        rows: tasks,
+        dependencies,
+    })
 }
 
 fn require_complete_ownership_scan(report: &ReconcileReport) -> Result<(), &'static str> {
@@ -610,9 +646,26 @@ fn task_rows(tasks: &[TaskSummary]) -> Vec<String> {
         .collect()
 }
 
-fn print_task_rows(tasks: &[TaskSummary]) {
-    for row in task_rows(tasks) {
+fn dependency_label(dependency: &Dependency) -> String {
+    let target = dependency.key.as_deref().unwrap_or(&dependency.uid);
+    let title = dependency.title.as_deref().unwrap_or("");
+    match dependency.reason {
+        Some(reason) => format!("waiting for {target} {title} ({reason})"),
+        None => format!(
+            "depends on {target} {title} ({})",
+            dependency.state.as_deref().unwrap_or("unknown")
+        ),
+    }
+}
+
+fn print_task_rows(tasks: &ListedTasks) {
+    for (row, task) in task_rows(&tasks.rows).into_iter().zip(&tasks.rows) {
         println!("{row}");
+        if let Some(dependencies) = tasks.dependencies.get(&task.uid) {
+            for dependency in dependencies {
+                println!("  {}", terminal_safe(&dependency_label(dependency)));
+            }
+        }
     }
 }
 
@@ -629,7 +682,7 @@ fn list_all_projects(
         let app = open_app(reg, project, &lock)?;
         let report = app.reconcile(now)?;
         report_reconcile(&report);
-        if options.unowned {
+        if options.unowned || options.eligible {
             require_complete_ownership_scan(&report)
                 .map_err(|error| format!("project `{}`: {error}", project.id))?;
         }
@@ -642,16 +695,27 @@ fn list_all_projects(
         let tasks = groups
             .iter()
             .flat_map(|(project, tasks)| {
-                tasks
-                    .iter()
-                    .map(|task| json::TaskSummaryOutput::from_summary(project, task))
+                tasks.rows.iter().map(|task| {
+                    json::TaskSummaryOutput::from_summary(
+                        project,
+                        task,
+                        tasks
+                            .dependencies
+                            .get(&task.uid)
+                            .map(Vec::as_slice)
+                            .unwrap_or_default(),
+                    )
+                })
             })
             .collect();
         println!("{}", serde_json::to_string(&json::ListOutput::new(tasks))?);
         return Ok(());
     }
     let mut printed = false;
-    for (project, tasks) in groups.into_iter().filter(|(_, tasks)| !tasks.is_empty()) {
+    for (project, tasks) in groups
+        .into_iter()
+        .filter(|(_, tasks)| !tasks.rows.is_empty())
+    {
         if printed {
             println!();
         }
@@ -669,6 +733,9 @@ fn list_all_projects(
 /// so the two ways of naming an undeclared field never drift into two
 /// different error messages.
 fn unknown_field_error(name: &str, config_path: &std::path::Path) -> String {
+    if name == "depends_on" {
+        return "`depends_on` is reserved for prerequisites; use cadet depends add/remove".into();
+    }
     format!(
         "unknown field `{name}` — declare it in {} under [[fields]]",
         config_path.display()
@@ -854,6 +921,9 @@ fn reserved_field_redirect(name: &str) -> Option<&'static str> {
         "priority" => Some("`priority` is not filterable via --field — use --priority instead"),
         "title" => Some("`title` has no ls filter"),
         "body" => Some("`body` has no ls filter"),
+        "depends_on" => {
+            Some("`depends_on` is reserved for prerequisites; use --eligible to filter waits")
+        }
         _ => None,
     }
 }
@@ -1023,6 +1093,38 @@ fn apply_assignment(
     Ok(())
 }
 
+fn print_state_change(
+    app: &App,
+    report: cadet_app::StateChangeReport,
+    json: bool,
+    done: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&json::StateChangeOutput::new(&report))?
+        );
+    } else {
+        for task in &report.tasks {
+            if done {
+                println!("{} done", task.key);
+            } else {
+                println!("{} -> {}", task.key, terminal_safe(&task.state));
+            }
+        }
+        if let Some(unblocked) = &report.unblocked {
+            for task in unblocked {
+                println!("unblocked {}  {}", task.key, terminal_safe(&task.title));
+            }
+        }
+    }
+    print_warnings(app);
+    if let Some(error) = report.error {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut cli = Cli::parse();
     let reg = Registry::load()?;
@@ -1054,6 +1156,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         due_after: None,
         fields: vec![],
         unowned: false,
+        eligible: false,
         json: false,
     });
     let command = match command {
@@ -1068,6 +1171,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             due_after,
             fields,
             unowned,
+            eligible,
             json,
         } => {
             return list_all_projects(
@@ -1082,6 +1186,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     due_after,
                     fields,
                     unowned,
+                    eligible,
                 },
                 jiff_now_ms(),
                 json,
@@ -1143,9 +1248,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     report_reconcile(&report);
     if matches!(
         &prepared,
-        Prepared::Other(Cmd::Claim(_) | Cmd::Release(_) | Cmd::Ls { unowned: true, .. })
+        Prepared::Other(
+            Cmd::Claim(_)
+                | Cmd::Release(_)
+                | Cmd::Ls { unowned: true, .. }
+                | Cmd::Ls { eligible: true, .. }
+        )
     ) {
         require_complete_ownership_scan(&report)?;
+    }
+    if (matches!(&prepared, Prepared::Other(Cmd::Depends { .. })) && report.held_from_list > 0)
+        || (matches!(
+            &prepared,
+            Prepared::Other(Cmd::Depends { .. } | Cmd::Rm { .. })
+        ) && report.scan_rejected.is_some())
+    {
+        return Err(
+            "cannot safely resolve task keys or references while reconciliation is incomplete"
+                .into(),
+        );
     }
     // Reconcile runs ahead of every command, reads included, and it is where
     // a duplicate the resolver could not settle gets held back out of the
@@ -1165,6 +1286,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let release = matches!(&command, Cmd::Release(_));
+    let reconciled = report.scan_rejected.is_none() && report.held_from_list == 0;
     match command {
         Cmd::Claim(args) | Cmd::Release(args) => {
             let cfg = load_config(&project)?.0;
@@ -1208,12 +1330,45 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "{}",
                     serde_json::to_string(&json::ShowOutput::new(json::TaskOutput::from_task(
                         &project.id,
-                        &task
+                        &task,
+                        &app.task_dependencies(&task).unwrap_or_else(|error| {
+                            eprintln!("warning: {}", terminal_safe(&error.to_string()));
+                            task.depends_on
+                                .iter()
+                                .map(|uid| Dependency {
+                                    uid: uid.clone(),
+                                    key: None,
+                                    state: None,
+                                    title: None,
+                                    reason: Some("incomplete_snapshot"),
+                                })
+                                .collect()
+                        })
                     )))?
                 );
             } else {
                 println!("{}  {}", task.key, terminal_safe(&task.title));
             }
+            print_warnings(&app);
+        }
+        Cmd::Depends { cmd } => {
+            let add = matches!(&cmd, DependsCmd::Add { .. });
+            let (key, prerequisite) = match cmd {
+                DependsCmd::Add { key, prerequisite }
+                | DependsCmd::Remove { key, prerequisite } => (key, prerequisite),
+            };
+            let key = parse_key(&app, &key)?;
+            let target = if !add
+                && (TaskUid::parse(&prerequisite).is_some()
+                    || app.get_by_key(&key)?.depends_on.contains(&prerequisite))
+            {
+                prerequisite
+            } else {
+                let target = parse_key(&app, &prerequisite)?;
+                app.dependency_target(&target)?.as_str().to_string()
+            };
+            let task = app.change_dependency(&key, &target, add)?;
+            println!("{}  {}", task.key, terminal_safe(&task.title));
             print_warnings(&app);
         }
         Cmd::Project { .. } => unreachable!("handled above"),
@@ -1247,6 +1402,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             due_after,
             fields,
             unowned,
+            eligible,
             json,
         } => {
             let options = ListOptions {
@@ -1259,17 +1415,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 due_after,
                 fields,
                 unowned,
+                eligible,
             };
             let filter = list_filter(&project, &options, today(now)?)?;
             let tasks = filtered_tasks(&app, &options, &filter)?;
             if json {
                 let tasks = tasks
+                    .rows
                     .iter()
-                    .map(|task| json::TaskSummaryOutput::from_summary(&project.id, task))
+                    .map(|task| {
+                        json::TaskSummaryOutput::from_summary(
+                            &project.id,
+                            task,
+                            tasks
+                                .dependencies
+                                .get(&task.uid)
+                                .map(Vec::as_slice)
+                                .unwrap_or_default(),
+                        )
+                    })
                     .collect();
                 println!("{}", serde_json::to_string(&json::ListOutput::new(tasks))?);
             } else {
-                if tasks.is_empty() {
+                if tasks.rows.is_empty() {
                     println!("no tasks");
                 }
                 print_task_rows(&tasks);
@@ -1290,12 +1458,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Show { key, json } => {
             let k = parse_key(&app, &key)?;
             let t = app.get_by_key(&k)?;
+            let dependencies = app.task_dependencies(&t)?;
             if json {
                 println!(
                     "{}",
                     serde_json::to_string(&json::ShowOutput::new(json::TaskOutput::from_task(
                         &project.id,
                         &t,
+                        &dependencies,
                     )))?
                 );
                 return Ok(());
@@ -1328,21 +1498,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|(label, value)| (terminal_safe(&label), terminal_safe(&value)))
                 .collect();
             print_labelled(&rows);
+            for dependency in dependencies {
+                println!("  {}", terminal_safe(&dependency_label(&dependency)));
+            }
             if !t.body.trim().is_empty() {
                 println!("\n{}", terminal_safe_body(t.body.trim()));
             }
         }
-        Cmd::Done { keys } => {
-            for k in app.complete_tasks(&resolve_keys(&app, &keys)?)? {
-                println!("{k} done");
-            }
-            print_warnings(&app);
+        Cmd::Done { keys, json } => {
+            let report = app.complete_tasks(&resolve_keys(&app, &keys)?, reconciled)?;
+            print_state_change(&app, report, json, true)?;
         }
-        Cmd::Mv { key, state } => {
+        Cmd::Mv { key, state, json } => {
             let k = parse_key(&app, &key)?;
-            app.set_state(&k, &state)?;
-            println!("{k} -> {state}");
-            print_warnings(&app);
+            let report = app.move_task(&k, &state, reconciled)?;
+            print_state_change(&app, report, json, false)?;
         }
         Cmd::Rm { keys } => {
             for k in app.delete_many(&resolve_keys(&app, &keys)?)? {
@@ -1497,6 +1667,7 @@ mod tests {
             due: None,
             priority,
             tags: Vec::new(),
+            depends_on: Vec::new(),
             fields: BTreeMap::<String, FieldValue>::new(),
         }
     }

@@ -7,6 +7,8 @@ pub struct Observed {
     pub uid: Option<TaskUid>,
     pub path: String,
     pub revision: Revision,
+    pub unsafe_dependency_target: bool,
+    pub unidentified_dependencies: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -318,6 +320,8 @@ mod tests {
         let snap = Snapshot {
             complete: true,
             observed: vec![Observed {
+                unsafe_dependency_target: false,
+                unidentified_dependencies: Vec::new(),
                 uid: None,
                 path: "new.md".into(),
                 revision: rev("r1"),
@@ -337,6 +341,8 @@ mod tests {
         let snap = Snapshot {
             complete: true,
             observed: vec![Observed {
+                unsafe_dependency_target: false,
+                unidentified_dependencies: Vec::new(),
                 uid: None,
                 path: "new.md".into(),
                 revision: rev("r1"),
@@ -358,6 +364,8 @@ mod tests {
         let snap = Snapshot {
             complete: true,
             observed: vec![Observed {
+                unsafe_dependency_target: false,
+                unidentified_dependencies: Vec::new(),
                 uid: None,
                 path: "new.md".into(),
                 revision: rev("r2"),
@@ -379,6 +387,8 @@ mod tests {
         let snap = Snapshot {
             complete: true,
             observed: vec![Observed {
+                unsafe_dependency_target: false,
+                unidentified_dependencies: Vec::new(),
                 uid: Some(uid(1)),
                 path: "a.md".into(),
                 revision: rev("r2"),
@@ -401,6 +411,8 @@ mod tests {
         let snap = Snapshot {
             complete: true,
             observed: vec![Observed {
+                unsafe_dependency_target: false,
+                unidentified_dependencies: Vec::new(),
                 uid: Some(uid(1)),
                 path: "b.md".into(),
                 revision: rev("r1"),
@@ -424,11 +436,15 @@ mod tests {
             complete: true,
             observed: vec![
                 Observed {
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
                     uid: Some(uid(1)),
                     path: "a.md".into(),
                     revision: rev("r1"),
                 },
                 Observed {
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
                     uid: Some(uid(1)),
                     path: "b.md".into(),
                     revision: rev("r1"),
@@ -462,11 +478,15 @@ mod tests {
             complete: true,
             observed: vec![
                 Observed {
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
                     uid: Some(uid(1)),
                     path: "a.md".into(),
                     revision: rev("r1"),
                 },
                 Observed {
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
                     uid: Some(uid(1)),
                     path: "b.md".into(),
                     revision: rev("r1"),
@@ -498,11 +518,15 @@ mod tests {
             complete: true,
             observed: vec![
                 Observed {
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
                     uid: Some(uid(1)),
                     path: "a.md".into(),
                     revision: rev("r1"),
                 },
                 Observed {
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
                     uid: Some(uid(1)),
                     path: "b.md".into(),
                     revision: rev("r2"),
@@ -540,11 +564,15 @@ mod tests {
             complete: true,
             observed: vec![
                 Observed {
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
                     uid: Some(uid(1)),
                     path: "b.md".into(),
                     revision: rev("r1"),
                 },
                 Observed {
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
                     uid: Some(uid(1)),
                     path: "c.md".into(),
                     revision: rev("r1"),
@@ -591,11 +619,15 @@ mod tests {
             complete: true,
             observed: vec![
                 Observed {
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
                     uid: Some(uid(1)),
                     path: "b.md".into(),
                     revision: rev("r1"),
                 },
                 Observed {
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
                     uid: Some(uid(1)),
                     path: "c.md".into(),
                     revision: rev("r1"),
@@ -606,11 +638,15 @@ mod tests {
             complete: true,
             observed: vec![
                 Observed {
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
                     uid: Some(uid(1)),
                     path: "c.md".into(),
                     revision: rev("r1"),
                 },
                 Observed {
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
                     uid: Some(uid(1)),
                     path: "b.md".into(),
                     revision: rev("r1"),
@@ -716,6 +752,8 @@ mod tests {
         let snap = Snapshot {
             complete: false,
             observed: vec![Observed {
+                unsafe_dependency_target: false,
+                unidentified_dependencies: Vec::new(),
                 uid: Some(uid(1)),
                 path: "a.md".into(),
                 revision: rev("r2"),
@@ -742,6 +780,8 @@ mod tests {
             complete: true,
             observed: (0..4)
                 .map(|n| Observed {
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
                     uid: Some(uid(n)),
                     path: format!("t{n}.md"),
                     revision: rev("r1"),
@@ -770,12 +810,16 @@ mod tests {
         }
         let mut observed: Vec<Observed> = (0..7)
             .map(|n| Observed {
+                unsafe_dependency_target: false,
+                unidentified_dependencies: Vec::new(),
                 uid: Some(uid(n)),
                 path: format!("t{n}.md"),
                 revision: rev("r1"),
             })
             .collect();
         observed.extend((0..28).map(|n| Observed {
+            unsafe_dependency_target: false,
+            unidentified_dependencies: Vec::new(),
             uid: Some(uid(0)),
             path: format!("dup{n}.md"),
             revision: rev("r1"),
@@ -804,6 +848,8 @@ mod tests {
             complete: true,
             observed: (0..37)
                 .map(|n| Observed {
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
                     uid: Some(uid(n)),
                     path: format!("t{n}.md"),
                     revision: rev("r1"),

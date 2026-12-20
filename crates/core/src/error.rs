@@ -6,6 +6,10 @@ pub enum CoreError {
     ConfigParse(String),
     #[error("`{0}` is a reserved field name")]
     ReservedFieldName(String),
+    #[error(
+        "`depends_on` is now reserved for task prerequisites; before upgrading, rename the existing custom field and migrate its values (see storage documentation)"
+    )]
+    LegacyDependencyField,
     #[error("state `{0}` is not declared in the workflow")]
     UnknownState(String),
     #[error("cannot move from `{from}` to `{to}`")]

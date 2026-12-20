@@ -89,6 +89,10 @@ pub fn assert_round_trip(b: &dyn Backend, mut task: Task) {
         task.key.number.wrapping_add(1),
     ));
     task.possible_duplicate_of = Some(TaskUid::generate());
+    task.depends_on = vec![
+        TaskUid::generate().as_str().into(),
+        TaskUid::generate().as_str().into(),
+    ];
     task.due = Some("2026-8-10".to_string());
     task.title = r#"- "Ship: v2" #1 -- [now]"#.to_string();
     task.tags = vec![
@@ -125,6 +129,7 @@ pub fn assert_round_trip(b: &dyn Backend, mut task: Task) {
         "priority must survive a round trip"
     );
     assert_eq!(got.tags, task.tags, "tags must survive a round trip");
+    assert_eq!(got.depends_on, task.depends_on);
     assert_eq!(
         got.fields, task.fields,
         "custom fields must survive a round trip"
@@ -249,7 +254,7 @@ pub fn assert_deltas_reconstruct_the_snapshot(b: &dyn Backend, seed: Task, serve
     };
 
     let mut changed = seed.clone();
-    changed.title = format!("{} (edited)", seed.title);
+    changed.depends_on = vec![TaskUid::generate().as_str().to_string()];
     b.put(changed.clone(), None, PutOptions::default()).unwrap();
 
     let added = {
@@ -281,7 +286,7 @@ pub fn assert_deltas_reconstruct_the_snapshot(b: &dyn Backend, seed: Task, serve
     assert!(
         upserts
             .iter()
-            .any(|t| t.uid == changed.uid && t.title == changed.title),
+            .any(|t| t.uid == changed.uid && t.depends_on == changed.depends_on),
         "an edit after the cursor must appear in the delta"
     );
     assert!(
@@ -310,8 +315,8 @@ pub fn assert_deltas_reconstruct_the_snapshot(b: &dyn Backend, seed: Task, serve
             .find(|f| f.uid == t.uid)
             .expect("every upsert must be present in a full scan");
         assert_eq!(
-            full.title, t.title,
-            "the delta and the full scan must agree on content"
+            full.depends_on, t.depends_on,
+            "the delta and the full scan must agree on dependencies"
         );
     }
 }

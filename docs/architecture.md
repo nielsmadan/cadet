@@ -78,6 +78,11 @@ thin caller of `App`.
    included, so any command can adopt notes, renumber keys or confirm deletions.
 7. The command runs:
    - `ls` reads the index's display cache. `show` and `edit` read the task from the backend.
+     Prerequisite display and eligibility use a fresh project snapshot when needed. Cadet
+     computes direct waits and invalid graph paths from UID edges and configured terminal
+     states; `--eligible` filters waits out of the list. The scan is shared across the list,
+     and claim rechecks prerequisites under the same project lock as ownership. A dependency
+     edit and deletion check use a complete project snapshot before writing.
    - Writes go through `App` (`crates/app/src/write.rs`): validate in `core`, then
      `Backend::put` with the revision the task was read at, then refresh the display cache
      with a fresh `scan(None)`, then commit the written files to the git safety net. A failed

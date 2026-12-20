@@ -88,6 +88,7 @@ pub struct Task {
     pub tags: Vec<String>,
     pub renumbered_from: Option<TaskKey>,
     pub possible_duplicate_of: Option<TaskUid>,
+    pub depends_on: Vec<String>,
     pub fields: BTreeMap<String, FieldValue>,
     pub body: String,
 }

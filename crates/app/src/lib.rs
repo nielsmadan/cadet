@@ -1,3 +1,4 @@
+mod dependency;
 pub mod git;
 pub mod reconcile;
 pub mod write;

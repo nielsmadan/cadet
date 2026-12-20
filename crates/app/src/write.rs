@@ -49,6 +49,12 @@ fn validate_due(due: &Option<String>) -> Result<(), CoreError> {
     Ok(())
 }
 
+pub struct StateChangeReport {
+    pub tasks: Vec<Task>,
+    pub unblocked: Option<Vec<Task>>,
+    pub error: Option<AppError>,
+}
+
 impl App {
     pub fn unowned_task_uids(&self) -> Result<std::collections::BTreeSet<TaskUid>, AppError> {
         let cfg = self.backend.load_project()?;
@@ -194,6 +200,7 @@ impl App {
             tags: draft.tags,
             renumbered_from: None,
             possible_duplicate_of: None,
+            depends_on: Vec::new(),
             fields: draft.fields,
             body: draft.body,
         };
@@ -227,6 +234,106 @@ impl App {
         self.backend
             .get(uid)?
             .ok_or_else(|| AppError::NoSuchKey(key.to_string()))
+    }
+
+    pub fn change_dependency(
+        &self,
+        key: &TaskKey,
+        target: &str,
+        add: bool,
+    ) -> Result<Task, AppError> {
+        let mut task = self.get_by_key(key)?;
+        if task.key != *key {
+            return Err(AppError::Dependency(format!(
+                "{key} is being renumbered; retry after reconciliation"
+            )));
+        }
+        let expected = revision(&task);
+        if task
+            .depends_on
+            .iter()
+            .any(|link| link == "<malformed depends_on>")
+        {
+            return Err(AppError::Dependency(format!(
+                "{} has malformed depends_on frontmatter; repair it with cadet edit first",
+                task.key
+            )));
+        }
+        let cfg = self.backend.load_project()?;
+        let mut snapshot = self.dependency_snapshot()?;
+        if !snapshot.complete {
+            return Err(AppError::Dependency(
+                "cannot change prerequisites from an incomplete project snapshot".into(),
+            ));
+        }
+        let graph = snapshot.graph(&cfg.workflow.terminal);
+        if !graph.contains(task.uid.as_str()) {
+            return Err(AppError::Dependency(format!(
+                "{} has an ambiguous or missing UID",
+                task.key
+            )));
+        }
+        let target_uid = TaskUid::parse(target);
+        let matches = |link: &String| {
+            link == target
+                || target_uid
+                    .as_ref()
+                    .is_some_and(|uid| TaskUid::parse(link).as_ref() == Some(uid))
+        };
+        if add {
+            let uid = target_uid
+                .as_ref()
+                .filter(|uid| graph.contains(uid.as_str()))
+                .ok_or_else(|| {
+                    AppError::Dependency(format!(
+                        "prerequisite {target} does not identify a unique task in this project"
+                    ))
+                })?;
+            if uid == &task.uid {
+                return Err(AppError::Dependency(format!(
+                    "{} cannot depend on itself",
+                    task.key
+                )));
+            }
+            if task.depends_on.iter().any(matches) {
+                return Ok(task);
+            }
+            if let Some(reason) = graph.invalid_reason(task.uid.as_str()) {
+                return Err(AppError::Dependency(format!(
+                    "{} already has invalid prerequisites ({reason}); repair them before adding another",
+                    task.key
+                )));
+            }
+            let target_key = graph.direct(&[uid.as_str().to_string()])[0]
+                .key
+                .clone()
+                .unwrap_or_else(|| target.to_string());
+            task.depends_on.push(uid.as_str().to_string());
+            snapshot.tasks.retain(|t| t.uid != task.uid);
+            snapshot.tasks.push(task.clone());
+            let graph = snapshot.graph(&cfg.workflow.terminal);
+            if let Some(reason) = graph.invalid_reason(task.uid.as_str()) {
+                return Err(AppError::Dependency(format!(
+                    "{} cannot depend on {target_key}: {reason}",
+                    task.key
+                )));
+            }
+        } else {
+            let previous = task.depends_on.len();
+            task.depends_on.retain(|link| !matches(link));
+            if task.depends_on.len() == previous {
+                return Ok(task);
+            }
+        }
+        task.updated = Self::now();
+        self.backend
+            .put(task.clone(), Some(expected), PutOptions::default())?;
+        self.refresh_cache_or_warn();
+        self.commit_or_warn(
+            &format!("update {} prerequisites", task.key),
+            &self.location(&task.uid),
+        );
+        Ok(task)
     }
 
     pub fn set_state(&self, key: &TaskKey, state: &str) -> Result<Task, AppError> {
@@ -278,6 +385,9 @@ impl App {
             };
             if &task.uid != uid || &task.key != key || task.state != state || !matches_owner {
                 return Err(AppError::ClaimConflict);
+            }
+            if owner.is_none() {
+                self.check_prerequisites(&task)?;
             }
         }
         if let Some(state) = &changes.state {
@@ -424,33 +534,96 @@ impl App {
     /// the transition graph — a workflow that forbids todo→done must still
     /// forbid it here — and like `resolve_batch` it checks every task before
     /// writing any.
-    pub fn complete_tasks(&self, keys: &[TaskKey]) -> Result<Vec<TaskKey>, AppError> {
+    pub fn complete_tasks(
+        &self,
+        keys: &[TaskKey],
+        reconciled: bool,
+    ) -> Result<StateChangeReport, AppError> {
         let cfg = self.backend.load_project()?;
-        let mut tasks = self.resolve_batch(keys)?;
-        for t in &tasks {
-            check_transition(&cfg.workflow, &t.state, "done")?;
+        let tasks = self.resolve_batch(keys)?;
+        for task in &tasks {
+            check_transition(&cfg.workflow, &task.state, "done")?;
         }
+        let terminal = cfg.workflow.terminal.iter().any(|state| state == "done");
+        let before = if terminal {
+            self.completion_snapshot(reconciled)
+        } else {
+            None
+        };
         let now = Self::now();
         let mut paths = Vec::new();
-        for task in &mut tasks {
-            let expected = revision(task);
+        let mut completed = Vec::new();
+        let mut error = None;
+        for mut task in tasks {
+            let expected = revision(&task);
             task.state = "done".to_string();
             task.updated = now;
-            self.backend
-                .put(task.clone(), Some(expected), PutOptions::default())?;
+            if let Err(failure) =
+                self.backend
+                    .put(task.clone(), Some(expected), PutOptions::default())
+            {
+                if completed.is_empty() {
+                    return Err(failure.into());
+                }
+                error = Some(failure.into());
+                break;
+            }
             paths.extend(self.location(&task.uid));
+            completed.push(task);
         }
-        match tasks.as_slice() {
+        match completed.as_slice() {
             [] => {}
             [one] => self.finish_batch(&format!("{} -> done", one.key), &paths),
             many => self.finish_batch(&format!("done {} task(s)", many.len()), &paths),
         }
-        Ok(tasks.into_iter().map(|t| t.key).collect())
+        let unblocked = if terminal {
+            self.newly_unblocked(before, &completed, &cfg.workflow.terminal)
+        } else {
+            Some(Vec::new())
+        };
+        Ok(StateChangeReport {
+            tasks: completed,
+            unblocked,
+            error,
+        })
+    }
+
+    pub fn move_task(
+        &self,
+        key: &TaskKey,
+        state: &str,
+        reconciled: bool,
+    ) -> Result<StateChangeReport, AppError> {
+        let cfg = self.backend.load_project()?;
+        let terminal = cfg
+            .workflow
+            .terminal
+            .iter()
+            .any(|candidate| candidate == state);
+        let before = if terminal {
+            self.completion_snapshot(reconciled)
+        } else {
+            None
+        };
+        let mut task = self.set_state(key, state)?;
+        task.key = key.clone();
+        let tasks = vec![task];
+        let unblocked = if terminal {
+            self.newly_unblocked(before, &tasks, &cfg.workflow.terminal)
+        } else {
+            Some(Vec::new())
+        };
+        Ok(StateChangeReport {
+            tasks,
+            unblocked,
+            error: None,
+        })
     }
 
     /// `cadet rm`, for any number of keys. Ten keys leave one commit.
     pub fn delete_many(&self, keys: &[TaskKey]) -> Result<Vec<TaskKey>, AppError> {
         let tasks = self.resolve_batch(keys)?;
+        self.check_deletion_dependencies(&tasks)?;
         let mut paths = Vec::new();
         for task in &tasks {
             let expected = revision(task);
