@@ -243,5 +243,188 @@ fn malformed_markdown_owner_is_not_unowned() {
     std::fs::write(&path, &malformed).unwrap();
     let out = operation(home.path(), "claim", &uid, "bob", "todo", "doing");
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(std::fs::read_to_string(path).unwrap(), malformed);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+    success(home.path(), &["mv", "T-1", "doing"]);
+    let updated = std::fs::read_to_string(path).unwrap();
+    assert!(updated.contains("owner:\n  - alice\n"));
+    assert_eq!(show(home.path())["task"]["state"], "doing");
+}
+
+#[test]
+fn occupied_or_malformed_owner_is_not_claimed() {
+    for value in [
+        "",
+        "\"\"",
+        "null",
+        "~",
+        "[alice]",
+        "{name: alice}",
+        "|",
+        ">",
+    ] {
+        let (home, vault) = setup(false);
+        let uid = show(home.path())["task"]["uid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let path = vault.path().join("work.md");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let edited = original.replacen("---\n", &format!("---\nowner: {value}\n"), 1);
+        std::fs::write(&path, &edited).unwrap();
+        let out = operation(home.path(), "claim", &uid, "bob", "todo", "doing");
+        assert_eq!(out.status.code(), Some(1), "{value}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), edited, "{value}");
+    }
+}
+
+#[test]
+fn duplicate_fields_cannot_produce_a_false_receipt() {
+    for field in [
+        "state: todo\n",
+        "owner: alice\nowner: alice\n",
+        "'owner': alice\n",
+        "\"owner\": alice\n",
+    ] {
+        let (home, vault) = setup(false);
+        let uid = show(home.path())["task"]["uid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let path = vault.path().join("work.md");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let edited = original.replacen("---\n", &format!("---\n{field}"), 1);
+        std::fs::write(&path, &edited).unwrap();
+        let out = operation(home.path(), "claim", &uid, "bob", "todo", "doing");
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
+    }
+    let (home, vault) = setup(false);
+    let uid = show(home.path())["task"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        operation(home.path(), "claim", &uid, "alice", "todo", "doing")
+            .status
+            .success()
+    );
+    let path = vault.path().join("work.md");
+    let owned = std::fs::read_to_string(&path).unwrap();
+    let duplicated = owned.replacen("---\n", "---\nowner: alice\n", 1);
+    std::fs::write(&path, &duplicated).unwrap();
+    assert_eq!(
+        operation(home.path(), "release", &uid, "alice", "doing", "todo")
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), duplicated);
+}
+
+#[test]
+fn pending_copy_cannot_be_claimed_as_the_owned_original() {
+    let (home, vault) = setup(false);
+    let uid = show(home.path())["task"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let original = vault.path().join("work.md");
+    let stale = std::fs::read_to_string(&original).unwrap();
+    assert!(
+        operation(home.path(), "claim", &uid, "alice", "todo", "doing")
+            .status
+            .success()
+    );
+    let owned = std::fs::read_to_string(&original).unwrap();
+    let copy = vault.path().join("a-copy.md");
+    std::fs::write(&copy, &stale).unwrap();
+    assert_eq!(
+        operation(home.path(), "claim", &uid, "bob", "todo", "doing")
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(std::fs::read_to_string(original).unwrap(), owned);
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), stale);
+}
+
+#[test]
+fn padded_workflow_state_round_trips() {
+    let (home, vault) = setup(false);
+    let uid = show(home.path())["task"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = vault.path().join("project.toml");
+    let config = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"doing\"", "\"doing \"");
+    std::fs::write(path, config).unwrap();
+    assert!(
+        operation(home.path(), "claim", &uid, "alice", "todo", "doing ")
+            .status
+            .success()
+    );
+    assert_eq!(show(home.path())["task"]["state"], "doing ");
+    assert!(
+        operation(home.path(), "release", &uid, "alice", "doing ", "todo")
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn quoted_workflow_states_round_trip() {
+    for (toml_name, state) in [("\\\"doing\\\"", "\"doing\""), ("'doing'", "'doing'")] {
+        let (home, vault) = setup(false);
+        let uid = show(home.path())["task"]["uid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let path = vault.path().join("project.toml");
+        let config = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"doing\"", &format!("\"{toml_name}\""));
+        std::fs::write(path, config).unwrap();
+        assert!(
+            operation(home.path(), "claim", &uid, "alice", "todo", state)
+                .status
+                .success()
+        );
+        assert_eq!(show(home.path())["task"]["state"], state);
+        assert!(
+            operation(home.path(), "release", &uid, "alice", state, "todo")
+                .status
+                .success()
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn placeholder_prevents_claiming_a_stale_copy() {
+    let (home, vault) = setup(false);
+    let uid = show(home.path())["task"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let original = vault.path().join("work.md");
+    let stale = std::fs::read_to_string(&original).unwrap();
+    assert!(
+        operation(home.path(), "claim", &uid, "alice", "todo", "doing")
+            .status
+            .success()
+    );
+    let owned = std::fs::read_to_string(&original).unwrap();
+    let copy = vault.path().join("a-copy.md");
+    std::fs::write(&copy, &stale).unwrap();
+    std::fs::write(vault.path().join(".work.md.icloud"), "").unwrap();
+    assert_eq!(
+        operation(home.path(), "claim", &uid, "bob", "todo", "doing")
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(std::fs::read_to_string(original).unwrap(), owned);
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), stale);
 }

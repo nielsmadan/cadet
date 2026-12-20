@@ -51,7 +51,7 @@ Users land on a blank page
 | `uid` | ULID; the task's permanent identity |
 | `key` | `PREFIX-N` display key; can be renumbered |
 | `title` | Written double-quoted with YAML escapes |
-| `state` | A state from the project's workflow |
+| `state` | A state from the project's workflow; quoted when needed to preserve its spelling |
 | `created`, `updated` | RFC 3339 UTC timestamps |
 | `due` | Optional calendar date; read and written as described in the [contract](#read) |
 | `priority` | `high`, `normal` or `low`; any other value reads as `normal` |
@@ -130,7 +130,8 @@ The body is everything after the closing fence, kept verbatim.
   the file rather than from the task model, though a value taken from the file comes back with
   the whitespace around it normalized.
 - A value Cadet re-renders loses the author's quoting: `title` comes back in Cadet's own
-  quoting, and an unparseable `due` is written bare.
+  quoting, an unparseable `due` is written bare, and `state` is quoted when its spelling
+  would otherwise be changed by reading it back.
 - The write path uses a temporary sibling file and rename.
 - Reconciliation never rewrites a file merely because formatting differs.
 - Filenames are cosmetic and may change independently of identity. The immutable `uid` is

@@ -67,8 +67,10 @@ the owner must be nonempty, single-line and have no leading or trailing whitespa
 successful claim; it must treat stale notices and all other failures as no claim. Re-read
 the task and check its area, tags and scope before claiming: a release makes the same UID
 eligible again, so the UID alone does not distinguish an old notice from a fresh one.
-If a Markdown task has an `owner` in a non-scalar form, correct it by hand before
-claiming or updating the task.
+Only an absent `owner` means unowned; empty, null, and non-scalar values must be
+corrected before claiming. Duplicate or quoted identity, state or owner keys, multiple
+Markdown files with the same UID, and cloud placeholders prevent claim and release until repaired.
+`cadet set` remains an ordinary edit and does not check claim preconditions.
 
 Success exits 0; `--json` returns the same versioned task object as `show --json` on
 stdout. A conflict, invalid input, disallowed transition or backend error exits nonzero,

@@ -252,6 +252,9 @@ impl App {
         }
 
         let cfg = self.backend.load_project()?;
+        if let Some((uid, _, _)) = expected {
+            self.backend.check_ownership(uid.clone())?;
+        }
         let mut task = self.get_by_key(key)?;
         if let Some((uid, state, owner)) = expected {
             let actual_owner = task.fields.get("owner");

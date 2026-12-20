@@ -40,6 +40,8 @@ pub enum BackendError {
     RevisionMismatch,
     #[error("not found")]
     NotFound,
+    #[error("cannot safely check task ownership: {0}")]
+    UnsafeOwnership(String),
     #[error("malformed task file at {path}: {reason}")]
     Malformed { path: String, reason: String },
     #[error("malformed project config at {path}: {reason}")]
@@ -80,6 +82,9 @@ pub trait Backend {
     fn save_project(&self, cfg: ProjectConfig) -> Result<(), BackendError>;
 
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError>;
+    fn check_ownership(&self, _uid: TaskUid) -> Result<(), BackendError> {
+        Ok(())
+    }
     fn put(
         &self,
         task: Task,

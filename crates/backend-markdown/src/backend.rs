@@ -1,5 +1,6 @@
 use crate::frontmatter::{
-    Frontmatter, parse_frontmatter, render_list, render_string, replace_body, splice,
+    Frontmatter, has_ambiguous_keys, parse_frontmatter, render_list, render_string, replace_body,
+    splice,
 };
 use crate::probe::{Probe, probe};
 use crate::slug::slugify;
@@ -171,8 +172,6 @@ impl MarkdownBackend {
                 }
             } else if let Some(v) = fm.get(k) {
                 fields.insert(k.to_string(), coerce_field(&def.ty, v));
-            } else if k == "owner" && def.ty == FieldType::Str && fm.keys().any(|name| name == k) {
-                fields.insert(k.to_string(), FieldValue::List(fm.list(k)));
             }
         }
         Ok(Some(Task {
@@ -238,6 +237,57 @@ impl MarkdownBackend {
 }
 
 impl Backend for MarkdownBackend {
+    fn check_ownership(&self, uid: TaskUid) -> Result<(), BackendError> {
+        let mut matches = Vec::new();
+        for path in self.markdown_files()? {
+            if probe(&path).map_err(Self::io)? == Probe::NotMaterialised {
+                return Err(BackendError::UnsafeOwnership(
+                    "a Markdown file is not materialised".into(),
+                ));
+            }
+            match self.read_task(&path) {
+                Ok(Some(task)) if task.uid == uid => matches.push(path),
+                Ok(_) | Err(BackendError::Malformed { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if matches.len() != 1 {
+            return Err(BackendError::UnsafeOwnership(
+                "task UID is missing or appears in multiple files".into(),
+            ));
+        }
+        let raw = std::fs::read_to_string(&matches[0]).map_err(Self::io)?;
+        let fm = parse_frontmatter(&raw).ok_or(BackendError::NotFound)?;
+        if has_ambiguous_keys(&raw, &["uid", "key", "state", "owner"]) {
+            return Err(BackendError::UnsafeOwnership(
+                "duplicate or quoted identity, state or owner key".into(),
+            ));
+        }
+        if fm.get("state").is_none() {
+            return Err(BackendError::UnsafeOwnership(
+                "state is not a scalar".into(),
+            ));
+        }
+        if fm.keys().any(|key| key == "owner") {
+            let value = fm.raw("owner");
+            if value.is_none_or(|value| {
+                let value = value.trim();
+                value.is_empty()
+                    || value == "~"
+                    || value.eq_ignore_ascii_case("null")
+                    || value.starts_with('[')
+                    || value.starts_with('{')
+                    || value.starts_with('|')
+                    || value.starts_with('>')
+            }) || fm.get("owner").is_some_and(|value| value.is_empty())
+            {
+                return Err(BackendError::UnsafeOwnership(
+                    "owner is empty or not a string".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
     fn load_project(&self) -> Result<ProjectConfig, BackendError> {
         let path = self.root.join("project.toml");
         let src = std::fs::read_to_string(&path).map_err(Self::io)?;
@@ -340,7 +390,19 @@ impl Backend for MarkdownBackend {
             ("uid".to_string(), Some(task.uid.as_str().to_string())),
             ("key".to_string(), Some(task.key.to_string())),
             ("title".to_string(), Some(render_string(&task.title))),
-            ("state".to_string(), Some(task.state.clone())),
+            (
+                "state".to_string(),
+                Some(
+                    if task.state.trim() != task.state
+                        || task.state.contains(['\n', '\r'])
+                        || task.state.starts_with(['\'', '"'])
+                    {
+                        render_string(&task.state)
+                    } else {
+                        task.state.clone()
+                    },
+                ),
+            ),
             ("created".to_string(), Some(task.created.to_string())),
             ("updated".to_string(), Some(task.updated.to_string())),
         ];
@@ -409,18 +471,6 @@ impl Backend for MarkdownBackend {
             }
         }
         for (name, value) in &task.fields {
-            if name == "owner"
-                && matches!(value, FieldValue::List(_))
-                && cfg
-                    .fields
-                    .iter()
-                    .any(|def| def.name == *name && def.ty == FieldType::Str)
-                && fm
-                    .as_ref()
-                    .is_some_and(|fm| fm.get(name).is_none() && fm.keys().any(|key| key == name))
-            {
-                continue;
-            }
             edits.push((name.clone(), Some(render_field_value(value))));
         }
         let edit_refs: Vec<(&str, Option<String>)> =
