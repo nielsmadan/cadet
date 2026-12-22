@@ -798,3 +798,30 @@ impl App {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod hold_reason_tests {
+    use super::*;
+
+    #[test]
+    fn whitespace_reason_does_not_allow_entry() {
+        let cfg = ProjectConfig::parse(
+            r#"
+[project]
+id = "p"
+prefix = "P"
+[workflow]
+states = ["todo", "blocked"]
+initial = "todo"
+[rules]
+require_hold_reason = true
+[[fields]]
+name = "hold_reason"
+type = "text"
+"#,
+        )
+        .unwrap();
+        let fields = BTreeMap::from([("hold_reason".into(), FieldValue::Str(" \t ".into()))]);
+        assert!(validate_blocked_entry(&cfg, Some("todo"), "blocked", &fields).is_err());
+    }
+}
