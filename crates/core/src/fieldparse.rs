@@ -249,6 +249,7 @@ mod tests {
             },
             defaults: Default::default(),
             fields: vec![def("note", FieldType::Str)],
+            require_hold_reason: false,
         };
         let (k, v) = parse_assignment(&cfg, "note=a=b").unwrap();
         assert_eq!(k, "note");
@@ -272,6 +273,7 @@ mod tests {
             },
             defaults: Default::default(),
             fields: vec![],
+            require_hold_reason: false,
         };
         assert!(parse_assignment(&cfg, "nope=1").is_err());
         assert!(parse_assignment(&cfg, "novalue").is_err());

@@ -133,7 +133,19 @@ required = false
 - **`[workflow]`**: `states` in display order (`cadet ls` groups by it); `initial` for new
   tasks; `terminal` states are hidden from `cadet ls` unless `--all` or `--state` is given.
   Without a `[workflow.transitions]` table any move is allowed; with one, a state missing
-  from it can move nowhere. Creating a task in any declared state is always allowed.
+  from it can move nowhere. Creating a task in a declared state is allowed, subject to project rules.
+- **`[rules] require_hold_reason = true`** requires a nonblank `hold_reason` when a task is created in or moves into the state named `blocked`. Declare `hold_reason` as an optional `string` or `text` custom field, and set it with `--set hold_reason=...` on creation or `cadet set` before moving. The rule is off by default. Existing blocked tasks remain editable and can leave that state without a reason. Administrative batch moves check all affected tasks before writing.
+
+  ```toml
+  [rules]
+  require_hold_reason = true
+
+  [[fields]]
+  name = "hold_reason"
+  type = "text"
+  required = false
+  ```
+
 - **`[[fields]]`**: `type` is one of `string` (or `str`), `text`, `int`, `float`, `bool`,
   `date`, `datetime`, `enum` and `list<string>`; it defaults to `string`. An `enum` lists its
   options under `values` (or `choices`). A field name may not repeat or reuse a built-in name:

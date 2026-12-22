@@ -380,10 +380,15 @@ fn collect<R: BufRead, W: Write>(
         }
     }
 
+    let needs_hold_reason = cfg.require_hold_reason
+        && seed.state.as_deref().unwrap_or(&cfg.workflow.initial) == "blocked";
     let missing_fields: Vec<_> = cfg
         .fields
         .iter()
-        .filter(|field| field.required && !seed.fields.contains_key(&field.name))
+        .filter(|field| {
+            (field.required || (needs_hold_reason && field.name == "hold_reason"))
+                && !seed.fields.contains_key(&field.name)
+        })
         .collect();
     for field in missing_fields {
         loop {
@@ -700,6 +705,52 @@ required = true
         let shown = String::from_utf8(writer).unwrap();
         assert!(shown.contains("estimate (required)"), "{shown}");
         assert!(shown.contains("whole number"), "{shown}");
+    }
+
+    #[test]
+    fn wizard_prompts_for_reason_when_starting_blocked() {
+        let cfg = ProjectConfig::parse(
+            r#"
+[project]
+id = "p"
+name = "P"
+prefix = "P"
+[workflow]
+states = ["blocked", "todo"]
+initial = "blocked"
+[rules]
+require_hold_reason = true
+[[fields]]
+name = "hold_reason"
+type = "text"
+"#,
+        )
+        .unwrap();
+        let mut reader = Cursor::new("Task\n\nnone\n\n\n\nwaiting\n".as_bytes());
+        let mut writer = Vec::new();
+        let draft = prepare_with(
+            options(&[]),
+            Context {
+                cfg: &cfg,
+                config_path: Path::new("/tmp/project.toml"),
+                global_due: None,
+                today: "2026-08-09".parse().unwrap(),
+                is_tty: true,
+            },
+            &mut reader,
+            &mut writer,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            draft.fields.get("hold_reason"),
+            Some(&FieldValue::Str("waiting".into()))
+        );
+        assert!(
+            String::from_utf8(writer)
+                .unwrap()
+                .contains("hold_reason (required)")
+        );
     }
 
     #[test]

@@ -34,6 +34,25 @@ pub struct TaskChanges {
     pub fields: BTreeMap<String, Option<FieldValue>>,
 }
 
+fn validate_blocked_entry(
+    cfg: &ProjectConfig,
+    from: Option<&str>,
+    to: &str,
+    fields: &BTreeMap<String, FieldValue>,
+) -> Result<(), CoreError> {
+    if cfg.require_hold_reason
+        && from != Some("blocked")
+        && to == "blocked"
+        && !matches!(fields.get("hold_reason"), Some(FieldValue::Str(reason)) if !reason.trim().is_empty())
+    {
+        return Err(CoreError::FieldType {
+            field: "hold_reason".into(),
+            expected: "a nonblank reason when entering blocked".into(),
+        });
+    }
+    Ok(())
+}
+
 /// `TaskFilter` compares `due` as a plain string, so every `due` Cadet writes
 /// must be its own canonical form. This is the only gate on that: `add_with`
 /// and `update` are the only places Cadet chooses a new `due`.
@@ -206,6 +225,7 @@ impl App {
         };
         validate_due(&task.due)?;
         validate_task(&task, &cfg)?;
+        validate_blocked_entry(&cfg, None, &task.state, &task.fields)?;
         // The slug-collision fallback can land a new task on an existing file,
         // where preserving would let that file's `due` bytes win.
         self.backend.put(
@@ -377,6 +397,7 @@ impl App {
             self.backend.check_ownership(uid.clone())?;
         }
         let mut task = self.get_by_key(key)?;
+        let previous_state = task.state.clone();
         if let Some((uid, state, owner)) = expected {
             let actual_owner = task.fields.get("owner");
             let matches_owner = match owner {
@@ -450,6 +471,7 @@ impl App {
         task.updated = Self::now();
 
         validate_task(&task, &cfg)?;
+        validate_blocked_entry(&cfg, Some(&previous_state), &task.state, &task.fields)?;
         self.backend.put(
             task.clone(),
             Some(expected),
@@ -466,6 +488,17 @@ impl App {
         let paths = self.location(&task.uid);
         self.commit_or_warn(&message, &paths);
         Ok(task)
+    }
+
+    pub fn check_blocked_entries(&self, keys: &[TaskKey], to_state: &str) -> Result<(), AppError> {
+        let cfg = self.backend.load_project()?;
+        if !cfg.require_hold_reason || to_state != "blocked" {
+            return Ok(());
+        }
+        for task in self.resolve_batch(keys)? {
+            validate_blocked_entry(&cfg, Some(&task.state), to_state, &task.fields)?;
+        }
+        Ok(())
     }
 
     /// Move many tasks into one state as a single administrative operation:
@@ -485,11 +518,14 @@ impl App {
         if !cfg.workflow.states.iter().any(|s| s == to_state) {
             return Err(CoreError::UnknownState(to_state.to_string()).into());
         }
+        let tasks = self.resolve_batch(keys)?;
+        for task in &tasks {
+            validate_blocked_entry(&cfg, Some(&task.state), to_state, &task.fields)?;
+        }
         let now = Self::now();
         let mut paths = Vec::new();
         let mut moved = 0;
-        for key in keys {
-            let mut task = self.get_by_key(key)?;
+        for mut task in tasks {
             if task.state == to_state {
                 continue;
             }
@@ -760,5 +796,32 @@ impl App {
         };
         git.undo()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod hold_reason_tests {
+    use super::*;
+
+    #[test]
+    fn whitespace_reason_does_not_allow_entry() {
+        let cfg = ProjectConfig::parse(
+            r#"
+[project]
+id = "p"
+prefix = "P"
+[workflow]
+states = ["todo", "blocked"]
+initial = "todo"
+[rules]
+require_hold_reason = true
+[[fields]]
+name = "hold_reason"
+type = "text"
+"#,
+        )
+        .unwrap();
+        let fields = BTreeMap::from([("hold_reason".into(), FieldValue::Str(" \t ".into()))]);
+        assert!(validate_blocked_entry(&cfg, Some("todo"), "blocked", &fields).is_err());
     }
 }
