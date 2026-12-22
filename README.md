@@ -66,6 +66,8 @@ an `unfinished`, `missing`, `invalid_uid`, `ambiguous_uid`, `invalid_dependency`
 dependent even if that prerequisite is terminal. A missing target can be removed by its UID
 shown in `waits`. Use `cadet edit` to correct a malformed Markdown prerequisite field.
 
+`ls --json` includes `updated` on each task, a timestamp string matching `show --json`. A retained task whose source could not be read during an index upgrade has `updated: null` until its timestamp can be recovered.
+
 `ls --eligible` restricts the inventory to tasks with satisfied prerequisites. Combine it
 with the desired workflow state and other filters to select pickup candidates.
 

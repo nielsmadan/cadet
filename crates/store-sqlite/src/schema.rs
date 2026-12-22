@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS pending_renumbers (
 -- delimited columns: a tag or a list item may contain any character, and a
 -- delimiter that appears in the data is a silent corruption. Disposable like
 -- `tasks` — rewritten wholesale by `cache_tasks`.
+CREATE TABLE IF NOT EXISTS task_updated (
+    project TEXT NOT NULL,
+    uid TEXT NOT NULL,
+    updated TEXT NOT NULL,
+    PRIMARY KEY (project, uid)
+);
 CREATE TABLE IF NOT EXISTS task_tags (
     project   TEXT NOT NULL,
     uid       TEXT NOT NULL,
