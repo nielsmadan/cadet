@@ -257,11 +257,16 @@ impl App {
         // snapshot, plus what makes the next scan cheap.
         // `backend-markdown` ignores the argument and always returns a
         // `Snapshot`, so this changes nothing for it.
-        let since = self
-            .index
-            .cursor(&self.project)?
-            .unwrap_or_else(|| Cursor(b"0".to_vec()));
-        let (snap, mut parsed, snap_cursor) = match self.backend.scan(Some(since))? {
+        let since = if self.index.needs_timestamp_backfill(&self.project)? {
+            None
+        } else {
+            Some(
+                self.index
+                    .cursor(&self.project)?
+                    .unwrap_or_else(|| Cursor(b"0".to_vec())),
+            )
+        };
+        let (snap, mut parsed, snap_cursor) = match self.backend.scan(since)? {
             ChangeSet::Snapshot {
                 snapshot,
                 tasks,
@@ -1220,7 +1225,7 @@ pub(crate) fn carry_absent_tasks<'a>(
 /// for a task the scan didn't observe this cycle (only pending deletion).
 /// `cache_tasks` persists uid/key/title/state/due/priority/tags/fields —
 /// Display data is carried over; an unknown timestamp uses a placeholder here
-/// while the separate timestamp cache retains its unknown value.
+/// while the cache retains its unknown value.
 fn task_from_summary(s: &TaskSummary) -> Task {
     Task {
         uid: TaskUid::parse(&s.uid).unwrap_or_else(TaskUid::generate),

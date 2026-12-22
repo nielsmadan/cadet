@@ -88,10 +88,18 @@ impl SqliteIndex {
 
     fn from_connection(conn: Connection) -> Result<Self, IndexError> {
         let had_dependency_table: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_dependencies')", [], |row| row.get(0))?;
-        let had_updated_table: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_updated')", [], |row| row.get(0))?;
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(schema::DDL)?;
-        if !had_updated_table || !had_dependency_table {
+        let has_updated: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'updated')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_updated {
+            tx.execute("ALTER TABLE tasks ADD COLUMN updated TEXT", [])?;
+        }
+        tx.execute("CREATE INDEX IF NOT EXISTS tasks_missing_updated ON tasks(project) WHERE updated IS NULL", [])?;
+        if !had_dependency_table {
             tx.execute("DELETE FROM cursors", [])?;
         }
         tx.commit()?;
@@ -410,7 +418,12 @@ impl SqliteIndex {
     /// deletes just this uid first). Clears this uid's `task_tags` and
     /// `task_fields` before re-inserting them — without that, a task that
     /// loses a tag or a field keeps it in the cache forever.
-    fn insert_one(conn: &Connection, project: &str, t: &Task) -> Result<(), IndexError> {
+    fn insert_one(
+        conn: &Connection,
+        project: &str,
+        t: &Task,
+        updated: Option<&str>,
+    ) -> Result<(), IndexError> {
         conn.execute(
             "DELETE FROM task_tags WHERE project = ?1 AND uid = ?2",
             params![project, t.uid.as_str()],
@@ -433,8 +446,8 @@ impl SqliteIndex {
         // must surface as one.
         conn.execute(
             "INSERT INTO tasks
-             (project, uid, key_num, key_prefix, title, state, due, priority)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (project, uid, key_num, key_prefix, title, state, due, priority, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 project,
                 t.uid.as_str(),
@@ -448,6 +461,7 @@ impl SqliteIndex {
                     Priority::Normal => 1,
                     Priority::Low => 2,
                 },
+                updated,
             ],
         )?;
         for (i, tag) in t.tags.iter().enumerate() {
@@ -483,6 +497,11 @@ impl SqliteIndex {
         observed: &std::collections::BTreeSet<TaskUid>,
     ) -> Result<(), IndexError> {
         let tx = self.conn.unchecked_transaction()?;
+        let saved: BTreeMap<String, Option<String>> = {
+            let mut query = tx.prepare("SELECT uid, updated FROM tasks WHERE project = ?1")?;
+            let rows = query.query_map(params![project], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
         tx.execute("DELETE FROM tasks WHERE project = ?1", params![project])?;
         tx.execute("DELETE FROM task_tags WHERE project = ?1", params![project])?;
         tx.execute(
@@ -493,12 +512,13 @@ impl SqliteIndex {
             "DELETE FROM task_fields WHERE project = ?1",
             params![project],
         )?;
-        for t in tasks {
-            Self::insert_one(&tx, project, t)?;
-        }
-        tx.execute("DELETE FROM task_updated WHERE project = ?1 AND uid NOT IN (SELECT uid FROM tasks WHERE project = ?1)", params![project])?;
-        for task in tasks.iter().filter(|task| observed.contains(&task.uid)) {
-            tx.execute("INSERT INTO task_updated (project, uid, updated) VALUES (?1, ?2, ?3) ON CONFLICT(project, uid) DO UPDATE SET updated = excluded.updated", params![project, task.uid.as_str(), task.updated.to_string()])?;
+        for task in tasks {
+            let updated = if observed.contains(&task.uid) {
+                Some(task.updated.to_string())
+            } else {
+                saved.get(task.uid.as_str()).cloned().flatten()
+            };
+            Self::insert_one(&tx, project, task, updated.as_deref())?;
         }
         tx.commit()?;
         Ok(())
@@ -510,13 +530,7 @@ impl SqliteIndex {
     pub fn cache_forget_tasks(&self, project: &str, uids: &[TaskUid]) -> Result<(), IndexError> {
         let tx = self.conn.unchecked_transaction()?;
         for uid in uids {
-            for table in [
-                "tasks",
-                "task_tags",
-                "task_fields",
-                "task_dependencies",
-                "task_updated",
-            ] {
+            for table in ["tasks", "task_tags", "task_fields", "task_dependencies"] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE project = ?1 AND uid = ?2"),
                     params![project, uid.as_str()],
@@ -539,17 +553,24 @@ impl SqliteIndex {
                 "DELETE FROM tasks WHERE project = ?1 AND uid = ?2",
                 params![project, t.uid.as_str()],
             )?;
-            Self::insert_one(&tx, project, t)?;
-            tx.execute("INSERT INTO task_updated (project, uid, updated) VALUES (?1, ?2, ?3) ON CONFLICT(project, uid) DO UPDATE SET updated = excluded.updated", params![project, t.uid.as_str(), t.updated.to_string()])?;
+            Self::insert_one(&tx, project, t, Some(&t.updated.to_string()))?;
         }
         tx.commit()?;
         Ok(())
     }
 
+    pub fn needs_timestamp_backfill(&self, project: &str) -> Result<bool, IndexError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE project = ?1 AND updated IS NULL)",
+            params![project],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn cursor(&self, project: &str) -> Result<Option<Cursor>, IndexError> {
         let mut st = self
             .conn
-            .prepare("SELECT cursor FROM cursors WHERE project = ?1")?;
+            .prepare("SELECT cursor FROM cursors WHERE project = ?1 AND NOT EXISTS (SELECT 1 FROM tasks WHERE project = ?1 AND updated IS NULL)")?;
         let mut rows = st.query_map(params![project], |r| r.get::<_, Vec<u8>>(0))?;
         match rows.next() {
             Some(v) => Ok(Some(Cursor(v?))),
@@ -647,7 +668,7 @@ impl SqliteIndex {
     ) -> Result<Vec<TaskSummary>, IndexError> {
         // Sorting `due` as text is a date sort only while it is canonical.
         let mut st = self.conn.prepare(
-            "SELECT uid, project, key_num, key_prefix, title, state, due, priority, (SELECT updated FROM task_updated WHERE task_updated.project = tasks.project AND task_updated.uid = tasks.uid)
+            "SELECT uid, project, key_num, key_prefix, title, state, due, priority, updated
              FROM tasks WHERE project = ?1
              ORDER BY due IS NULL, due, priority, key_num",
         )?;
@@ -669,7 +690,7 @@ impl SqliteIndex {
         key: &TaskKey,
     ) -> Result<Option<TaskSummary>, IndexError> {
         let mut st = self.conn.prepare(
-            "SELECT uid, project, key_num, key_prefix, title, state, due, priority, (SELECT updated FROM task_updated WHERE task_updated.project = tasks.project AND task_updated.uid = tasks.uid)
+            "SELECT uid, project, key_num, key_prefix, title, state, due, priority, updated
              FROM tasks WHERE project = ?1 AND key_num = ?2 AND key_prefix = ?3",
         )?;
         let mut rows = st.query_map(
@@ -715,7 +736,6 @@ impl SqliteIndex {
             "task_tags",
             "task_fields",
             "task_dependencies",
-            "task_updated",
         ] {
             self.conn.execute(
                 &format!("DELETE FROM {table} WHERE project = ?1 AND uid = ?2"),
@@ -746,7 +766,6 @@ impl SqliteIndex {
             "task_tags",
             "task_fields",
             "task_dependencies",
-            "task_updated",
             "cursors",
         ] {
             self.conn.execute(
@@ -819,20 +838,23 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_preserves_rows_and_backfills_only_observed_timestamps() {
+    fn legacy_replacement_forces_snapshot_until_timestamp_is_backfilled() {
         let i = idx();
         let a = task(1, "a", "todo", None);
         let b = task(2, "b", "todo", None);
         i.cache_tasks("p", &[a.clone(), b.clone()]).unwrap();
         i.bump_high_water("p", 9).unwrap();
         i.set_cursor("p", &Cursor(b"42".to_vec())).unwrap();
-        i.conn.execute("DROP TABLE task_updated", []).unwrap();
-        let i = SqliteIndex::from_connection(i.conn).unwrap();
-        assert_eq!(i.high_water("p").unwrap(), 9);
+        i.conn
+            .execute(
+                "DELETE FROM tasks WHERE project = ?1 AND uid = ?2",
+                params!["p", a.uid.as_str()],
+            )
+            .unwrap();
+        i.conn.execute("INSERT INTO tasks (project, uid, key_num, key_prefix, title, state, due, priority) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params!["p", a.uid.as_str(), a.key.number, a.key.prefix, a.title, a.state, a.due, 1]).unwrap();
+        i.set_cursor("p", &Cursor(b"43".to_vec())).unwrap();
         assert_eq!(i.cursor("p").unwrap(), None);
-        let rows = i.list_tasks("p", true, &[]).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|row| row.updated.is_none()));
+        assert_eq!(i.high_water("p").unwrap(), 9);
         i.cache_tasks_observed(
             "p",
             &[a.clone(), b.clone()],
@@ -844,12 +866,36 @@ mod tests {
             rows[0].updated.as_deref(),
             Some(a.updated.to_string().as_str())
         );
-        assert_eq!(rows[1].updated, None);
-        i.cache_upsert_tasks("p", std::slice::from_ref(&b)).unwrap();
         assert_eq!(
-            i.list_tasks("p", true, &[]).unwrap()[1].updated.as_deref(),
+            rows[1].updated.as_deref(),
             Some(b.updated.to_string().as_str())
         );
+        assert_eq!(i.cursor("p").unwrap(), Some(Cursor(b"43".to_vec())));
+    }
+
+    #[test]
+    fn cache_rebuild_preserves_an_unobserved_unknown_timestamp() {
+        let i = idx();
+        let a = task(1, "a", "todo", None);
+        let b = task(2, "b", "todo", None);
+        i.cache_tasks("p", &[a.clone(), b.clone()]).unwrap();
+        i.conn
+            .execute(
+                "UPDATE tasks SET updated = NULL WHERE project = ?1 AND uid = ?2",
+                params!["p", b.uid.as_str()],
+            )
+            .unwrap();
+        i.set_cursor("p", &Cursor(b"42".to_vec())).unwrap();
+        i.cache_tasks_observed(
+            "p",
+            &[a.clone(), b.clone()],
+            &[a.uid.clone()].into_iter().collect(),
+        )
+        .unwrap();
+        assert_eq!(i.list_tasks("p", true, &[]).unwrap()[1].updated, None);
+        assert_eq!(i.cursor("p").unwrap(), None);
+        i.cache_upsert_tasks("p", std::slice::from_ref(&b)).unwrap();
+        assert_eq!(i.cursor("p").unwrap(), Some(Cursor(b"42".to_vec())));
     }
 
     #[test]
