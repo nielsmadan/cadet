@@ -530,3 +530,113 @@ fn legacy_dependency_field_requires_migration_before_writes() {
         assert_eq!(f.show("FLEET-1"), original);
     }
 }
+
+#[test]
+fn blocked_reason_rule_is_project_local_and_survives_config_edits() {
+    for local in [false, true] {
+        let f = Fixture::new(local);
+        let path = if local {
+            f.home.path().join("projects/fleet.toml")
+        } else {
+            f.vault.path().join("project.toml")
+        };
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{config}\n[[fields]]\nname = \"hold_reason\"\ntype = \"text\"\n\n[rules]\nrequire_hold_reason = true\n")).unwrap();
+        f.fail(&["add", "missing", "--state", "blocked"], "hold_reason");
+        f.fail(
+            &[
+                "add",
+                "blank",
+                "--state",
+                "blocked",
+                "--set",
+                "hold_reason=   ",
+            ],
+            "hold_reason",
+        );
+        f.ok(&[
+            "add",
+            "valid",
+            "--state",
+            "blocked",
+            "--set",
+            "hold_reason=waiting",
+        ]);
+        f.ok(&["add", "open"]);
+        let before = f.show("FLEET-2");
+        f.fail(&["mv", "FLEET-2", "blocked"], "hold_reason");
+        assert_eq!(f.show("FLEET-2"), before);
+        f.ok(&["set", "FLEET-2", "hold_reason=waiting"]);
+        f.ok(&["mv", "FLEET-2", "blocked"]);
+        f.ok(&["project", "state", "add", "review"]);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("require_hold_reason = true")
+        );
+        f.fail(
+            &["add", "still enforced", "--state", "blocked"],
+            "hold_reason",
+        );
+    }
+}
+
+#[test]
+fn existing_blocked_tasks_and_batch_repair_respect_entry_rule() {
+    for local in [false, true] {
+        let f = Fixture::new(local);
+        f.ok(&["add", "old", "--state", "blocked"]);
+        f.ok(&["add", "first", "--state", "doing"]);
+        f.ok(&["add", "second", "--state", "doing"]);
+        let path = if local {
+            f.home.path().join("projects/fleet.toml")
+        } else {
+            f.vault.path().join("project.toml")
+        };
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{config}\n[[fields]]\nname = \"hold_reason\"\ntype = \"text\"\n\n[rules]\nrequire_hold_reason = true\n")).unwrap();
+        f.ok(&["set", "FLEET-1", "owner=alice"]);
+        f.ok(&["mv", "FLEET-1", "ready"]);
+        f.ok(&["set", "FLEET-2", "hold_reason=waiting"]);
+        let first = f.show("FLEET-2");
+        let second = f.show("FLEET-3");
+        f.fail(
+            &["project", "state", "rm", "doing", "--move-to", "blocked"],
+            "hold_reason",
+        );
+        assert_eq!(f.show("FLEET-2"), first);
+        assert_eq!(f.show("FLEET-3"), second);
+    }
+}
+
+#[test]
+fn invalid_hold_reason_declarations_are_rejected() {
+    for declaration in ["", "[[fields]]\nname = \"hold_reason\"\ntype = \"int\"\n"] {
+        let f = Fixture::new(false);
+        let path = f.vault.path().join("project.toml");
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!("{config}\n{declaration}\n[rules]\nrequire_hold_reason = true\n"),
+        )
+        .unwrap();
+        f.fail(&["ls"], "string or text hold_reason");
+    }
+}
+
+#[test]
+fn rename_to_blocked_fails_before_changing_config() {
+    let f = Fixture::new(false);
+    f.ok(&["project", "state", "rm", "blocked"]);
+    f.ok(&["add", "held", "--state", "doing"]);
+    let path = f.vault.path().join("project.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{config}\n[[fields]]\nname = \"hold_reason\"\ntype = \"text\"\n\n[rules]\nrequire_hold_reason = true\n")).unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    f.fail(
+        &["project", "state", "rename", "doing", "blocked"],
+        "hold_reason",
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    assert_eq!(f.show("FLEET-1")["state"], "doing");
+}

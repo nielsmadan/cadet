@@ -484,6 +484,10 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             // leaves `to` declared and defeats the retry it asks for.
             let holders = tasks_in(reg, &f, &from)?;
 
+            let app = crate::open_app(reg, &f.project, &f.lock).map_err(|e| e.to_string())?;
+            app.check_blocked_entries(&holders, &to)
+                .map_err(|e| e.to_string())?;
+
             // The new name is declared before any task moves into it, because
             // a move into an undeclared state is exactly what strands tasks.
             // That leaves both names declared for the duration of the move; if

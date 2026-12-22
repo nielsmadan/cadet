@@ -206,6 +206,7 @@ pub struct ProjectConfig {
     pub workflow: Workflow,
     pub defaults: Defaults,
     pub fields: Vec<FieldDef>,
+    pub require_hold_reason: bool,
 }
 
 impl ProjectConfig {
@@ -309,6 +310,28 @@ impl ProjectConfig {
             _ => MatchMode::Frontmatter,
         };
 
+        if let Some(rules) = doc.get("rules")
+            && !rules.is_table_like()
+        {
+            return Err(CoreError::ConfigParse("rules must be a table".into()));
+        }
+        let require_hold_reason = match doc.get("rules").and_then(|r| r.get("require_hold_reason"))
+        {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                CoreError::ConfigParse("rules.require_hold_reason must be a boolean".into())
+            })?,
+        };
+        if require_hold_reason
+            && !fields.iter().any(|f| {
+                f.name == "hold_reason" && matches!(f.ty, FieldType::Str | FieldType::Text)
+            })
+        {
+            return Err(CoreError::ConfigParse(
+                "rules.require_hold_reason needs a string or text hold_reason field".into(),
+            ));
+        }
+
         Ok(ProjectConfig {
             id: get(project, "id"),
             name: get(project, "name"),
@@ -319,6 +342,7 @@ impl ProjectConfig {
             workflow,
             defaults,
             fields,
+            require_hold_reason,
         })
     }
 }
