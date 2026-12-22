@@ -64,6 +64,7 @@ fn cache_matches<'a>(
     task_count: usize,
     tasks: impl Iterator<Item = &'a Task>,
     cached: &std::collections::BTreeMap<String, TaskSummary>,
+    observed: Option<&std::collections::BTreeSet<TaskUid>>,
 ) -> bool {
     task_count == cached.len()
         && tasks.into_iter().all(|task| {
@@ -71,6 +72,8 @@ fn cache_matches<'a>(
                 summary.key == task.key
                     && summary.title == task.title
                     && summary.state == task.state
+                    && (observed.is_some_and(|ids| !ids.contains(&task.uid))
+                        || summary.updated.as_deref() == Some(task.updated.to_string().as_str()))
                     && summary.due == task.due
                     && summary.priority == task.priority
                     && summary.tags == task.tags
@@ -254,11 +257,16 @@ impl App {
         // snapshot, plus what makes the next scan cheap.
         // `backend-markdown` ignores the argument and always returns a
         // `Snapshot`, so this changes nothing for it.
-        let since = self
-            .index
-            .cursor(&self.project)?
-            .unwrap_or_else(|| Cursor(b"0".to_vec()));
-        let (snap, mut parsed, snap_cursor) = match self.backend.scan(Some(since))? {
+        let since = if self.index.needs_timestamp_backfill(&self.project)? {
+            None
+        } else {
+            Some(
+                self.index
+                    .cursor(&self.project)?
+                    .unwrap_or_else(|| Cursor(b"0".to_vec())),
+            )
+        };
+        let (snap, mut parsed, snap_cursor) = match self.backend.scan(since)? {
             ChangeSet::Snapshot {
                 snapshot,
                 tasks,
@@ -300,7 +308,7 @@ impl App {
             && view.pending.is_empty()
             && view.pending_deletions.is_empty()
             && self.index.pending_renumbers(&self.project)?.is_empty()
-            && cache_matches(parsed.len(), parsed.values(), &cached_by_uid)
+            && cache_matches(parsed.len(), parsed.values(), &cached_by_uid, None)
         {
             return Ok(ReconcileReport::default());
         }
@@ -516,6 +524,8 @@ impl App {
             .iter()
             .filter_map(|o| o.uid.as_ref().map(TaskUid::as_str))
             .collect();
+        let observed_tasks: std::collections::BTreeSet<TaskUid> =
+            parsed.values().map(|task| task.uid.clone()).collect();
         let (cached, hidden) = self.assemble_cache(
             snap.complete,
             parsed,
@@ -526,8 +536,14 @@ impl App {
         for notice in hidden {
             self.warn(notice);
         }
-        if !cache_matches(cached.len(), cached.iter(), &cached_by_uid) {
-            self.index.cache_tasks(&self.project, &cached)?;
+        if !cache_matches(
+            cached.len(),
+            cached.iter(),
+            &cached_by_uid,
+            Some(&observed_tasks),
+        ) {
+            self.index
+                .cache_tasks_observed(&self.project, &cached, &observed_tasks)?;
         }
         // A backend that can resume incrementally hands back a cursor even
         // on the snapshot path (a stale or lost cursor falling back to a
@@ -1208,10 +1224,8 @@ pub(crate) fn carry_absent_tasks<'a>(
 /// Reconstructs just enough of a `Task` to round-trip through `cache_tasks`,
 /// for a task the scan didn't observe this cycle (only pending deletion).
 /// `cache_tasks` persists uid/key/title/state/due/priority/tags/fields —
-/// `tags` and `fields` are carried over from the summary so a task mid grace
-/// period does not lose them on the next cache rebuild; `created`/`updated`/
-/// `renumbered_from`/`possible_duplicate_of`/`body` are never persisted by
-/// `cache_tasks` and stay placeholders.
+/// Display data is carried over; an unknown timestamp uses a placeholder here
+/// while the cache retains its unknown value.
 fn task_from_summary(s: &TaskSummary) -> Task {
     Task {
         uid: TaskUid::parse(&s.uid).unwrap_or_else(TaskUid::generate),
@@ -1219,7 +1233,11 @@ fn task_from_summary(s: &TaskSummary) -> Task {
         title: s.title.clone(),
         state: s.state.clone(),
         created: jiff::Timestamp::UNIX_EPOCH,
-        updated: jiff::Timestamp::UNIX_EPOCH,
+        updated: s
+            .updated
+            .as_deref()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(jiff::Timestamp::UNIX_EPOCH),
         due: s.due.clone(),
         priority: s.priority,
         tags: s.tags.clone(),

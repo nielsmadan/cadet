@@ -1664,6 +1664,7 @@ mod tests {
             key: TaskKey::parse(key).unwrap(),
             title: title.to_string(),
             state: state.to_string(),
+            updated: None,
             due: None,
             priority,
             tags: Vec::new(),

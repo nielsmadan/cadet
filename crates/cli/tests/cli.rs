@@ -200,6 +200,14 @@ type = "string"
     assert_eq!(task["key"], "PERS-1");
     assert_eq!(task["title"], "Automate intake");
     assert_eq!(task["state"], "todo");
+    let show = cadet(&e.home)
+        .args(["show", "PERS-1", "--json"])
+        .output()
+        .unwrap();
+    assert!(show.status.success());
+    let shown: Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(task["updated"], shown["task"]["updated"]);
+    assert!(task["updated"].as_str().is_some());
     assert_eq!(task["priority"], "high");
     assert_eq!(task["due"], Value::Null);
     assert_eq!(task["tags"], serde_json::json!(["orchestration"]));

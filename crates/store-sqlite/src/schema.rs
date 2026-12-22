@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     state     TEXT NOT NULL,
     due       TEXT,
     priority  INTEGER NOT NULL,
+    updated   TEXT,
     PRIMARY KEY (project, uid)
 );
 -- Paths whose key is due to be renumbered but has not been written back yet.

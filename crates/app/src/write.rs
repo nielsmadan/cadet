@@ -130,6 +130,8 @@ impl App {
             // before it assembles anything, so this is the only pass that
             // sees these rows. Text the pre-command reconcile already warned
             // is identical, and the CLI dedups it per invocation.
+            let observed_tasks: BTreeSet<TaskUid> =
+                tasks.values().map(|task| task.uid.clone()).collect();
             let (cached, hidden) = self.assemble_cache(
                 snapshot.complete,
                 tasks,
@@ -139,7 +141,8 @@ impl App {
             for notice in hidden {
                 self.warn(notice);
             }
-            self.index.cache_tasks(&self.project, &cached)?;
+            self.index
+                .cache_tasks_observed(&self.project, &cached, &observed_tasks)?;
         }
         Ok(())
     }

@@ -803,6 +803,7 @@ fn a_task_mid_grace_period_keeps_its_tags_and_fields_through_a_cache_rebuild() {
         "tags must be cached once the task is adopted"
     );
 
+    let original_updated = tagged.updated.clone();
     std::fs::remove_file(f.vault_path.join("tagged.md")).unwrap();
     let r = f.app.reconcile(120_002).unwrap();
     assert_eq!(
@@ -821,6 +822,7 @@ fn a_task_mid_grace_period_keeps_its_tags_and_fields_through_a_cache_rebuild() {
         .iter()
         .find(|t| t.title == "Tagged")
         .expect("a task mid pending-deletion grace period must survive an unrelated write");
+    assert_eq!(tagged_after.updated, original_updated);
     assert_eq!(
         tagged_after.tags,
         vec!["home".to_string(), "errand".to_string()],
@@ -1407,11 +1409,27 @@ fn an_incomplete_scan_does_not_drop_a_task_from_the_cache_on_a_write() {
         "both tasks start out cached"
     );
 
+    let original_updated = app
+        .list(true)
+        .unwrap()
+        .iter()
+        .find(|t| t.uid == a.uid.as_str())
+        .unwrap()
+        .updated
+        .clone();
     incomplete.store(true, std::sync::atomic::Ordering::Relaxed);
     // An ordinary write, whose `refresh_cache` sees the partial scan.
     app.set_state(&b.key, "done").unwrap();
 
     let tasks = app.list(true).unwrap();
+    assert_eq!(
+        tasks
+            .iter()
+            .find(|t| t.uid == a.uid.as_str())
+            .unwrap()
+            .updated,
+        original_updated
+    );
     assert!(
         tasks.iter().any(|t| t.uid == a.uid.as_str()),
         "an incomplete scan is not evidence a task is gone, got {tasks:?}"
@@ -2427,6 +2445,7 @@ fn a_delta_updates_the_cache_without_a_full_rescan() {
     );
     let listed = f.app.list(true).unwrap();
     assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|task| task.updated.is_some()));
     assert_eq!(
         listed.iter().find(|t| t.key == a.key).unwrap().state,
         "doing"
