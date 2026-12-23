@@ -1,0 +1,3682 @@
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
+
+use cadet_app::{TaskChanges, check_title, render_field_value};
+use cadet_core::{
+    Dependency, FieldDef, FieldType, FieldValue, Revision, Task, TaskUid, canonical_due_date,
+};
+use cadet_registry::BackendKind;
+use gpui::{
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use gpui_component::input::{
+    Input, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
+};
+use gpui_component::switch::Switch;
+use gpui_component::text::TextView;
+use gpui_component::tooltip::Tooltip;
+use gpui_component::{h_flex, v_flex};
+use gpui_shortcutkit::GpuiShortcutRegistry;
+
+use crate::service::{TaskDetailData, TaskRef, TaskRow, project_display_name};
+use crate::theme::CadetPalette;
+use crate::views::glyphs::{
+    StatusCategory, backend_pill, format_due_label, kbd_hint, priority_icon, priority_label,
+    project_monogram, state_status_category, status_glyph, svg_icon,
+};
+use crate::views::triage::{CloseSlot, OwnedDialogSpec, TriageContext, open_owned_dialog};
+use crate::window::CadetWindow;
+
+#[derive(Debug, Clone)]
+pub struct ExternalConflict {
+    pub latest_detail: Option<TaskDetailData>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PendingDetailSave {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub exit_body_edit: bool,
+    pub input_texts: BTreeMap<String, String>,
+    pub list_commits: BTreeMap<String, (Vec<String>, Option<String>, bool)>,
+    pub bool_values: BTreeMap<String, Option<bool>>,
+    pub enum_values: BTreeMap<String, Option<String>>,
+}
+
+impl PendingDetailSave {
+    pub fn has_changes(&self) -> bool {
+        self.title.is_some()
+            || self.body.is_some()
+            || !self.input_texts.is_empty()
+            || !self.list_commits.is_empty()
+            || !self.bool_values.is_empty()
+            || !self.enum_values.is_empty()
+    }
+
+    pub fn merge(&mut self, next: Self) {
+        if next.title.is_some() {
+            self.title = next.title;
+        }
+        if next.body.is_some() {
+            self.body = next.body;
+        }
+        self.exit_body_edit |= next.exit_body_edit;
+        self.input_texts.extend(next.input_texts);
+        for (name, (items, input_opt, cleared)) in next.list_commits {
+            let merged_input = match self.list_commits.get(&name) {
+                Some((_, prev_input, _)) => input_opt.or_else(|| prev_input.clone()),
+                None => input_opt,
+            };
+            self.list_commits
+                .insert(name, (items, merged_input, cleared));
+        }
+        self.bool_values.extend(next.bool_values);
+        self.enum_values.extend(next.enum_values);
+    }
+}
+
+pub enum CustomFieldEditor {
+    Input {
+        def: FieldDef,
+        input: Entity<InputState>,
+        dirty: bool,
+        error: Option<String>,
+    },
+    Text {
+        def: FieldDef,
+        textarea: Entity<TextareaState>,
+        dirty: bool,
+        error: Option<String>,
+    },
+    Bool {
+        def: FieldDef,
+        value: Option<bool>,
+        dirty: bool,
+        error: Option<String>,
+    },
+    Enum {
+        def: FieldDef,
+        options: Vec<String>,
+        value: Option<String>,
+        dirty: bool,
+        error: Option<String>,
+    },
+    List {
+        def: FieldDef,
+        items: Vec<String>,
+        input: Entity<InputState>,
+        items_dirty: bool,
+        input_dirty: bool,
+        cleared: bool,
+        error: Option<String>,
+    },
+}
+
+impl CustomFieldEditor {
+    pub fn def(&self) -> &FieldDef {
+        match self {
+            CustomFieldEditor::Input { def, .. }
+            | CustomFieldEditor::Text { def, .. }
+            | CustomFieldEditor::Bool { def, .. }
+            | CustomFieldEditor::Enum { def, .. }
+            | CustomFieldEditor::List { def, .. } => def,
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        match self {
+            CustomFieldEditor::Input { dirty, .. }
+            | CustomFieldEditor::Text { dirty, .. }
+            | CustomFieldEditor::Bool { dirty, .. }
+            | CustomFieldEditor::Enum { dirty, .. } => *dirty,
+            CustomFieldEditor::List {
+                items_dirty,
+                input_dirty,
+                cleared,
+                ..
+            } => *items_dirty || *input_dirty || *cleared,
+        }
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            CustomFieldEditor::Input { error, .. }
+            | CustomFieldEditor::Text { error, .. }
+            | CustomFieldEditor::Bool { error, .. }
+            | CustomFieldEditor::Enum { error, .. }
+            | CustomFieldEditor::List { error, .. } => error.as_deref(),
+        }
+    }
+
+    fn set_error(&mut self, err: Option<String>) {
+        match self {
+            CustomFieldEditor::Input { error, .. }
+            | CustomFieldEditor::Text { error, .. }
+            | CustomFieldEditor::Bool { error, .. }
+            | CustomFieldEditor::Enum { error, .. }
+            | CustomFieldEditor::List { error, .. } => *error = err,
+        }
+    }
+
+    fn has_focused_input(&self, window: &Window, cx: &App) -> bool {
+        match self {
+            CustomFieldEditor::Input { input, .. } | CustomFieldEditor::List { input, .. } => {
+                input.read(cx).focus_handle(cx).is_focused(window)
+            }
+            CustomFieldEditor::Text { textarea, .. } => {
+                textarea.read(cx).focus_handle(cx).is_focused(window)
+            }
+            CustomFieldEditor::Bool { .. } | CustomFieldEditor::Enum { .. } => false,
+        }
+    }
+
+    pub fn reset_from_value(
+        &mut self,
+        value: Option<&FieldValue>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match self {
+            CustomFieldEditor::Input {
+                def,
+                input,
+                dirty,
+                error,
+            } => {
+                let text = format_field_edit_value(def, value);
+                input.update(cx, |state, cx| state.set_value(text, window, cx));
+                *dirty = false;
+                *error = None;
+            }
+            CustomFieldEditor::Text {
+                def,
+                textarea,
+                dirty,
+                error,
+            } => {
+                let text = format_field_edit_value(def, value);
+                textarea.update(cx, |state, cx| state.set_value(text, window, cx));
+                *dirty = false;
+                *error = None;
+            }
+            CustomFieldEditor::Bool {
+                value: cur,
+                dirty,
+                error,
+                ..
+            } => {
+                *cur = match value {
+                    Some(FieldValue::Bool(b)) => Some(*b),
+                    _ => None,
+                };
+                *dirty = false;
+                *error = None;
+            }
+            CustomFieldEditor::Enum {
+                value: cur,
+                dirty,
+                error,
+                ..
+            } => {
+                *cur = match value {
+                    Some(FieldValue::Str(s)) => Some(s.clone()),
+                    _ => None,
+                };
+                *dirty = false;
+                *error = None;
+            }
+            CustomFieldEditor::List {
+                items,
+                input,
+                items_dirty,
+                input_dirty,
+                cleared,
+                error,
+                ..
+            } => {
+                *items = match value {
+                    Some(FieldValue::List(list)) => list.clone(),
+                    _ => Vec::new(),
+                };
+                input.update(cx, |state, cx| state.set_value("", window, cx));
+                *items_dirty = false;
+                *input_dirty = false;
+                *cleared = false;
+                *error = None;
+            }
+        }
+    }
+
+    pub fn mark_cleared(&mut self, on_disk: bool, window: &mut Window, cx: &mut App) {
+        match self {
+            CustomFieldEditor::Input {
+                input,
+                dirty,
+                error,
+                ..
+            } => {
+                input.update(cx, |state, cx| state.set_value("", window, cx));
+                *dirty = on_disk;
+                *error = None;
+            }
+            CustomFieldEditor::Text {
+                textarea,
+                dirty,
+                error,
+                ..
+            } => {
+                textarea.update(cx, |state, cx| state.set_value("", window, cx));
+                *dirty = on_disk;
+                *error = None;
+            }
+            CustomFieldEditor::Bool {
+                value,
+                dirty,
+                error,
+                ..
+            } => {
+                *value = None;
+                *dirty = on_disk;
+                *error = None;
+            }
+            CustomFieldEditor::Enum {
+                value,
+                dirty,
+                error,
+                ..
+            } => {
+                *value = None;
+                *dirty = on_disk;
+                *error = None;
+            }
+            CustomFieldEditor::List {
+                items,
+                input,
+                items_dirty,
+                input_dirty,
+                cleared,
+                error,
+                ..
+            } => {
+                items.clear();
+                input.update(cx, |state, cx| state.set_value("", window, cx));
+                *items_dirty = false;
+                *input_dirty = false;
+                *cleared = on_disk;
+                *error = None;
+            }
+        }
+    }
+}
+
+pub struct DetailEditorState {
+    pub detail: TaskDetailData,
+    pub base_revision: Revision,
+    pub title_input: Entity<InputState>,
+    pub title_dirty: bool,
+    pub title_error: Option<String>,
+    pub body_textarea: Entity<TextareaState>,
+    pub body_dirty: bool,
+    pub body_editing: bool,
+    pub custom_fields: BTreeMap<String, CustomFieldEditor>,
+    pub conflict: Option<ExternalConflict>,
+    pub keep_mine_after_load: bool,
+    pub _core_subscriptions: Vec<Subscription>,
+    pub _field_subscriptions: Vec<Subscription>,
+}
+
+fn build_custom_field_editors(
+    defs: &[FieldDef],
+    values: &BTreeMap<String, FieldValue>,
+    window: &mut Window,
+    cx: &mut Context<CadetWindow>,
+) -> (BTreeMap<String, CustomFieldEditor>, Vec<Subscription>) {
+    let mut custom_fields = BTreeMap::new();
+    let mut subscriptions = Vec::new();
+    for def in defs {
+        let existing = values.get(&def.name);
+        let field_name = def.name.clone();
+        let editor = match &def.ty {
+            FieldType::Str
+            | FieldType::Int
+            | FieldType::Float
+            | FieldType::Date
+            | FieldType::DateTime => {
+                let initial = format_field_edit_value(def, existing);
+                let placeholder = field_placeholder(&def.ty);
+                let input = cx.new(|cx| {
+                    let mut state = InputState::new(window, cx).placeholder(placeholder);
+                    state.set_value(initial, window, cx);
+                    state
+                });
+                let name_for_sub = field_name.clone();
+                subscriptions.push(cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this, state, event: &InputEvent, window, cx| match event {
+                        InputEvent::Focus => {
+                            let window_id = window.window_handle().window_id();
+                            this.shortcuts().interrupt_pending_chords(window_id, cx);
+                        }
+                        InputEvent::Change => {
+                            let raw = state.read(cx).value().to_string();
+                            if let Some(editor) = this.detail_editor_mut() {
+                                let existing = editor.detail.task.fields.get(&name_for_sub);
+                                if let Some(CustomFieldEditor::Input {
+                                    def, dirty, error, ..
+                                }) = editor.custom_fields.get_mut(&name_for_sub)
+                                {
+                                    let base = format_field_edit_value(def, existing);
+                                    *dirty = raw != base;
+                                    *error = if *dirty {
+                                        parse_field_input(def, &raw).err()
+                                    } else {
+                                        None
+                                    };
+                                }
+                            }
+                            cx.notify();
+                        }
+                        InputEvent::PressEnter { .. } => {
+                            this.commit_detail_custom_field(&name_for_sub, window, cx);
+                        }
+                        InputEvent::Blur => {}
+                    },
+                ));
+                CustomFieldEditor::Input {
+                    def: def.clone(),
+                    input,
+                    dirty: false,
+                    error: None,
+                }
+            }
+            FieldType::Text => {
+                let initial = format_field_edit_value(def, existing);
+                let textarea = cx.new(|cx| {
+                    let mut state = TextareaState::new(window, cx).placeholder("Enter text…");
+                    state.set_value(initial, window, cx);
+                    state
+                });
+                let name_for_sub = field_name.clone();
+                subscriptions.push(cx.subscribe_in(
+                    &textarea,
+                    window,
+                    move |this, state, event: &InputEvent, window, cx| match event {
+                        InputEvent::Focus => {
+                            let window_id = window.window_handle().window_id();
+                            this.shortcuts().interrupt_pending_chords(window_id, cx);
+                        }
+                        InputEvent::Change => {
+                            let raw = state.read(cx).value().to_string();
+                            if let Some(editor) = this.detail_editor_mut() {
+                                let existing = editor.detail.task.fields.get(&name_for_sub);
+                                if let Some(CustomFieldEditor::Text {
+                                    def, dirty, error, ..
+                                }) = editor.custom_fields.get_mut(&name_for_sub)
+                                {
+                                    let base = format_field_edit_value(def, existing);
+                                    *dirty = raw != base;
+                                    *error = if *dirty {
+                                        parse_field_input(def, &raw).err()
+                                    } else {
+                                        None
+                                    };
+                                }
+                            }
+                            cx.notify();
+                        }
+                        InputEvent::PressEnter {
+                            secondary: true, ..
+                        } => {
+                            this.commit_detail_custom_field(&name_for_sub, window, cx);
+                        }
+                        InputEvent::PressEnter { .. } | InputEvent::Blur => {}
+                    },
+                ));
+                CustomFieldEditor::Text {
+                    def: def.clone(),
+                    textarea,
+                    dirty: false,
+                    error: None,
+                }
+            }
+            FieldType::Bool => CustomFieldEditor::Bool {
+                def: def.clone(),
+                value: match existing {
+                    Some(FieldValue::Bool(b)) => Some(*b),
+                    _ => None,
+                },
+                dirty: false,
+                error: None,
+            },
+            FieldType::Enum(options) => CustomFieldEditor::Enum {
+                def: def.clone(),
+                options: options.clone(),
+                value: match existing {
+                    Some(FieldValue::Str(s)) => Some(s.clone()),
+                    _ => None,
+                },
+                dirty: false,
+                error: None,
+            },
+            FieldType::ListStr => {
+                let items = match existing {
+                    Some(FieldValue::List(list)) => list.clone(),
+                    _ => Vec::new(),
+                };
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx).placeholder("Add item(s), comma-separated")
+                });
+                let name_for_sub = field_name.clone();
+                subscriptions.push(cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this, state, event: &InputEvent, window, cx| match event {
+                        InputEvent::Focus => {
+                            let window_id = window.window_handle().window_id();
+                            this.shortcuts().interrupt_pending_chords(window_id, cx);
+                        }
+                        InputEvent::Change => {
+                            let raw = state.read(cx).value().to_string();
+                            if let Some(editor) = this.detail_editor_mut()
+                                && let Some(CustomFieldEditor::List {
+                                    input_dirty, error, ..
+                                }) = editor.custom_fields.get_mut(&name_for_sub)
+                            {
+                                *input_dirty = !raw.trim().is_empty();
+                                *error = None;
+                            }
+                            cx.notify();
+                        }
+                        InputEvent::PressEnter { .. } => {
+                            this.commit_detail_list_field_input(&name_for_sub, window, cx);
+                        }
+                        InputEvent::Blur => {}
+                    },
+                ));
+                CustomFieldEditor::List {
+                    def: def.clone(),
+                    items,
+                    input,
+                    items_dirty: false,
+                    input_dirty: false,
+                    cleared: false,
+                    error: None,
+                }
+            }
+        };
+        custom_fields.insert(field_name, editor);
+    }
+    (custom_fields, subscriptions)
+}
+
+impl DetailEditorState {
+    pub fn new(detail: TaskDetailData, window: &mut Window, cx: &mut Context<CadetWindow>) -> Self {
+        let base_revision = detail.revision.clone();
+        let initial_title = detail.task.title.clone();
+        let initial_body = detail.task.body.clone();
+
+        let title_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("Task title");
+            state.set_value(initial_title, window, cx);
+            state
+        });
+        let body_textarea = cx.new(|cx| {
+            let mut state =
+                TextareaState::new(window, cx).placeholder("Write Markdown description…");
+            state.set_value(initial_body, window, cx);
+            state
+        });
+
+        let mut core_subscriptions = Vec::new();
+        core_subscriptions.push(cx.subscribe_in(
+            &title_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    let window_id = window.window_handle().window_id();
+                    this.shortcuts().interrupt_pending_chords(window_id, cx);
+                }
+                InputEvent::Change => {
+                    let val = state.read(cx).value().to_string();
+                    if let Some(editor) = this.detail_editor_mut() {
+                        editor.title_dirty = val != editor.detail.task.title;
+                        editor.title_error = if editor.title_dirty {
+                            check_title(&val).err()
+                        } else {
+                            None
+                        };
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.commit_detail_title(window, cx);
+                }
+                InputEvent::Blur => {}
+            },
+        ));
+        core_subscriptions.push(cx.subscribe_in(
+            &body_textarea,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    let window_id = window.window_handle().window_id();
+                    this.shortcuts().interrupt_pending_chords(window_id, cx);
+                }
+                InputEvent::Change => {
+                    let val = state.read(cx).value().to_string();
+                    if let Some(editor) = this.detail_editor_mut() {
+                        editor.body_dirty = val != editor.detail.task.body;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {
+                    this.commit_detail_body(true, window, cx);
+                }
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {}
+            },
+        ));
+
+        let (custom_fields, field_subscriptions) =
+            build_custom_field_editors(&detail.config.fields, &detail.task.fields, window, cx);
+
+        Self {
+            detail,
+            base_revision,
+            title_input,
+            title_dirty: false,
+            title_error: None,
+            body_textarea,
+            body_dirty: false,
+            body_editing: false,
+            custom_fields,
+            conflict: None,
+            keep_mine_after_load: false,
+            _core_subscriptions: core_subscriptions,
+            _field_subscriptions: field_subscriptions,
+        }
+    }
+
+    pub fn matches(&self, project_id: &str, uid: &str) -> bool {
+        self.detail.project.id == project_id && self.detail.task.uid.as_str() == uid
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.title_dirty
+            || self.body_dirty
+            || self.custom_fields.values().any(CustomFieldEditor::is_dirty)
+    }
+
+    pub fn has_focused_input(&self, window: &Window, cx: &App) -> bool {
+        self.title_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || self
+                .body_textarea
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .custom_fields
+                .values()
+                .any(|editor| editor.has_focused_input(window, cx))
+    }
+
+    pub fn body_editing(&self) -> bool {
+        self.body_editing
+    }
+
+    pub fn enter_body_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+        registry: &Entity<GpuiShortcutRegistry>,
+    ) {
+        self.body_editing = true;
+        let window_id = window.window_handle().window_id();
+        registry.update(cx, |reg, _| reg.interrupt(window_id));
+        self.body_textarea
+            .update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    pub fn exit_body_edit(&mut self) {
+        self.body_editing = false;
+    }
+
+    pub fn discard_title(&mut self, window: &mut Window, cx: &mut App) {
+        let title = self.detail.task.title.clone();
+        self.title_input
+            .update(cx, |state, cx| state.set_value(title, window, cx));
+        self.title_dirty = false;
+        self.title_error = None;
+    }
+
+    pub fn discard_body(&mut self, window: &mut Window, cx: &mut App) {
+        let body = self.detail.task.body.clone();
+        self.body_textarea
+            .update(cx, |state, cx| state.set_value(body, window, cx));
+        self.body_dirty = false;
+        self.body_editing = false;
+    }
+
+    pub fn apply_reload(
+        &mut self,
+        detail: TaskDetailData,
+        window: &mut Window,
+        cx: &mut Context<CadetWindow>,
+    ) {
+        let schema_changed = detail.config.fields != self.detail.config.fields;
+        self.base_revision = detail.revision.clone();
+        self.detail = detail;
+        self.conflict = None;
+        self.keep_mine_after_load = false;
+        self.discard_title(window, cx);
+        let body = self.detail.task.body.clone();
+        self.body_textarea
+            .update(cx, |state, cx| state.set_value(body, window, cx));
+        self.body_dirty = false;
+        if schema_changed {
+            let (fields, subs) = build_custom_field_editors(
+                &self.detail.config.fields,
+                &self.detail.task.fields,
+                window,
+                cx,
+            );
+            self.custom_fields = fields;
+            self._field_subscriptions = subs;
+        } else {
+            for (name, editor) in &mut self.custom_fields {
+                editor.reset_from_value(self.detail.task.fields.get(name), window, cx);
+            }
+        }
+    }
+
+    pub fn apply_background_detail(
+        &mut self,
+        detail: TaskDetailData,
+        window: &mut Window,
+        cx: &mut Context<CadetWindow>,
+    ) {
+        if !self.is_dirty() {
+            let was_editing = self.body_editing;
+            self.apply_reload(detail, window, cx);
+            self.body_editing = was_editing;
+            return;
+        }
+        self.detail.can_undo = detail.can_undo;
+        self.detail.file_path = detail.file_path.clone();
+        if detail.revision != self.base_revision {
+            self.conflict = Some(ExternalConflict {
+                latest_detail: Some(detail),
+            });
+        } else if let Some(conflict) = self.conflict.as_mut() {
+            conflict.latest_detail = Some(detail);
+        }
+    }
+
+    pub fn apply_saved_detail(
+        &mut self,
+        detail: TaskDetailData,
+        saved: &PendingDetailSave,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.base_revision = detail.revision.clone();
+        self.detail = detail;
+        self.conflict = None;
+        self.keep_mine_after_load = false;
+        if let Some(ref sent_title) = saved.title {
+            let cur = self.title_input.read(cx).value().to_string();
+            if cur == *sent_title {
+                if cur != self.detail.task.title {
+                    let title = self.detail.task.title.clone();
+                    self.title_input
+                        .update(cx, |state, cx| state.set_value(title, window, cx));
+                }
+                self.title_dirty = false;
+                self.title_error = None;
+            } else {
+                self.title_dirty = cur != self.detail.task.title;
+                self.title_error = if self.title_dirty {
+                    check_title(&cur).err()
+                } else {
+                    None
+                };
+            }
+        }
+        if let Some(ref sent_body) = saved.body {
+            let cur = self.body_textarea.read(cx).value().to_string();
+            if cur == *sent_body {
+                if cur != self.detail.task.body {
+                    let body = self.detail.task.body.clone();
+                    self.body_textarea
+                        .update(cx, |state, cx| state.set_value(body, window, cx));
+                }
+                self.body_dirty = false;
+                if saved.exit_body_edit {
+                    self.body_editing = false;
+                }
+            } else {
+                self.body_dirty = cur != self.detail.task.body;
+            }
+        }
+        for (field_name, sent_raw) in &saved.input_texts {
+            let disk_val = self.detail.task.fields.get(field_name);
+            match self.custom_fields.get_mut(field_name) {
+                Some(CustomFieldEditor::Input {
+                    def,
+                    input,
+                    dirty,
+                    error,
+                }) => {
+                    let cur = input.read(cx).value().to_string();
+                    if cur == *sent_raw {
+                        let text = format_field_edit_value(def, disk_val);
+                        input.update(cx, |state, cx| state.set_value(text, window, cx));
+                        *dirty = false;
+                        *error = None;
+                    } else {
+                        let base = format_field_edit_value(def, disk_val);
+                        *dirty = cur != base;
+                        *error = if *dirty {
+                            parse_field_input(def, &cur).err()
+                        } else {
+                            None
+                        };
+                    }
+                }
+                Some(CustomFieldEditor::Text {
+                    def,
+                    textarea,
+                    dirty,
+                    error,
+                }) => {
+                    let cur = textarea.read(cx).value().to_string();
+                    if cur == *sent_raw {
+                        let text = format_field_edit_value(def, disk_val);
+                        textarea.update(cx, |state, cx| state.set_value(text, window, cx));
+                        *dirty = false;
+                        *error = None;
+                    } else {
+                        let base = format_field_edit_value(def, disk_val);
+                        *dirty = cur != base;
+                        *error = if *dirty {
+                            parse_field_input(def, &cur).err()
+                        } else {
+                            None
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (field_name, sent_bool) in &saved.bool_values {
+            let disk_val = self.detail.task.fields.get(field_name);
+            if let Some(CustomFieldEditor::Bool {
+                value,
+                dirty,
+                error,
+                ..
+            }) = self.custom_fields.get_mut(field_name)
+            {
+                let disk_bool = match disk_val {
+                    Some(FieldValue::Bool(b)) => Some(*b),
+                    _ => None,
+                };
+                if value == sent_bool {
+                    *value = disk_bool;
+                    *dirty = false;
+                    *error = None;
+                } else {
+                    *dirty = *value != disk_bool;
+                    *error = None;
+                }
+            }
+        }
+        for (field_name, sent_enum) in &saved.enum_values {
+            let disk_val = self.detail.task.fields.get(field_name);
+            if let Some(CustomFieldEditor::Enum {
+                value,
+                dirty,
+                error,
+                ..
+            }) = self.custom_fields.get_mut(field_name)
+            {
+                let disk_enum = match disk_val {
+                    Some(FieldValue::Str(s)) => Some(s.clone()),
+                    _ => None,
+                };
+                if value == sent_enum {
+                    *value = disk_enum;
+                    *dirty = false;
+                    *error = None;
+                } else {
+                    *dirty = *value != disk_enum;
+                    *error = None;
+                }
+            }
+        }
+        for (field_name, (sent_items, sent_input, sent_cleared)) in &saved.list_commits {
+            let disk_val = self.detail.task.fields.get(field_name);
+            if let Some(CustomFieldEditor::List {
+                items,
+                input,
+                items_dirty,
+                input_dirty,
+                cleared,
+                error,
+                ..
+            }) = self.custom_fields.get_mut(field_name)
+            {
+                let disk_items = match disk_val {
+                    Some(FieldValue::List(list)) => list.clone(),
+                    _ => Vec::new(),
+                };
+                if items == sent_items && cleared == sent_cleared {
+                    *items = disk_items;
+                    *items_dirty = false;
+                    *cleared = false;
+                } else {
+                    *items_dirty = *items != disk_items || (*cleared && !disk_items.is_empty());
+                }
+                if let Some(sent_in) = sent_input {
+                    let cur_in = input.read(cx).value().to_string();
+                    if cur_in == *sent_in {
+                        input.update(cx, |state, cx| state.set_value("", window, cx));
+                        *input_dirty = false;
+                    } else {
+                        *input_dirty = !cur_in.trim().is_empty();
+                    }
+                }
+                *error = None;
+            }
+        }
+    }
+
+    pub fn rollback_failed_save(
+        &mut self,
+        failed: &PendingDetailSave,
+        err: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for (field_name, sent_raw) in &failed.input_texts {
+            let disk_val = self.detail.task.fields.get(field_name);
+            if let Some(editor) = self.custom_fields.get_mut(field_name) {
+                let should_reset = sent_raw.is_empty()
+                    && match editor {
+                        CustomFieldEditor::Input { input, .. } => input.read(cx).value().is_empty(),
+                        CustomFieldEditor::Text { textarea, .. } => {
+                            textarea.read(cx).value().is_empty()
+                        }
+                        _ => false,
+                    };
+                if should_reset {
+                    editor.reset_from_value(disk_val, window, cx);
+                }
+                editor.set_error(Some(err.to_string()));
+            }
+        }
+        for (field_name, sent_bool) in &failed.bool_values {
+            let disk_val = self.detail.task.fields.get(field_name);
+            if let Some(editor) = self.custom_fields.get_mut(field_name)
+                && matches!(editor, CustomFieldEditor::Bool { value, .. } if value == sent_bool)
+            {
+                editor.reset_from_value(disk_val, window, cx);
+                editor.set_error(Some(err.to_string()));
+            }
+        }
+        for (field_name, sent_enum) in &failed.enum_values {
+            let disk_val = self.detail.task.fields.get(field_name);
+            if let Some(editor) = self.custom_fields.get_mut(field_name)
+                && matches!(editor, CustomFieldEditor::Enum { value, .. } if value == sent_enum)
+            {
+                editor.reset_from_value(disk_val, window, cx);
+                editor.set_error(Some(err.to_string()));
+            }
+        }
+        for (field_name, (sent_items, sent_input, sent_cleared)) in &failed.list_commits {
+            let disk_val = self.detail.task.fields.get(field_name);
+            if let Some(CustomFieldEditor::List {
+                items,
+                input,
+                items_dirty,
+                input_dirty,
+                cleared,
+                error,
+                ..
+            }) = self.custom_fields.get_mut(field_name)
+                && items == sent_items
+                && cleared == sent_cleared
+            {
+                *items = match disk_val {
+                    Some(FieldValue::List(list)) => list.clone(),
+                    _ => Vec::new(),
+                };
+                *items_dirty = false;
+                *cleared = false;
+                if let Some(sent_in) = sent_input {
+                    let cur_in = input.read(cx).value().to_string();
+                    if cur_in == *sent_in {
+                        input.update(cx, |state, cx| state.set_value("", window, cx));
+                        *input_dirty = false;
+                    }
+                }
+                *error = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn apply_external_mutation_detail(
+        &mut self,
+        detail: TaskDetailData,
+        expected_base: Option<&Revision>,
+        window: &mut Window,
+        cx: &mut Context<CadetWindow>,
+    ) {
+        if !self.is_dirty() {
+            let was_editing = self.body_editing;
+            self.apply_reload(detail, window, cx);
+            self.body_editing = was_editing;
+            return;
+        }
+        let base_matches = expected_base.is_some_and(|rev| rev == &self.base_revision);
+        if self.conflict.is_none() && base_matches {
+            self.detail.dependencies = detail.dependencies;
+            self.detail.task.depends_on = detail.task.depends_on;
+            self.detail.task.state = detail.task.state;
+            self.detail.task.priority = detail.task.priority;
+            self.detail.task.due = detail.task.due;
+            self.detail.task.tags = detail.task.tags;
+            self.detail.task.updated = detail.task.updated;
+            self.detail.can_undo = detail.can_undo;
+            self.base_revision = detail.revision;
+        } else {
+            self.conflict = Some(ExternalConflict {
+                latest_detail: Some(detail),
+            });
+        }
+    }
+
+    pub fn collect_dirty_changes(
+        &mut self,
+        cx: &App,
+    ) -> Result<(TaskChanges, PendingDetailSave), String> {
+        let mut changes = TaskChanges::default();
+        let mut pending = PendingDetailSave::default();
+
+        if self.title_dirty {
+            let raw = self.title_input.read(cx).value().to_string();
+            if let Err(err) = check_title(&raw) {
+                self.title_error = Some(err.clone());
+                return Err(err);
+            }
+            self.title_error = None;
+            changes.title = Some(raw.clone());
+            pending.title = Some(raw);
+        }
+
+        if self.body_dirty {
+            let raw = self.body_textarea.read(cx).value().to_string();
+            changes.body = Some(raw.clone());
+            pending.body = Some(raw);
+            pending.exit_body_edit = true;
+        }
+
+        let field_names: Vec<String> = self
+            .custom_fields
+            .iter()
+            .filter(|(_, editor)| editor.is_dirty())
+            .map(|(name, _)| name.clone())
+            .collect();
+
+        for name in field_names {
+            match self.custom_fields.get(&name) {
+                Some(CustomFieldEditor::Input { def, input, .. }) => {
+                    let raw = input.read(cx).value().to_string();
+                    match parse_field_input(def, &raw) {
+                        Ok(value) => {
+                            if let Some(editor) = self.custom_fields.get_mut(&name) {
+                                editor.set_error(None);
+                            }
+                            changes.fields.insert(name.clone(), value);
+                            pending.input_texts.insert(name, raw);
+                        }
+                        Err(err) => {
+                            if let Some(editor) = self.custom_fields.get_mut(&name) {
+                                editor.set_error(Some(err.clone()));
+                            }
+                            return Err(format!("{name}: {err}"));
+                        }
+                    }
+                }
+                Some(CustomFieldEditor::Text { def, textarea, .. }) => {
+                    let raw = textarea.read(cx).value().to_string();
+                    match parse_field_input(def, &raw) {
+                        Ok(value) => {
+                            if let Some(editor) = self.custom_fields.get_mut(&name) {
+                                editor.set_error(None);
+                            }
+                            changes.fields.insert(name.clone(), value);
+                            pending.input_texts.insert(name, raw);
+                        }
+                        Err(err) => {
+                            if let Some(editor) = self.custom_fields.get_mut(&name) {
+                                editor.set_error(Some(err.clone()));
+                            }
+                            return Err(format!("{name}: {err}"));
+                        }
+                    }
+                }
+                Some(CustomFieldEditor::Bool { def, value, .. }) => {
+                    let parsed = match value {
+                        Some(b) => Ok(Some(FieldValue::Bool(*b))),
+                        None if def.required => Err("Required field.".to_string()),
+                        None => Ok(None),
+                    };
+                    match parsed {
+                        Ok(val) => {
+                            let sent = *value;
+                            if let Some(editor) = self.custom_fields.get_mut(&name) {
+                                editor.set_error(None);
+                            }
+                            changes.fields.insert(name.clone(), val);
+                            pending.bool_values.insert(name, sent);
+                        }
+                        Err(err) => {
+                            if let Some(editor) = self.custom_fields.get_mut(&name) {
+                                editor.set_error(Some(err.clone()));
+                            }
+                            return Err(format!("{name}: {err}"));
+                        }
+                    }
+                }
+                Some(CustomFieldEditor::Enum { def, value, .. }) => {
+                    let parsed = match value {
+                        Some(s) => Ok(Some(FieldValue::Str(s.clone()))),
+                        None if def.required => Err("Required field.".to_string()),
+                        None => Ok(None),
+                    };
+                    match parsed {
+                        Ok(val) => {
+                            let sent = value.clone();
+                            if let Some(editor) = self.custom_fields.get_mut(&name) {
+                                editor.set_error(None);
+                            }
+                            changes.fields.insert(name.clone(), val);
+                            pending.enum_values.insert(name, sent);
+                        }
+                        Err(err) => {
+                            if let Some(editor) = self.custom_fields.get_mut(&name) {
+                                editor.set_error(Some(err.clone()));
+                            }
+                            return Err(format!("{name}: {err}"));
+                        }
+                    }
+                }
+                Some(CustomFieldEditor::List {
+                    def,
+                    items,
+                    input,
+                    cleared,
+                    ..
+                }) => {
+                    let raw = input.read(cx).value().to_string();
+                    if *cleared && items.is_empty() && raw.trim().is_empty() {
+                        if def.required {
+                            let err = "Required field.".to_string();
+                            if let Some(editor) = self.custom_fields.get_mut(&name) {
+                                editor.set_error(Some(err.clone()));
+                            }
+                            return Err(format!("{name}: {err}"));
+                        }
+                        if let Some(editor) = self.custom_fields.get_mut(&name) {
+                            editor.set_error(None);
+                        }
+                        changes.fields.insert(name.clone(), None);
+                        pending
+                            .list_commits
+                            .insert(name, (Vec::new(), Some(raw), true));
+                    } else {
+                        let items_clone = items.clone();
+                        let merged = merge_list_items(&items_clone, &raw);
+                        let sent_in = if raw.trim().is_empty() {
+                            None
+                        } else {
+                            Some(raw)
+                        };
+                        if let Some(editor) = self.custom_fields.get_mut(&name) {
+                            editor.set_error(None);
+                        }
+                        changes
+                            .fields
+                            .insert(name.clone(), Some(FieldValue::List(merged)));
+                        pending
+                            .list_commits
+                            .insert(name, (items_clone, sent_in, false));
+                    }
+                }
+                None => {}
+            }
+        }
+
+        Ok((changes, pending))
+    }
+
+    pub fn build_single_field_change(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Option<(TaskChanges, PendingDetailSave)>, String> {
+        let (parsed, raw_opt) = match self.custom_fields.get(name) {
+            Some(CustomFieldEditor::Input { def, input, .. }) => {
+                let raw = input.read(cx).value().to_string();
+                (parse_field_input(def, &raw), Some(raw))
+            }
+            Some(CustomFieldEditor::Text { def, textarea, .. }) => {
+                let raw = textarea.read(cx).value().to_string();
+                (parse_field_input(def, &raw), Some(raw))
+            }
+            _ => return Err(format!("field `{name}` is not text-editable")),
+        };
+
+        match parsed {
+            Ok(val) => {
+                if val.as_ref() == self.detail.task.fields.get(name) {
+                    if let Some(editor) = self.custom_fields.get_mut(name) {
+                        editor.reset_from_value(self.detail.task.fields.get(name), window, cx);
+                    }
+                    return Ok(None);
+                }
+                if let Some(editor) = self.custom_fields.get_mut(name) {
+                    editor.set_error(None);
+                }
+                let mut changes = TaskChanges::default();
+                changes.fields.insert(name.to_string(), val);
+                let mut pending = PendingDetailSave::default();
+                if let Some(raw) = raw_opt {
+                    pending.input_texts.insert(name.to_string(), raw);
+                }
+                Ok(Some((changes, pending)))
+            }
+            Err(err) => {
+                if let Some(editor) = self.custom_fields.get_mut(name) {
+                    editor.set_error(Some(err.clone()));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn body_preview_text(&self, cx: &App) -> String {
+        if self.body_dirty {
+            self.body_textarea.read(cx).value().to_string()
+        } else {
+            self.detail.task.body.clone()
+        }
+    }
+
+    pub fn set_field_error(&mut self, name: &str, err: Option<String>) {
+        if let Some(editor) = self.custom_fields.get_mut(name) {
+            editor.set_error(err);
+        }
+    }
+}
+
+pub fn format_field_edit_value(def: &FieldDef, value: Option<&FieldValue>) -> String {
+    match value {
+        None => String::new(),
+        Some(FieldValue::Str(s)) | Some(FieldValue::Date(s)) => s.clone(),
+        Some(v) => match def.ty {
+            FieldType::ListStr => String::new(),
+            _ => render_field_value(v),
+        },
+    }
+}
+
+pub fn field_placeholder(ty: &FieldType) -> &'static str {
+    match ty {
+        FieldType::Str => "Enter text",
+        FieldType::Text => "Enter text…",
+        FieldType::Int => "0",
+        FieldType::Float => "0.0",
+        FieldType::Date => "YYYY-MM-DD",
+        FieldType::DateTime => "2026-08-10T14:30:00Z",
+        FieldType::Bool => "",
+        FieldType::Enum(_) => "Choose…",
+        FieldType::ListStr => "Add item(s), comma-separated",
+    }
+}
+
+pub fn parse_field_input(def: &FieldDef, raw: &str) -> Result<Option<FieldValue>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return if def.required {
+            Err("Required field.".into())
+        } else {
+            Ok(None)
+        };
+    }
+    match &def.ty {
+        FieldType::Str => Ok(Some(FieldValue::Str(raw.to_string()))),
+        FieldType::Text => Ok(Some(FieldValue::Str(raw.to_string()))),
+        FieldType::Int => trimmed
+            .parse::<i64>()
+            .map(|n| Some(FieldValue::Int(n)))
+            .map_err(|_| "Enter a whole number.".into()),
+        FieldType::Float => trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|n| Some(FieldValue::Float(n)))
+            .ok_or_else(|| "Enter a finite number.".into()),
+        FieldType::Date => trimmed
+            .parse::<jiff::civil::Date>()
+            .map(|_| Some(FieldValue::Date(trimmed.to_string())))
+            .map_err(|_| "Use YYYY-MM-DD.".into()),
+        FieldType::DateTime => trimmed
+            .parse::<jiff::Timestamp>()
+            .map(|_| Some(FieldValue::Date(trimmed.to_string())))
+            .map_err(|_| "Use RFC 3339 timestamp, e.g. 2026-08-10T14:30:00Z.".into()),
+        FieldType::Bool => match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(Some(FieldValue::Bool(true))),
+            "false" | "0" | "no" => Ok(Some(FieldValue::Bool(false))),
+            _ => Err("Enter true or false.".into()),
+        },
+        FieldType::Enum(allowed) => {
+            if allowed.iter().any(|opt| opt == trimmed) {
+                Ok(Some(FieldValue::Str(trimmed.to_string())))
+            } else {
+                Err(format!("Choose one of: {}", allowed.join(", ")))
+            }
+        }
+        FieldType::ListStr => Ok(Some(FieldValue::List(parse_list_items(raw)))),
+    }
+}
+
+pub fn parse_list_items(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for piece in raw.split(',') {
+        let item = piece.trim();
+        if !item.is_empty() && !out.iter().any(|existing: &String| existing == item) {
+            out.push(item.to_string());
+        }
+    }
+    out
+}
+
+pub fn merge_list_items(existing: &[String], raw: &str) -> Vec<String> {
+    let mut out = existing.to_vec();
+    for item in parse_list_items(raw) {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn format_timestamp(ts: jiff::Timestamp) -> String {
+    let dt = ts.to_zoned(jiff::tz::TimeZone::system()).datetime();
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute()
+    )
+}
+
+pub fn detail_prerequisite_candidates(
+    detail: &TaskDetailData,
+    project_tasks: &[TaskRow],
+) -> Vec<TaskRow> {
+    let self_uid = detail.task.uid.as_str();
+    let existing: HashSet<String> = detail
+        .task
+        .depends_on
+        .iter()
+        .map(|raw| {
+            TaskUid::parse(raw)
+                .map(|u| u.as_str().to_string())
+                .unwrap_or_else(|| raw.clone())
+        })
+        .collect();
+    project_tasks
+        .iter()
+        .filter(|row| row.summary.uid != self_uid && !existing.contains(&row.summary.uid))
+        .cloned()
+        .collect()
+}
+
+fn is_navigable_prerequisite(dep: &Dependency, project_tasks: &[TaskRow]) -> Option<TaskRef> {
+    if dep.reason == Some("missing") {
+        return None;
+    }
+    let uid = TaskUid::parse(&dep.uid)?;
+    let row = project_tasks
+        .iter()
+        .find(|r| r.summary.uid == uid.as_str())?;
+    Some(TaskRef {
+        project_id: row.project_id.clone(),
+        uid: row.summary.uid.clone(),
+        key: row.summary.key.clone(),
+    })
+}
+
+pub struct DetailViewProps<'a> {
+    pub task_ref: &'a TaskRef,
+    pub editor: Option<&'a DetailEditorState>,
+    pub project_tasks: &'a [TaskRow],
+    pub sidebar_collapsed: bool,
+    pub today: jiff::civil::Date,
+    pub palette: &'a CadetPalette,
+    pub weak: WeakEntity<CadetWindow>,
+    pub cx: &'a App,
+}
+
+pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
+    let DetailViewProps {
+        task_ref,
+        editor,
+        project_tasks,
+        sidebar_collapsed,
+        today,
+        palette,
+        weak,
+        cx,
+    } = props;
+
+    let Some(editor) = editor else {
+        return render_loading_detail(task_ref, sidebar_collapsed, palette, weak);
+    };
+
+    let detail = &editor.detail;
+    let project_name = project_display_name(&detail.project, Some(&detail.config));
+    let can_undo = detail.can_undo;
+    let has_markdown_file =
+        detail.project.backend == BackendKind::Markdown && detail.file_path.is_some();
+
+    let breadcrumb = render_breadcrumb(
+        task_ref,
+        &detail.project.id,
+        &project_name,
+        detail.project.backend,
+        can_undo,
+        has_markdown_file,
+        sidebar_collapsed,
+        palette,
+        &weak,
+    );
+    let conflict_banner = editor
+        .conflict
+        .as_ref()
+        .map(|conflict| render_conflict_banner(conflict, palette, &weak));
+    let main_col = render_main_column(editor, palette, &weak, cx);
+    let right_sidebar = render_properties_sidebar(editor, project_tasks, today, palette, &weak);
+
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .bg(palette.canvas)
+        .child(breadcrumb)
+        .when_some(conflict_banner, |el, banner| el.child(banner))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .w_full()
+                .child(main_col)
+                .child(right_sidebar),
+        )
+        .into_any_element()
+}
+
+fn render_loading_detail(
+    task_ref: &TaskRef,
+    sidebar_collapsed: bool,
+    palette: &CadetPalette,
+    weak: WeakEntity<CadetWindow>,
+) -> AnyElement {
+    let mac_inset = if sidebar_collapsed && cfg!(target_os = "macos") {
+        74.
+    } else {
+        16.
+    };
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .bg(palette.canvas)
+        .child(
+            h_flex()
+                .h(px(44.))
+                .w_full()
+                .flex_shrink_0()
+                .pl(px(mac_inset))
+                .pr(px(16.))
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .gap(px(10.))
+                .items_center()
+                .child(back_button(palette, weak))
+                .child(project_monogram(
+                    &task_ref.project_id,
+                    &task_ref.key.prefix,
+                    palette.is_dark,
+                    16.,
+                ))
+                .child(
+                    div()
+                        .font_family(palette.mono_font)
+                        .text_size(px(12.))
+                        .text_color(palette.text_muted)
+                        .child(task_ref.key.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .p(px(32.))
+                .text_size(px(13.))
+                .text_color(palette.text_muted)
+                .child("Loading task…"),
+        )
+        .into_any_element()
+}
+
+fn back_button(palette: &CadetPalette, weak: WeakEntity<CadetWindow>) -> AnyElement {
+    h_flex()
+        .id("detail-back-btn")
+        .h(px(26.))
+        .px(px(8.))
+        .gap(px(5.))
+        .flex_shrink_0()
+        .items_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface_elevated)
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.surface_hover))
+        .on_click(move |_, window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.pop_detail(window, cx);
+            });
+        })
+        .child(svg_icon(
+            "icons/chevron-left.svg",
+            13.,
+            palette.text_secondary,
+        ))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(palette.text_secondary)
+                .child("Back"),
+        )
+        .child(kbd_hint("ESC", palette))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_breadcrumb(
+    task_ref: &TaskRef,
+    project_id: &str,
+    project_name: &str,
+    backend: BackendKind,
+    can_undo: bool,
+    has_markdown_file: bool,
+    sidebar_collapsed: bool,
+    palette: &CadetPalette,
+    weak: &WeakEntity<CadetWindow>,
+) -> AnyElement {
+    let mac_inset = if sidebar_collapsed && cfg!(target_os = "macos") {
+        74.
+    } else {
+        16.
+    };
+    let key_str = task_ref.key.to_string();
+    let key_for_copy = key_str.clone();
+    let weak_copy = weak.clone();
+    let weak_undo = weak.clone();
+    let undo_project_id = project_id.to_string();
+    let undo_tooltip: SharedString =
+        format!("Undo last change in project \"{project_name}\" (⌘Z)").into();
+    let weak_editor = weak.clone();
+    let editor_ref = task_ref.clone();
+    let weak_delete = weak.clone();
+    let delete_ref = task_ref.clone();
+
+    h_flex()
+        .h(px(44.))
+        .w_full()
+        .flex_shrink_0()
+        .pl(px(mac_inset))
+        .pr(px(16.))
+        .border_b_1()
+        .border_color(palette.border_subtle)
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .child(
+            h_flex()
+                .min_w_0()
+                .gap(px(8.))
+                .items_center()
+                .child(back_button(palette, weak.clone()))
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .child(project_monogram(
+                            project_id,
+                            &task_ref.key.prefix,
+                            palette.is_dark,
+                            14.,
+                        ))
+                        .child(
+                            div()
+                                .max_w(px(160.))
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(palette.text_secondary)
+                                .child(project_name.to_string()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id("detail-copy-key-btn")
+                        .h(px(24.))
+                        .px(px(7.))
+                        .gap(px(5.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .bg(palette.surface)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(key_for_copy.clone()));
+                            let msg = format!("Copied {key_for_copy}");
+                            let _ = weak_copy.update(cx, |this, cx| {
+                                this.show_notice(msg, false, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .font_family(palette.mono_font)
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(key_str),
+                        )
+                        .child(svg_icon("icons/copy.svg", 11., palette.text_muted)),
+                )
+                .child(backend_pill(backend, palette, true)),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .gap(px(6.))
+                .items_center()
+                .when(can_undo, |el| {
+                    el.child(
+                        h_flex()
+                            .id("detail-undo-project-btn")
+                            .h(px(26.))
+                            .px(px(8.))
+                            .gap(px(5.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.surface_elevated)
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(undo_tooltip.clone()).build(window, cx)
+                            })
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_undo.update(cx, |this, cx| {
+                                    this.request_undo_project(undo_project_id.clone(), cx);
+                                });
+                            })
+                            .child(svg_icon("icons/undo-2.svg", 12., palette.text_secondary))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_secondary)
+                                    .child("Undo Project"),
+                            ),
+                    )
+                })
+                .when(has_markdown_file, |el| {
+                    el.child(
+                        h_flex()
+                            .id("detail-open-editor-btn")
+                            .h(px(26.))
+                            .px(px(8.))
+                            .gap(px(5.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.surface_elevated)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_editor.update(cx, |this, cx| {
+                                    this.open_external_editor(&editor_ref, cx);
+                                });
+                            })
+                            .child(svg_icon(
+                                "icons/external-link.svg",
+                                12.,
+                                palette.text_secondary,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_secondary)
+                                    .child("Open in Editor"),
+                            ),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .id("detail-delete-btn")
+                        .h(px(26.))
+                        .px(px(8.))
+                        .gap(px(5.))
+                        .items_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(palette.danger.alpha(0.35))
+                        .bg(palette.surface_elevated)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.danger.alpha(0.12)))
+                        .on_click(move |_, window, cx| {
+                            let _ = weak_delete.update(cx, |this, cx| {
+                                this.open_delete_confirm(Some(delete_ref.clone()), window, cx);
+                            });
+                        })
+                        .child(svg_icon("icons/trash.svg", 12., palette.danger))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.danger)
+                                .child("Delete"),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_conflict_banner(
+    conflict: &ExternalConflict,
+    palette: &CadetPalette,
+    weak: &WeakEntity<CadetWindow>,
+) -> AnyElement {
+    let weak_reload = weak.clone();
+    let weak_keep = weak.clone();
+    let msg = if conflict.latest_detail.is_some() {
+        "Modified externally — reload disk changes or keep your edits."
+    } else {
+        "Modified externally — fetching latest revision. Reload or keep your edits."
+    };
+    h_flex()
+        .id("detail-conflict-banner")
+        .w_full()
+        .flex_shrink_0()
+        .px(px(16.))
+        .py(px(8.))
+        .gap(px(10.))
+        .items_center()
+        .justify_between()
+        .border_b_1()
+        .border_color(palette.warning.alpha(0.45))
+        .bg(palette
+            .warning
+            .alpha(if palette.is_dark { 0.14 } else { 0.1 }))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(8.))
+                .items_center()
+                .child(svg_icon("icons/triangle-alert.svg", 14., palette.warning))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(msg),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id("detail-conflict-reload-btn")
+                        .h(px(24.))
+                        .px(px(9.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .bg(palette.surface_elevated)
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .on_click(move |_, window, cx| {
+                            let _ = weak_reload.update(cx, |this, cx| {
+                                this.reload_detail_from_disk(window, cx);
+                            });
+                        })
+                        .child("Reload"),
+                )
+                .child(
+                    div()
+                        .id("detail-conflict-keep-btn")
+                        .h(px(24.))
+                        .px(px(9.))
+                        .rounded(px(5.))
+                        .bg(palette.warning)
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if palette.is_dark {
+                            palette.canvas
+                        } else {
+                            palette.accent_foreground
+                        })
+                        .on_click(move |_, window, cx| {
+                            let _ = weak_keep.update(cx, |this, cx| {
+                                this.keep_mine_detail_edits(window, cx);
+                            });
+                        })
+                        .child("Keep Mine"),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_main_column(
+    editor: &DetailEditorState,
+    palette: &CadetPalette,
+    weak: &WeakEntity<CadetWindow>,
+    cx: &App,
+) -> AnyElement {
+    let weak_title_save = weak.clone();
+    let weak_title_discard = weak.clone();
+    let weak_toggle_preview = weak.clone();
+    let weak_toggle_edit = weak.clone();
+    let weak_body_click = weak.clone();
+    let weak_body_save = weak.clone();
+    let weak_body_cancel = weak.clone();
+    let weak_body_discard = weak.clone();
+
+    let body_preview = editor.body_preview_text(cx);
+    let md_id: SharedString = format!("detail-body-md-{}", editor.detail.task.uid.as_str()).into();
+
+    div()
+        .id("detail-main-scroll")
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .overflow_y_scroll()
+        .child(
+            v_flex()
+                .w_full()
+                .max_w(px(720.))
+                .mx_auto()
+                .px(px(32.))
+                .py(px(24.))
+                .gap(px(22.))
+                .child(
+                    v_flex()
+                        .gap(px(6.))
+                        .child(
+                            div().id("detail-title-wrapper").w_full().child(
+                                Input::new(&editor.title_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            ),
+                        )
+                        .when_some(editor.title_error.clone(), |el, err| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(palette.danger)
+                                    .child(err),
+                            )
+                        })
+                        .when(editor.title_dirty, |el| {
+                            let can_save = editor.title_error.is_none();
+                            el.child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .gap(px(5.))
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .size(px(6.))
+                                                    .rounded_full()
+                                                    .bg(palette.warning),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.text_muted)
+                                                    .child("Unsaved title"),
+                                            ),
+                                    )
+                                    .child(mini_button(
+                                        "detail-title-discard-btn",
+                                        "Discard",
+                                        false,
+                                        palette,
+                                        move |window, cx| {
+                                            let _ = weak_title_discard.update(cx, |this, cx| {
+                                                this.discard_detail_title(window, cx);
+                                            });
+                                        },
+                                    ))
+                                    .child(mini_button(
+                                        "detail-title-save-btn",
+                                        "Save Title",
+                                        can_save,
+                                        palette,
+                                        move |window, cx| {
+                                            let _ = weak_title_save.update(cx, |this, cx| {
+                                                this.commit_detail_title(window, cx);
+                                            });
+                                        },
+                                    )),
+                            )
+                        }),
+                )
+                .child(div().w_full().h(px(1.)).bg(palette.border_subtle))
+                .child(
+                    v_flex()
+                        .gap(px(10.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    h_flex()
+                                        .gap(px(8.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.text_secondary)
+                                                .child("Description"),
+                                        )
+                                        .when(editor.body_dirty, |el| {
+                                            el.child(
+                                                h_flex()
+                                                    .gap(px(4.))
+                                                    .items_center()
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(palette.warning.alpha(0.14))
+                                                    .child(
+                                                        div()
+                                                            .size(px(5.))
+                                                            .rounded_full()
+                                                            .bg(palette.warning),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.))
+                                                            .text_color(palette.warning)
+                                                            .child("Unsaved"),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(4.))
+                                        .items_center()
+                                        .child(
+                                            h_flex()
+                                                .p(px(2.))
+                                                .gap(px(2.))
+                                                .rounded(px(6.))
+                                                .border_1()
+                                                .border_color(palette.border)
+                                                .bg(palette.surface)
+                                                .child(mode_tab_button(
+                                                    "detail-body-preview-btn",
+                                                    "icons/eye.svg",
+                                                    "Preview",
+                                                    !editor.body_editing,
+                                                    palette,
+                                                    move |window, cx| {
+                                                        let _ = weak_toggle_preview.update(
+                                                            cx,
+                                                            |this, cx| {
+                                                                this.set_detail_body_editing(
+                                                                    false, window, cx,
+                                                                );
+                                                            },
+                                                        );
+                                                    },
+                                                ))
+                                                .child(mode_tab_button(
+                                                    "detail-body-edit-btn",
+                                                    "icons/pencil.svg",
+                                                    "Edit",
+                                                    editor.body_editing,
+                                                    palette,
+                                                    move |window, cx| {
+                                                        let _ = weak_toggle_edit.update(
+                                                            cx,
+                                                            |this, cx| {
+                                                                this.set_detail_body_editing(
+                                                                    true, window, cx,
+                                                                );
+                                                            },
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(kbd_hint("E", palette)),
+                                ),
+                        )
+                        .child(if editor.body_editing {
+                            v_flex()
+                                .w_full()
+                                .gap(px(8.))
+                                .child(Textarea::new(&editor.body_textarea).h(px(300.)))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_muted)
+                                                .child("⌘Enter to save · Esc for preview"),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap(px(6.))
+                                                .when(editor.body_dirty, |el| {
+                                                    el.child(mini_button(
+                                                        "detail-body-discard-btn",
+                                                        "Discard",
+                                                        false,
+                                                        palette,
+                                                        move |window, cx| {
+                                                            let _ = weak_body_discard.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.discard_detail_body(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                        },
+                                                    ))
+                                                })
+                                                .child(mini_button(
+                                                    "detail-body-cancel-btn",
+                                                    "Cancel",
+                                                    false,
+                                                    palette,
+                                                    move |window, cx| {
+                                                        let _ = weak_body_cancel.update(
+                                                            cx,
+                                                            |this, cx| {
+                                                                this.set_detail_body_editing(
+                                                                    false, window, cx,
+                                                                );
+                                                            },
+                                                        );
+                                                    },
+                                                ))
+                                                .child(mini_button(
+                                                    "detail-body-save-btn",
+                                                    "Save",
+                                                    editor.body_dirty,
+                                                    palette,
+                                                    move |window, cx| {
+                                                        let _ = weak_body_save.update(
+                                                            cx,
+                                                            |this, cx| {
+                                                                this.commit_detail_body(
+                                                                    true, window, cx,
+                                                                );
+                                                            },
+                                                        );
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .into_any_element()
+                        } else {
+                            let preview_content = if body_preview.trim().is_empty() {
+                                div()
+                                    .id("detail-body-empty")
+                                    .w_full()
+                                    .px(px(12.))
+                                    .py(px(16.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .bg(palette.surface.alpha(0.5))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.surface_hover))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = weak_body_click.update(cx, |this, cx| {
+                                            this.set_detail_body_editing(true, window, cx);
+                                        });
+                                    })
+                                    .text_size(px(13.))
+                                    .text_color(palette.text_muted)
+                                    .child("No description yet. Press E or click to add Markdown.")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w_full()
+                                    .rounded(px(6.))
+                                    .text_size(px(13.))
+                                    .text_color(palette.text_primary)
+                                    .child(TextView::markdown(md_id, body_preview).selectable(true))
+                                    .into_any_element()
+                            };
+                            v_flex()
+                                .w_full()
+                                .gap(px(10.))
+                                .child(preview_content)
+                                .when(editor.body_dirty, |el| {
+                                    let weak_save_preview = weak.clone();
+                                    let weak_discard_preview = weak.clone();
+                                    el.child(
+                                        h_flex()
+                                            .gap(px(6.))
+                                            .items_center()
+                                            .child(mini_button(
+                                                "detail-preview-discard-btn",
+                                                "Discard",
+                                                false,
+                                                palette,
+                                                move |window, cx| {
+                                                    let _ = weak_discard_preview.update(
+                                                        cx,
+                                                        |this, cx| {
+                                                            this.discard_detail_body(window, cx);
+                                                        },
+                                                    );
+                                                },
+                                            ))
+                                            .child(mini_button(
+                                                "detail-preview-save-btn",
+                                                "Save Description",
+                                                true,
+                                                palette,
+                                                move |window, cx| {
+                                                    let _ =
+                                                        weak_save_preview.update(cx, |this, cx| {
+                                                            this.commit_detail_body(
+                                                                true, window, cx,
+                                                            );
+                                                        });
+                                                },
+                                            )),
+                                    )
+                                })
+                                .into_any_element()
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+fn mode_tab_button(
+    id: &'static str,
+    icon_path: &'static str,
+    label: &'static str,
+    active: bool,
+    palette: &CadetPalette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    h_flex()
+        .id(id)
+        .h(px(22.))
+        .px(px(7.))
+        .gap(px(4.))
+        .items_center()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .bg(if active {
+            palette.surface_selected
+        } else {
+            palette.surface
+        })
+        .hover(|s| {
+            s.bg(if active {
+                palette.surface_selected
+            } else {
+                palette.surface_hover
+            })
+        })
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(svg_icon(
+            icon_path,
+            11.,
+            if active {
+                palette.text_primary
+            } else {
+                palette.text_muted
+            },
+        ))
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    palette.text_primary
+                } else {
+                    palette.text_muted
+                })
+                .child(label),
+        )
+        .into_any_element()
+}
+
+fn mini_button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    primary: bool,
+    palette: &CadetPalette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .h(px(24.))
+        .px(px(9.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(if primary {
+            palette.accent
+        } else {
+            palette.border
+        })
+        .bg(if primary {
+            palette.accent
+        } else {
+            palette.surface_elevated
+        })
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if primary {
+            palette.accent_foreground
+        } else {
+            palette.text_secondary
+        })
+        .hover(|s| {
+            s.bg(if primary {
+                palette.accent_hover
+            } else {
+                palette.surface_hover
+            })
+        })
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(label)
+        .into_any_element()
+}
+
+fn render_properties_sidebar(
+    editor: &DetailEditorState,
+    project_tasks: &[TaskRow],
+    today: jiff::civil::Date,
+    palette: &CadetPalette,
+    weak: &WeakEntity<CadetWindow>,
+) -> AnyElement {
+    let task = &editor.detail.task;
+    let cfg = &editor.detail.config;
+
+    let state_cat = state_status_category(&task.state, false, Some(cfg));
+    let due_color = match task.due.as_deref() {
+        None => palette.text_muted,
+        Some(raw) => {
+            if cfg.workflow.terminal.contains(&task.state) {
+                palette.text_muted
+            } else {
+                match canonical_due_date(raw) {
+                    Ok(canon) if canon.as_str() < today.to_string().as_str() => palette.due_overdue,
+                    Ok(canon) if canon == today.to_string() => palette.due_today,
+                    _ => palette.due_upcoming,
+                }
+            }
+        }
+    };
+    let due_label = task
+        .due
+        .as_deref()
+        .map(|raw| format_due_label(raw, today))
+        .unwrap_or_else(|| "None".into());
+
+    let weak_state = weak.clone();
+    let weak_prio = weak.clone();
+    let weak_due = weak.clone();
+    let weak_tags = weak.clone();
+    let weak_add_prereq = weak.clone();
+
+    div()
+        .id("detail-sidebar-scroll")
+        .w(px(280.))
+        .flex_shrink_0()
+        .min_h_0()
+        .h_full()
+        .overflow_y_scroll()
+        .border_l_1()
+        .border_color(palette.border_subtle)
+        .bg(palette.sidebar)
+        .child(
+            v_flex()
+                .w_full()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .px(px(16.))
+                        .py(px(14.))
+                        .gap(px(10.))
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(section_label("Properties", palette))
+                        .child(property_row(
+                            "detail-prop-state",
+                            "State",
+                            "S",
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(status_glyph(state_cat, palette, 13.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(palette.text_primary)
+                                        .child(task.state.clone()),
+                                )
+                                .into_any_element(),
+                            palette,
+                            move |window, cx| {
+                                let _ = weak_state.update(cx, |this, cx| {
+                                    this.open_state_picker(window, cx);
+                                });
+                            },
+                        ))
+                        .child(property_row(
+                            "detail-prop-priority",
+                            "Priority",
+                            "P",
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(priority_icon(task.priority, palette, 13.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(palette.text_primary)
+                                        .child(priority_label(task.priority)),
+                                )
+                                .into_any_element(),
+                            palette,
+                            move |window, cx| {
+                                let _ = weak_prio.update(cx, |this, cx| {
+                                    this.open_priority_picker(window, cx);
+                                });
+                            },
+                        ))
+                        .child(property_row(
+                            "detail-prop-due",
+                            "Due",
+                            "D",
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(svg_icon("icons/calendar.svg", 12., due_color))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(due_color)
+                                        .child(due_label),
+                                )
+                                .into_any_element(),
+                            palette,
+                            move |window, cx| {
+                                let _ = weak_due.update(cx, |this, cx| {
+                                    this.open_due_picker(window, cx);
+                                });
+                            },
+                        ))
+                        .child(
+                            v_flex()
+                                .gap(px(6.))
+                                .pt(px(2.))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            h_flex()
+                                                .gap(px(5.))
+                                                .items_center()
+                                                .child(svg_icon(
+                                                    "icons/tag.svg",
+                                                    11.,
+                                                    palette.text_muted,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(palette.text_muted)
+                                                        .child("Tags"),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .id("detail-edit-tags-btn")
+                                                .gap(px(4.))
+                                                .items_center()
+                                                .px(px(5.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(palette.surface_hover))
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = weak_tags.update(cx, |this, cx| {
+                                                        this.open_tag_picker(window, cx);
+                                                    });
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(palette.text_secondary)
+                                                        .child("Edit"),
+                                                )
+                                                .child(kbd_hint("T", palette)),
+                                        ),
+                                )
+                                .child(if task.tags.is_empty() {
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_muted)
+                                        .child("No tags")
+                                        .into_any_element()
+                                } else {
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap(px(4.))
+                                        .children(task.tags.iter().enumerate().map(|(idx, tag)| {
+                                            let tag_remove = tag.clone();
+                                            let weak_rm = weak.clone();
+                                            h_flex()
+                                                .h(px(20.))
+                                                .pl(px(6.))
+                                                .pr(px(3.))
+                                                .gap(px(3.))
+                                                .items_center()
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(palette.border)
+                                                .bg(palette.surface_elevated)
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(palette.text_secondary)
+                                                        .child(format!("#{tag}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(format!("detail-rm-tag-{idx}-{tag}"))
+                                                        .size(px(14.))
+                                                        .rounded(px(3.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(palette.surface_hover))
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ =
+                                                                weak_rm.update(cx, |this, cx| {
+                                                                    this.remove_detail_tag(
+                                                                        &tag_remove,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                        })
+                                                        .child(svg_icon(
+                                                            "icons/x.svg",
+                                                            9.,
+                                                            palette.text_muted,
+                                                        )),
+                                                )
+                                        }))
+                                        .into_any_element()
+                                }),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .px(px(16.))
+                        .py(px(14.))
+                        .gap(px(8.))
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .child(svg_icon(
+                                            "icons/link-2.svg",
+                                            12.,
+                                            palette.text_muted,
+                                        ))
+                                        .child(section_label("Prerequisites", palette))
+                                        .child(
+                                            div()
+                                                .font_family(palette.mono_font)
+                                                .text_size(px(10.))
+                                                .text_color(palette.text_muted)
+                                                .child(
+                                                    editor.detail.dependencies.len().to_string(),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .id("detail-add-prereq-btn")
+                                        .h(px(22.))
+                                        .px(px(6.))
+                                        .gap(px(3.))
+                                        .items_center()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .bg(palette.surface_elevated)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(palette.surface_hover))
+                                        .on_click(move |_, window, cx| {
+                                            let _ = weak_add_prereq.update(cx, |this, cx| {
+                                                this.open_add_prerequisite_picker(window, cx);
+                                            });
+                                        })
+                                        .child(svg_icon(
+                                            "icons/plus.svg",
+                                            10.,
+                                            palette.text_secondary,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_secondary)
+                                                .child("Add"),
+                                        ),
+                                ),
+                        )
+                        .child(if editor.detail.dependencies.is_empty() {
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette.text_muted)
+                                .child("No prerequisites.")
+                                .into_any_element()
+                        } else {
+                            v_flex()
+                                .gap(px(5.))
+                                .children(editor.detail.dependencies.iter().enumerate().map(
+                                    |(idx, dep)| {
+                                        render_prerequisite_row(
+                                            idx,
+                                            dep,
+                                            editor,
+                                            project_tasks,
+                                            palette,
+                                            weak,
+                                        )
+                                    },
+                                ))
+                                .into_any_element()
+                        }),
+                )
+                .when(!editor.custom_fields.is_empty(), |el| {
+                    el.child(
+                        v_flex()
+                            .w_full()
+                            .px(px(16.))
+                            .py(px(14.))
+                            .gap(px(12.))
+                            .border_b_1()
+                            .border_color(palette.border_subtle)
+                            .child(section_label("Custom Fields", palette))
+                            .children(editor.custom_fields.iter().map(|(name, field_editor)| {
+                                render_custom_field(
+                                    name,
+                                    field_editor,
+                                    editor.detail.task.fields.contains_key(name),
+                                    palette,
+                                    weak,
+                                )
+                            })),
+                    )
+                })
+                .child(render_metadata_footer(
+                    task,
+                    &editor.detail.file_path,
+                    palette,
+                    weak,
+                )),
+        )
+        .into_any_element()
+}
+
+fn section_label(text: &'static str, palette: &CadetPalette) -> AnyElement {
+    div()
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(palette.text_muted)
+        .child(text)
+        .into_any_element()
+}
+
+fn property_row(
+    id: &'static str,
+    label: &'static str,
+    hint: &'static str,
+    value: AnyElement,
+    palette: &CadetPalette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    h_flex()
+        .id(id)
+        .w_full()
+        .min_h(px(28.))
+        .px(px(6.))
+        .py(px(3.))
+        .gap(px(8.))
+        .items_center()
+        .justify_between()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.surface_hover))
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(
+            div()
+                .w(px(64.))
+                .flex_shrink_0()
+                .text_size(px(12.))
+                .text_color(palette.text_muted)
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().child(value))
+        .child(kbd_hint(hint, palette))
+        .into_any_element()
+}
+
+fn render_prerequisite_row(
+    idx: usize,
+    dep: &Dependency,
+    editor: &DetailEditorState,
+    project_tasks: &[TaskRow],
+    palette: &CadetPalette,
+    weak: &WeakEntity<CadetWindow>,
+) -> AnyElement {
+    let category = match dep.reason {
+        None => StatusCategory::Terminal,
+        Some("missing" | "cycle" | "ambiguous_uid" | "invalid_dependency") => {
+            StatusCategory::Blocked
+        }
+        Some(_) => dep
+            .state
+            .as_deref()
+            .map(|s| state_status_category(s, false, Some(&editor.detail.config)))
+            .unwrap_or(StatusCategory::Blocked),
+    };
+    let key_text = dep.key.clone().unwrap_or_else(|| {
+        if dep.uid.len() > 10 {
+            format!("{}…", &dep.uid[..10])
+        } else {
+            dep.uid.clone()
+        }
+    });
+    let title_text = dep
+        .title
+        .clone()
+        .unwrap_or_else(|| "Missing task".to_string());
+    let nav_ref = is_navigable_prerequisite(dep, project_tasks);
+    let weak_nav = weak.clone();
+    let target_rm = dep.uid.clone();
+    let weak_rm = weak.clone();
+    let reason = dep.reason;
+    let uid_id = dep.uid.clone();
+
+    let mut content = h_flex()
+        .id(format!("detail-prereq-nav-{idx}-{uid_id}"))
+        .flex_1()
+        .min_w_0()
+        .gap(px(6.))
+        .items_center()
+        .child(status_glyph(category, palette, 13.))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.))
+                .child(
+                    h_flex()
+                        .gap(px(5.))
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(palette.mono_font)
+                                .text_size(px(11.))
+                                .text_color(palette.text_secondary)
+                                .child(key_text),
+                        )
+                        .when_some(reason, |el, r| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .bg(palette.status_blocked.alpha(0.16))
+                                    .text_size(px(10.))
+                                    .line_height(px(12.))
+                                    .text_color(palette.status_blocked)
+                                    .child(r),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(if nav_ref.is_some() {
+                            palette.text_primary
+                        } else {
+                            palette.text_muted
+                        })
+                        .child(title_text),
+                ),
+        );
+
+    if let Some(target_ref) = nav_ref {
+        content = content.cursor_pointer().on_click(move |_, window, cx| {
+            let _ = weak_nav.update(cx, |this, cx| {
+                this.navigate_to_prerequisite(target_ref.clone(), window, cx);
+            });
+        });
+    }
+
+    h_flex()
+        .w_full()
+        .px(px(7.))
+        .py(px(5.))
+        .gap(px(6.))
+        .items_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(palette.border_subtle)
+        .bg(palette.surface)
+        .hover(|s| s.bg(palette.surface_hover))
+        .child(content)
+        .child(
+            div()
+                .id(format!("detail-remove-prereq-{idx}-{uid_id}"))
+                .size(px(20.))
+                .flex_shrink_0()
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.danger.alpha(0.16)))
+                .on_click(move |_, _, cx| {
+                    let _ = weak_rm.update(cx, |this, cx| {
+                        this.request_remove_prerequisite(target_rm.clone(), cx);
+                    });
+                })
+                .child(svg_icon("icons/x.svg", 11., palette.text_muted)),
+        )
+        .into_any_element()
+}
+
+fn render_custom_field(
+    name: &str,
+    field_editor: &CustomFieldEditor,
+    has_saved_value: bool,
+    palette: &CadetPalette,
+    weak: &WeakEntity<CadetWindow>,
+) -> AnyElement {
+    let def = field_editor.def();
+    let can_clear = !def.required
+        && (has_saved_value
+            || field_editor.is_dirty()
+            || match field_editor {
+                CustomFieldEditor::Bool { value, .. } => value.is_some(),
+                CustomFieldEditor::Enum { value, .. } => value.is_some(),
+                CustomFieldEditor::List { items, .. } => !items.is_empty(),
+                CustomFieldEditor::Input { .. } | CustomFieldEditor::Text { .. } => false,
+            });
+
+    let name_for_clear = name.to_string();
+    let weak_clear = weak.clone();
+    let header = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(
+            h_flex()
+                .gap(px(4.))
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_secondary)
+                        .child(name.to_string()),
+                )
+                .when(def.required, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette.danger)
+                            .child("*"),
+                    )
+                }),
+        )
+        .when(can_clear, |el| {
+            el.child(
+                div()
+                    .id(format!("detail-field-clear-{name}"))
+                    .px(px(4.))
+                    .py(px(1.))
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .text_size(px(10.))
+                    .text_color(palette.text_muted)
+                    .hover(|s| s.text_color(palette.text_primary).bg(palette.surface_hover))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_clear.update(cx, |this, cx| {
+                            this.clear_detail_custom_field(&name_for_clear, window, cx);
+                        });
+                    })
+                    .child("Clear"),
+            )
+        });
+
+    let control: AnyElement = match field_editor {
+        CustomFieldEditor::Input {
+            input,
+            dirty,
+            error,
+            ..
+        } => {
+            let name_save = name.to_string();
+            let weak_save = weak.clone();
+            let can_save = error.is_none();
+            v_flex()
+                .gap(px(4.))
+                .child(Input::new(input).cleanable(!def.required))
+                .when(*dirty, |el| {
+                    el.child(h_flex().justify_end().child(mini_button(
+                        format!("detail-field-save-{name}"),
+                        "Save",
+                        can_save,
+                        palette,
+                        move |window, cx| {
+                            let _ = weak_save.update(cx, |this, cx| {
+                                this.commit_detail_custom_field(&name_save, window, cx);
+                            });
+                        },
+                    )))
+                })
+                .into_any_element()
+        }
+        CustomFieldEditor::Text {
+            textarea, dirty, ..
+        } => {
+            let name_save = name.to_string();
+            let weak_save = weak.clone();
+            v_flex()
+                .gap(px(4.))
+                .child(Textarea::new(textarea).h(px(76.)))
+                .when(*dirty, |el| {
+                    el.child(h_flex().justify_end().child(mini_button(
+                        format!("detail-field-save-{name}"),
+                        "Save",
+                        true,
+                        palette,
+                        move |window, cx| {
+                            let _ = weak_save.update(cx, |this, cx| {
+                                this.commit_detail_custom_field(&name_save, window, cx);
+                            });
+                        },
+                    )))
+                })
+                .into_any_element()
+        }
+        CustomFieldEditor::Bool { value, .. } => {
+            let name_toggle = name.to_string();
+            let weak_toggle = weak.clone();
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    Switch::new(format!("detail-field-bool-{name}"))
+                        .checked(value.unwrap_or(false))
+                        .on_change(move |checked, window, cx| {
+                            let val = *checked;
+                            let _ = weak_toggle.update(cx, |this, cx| {
+                                this.set_detail_bool_field(&name_toggle, val, window, cx);
+                            });
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(if value.is_some() {
+                            palette.text_primary
+                        } else {
+                            palette.text_muted
+                        })
+                        .child(match value {
+                            Some(true) => "true",
+                            Some(false) => "false",
+                            None => "unset",
+                        }),
+                )
+                .into_any_element()
+        }
+        CustomFieldEditor::Enum { value, .. } => {
+            let name_open = name.to_string();
+            let weak_open = weak.clone();
+            h_flex()
+                .id(format!("detail-field-enum-{name}"))
+                .h(px(28.))
+                .w_full()
+                .px(px(8.))
+                .items_center()
+                .justify_between()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.surface_hover))
+                .on_click(move |_, window, cx| {
+                    let _ = weak_open.update(cx, |this, cx| {
+                        this.open_detail_enum_picker(&name_open, window, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(if value.is_some() {
+                            palette.text_primary
+                        } else {
+                            palette.text_muted
+                        })
+                        .child(value.clone().unwrap_or_else(|| "Unset".into())),
+                )
+                .child(svg_icon("icons/chevron-down.svg", 12., palette.text_muted))
+                .into_any_element()
+        }
+        CustomFieldEditor::List {
+            items,
+            input,
+            input_dirty,
+            ..
+        } => {
+            let name_add = name.to_string();
+            let weak_add = weak.clone();
+            v_flex()
+                .gap(px(5.))
+                .when(!items.is_empty(), |el| {
+                    el.child(h_flex().flex_wrap().gap(px(4.)).children(
+                        items.iter().enumerate().map(|(idx, item)| {
+                            let name_rm = name.to_string();
+                            let item_rm = item.clone();
+                            let weak_rm = weak.clone();
+                            h_flex()
+                                .h(px(20.))
+                                .pl(px(6.))
+                                .pr(px(3.))
+                                .gap(px(3.))
+                                .items_center()
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.surface_elevated)
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_primary)
+                                        .child(item.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("detail-field-{name}-rm-{idx}-{item}"))
+                                        .size(px(14.))
+                                        .rounded(px(3.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(palette.surface_hover))
+                                        .on_click(move |_, window, cx| {
+                                            let _ = weak_rm.update(cx, |this, cx| {
+                                                this.remove_detail_list_item(
+                                                    &name_rm, &item_rm, window, cx,
+                                                );
+                                            });
+                                        })
+                                        .child(svg_icon("icons/x.svg", 9., palette.text_muted)),
+                                )
+                        }),
+                    ))
+                })
+                .child(Input::new(input))
+                .when(*input_dirty, |el| {
+                    el.child(h_flex().justify_end().child(mini_button(
+                        format!("detail-field-add-{name}"),
+                        "Add",
+                        true,
+                        palette,
+                        move |window, cx| {
+                            let _ = weak_add.update(cx, |this, cx| {
+                                this.commit_detail_list_field_input(&name_add, window, cx);
+                            });
+                        },
+                    )))
+                })
+                .into_any_element()
+        }
+    };
+
+    v_flex()
+        .w_full()
+        .gap(px(4.))
+        .child(header)
+        .child(control)
+        .when_some(field_editor.error(), |el, err| {
+            el.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette.danger)
+                    .child(err.to_string()),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_metadata_footer(
+    task: &Task,
+    file_path: &Option<String>,
+    palette: &CadetPalette,
+    weak: &WeakEntity<CadetWindow>,
+) -> AnyElement {
+    v_flex()
+        .w_full()
+        .px(px(16.))
+        .py(px(14.))
+        .gap(px(7.))
+        .child(section_label("Metadata", palette))
+        .child(meta_row("Created", format_timestamp(task.created), palette))
+        .child(meta_row("Updated", format_timestamp(task.updated), palette))
+        .when_some(task.renumbered_from.as_ref(), |el, old_key| {
+            el.child(meta_row("Renumbered from", old_key.to_string(), palette))
+        })
+        .when_some(file_path.as_ref(), |el, path| {
+            let path_copy = path.clone();
+            let weak_copy = weak.clone();
+            let tooltip: SharedString = format!("Click to copy path:\n{path}").into();
+            el.child(
+                v_flex()
+                    .gap(px(3.))
+                    .pt(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette.text_muted)
+                            .child("File"),
+                    )
+                    .child(
+                        h_flex()
+                            .id("detail-copy-path-btn")
+                            .w_full()
+                            .px(px(6.))
+                            .py(px(4.))
+                            .gap(px(6.))
+                            .items_center()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .bg(palette.surface)
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone()).build(window, cx)
+                            })
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
+                                let _ = weak_copy.update(cx, |this, cx| {
+                                    this.show_notice("Copied file path", false, cx);
+                                });
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(palette.mono_font)
+                                    .text_size(px(10.))
+                                    .text_color(palette.text_secondary)
+                                    .child(path.clone()),
+                            )
+                            .child(svg_icon("icons/copy.svg", 10., palette.text_muted)),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+fn meta_row(label: &'static str, value: String, palette: &CadetPalette) -> AnyElement {
+    h_flex()
+        .w_full()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.))
+                .text_color(palette.text_muted)
+                .child(label),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(palette.mono_font)
+                .text_size(px(11.))
+                .text_color(palette.text_secondary)
+                .child(value),
+        )
+        .into_any_element()
+}
+
+pub fn open_prerequisite_picker(
+    ctx: TriageContext,
+    task_key: String,
+    candidates: Vec<TaskRow>,
+    on_pick: impl Fn(String, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let close_slot: CloseSlot = Rc::new(RefCell::new(None));
+    let reg_for_focus = ctx.registry.clone();
+    let view = cx.new(|cx| {
+        PrerequisitePickerView::new(
+            candidates,
+            ctx.palette,
+            reg_for_focus,
+            Rc::clone(&close_slot),
+            Rc::new(on_pick),
+            window,
+            cx,
+        )
+    });
+    let focus_input = view.read(cx).input.clone();
+    let render_view = view.clone();
+    let title = format!("Add Prerequisite · {task_key}");
+    let (_, close_fn) = open_owned_dialog(
+        ctx.registry,
+        OwnedDialogSpec {
+            title,
+            width: 420.,
+            initial_focus: Rc::new(move |window, cx| {
+                focus_input.update(cx, |input, cx| input.focus(window, cx));
+            }),
+            body: Rc::new(move |_, _| div().w_full().child(render_view.clone()).into_any_element()),
+            on_dismiss: None,
+        },
+        window,
+        cx,
+    );
+    *close_slot.borrow_mut() = Some(close_fn);
+}
+
+type PickStringFn = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+struct PrerequisitePickerView {
+    input: Entity<InputState>,
+    candidates: Vec<TaskRow>,
+    selected: usize,
+    query: String,
+    palette: CadetPalette,
+    close: CloseSlot,
+    on_pick: PickStringFn,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl PrerequisitePickerView {
+    fn new(
+        candidates: Vec<TaskRow>,
+        palette: CadetPalette,
+        registry: Entity<GpuiShortcutRegistry>,
+        close: CloseSlot,
+        on_pick: PickStringFn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by key or title…"));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    let window_id = window.window_handle().window_id();
+                    registry.update(cx, |reg, _| reg.interrupt(window_id));
+                }
+                InputEvent::Change => {
+                    this.query = state.read(cx).value().to_string();
+                    this.selected = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.confirm_selected(window, cx);
+                }
+                InputEvent::Blur => {}
+            },
+        );
+        Self {
+            input,
+            candidates,
+            selected: 0,
+            query: String::new(),
+            palette,
+            close,
+            on_pick,
+            _subscriptions: vec![sub],
+        }
+    }
+
+    fn filtered(&self) -> Vec<&TaskRow> {
+        let q = self.query.trim().to_lowercase();
+        if q.is_empty() {
+            return self.candidates.iter().collect();
+        }
+        self.candidates
+            .iter()
+            .filter(|row| {
+                row.summary.key.to_string().to_lowercase().contains(&q)
+                    || row.summary.title.to_lowercase().contains(&q)
+                    || row.summary.state.to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    fn confirm_selected(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let filtered = self.filtered();
+        let Some(row) = filtered.get(self.selected) else {
+            return;
+        };
+        let target_uid = row.summary.uid.clone();
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+        (self.on_pick)(target_uid, window, cx);
+    }
+
+    fn confirm_uid(&self, target_uid: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+        (self.on_pick)(target_uid, window, cx);
+    }
+
+    fn cancel(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+    }
+}
+
+impl Render for PrerequisitePickerView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let filtered: Vec<TaskRow> = self.filtered().into_iter().cloned().collect();
+        let len = filtered.len();
+        let weak_down = cx.weak_entity();
+        let weak_up = cx.weak_entity();
+        let weak_keys = cx.weak_entity();
+
+        v_flex()
+            .id("detail-prereq-picker")
+            .w_full()
+            .p(px(12.))
+            .gap(px(8.))
+            .capture_action::<MoveDown>(move |_, _, cx| {
+                let _ = weak_down.update(cx, |this, cx| {
+                    let count = this.filtered().len();
+                    if count > 0 {
+                        this.selected = (this.selected + 1).min(count - 1);
+                        cx.notify();
+                    }
+                });
+                cx.stop_propagation();
+            })
+            .capture_action::<MoveUp>(move |_, _, cx| {
+                let _ = weak_up.update(cx, |this, cx| {
+                    this.selected = this.selected.saturating_sub(1);
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            })
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    let _ = weak_keys.update(cx, |this, cx| {
+                        this.cancel(window, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            })
+            .child(Input::new(&self.input).cleanable(true).prefix(svg_icon(
+                "icons/search.svg",
+                13.,
+                palette.text_muted,
+            )))
+            .child(
+                v_flex()
+                    .id("prereq-picker-scroll")
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .gap(px(2.))
+                    .when(len == 0, |el| {
+                        el.child(
+                            div()
+                                .py(px(12.))
+                                .text_size(px(12.))
+                                .text_color(palette.text_muted)
+                                .child("No matching tasks available."),
+                        )
+                    })
+                    .children(filtered.into_iter().enumerate().map(|(idx, row)| {
+                        let is_selected = idx == self.selected;
+                        let target_uid = row.summary.uid.clone();
+                        let key_str = row.summary.key.to_string();
+                        let weak_click = cx.weak_entity();
+                        h_flex()
+                            .id(format!("prereq-opt-{key_str}"))
+                            .h(px(32.))
+                            .w_full()
+                            .px(px(8.))
+                            .gap(px(8.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                palette.surface_selected
+                            } else {
+                                palette.surface_elevated
+                            })
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_click.update(cx, |this, cx| {
+                                    this.confirm_uid(target_uid.clone(), window, cx);
+                                });
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(palette.mono_font)
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_secondary)
+                                    .child(key_str),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_primary)
+                                    .child(row.summary.title),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_muted)
+                                    .child(row.summary.state),
+                            )
+                    })),
+            )
+    }
+}
+
+pub fn open_enum_picker(
+    ctx: TriageContext,
+    field_name: String,
+    current: Option<String>,
+    options: Vec<String>,
+    on_pick: impl Fn(String, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let close_slot: CloseSlot = Rc::new(RefCell::new(None));
+    let view = cx.new(|cx| {
+        EnumPickerView::new(
+            current,
+            options,
+            ctx.palette,
+            Rc::clone(&close_slot),
+            Rc::new(on_pick),
+            cx,
+        )
+    });
+    let focus_view = view.clone();
+    let render_view = view.clone();
+    let title = format!("Set {field_name}");
+    let (_, close_fn) = open_owned_dialog(
+        ctx.registry,
+        OwnedDialogSpec {
+            title,
+            width: 340.,
+            initial_focus: Rc::new(move |window, cx| focus_view.focus_handle(cx).focus(window, cx)),
+            body: Rc::new(move |_, _| div().w_full().child(render_view.clone()).into_any_element()),
+            on_dismiss: None,
+        },
+        window,
+        cx,
+    );
+    *close_slot.borrow_mut() = Some(close_fn);
+}
+
+struct EnumPickerView {
+    current: Option<String>,
+    options: Vec<String>,
+    selected: usize,
+    palette: CadetPalette,
+    close: CloseSlot,
+    on_pick: PickStringFn,
+    focus_handle: FocusHandle,
+}
+
+impl EnumPickerView {
+    fn new(
+        current: Option<String>,
+        options: Vec<String>,
+        palette: CadetPalette,
+        close: CloseSlot,
+        on_pick: PickStringFn,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let selected = current
+            .as_deref()
+            .and_then(|c| options.iter().position(|o| o == c))
+            .unwrap_or(0);
+        Self {
+            current,
+            options,
+            selected,
+            palette,
+            close,
+            on_pick,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    fn confirm(&self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(choice) = self.options.get(idx).cloned() else {
+            return;
+        };
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+        (self.on_pick)(choice, window, cx);
+    }
+
+    fn cancel(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+    }
+}
+
+impl Focusable for EnumPickerView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for EnumPickerView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let weak = cx.weak_entity();
+        v_flex()
+            .id("detail-enum-picker")
+            .track_focus(&self.focus_handle)
+            .w_full()
+            .p(px(12.))
+            .gap(px(4.))
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                let _ = weak.update(cx, |this, cx| match key {
+                    "j" | "down" => {
+                        if !this.options.is_empty() {
+                            this.selected = (this.selected + 1).min(this.options.len() - 1);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }
+                    "k" | "up" => {
+                        this.selected = this.selected.saturating_sub(1);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        this.confirm(this.selected, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                });
+            })
+            .children(self.options.iter().enumerate().map(|(idx, option)| {
+                let is_selected = idx == self.selected;
+                let is_current = self.current.as_deref() == Some(option.as_str());
+                let weak_click = cx.weak_entity();
+                h_flex()
+                    .id(format!("enum-opt-{idx}-{option}"))
+                    .h(px(30.))
+                    .w_full()
+                    .px(px(10.))
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .bg(if is_selected {
+                        palette.surface_selected
+                    } else {
+                        palette.surface_elevated
+                    })
+                    .hover(|s| s.bg(palette.surface_hover))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_click.update(cx, |this, cx| {
+                            this.confirm(idx, window, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(if is_selected {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(palette.text_primary)
+                            .child(option.clone()),
+                    )
+                    .when(is_current, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette.text_muted)
+                                .child("Current"),
+                        )
+                    })
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(ty: FieldType, required: bool) -> FieldDef {
+        FieldDef {
+            name: "f".into(),
+            ty,
+            required,
+        }
+    }
+
+    #[test]
+    fn validates_all_custom_field_types_including_datetime_with_jiff_timestamp() {
+        assert_eq!(
+            parse_field_input(&field(FieldType::Str, false), "   ").unwrap(),
+            None
+        );
+        assert!(parse_field_input(&field(FieldType::Str, true), "").is_err());
+        assert_eq!(
+            parse_field_input(&field(FieldType::Text, false), "   \n  ").unwrap(),
+            None
+        );
+        assert!(parse_field_input(&field(FieldType::Text, true), "  \t ").is_err());
+        assert_eq!(
+            parse_field_input(&field(FieldType::Text, false), "line 1\nline 2").unwrap(),
+            Some(FieldValue::Str("line 1\nline 2".into()))
+        );
+        assert_eq!(
+            parse_field_input(&field(FieldType::Int, false), "42").unwrap(),
+            Some(FieldValue::Int(42))
+        );
+        assert!(parse_field_input(&field(FieldType::Int, false), "3.14").is_err());
+        assert_eq!(
+            parse_field_input(&field(FieldType::Float, false), "2.5").unwrap(),
+            Some(FieldValue::Float(2.5))
+        );
+        assert!(parse_field_input(&field(FieldType::Float, false), "NaN").is_err());
+        assert_eq!(
+            parse_field_input(&field(FieldType::Bool, false), "true").unwrap(),
+            Some(FieldValue::Bool(true))
+        );
+        assert_eq!(
+            parse_field_input(&field(FieldType::Bool, false), "0").unwrap(),
+            Some(FieldValue::Bool(false))
+        );
+        assert!(parse_field_input(&field(FieldType::Bool, false), "maybe").is_err());
+        assert_eq!(
+            parse_field_input(&field(FieldType::Date, false), "2026-08-10").unwrap(),
+            Some(FieldValue::Date("2026-08-10".into()))
+        );
+        assert!(parse_field_input(&field(FieldType::Date, false), "2026-13-01").is_err());
+        assert_eq!(
+            parse_field_input(&field(FieldType::DateTime, false), "2026-08-10T14:30:00Z").unwrap(),
+            Some(FieldValue::Date("2026-08-10T14:30:00Z".into()))
+        );
+        assert!(parse_field_input(&field(FieldType::DateTime, false), "2026-08-10").is_err());
+        assert!(parse_field_input(&field(FieldType::DateTime, false), "not-a-timestamp").is_err());
+        assert_eq!(
+            parse_field_input(
+                &field(FieldType::Enum(vec!["a".into(), "b".into()]), false),
+                "a"
+            )
+            .unwrap(),
+            Some(FieldValue::Str("a".into()))
+        );
+        assert!(
+            parse_field_input(
+                &field(FieldType::Enum(vec!["a".into(), "b".into()]), false),
+                "c"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            parse_field_input(&field(FieldType::ListStr, false), "alpha, beta, alpha, ").unwrap(),
+            Some(FieldValue::List(vec!["alpha".into(), "beta".into()]))
+        );
+    }
+}

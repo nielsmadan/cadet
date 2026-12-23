@@ -1,0 +1,1440 @@
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use cadet_app::parse_tag;
+use cadet_core::{Priority, ProjectConfig, resolve_due};
+use cadet_registry::BackendKind;
+use gpui::{
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use gpui_component::dialog::DialogId;
+use gpui_component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_component::{Icon, IconName, WindowExt as _, h_flex, v_flex};
+use gpui_shortcutkit::{GpuiShortcutRegistry, WindowKeyboardOwnership};
+
+use crate::service::TaskRow;
+use crate::theme::CadetPalette;
+use crate::views::glyphs::{
+    priority_icon, priority_label, state_status_category, status_glyph, svg_icon,
+};
+
+pub(crate) type CloseDialogFn = Rc<dyn Fn(&mut Window, &mut App)>;
+pub(crate) type CloseSlot = Rc<RefCell<Option<CloseDialogFn>>>;
+type PickerCallback<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
+pub(crate) type DialogBodyFn = Rc<dyn Fn(&mut Window, &mut App) -> gpui::AnyElement>;
+pub(crate) type DismissDialogFn = Rc<dyn Fn(&mut App)>;
+type DeleteConfirmFn = Rc<dyn Fn(WeakEntity<DeleteConfirmView>, &mut Window, &mut App)>;
+
+pub struct TriageContext {
+    pub registry: Entity<GpuiShortcutRegistry>,
+    pub palette: CadetPalette,
+}
+
+pub(crate) struct OwnedDialogSpec {
+    pub(crate) title: String,
+    pub(crate) width: f32,
+    pub(crate) initial_focus: CloseDialogFn,
+    pub(crate) body: DialogBodyFn,
+    pub(crate) on_dismiss: Option<DismissDialogFn>,
+}
+
+pub(crate) fn open_owned_dialog(
+    registry: Entity<GpuiShortcutRegistry>,
+    spec: OwnedDialogSpec,
+    window: &mut Window,
+    cx: &mut App,
+) -> (DialogId, CloseDialogFn) {
+    let window_id = window.window_handle().window_id();
+    let ownership: Rc<RefCell<Option<WindowKeyboardOwnership>>> =
+        Rc::new(RefCell::new(Some(registry.update(cx, |reg, cx| {
+            reg.acquire_keyboard_ownership(window_id, cx)
+        }))));
+    let dialog_slot: Rc<Cell<Option<DialogId>>> = Rc::new(Cell::new(None));
+    let focus_once = Rc::new(Cell::new(true));
+
+    let on_dismiss: Rc<RefCell<Option<DismissDialogFn>>> = Rc::new(RefCell::new(spec.on_dismiss));
+    let on_cancel_ownership = Rc::clone(&ownership);
+    let on_close_ownership = Rc::clone(&ownership);
+    let on_cancel_dismiss = Rc::clone(&on_dismiss);
+    let on_close_dismiss = Rc::clone(&on_dismiss);
+    let close_dismiss = on_dismiss;
+    let initial_focus = spec.initial_focus;
+    let body = spec.body;
+    let title = spec.title;
+    let width = spec.width;
+
+    let dialog_id = window.open_dialog(cx, move |dialog, window, cx| {
+        if focus_once.replace(false) {
+            initial_focus(window, cx);
+        }
+        let cancel_guard = Rc::clone(&on_cancel_ownership);
+        let close_guard = Rc::clone(&on_close_ownership);
+        let cancel_dismiss = Rc::clone(&on_cancel_dismiss);
+        let close_dismiss = Rc::clone(&on_close_dismiss);
+        dialog
+            .title(title.clone())
+            .w(px(width))
+            .close_button(true)
+            .overlay_closable(true)
+            .keyboard(true)
+            .on_ok(|_, _, _| false)
+            .on_cancel(move |_, _, cx| {
+                if let Some(guard) = cancel_guard.borrow_mut().take() {
+                    guard.release(cx);
+                }
+                if let Some(cb) = cancel_dismiss.borrow_mut().take() {
+                    cb(cx);
+                }
+                true
+            })
+            .on_close(move |_, _, cx| {
+                if let Some(guard) = close_guard.borrow_mut().take() {
+                    guard.release(cx);
+                }
+                if let Some(cb) = close_dismiss.borrow_mut().take() {
+                    cb(cx);
+                }
+            })
+            .child(body(window, cx))
+    });
+    dialog_slot.set(Some(dialog_id));
+
+    let close_ownership = Rc::clone(&ownership);
+    let close_slot = Rc::clone(&dialog_slot);
+    let close_fn: CloseDialogFn = Rc::new(move |window, cx| {
+        if let Some(guard) = close_ownership.borrow_mut().take() {
+            guard.release(cx);
+        }
+        if let Some(cb) = close_dismiss.borrow_mut().take() {
+            cb(cx);
+        }
+        if let Some(id) = close_slot.take() {
+            window.close_dialog_by_id(id, cx);
+        }
+    });
+
+    (dialog_id, close_fn)
+}
+
+pub fn open_state_picker(
+    ctx: TriageContext,
+    row: TaskRow,
+    cfg: Option<ProjectConfig>,
+    allowed: Vec<String>,
+    on_pick: impl Fn(String, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> DialogId {
+    let close_slot: CloseSlot = Rc::new(RefCell::new(None));
+    let view = cx.new(|cx| {
+        StatePickerView::new(
+            row.summary.key.to_string(),
+            row.summary.state,
+            cfg,
+            allowed,
+            ctx.palette,
+            Rc::clone(&close_slot),
+            Rc::new(on_pick),
+            cx,
+        )
+    });
+    let focus_view = view.clone();
+    let render_view = view.clone();
+    let title = format!("Set State · {}", row.summary.key);
+    let (dialog_id, close_fn) = open_owned_dialog(
+        ctx.registry,
+        OwnedDialogSpec {
+            title,
+            width: 360.,
+            initial_focus: Rc::new(move |window, cx| focus_view.focus_handle(cx).focus(window, cx)),
+            body: Rc::new(move |_, _| div().w_full().child(render_view.clone()).into_any_element()),
+            on_dismiss: None,
+        },
+        window,
+        cx,
+    );
+    *close_slot.borrow_mut() = Some(close_fn);
+    dialog_id
+}
+
+pub struct StatePickerView {
+    key_label: String,
+    current_state: String,
+    cfg: Option<ProjectConfig>,
+    options: Vec<String>,
+    selected: usize,
+    palette: CadetPalette,
+    close: CloseSlot,
+    on_pick: PickerCallback<String>,
+    focus_handle: FocusHandle,
+}
+
+impl StatePickerView {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        key_label: String,
+        current_state: String,
+        cfg: Option<ProjectConfig>,
+        options: Vec<String>,
+        palette: CadetPalette,
+        close: CloseSlot,
+        on_pick: PickerCallback<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let selected = options
+            .iter()
+            .position(|s| s == &current_state)
+            .unwrap_or(0);
+        Self {
+            key_label,
+            current_state,
+            cfg,
+            options,
+            selected,
+            palette,
+            close,
+            on_pick,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    fn confirm(&self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.options.get(idx).cloned() else {
+            return;
+        };
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+        (self.on_pick)(target, window, cx);
+    }
+
+    fn cancel(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+    }
+}
+
+impl Focusable for StatePickerView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for StatePickerView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let weak = cx.weak_entity();
+        v_flex()
+            .id("triage-state-picker")
+            .track_focus(&self.focus_handle)
+            .w_full()
+            .p(px(12.))
+            .gap(px(4.))
+            .on_key_down(move |event, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let _ = weak.update(cx, |this, cx| match key {
+                    "j" | "down" => {
+                        if !this.options.is_empty() {
+                            this.selected = (this.selected + 1).min(this.options.len() - 1);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }
+                    "k" | "up" => {
+                        this.selected = this.selected.saturating_sub(1);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        this.confirm(this.selected, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                });
+            })
+            .when(self.options.is_empty(), |el| {
+                el.child(
+                    div()
+                        .p(px(12.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(palette.warning.alpha(0.4))
+                        .bg(palette.warning.alpha(0.08))
+                        .text_size(px(12.))
+                        .text_color(palette.text_primary)
+                        .child(format!(
+                            "No transitions are allowed from `{}` for {} in project.toml.",
+                            self.current_state, self.key_label
+                        )),
+                )
+            })
+            .children(self.options.iter().enumerate().map(|(idx, state)| {
+                let is_selected = idx == self.selected;
+                let is_current = state == &self.current_state;
+                let category = state_status_category(state, false, self.cfg.as_ref());
+                let weak_click = cx.weak_entity();
+                h_flex()
+                    .id(format!("state-opt-{state}"))
+                    .h(px(32.))
+                    .w_full()
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(if is_selected {
+                        palette.surface_selected
+                    } else {
+                        palette.surface_elevated
+                    })
+                    .hover(|s| s.bg(palette.surface_hover))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_click.update(cx, |this, cx| {
+                            this.confirm(idx, window, cx);
+                        });
+                    })
+                    .child(status_glyph(category, &palette, 14.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(13.))
+                            .font_weight(if is_selected {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(palette.text_primary)
+                            .child(state.clone()),
+                    )
+                    .when(is_current, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette.text_muted)
+                                .child("Current"),
+                        )
+                    })
+            }))
+    }
+}
+
+pub fn open_priority_picker(
+    ctx: TriageContext,
+    row: TaskRow,
+    on_pick: impl Fn(Priority, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> DialogId {
+    let close_slot: CloseSlot = Rc::new(RefCell::new(None));
+    let view = cx.new(|cx| {
+        PriorityPickerView::new(
+            row.summary.priority,
+            ctx.palette,
+            Rc::clone(&close_slot),
+            Rc::new(on_pick),
+            cx,
+        )
+    });
+    let focus_view = view.clone();
+    let render_view = view.clone();
+    let title = format!("Set Priority · {}", row.summary.key);
+    let (dialog_id, close_fn) = open_owned_dialog(
+        ctx.registry,
+        OwnedDialogSpec {
+            title,
+            width: 320.,
+            initial_focus: Rc::new(move |window, cx| focus_view.focus_handle(cx).focus(window, cx)),
+            body: Rc::new(move |_, _| div().w_full().child(render_view.clone()).into_any_element()),
+            on_dismiss: None,
+        },
+        window,
+        cx,
+    );
+    *close_slot.borrow_mut() = Some(close_fn);
+    dialog_id
+}
+
+pub struct PriorityPickerView {
+    current: Priority,
+    selected: usize,
+    palette: CadetPalette,
+    close: CloseSlot,
+    on_pick: PickerCallback<Priority>,
+    focus_handle: FocusHandle,
+}
+
+const PRIORITIES: [Priority; 3] = [Priority::High, Priority::Normal, Priority::Low];
+
+impl PriorityPickerView {
+    fn new(
+        current: Priority,
+        palette: CadetPalette,
+        close: CloseSlot,
+        on_pick: PickerCallback<Priority>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let selected = PRIORITIES.iter().position(|p| *p == current).unwrap_or(1);
+        Self {
+            current,
+            selected,
+            palette,
+            close,
+            on_pick,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    fn confirm(&self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(&priority) = PRIORITIES.get(idx) else {
+            return;
+        };
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+        (self.on_pick)(priority, window, cx);
+    }
+
+    fn cancel(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+    }
+}
+
+impl Focusable for PriorityPickerView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for PriorityPickerView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let weak = cx.weak_entity();
+        v_flex()
+            .id("triage-priority-picker")
+            .track_focus(&self.focus_handle)
+            .w_full()
+            .p(px(12.))
+            .gap(px(4.))
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                let _ = weak.update(cx, |this, cx| match key {
+                    "j" | "down" => {
+                        this.selected = (this.selected + 1).min(PRIORITIES.len() - 1);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "k" | "up" => {
+                        this.selected = this.selected.saturating_sub(1);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        this.confirm(this.selected, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                });
+            })
+            .children(PRIORITIES.iter().enumerate().map(|(idx, &priority)| {
+                let is_selected = idx == self.selected;
+                let is_current = priority == self.current;
+                let weak_click = cx.weak_entity();
+                h_flex()
+                    .id(format!("priority-opt-{}", priority_label(priority)))
+                    .h(px(32.))
+                    .w_full()
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(if is_selected {
+                        palette.surface_selected
+                    } else {
+                        palette.surface_elevated
+                    })
+                    .hover(|s| s.bg(palette.surface_hover))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_click.update(cx, |this, cx| {
+                            this.confirm(idx, window, cx);
+                        });
+                    })
+                    .child(priority_icon(priority, &palette, 14.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(13.))
+                            .font_weight(if is_selected {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(palette.text_primary)
+                            .child(priority_label(priority)),
+                    )
+                    .when(is_current, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette.text_muted)
+                                .child("Current"),
+                        )
+                    })
+            }))
+    }
+}
+
+pub fn open_due_picker(
+    ctx: TriageContext,
+    row: TaskRow,
+    today: jiff::civil::Date,
+    on_submit: impl Fn(Option<String>, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> DialogId {
+    let close_slot: CloseSlot = Rc::new(RefCell::new(None));
+    let reg_for_focus = ctx.registry.clone();
+    let view = cx.new(|cx| {
+        DuePickerView::new(
+            row.summary.due,
+            today,
+            ctx.palette,
+            reg_for_focus,
+            Rc::clone(&close_slot),
+            Rc::new(on_submit),
+            window,
+            cx,
+        )
+    });
+    let focus_input = view.read(cx).input.clone();
+    let render_view = view.clone();
+    let title = format!("Set Due Date · {}", row.summary.key);
+    let (dialog_id, close_fn) = open_owned_dialog(
+        ctx.registry,
+        OwnedDialogSpec {
+            title,
+            width: 380.,
+            initial_focus: Rc::new(move |window, cx| {
+                focus_input.update(cx, |input, cx| input.focus(window, cx));
+            }),
+            body: Rc::new(move |_, _| div().w_full().child(render_view.clone()).into_any_element()),
+            on_dismiss: None,
+        },
+        window,
+        cx,
+    );
+    *close_slot.borrow_mut() = Some(close_fn);
+    dialog_id
+}
+
+pub struct DuePickerView {
+    input: Entity<InputState>,
+    today: jiff::civil::Date,
+    selected_preset: usize,
+    preview: Result<Option<String>, String>,
+    palette: CadetPalette,
+    close: CloseSlot,
+    on_submit: PickerCallback<Option<String>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+const DUE_PRESETS: [(&str, Option<&str>); 4] = [
+    ("Today", Some("today")),
+    ("Tomorrow", Some("tomorrow")),
+    ("+7 days", Some("+7d")),
+    ("Clear due date", None),
+];
+
+impl DuePickerView {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        current_due: Option<String>,
+        today: jiff::civil::Date,
+        palette: CadetPalette,
+        registry: Entity<GpuiShortcutRegistry>,
+        close: CloseSlot,
+        on_submit: PickerCallback<Option<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| {
+            let mut state =
+                InputState::new(window, cx).placeholder("today, tomorrow, +3d, 2026-08-20");
+            if let Some(due) = current_due.as_deref() {
+                state.set_value(due, window, cx);
+            }
+            state
+        });
+        let preview = current_due
+            .as_deref()
+            .map(|raw| resolve_due(raw, today).map(Some).map_err(|e| e.to_string()))
+            .unwrap_or(Ok(None));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    let window_id = window.window_handle().window_id();
+                    registry.update(cx, |reg, _| reg.interrupt(window_id));
+                }
+                InputEvent::Change => {
+                    let raw = state.read(cx).value().to_string();
+                    this.preview = if raw.trim().is_empty() {
+                        Ok(None)
+                    } else {
+                        resolve_due(&raw, this.today)
+                            .map(Some)
+                            .map_err(|e| e.to_string())
+                    };
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_input(window, cx);
+                }
+                InputEvent::Blur => {}
+            },
+        );
+        Self {
+            input,
+            today,
+            selected_preset: 0,
+            preview,
+            palette,
+            close,
+            on_submit,
+            _subscriptions: vec![sub],
+        }
+    }
+
+    fn submit_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.input.read(cx).value().to_string();
+        let trimmed = raw.trim();
+        let value = if trimmed.is_empty() {
+            match DUE_PRESETS[self.selected_preset].1 {
+                Some(spec) => match resolve_due(spec, self.today) {
+                    Ok(date) => Some(date),
+                    Err(_) => return,
+                },
+                None => None,
+            }
+        } else {
+            match resolve_due(trimmed, self.today) {
+                Ok(date) => Some(date),
+                Err(_) => return,
+            }
+        };
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+        (self.on_submit)(value, window, cx);
+    }
+
+    fn apply_preset(&self, spec: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let value = match spec {
+            Some(s) => match resolve_due(s, self.today) {
+                Ok(date) => Some(date),
+                Err(_) => return,
+            },
+            None => None,
+        };
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+        (self.on_submit)(value, window, cx);
+    }
+
+    fn cancel(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+    }
+}
+
+impl Render for DuePickerView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let weak_down = cx.weak_entity();
+        let weak_up = cx.weak_entity();
+        let weak_keys = cx.weak_entity();
+        let weak_save = cx.weak_entity();
+        let weak_cancel = cx.weak_entity();
+        let can_save = self.preview.is_ok();
+
+        v_flex()
+            .id("triage-due-picker")
+            .w_full()
+            .p(px(12.))
+            .gap(px(10.))
+            .capture_action::<MoveDown>(move |_, _, cx| {
+                let _ = weak_down.update(cx, |this, cx| {
+                    this.selected_preset = (this.selected_preset + 1).min(DUE_PRESETS.len() - 1);
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            })
+            .capture_action::<MoveUp>(move |_, _, cx| {
+                let _ = weak_up.update(cx, |this, cx| {
+                    this.selected_preset = this.selected_preset.saturating_sub(1);
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            })
+            .on_key_down(move |event, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let _ = weak_keys.update(cx, |this, cx| match key {
+                    "down" => {
+                        this.selected_preset =
+                            (this.selected_preset + 1).min(DUE_PRESETS.len() - 1);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        this.selected_preset = this.selected_preset.saturating_sub(1);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                });
+            })
+            .child(Input::new(&self.input).cleanable(true))
+            .child(match &self.preview {
+                Ok(Some(resolved)) => div()
+                    .font_family(palette.mono_font)
+                    .text_size(px(11.))
+                    .text_color(palette.success)
+                    .child(format!("→ {resolved}"))
+                    .into_any_element(),
+                Ok(None) => div()
+                    .text_size(px(11.))
+                    .text_color(palette.text_muted)
+                    .child("Empty input uses highlighted preset below.")
+                    .into_any_element(),
+                Err(err) => div()
+                    .text_size(px(11.))
+                    .text_color(palette.danger)
+                    .child(err.clone())
+                    .into_any_element(),
+            })
+            .child(
+                v_flex()
+                    .gap(px(2.))
+                    .children(DUE_PRESETS.iter().enumerate().map(|(idx, &(label, spec))| {
+                        let is_selected = idx == self.selected_preset;
+                        let hint = spec
+                            .and_then(|s| resolve_due(s, self.today).ok())
+                            .unwrap_or_default();
+                        let weak_click = cx.weak_entity();
+                        h_flex()
+                            .id(format!("due-preset-{idx}"))
+                            .h(px(30.))
+                            .w_full()
+                            .px(px(10.))
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                palette.surface_selected
+                            } else {
+                                palette.surface_elevated
+                            })
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_click.update(cx, |this, cx| {
+                                    this.apply_preset(spec, window, cx);
+                                });
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_primary)
+                                    .child(label),
+                            )
+                            .when(!hint.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .font_family(palette.mono_font)
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_muted)
+                                        .child(hint),
+                                )
+                            })
+                    })),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap(px(8.))
+                    .pt(px(4.))
+                    .child(
+                        div()
+                            .id("due-cancel-btn")
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.surface_elevated)
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(palette.text_secondary)
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_cancel.update(cx, |this, cx| {
+                                    this.cancel(window, cx);
+                                });
+                            })
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("due-save-btn")
+                            .h(px(28.))
+                            .px(px(12.))
+                            .rounded(px(5.))
+                            .bg(if can_save {
+                                palette.accent
+                            } else {
+                                palette.surface_selected
+                            })
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if can_save {
+                                palette.accent_foreground
+                            } else {
+                                palette.text_muted
+                            })
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_save.update(cx, |this, cx| {
+                                    this.submit_input(window, cx);
+                                });
+                            })
+                            .child("Apply"),
+                    ),
+            )
+    }
+}
+
+pub fn open_tag_picker(
+    ctx: TriageContext,
+    row: TaskRow,
+    existing_project_tags: Vec<String>,
+    on_submit: impl Fn(Vec<String>, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> DialogId {
+    let close_slot: CloseSlot = Rc::new(RefCell::new(None));
+    let reg_for_focus = ctx.registry.clone();
+    let view = cx.new(|cx| {
+        TagPickerView::new(
+            row.summary.tags,
+            existing_project_tags,
+            ctx.palette,
+            reg_for_focus,
+            Rc::clone(&close_slot),
+            Rc::new(on_submit),
+            window,
+            cx,
+        )
+    });
+    let focus_input = view.read(cx).input.clone();
+    let render_view = view.clone();
+    let title = format!("Edit Tags · {}", row.summary.key);
+    let (dialog_id, close_fn) = open_owned_dialog(
+        ctx.registry,
+        OwnedDialogSpec {
+            title,
+            width: 400.,
+            initial_focus: Rc::new(move |window, cx| {
+                focus_input.update(cx, |input, cx| input.focus(window, cx));
+            }),
+            body: Rc::new(move |_, _| div().w_full().child(render_view.clone()).into_any_element()),
+            on_dismiss: None,
+        },
+        window,
+        cx,
+    );
+    *close_slot.borrow_mut() = Some(close_fn);
+    dialog_id
+}
+
+pub struct TagPickerView {
+    input: Entity<InputState>,
+    selected_tags: BTreeSet<String>,
+    all_tags: BTreeSet<String>,
+    input_error: Option<String>,
+    palette: CadetPalette,
+    close: CloseSlot,
+    on_submit: PickerCallback<Vec<String>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl TagPickerView {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        current_tags: Vec<String>,
+        existing_project_tags: Vec<String>,
+        palette: CadetPalette,
+        registry: Entity<GpuiShortcutRegistry>,
+        close: CloseSlot,
+        on_submit: PickerCallback<Vec<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add a tag and press Enter"));
+        let mut all_tags: BTreeSet<String> = existing_project_tags.into_iter().collect();
+        let mut selected_tags = BTreeSet::new();
+        for tag in current_tags {
+            all_tags.insert(tag.clone());
+            selected_tags.insert(tag);
+        }
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    let window_id = window.window_handle().window_id();
+                    registry.update(cx, |reg, _| reg.interrupt(window_id));
+                }
+                InputEvent::Change => {
+                    let raw = state.read(cx).value().to_string();
+                    this.input_error = if raw.trim().is_empty() {
+                        None
+                    } else {
+                        parse_tag(&raw).err()
+                    };
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, .. } => {
+                    let raw = state.read(cx).value().to_string();
+                    if *secondary || raw.trim().is_empty() {
+                        this.save(window, cx);
+                    } else {
+                        this.add_input_tag(window, cx);
+                    }
+                }
+                InputEvent::Blur => {}
+            },
+        );
+        Self {
+            input,
+            selected_tags,
+            all_tags,
+            input_error: None,
+            palette,
+            close,
+            on_submit,
+            _subscriptions: vec![sub],
+        }
+    }
+
+    fn add_input_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let raw = self.input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            return true;
+        }
+        match parse_tag(&raw) {
+            Ok(tag) => {
+                self.all_tags.insert(tag.clone());
+                self.selected_tags.insert(tag);
+                self.input_error = None;
+                self.input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.input_error = Some(err);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn toggle_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
+        if !self.selected_tags.remove(tag) {
+            self.selected_tags.insert(tag.to_string());
+        }
+        cx.notify();
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.add_input_tag(window, cx) {
+            return;
+        }
+        let tags: Vec<String> = self.selected_tags.iter().cloned().collect();
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+        (self.on_submit)(tags, window, cx);
+    }
+
+    fn cancel(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+    }
+}
+
+impl Render for TagPickerView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let weak_keys = cx.weak_entity();
+        let weak_save = cx.weak_entity();
+        let weak_cancel = cx.weak_entity();
+        let tags: Vec<String> = self.all_tags.iter().cloned().collect();
+
+        v_flex()
+            .id("triage-tag-picker")
+            .w_full()
+            .p(px(12.))
+            .gap(px(10.))
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    let _ = weak_keys.update(cx, |this, cx| {
+                        this.cancel(window, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            })
+            .child(Input::new(&self.input).cleanable(true))
+            .when_some(self.input_error.clone(), |el, err| {
+                el.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(palette.danger)
+                        .child(err),
+                )
+            })
+            .child(
+                v_flex()
+                    .id("tag-picker-scroll")
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .gap(px(2.))
+                    .when(tags.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .py(px(8.))
+                                .text_size(px(12.))
+                                .text_color(palette.text_muted)
+                                .child("No tags yet. Type a name and press Enter."),
+                        )
+                    })
+                    .children(tags.into_iter().map(|tag| {
+                        let checked = self.selected_tags.contains(&tag);
+                        let tag_click = tag.clone();
+                        let weak_toggle = cx.weak_entity();
+                        h_flex()
+                            .id(format!("tag-opt-{tag}"))
+                            .h(px(28.))
+                            .w_full()
+                            .px(px(8.))
+                            .gap(px(8.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(if checked {
+                                palette.accent_muted
+                            } else {
+                                palette.surface_elevated
+                            })
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_toggle.update(cx, |this, cx| {
+                                    this.toggle_tag(&tag_click, cx);
+                                });
+                            })
+                            .child(
+                                div()
+                                    .size(px(14.))
+                                    .rounded(px(3.))
+                                    .border_1()
+                                    .border_color(if checked {
+                                        palette.accent
+                                    } else {
+                                        palette.border_strong
+                                    })
+                                    .bg(if checked {
+                                        palette.accent
+                                    } else {
+                                        palette.canvas
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(checked, |el| {
+                                        el.child(
+                                            Icon::new(IconName::Check)
+                                                .size(px(10.))
+                                                .text_color(palette.accent_foreground),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_primary)
+                                    .child(tag),
+                            )
+                    })),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap(px(8.))
+                    .pt(px(4.))
+                    .child(
+                        div()
+                            .id("tag-cancel-btn")
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.surface_elevated)
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(palette.text_secondary)
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_cancel.update(cx, |this, cx| {
+                                    this.cancel(window, cx);
+                                });
+                            })
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("tag-save-btn")
+                            .h(px(28.))
+                            .px(px(12.))
+                            .rounded(px(5.))
+                            .bg(palette.accent)
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.accent_foreground)
+                            .hover(|s| s.bg(palette.accent_hover))
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_save.update(cx, |this, cx| {
+                                    this.save(window, cx);
+                                });
+                            })
+                            .child("Save Tags"),
+                    ),
+            )
+    }
+}
+
+pub fn open_delete_confirm(
+    ctx: TriageContext,
+    row: TaskRow,
+    on_confirm: impl Fn(WeakEntity<DeleteConfirmView>, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> DialogId {
+    let close_slot: CloseSlot = Rc::new(RefCell::new(None));
+    let closed_flag = Rc::new(Cell::new(false));
+    let view = cx.new(|cx| {
+        DeleteConfirmView::new(
+            row.summary.key.to_string(),
+            row.summary.title,
+            row.backend,
+            ctx.palette,
+            Rc::clone(&close_slot),
+            Rc::clone(&closed_flag),
+            Rc::new(on_confirm),
+            cx,
+        )
+    });
+    let focus_view = view.clone();
+    let render_view = view.clone();
+    let title = format!("Delete {}?", row.summary.key);
+    let (dialog_id, close_fn) = open_owned_dialog(
+        ctx.registry,
+        OwnedDialogSpec {
+            title,
+            width: 400.,
+            initial_focus: Rc::new(move |window, cx| focus_view.focus_handle(cx).focus(window, cx)),
+            body: Rc::new(move |_, _| div().w_full().child(render_view.clone()).into_any_element()),
+            on_dismiss: Some(Rc::new(move |_| closed_flag.set(true))),
+        },
+        window,
+        cx,
+    );
+    *close_slot.borrow_mut() = Some(close_fn);
+    dialog_id
+}
+
+pub struct DeleteConfirmView {
+    key_label: String,
+    title: String,
+    backend: BackendKind,
+    palette: CadetPalette,
+    close: CloseSlot,
+    closed: Rc<Cell<bool>>,
+    submitting: bool,
+    error: Option<String>,
+    on_confirm: DeleteConfirmFn,
+    focus_handle: FocusHandle,
+}
+
+impl DeleteConfirmView {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        key_label: String,
+        title: String,
+        backend: BackendKind,
+        palette: CadetPalette,
+        close: CloseSlot,
+        closed: Rc<Cell<bool>>,
+        on_confirm: DeleteConfirmFn,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            key_label,
+            title,
+            backend,
+            palette,
+            close,
+            closed,
+            submitting: false,
+            error: None,
+            on_confirm,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    pub fn close_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.closed.set(true);
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+    }
+
+    pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.submitting = false;
+        self.error = Some(error);
+        cx.notify();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.get()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.submitting {
+            return;
+        }
+        self.submitting = true;
+        self.error = None;
+        cx.notify();
+        (self.on_confirm)(cx.weak_entity(), window, cx);
+    }
+
+    fn cancel(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_dialog(window, cx);
+    }
+}
+
+impl Focusable for DeleteConfirmView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for DeleteConfirmView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let weak_keys = cx.weak_entity();
+        let weak_cancel = cx.weak_entity();
+        let weak_confirm = cx.weak_entity();
+        let note = match self.backend {
+            BackendKind::Markdown => {
+                "The task file will be deleted. You can revert Markdown project changes with Undo (⌘Z)."
+            }
+            BackendKind::LocalDb => {
+                "This task will be permanently deleted from the local database."
+            }
+            BackendKind::Remote => "This task will be permanently deleted from the remote server.",
+        };
+
+        v_flex()
+            .id("triage-delete-confirm")
+            .track_focus(&self.focus_handle)
+            .w_full()
+            .p(px(16.))
+            .gap(px(12.))
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                let _ = weak_keys.update(cx, |this, cx| match key {
+                    "enter" => {
+                        this.confirm(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.cancel(window, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                });
+            })
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .font_family(palette.mono_font)
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(self.key_label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_primary)
+                            .child(self.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .pt(px(4.))
+                            .text_size(px(12.))
+                            .text_color(palette.text_secondary)
+                            .child(note),
+                    ),
+            )
+            .when_some(self.error.clone(), |el, err| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .p(px(8.))
+                        .gap(px(6.))
+                        .items_start()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(palette.danger.alpha(0.45))
+                        .bg(palette
+                            .danger
+                            .alpha(if palette.is_dark { 0.12 } else { 0.08 }))
+                        .child(svg_icon("icons/triangle-alert.svg", 13., palette.danger))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .text_color(palette.danger)
+                                .child(err),
+                        ),
+                )
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("delete-cancel-btn")
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.surface_elevated)
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(palette.text_secondary)
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_cancel.update(cx, |this, cx| {
+                                    this.cancel(window, cx);
+                                });
+                            })
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("delete-confirm-btn")
+                            .h(px(28.))
+                            .px(px(12.))
+                            .rounded(px(5.))
+                            .bg(if self.submitting {
+                                palette.danger.alpha(0.65)
+                            } else {
+                                palette.danger
+                            })
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if palette.is_dark {
+                                palette.canvas
+                            } else {
+                                palette.accent_foreground
+                            })
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_confirm.update(cx, |this, cx| {
+                                    this.confirm(window, cx);
+                                });
+                            })
+                            .child(if self.submitting {
+                                "Deleting…"
+                            } else {
+                                "Delete Task"
+                            }),
+                    ),
+            )
+    }
+}

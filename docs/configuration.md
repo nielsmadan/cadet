@@ -8,6 +8,7 @@ declares.
 - [Cadet home](#cadet-home)
 - [Registry: `config.toml`](#registry-configtoml)
 - [Remote credentials: `credentials.toml`](#remote-credentials-credentialstoml)
+- [Desktop preferences and shortcuts](#desktop-preferences-and-shortcuts)
 - [Project selection](#project-selection)
 - [Project config: `project.toml`](#project-config-projecttoml)
 - [Due dates and defaults](#due-dates-and-defaults)
@@ -36,6 +37,8 @@ command-line tools such as `git` and `gh` keep files a user edits by hand.
 | `index.db` | The index and offline read cache for all projects ([storage.md](storage.md#index)) | Yes, but the key high-water mark goes with it for local backends ([reconcile.md](reconcile.md#gotchas)) |
 | `repos/<id>.git`, `repos/by-source/` | Git safety net per Markdown project folder ([storage.md](storage.md#git-safety-net)) | Yes, but `undo` history goes with it |
 | `projects/<id>.db`, `projects/<id>.toml` | Default location of a local-db project | No: this is the project's data |
+| `desktop.toml` | Desktop UI preferences (optional) | No, if you want to keep UI settings |
+| `desktop-shortcuts.toml` | Desktop keyboard shortcut overrides (optional) | No, if you want to keep custom bindings |
 
 Set `CADET_HOME` to a scratch directory to try a dev build without touching real projects.
 
@@ -125,6 +128,20 @@ Token resolution order for a remote project:
 
 Cadet warns on stderr if an existing `credentials.toml` exposes group or other permissions
 (`mode & 0o077 != 0`) or if a token is sent over non-loopback `http://`.
+
+## Desktop preferences and shortcuts
+
+`cadet-desktop` stores its own configuration under the same Cadet home directory:
+
+- **`desktop.toml`** (`crates/desktop/src/prefs.rs`): edited with `toml_edit` so unknown keys
+  survive saves, and written via temp file and rename. Keys: `theme_mode` (`"system"`,
+  `"dark"`, or `"light"`), `sidebar_collapsed` (bool), `last_nav` (`"smart:<view>"` or
+  `"project:<id>"`), and `hints_enabled` (bool). If `desktop.toml` fails to parse, the app
+  falls back to defaults, surfaces a banner, and blocks saving so a malformed file is never
+  overwritten.
+- **`desktop-shortcuts.toml`** (`crates/desktop/src/shortcuts.rs`): stores user overrides
+  managed by `gpui-shortcutkit` and configured in Preferences (`Cmd+,`). Global quick capture
+  (`QuickCapture` in `cadet.global`) is unbound by default and can be assigned there.
 
 ## Project selection
 

@@ -5,11 +5,11 @@ Current gaps in the code are listed in [limitations.md](limitations.md).
 
 | To understand | Read |
 |---|---|
-| The source-of-truth boundary, the crates, and how one command runs | [architecture.md](architecture.md) |
+| The source-of-truth boundary, the crates, and how commands and desktop requests run | [architecture.md](architecture.md) |
 | How the index converges with a backend: identity, safety guards, collisions, the key ceiling, undo | [reconcile.md](reconcile.md) |
 | The Markdown task file and its read and write contract, the git safety net, local-db, remote and index schemas | [storage.md](storage.md) |
 | The `cadet-server` HTTP server: deployment, config, WAL backups, security, API and `Storage` trait | [server.md](server.md) |
-| The Cadet home, the registry, `credentials.toml`, project selection, `project.toml`, due dates | [configuration.md](configuration.md) |
+| The Cadet home, the registry, `credentials.toml`, desktop preferences and shortcuts, project selection, `project.toml`, due dates | [configuration.md](configuration.md) |
 | What the code does not handle yet | [limitations.md](limitations.md) |
 | Why the core design choices were made | [decisions/](#decisions) |
 | External task managers Cadet may map to | [reference/](#reference) |

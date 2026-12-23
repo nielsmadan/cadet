@@ -1,7 +1,7 @@
 # Cadet
 
-Cadet is a local-first task manager for the command line. Each project keeps its tasks in a
-backend chosen when the project is created:
+Cadet is a local-first task manager for the command line and macOS desktop. Each project keeps
+its tasks in a backend chosen when the project is created:
 
 - **markdown**: a folder of notes, one file per task with YAML frontmatter. The files stay
   hand-editable and can sit inside an Obsidian vault or a synced folder.
@@ -42,6 +42,31 @@ one for a single command, and `cadet project dirs <id> --add <dir>` selects a pr
 Cadet runs inside that directory.
 
 Run `cadet --help` or `cadet <command> --help` for every command and flag.
+
+## Desktop app
+
+`cadet-desktop` is a GPUI desktop app that reads and writes the same `CADET_HOME` registry and
+project backends as the CLI:
+
+```bash
+just run-app      # cargo run -q -p cadet-desktop
+```
+
+Set `CADET_HOME` to a scratch directory before `just run-app` to try a dev build without
+touching real projects.
+
+| Shortcut | Action |
+|---|---|
+| `Cmd+K` | Command palette |
+| `c` | Quick create task (supports `[tag] title \| body` shorthand) |
+| `/` | Filter tasks |
+| `j` / `k`, `Enter` / `o`, `Esc` | Navigate list, open detail, return to list |
+| `s` / `p` / `d` / `t` / `x` | Set state, priority, due date, tags, or mark done |
+| `e`, `Cmd+Shift+E` | Toggle Markdown body editor, open task file in external editor |
+| `Cmd+Z` | Undo last Markdown project change |
+| `Cmd+Shift+L` | Cycle theme (`System` / `Dark` / `Light`) |
+| `?` (`Shift+/`) | Keyboard shortcuts legend |
+| `Cmd+,` | Preferences (theme and rebindable shortcuts) |
 
 ## Task prerequisites
 
@@ -152,29 +177,32 @@ limitations, and the decision records.
 ## Development
 
 The workspace holds a pure domain crate, application orchestration, three backends, the HTTP
-protocol and server, the read index, and the CLI:
+protocol and server, the read index, the registry, the CLI, and the desktop app:
 
 - `crates/core`: tasks, workflows, validation, identity, the `Backend` trait, and the index view identity resolution reads.
 - `crates/remote-protocol`: HTTP wire DTOs shared by `cadet-server` and `cadet-backend-remote`.
-- `crates/app`: reconciliation, writes, deletion safety, offline cache reads, and the optional git safety net.
+- `crates/app`: reconciliation, writes, deletion safety, offline cache reads, shorthand parsing, and the optional git safety net.
 - `crates/backend-markdown`: one Markdown file per task.
 - `crates/backend-local-db`: canonical SQLite storage with cursor deltas.
 - `crates/backend-remote`: synchronous HTTP client (`ureq` + `rustls`/`ring`) for `cadet-server`.
 - `crates/store-sqlite`: the disposable local read index.
-- `crates/registry`: `config.toml`, the project lock, and opening local projects for the CLI and server.
+- `crates/registry`: `config.toml`, the project lock, and opening local projects for the CLI, server, and desktop app.
 - `crates/cli`: the `cadet` command.
 - `crates/server`: the `cadet-server` HTTP server, serving configured projects or a standalone SQLite database.
+- `crates/desktop`: the `cadet-desktop` GPUI application.
 
 ```bash
 just setup        # fetch dependencies, install git hooks, run doctor
 just check        # tests, clippy with -D warnings, cargo fmt --check
+just check-cli    # CLI-only checks (used on Linux CI)
 just test         # tests only
-just run ls       # run the dev build without installing it
+just run ls       # run the CLI dev build without installing it
+just run-app      # run the desktop dev build without installing it
 CADET_SERVER_TOKEN=dev just serve   # run cadet-server locally
 ```
 
-Every task command reconciles first and can write to project files, so set `CADET_HOME` to a
-scratch directory before `just run`.
+Every task command and desktop refresh reconciles first and can write to project files, so set
+`CADET_HOME` to a scratch directory before `just run` or `just run-app`.
 
 ## Release tooling
 

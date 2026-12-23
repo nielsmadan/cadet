@@ -47,6 +47,10 @@ run *ARGS:
 serve *ARGS:
     @cargo run -q -p cadet-server -- {{ARGS}}
 
+# Run the desktop app without installing.
+run-app *ARGS:
+    @cargo run -q -p cadet-desktop -- {{ARGS}}
+
 # Open the registry in $EDITOR.
 conf:
     @# Second copy of the resolution order in `Registry::home`; keep them in step.
@@ -64,6 +68,13 @@ lint:
 
 format:
     @cargo fmt
+
+# Everything CI runs on Linux (excludes cadet-desktop).
+check-cli:
+    @python3 -B -m unittest discover -s scripts -p 'test_*.py'
+    @cargo test --workspace --exclude cadet-desktop
+    @cargo clippy --workspace --exclude cadet-desktop --all-targets -- -D warnings
+    @cargo fmt --check
 
 # Everything CI runs.
 check:

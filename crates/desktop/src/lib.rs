@@ -1,0 +1,30 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub mod prefs;
+pub mod service;
+pub mod shortcuts;
+pub mod state;
+pub mod theme;
+pub mod views;
+pub mod watcher;
+pub mod window;
+
+#[derive(Debug, Clone)]
+pub struct DesktopConfig {
+    pub cadet_home: PathBuf,
+    pub enable_global_hotkeys: bool,
+    pub enable_watcher: bool,
+    pub watcher_poll_interval: Option<Duration>,
+}
+
+impl DesktopConfig {
+    pub fn from_env() -> Self {
+        Self {
+            cadet_home: cadet_registry::Registry::home(),
+            enable_global_hotkeys: true,
+            enable_watcher: true,
+            watcher_poll_interval: None,
+        }
+    }
+}

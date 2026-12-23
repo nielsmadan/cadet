@@ -216,12 +216,12 @@ impl App {
     }
 
     pub fn indexed_paths(&self) -> Result<Vec<String>, AppError> {
-        Ok(self
-            .index
-            .view(&self.project)?
+        let view = self.index.view(&self.project)?;
+        Ok(view
             .entries
             .into_iter()
             .map(|entry| entry.path)
+            .chain(view.pending.into_keys())
             .collect())
     }
 

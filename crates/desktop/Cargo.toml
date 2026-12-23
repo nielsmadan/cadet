@@ -1,0 +1,33 @@
+[package]
+name = "cadet-desktop"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "cadet_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cadet-desktop"
+path = "src/main.rs"
+
+[dependencies]
+cadet-app = { path = "../app" }
+cadet-core = { path = "../core" }
+cadet-registry = { path = "../registry" }
+cadet-store-sqlite = { path = "../store-sqlite" }
+async-channel = "2"
+gpui = "0.3.0"
+gpui-component = "1.1.0"
+gpui-kit-assets = "1.1.0"
+gpui-platform = { version = "=0.3.0", package = "gpui_platform", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+gpui-shortcutkit = "0.1.0"
+jiff.workspace = true
+notify = "8"
+toml_edit.workspace = true
+
+[dev-dependencies]
+cadet-backend-local-db = { path = "../backend-local-db" }
+cadet-backend-markdown = { path = "../backend-markdown" }
+gpui = { version = "0.3.0", features = ["test-support"] }
+tempfile = "3"

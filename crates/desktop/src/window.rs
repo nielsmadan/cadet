@@ -1,0 +1,6606 @@
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use cadet_app::{GRACE_MS, TaskChanges};
+use cadet_core::{FieldValue, Priority};
+use cadet_registry::BackendKind;
+use gpui::{
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TitlebarOptions, WeakEntity,
+    Window, WindowBounds, WindowOptions, div, point, prelude::FluentBuilder as _, px, size,
+};
+use gpui_component::Root;
+use gpui_component::h_flex;
+use gpui_component::input::{InputEvent, InputState};
+use gpui_shortcutkit::{ActiveContextGuard, ShortcutHintOverlay, ShortcutHost};
+
+use crate::DesktopConfig;
+use crate::prefs::{DesktopPrefs, ThemeMode};
+use crate::service::{
+    CadetWorker, CreateDraft, ServiceError, TaskRef, WorkerCommand, WorkerEnqueue, WorkerEvent,
+    now_ms, project_display_name, today_local,
+};
+use crate::shortcuts::{
+    AppAction, CTX_APP, CTX_DETAIL, CTX_LIST, CommandContext, DetailAction, GlobalAction,
+    ListAction, SecondaryWindowSlot, SettingsCallbacks, SettingsWindowController, ShortcutRuntime,
+    WindowCommand, build_shortcut_registry,
+};
+use crate::state::{AppModel, NavTarget, Route, SmartView, allowed_transitions};
+use crate::theme::{CadetPalette, apply_theme};
+use crate::views::create::{
+    CreateContext, CreateProjectOption, QuickCreateView, open_quick_create_modal,
+};
+use crate::views::detail::{
+    CustomFieldEditor, DetailEditorState, DetailViewProps, ExternalConflict, PendingDetailSave,
+    detail_prerequisite_candidates, open_enum_picker, open_prerequisite_picker, render_detail_view,
+};
+use crate::views::glyphs::svg_icon;
+use crate::views::list::{ListViewProps, render_list_view, selected_child_index};
+use crate::views::sidebar::render_sidebar;
+use crate::views::triage::{
+    DeleteConfirmView, TriageContext, open_delete_confirm, open_due_picker, open_priority_picker,
+    open_state_picker, open_tag_picker,
+};
+use crate::watcher::ProjectWatcher;
+
+const TOAST_DURATION: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Clone)]
+struct PendingTriageUpdate {
+    project_id: String,
+    uid: String,
+    changes: TaskChanges,
+    success_toast: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ToastState {
+    message: String,
+    is_error: bool,
+}
+
+#[derive(Clone)]
+struct ActiveQuickCreate {
+    view: WeakEntity<QuickCreateView>,
+    in_flight: Option<(u64, bool)>,
+}
+
+fn split_shell_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                in_token = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    current.push(c);
+                }
+            }
+            '"' => {
+                in_token = true;
+                while let Some(c) = chars.next() {
+                    if c == '"' {
+                        break;
+                    }
+                    if c == '\\'
+                        && let Some(&next) = chars.peek()
+                        && matches!(next, '"' | '\\' | '$' | '`')
+                    {
+                        current.push(chars.next().unwrap());
+                        continue;
+                    }
+                    current.push(c);
+                }
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    words.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            c => {
+                in_token = true;
+                current.push(c);
+            }
+        }
+    }
+
+    if in_token {
+        words.push(current);
+    }
+    words
+}
+
+pub fn external_editor_command(
+    path: &Path,
+    gui_editor_env: Option<&str>,
+) -> (String, Vec<OsString>) {
+    let path_arg = if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Path::new(".").join(path).into_os_string()
+    } else {
+        path.as_os_str().to_os_string()
+    };
+    if let Some(raw) = gui_editor_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut parts = split_shell_words(raw).into_iter();
+        if let Some(program) = parts.next().filter(|p| !p.is_empty()) {
+            let mut args: Vec<OsString> = parts.map(OsString::from).collect();
+            args.push(path_arg);
+            return (program, args);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let program = "open".to_string();
+    #[cfg(not(target_os = "macos"))]
+    let program = "xdg-open".to_string();
+    (program, vec![path_arg])
+}
+
+pub fn open_in_external_editor_with_env(
+    path: &Path,
+    gui_editor_env: Option<&str>,
+) -> Result<(), String> {
+    let (program, args) = external_editor_command(path, gui_editor_env);
+    let output = std::process::Command::new(&program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|err| format!("Failed to launch `{program}`: {err}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let detail = if stderr.is_empty() {
+        format!("exited with {}", output.status)
+    } else {
+        stderr
+    };
+    Err(format!("Editor `{program}` failed: {detail}"))
+}
+
+pub fn open_in_external_editor(path: &Path) -> Result<(), String> {
+    let gui_editor = std::env::var("CADET_GUI_EDITOR").ok();
+    open_in_external_editor_with_env(path, gui_editor.as_deref())
+}
+
+pub struct MainWindowController {
+    config: DesktopConfig,
+    shortcuts: Rc<ShortcutRuntime>,
+    slot: Rc<RefCell<SecondaryWindowSlot>>,
+    active_view: Rc<RefCell<Option<WeakEntity<CadetWindow>>>>,
+    pending_quick_create: Rc<Cell<bool>>,
+    today_override: Cell<Option<jiff::civil::Date>>,
+    _close_sub: Subscription,
+}
+
+impl MainWindowController {
+    pub fn new(config: DesktopConfig, cx: &mut App) -> Rc<Self> {
+        let shortcuts = Rc::new(build_shortcut_registry(
+            &config.cadet_home,
+            config.enable_global_hotkeys,
+            cx,
+        ));
+        let slot = Rc::new(RefCell::new(SecondaryWindowSlot::Closed));
+        let active_view = Rc::new(RefCell::new(None::<WeakEntity<CadetWindow>>));
+        let pending_quick_create = Rc::new(Cell::new(false));
+
+        let slot_close = Rc::clone(&slot);
+        let view_close = Rc::clone(&active_view);
+        let close_sub = cx.on_window_closed(move |_, window_id| {
+            let mut guard = slot_close.borrow_mut();
+            if matches!(*guard, SecondaryWindowSlot::Open(h) if h.window_id() == window_id) {
+                *guard = SecondaryWindowSlot::Closed;
+                *view_close.borrow_mut() = None;
+            }
+        });
+
+        let controller = Rc::new(Self {
+            config,
+            shortcuts,
+            slot,
+            active_view,
+            pending_quick_create,
+            today_override: Cell::new(None),
+            _close_sub: close_sub,
+        });
+
+        let view_source = Rc::clone(&controller.active_view);
+        controller.shortcuts.set_command_source(move |query, app| {
+            view_source
+                .borrow()
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .map(|view| {
+                    view.read_with(app, |this, _| {
+                        CommandContext::from_model(&this.model, query)
+                    })
+                })
+                .unwrap_or_default()
+        });
+
+        let weak_ctrl = Rc::downgrade(&controller);
+        controller.shortcuts.set_command_handler(
+            move |cmd, maybe_window, app| {
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    return;
+                };
+                if matches!(cmd, WindowCommand::Global(GlobalAction::QuickCapture)) {
+                    match maybe_window {
+                        Some(w) => {
+                            if let Some(view) = ctrl.active_view() {
+                                view.update(app, |this, cx| {
+                                    this.handle_global_quick_capture(w, cx);
+                                });
+                            }
+                        }
+                        None => ctrl.trigger_quick_capture(app),
+                    }
+                    return;
+                }
+                if let Some(view) = ctrl.active_view() {
+                    view.update(app, |this, cx| {
+                        this.dispatch_window_command(cmd, maybe_window, cx);
+                    });
+                }
+            },
+            cx,
+        );
+
+        let view_persist = Rc::clone(&controller.active_view);
+        controller
+            .shortcuts
+            .set_persistence_notice_handler(move |_, app| {
+                if let Some(view) = view_persist.borrow().as_ref().and_then(WeakEntity::upgrade) {
+                    view.update(app, |_, cx| cx.notify());
+                }
+            });
+
+        let view_global = Rc::clone(&controller.active_view);
+        controller
+            .shortcuts
+            .set_global_activator_notice_handler(move |_, app| {
+                if let Some(view) = view_global.borrow().as_ref().and_then(WeakEntity::upgrade) {
+                    view.update(app, |_, cx| cx.notify());
+                }
+            });
+
+        controller
+    }
+
+    pub fn shortcuts(&self) -> &Rc<ShortcutRuntime> {
+        &self.shortcuts
+    }
+
+    pub fn slot(&self) -> SecondaryWindowSlot {
+        *self.slot.borrow()
+    }
+
+    pub fn active_view(&self) -> Option<Entity<CadetWindow>> {
+        self.active_view
+            .borrow()
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+    }
+
+    pub fn set_today_override(&self, date: Option<jiff::civil::Date>) {
+        self.today_override.set(date);
+    }
+
+    pub fn open_or_focus(self: &Rc<Self>, cx: &mut App) {
+        match *self.slot.borrow() {
+            SecondaryWindowSlot::Opening => return,
+            SecondaryWindowSlot::Open(handle) => {
+                if cx.windows().contains(&handle) {
+                    cx.activate(true);
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.activate_window();
+                        });
+                    });
+                    return;
+                }
+                *self.slot.borrow_mut() = SecondaryWindowSlot::Closed;
+                *self.active_view.borrow_mut() = None;
+            }
+            SecondaryWindowSlot::Closed => {}
+        }
+
+        *self.slot.borrow_mut() = SecondaryWindowSlot::Opening;
+        let bounds = Bounds::centered(None, size(px(1220.0), px(760.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Cadet".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.0), px(12.0))),
+            }),
+            ..Default::default()
+        };
+
+        let config = self.config.clone();
+        let shortcuts = Rc::clone(&self.shortcuts);
+        let active_view = Rc::clone(&self.active_view);
+        let today_override = self.today_override.get();
+        let open_task = cx.open_window(options, move |window, cx| {
+            let view: Entity<CadetWindow> = cx.new(|cx| {
+                let mut win = CadetWindow::new_with_shortcuts(config, shortcuts, window, cx);
+                if let Some(date) = today_override {
+                    win.set_today_override(Some(date));
+                }
+                win
+            });
+            *active_view.borrow_mut() = Some(view.downgrade());
+            window.activate_window();
+            cx.new(|cx| Root::new(view, window, cx))
+        });
+
+        let slot = Rc::clone(&self.slot);
+        let pending_qc = Rc::clone(&self.pending_quick_create);
+        let active_view_done = Rc::clone(&self.active_view);
+        cx.spawn(async move |cx| match open_task.await {
+            Ok(handle) => {
+                *slot.borrow_mut() = SecondaryWindowSlot::Open(handle.into());
+                if pending_qc.replace(false) {
+                    cx.update(|cx| {
+                        cx.activate(true);
+                        let _ = handle.update(cx, |root, window, cx| {
+                            window.activate_window();
+                            let view = root.view().clone();
+                            if let Ok(cadet) = view.downcast::<CadetWindow>() {
+                                cadet.update(cx, |this, cx| {
+                                    this.open_quick_create(window, cx);
+                                });
+                            }
+                        });
+                    });
+                }
+            }
+            Err(err) => {
+                eprintln!("failed to open main window: {err:#}");
+                *slot.borrow_mut() = SecondaryWindowSlot::Closed;
+                *active_view_done.borrow_mut() = None;
+                pending_qc.set(false);
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_quick_capture(self: &Rc<Self>, cx: &mut App) {
+        cx.activate(true);
+        if let SecondaryWindowSlot::Open(handle) = *self.slot.borrow()
+            && cx.windows().contains(&handle)
+        {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |root, window, cx| {
+                    if let Ok(root) = root.downcast::<Root>() {
+                        let view = root.read(cx).view().clone();
+                        if let Ok(cadet) = view.downcast::<CadetWindow>() {
+                            cadet.update(cx, |this, cx| {
+                                this.handle_global_quick_capture(window, cx);
+                            });
+                        }
+                    }
+                });
+            });
+            return;
+        }
+        self.pending_quick_create.set(true);
+        self.open_or_focus(cx);
+    }
+
+    pub fn with_main_window(
+        &self,
+        cx: &mut App,
+        f: impl FnOnce(&mut CadetWindow, &mut Window, &mut Context<CadetWindow>) + 'static,
+    ) {
+        if let SecondaryWindowSlot::Open(handle) = *self.slot.borrow()
+            && cx.windows().contains(&handle)
+        {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |root, window, cx| {
+                    if let Ok(root) = root.downcast::<Root>() {
+                        let view = root.read(cx).view().clone();
+                        if let Ok(cadet) = view.downcast::<CadetWindow>() {
+                            cadet.update(cx, |this, cx| f(this, window, cx));
+                        }
+                    }
+                });
+            });
+        }
+    }
+}
+
+pub struct CadetWindow {
+    config: DesktopConfig,
+    window_handle: AnyWindowHandle,
+    prefs: DesktopPrefs,
+    prefs_notice: Option<String>,
+    prefs_save_dirty: bool,
+    prefs_save_task: Option<Task<()>>,
+    palette: CadetPalette,
+    model: AppModel,
+    worker: CadetWorker,
+    watcher: Option<ProjectWatcher>,
+    watcher_notice: Option<String>,
+    shortcuts: Rc<ShortcutRuntime>,
+    settings_controller: SettingsWindowController,
+    focus_handle: FocusHandle,
+    search_input: Entity<InputState>,
+    list_scroll_handle: ScrollHandle,
+    _app_context_guard: Option<ActiveContextGuard>,
+    route_context_guard: Option<ActiveContextGuard>,
+    triage_request_seq: u64,
+    pending_triage_updates: HashMap<u64, PendingTriageUpdate>,
+    pending_triage_toasts: HashMap<(String, u64), String>,
+    detail_editor: Option<DetailEditorState>,
+    pending_detail_saves: HashMap<u64, PendingDetailSave>,
+    queued_detail_save: Option<(TaskChanges, PendingDetailSave)>,
+    detail_force_reload_gen: Option<u64>,
+    active_delete_dialog: Option<(u64, WeakEntity<DeleteConfirmView>)>,
+    active_quick_create: Option<ActiveQuickCreate>,
+    pending_quick_create_on_load: bool,
+    external_editor_override: Option<Option<String>>,
+    grace_deadline_ms: Option<i64>,
+    grace_retry_state: HashMap<String, (i64, u32, i64)>,
+    grace_task: Option<Task<()>>,
+    toast: Option<ToastState>,
+    toast_task: Option<Task<()>>,
+    active_requests: usize,
+    was_active: bool,
+    today_override: Option<jiff::civil::Date>,
+    _tasks: Vec<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl CadetWindow {
+    pub fn new(config: DesktopConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let shortcuts = Rc::new(build_shortcut_registry(
+            &config.cadet_home,
+            config.enable_global_hotkeys,
+            cx,
+        ));
+
+        let weak_source = cx.weak_entity();
+        shortcuts.set_command_source(move |query, app| {
+            weak_source
+                .read_with(app, |this, _| {
+                    CommandContext::from_model(&this.model, query)
+                })
+                .unwrap_or_default()
+        });
+
+        let weak_handler = cx.weak_entity();
+        shortcuts.set_command_handler(
+            move |cmd, maybe_window, app| {
+                let _ = weak_handler.update(app, |this, cx| {
+                    this.dispatch_window_command(cmd, maybe_window, cx);
+                });
+            },
+            cx,
+        );
+
+        let weak_persist = cx.weak_entity();
+        shortcuts.set_persistence_notice_handler(move |_, app| {
+            let _ = weak_persist.update(app, |_, cx| cx.notify());
+        });
+
+        let weak_global = cx.weak_entity();
+        shortcuts.set_global_activator_notice_handler(move |_, app| {
+            let _ = weak_global.update(app, |_, cx| cx.notify());
+        });
+
+        Self::init_with_shortcuts(config, shortcuts, window, cx)
+    }
+
+    pub fn new_with_shortcuts(
+        config: DesktopConfig,
+        shortcuts: Rc<ShortcutRuntime>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::init_with_shortcuts(config, shortcuts, window, cx)
+    }
+
+    fn init_with_shortcuts(
+        config: DesktopConfig,
+        shortcuts: Rc<ShortcutRuntime>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (prefs, prefs_notice) = DesktopPrefs::load_from(&config.cadet_home);
+        let palette = apply_theme(prefs.theme_mode, window.appearance(), cx);
+        let mut model = AppModel::new(config.cadet_home.clone(), prefs.theme_mode);
+        model.sidebar_collapsed = prefs.sidebar_collapsed;
+        if let Some(last_nav) = prefs.last_nav.as_deref().and_then(parse_nav_target) {
+            model.nav = last_nav;
+        }
+
+        let worker = CadetWorker::new(config.cadet_home.clone());
+        let (watcher, watcher_notice) = if config.enable_watcher {
+            let watcher_res = match config.watcher_poll_interval {
+                Some(poll_interval) => {
+                    ProjectWatcher::new_polling(crate::watcher::DEFAULT_DEBOUNCE, poll_interval)
+                }
+                None => ProjectWatcher::with_default_debounce(),
+            };
+            match watcher_res {
+                Ok(w) => (Some(w), None),
+                Err(err) => (None, Some(format!("File watcher unavailable: {err}"))),
+            }
+        } else {
+            (None, None)
+        };
+
+        let settings_controller = SettingsWindowController::new(cx);
+        let focus_handle = cx.focus_handle();
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tasks…"));
+        let window_handle = window.window_handle();
+        let window_id = window_handle.window_id();
+
+        let _app_context_guard = shortcuts.activate_context(window_id, CTX_APP, cx).ok();
+        let route_context_guard = shortcuts.activate_context(window_id, CTX_LIST, cx).ok();
+
+        let worker_rx = worker.events();
+        let worker_task = cx.spawn_in(window, async move |weak, cx| {
+            while let Ok(event) = worker_rx.recv().await {
+                if weak
+                    .update_in(cx, |this, window, cx| {
+                        this.handle_worker_event(event, window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut tasks = vec![worker_task];
+        if let Some(watcher_ref) = &watcher {
+            let watch_rx = watcher_ref.events();
+            tasks.push(cx.spawn_in(window, async move |weak, cx| {
+                while let Ok(project_id) = watch_rx.recv().await {
+                    if weak
+                        .update_in(cx, |this, _, cx| {
+                            this.request_refresh_project(&project_id, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
+
+        let search_sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    let window_id = window.window_handle().window_id();
+                    this.shortcuts.interrupt_pending_chords(window_id, cx);
+                }
+                InputEvent::Change => {
+                    this.model.filter.query = state.read(cx).value().to_string();
+                    this.model.reconcile_selection();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.focus_list(window, cx);
+                }
+                InputEvent::Blur => {}
+            },
+        );
+
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            this.sync_appearance(window, cx);
+        });
+
+        let was_active = window.is_window_active();
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            let is_active = window.is_window_active();
+            if is_active && !this.was_active {
+                this.request_refresh_workspace(cx);
+            }
+            this.was_active = is_active;
+        });
+
+        focus_handle.focus(window, cx);
+
+        let mut this = Self {
+            config,
+            window_handle,
+            prefs,
+            prefs_notice,
+            prefs_save_dirty: false,
+            prefs_save_task: None,
+            palette,
+            model,
+            worker,
+            watcher,
+            watcher_notice,
+            shortcuts,
+            settings_controller,
+            focus_handle,
+            search_input,
+            list_scroll_handle: ScrollHandle::new(),
+            _app_context_guard,
+            route_context_guard,
+            triage_request_seq: 0,
+            pending_triage_updates: HashMap::new(),
+            pending_triage_toasts: HashMap::new(),
+            detail_editor: None,
+            pending_detail_saves: HashMap::new(),
+            queued_detail_save: None,
+            detail_force_reload_gen: None,
+            active_delete_dialog: None,
+            active_quick_create: None,
+            pending_quick_create_on_load: false,
+            external_editor_override: None,
+            grace_deadline_ms: None,
+            grace_retry_state: HashMap::new(),
+            grace_task: None,
+            toast: None,
+            toast_task: None,
+            active_requests: 0,
+            was_active,
+            today_override: None,
+            _tasks: tasks,
+            _subscriptions: vec![search_sub, appearance_sub, activation_sub],
+        };
+        this.request_refresh_workspace(cx);
+        this
+    }
+
+    pub fn model(&self) -> &AppModel {
+        &self.model
+    }
+
+    pub fn detail_editor(&self) -> Option<&DetailEditorState> {
+        self.detail_editor.as_ref()
+    }
+
+    pub fn detail_editor_mut(&mut self) -> Option<&mut DetailEditorState> {
+        self.detail_editor.as_mut()
+    }
+
+    pub fn detail_has_unsaved_edits(&self) -> bool {
+        self.detail_editor
+            .as_ref()
+            .is_some_and(DetailEditorState::is_dirty)
+    }
+
+    pub fn show_notice(
+        &mut self,
+        message: impl Into<String>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_toast(message, is_error, cx);
+    }
+
+    pub fn search_input(&self) -> &Entity<InputState> {
+        &self.search_input
+    }
+
+    pub fn shortcuts(&self) -> &ShortcutRuntime {
+        &self.shortcuts
+    }
+
+    pub fn settings_controller(&self) -> &SettingsWindowController {
+        &self.settings_controller
+    }
+
+    pub fn prefs(&self) -> &DesktopPrefs {
+        &self.prefs
+    }
+
+    pub fn palette(&self) -> CadetPalette {
+        self.palette
+    }
+
+    pub fn today(&self) -> jiff::civil::Date {
+        self.today_override.unwrap_or_else(today_local)
+    }
+
+    pub fn set_today_override(&mut self, date: Option<jiff::civil::Date>) {
+        self.today_override = date;
+    }
+
+    pub fn focus_list(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn select_nav(&mut self, nav: NavTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.route != Route::List && self.detail_has_unsaved_edits() {
+            self.show_toast("Save or discard unsaved edits before leaving.", true, cx);
+            return;
+        }
+        self.model.nav = nav.clone();
+        if self.model.route != Route::List {
+            self.pop_detail_internal(window, cx);
+        }
+        self.model.reconcile_selection();
+        self.scroll_selection_into_view();
+        self.prefs.last_nav = Some(format_nav_target(&nav));
+        self.save_prefs(cx);
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn select_task_row(
+        &mut self,
+        task_ref: TaskRef,
+        open_detail: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.selected_task = Some(task_ref.clone());
+        self.scroll_selection_into_view();
+        if open_detail {
+            self.push_detail(task_ref, window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn push_detail(&mut self, task_ref: TaskRef, window: &mut Window, cx: &mut Context<Self>) {
+        let keep_editor = self
+            .detail_editor
+            .as_ref()
+            .is_some_and(|editor| editor.matches(&task_ref.project_id, &task_ref.uid));
+        if !keep_editor {
+            if self.detail_editor.is_some() && self.detail_has_unsaved_edits() {
+                self.show_toast(
+                    "Save or discard unsaved edits before opening another task.",
+                    true,
+                    cx,
+                );
+                return;
+            }
+            self.detail_editor = None;
+            self.pending_detail_saves.clear();
+            self.queued_detail_save = None;
+            self.detail_force_reload_gen = None;
+        }
+        let generation = self.model.next_detail_gen();
+        self.model.push_detail(task_ref.clone());
+        self.swap_route_context(CTX_DETAIL, window, cx);
+        self.send_worker(WorkerCommand::LoadDetail {
+            project_id: task_ref.project_id,
+            uid: task_ref.uid,
+            generation,
+        });
+        cx.notify();
+    }
+
+    pub fn pop_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail_has_unsaved_edits() {
+            self.show_toast("Save or discard unsaved edits before leaving.", true, cx);
+            return;
+        }
+        self.pop_detail_internal(window, cx);
+        self.scroll_selection_into_view();
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn pop_detail_internal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.detail_editor = None;
+        self.pending_detail_saves.clear();
+        self.queued_detail_save = None;
+        self.detail_force_reload_gen = None;
+        self.model.pop_detail();
+        self.swap_route_context(CTX_LIST, window, cx);
+    }
+
+    pub fn handle_detail_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.detail_editor.as_mut() {
+            if editor.body_editing() {
+                editor.exit_body_edit();
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+                return;
+            }
+            if editor.has_focused_input(window, cx) {
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+                return;
+            }
+        }
+        self.pop_detail(window, cx);
+    }
+
+    pub fn set_detail_body_editing(
+        &mut self,
+        editing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let registry = self.shortcuts.registry.clone();
+        let Some(editor) = self.detail_editor.as_mut() else {
+            return;
+        };
+        if editing {
+            editor.enter_body_edit(window, cx, &registry);
+        } else {
+            editor.exit_body_edit();
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_detail_body_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let currently_editing = self
+            .detail_editor
+            .as_ref()
+            .is_some_and(DetailEditorState::body_editing);
+        self.set_detail_body_editing(!currently_editing, window, cx);
+    }
+
+    pub fn commit_detail_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.detail_editor.as_mut() else {
+            return;
+        };
+        let raw = editor.title_input.read(cx).value().to_string();
+        if let Err(err) = cadet_app::check_title(&raw) {
+            editor.title_error = Some(err);
+            cx.notify();
+            return;
+        }
+        editor.title_error = None;
+        if raw == editor.detail.task.title {
+            editor.title_dirty = false;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let expected_revision = editor.base_revision.clone();
+        let changes = TaskChanges {
+            title: Some(raw.clone()),
+            ..Default::default()
+        };
+        self.send_detail_update(
+            changes,
+            PendingDetailSave {
+                title: Some(raw),
+                ..Default::default()
+            },
+            expected_revision,
+            cx,
+        );
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn discard_detail_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.detail_editor.as_mut() {
+            editor.discard_title(window, cx);
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn commit_detail_body(
+        &mut self,
+        exit_edit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.detail_editor.as_ref() else {
+            return;
+        };
+        let raw = editor.body_textarea.read(cx).value().to_string();
+        if raw == editor.detail.task.body {
+            if let Some(editor) = self.detail_editor.as_mut() {
+                editor.body_dirty = false;
+                if exit_edit {
+                    editor.exit_body_edit();
+                }
+            }
+            if exit_edit {
+                self.focus_handle.focus(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let expected_revision = editor.base_revision.clone();
+        let changes = TaskChanges {
+            body: Some(raw.clone()),
+            ..Default::default()
+        };
+        self.send_detail_update(
+            changes,
+            PendingDetailSave {
+                body: Some(raw),
+                exit_body_edit: exit_edit,
+                ..Default::default()
+            },
+            expected_revision,
+            cx,
+        );
+        if exit_edit {
+            self.focus_handle.focus(window, cx);
+        }
+    }
+
+    pub fn discard_detail_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.detail_editor.as_mut() {
+            editor.discard_body(window, cx);
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn commit_detail_custom_field(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.detail_editor.as_mut() else {
+            return;
+        };
+        let (changes, pending) = match editor.build_single_field_change(name, window, cx) {
+            Ok(Some(res)) => res,
+            Ok(None) => {
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+                return;
+            }
+            Err(_) => {
+                cx.notify();
+                return;
+            }
+        };
+        let expected_revision = editor.base_revision.clone();
+        self.send_detail_update(changes, pending, expected_revision, cx);
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn commit_detail_list_field_input(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.detail_editor.as_mut() else {
+            return;
+        };
+        let Some(CustomFieldEditor::List { items, input, .. }) = editor.custom_fields.get(name)
+        else {
+            return;
+        };
+        let raw = input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            return;
+        }
+        let next = crate::views::detail::merge_list_items(items, &raw);
+        let disk_matches =
+            editor.detail.task.fields.get(name) == Some(&FieldValue::List(next.clone()));
+        if next == *items && disk_matches {
+            if let Some(CustomFieldEditor::List {
+                input,
+                items_dirty,
+                input_dirty,
+                cleared,
+                error,
+                ..
+            }) = editor.custom_fields.get_mut(name)
+            {
+                input.update(cx, |state, cx| state.set_value("", window, cx));
+                *items_dirty = false;
+                *input_dirty = false;
+                *cleared = false;
+                *error = None;
+            }
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(CustomFieldEditor::List {
+            items,
+            items_dirty,
+            cleared,
+            error,
+            ..
+        }) = editor.custom_fields.get_mut(name)
+        {
+            *items = next.clone();
+            *items_dirty = !disk_matches;
+            *cleared = false;
+            *error = None;
+        }
+        let expected_revision = editor.base_revision.clone();
+        let mut changes = TaskChanges::default();
+        changes
+            .fields
+            .insert(name.to_string(), Some(FieldValue::List(next.clone())));
+        let mut pending = PendingDetailSave::default();
+        pending
+            .list_commits
+            .insert(name.to_string(), (next, Some(raw), false));
+        self.send_detail_update(changes, pending, expected_revision, cx);
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn remove_detail_list_item(
+        &mut self,
+        name: &str,
+        item: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.detail_editor.as_mut() else {
+            return;
+        };
+        let Some(CustomFieldEditor::List { items, .. }) = editor.custom_fields.get(name) else {
+            return;
+        };
+        let next: Vec<String> = items
+            .iter()
+            .filter(|i| i.as_str() != item)
+            .cloned()
+            .collect();
+        if next == *items {
+            return;
+        }
+        let disk_matches =
+            editor.detail.task.fields.get(name) == Some(&FieldValue::List(next.clone()));
+        if let Some(CustomFieldEditor::List {
+            items,
+            items_dirty,
+            cleared,
+            error,
+            ..
+        }) = editor.custom_fields.get_mut(name)
+        {
+            *items = next.clone();
+            *items_dirty = !disk_matches;
+            *cleared = false;
+            *error = None;
+        }
+        let expected_revision = editor.base_revision.clone();
+        let mut changes = TaskChanges::default();
+        changes
+            .fields
+            .insert(name.to_string(), Some(FieldValue::List(next.clone())));
+        let mut pending = PendingDetailSave::default();
+        pending
+            .list_commits
+            .insert(name.to_string(), (next, None, false));
+        self.send_detail_update(changes, pending, expected_revision, cx);
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn set_detail_bool_field(
+        &mut self,
+        name: &str,
+        value: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.detail_editor.as_mut() else {
+            return;
+        };
+        let disk_matches = editor.detail.task.fields.get(name) == Some(&FieldValue::Bool(value));
+        let cur_matches = matches!(
+            editor.custom_fields.get(name),
+            Some(CustomFieldEditor::Bool { value: Some(cur), .. }) if *cur == value
+        );
+        if disk_matches && cur_matches {
+            self.focus_handle.focus(window, cx);
+            return;
+        }
+        if let Some(CustomFieldEditor::Bool {
+            value: cur,
+            dirty,
+            error,
+            ..
+        }) = editor.custom_fields.get_mut(name)
+        {
+            *cur = Some(value);
+            *dirty = !disk_matches;
+            *error = None;
+        }
+        if disk_matches {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let expected_revision = editor.base_revision.clone();
+        let mut changes = TaskChanges::default();
+        changes
+            .fields
+            .insert(name.to_string(), Some(FieldValue::Bool(value)));
+        let mut pending = PendingDetailSave::default();
+        pending.bool_values.insert(name.to_string(), Some(value));
+        self.send_detail_update(changes, pending, expected_revision, cx);
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn open_detail_enum_picker(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.detail_editor.as_ref() else {
+            return;
+        };
+        let Some(CustomFieldEditor::Enum { options, value, .. }) = editor.custom_fields.get(name)
+        else {
+            return;
+        };
+        let field_name = name.to_string();
+        let field_for_cb = field_name.clone();
+        let current = value.clone();
+        let options = options.clone();
+        let weak = cx.weak_entity();
+        open_enum_picker(
+            TriageContext {
+                registry: self.shortcuts.registry.clone(),
+                palette: self.palette,
+            },
+            field_name,
+            current,
+            options,
+            move |choice, _, app| {
+                let _ = weak.update(app, |this, cx| {
+                    let Some(editor) = this.detail_editor.as_mut() else {
+                        return;
+                    };
+                    let disk_matches = editor.detail.task.fields.get(&field_for_cb)
+                        == Some(&FieldValue::Str(choice.clone()));
+                    let cur_matches = matches!(
+                        editor.custom_fields.get(&field_for_cb),
+                        Some(CustomFieldEditor::Enum { value: Some(cur), .. }) if cur == &choice
+                    );
+                    if disk_matches && cur_matches {
+                        return;
+                    }
+                    if let Some(CustomFieldEditor::Enum {
+                        value: cur,
+                        dirty,
+                        error,
+                        ..
+                    }) = editor.custom_fields.get_mut(&field_for_cb)
+                    {
+                        *cur = Some(choice.clone());
+                        *dirty = !disk_matches;
+                        *error = None;
+                    }
+                    if disk_matches {
+                        cx.notify();
+                        return;
+                    }
+                    let expected_revision = editor.base_revision.clone();
+                    let mut changes = TaskChanges::default();
+                    changes
+                        .fields
+                        .insert(field_for_cb.clone(), Some(FieldValue::Str(choice.clone())));
+                    let mut pending = PendingDetailSave::default();
+                    pending
+                        .enum_values
+                        .insert(field_for_cb.clone(), Some(choice));
+                    this.send_detail_update(changes, pending, expected_revision, cx);
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn clear_detail_custom_field(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.detail_editor.as_mut() else {
+            return;
+        };
+        if let Some(field_editor) = editor.custom_fields.get(name)
+            && field_editor.def().required
+        {
+            editor.set_field_error(name, Some("Required field.".into()));
+            cx.notify();
+            return;
+        }
+        let on_disk = editor.detail.task.fields.contains_key(name);
+        if !on_disk {
+            if let Some(field_editor) = editor.custom_fields.get_mut(name) {
+                field_editor.reset_from_value(None, window, cx);
+            }
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let mut pending = PendingDetailSave::default();
+        if let Some(field_editor) = editor.custom_fields.get_mut(name) {
+            match field_editor {
+                CustomFieldEditor::Input { .. } | CustomFieldEditor::Text { .. } => {
+                    pending.input_texts.insert(name.to_string(), String::new());
+                }
+                CustomFieldEditor::Bool { .. } => {
+                    pending.bool_values.insert(name.to_string(), None);
+                }
+                CustomFieldEditor::Enum { .. } => {
+                    pending.enum_values.insert(name.to_string(), None);
+                }
+                CustomFieldEditor::List { .. } => {
+                    pending
+                        .list_commits
+                        .insert(name.to_string(), (Vec::new(), Some(String::new()), true));
+                }
+            }
+            field_editor.mark_cleared(true, window, cx);
+        }
+        let expected_revision = editor.base_revision.clone();
+        let mut changes = TaskChanges::default();
+        changes.fields.insert(name.to_string(), None);
+        self.send_detail_update(changes, pending, expected_revision, cx);
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn remove_detail_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
+        let Some(editor) = self.detail_editor.as_ref() else {
+            return;
+        };
+        let task_ref = TaskRef {
+            project_id: editor.detail.project.id.clone(),
+            uid: editor.detail.task.uid.as_str().to_string(),
+            key: editor.detail.task.key.clone(),
+        };
+        let next_tags: Vec<String> = editor
+            .detail
+            .task
+            .tags
+            .iter()
+            .filter(|t| t.as_str() != tag)
+            .cloned()
+            .collect();
+        self.request_triage_update(
+            task_ref,
+            TaskChanges {
+                tags: Some(next_tags),
+                ..Default::default()
+            },
+            None,
+            cx,
+        );
+    }
+
+    pub fn open_add_prerequisite_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.detail_editor.as_ref() else {
+            return;
+        };
+        let project_id = editor.detail.project.id.clone();
+        let project_tasks = self
+            .model
+            .project_snapshot(&project_id)
+            .map(|p| p.tasks.as_slice())
+            .unwrap_or(&[]);
+        let candidates = detail_prerequisite_candidates(&editor.detail, project_tasks);
+        let key_str = editor.detail.task.key.to_string();
+        let weak = cx.weak_entity();
+        open_prerequisite_picker(
+            TriageContext {
+                registry: self.shortcuts.registry.clone(),
+                palette: self.palette,
+            },
+            key_str,
+            candidates,
+            move |target_uid, _, app| {
+                let _ = weak.update(app, |this, cx| {
+                    this.request_add_prerequisite(target_uid, cx);
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn request_add_prerequisite(&mut self, target_uid: String, cx: &mut Context<Self>) {
+        let Route::Detail(task_ref) = self.model.route.clone() else {
+            return;
+        };
+        let detail_generation = self.model.next_detail_gen();
+        let project_generation = self.model.next_project_gen(&task_ref.project_id);
+        let today = self.today();
+        self.send_worker(WorkerCommand::AddDependency {
+            project_id: task_ref.project_id,
+            uid: task_ref.uid,
+            target: target_uid,
+            detail_generation,
+            project_generation,
+            today,
+        });
+        cx.notify();
+    }
+
+    pub fn request_remove_prerequisite(&mut self, target_uid: String, cx: &mut Context<Self>) {
+        let Route::Detail(task_ref) = self.model.route.clone() else {
+            return;
+        };
+        let detail_generation = self.model.next_detail_gen();
+        let project_generation = self.model.next_project_gen(&task_ref.project_id);
+        let today = self.today();
+        self.send_worker(WorkerCommand::RemoveDependency {
+            project_id: task_ref.project_id,
+            uid: task_ref.uid,
+            target: target_uid,
+            detail_generation,
+            project_generation,
+            today,
+        });
+        cx.notify();
+    }
+
+    pub fn navigate_to_prerequisite(
+        &mut self,
+        target_ref: TaskRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.detail_has_unsaved_edits() {
+            self.show_toast(
+                "Save or discard unsaved edits before opening another task.",
+                true,
+                cx,
+            );
+            return;
+        }
+        self.push_detail(target_ref, window, cx);
+    }
+
+    pub fn reload_detail_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let latest = self
+            .detail_editor
+            .as_ref()
+            .and_then(|e| e.conflict.as_ref())
+            .and_then(|c| c.latest_detail.clone());
+        if let Some(detail) = latest {
+            if let Some(editor) = self.detail_editor.as_mut() {
+                editor.apply_reload(detail.clone(), window, cx);
+            }
+            let generation = self.model.next_detail_gen();
+            self.model.apply_detail(generation, detail);
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        } else {
+            self.refresh_active_detail(true, cx);
+        }
+    }
+
+    pub fn keep_mine_detail_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pending_detail_saves.is_empty() {
+            if let Some(editor) = self.detail_editor.as_mut() {
+                editor.keep_mine_after_load = true;
+            }
+            return;
+        }
+        let expected_revision = {
+            let Some(editor) = self.detail_editor.as_mut() else {
+                return;
+            };
+            match editor.conflict.as_ref() {
+                Some(conflict) => match conflict.latest_detail.as_ref() {
+                    Some(detail) => detail.revision.clone(),
+                    None => {
+                        editor.keep_mine_after_load = true;
+                        self.refresh_active_detail(false, cx);
+                        return;
+                    }
+                },
+                None => editor.base_revision.clone(),
+            }
+        };
+        let Some(editor) = self.detail_editor.as_mut() else {
+            return;
+        };
+        let (changes, pending) = match editor.collect_dirty_changes(cx) {
+            Ok(res) => res,
+            Err(err) => {
+                self.show_toast(err, true, cx);
+                return;
+            }
+        };
+        if !pending.has_changes() {
+            self.reload_detail_from_disk(window, cx);
+            return;
+        }
+        self.send_detail_update(changes, pending, expected_revision, cx);
+        self.focus_handle.focus(window, cx);
+    }
+
+    fn send_detail_update(
+        &mut self,
+        changes: TaskChanges,
+        pending: PendingDetailSave,
+        expected_revision: cadet_core::Revision,
+        cx: &mut Context<Self>,
+    ) {
+        let Route::Detail(task_ref) = self.model.route.clone() else {
+            return;
+        };
+        if !self.pending_detail_saves.is_empty() {
+            match self.queued_detail_save.as_mut() {
+                Some((queued_changes, queued_pending)) => {
+                    if changes.title.is_some() {
+                        queued_changes.title = changes.title;
+                    }
+                    if changes.body.is_some() {
+                        queued_changes.body = changes.body;
+                    }
+                    for (k, v) in changes.fields {
+                        queued_changes.fields.insert(k, v);
+                    }
+                    queued_pending.merge(pending);
+                }
+                None => {
+                    self.queued_detail_save = Some((changes, pending));
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let detail_generation = self.model.next_detail_gen();
+        let project_generation = self.model.next_project_gen(&task_ref.project_id);
+        self.pending_detail_saves.insert(detail_generation, pending);
+        self.send_worker(WorkerCommand::UpdateTask {
+            project_id: task_ref.project_id,
+            uid: task_ref.uid,
+            expected_revision,
+            changes,
+            today: self.today(),
+            detail_generation: Some(detail_generation),
+            project_generation,
+        });
+        cx.notify();
+    }
+
+    fn refresh_active_detail(&mut self, force_reload: bool, cx: &mut Context<Self>) {
+        let Route::Detail(task_ref) = self.model.route.clone() else {
+            return;
+        };
+        let generation = self.model.next_detail_gen();
+        if force_reload {
+            self.detail_force_reload_gen = Some(generation);
+        }
+        self.send_worker(WorkerCommand::LoadDetail {
+            project_id: task_ref.project_id,
+            uid: task_ref.uid,
+            generation,
+        });
+        cx.notify();
+    }
+
+    fn sync_detail_can_undo_from_snapshot(&mut self, project_id: &str) {
+        if let Some(can_undo) = self.model.project_snapshot(project_id).map(|p| p.can_undo)
+            && let Some(editor) = self.detail_editor.as_mut()
+            && editor.detail.project.id == project_id
+        {
+            editor.detail.can_undo = can_undo;
+        }
+    }
+
+    fn sync_snapshot_can_undo(&mut self, project_id: &str, can_undo: bool) {
+        if let Some(proj) = self
+            .model
+            .snapshot
+            .projects
+            .iter_mut()
+            .find(|p| p.project.id == project_id)
+        {
+            proj.can_undo = can_undo;
+        }
+    }
+
+    // Explicitly deactivate the previous mutually exclusive guard before activating the next.
+    fn swap_route_context(&mut self, next_ctx: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(guard) = self.route_context_guard.take() {
+            guard.deactivate(cx);
+        }
+        let window_id = window.window_handle().window_id();
+        self.route_context_guard = self
+            .shortcuts
+            .activate_context(window_id, next_ctx, cx)
+            .ok();
+    }
+
+    pub fn toggle_group(&mut self, group_id: &str, cx: &mut Context<Self>) {
+        self.model.toggle_group(group_id);
+        cx.notify();
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.model.sidebar_collapsed = !self.model.sidebar_collapsed;
+        self.prefs.sidebar_collapsed = self.model.sidebar_collapsed;
+        self.save_prefs(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_eligible_filter(&mut self, cx: &mut Context<Self>) {
+        self.model.filter.eligible_only = !self.model.filter.eligible_only;
+        self.model.reconcile_selection();
+        cx.notify();
+    }
+
+    pub fn toggle_show_terminal_filter(&mut self, cx: &mut Context<Self>) {
+        self.model.filter.show_terminal = !self.model.filter.show_terminal;
+        self.model.reconcile_selection();
+        cx.notify();
+    }
+
+    pub fn cycle_priority_filter(&mut self, cx: &mut Context<Self>) {
+        self.model.filter.priority = match self.model.filter.priority {
+            None => Some(Priority::High),
+            Some(Priority::High) => Some(Priority::Normal),
+            Some(Priority::Normal) => Some(Priority::Low),
+            Some(Priority::Low) => None,
+        };
+        self.model.reconcile_selection();
+        cx.notify();
+    }
+
+    pub fn cycle_tag_filter(&mut self, available: &[String], cx: &mut Context<Self>) {
+        self.model.filter.tag = match &self.model.filter.tag {
+            None => available.first().cloned(),
+            Some(cur) => available
+                .iter()
+                .position(|t| t == cur)
+                .and_then(|idx| available.get(idx + 1).cloned()),
+        };
+        self.model.reconcile_selection();
+        cx.notify();
+    }
+
+    pub fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.filter.clear();
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.model.reconcile_selection();
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.prefs.theme_mode.cycle();
+        self.set_theme_mode(next, Some(window), cx);
+    }
+
+    pub fn set_theme_mode(
+        &mut self,
+        mode: ThemeMode,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.prefs.theme_mode = mode;
+        self.model.theme_mode = mode;
+        let appearance = window
+            .map(|w| w.appearance())
+            .unwrap_or_else(|| cx.window_appearance());
+        self.palette = apply_theme(mode, appearance, cx);
+        self.save_prefs(cx);
+        cx.notify();
+    }
+
+    pub fn sync_appearance(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.prefs.theme_mode == ThemeMode::System {
+            self.palette = apply_theme(self.prefs.theme_mode, window.appearance(), cx);
+            cx.notify();
+        }
+    }
+
+    pub fn open_legend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shortcuts.open_legend_sheet(window, cx);
+    }
+
+    pub fn open_preferences(&mut self, cx: &mut Context<Self>) {
+        let weak_get = cx.weak_entity();
+        let weak_set = cx.weak_entity();
+        let weak_hints = cx.weak_entity();
+        let weak_persist = cx.weak_entity();
+        let weak_global = cx.weak_entity();
+        let callbacks = SettingsCallbacks {
+            get_theme_mode: std::rc::Rc::new(move |app| {
+                weak_get
+                    .read_with(app, |this, _| this.prefs.theme_mode)
+                    .unwrap_or_default()
+            }),
+            set_theme_mode: std::rc::Rc::new(move |mode, app| {
+                let _ = weak_set.update(app, |this, cx| {
+                    this.set_theme_mode(mode, None, cx);
+                });
+            }),
+            set_hints_enabled: std::rc::Rc::new(move |enabled, app| {
+                let _ = weak_hints.update(app, |this, cx| {
+                    this.prefs.hints_enabled = enabled;
+                    this.save_prefs(cx);
+                });
+            }),
+            get_persistence_notice: std::rc::Rc::new(move |app| {
+                weak_persist
+                    .read_with(app, |this, _| this.shortcuts.persistence_notice())
+                    .ok()
+                    .flatten()
+            }),
+            get_global_activator_error: std::rc::Rc::new(move |app| {
+                weak_global
+                    .read_with(app, |this, _| this.shortcuts.global_activator_notice())
+                    .ok()
+                    .flatten()
+            }),
+        };
+        self.settings_controller
+            .open_or_focus(self.shortcuts.registry.clone(), callbacks, cx);
+    }
+
+    pub fn open_quick_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = &self.active_quick_create
+            && let Some(view) = active.view.upgrade()
+        {
+            let title_input = view.read(cx).title_input().clone();
+            title_input.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        if !self.model.workspace_loaded {
+            self.pending_quick_create_on_load = true;
+            return;
+        }
+        let projects: Vec<CreateProjectOption> = self
+            .model
+            .snapshot
+            .projects
+            .iter()
+            .map(|proj| CreateProjectOption {
+                id: proj.project.id.clone(),
+                name: project_display_name(&proj.project, proj.config.as_ref()),
+                prefix: proj
+                    .config
+                    .as_ref()
+                    .map(|c| c.prefix.clone())
+                    .unwrap_or_else(|| proj.project.id.clone()),
+                backend: proj.project.backend,
+                config: proj.config.clone(),
+                error: proj.error.clone(),
+                existing_tags: self.model.project_tags(&proj.project.id),
+            })
+            .collect();
+        if projects.is_empty() {
+            self.show_toast(
+                "No projects registered. Run `cadet project add` first.",
+                true,
+                cx,
+            );
+            return;
+        }
+
+        let default_project_id = match &self.model.nav {
+            NavTarget::Project(id) if projects.iter().any(|p| p.id == *id) => id.clone(),
+            _ => self
+                .model
+                .snapshot
+                .default_project
+                .as_ref()
+                .filter(|id| projects.iter().any(|p| p.id == **id))
+                .cloned()
+                .unwrap_or_else(|| projects[0].id.clone()),
+        };
+
+        let weak_submit = cx.weak_entity();
+        let weak_dismiss = cx.weak_entity();
+        let view_slot: Rc<RefCell<Option<WeakEntity<QuickCreateView>>>> =
+            Rc::new(RefCell::new(None));
+        let view_slot_dismiss = Rc::clone(&view_slot);
+        let (_, view) = open_quick_create_modal(
+            CreateContext {
+                registry: self.shortcuts.registry.clone(),
+                palette: self.palette,
+                projects,
+                default_project_id,
+                global_due_default: self.model.snapshot.global_due_default.clone(),
+                today: self.today(),
+            },
+            move |project_id, draft, create_more, _, app| {
+                let _ = weak_submit.update(app, |this, cx| {
+                    let generation = this.request_create_task(project_id, draft, cx);
+                    if let Some(active) = this.active_quick_create.as_mut() {
+                        active.in_flight = Some((generation, create_more));
+                    }
+                });
+            },
+            move |app| {
+                let weak_dismiss = weak_dismiss.clone();
+                let target_view = view_slot_dismiss.borrow().clone();
+                app.defer(move |app| {
+                    let _ = weak_dismiss.update(app, |this, cx| {
+                        let matches = target_view.as_ref().is_none_or(|tv| {
+                            this.active_quick_create
+                                .as_ref()
+                                .is_some_and(|a| a.view.entity_id() == tv.entity_id())
+                        });
+                        if matches {
+                            this.active_quick_create = None;
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+            window,
+            cx,
+        );
+        *view_slot.borrow_mut() = Some(view.downgrade());
+        self.active_quick_create = Some(ActiveQuickCreate {
+            view: view.downgrade(),
+            in_flight: None,
+        });
+    }
+
+    pub fn quick_create_view(&self) -> Option<Entity<QuickCreateView>> {
+        self.active_quick_create
+            .as_ref()
+            .and_then(|active| active.view.upgrade())
+    }
+
+    pub fn set_external_editor_override(&mut self, cmd: Option<Option<String>>) {
+        self.external_editor_override = cmd;
+    }
+
+    pub fn handle_global_quick_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.activate(true);
+        window.activate_window();
+        self.open_quick_create(window, cx);
+    }
+
+    pub fn open_external_editor(&mut self, task: &TaskRef, cx: &mut Context<Self>) {
+        if let Some(proj) = self.model.project_snapshot(&task.project_id)
+            && proj.project.backend != BackendKind::Markdown
+        {
+            self.show_toast(
+                "External editor is only available for Markdown tasks.",
+                false,
+                cx,
+            );
+            return;
+        }
+        let loaded_path = self
+            .detail_editor
+            .as_ref()
+            .filter(|e| e.matches(&task.project_id, &task.uid))
+            .and_then(|e| e.detail.file_path.clone())
+            .or_else(|| {
+                self.model
+                    .active_detail
+                    .as_ref()
+                    .filter(|d| d.project.id == task.project_id && d.task.uid.as_str() == task.uid)
+                    .and_then(|d| d.file_path.clone())
+            });
+        if let Some(path) = loaded_path {
+            self.launch_external_editor(PathBuf::from(path), cx);
+            return;
+        }
+        self.send_worker(WorkerCommand::ResolveEditorPath {
+            project_id: task.project_id.clone(),
+            uid: task.uid.clone(),
+        });
+        cx.notify();
+    }
+
+    fn launch_external_editor(&self, path: PathBuf, cx: &mut Context<Self>) {
+        let editor_override = self.external_editor_override.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let res = match editor_override {
+                Some(custom) => open_in_external_editor_with_env(&path, custom.as_deref()),
+                None => open_in_external_editor(&path),
+            };
+            let _ = tx.send_blocking(res);
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Err(err)) = rx.recv().await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.show_toast(err, true, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn request_create_task(
+        &mut self,
+        project_id: String,
+        draft: CreateDraft,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let generation = self.model.next_project_gen(&project_id);
+        let today = self.today();
+        self.send_worker(WorkerCommand::CreateTask {
+            project_id,
+            draft,
+            today,
+            generation,
+        });
+        cx.notify();
+        generation
+    }
+
+    pub fn request_refresh_workspace(&mut self, cx: &mut Context<Self>) {
+        let generation = self.model.next_workspace_gen();
+        let today = self.today();
+        self.send_worker(WorkerCommand::RefreshWorkspace { generation, today });
+        cx.notify();
+    }
+
+    pub fn request_refresh_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        let generation = self.model.next_project_gen(project_id);
+        let today = self.today();
+        self.send_worker(WorkerCommand::RefreshProject {
+            project_id: project_id.to_string(),
+            generation,
+            today,
+        });
+        cx.notify();
+    }
+
+    pub fn request_move_task(
+        &mut self,
+        task_ref: TaskRef,
+        target_state: String,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.model.next_project_gen(&task_ref.project_id);
+        let today = self.today();
+        self.send_worker(WorkerCommand::MoveTask {
+            project_id: task_ref.project_id,
+            uid: task_ref.uid,
+            target_state,
+            generation,
+            today,
+        });
+        cx.notify();
+    }
+
+    pub fn request_complete_task(&mut self, task_ref: TaskRef, cx: &mut Context<Self>) {
+        let generation = self.model.next_project_gen(&task_ref.project_id);
+        let today = self.today();
+        self.send_worker(WorkerCommand::CompleteTask {
+            project_id: task_ref.project_id,
+            uid: task_ref.uid,
+            generation,
+            today,
+        });
+        cx.notify();
+    }
+
+    pub fn request_delete_task(&mut self, task_ref: TaskRef, cx: &mut Context<Self>) -> u64 {
+        let generation = self.model.next_project_gen(&task_ref.project_id);
+        let today = self.today();
+        self.send_worker(WorkerCommand::DeleteTask {
+            project_id: task_ref.project_id,
+            uid: task_ref.uid,
+            generation,
+            today,
+        });
+        cx.notify();
+        generation
+    }
+
+    pub fn request_triage_update(
+        &mut self,
+        task_ref: TaskRef,
+        changes: TaskChanges,
+        success_toast: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.triage_request_seq += 1;
+        let request_id = self.triage_request_seq;
+        self.pending_triage_updates.insert(
+            request_id,
+            PendingTriageUpdate {
+                project_id: task_ref.project_id.clone(),
+                uid: task_ref.uid.clone(),
+                changes,
+                success_toast,
+            },
+        );
+        self.send_worker(WorkerCommand::LoadTriageDetail {
+            project_id: task_ref.project_id,
+            uid: task_ref.uid,
+            request_id,
+        });
+        cx.notify();
+    }
+
+    pub fn request_undo_current(&mut self, cx: &mut Context<Self>) {
+        let Some(project_id) = self.model.undo_target_project() else {
+            self.show_toast("No recently mutated project to undo.", false, cx);
+            return;
+        };
+        self.request_undo_project(project_id, cx);
+    }
+
+    pub fn request_undo_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        if matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
+            && self.detail_has_unsaved_edits()
+        {
+            self.show_toast("Save or discard unsaved edits before undoing.", true, cx);
+            return;
+        }
+        if let Some(proj) = self.model.project_snapshot(&project_id)
+            && proj.project.backend != BackendKind::Markdown
+        {
+            self.show_toast("Undo is only supported for Markdown projects.", false, cx);
+            return;
+        }
+        let generation = self.model.next_project_gen(&project_id);
+        let today = self.today();
+        self.send_worker(WorkerCommand::UndoProject {
+            project_id,
+            generation,
+            today,
+        });
+        cx.notify();
+    }
+
+    pub fn request_adopt_pending(&mut self, project_id: String, cx: &mut Context<Self>) {
+        let generation = self.model.next_project_gen(&project_id);
+        let today = self.today();
+        self.send_worker(WorkerCommand::AdoptPending {
+            project_id,
+            generation,
+            today,
+        });
+        cx.notify();
+    }
+
+    pub fn open_state_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.model.target_row(self.today()) else {
+            return;
+        };
+        let cfg = self
+            .model
+            .project_snapshot(&row.project_id)
+            .and_then(|p| p.config.clone());
+        let allowed = cfg
+            .as_ref()
+            .map(|c| allowed_transitions(c, &row.summary.state))
+            .unwrap_or_default();
+        let task_ref = AppModel::task_ref(&row);
+        let weak = cx.weak_entity();
+        open_state_picker(
+            TriageContext {
+                registry: self.shortcuts.registry.clone(),
+                palette: self.palette,
+            },
+            row,
+            cfg,
+            allowed,
+            move |target, _, app| {
+                let _ = weak.update(app, |this, cx| {
+                    this.request_move_task(task_ref.clone(), target, cx);
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn open_priority_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.model.target_row(self.today()) else {
+            return;
+        };
+        let task_ref = AppModel::task_ref(&row);
+        let weak = cx.weak_entity();
+        open_priority_picker(
+            TriageContext {
+                registry: self.shortcuts.registry.clone(),
+                palette: self.palette,
+            },
+            row,
+            move |priority, _, app| {
+                let _ = weak.update(app, |this, cx| {
+                    this.request_triage_update(
+                        task_ref.clone(),
+                        TaskChanges {
+                            priority: Some(priority),
+                            ..Default::default()
+                        },
+                        None,
+                        cx,
+                    );
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn open_due_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.model.target_row(self.today()) else {
+            return;
+        };
+        let task_ref = AppModel::task_ref(&row);
+        let today = self.today();
+        let weak = cx.weak_entity();
+        open_due_picker(
+            TriageContext {
+                registry: self.shortcuts.registry.clone(),
+                palette: self.palette,
+            },
+            row,
+            today,
+            move |due, _, app| {
+                let _ = weak.update(app, |this, cx| {
+                    this.request_triage_update(
+                        task_ref.clone(),
+                        TaskChanges {
+                            due: Some(due),
+                            ..Default::default()
+                        },
+                        None,
+                        cx,
+                    );
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn open_tag_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.model.target_row(self.today()) else {
+            return;
+        };
+        let tags = self.model.project_tags(&row.project_id);
+        let task_ref = AppModel::task_ref(&row);
+        let weak = cx.weak_entity();
+        open_tag_picker(
+            TriageContext {
+                registry: self.shortcuts.registry.clone(),
+                palette: self.palette,
+            },
+            row,
+            tags,
+            move |next_tags, _, app| {
+                let _ = weak.update(app, |this, cx| {
+                    this.request_triage_update(
+                        task_ref.clone(),
+                        TaskChanges {
+                            tags: Some(next_tags),
+                            ..Default::default()
+                        },
+                        None,
+                        cx,
+                    );
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn open_delete_confirm(
+        &mut self,
+        task_ref: Option<TaskRef>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let row = match task_ref {
+            Some(target) => self.model.detail_row(&target),
+            None => self.model.target_row(self.today()),
+        };
+        let Some(row) = row else {
+            return;
+        };
+        let target = AppModel::task_ref(&row);
+        let weak = cx.weak_entity();
+        open_delete_confirm(
+            TriageContext {
+                registry: self.shortcuts.registry.clone(),
+                palette: self.palette,
+            },
+            row,
+            move |dialog_view, _, app| {
+                let _ = weak.update(app, |this, cx| {
+                    let generation = this.request_delete_task(target.clone(), cx);
+                    this.active_delete_dialog = Some((generation, dialog_view));
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn dispatch_window_command(
+        &mut self,
+        cmd: WindowCommand,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            WindowCommand::App(action) => self.handle_app_action(action, window, cx),
+            WindowCommand::List(action) => self.handle_list_action(action, window, cx),
+            WindowCommand::Detail(action) => self.handle_detail_action(action, window, cx),
+            WindowCommand::Global(GlobalAction::QuickCapture) => {
+                if let Some(w) = window {
+                    self.handle_global_quick_capture(w, cx);
+                } else {
+                    let handle = self.window_handle;
+                    cx.activate(true);
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |root, window, cx| {
+                            if let Ok(root) = root.downcast::<Root>() {
+                                let view = root.read(cx).view().clone();
+                                if let Ok(cadet) = view.downcast::<CadetWindow>() {
+                                    cadet.update(cx, |this, cx| {
+                                        this.handle_global_quick_capture(window, cx);
+                                    });
+                                }
+                            }
+                        });
+                    });
+                }
+            }
+            WindowCommand::OpenSmartView(view) => {
+                if let Some(w) = window {
+                    self.select_nav(NavTarget::Smart(view), w, cx);
+                }
+            }
+            WindowCommand::OpenProject(id) => {
+                if let Some(w) = window {
+                    self.select_nav(NavTarget::Project(id), w, cx);
+                }
+            }
+            WindowCommand::OpenTask(task_ref) => {
+                if let Some(w) = window {
+                    self.push_detail(task_ref, w, cx);
+                }
+            }
+            WindowCommand::AdoptPending(project_id) => {
+                self.request_adopt_pending(project_id, cx);
+            }
+            WindowCommand::UndoProject(project_id) => {
+                self.request_undo_project(project_id, cx);
+            }
+            WindowCommand::MoveTaskState { task, state } => {
+                self.request_move_task(task, state, cx);
+            }
+            WindowCommand::SetTaskPriority { task, priority } => {
+                self.request_triage_update(
+                    task,
+                    TaskChanges {
+                        priority: Some(priority),
+                        ..Default::default()
+                    },
+                    None,
+                    cx,
+                );
+            }
+            WindowCommand::MarkTaskDone(task) => {
+                self.request_complete_task(task, cx);
+            }
+            WindowCommand::DeleteTask(task) => {
+                if let Some(w) = window {
+                    self.open_delete_confirm(Some(task), w, cx);
+                }
+            }
+            WindowCommand::OpenExternalEditor(task) => {
+                self.open_external_editor(&task, cx);
+            }
+            WindowCommand::SetThemeMode(mode) => {
+                self.set_theme_mode(mode, window, cx);
+            }
+        }
+    }
+
+    fn handle_app_action(
+        &mut self,
+        action: AppAction,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            AppAction::CommandPalette => {
+                if let Some(w) = window {
+                    let shortcuts = Rc::clone(&self.shortcuts);
+                    let palette = self.palette;
+                    let weak_dismiss = cx.weak_entity();
+                    let handle = w.window_handle();
+                    // Defer so CadetWindow's update borrow releases before the palette reads CommandContext.
+                    cx.defer(move |app| {
+                        let _ = handle.update(app, |_, window, app| {
+                            shortcuts.open_palette_sheet(
+                                &palette,
+                                window,
+                                app,
+                                move |window, app| {
+                                    let _ = weak_dismiss.update(app, |this, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                    });
+                                },
+                            );
+                        });
+                    });
+                }
+            }
+            AppAction::FocusSearch => {
+                if let Some(w) = window {
+                    if self.model.route != Route::List {
+                        if self.detail_has_unsaved_edits() {
+                            self.show_toast(
+                                "Save or discard unsaved edits before leaving.",
+                                true,
+                                cx,
+                            );
+                            return;
+                        }
+                        self.pop_detail_internal(w, cx);
+                    }
+                    let window_id = w.window_handle().window_id();
+                    self.shortcuts.interrupt_pending_chords(window_id, cx);
+                    self.search_input.update(cx, |input, cx| input.focus(w, cx));
+                    cx.notify();
+                }
+            }
+            AppAction::NewTask => {
+                if let Some(w) = window {
+                    self.open_quick_create(w, cx);
+                }
+            }
+            AppAction::Refresh => self.request_refresh_workspace(cx),
+            AppAction::ToggleSidebar => self.toggle_sidebar(cx),
+            AppAction::Undo => self.request_undo_current(cx),
+            AppAction::CycleTheme => {
+                if let Some(w) = window {
+                    self.cycle_theme(w, cx);
+                } else {
+                    let next = self.prefs.theme_mode.cycle();
+                    self.set_theme_mode(next, None, cx);
+                }
+            }
+            AppAction::ShowLegend => {
+                if let Some(w) = window {
+                    self.open_legend(w, cx);
+                }
+            }
+            AppAction::OpenPreferences => self.open_preferences(cx),
+            AppAction::GoActive => {
+                if let Some(w) = window {
+                    self.select_nav(NavTarget::Smart(SmartView::Active), w, cx);
+                }
+            }
+            AppAction::GoEligible => {
+                if let Some(w) = window {
+                    self.select_nav(NavTarget::Smart(SmartView::Eligible), w, cx);
+                }
+            }
+            AppAction::GoOverdue => {
+                if let Some(w) = window {
+                    self.select_nav(NavTarget::Smart(SmartView::Overdue), w, cx);
+                }
+            }
+            AppAction::GoAll => {
+                if let Some(w) = window {
+                    self.select_nav(NavTarget::Smart(SmartView::All), w, cx);
+                }
+            }
+            proj_action => {
+                if let Some(idx) = proj_action.project_index()
+                    && let Some(project_id) = self
+                        .model
+                        .snapshot
+                        .projects
+                        .get(idx)
+                        .map(|p| p.project.id.clone())
+                    && let Some(w) = window
+                {
+                    self.select_nav(NavTarget::Project(project_id), w, cx);
+                }
+            }
+        }
+    }
+
+    fn handle_list_action(
+        &mut self,
+        action: ListAction,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ListAction::NextTask => {
+                self.model.select_next();
+                self.scroll_selection_into_view();
+                cx.notify();
+            }
+            ListAction::PrevTask => {
+                self.model.select_prev();
+                self.scroll_selection_into_view();
+                cx.notify();
+            }
+            ListAction::OpenDetail => {
+                if let (Some(task_ref), Some(w)) = (self.model.selected_task.clone(), window) {
+                    self.push_detail(task_ref, w, cx);
+                }
+            }
+            ListAction::SetState => {
+                if let Some(w) = window {
+                    self.open_state_picker(w, cx);
+                }
+            }
+            ListAction::SetPriority => {
+                if let Some(w) = window {
+                    self.open_priority_picker(w, cx);
+                }
+            }
+            ListAction::SetDue => {
+                if let Some(w) = window {
+                    self.open_due_picker(w, cx);
+                }
+            }
+            ListAction::EditTags => {
+                if let Some(w) = window {
+                    self.open_tag_picker(w, cx);
+                }
+            }
+            ListAction::MarkDone => {
+                if let Some(task_ref) = self.model.selected_task.clone() {
+                    self.request_complete_task(task_ref, cx);
+                }
+            }
+            ListAction::DeleteTask => {
+                if let Some(w) = window {
+                    self.open_delete_confirm(None, w, cx);
+                }
+            }
+        }
+    }
+
+    fn handle_detail_action(
+        &mut self,
+        action: DetailAction,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            DetailAction::BackToList => {
+                if let Some(w) = window {
+                    self.handle_detail_escape(w, cx);
+                }
+            }
+            DetailAction::SetState => {
+                if let Some(w) = window {
+                    self.open_state_picker(w, cx);
+                }
+            }
+            DetailAction::SetPriority => {
+                if let Some(w) = window {
+                    self.open_priority_picker(w, cx);
+                }
+            }
+            DetailAction::SetDue => {
+                if let Some(w) = window {
+                    self.open_due_picker(w, cx);
+                }
+            }
+            DetailAction::EditTags => {
+                if let Some(w) = window {
+                    self.open_tag_picker(w, cx);
+                }
+            }
+            DetailAction::ToggleBodyEdit => {
+                if let Some(w) = window {
+                    self.toggle_detail_body_edit(w, cx);
+                }
+            }
+            DetailAction::OpenExternalEditor => {
+                if let Route::Detail(task_ref) = self.model.route.clone() {
+                    self.open_external_editor(&task_ref, cx);
+                }
+            }
+            DetailAction::MarkDone => {
+                if let Route::Detail(task_ref) = self.model.route.clone() {
+                    self.request_complete_task(task_ref, cx);
+                }
+            }
+            DetailAction::DeleteTask => {
+                if let (Route::Detail(task_ref), Some(w)) = (self.model.route.clone(), window) {
+                    self.open_delete_confirm(Some(task_ref), w, cx);
+                }
+            }
+        }
+    }
+
+    fn handle_worker_event(
+        &mut self,
+        event: WorkerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_requests = self.active_requests.saturating_sub(1);
+        match event {
+            WorkerEvent::WorkspaceLoaded {
+                generation,
+                snapshot,
+            } => {
+                if self.model.apply_workspace_snapshot(generation, snapshot) {
+                    self.sync_watcher_roots();
+                    self.schedule_grace_timer(window, cx);
+                    if let Some(project_id) = self
+                        .detail_editor
+                        .as_ref()
+                        .map(|e| e.detail.project.id.clone())
+                    {
+                        self.sync_detail_can_undo_from_snapshot(&project_id);
+                    }
+                    if self.detail_editor.is_some() && matches!(self.model.route, Route::Detail(_))
+                    {
+                        self.refresh_active_detail(false, cx);
+                    }
+                    if std::mem::take(&mut self.pending_quick_create_on_load) {
+                        self.open_quick_create(window, cx);
+                    }
+                }
+            }
+            WorkerEvent::ProjectLoaded {
+                project_id,
+                generation,
+                result,
+            } => match result {
+                Ok(snapshot) => {
+                    if self.model.apply_project_snapshot(generation, snapshot) {
+                        self.sync_watcher_project(&project_id);
+                        self.schedule_grace_timer(window, cx);
+                        self.sync_detail_can_undo_from_snapshot(&project_id);
+                        if self.detail_editor.is_some()
+                            && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
+                        {
+                            self.refresh_active_detail(false, cx);
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.show_toast(err.to_string(), true, cx);
+                    self.schedule_grace_timer(window, cx);
+                }
+            },
+            WorkerEvent::DetailLoaded {
+                generation, result, ..
+            } => {
+                let force_reload = self
+                    .detail_force_reload_gen
+                    .take_if(|g| *g == generation)
+                    .is_some();
+                match result {
+                    Ok(detail) => {
+                        let applied = self.model.apply_detail(generation, detail.clone());
+                        if !applied {
+                            return;
+                        }
+                        self.sync_snapshot_can_undo(&detail.project.id, detail.can_undo);
+                        let matches_editor = self.detail_editor.as_ref().is_some_and(|e| {
+                            e.matches(&detail.project.id, detail.task.uid.as_str())
+                        });
+                        let mut run_keep_mine = false;
+                        if matches_editor {
+                            if let Some(editor) = self.detail_editor.as_mut() {
+                                if force_reload {
+                                    editor.apply_reload(detail, window, cx);
+                                } else {
+                                    editor.apply_background_detail(detail, window, cx);
+                                }
+                                if editor.keep_mine_after_load
+                                    && self.pending_detail_saves.is_empty()
+                                {
+                                    editor.keep_mine_after_load = false;
+                                    run_keep_mine = true;
+                                }
+                            }
+                        } else {
+                            self.detail_editor = Some(DetailEditorState::new(detail, window, cx));
+                        }
+                        if run_keep_mine {
+                            self.keep_mine_detail_edits(window, cx);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(editor) = self.detail_editor.as_mut() {
+                            editor.keep_mine_after_load = false;
+                        }
+                        self.show_toast(err.to_string(), true, cx);
+                    }
+                }
+            }
+            WorkerEvent::TriageDetailLoaded {
+                request_id, result, ..
+            } => {
+                if let Some(pending) = self.pending_triage_updates.remove(&request_id) {
+                    match result {
+                        Ok(detail) => {
+                            let project_gen = self.model.next_project_gen(&pending.project_id);
+                            if let Some(msg) = pending.success_toast {
+                                self.pending_triage_toasts
+                                    .insert((pending.project_id.clone(), project_gen), msg);
+                            }
+                            self.send_worker(WorkerCommand::UpdateTask {
+                                project_id: pending.project_id,
+                                uid: pending.uid,
+                                expected_revision: detail.revision,
+                                changes: pending.changes,
+                                today: self.today(),
+                                detail_generation: None,
+                                project_generation: project_gen,
+                            });
+                        }
+                        Err(err) => self.show_toast(err.to_string(), true, cx),
+                    }
+                }
+            }
+            WorkerEvent::TaskCreated {
+                project_id,
+                generation,
+                result,
+            } => match result {
+                Ok(outcome) => {
+                    let created_key = outcome.created.key.clone();
+                    if self
+                        .model
+                        .apply_project_snapshot(generation, outcome.snapshot)
+                    {
+                        self.model.last_mutated_project = Some(project_id.clone());
+                        if self.model.route == Route::List
+                            && self.model.flat_visible_tasks().iter().any(|r| {
+                                r.project_id == outcome.created.project_id
+                                    && r.summary.uid == outcome.created.uid
+                            })
+                        {
+                            self.model.selected_task = Some(outcome.created);
+                        }
+                        self.scroll_selection_into_view();
+                        self.sync_watcher_project(&project_id);
+                        self.schedule_grace_timer(window, cx);
+                    }
+                    self.show_toast(format!("Created {created_key}"), false, cx);
+                    let should_close = self
+                        .active_quick_create
+                        .as_ref()
+                        .is_some_and(|a| a.in_flight == Some((generation, false)));
+                    if should_close {
+                        if let Some(active) = self.active_quick_create.take()
+                            && let Some(view) = active.view.upgrade()
+                        {
+                            view.update(cx, |v, cx| {
+                                v.handle_create_success_close(window, cx);
+                            });
+                            self.focus_handle.focus(window, cx);
+                        }
+                    } else if let Some(active) = self.active_quick_create.as_mut()
+                        && active.in_flight == Some((generation, true))
+                    {
+                        active.in_flight = None;
+                        if let Some(view) = active.view.upgrade() {
+                            view.update(cx, |v, cx| {
+                                v.handle_create_success_more(&created_key.to_string(), window, cx);
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.show_toast(msg.clone(), true, cx);
+                    if let Some(active) = self.active_quick_create.as_mut()
+                        && active.in_flight.is_some_and(|(g, _)| g == generation)
+                    {
+                        active.in_flight = None;
+                        if let Some(view) = active.view.upgrade() {
+                            view.update(cx, |v, cx| v.handle_create_error(msg, cx));
+                        }
+                    }
+                }
+            },
+            WorkerEvent::TaskUpdated {
+                project_id,
+                uid,
+                detail_generation,
+                project_generation,
+                result,
+            } => {
+                let pending_save =
+                    detail_generation.and_then(|g| self.pending_detail_saves.remove(&g));
+                let triage_toast = self
+                    .pending_triage_toasts
+                    .remove(&(project_id.clone(), project_generation));
+                match result {
+                    Ok(outcome) => {
+                        if let Some(msg) = triage_toast {
+                            self.show_toast(msg, false, cx);
+                        }
+                        if self
+                            .model
+                            .apply_project_snapshot(project_generation, outcome.snapshot)
+                        {
+                            self.model.last_mutated_project = Some(project_id.clone());
+                            self.sync_watcher_project(&project_id);
+                            self.schedule_grace_timer(window, cx);
+                        }
+                        self.sync_snapshot_can_undo(&project_id, outcome.detail.can_undo);
+                        let target_detail_gen = detail_generation.unwrap_or(self.model.detail_gen);
+                        let applied = self
+                            .model
+                            .apply_detail(target_detail_gen, outcome.detail.clone());
+                        let mut next_queued = None;
+                        let mut run_keep_mine = false;
+                        if let Some(editor) = self.detail_editor.as_mut()
+                            && editor.matches(&project_id, &uid)
+                        {
+                            if let Some(saved) = pending_save {
+                                editor.apply_saved_detail(
+                                    outcome.detail.clone(),
+                                    &saved,
+                                    window,
+                                    cx,
+                                );
+                                if !applied
+                                    && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid)
+                                {
+                                    self.model.active_detail = Some(outcome.detail);
+                                }
+                                if self.pending_detail_saves.is_empty()
+                                    && let Some((queued_changes, queued_pending)) =
+                                        self.queued_detail_save.take()
+                                {
+                                    next_queued = Some((
+                                        queued_changes,
+                                        queued_pending,
+                                        editor.base_revision.clone(),
+                                    ));
+                                }
+                            } else {
+                                editor.apply_external_mutation_detail(
+                                    outcome.detail.clone(),
+                                    Some(&outcome.pre_revision),
+                                    window,
+                                    cx,
+                                );
+                                if !applied
+                                    && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid)
+                                {
+                                    self.model.active_detail = Some(outcome.detail);
+                                }
+                            }
+                            if next_queued.is_none()
+                                && self.pending_detail_saves.is_empty()
+                                && editor.keep_mine_after_load
+                            {
+                                editor.keep_mine_after_load = false;
+                                run_keep_mine = true;
+                            }
+                        }
+                        if let Some((queued_changes, queued_pending, rev)) = next_queued {
+                            self.send_detail_update(queued_changes, queued_pending, rev, cx);
+                        } else if run_keep_mine {
+                            self.keep_mine_detail_edits(window, cx);
+                        }
+                    }
+                    Err(ServiceError::RevisionConflict {
+                        project_id: conflict_proj,
+                        uid: conflict_uid,
+                    }) => {
+                        let matched_editor = self
+                            .detail_editor
+                            .as_ref()
+                            .is_some_and(|e| e.matches(&conflict_proj, &conflict_uid));
+                        if pending_save.is_some() && matched_editor {
+                            self.queued_detail_save = None;
+                            if let Some(editor) = self.detail_editor.as_mut() {
+                                editor.conflict = Some(ExternalConflict {
+                                    latest_detail: None,
+                                });
+                                editor.keep_mine_after_load = false;
+                            }
+                            self.refresh_active_detail(false, cx);
+                            self.show_toast(
+                                "Task was modified externally; reload or keep your edits."
+                                    .to_string(),
+                                true,
+                                cx,
+                            );
+                        } else {
+                            self.show_toast(
+                                "Task was modified externally; retry your edit.".to_string(),
+                                true,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        let err_msg = err.to_string();
+                        if let Some(mut failed) = pending_save {
+                            let queued = self.queued_detail_save.take();
+                            if let Some(editor) = self.detail_editor.as_mut()
+                                && editor.matches(&project_id, &uid)
+                            {
+                                editor.keep_mine_after_load = false;
+                                if let Some((_, queued_pending)) = queued {
+                                    failed.merge(queued_pending);
+                                }
+                                editor.rollback_failed_save(&failed, &err_msg, window, cx);
+                            }
+                        }
+                        self.show_toast(err_msg, true, cx);
+                    }
+                }
+            }
+            WorkerEvent::TaskMoved {
+                project_id,
+                uid,
+                generation,
+                result,
+            } => match result {
+                Ok(outcome) => {
+                    if self
+                        .model
+                        .apply_project_snapshot(generation, outcome.snapshot)
+                    {
+                        self.model.last_mutated_project = Some(project_id.clone());
+                        self.sync_watcher_project(&project_id);
+                        self.schedule_grace_timer(window, cx);
+                    }
+                    self.sync_detail_can_undo_from_snapshot(&project_id);
+                    if let Some(detail) = outcome.detail
+                        && let Some(editor) = self.detail_editor.as_mut()
+                        && editor.matches(&project_id, &uid)
+                    {
+                        editor.apply_external_mutation_detail(
+                            detail.clone(),
+                            Some(&outcome.pre_revision),
+                            window,
+                            cx,
+                        );
+                        if matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid)
+                        {
+                            self.model.active_detail = Some(detail);
+                        }
+                    }
+                    if !outcome.unblocked.is_empty() {
+                        let keys = outcome
+                            .unblocked
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.show_toast(format!("Unblocked {keys}"), false, cx);
+                    }
+                }
+                Err(err) => self.show_toast(err.to_string(), true, cx),
+            },
+            WorkerEvent::TaskDeleted {
+                project_id,
+                uid,
+                generation,
+                result,
+            } => match result {
+                Ok(snapshot) => {
+                    if let Some((_, dialog_view)) = self
+                        .active_delete_dialog
+                        .take_if(|(gen_id, _)| *gen_id == generation)
+                    {
+                        let _ = dialog_view.update(cx, |view, cx| {
+                            view.close_dialog(window, cx);
+                        });
+                    }
+                    if self.model.apply_project_snapshot(generation, snapshot) {
+                        self.model.last_mutated_project = Some(project_id.clone());
+                        self.sync_watcher_project(&project_id);
+                        self.schedule_grace_timer(window, cx);
+                    }
+                    self.sync_detail_can_undo_from_snapshot(&project_id);
+                    if matches!(
+                        &self.model.route,
+                        Route::Detail(r) if r.project_id == project_id && r.uid == uid
+                    ) {
+                        self.pop_detail_internal(window, cx);
+                        self.scroll_selection_into_view();
+                        self.focus_handle.focus(window, cx);
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let shown_in_dialog = self
+                        .active_delete_dialog
+                        .as_ref()
+                        .filter(|(gen_id, _)| *gen_id == generation)
+                        .is_some_and(|(_, dialog_view)| {
+                            dialog_view
+                                .update(cx, |view, cx| {
+                                    if view.is_closed() {
+                                        false
+                                    } else {
+                                        view.set_error(msg.clone(), cx);
+                                        true
+                                    }
+                                })
+                                .unwrap_or(false)
+                        });
+                    if !shown_in_dialog {
+                        self.active_delete_dialog
+                            .take_if(|(gen_id, _)| *gen_id == generation);
+                        self.show_toast(msg, true, cx);
+                    }
+                }
+            },
+            WorkerEvent::DependencyChanged {
+                project_id,
+                uid,
+                detail_generation,
+                project_generation,
+                result,
+            } => match result {
+                Ok(outcome) => {
+                    if self
+                        .model
+                        .apply_project_snapshot(project_generation, outcome.snapshot)
+                    {
+                        self.model.last_mutated_project = Some(project_id.clone());
+                        self.sync_watcher_project(&project_id);
+                        self.schedule_grace_timer(window, cx);
+                    }
+                    self.sync_snapshot_can_undo(&project_id, outcome.detail.can_undo);
+                    let applied = self
+                        .model
+                        .apply_detail(detail_generation, outcome.detail.clone());
+                    if let Some(editor) = self.detail_editor.as_mut()
+                        && editor.matches(&project_id, &uid)
+                    {
+                        editor.apply_external_mutation_detail(
+                            outcome.detail.clone(),
+                            Some(&outcome.pre_revision),
+                            window,
+                            cx,
+                        );
+                        if !applied
+                            && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid)
+                        {
+                            self.model.active_detail = Some(outcome.detail);
+                        }
+                    }
+                }
+                Err(err) => self.show_toast(err.to_string(), true, cx),
+            },
+            WorkerEvent::ProjectUndone {
+                project_id,
+                generation,
+                result,
+            } => match result {
+                Ok(snapshot) => {
+                    if self.model.apply_project_snapshot(generation, snapshot) {
+                        self.sync_watcher_project(&project_id);
+                        self.schedule_grace_timer(window, cx);
+                        self.sync_detail_can_undo_from_snapshot(&project_id);
+                        if let Route::Detail(task_ref) = self.model.route.clone()
+                            && task_ref.project_id == project_id
+                        {
+                            let still_exists =
+                                self.model.project_snapshot(&project_id).is_some_and(|p| {
+                                    p.tasks.iter().any(|r| r.summary.uid == task_ref.uid)
+                                });
+                            if still_exists {
+                                self.refresh_active_detail(true, cx);
+                            } else {
+                                self.pop_detail_internal(window, cx);
+                                self.scroll_selection_into_view();
+                                self.focus_handle.focus(window, cx);
+                            }
+                        }
+                        self.show_toast(format!("Reverted last change in {project_id}"), false, cx);
+                    }
+                }
+                Err(err) => self.show_toast(err.to_string(), true, cx),
+            },
+            WorkerEvent::PendingAdopted {
+                project_id,
+                generation,
+                result,
+            } => match result {
+                Ok(outcome) => {
+                    if self
+                        .model
+                        .apply_project_snapshot(generation, outcome.snapshot)
+                    {
+                        self.model.last_mutated_project = Some(project_id.clone());
+                        self.sync_watcher_project(&project_id);
+                        self.schedule_grace_timer(window, cx);
+                        self.sync_detail_can_undo_from_snapshot(&project_id);
+                    }
+                    self.show_toast(outcome.message, false, cx);
+                }
+                Err(err) => self.show_toast(err.to_string(), true, cx),
+            },
+            WorkerEvent::EditorPathResolved { result, .. } => match result {
+                Ok(Some(path)) => self.launch_external_editor(PathBuf::from(path), cx),
+                Ok(None) => self.show_toast(
+                    "External editor is only available for Markdown tasks.",
+                    false,
+                    cx,
+                ),
+                Err(err) => self.show_toast(err.to_string(), true, cx),
+            },
+        }
+        cx.notify();
+    }
+
+    fn send_worker(&mut self, cmd: WorkerCommand) {
+        if self.worker.send_command(cmd) == WorkerEnqueue::Enqueued {
+            self.active_requests += 1;
+        }
+    }
+
+    fn sync_watcher_roots(&mut self) {
+        let Some(watcher) = self.watcher.as_mut() else {
+            return;
+        };
+        let roots = self
+            .model
+            .snapshot
+            .projects
+            .iter()
+            .filter_map(|p| {
+                (p.project.backend == BackendKind::Markdown)
+                    .then(|| {
+                        p.project
+                            .path
+                            .clone()
+                            .map(|path| (p.project.id.clone(), path))
+                    })
+                    .flatten()
+            })
+            .collect();
+        watcher.sync_roots(roots);
+        for proj in &self.model.snapshot.projects {
+            if proj.project.backend == BackendKind::Markdown {
+                watcher.set_known_paths(&proj.project.id, proj.known_paths.clone());
+            }
+        }
+    }
+
+    fn sync_watcher_project(&mut self, project_id: &str) {
+        let Some(watcher) = self.watcher.as_mut() else {
+            return;
+        };
+        if let Some(proj) = self.model.project_snapshot(project_id)
+            && proj.project.backend == BackendKind::Markdown
+        {
+            watcher.set_known_paths(project_id, proj.known_paths.clone());
+        }
+    }
+
+    fn next_grace_deadline(&mut self, now: i64) -> Option<i64> {
+        let mut active_ids = HashSet::new();
+        let mut earliest: Option<i64> = None;
+        for proj in &self.model.snapshot.projects {
+            let Some(since_ms) = proj.earliest_pending_since_ms else {
+                continue;
+            };
+            let id = &proj.project.id;
+            active_ids.insert(id.clone());
+            let raw_deadline = since_ms.saturating_add(GRACE_MS + 1_000);
+            let deadline = if raw_deadline > now {
+                self.grace_retry_state.remove(id);
+                raw_deadline
+            } else {
+                match self.grace_retry_state.get(id).copied() {
+                    Some((prev_since, _, retry_ms)) if prev_since == since_ms && retry_ms > now => {
+                        retry_ms
+                    }
+                    Some((prev_since, attempts, _)) if prev_since == since_ms => {
+                        let next_attempts = attempts.saturating_add(1);
+                        let backoff_ms = (5_000i64 << (next_attempts - 1).min(4)).min(60_000);
+                        let retry_ms = now.saturating_add(backoff_ms);
+                        self.grace_retry_state
+                            .insert(id.clone(), (since_ms, next_attempts, retry_ms));
+                        retry_ms
+                    }
+                    _ => {
+                        let retry_ms = now.saturating_add(5_000);
+                        self.grace_retry_state
+                            .insert(id.clone(), (since_ms, 1, retry_ms));
+                        retry_ms
+                    }
+                }
+            };
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(deadline),
+                None => deadline,
+            });
+        }
+        self.grace_retry_state
+            .retain(|id, _| active_ids.contains(id));
+        earliest
+    }
+
+    fn schedule_grace_timer(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let now = now_ms();
+        let next = self.next_grace_deadline(now);
+        if next == self.grace_deadline_ms {
+            return;
+        }
+        self.grace_deadline_ms = next;
+        let Some(deadline) = next else {
+            self.grace_task = None;
+            return;
+        };
+        let wait_ms = (deadline - now).max(0) as u64;
+        self.grace_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(wait_ms))
+                .await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                this.grace_deadline_ms = None;
+                this.grace_task = None;
+                let now = now_ms();
+                let due_projects: Vec<String> = this
+                    .model
+                    .snapshot
+                    .projects
+                    .iter()
+                    .filter(|p| {
+                        let Some(since_ms) = p.earliest_pending_since_ms else {
+                            return false;
+                        };
+                        match this.grace_retry_state.get(&p.project.id) {
+                            Some((_, _, retry_ms)) => *retry_ms <= now,
+                            None => since_ms.saturating_add(GRACE_MS + 1_000) <= now,
+                        }
+                    })
+                    .map(|p| p.project.id.clone())
+                    .collect();
+                if due_projects.is_empty() {
+                    this.request_refresh_workspace(cx);
+                } else {
+                    for project_id in due_projects {
+                        this.request_refresh_project(&project_id, cx);
+                    }
+                }
+            });
+        }));
+    }
+
+    fn scroll_selection_into_view(&self) {
+        if let Some(child_idx) = selected_child_index(&self.model) {
+            self.list_scroll_handle.scroll_to_item(child_idx);
+        }
+    }
+
+    fn show_toast(&mut self, message: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        let msg = message.into();
+        self.model.transient_toast = Some(msg.clone());
+        self.toast = Some(ToastState {
+            message: msg,
+            is_error,
+        });
+        self.toast_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(TOAST_DURATION).await;
+            let _ = weak.update(cx, |this, cx| {
+                this.toast = None;
+                this.model.transient_toast = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn save_prefs(&mut self, cx: &mut Context<Self>) {
+        if self.prefs.save_blocked {
+            return;
+        }
+        self.prefs_save_dirty = true;
+        if self.prefs_save_task.is_some() {
+            return;
+        }
+        self.prefs_save_dirty = false;
+        let prefs = self.prefs.clone();
+        let home = self.config.cadet_home.clone();
+        self.prefs_save_task = Some(cx.spawn(async move |weak, cx| {
+            let mut next = Some((prefs, home));
+            while let Some((prefs, home)) = next.take() {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { prefs.save_to(&home) })
+                    .await;
+                let more = weak.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => this.prefs_notice = None,
+                        Err(err) => {
+                            this.prefs_notice =
+                                Some(format!("failed to save desktop preferences: {err}"));
+                        }
+                    }
+                    let follow_up = if this.prefs_save_dirty && !this.prefs.save_blocked {
+                        this.prefs_save_dirty = false;
+                        Some((this.prefs.clone(), this.config.cadet_home.clone()))
+                    } else {
+                        this.prefs_save_task = None;
+                        None
+                    };
+                    cx.notify();
+                    follow_up
+                });
+                next = more.ok().flatten();
+            }
+        }));
+    }
+
+    fn collect_notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        if let Some(msg) = &self.prefs_notice {
+            notices.push(msg.clone());
+        }
+        if let Some(msg) = &self.watcher_notice {
+            notices.push(msg.clone());
+        }
+        if let Some(watcher) = &self.watcher {
+            for (proj, err) in watcher.errors() {
+                notices.push(format!("Watcher ({proj}): {err}"));
+            }
+        }
+        if let Some(msg) = self.shortcuts.persistence_notice() {
+            notices.push(msg);
+        }
+        if let Some(msg) = self.shortcuts.global_activator_notice() {
+            notices.push(format!("Global hotkey unavailable: {msg}"));
+        }
+        notices
+    }
+
+    fn render_detail_pane(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Route::Detail(task_ref) = self.model.route.clone() else {
+            return div().into_any_element();
+        };
+        let proj = self.model.project_snapshot(&task_ref.project_id);
+        let project_tasks = proj.map(|p| p.tasks.as_slice()).unwrap_or(&[]);
+        let weak = cx.weak_entity();
+        render_detail_view(DetailViewProps {
+            task_ref: &task_ref,
+            editor: self.detail_editor.as_ref(),
+            project_tasks,
+            sidebar_collapsed: self.model.sidebar_collapsed,
+            today: self.today(),
+            palette: &self.palette,
+            weak,
+            cx,
+        })
+    }
+
+    fn render_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let toast = self.toast.as_ref()?;
+        let palette = self.palette;
+        let accent = if toast.is_error {
+            palette.danger
+        } else {
+            palette.accent
+        };
+        let weak_close = cx.weak_entity();
+        Some(
+            div()
+                .absolute()
+                .right(px(16.))
+                .bottom(px(16.))
+                .max_w(px(420.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(accent.alpha(0.5))
+                .bg(palette.surface_elevated)
+                .shadow_md()
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(accent))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .text_color(palette.text_primary)
+                                .child(toast.message.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("toast-dismiss-btn")
+                                .size(px(18.))
+                                .flex_shrink_0()
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.surface_hover))
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_close.update(cx, |this, cx| {
+                                        this.toast = None;
+                                        this.toast_task = None;
+                                        this.model.transient_toast = None;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(svg_icon("icons/x.svg", 11., palette.text_muted)),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+impl Focusable for CadetWindow {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for CadetWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let weak = cx.weak_entity();
+        let notices = self.collect_notices();
+        let today = self.today();
+
+        let main_pane = match self.model.route {
+            Route::List => render_list_view(ListViewProps {
+                model: &self.model,
+                palette: &palette,
+                search_input: &self.search_input,
+                scroll_handle: &self.list_scroll_handle,
+                today,
+                active_requests: self.active_requests,
+                notices: &notices,
+                weak: weak.clone(),
+            }),
+            Route::Detail(_) => self.render_detail_pane(window, cx),
+        };
+
+        let toast = self.render_toast(cx);
+        let content = h_flex()
+            .id("cadet-window-root")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .min_h_0()
+            .bg(palette.canvas)
+            .text_color(palette.text_primary)
+            .when(!self.model.sidebar_collapsed, |el| {
+                el.child(render_sidebar(
+                    &self.model,
+                    &palette,
+                    self.prefs.theme_mode,
+                    weak,
+                ))
+            })
+            .child(div().flex_1().min_w_0().min_h_0().h_full().child(main_pane))
+            .when_some(toast, |el, toast_el| el.child(toast_el));
+
+        ShortcutHost::new(
+            self.shortcuts.registry.clone(),
+            ShortcutHintOverlay::new(self.shortcuts.hint_presenter.clone(), content),
+        )
+    }
+}
+
+fn format_nav_target(nav: &NavTarget) -> String {
+    match nav {
+        NavTarget::Smart(view) => format!("smart:{}", view.key()),
+        NavTarget::Project(id) => format!("project:{id}"),
+    }
+}
+
+fn parse_nav_target(raw: &str) -> Option<NavTarget> {
+    if let Some(key) = raw.strip_prefix("smart:") {
+        return match key {
+            "active" => Some(NavTarget::Smart(SmartView::Active)),
+            "eligible" => Some(NavTarget::Smart(SmartView::Eligible)),
+            "overdue" => Some(NavTarget::Smart(SmartView::Overdue)),
+            "all" => Some(NavTarget::Smart(SmartView::All)),
+            _ => None,
+        };
+    }
+    raw.strip_prefix("project:")
+        .filter(|id| !id.is_empty())
+        .map(|id| NavTarget::Project(id.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::{CadetService, CreateDraft};
+    use cadet_core::TaskKey;
+    use cadet_registry::{Project, Registry};
+    use gpui::{AnyWindowHandle, Keystroke, TestAppContext, VisualTestContext};
+    use gpui_component::{Root, WindowExt as _};
+    use gpui_shortcutkit::action::ShortcutAction as _;
+    use std::path::{Path, PathBuf};
+    use std::time::Instant;
+
+    fn test_today() -> jiff::civil::Date {
+        jiff::civil::date(2026, 8, 10)
+    }
+
+    fn write_project_toml(path: &Path, id: &str, name: &str, prefix: &str, workflow: &str) {
+        let src = format!(
+            "[project]\nid = \"{id}\"\nname = \"{name}\"\nprefix = \"{prefix}\"\n\n\
+             [tasks]\nmatch = \"frontmatter\"\n\n\
+             [workflow]\n{workflow}\n"
+        );
+        std::fs::write(path, src).unwrap();
+    }
+
+    fn wait_until(
+        vcx: &mut VisualTestContext,
+        timeout: Duration,
+        mut pred: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        let deadline = Instant::now() + timeout.max(Duration::from_secs(15));
+        loop {
+            vcx.run_until_parked();
+            if pred(vcx) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for expected desktop state"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn open_test_window(
+        cadet_home: PathBuf,
+        cx: &mut TestAppContext,
+    ) -> (Entity<CadetWindow>, AnyWindowHandle, VisualTestContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_component::init);
+        let config = DesktopConfig {
+            cadet_home,
+            enable_global_hotkeys: false,
+            enable_watcher: false,
+            watcher_poll_interval: None,
+        };
+        let mut view_slot = None;
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut win = CadetWindow::new(config, window, cx);
+                win.set_today_override(Some(test_today()));
+                win
+            });
+            view_slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = view_slot.unwrap();
+        let handle: AnyWindowHandle = window.into();
+        let vcx = VisualTestContext::from_window(handle, cx);
+        (view, handle, vcx)
+    }
+
+    fn seed_md_and_db() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("cadet");
+        let md_dir = dir.path().join("md");
+        let db_path = dir.path().join("local.db");
+        std::fs::create_dir_all(&md_dir).unwrap();
+        let std_wf =
+            "states = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]";
+        write_project_toml(&md_dir.join("project.toml"), "md", "Markdown", "MD", std_wf);
+        write_project_toml(
+            &db_path.with_extension("toml"),
+            "db",
+            "Local DB",
+            "DB",
+            std_wf,
+        );
+        let mut reg = Registry::load_from(home.clone()).unwrap();
+        reg.upsert_project(Project {
+            id: "md".into(),
+            path: Some(md_dir.clone()),
+            place: None,
+            backend: BackendKind::Markdown,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            dirs: vec![],
+        });
+        reg.upsert_project(Project {
+            id: "db".into(),
+            path: Some(db_path.clone()),
+            place: None,
+            backend: BackendKind::LocalDb,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            dirs: vec![],
+        });
+        reg.set_default("md").unwrap();
+        reg.save().unwrap();
+        (dir, home, md_dir, db_path)
+    }
+
+    #[gpui::test]
+    fn renders_workspace_switches_views_via_chords_and_swaps_detail_context(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        svc.create_task(
+            "md",
+            CreateDraft {
+                title: "First MD".into(),
+                ..Default::default()
+            },
+            test_today(),
+        )
+        .unwrap();
+        svc.create_task(
+            "db",
+            CreateDraft {
+                title: "First DB".into(),
+                ..Default::default()
+            },
+            test_today(),
+        )
+        .unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().snapshot.projects.len() == 2
+                    && w.model().smart_view_count(SmartView::Active) == 2
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.focus_handle(cx).focus(window, cx);
+        });
+        vcx.simulate_keystrokes("g 1");
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().nav.clone()),
+            NavTarget::Project("md".into())
+        );
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w
+                .model()
+                .selected_task
+                .as_ref()
+                .unwrap()
+                .key
+                .clone()),
+            TaskKey::new("MD", 1)
+        );
+
+        vcx.simulate_keystrokes("g 2");
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().nav.clone()),
+            NavTarget::Project("db".into())
+        );
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w
+                .model()
+                .selected_task
+                .as_ref()
+                .unwrap()
+                .key
+                .clone()),
+            TaskKey::new("DB", 1)
+        );
+
+        vcx.simulate_keystrokes("g a");
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().nav.clone()),
+            NavTarget::Smart(SmartView::Active)
+        );
+
+        let before_detail = view.read_with(&vcx, |w, _| w.model().selected_task.clone().unwrap());
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().route.clone()),
+            Route::Detail(before_detail.clone())
+        );
+        vcx.simulate_keystrokes("j k");
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().selected_task.clone()),
+            Some(before_detail.clone())
+        );
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().route.clone()),
+            Route::List
+        );
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().selected_task.clone()),
+            Some(before_detail)
+        );
+    }
+
+    #[gpui::test]
+    fn jk_navigation_and_triage_update_markdown_and_local_db_preserving_due_spelling(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let md1 = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Alpha task".into(),
+                    due: Some("2026-08-12".into()),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        svc.create_task(
+            "md",
+            CreateDraft {
+                title: "Beta task".into(),
+                ..Default::default()
+            },
+            test_today(),
+        )
+        .unwrap();
+        let db1 = svc
+            .create_task(
+                "db",
+                CreateDraft {
+                    title: "Database task".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+
+        let detail = svc.load_task_detail("md", &md1.created.uid).unwrap();
+        let md1_path = PathBuf::from(detail.file_path.unwrap());
+        let raw = std::fs::read_to_string(&md1_path).unwrap();
+        let unpadded = raw.replace("due: 2026-08-12", "due: 2026-8-12");
+        assert_ne!(raw, unpadded);
+        std::fs::write(&md1_path, unpadded).unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home.clone(), cx);
+        let window_id = handle.window_id();
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 3
+            })
+        });
+
+        vcx.update(|window, cx| view.focus_handle(cx).focus(window, cx));
+        vcx.simulate_keystrokes("g 1");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("j");
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w
+                .model()
+                .selected_task
+                .as_ref()
+                .unwrap()
+                .key
+                .clone()),
+            TaskKey::new("MD", 2)
+        );
+        vcx.simulate_keystrokes("k");
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w
+                .model()
+                .selected_task
+                .as_ref()
+                .unwrap()
+                .key
+                .clone()),
+            TaskKey::new("MD", 1)
+        );
+
+        vcx.simulate_keystrokes("s");
+        vcx.run_until_parked();
+        assert!(vcx.read(|cx| {
+            view.read(cx)
+                .shortcuts()
+                .registry
+                .read(cx)
+                .is_window_owned(window_id)
+        }));
+        vcx.simulate_keystrokes("j enter");
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            std::fs::read_to_string(&md1_path)
+                .map(|s| s.contains("state: doing"))
+                .unwrap_or(false)
+                && !vcx.read(|cx| {
+                    view.read(cx)
+                        .shortcuts()
+                        .registry
+                        .read(cx)
+                        .is_window_owned(window_id)
+                })
+        });
+        let after_state = std::fs::read_to_string(&md1_path).unwrap();
+        assert!(after_state.contains("due: 2026-8-12"), "{after_state}");
+
+        vcx.simulate_keystrokes("p");
+        vcx.run_until_parked();
+        assert!(vcx.read(|cx| {
+            view.read(cx)
+                .shortcuts()
+                .registry
+                .read(cx)
+                .is_window_owned(window_id)
+        }));
+        vcx.simulate_keystrokes("k enter");
+        wait_until(&mut vcx, Duration::from_secs(5), |_| {
+            std::fs::read_to_string(&md1_path)
+                .map(|s| s.contains("priority: high"))
+                .unwrap_or(false)
+        });
+        let after_prio = std::fs::read_to_string(&md1_path).unwrap();
+        assert!(after_prio.contains("due: 2026-8-12"), "{after_prio}");
+
+        vcx.simulate_keystrokes("g 2");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("s");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("j enter");
+        wait_until(&mut vcx, Duration::from_secs(5), |_| {
+            svc.load_task_detail("db", &db1.created.uid)
+                .map(|d| d.task.state == "doing")
+                .unwrap_or(false)
+        });
+
+        vcx.simulate_keystrokes("p");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("j enter");
+        wait_until(&mut vcx, Duration::from_secs(5), |_| {
+            svc.load_task_detail("db", &db1.created.uid)
+                .map(|d| d.task.priority == Priority::Low)
+                .unwrap_or(false)
+        });
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("shift-cmd-backspace").unwrap());
+        vcx.run_until_parked();
+        assert!(vcx.read(|cx| {
+            view.read(cx)
+                .shortcuts()
+                .registry
+                .read(cx)
+                .is_window_owned(window_id)
+        }));
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        assert!(!vcx.read(|cx| {
+            view.read(cx)
+                .shortcuts()
+                .registry
+                .read(cx)
+                .is_window_owned(window_id)
+        }));
+        assert!(svc.load_task_detail("db", &db1.created.uid).is_ok());
+    }
+
+    #[gpui::test]
+    fn search_input_filters_without_firing_shortcuts_or_delete(cx: &mut TestAppContext) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        svc.create_task(
+            "md",
+            CreateDraft {
+                title: "First item".into(),
+                ..Default::default()
+            },
+            test_today(),
+        )
+        .unwrap();
+        svc.create_task(
+            "md",
+            CreateDraft {
+                title: "j k x target".into(),
+                ..Default::default()
+            },
+            test_today(),
+        )
+        .unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 2
+            })
+        });
+
+        vcx.update(|window, cx| view.focus_handle(cx).focus(window, cx));
+        vcx.simulate_keystrokes("g");
+        vcx.simulate_keystrokes("/");
+        vcx.run_until_parked();
+        vcx.simulate_input("j k x");
+        vcx.run_until_parked();
+
+        assert_eq!(
+            view.read_with(&vcx, |w, cx| w.search_input().read(cx).value().to_string()),
+            "j k x"
+        );
+        let visible = view.read_with(&vcx, |w, _| w.model().flat_visible_tasks());
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].summary.title, "j k x target");
+        assert!(!visible[0].is_terminal);
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-backspace").unwrap());
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, cx| w.search_input().read(cx).value().to_string()),
+            ""
+        );
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().smart_view_count(SmartView::Active)),
+            2
+        );
+        assert!(!vcx.read(|cx| {
+            view.read(cx)
+                .shortcuts()
+                .registry
+                .read(cx)
+                .is_window_owned(handle.window_id())
+        }));
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w
+                .model()
+                .selected_task
+                .as_ref()
+                .unwrap()
+                .key
+                .clone()),
+            TaskKey::new("MD", 2)
+        );
+        vcx.simulate_keystrokes("k");
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w
+                .model()
+                .selected_task
+                .as_ref()
+                .unwrap()
+                .key
+                .clone()),
+            TaskKey::new("MD", 1)
+        );
+    }
+
+    #[gpui::test]
+    fn mark_done_unblocks_dependent_and_reports_restricted_or_missing_terminal(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("cadet");
+        let dep_dir = dir.path().join("dep");
+        let res_dir = dir.path().join("res");
+        let noterm_dir = dir.path().join("noterm");
+        for d in [&dep_dir, &res_dir, &noterm_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        write_project_toml(
+            &dep_dir.join("project.toml"),
+            "dep",
+            "Deps",
+            "DEP",
+            "states = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]",
+        );
+        write_project_toml(
+            &res_dir.join("project.toml"),
+            "res",
+            "Restricted",
+            "RES",
+            "states = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n\
+             [workflow.transitions]\ntodo = [\"doing\"]\ndoing = [\"done\"]\n",
+        );
+        write_project_toml(
+            &noterm_dir.join("project.toml"),
+            "noterm",
+            "NoTerminal",
+            "NT",
+            "states = [\"todo\", \"doing\"]\ninitial = \"todo\"\nterminal = []",
+        );
+        let mut reg = Registry::load_from(home.clone()).unwrap();
+        for (id, path) in [
+            ("dep", &dep_dir),
+            ("res", &res_dir),
+            ("noterm", &noterm_dir),
+        ] {
+            reg.upsert_project(Project {
+                id: id.into(),
+                path: Some(path.clone()),
+                place: None,
+                backend: BackendKind::Markdown,
+                url: None,
+                remote_project: None,
+                token_env: None,
+                dirs: vec![],
+            });
+        }
+        reg.set_default("dep").unwrap();
+        reg.save().unwrap();
+
+        let svc = CadetService::new(home.clone());
+        let a = svc
+            .create_task(
+                "dep",
+                CreateDraft {
+                    title: "Prerequisite".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let b = svc
+            .create_task(
+                "dep",
+                CreateDraft {
+                    title: "Dependent".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        svc.add_dependency("dep", &b.created.uid, &a.created.uid, test_today())
+            .unwrap();
+        svc.create_task(
+            "res",
+            CreateDraft {
+                title: "Step task".into(),
+                ..Default::default()
+            },
+            test_today(),
+        )
+        .unwrap();
+        svc.create_task(
+            "noterm",
+            CreateDraft {
+                title: "Open task".into(),
+                ..Default::default()
+            },
+            test_today(),
+        )
+        .unwrap();
+
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 4
+            })
+        });
+
+        vcx.update(|window, cx| view.focus_handle(cx).focus(window, cx));
+        vcx.simulate_keystrokes("g 1");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("x");
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model()
+                    .transient_toast
+                    .as_deref()
+                    .is_some_and(|t| t.contains("Unblocked DEP-2"))
+            })
+        });
+        assert!(view.read_with(&vcx, |w, _| {
+            w.model()
+                .project_snapshot("dep")
+                .unwrap()
+                .tasks
+                .iter()
+                .find(|r| r.summary.uid == b.created.uid)
+                .unwrap()
+                .is_eligible
+        }));
+
+        vcx.simulate_keystrokes("g 2");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("x");
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model()
+                    .transient_toast
+                    .as_deref()
+                    .is_some_and(|t| t.contains("transition") || t.contains("cannot move"))
+            })
+        });
+
+        vcx.simulate_keystrokes("g 3");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("x");
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model()
+                    .transient_toast
+                    .as_deref()
+                    .is_some_and(|t| t.contains("no terminal state"))
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn undo_in_smart_view_scopes_to_last_mutated_project(cx: &mut TestAppContext) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let md1 = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Undoable MD".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        svc.create_task(
+            "db",
+            CreateDraft {
+                title: "DB task".into(),
+                ..Default::default()
+            },
+            test_today(),
+        )
+        .unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 2
+            })
+        });
+
+        vcx.update(|window, cx| view.focus_handle(cx).focus(window, cx));
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-z").unwrap());
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w
+                .model()
+                .transient_toast
+                .as_deref()
+                .map(str::to_string)),
+            Some("No recently mutated project to undo.".to_string())
+        );
+
+        vcx.simulate_keystrokes("g 2");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("x");
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().last_mutated_project.as_deref() == Some("db")
+            })
+        });
+        vcx.simulate_keystrokes("g a");
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-z").unwrap());
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w
+                .model()
+                .transient_toast
+                .as_deref()
+                .map(str::to_string)),
+            Some("Undo is only supported for Markdown projects.".to_string())
+        );
+
+        vcx.simulate_keystrokes("g 1");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("x");
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().last_mutated_project.as_deref() == Some("md")
+                    && w.model()
+                        .project_snapshot("md")
+                        .unwrap()
+                        .tasks
+                        .iter()
+                        .find(|r| r.summary.uid == md1.created.uid)
+                        .unwrap()
+                        .is_terminal
+            })
+        });
+        vcx.simulate_keystrokes("g a");
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-z").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                !w.model()
+                    .project_snapshot("md")
+                    .unwrap()
+                    .tasks
+                    .iter()
+                    .find(|r| r.summary.uid == md1.created.uid)
+                    .unwrap()
+                    .is_terminal
+            })
+        });
+    }
+
+    #[test]
+    fn nav_target_serialization_and_selected_child_index() {
+        for (raw, expected) in [
+            ("smart:active", NavTarget::Smart(SmartView::Active)),
+            ("smart:eligible", NavTarget::Smart(SmartView::Eligible)),
+            ("smart:overdue", NavTarget::Smart(SmartView::Overdue)),
+            ("smart:all", NavTarget::Smart(SmartView::All)),
+            ("project:work", NavTarget::Project("work".into())),
+        ] {
+            assert_eq!(parse_nav_target(raw), Some(expected.clone()));
+            assert_eq!(format_nav_target(&expected), raw);
+        }
+        assert_eq!(parse_nav_target("project:"), None);
+        assert_eq!(parse_nav_target("unknown:foo"), None);
+
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let first = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "One".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let second = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Two".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        svc.move_task("md", &second.created.uid, "doing", test_today())
+            .unwrap();
+        let third = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Three".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        svc.move_task("md", &third.created.uid, "doing", test_today())
+            .unwrap();
+
+        let mut model = AppModel::new(home.clone(), ThemeMode::Dark);
+        model.apply_workspace_snapshot(1, svc.load_workspace(test_today()));
+        model.nav = NavTarget::Project("md".into());
+        model.selected_task = Some(third.created.clone());
+        assert_eq!(selected_child_index(&model), Some(4));
+
+        model.toggle_group("project:md:todo");
+        assert_eq!(selected_child_index(&model), Some(3));
+
+        model.toggle_group("project:md:doing");
+        assert_eq!(selected_child_index(&model), None);
+        assert_eq!(first.created.key, TaskKey::new("MD", 1));
+    }
+
+    #[gpui::test]
+    fn due_and_tag_pickers_keep_dialog_open_on_enter_and_cycle_due_presets_with_arrows(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let md1 = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Due and tag target".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        let window_id = handle.window_id();
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 1
+            })
+        });
+
+        vcx.update(|window, cx| view.focus_handle(cx).focus(window, cx));
+        vcx.simulate_keystrokes("g 1");
+        vcx.run_until_parked();
+
+        vcx.simulate_keystrokes("d");
+        vcx.run_until_parked();
+        assert!(vcx.read(|cx| {
+            view.read(cx)
+                .shortcuts()
+                .registry
+                .read(cx)
+                .is_window_owned(window_id)
+        }));
+
+        vcx.simulate_input("not-a-date");
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("enter").unwrap());
+        vcx.run_until_parked();
+        assert!(vcx.read(|cx| {
+            view.read(cx)
+                .shortcuts()
+                .registry
+                .read(cx)
+                .is_window_owned(window_id)
+        }));
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-a").unwrap());
+        vcx.dispatch_keystroke(handle, Keystroke::parse("backspace").unwrap());
+        vcx.dispatch_keystroke(handle, Keystroke::parse("down").unwrap());
+        vcx.dispatch_keystroke(handle, Keystroke::parse("enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("md", &md1.created.uid)
+                .map(|d| d.task.due.as_deref() == Some("2026-08-11"))
+                .unwrap_or(false)
+                && !vcx.read(|cx| {
+                    view.read(cx)
+                        .shortcuts()
+                        .registry
+                        .read(cx)
+                        .is_window_owned(window_id)
+                })
+        });
+
+        vcx.simulate_keystrokes("t");
+        vcx.run_until_parked();
+        assert!(vcx.read(|cx| {
+            view.read(cx)
+                .shortcuts()
+                .registry
+                .read(cx)
+                .is_window_owned(window_id)
+        }));
+
+        vcx.simulate_input("bad,tag");
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("enter").unwrap());
+        vcx.run_until_parked();
+        assert!(vcx.read(|cx| {
+            view.read(cx)
+                .shortcuts()
+                .registry
+                .read(cx)
+                .is_window_owned(window_id)
+        }));
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-a").unwrap());
+        vcx.dispatch_keystroke(handle, Keystroke::parse("backspace").unwrap());
+        vcx.simulate_input("urgent");
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("enter").unwrap());
+        vcx.run_until_parked();
+        assert!(vcx.read(|cx| {
+            view.read(cx)
+                .shortcuts()
+                .registry
+                .read(cx)
+                .is_window_owned(window_id)
+        }));
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("md", &md1.created.uid)
+                .map(|d| d.task.tags == vec!["urgent".to_string()])
+                .unwrap_or(false)
+                && !vcx.read(|cx| {
+                    view.read(cx)
+                        .shortcuts()
+                        .registry
+                        .read(cx)
+                        .is_window_owned(window_id)
+                })
+        });
+    }
+
+    #[gpui::test]
+    fn delete_confirm_shows_reverse_dependency_refusal_inside_dialog(cx: &mut TestAppContext) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let prereq = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Prerequisite".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let dependent = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Dependent".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        svc.add_dependency(
+            "md",
+            &dependent.created.uid,
+            &prereq.created.uid,
+            test_today(),
+        )
+        .unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        let window_id = handle.window_id();
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 2
+            })
+        });
+
+        vcx.update(|window, cx| view.focus_handle(cx).focus(window, cx));
+        vcx.simulate_keystrokes("g 1");
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w
+                .model()
+                .selected_task
+                .as_ref()
+                .unwrap()
+                .uid
+                .clone()),
+            prereq.created.uid
+        );
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("shift-cmd-backspace").unwrap());
+        vcx.run_until_parked();
+        assert!(vcx.read(|cx| {
+            view.read(cx)
+                .shortcuts()
+                .registry
+                .read(cx)
+                .is_window_owned(window_id)
+        }));
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, cx| {
+                w.active_delete_dialog
+                    .as_ref()
+                    .and_then(|(_, dlg)| dlg.upgrade())
+                    .and_then(|dlg| dlg.read(cx).error().map(|e| e.contains("depends on it")))
+                    .unwrap_or(false)
+            })
+        });
+        assert!(vcx.read(|cx| {
+            view.read(cx)
+                .shortcuts()
+                .registry
+                .read(cx)
+                .is_window_owned(window_id)
+        }));
+        assert!(svc.load_task_detail("md", &prereq.created.uid).is_ok());
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        assert!(!vcx.read(|cx| {
+            view.read(cx)
+                .shortcuts()
+                .registry
+                .read(cx)
+                .is_window_owned(window_id)
+        }));
+    }
+
+    #[gpui::test]
+    fn coalesced_refreshes_do_not_leak_active_requests_and_detail_triage_updates_active_detail(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let md1 = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Detail triage".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().workspace_loaded && w.active_requests == 0
+            })
+        });
+
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.request_refresh_workspace(cx);
+                w.request_refresh_workspace(cx);
+                w.request_refresh_workspace(cx);
+                w.request_refresh_project("md", cx);
+                w.request_refresh_project("md", cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.active_requests == 0)
+        });
+
+        vcx.update(|window, cx| view.focus_handle(cx).focus(window, cx));
+        vcx.simulate_keystrokes("g 1 enter");
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model()
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|d| d.task.uid.as_str() == md1.created.uid)
+            })
+        });
+        let initial_rev = view.read_with(&vcx, |w, _| {
+            w.model().active_detail.as_ref().unwrap().revision.clone()
+        });
+
+        vcx.simulate_keystrokes("p");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("k enter");
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model()
+                    .active_detail
+                    .as_ref()
+                    .is_some_and(|d| d.task.priority == Priority::High && d.revision != initial_rev)
+            })
+        });
+
+        vcx.update(|_, cx| {
+            view.update(cx, |w, _| {
+                w.model.snapshot.projects[0].earliest_pending_since_ms = Some(1_000);
+                let now = 100_000;
+                assert_eq!(w.next_grace_deadline(now), Some(now + 5_000));
+                assert_eq!(w.next_grace_deadline(now + 1_000), Some(now + 5_000));
+                assert_eq!(w.next_grace_deadline(now + 5_000), Some(now + 15_000));
+            });
+        });
+    }
+
+    fn seed_rich_markdown_project() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("cadet");
+        let md_dir = dir.path().join("rich");
+        std::fs::create_dir_all(&md_dir).unwrap();
+        let src = r#"[project]
+id = "rich"
+name = "Rich Project"
+prefix = "RICH"
+
+[tasks]
+match = "frontmatter"
+
+[workflow]
+states = ["todo", "doing", "done"]
+initial = "todo"
+terminal = ["done"]
+
+[[fields]]
+name = "stage"
+type = "enum"
+values = ["alpha", "beta", "gamma"]
+
+[[fields]]
+name = "points"
+type = "int"
+
+[[fields]]
+name = "shipped"
+type = "bool"
+
+[[fields]]
+name = "starts_at"
+type = "datetime"
+
+[[fields]]
+name = "labels"
+type = "list<string>"
+"#;
+        std::fs::write(md_dir.join("project.toml"), src).unwrap();
+        let mut reg = Registry::load_from(home.clone()).unwrap();
+        reg.upsert_project(Project {
+            id: "rich".into(),
+            path: Some(md_dir.clone()),
+            place: None,
+            backend: BackendKind::Markdown,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            dirs: vec![],
+        });
+        reg.set_default("rich").unwrap();
+        reg.save().unwrap();
+        (dir, home, md_dir)
+    }
+
+    #[gpui::test]
+    fn detail_view_enter_esc_arbitration_preserves_selection(cx: &mut TestAppContext) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let first = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Detail Alpha".into(),
+                    body: "# Heading\n\nInitial markdown body.".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let second = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Detail Beta".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 2
+            })
+        });
+
+        vcx.update(|window, cx| view.focus_handle(cx).focus(window, cx));
+        vcx.simulate_keystrokes("g 1 j");
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w
+                .model()
+                .selected_task
+                .as_ref()
+                .unwrap()
+                .uid
+                .clone()),
+            second.created.uid
+        );
+
+        vcx.simulate_keystrokes("enter");
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor()
+                    .is_some_and(|e| e.detail.task.uid.as_str() == second.created.uid)
+            })
+        });
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().route.clone()),
+            Route::Detail(second.created.clone())
+        );
+
+        vcx.simulate_keystrokes("e");
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |w, _| w.detail_editor().unwrap().body_editing()));
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        assert!(!view.read_with(&vcx, |w, _| w.detail_editor().unwrap().body_editing()));
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().route.clone()),
+            Route::Detail(second.created.clone())
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let title = w.detail_editor().unwrap().title_input.clone();
+                title.update(cx, |input, cx| input.focus(window, cx));
+            });
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|window, cx| {
+            view.read(cx)
+                .detail_editor()
+                .unwrap()
+                .has_focused_input(window, cx)
+        }));
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().route.clone()),
+            Route::Detail(second.created.clone())
+        );
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().route.clone()),
+            Route::List
+        );
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w
+                .model()
+                .selected_task
+                .as_ref()
+                .unwrap()
+                .uid
+                .clone()),
+            second.created.uid
+        );
+
+        assert_eq!(first.created.key, TaskKey::new("MD", 1));
+    }
+
+    #[gpui::test]
+    fn detail_view_edits_fields_body_title_and_prereqs_preserving_frontmatter(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _md_dir) = seed_rich_markdown_project();
+        let svc = CadetService::new(home.clone());
+        let prereq = svc
+            .create_task(
+                "rich",
+                CreateDraft {
+                    title: "Prerequisite".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let target = svc
+            .create_task(
+                "rich",
+                CreateDraft {
+                    title: "Original Title".into(),
+                    body: "Original body".into(),
+                    due: Some("2026-08-12".into()),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+
+        let md_path = PathBuf::from(
+            svc.load_task_detail("rich", &target.created.uid)
+                .unwrap()
+                .file_path
+                .unwrap(),
+        );
+        let raw = std::fs::read_to_string(&md_path).unwrap();
+        let patched = raw.replace(
+            "due: 2026-08-12",
+            "due: 2026-8-12\n# keep comment\nauthor: Ada",
+        );
+        assert_ne!(raw, patched);
+        std::fs::write(&md_path, patched).unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 2
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(target.created.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor()
+                    .is_some_and(|e| e.detail.task.uid.as_str() == target.created.uid)
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let title = w.detail_editor().unwrap().title_input.clone();
+                title.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.set_value("Renamed Title", window, cx);
+                });
+                w.commit_detail_title(window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            std::fs::read_to_string(&md_path)
+                .unwrap()
+                .contains("title: \"Renamed Title\"")
+                && view.read_with(vcx, |w, _| {
+                    w.detail_editor()
+                        .is_some_and(|e| e.detail.task.title == "Renamed Title" && !e.title_dirty)
+                })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.set_detail_body_editing(true, window, cx);
+                let body = w.detail_editor().unwrap().body_textarea.clone();
+                body.update(cx, |area, cx| {
+                    area.set_value("Updated **body**", window, cx)
+                });
+                w.commit_detail_body(true, window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            std::fs::read_to_string(&md_path)
+                .unwrap()
+                .contains("Updated **body**")
+                && view.read_with(vcx, |w, _| !w.detail_editor().unwrap().body_editing())
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.open_detail_enum_picker("stage", window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("down").unwrap());
+        vcx.dispatch_keystroke(handle, Keystroke::parse("enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("rich", &target.created.uid)
+                .unwrap()
+                .task
+                .fields
+                .get("stage")
+                == Some(&FieldValue::Str("beta".into()))
+                && view.read_with(vcx, |w, _| {
+                    w.detail_editor().unwrap().detail.task.fields.get("stage")
+                        == Some(&FieldValue::Str("beta".into()))
+                })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                if let Some(CustomFieldEditor::Input { input, .. }) =
+                    w.detail_editor().unwrap().custom_fields.get("points")
+                {
+                    let input = input.clone();
+                    input.update(cx, |s, cx| s.set_value("8", window, cx));
+                }
+                w.commit_detail_custom_field("points", window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("rich", &target.created.uid)
+                .unwrap()
+                .task
+                .fields
+                .get("points")
+                == Some(&FieldValue::Int(8))
+                && view.read_with(vcx, |w, _| {
+                    w.detail_editor().unwrap().detail.task.fields.get("points")
+                        == Some(&FieldValue::Int(8))
+                })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.set_detail_bool_field("shipped", true, window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("rich", &target.created.uid)
+                .unwrap()
+                .task
+                .fields
+                .get("shipped")
+                == Some(&FieldValue::Bool(true))
+                && view.read_with(vcx, |w, _| {
+                    w.detail_editor().unwrap().detail.task.fields.get("shipped")
+                        == Some(&FieldValue::Bool(true))
+                })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                if let Some(CustomFieldEditor::Input { input, .. }) =
+                    w.detail_editor().unwrap().custom_fields.get("starts_at")
+                {
+                    let input = input.clone();
+                    input.update(cx, |s, cx| s.set_value("2026-08-10", window, cx));
+                }
+                w.commit_detail_custom_field("starts_at", window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |w, _| {
+            w.detail_editor()
+                .unwrap()
+                .custom_fields
+                .get("starts_at")
+                .unwrap()
+                .error()
+                .is_some_and(|e| e.contains("RFC 3339"))
+        }));
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                if let Some(CustomFieldEditor::Input { input, .. }) =
+                    w.detail_editor().unwrap().custom_fields.get("starts_at")
+                {
+                    let input = input.clone();
+                    input.update(cx, |s, cx| {
+                        s.set_value("2026-08-10T14:30:00Z", window, cx);
+                    });
+                }
+                w.commit_detail_custom_field("starts_at", window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("rich", &target.created.uid)
+                .unwrap()
+                .task
+                .fields
+                .get("starts_at")
+                == Some(&FieldValue::Date("2026-08-10T14:30:00Z".into()))
+                && view.read_with(vcx, |w, _| {
+                    w.detail_editor()
+                        .unwrap()
+                        .detail
+                        .task
+                        .fields
+                        .get("starts_at")
+                        == Some(&FieldValue::Date("2026-08-10T14:30:00Z".into()))
+                })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                if let Some(CustomFieldEditor::List { input, .. }) =
+                    w.detail_editor().unwrap().custom_fields.get("labels")
+                {
+                    let input = input.clone();
+                    input.update(cx, |s, cx| s.set_value("ui, core", window, cx));
+                }
+                w.commit_detail_list_field_input("labels", window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("rich", &target.created.uid)
+                .unwrap()
+                .task
+                .fields
+                .get("labels")
+                == Some(&FieldValue::List(vec!["ui".into(), "core".into()]))
+                && view.read_with(vcx, |w, _| {
+                    w.detail_editor().unwrap().detail.task.fields.get("labels")
+                        == Some(&FieldValue::List(vec!["ui".into(), "core".into()]))
+                })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.open_add_prerequisite_picker(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor()
+                    .unwrap()
+                    .detail
+                    .dependencies
+                    .iter()
+                    .any(|d| d.uid == prereq.created.uid)
+            })
+        });
+
+        let final_raw = std::fs::read_to_string(&md_path).unwrap();
+        assert!(final_raw.contains("due: 2026-8-12"), "{final_raw}");
+        assert!(final_raw.contains("# keep comment"), "{final_raw}");
+        assert!(final_raw.contains("author: Ada"), "{final_raw}");
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.navigate_to_prerequisite(prereq.created.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor()
+                    .is_some_and(|e| e.detail.task.uid.as_str() == prereq.created.uid)
+            })
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(target.created.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor()
+                    .is_some_and(|e| e.detail.task.uid.as_str() == target.created.uid)
+            })
+        });
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.request_remove_prerequisite(prereq.created.uid.clone(), cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().unwrap().detail.dependencies.is_empty()
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn detail_view_conflict_banner_on_external_edit_reload_and_keep_mine(cx: &mut TestAppContext) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let task = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Initial".into(),
+                    body: "Disk v1".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let md_path = PathBuf::from(
+            svc.load_task_detail("md", &task.created.uid)
+                .unwrap()
+                .file_path
+                .unwrap(),
+        );
+
+        let (view, _handle, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 1
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(task.created.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.detail_editor().is_some())
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.set_detail_body_editing(true, window, cx);
+                let body = w.detail_editor().unwrap().body_textarea.clone();
+                body.update(cx, |area, cx| area.focus(window, cx));
+            });
+        });
+        vcx.simulate_input("My draft");
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |w, _| w.detail_has_unsaved_edits()));
+
+        let v2 = std::fs::read_to_string(&md_path)
+            .unwrap()
+            .replace("Disk v1", "Disk v2");
+        std::fs::write(&md_path, v2).unwrap();
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.commit_detail_body(true, window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor()
+                    .unwrap()
+                    .conflict
+                    .as_ref()
+                    .is_some_and(|c| c.latest_detail.is_some())
+            })
+        });
+        assert!(
+            std::fs::read_to_string(&md_path)
+                .unwrap()
+                .contains("Disk v2")
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.keep_mine_detail_edits(window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            std::fs::read_to_string(&md_path)
+                .unwrap()
+                .contains("My draft")
+                && view.read_with(vcx, |w, _| w.detail_editor().unwrap().conflict.is_none())
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.set_detail_body_editing(true, window, cx);
+                let body = w.detail_editor().unwrap().body_textarea.clone();
+                body.update(cx, |area, cx| area.focus(window, cx));
+            });
+        });
+        vcx.simulate_input("Second draft ");
+        vcx.run_until_parked();
+        let v3 = std::fs::read_to_string(&md_path)
+            .unwrap()
+            .replace("My draft", "Disk v3");
+        std::fs::write(&md_path, v3).unwrap();
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.request_refresh_project("md", cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor()
+                    .unwrap()
+                    .conflict
+                    .as_ref()
+                    .is_some_and(|c| c.latest_detail.is_some())
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.reload_detail_from_disk(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |w, cx| {
+            let editor = w.detail_editor().unwrap();
+            editor.conflict.is_none()
+                && !editor.is_dirty()
+                && editor.body_textarea.read(cx).value().contains("Disk v3")
+        }));
+    }
+
+    #[gpui::test]
+    fn detail_view_guards_cmd_z_when_dirty_and_reverts_clean_immediately(cx: &mut TestAppContext) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let task = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Before Edit".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let md_path = PathBuf::from(
+            svc.load_task_detail("md", &task.created.uid)
+                .unwrap()
+                .file_path
+                .unwrap(),
+        );
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 1
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(task.created.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.detail_editor().is_some())
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let title = w.detail_editor().unwrap().title_input.clone();
+                title.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.set_value("Committed Edit", window, cx);
+                });
+                w.commit_detail_title(window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            std::fs::read_to_string(&md_path)
+                .unwrap()
+                .contains("title: \"Committed Edit\"")
+                && view.read_with(vcx, |w, _| {
+                    w.detail_editor()
+                        .is_some_and(|e| e.detail.task.title == "Committed Edit" && !e.title_dirty)
+                })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.set_detail_body_editing(true, window, cx);
+                let body = w.detail_editor().unwrap().body_textarea.clone();
+                body.update(cx, |area, cx| area.focus(window, cx));
+            });
+        });
+        vcx.simulate_input("Unsaved text");
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |w, _| w.detail_has_unsaved_edits()));
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-z").unwrap());
+        vcx.run_until_parked();
+        assert!(
+            std::fs::read_to_string(&md_path)
+                .unwrap()
+                .contains("title: \"Committed Edit\"")
+        );
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().transient_toast.clone()),
+            Some("Save or discard unsaved edits before undoing.".into())
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.discard_detail_body(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-z").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            std::fs::read_to_string(&md_path)
+                .unwrap()
+                .contains("title: \"Before Edit\"")
+                && view.read_with(vcx, |w, _| {
+                    w.detail_editor()
+                        .is_some_and(|e| e.detail.task.title == "Before Edit")
+                })
+        });
+    }
+
+    #[gpui::test]
+    fn detail_pickers_target_detail_task_after_terminal_transition(cx: &mut TestAppContext) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let first = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "First Active".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let second = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Second Active".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 2
+            })
+        });
+
+        vcx.update(|window, cx| view.focus_handle(cx).focus(window, cx));
+        vcx.simulate_keystrokes("enter");
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor()
+                    .is_some_and(|e| e.detail.task.uid.as_str() == first.created.uid)
+            })
+        });
+
+        vcx.simulate_keystrokes("s");
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("down").unwrap());
+        vcx.dispatch_keystroke(handle, Keystroke::parse("down").unwrap());
+        vcx.dispatch_keystroke(handle, Keystroke::parse("enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("md", &first.created.uid)
+                .is_ok_and(|d| d.task.state == "done")
+                && view.read_with(vcx, |w, _| {
+                    w.detail_editor()
+                        .is_some_and(|e| e.detail.task.state == "done")
+                        && w.model().selected_task.as_ref().map(|r| r.uid.as_str())
+                            == Some(second.created.uid.as_str())
+                })
+        });
+
+        vcx.simulate_keystrokes("p");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("k enter");
+        wait_until(&mut vcx, Duration::from_secs(5), |_vcx| {
+            svc.load_task_detail("md", &first.created.uid)
+                .is_ok_and(|d| d.task.priority == Priority::High)
+        });
+        assert_eq!(
+            svc.load_task_detail("md", &second.created.uid)
+                .unwrap()
+                .task
+                .priority,
+            Priority::Normal
+        );
+
+        vcx.simulate_keystrokes("d");
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("down").unwrap());
+        vcx.dispatch_keystroke(handle, Keystroke::parse("enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |_vcx| {
+            svc.load_task_detail("md", &first.created.uid)
+                .is_ok_and(|d| d.task.due.as_deref() == Some("2026-08-11"))
+        });
+        assert_eq!(
+            svc.load_task_detail("md", &second.created.uid)
+                .unwrap()
+                .task
+                .due,
+            None
+        );
+
+        vcx.simulate_keystrokes("t");
+        vcx.run_until_parked();
+        vcx.simulate_input("focus");
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("enter").unwrap());
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |_vcx| {
+            svc.load_task_detail("md", &first.created.uid)
+                .is_ok_and(|d| d.task.tags == vec!["focus".to_string()])
+        });
+        assert!(
+            svc.load_task_detail("md", &second.created.uid)
+                .unwrap()
+                .task
+                .tags
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    fn detail_clear_bool_enum_list_missing_prereq_cmd_enter_and_noop_skip(cx: &mut TestAppContext) {
+        let (_dir, home, _md_dir) = seed_rich_markdown_project();
+        let svc = CadetService::new(home.clone());
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("stage".into(), FieldValue::Str("alpha".into()));
+        fields.insert("shipped".into(), FieldValue::Bool(true));
+        fields.insert(
+            "labels".into(),
+            FieldValue::List(vec!["ui".into(), "core".into()]),
+        );
+        let target = svc
+            .create_task(
+                "rich",
+                CreateDraft {
+                    title: "Rich Clear Test".into(),
+                    body: "Initial body".into(),
+                    fields,
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+
+        let md_path = PathBuf::from(
+            svc.load_task_detail("rich", &target.created.uid)
+                .unwrap()
+                .file_path
+                .unwrap(),
+        );
+        let missing_uid = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let raw = std::fs::read_to_string(&md_path).unwrap();
+        let patched = raw.replacen(
+            "\n---\n",
+            &format!("\ndepends_on: [{missing_uid}]\n---\n"),
+            1,
+        );
+        assert_ne!(raw, patched);
+        std::fs::write(&md_path, patched).unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 1
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(target.created.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().is_some_and(|e| {
+                    e.detail
+                        .dependencies
+                        .iter()
+                        .any(|d| d.uid == missing_uid && d.reason == Some("missing"))
+                })
+            })
+        });
+
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.request_remove_prerequisite(missing_uid.into(), cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().unwrap().detail.dependencies.is_empty()
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.set_detail_body_editing(true, window, cx);
+                let area = w.detail_editor().unwrap().body_textarea.clone();
+                area.update(cx, |s, cx| s.set_value("Saved via cmd-enter", window, cx));
+            });
+        });
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("rich", &target.created.uid)
+                .is_ok_and(|d| d.task.body == "Saved via cmd-enter")
+                && view.read_with(vcx, |w, _| !w.detail_editor().unwrap().body_editing())
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                if let Some(CustomFieldEditor::List { input, .. }) =
+                    w.detail_editor().unwrap().custom_fields.get("labels")
+                {
+                    let input = input.clone();
+                    input.update(cx, |s, cx| s.focus(window, cx));
+                }
+            });
+        });
+        vcx.simulate_input("ops");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.remove_detail_list_item("labels", "ui", window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |_vcx| {
+            svc.load_task_detail("rich", &target.created.uid)
+                .is_ok_and(|d| {
+                    d.task.fields.get("labels") == Some(&FieldValue::List(vec!["core".into()]))
+                })
+        });
+        assert!(view.read_with(&vcx, |w, cx| {
+            match w.detail_editor().unwrap().custom_fields.get("labels") {
+                Some(CustomFieldEditor::List {
+                    items,
+                    input,
+                    input_dirty,
+                    ..
+                }) => {
+                    items == &vec!["core".to_string()]
+                        && input.read(cx).value() == "ops"
+                        && *input_dirty
+                }
+                _ => false,
+            }
+        }));
+
+        for field in ["shipped", "stage", "labels"] {
+            vcx.update(|window, cx| {
+                view.update(cx, |w, cx| {
+                    w.clear_detail_custom_field(field, window, cx);
+                });
+            });
+            wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+                svc.load_task_detail("rich", &target.created.uid)
+                    .is_ok_and(|d| !d.task.fields.contains_key(field))
+                    && view.read_with(vcx, |w, _| {
+                        let editor = w.detail_editor().unwrap();
+                        !editor.detail.task.fields.contains_key(field)
+                            && !editor.custom_fields.get(field).unwrap().is_dirty()
+                    })
+            });
+        }
+
+        let rev_before_noop = view.read_with(&vcx, |w, _| {
+            w.detail_editor().unwrap().base_revision.clone()
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.clear_detail_custom_field("points", window, cx);
+                w.commit_detail_custom_field("points", window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w
+                .detail_editor()
+                .unwrap()
+                .base_revision
+                .clone()),
+            rev_before_noop
+        );
+    }
+
+    #[gpui::test]
+    fn detail_keep_mine_preserves_bool_enum_clear_list_and_reverted_base_revision(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _md_dir) = seed_rich_markdown_project();
+        let svc = CadetService::new(home.clone());
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("stage".into(), FieldValue::Str("alpha".into()));
+        fields.insert("shipped".into(), FieldValue::Bool(false));
+        fields.insert("points".into(), FieldValue::Int(5));
+        fields.insert(
+            "labels".into(),
+            FieldValue::List(vec!["ui".into(), "core".into()]),
+        );
+        let task = svc
+            .create_task(
+                "rich",
+                CreateDraft {
+                    title: "Conflict Fields".into(),
+                    body: "Disk v1".into(),
+                    fields,
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let md_path = PathBuf::from(
+            svc.load_task_detail("rich", &task.created.uid)
+                .unwrap()
+                .file_path
+                .unwrap(),
+        );
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 1
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(task.created.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.detail_editor().is_some())
+        });
+
+        let bump_disk = |marker: &str| {
+            let content = std::fs::read_to_string(&md_path).unwrap();
+            let updated = if content.contains("Disk v1") {
+                content.replace("Disk v1", marker)
+            } else {
+                format!("{content}\n{marker}")
+            };
+            std::fs::write(&md_path, updated).unwrap();
+        };
+
+        bump_disk("Disk v2");
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.set_detail_bool_field("shipped", true, window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor()
+                    .unwrap()
+                    .conflict
+                    .as_ref()
+                    .is_some_and(|c| c.latest_detail.is_some())
+            })
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.keep_mine_detail_edits(window, cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("rich", &task.created.uid)
+                .is_ok_and(|d| d.task.fields.get("shipped") == Some(&FieldValue::Bool(true)))
+                && view.read_with(vcx, |w, _| w.detail_editor().unwrap().conflict.is_none())
+        });
+
+        bump_disk("Disk v3");
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.open_detail_enum_picker("stage", window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("down").unwrap());
+        vcx.dispatch_keystroke(handle, Keystroke::parse("enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor()
+                    .unwrap()
+                    .conflict
+                    .as_ref()
+                    .is_some_and(|c| c.latest_detail.is_some())
+            })
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.keep_mine_detail_edits(window, cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("rich", &task.created.uid)
+                .is_ok_and(|d| d.task.fields.get("stage") == Some(&FieldValue::Str("beta".into())))
+                && view.read_with(vcx, |w, _| w.detail_editor().unwrap().conflict.is_none())
+        });
+
+        bump_disk("Disk v4");
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.clear_detail_custom_field("points", window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor()
+                    .unwrap()
+                    .conflict
+                    .as_ref()
+                    .is_some_and(|c| c.latest_detail.is_some())
+            })
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.keep_mine_detail_edits(window, cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("rich", &task.created.uid)
+                .is_ok_and(|d| !d.task.fields.contains_key("points"))
+                && view.read_with(vcx, |w, _| w.detail_editor().unwrap().conflict.is_none())
+        });
+
+        bump_disk("Disk v5");
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.remove_detail_list_item("labels", "ui", window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor()
+                    .unwrap()
+                    .conflict
+                    .as_ref()
+                    .is_some_and(|c| c.latest_detail.is_some())
+            })
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.keep_mine_detail_edits(window, cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("rich", &task.created.uid)
+                .is_ok_and(|d| {
+                    d.task.fields.get("labels") == Some(&FieldValue::List(vec!["core".into()]))
+                })
+                && view.read_with(vcx, |w, _| w.detail_editor().unwrap().conflict.is_none())
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let title = w.detail_editor().unwrap().title_input.clone();
+                title.update(cx, |s, cx| s.focus(window, cx));
+            });
+        });
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-a").unwrap());
+        vcx.dispatch_keystroke(handle, Keystroke::parse("backspace").unwrap());
+        vcx.simulate_input("No Loop Title");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.detail_editor_mut().unwrap().conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+                w.keep_mine_detail_edits(window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("rich", &task.created.uid)
+                .is_ok_and(|d| d.task.title == "No Loop Title")
+                && view.read_with(vcx, |w, _| {
+                    let editor = w.detail_editor().unwrap();
+                    editor.conflict.is_none() && !editor.is_dirty()
+                })
+        });
+    }
+
+    #[gpui::test]
+    fn detail_guards_unsaved_navigation_and_serializes_concurrent_saves(cx: &mut TestAppContext) {
+        let (_dir, home, _md_dir) = seed_rich_markdown_project();
+        let svc = CadetService::new(home.clone());
+        let first = svc
+            .create_task(
+                "rich",
+                CreateDraft {
+                    title: "First Task".into(),
+                    body: "Non-empty body".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let second = svc
+            .create_task(
+                "rich",
+                CreateDraft {
+                    title: "Second Task".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 2
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(first.created.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.detail_editor().is_some())
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let title = w.detail_editor().unwrap().title_input.clone();
+                title.update(cx, |s, cx| s.focus(window, cx));
+            });
+        });
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-a").unwrap());
+        vcx.dispatch_keystroke(handle, Keystroke::parse("backspace").unwrap());
+        vcx.simulate_input("Unsaved Title");
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |w, _| w.detail_has_unsaved_edits()));
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().route.clone()),
+            Route::Detail(first.created.clone())
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.select_nav(NavTarget::Smart(SmartView::All), window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().route.clone()),
+            Route::Detail(first.created.clone())
+        );
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().transient_toast.clone()),
+            Some("Save or discard unsaved edits before leaving.".into())
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(second.created.clone(), window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().route.clone()),
+            Route::Detail(first.created.clone())
+        );
+
+        vcx.simulate_keystrokes("/");
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().route.clone()),
+            Route::Detail(first.created.clone())
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.set_detail_bool_field("shipped", true, window, cx);
+                w.commit_detail_title(window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            svc.load_task_detail("rich", &first.created.uid)
+                .is_ok_and(|d| {
+                    d.task.title == "Unsaved Title"
+                        && d.task.fields.get("shipped") == Some(&FieldValue::Bool(true))
+                })
+                && view.read_with(vcx, |w, _| {
+                    let editor = w.detail_editor().unwrap();
+                    editor.conflict.is_none() && !editor.is_dirty()
+                })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.set_detail_body_editing(true, window, cx);
+                let area = w.detail_editor().unwrap().body_textarea.clone();
+                area.update(cx, |s, cx| s.focus(window, cx));
+            });
+        });
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-a").unwrap());
+        vcx.dispatch_keystroke(handle, Keystroke::parse("backspace").unwrap());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.set_detail_body_editing(false, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(view.read_with(&vcx, |w, cx| {
+            let editor = w.detail_editor().unwrap();
+            editor.body_dirty
+                && !editor.body_editing()
+                && editor.body_preview_text(cx).trim().is_empty()
+        }));
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.discard_detail_body(window, cx));
+        });
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().route.clone()),
+            Route::List
+        );
+    }
+
+    #[gpui::test]
+    fn quick_create_shortcut_owns_keyboard_and_submits_shorthand_with_default_due(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("cadet");
+        let md_dir = dir.path().join("md");
+        std::fs::create_dir_all(&md_dir).unwrap();
+        std::fs::write(
+            md_dir.join("project.toml"),
+            "[project]\nid = \"md\"\nname = \"Markdown\"\nprefix = \"MD\"\n\n\
+             [tasks]\nmatch = \"frontmatter\"\n\n\
+             [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n\n\
+             [defaults]\ndue = \"+2d\"\n",
+        )
+        .unwrap();
+        let mut reg = Registry::load_from(home.clone()).unwrap();
+        reg.upsert_project(Project {
+            id: "md".into(),
+            path: Some(md_dir),
+            place: None,
+            backend: BackendKind::Markdown,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            dirs: vec![],
+        });
+        reg.set_default("md").unwrap();
+        reg.save().unwrap();
+
+        let svc = CadetService::new(home.clone());
+        let first = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Existing task".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().workspace_loaded && w.model().selected_task.is_some()
+            })
+        });
+
+        vcx.simulate_keystrokes("c");
+        vcx.run_until_parked();
+        let modal = view
+            .read_with(&vcx, |w, _| w.quick_create_view())
+            .expect("Quick Create modal should open on `c`");
+        assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+
+        vcx.update(|window, cx| {
+            window.blur(cx);
+        });
+        vcx.simulate_keystrokes("x");
+        vcx.run_until_parked();
+        assert_eq!(
+            svc.load_task_detail("md", &first.created.uid)
+                .unwrap()
+                .task
+                .state,
+            "todo"
+        );
+
+        vcx.update(|window, cx| {
+            modal.update(cx, |m, cx| m.focus_title(window, cx));
+        });
+        vcx.simulate_input("[urgent] Ship desktop | Details here");
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.quick_create_view().is_none()
+                    && w.model().transient_toast.as_deref() == Some("Created MD-2")
+            })
+        });
+
+        let snap = svc.load_project("md", test_today()).unwrap();
+        let created = snap
+            .tasks
+            .iter()
+            .find(|r| r.summary.key == TaskKey::new("MD", 2))
+            .unwrap();
+        let detail = svc.load_task_detail("md", &created.summary.uid).unwrap();
+        assert_eq!(detail.task.title, "Ship desktop");
+        assert_eq!(detail.task.body, "Details here");
+        assert_eq!(detail.task.tags, vec!["urgent"]);
+        assert_eq!(detail.task.due.as_deref(), Some("2026-08-12"));
+
+        vcx.simulate_keystrokes("c");
+        vcx.run_until_parked();
+        let modal2 = view.read_with(&vcx, |w, _| w.quick_create_view()).unwrap();
+        vcx.update(|window, cx| {
+            modal2.update(cx, |m, cx| {
+                m.set_no_due(true, cx);
+                m.focus_title(window, cx);
+            });
+        });
+        vcx.simulate_input("No due task");
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.quick_create_view().is_none()
+                    && w.model().transient_toast.as_deref() == Some("Created MD-3")
+            })
+        });
+        let snap2 = svc.load_project("md", test_today()).unwrap();
+        let no_due_row = snap2
+            .tasks
+            .iter()
+            .find(|r| r.summary.key == TaskKey::new("MD", 3))
+            .unwrap();
+        assert_eq!(no_due_row.summary.due, None);
+    }
+
+    #[gpui::test]
+    fn quick_create_required_custom_fields_block_until_valid(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("cadet");
+        let md_dir = dir.path().join("req");
+        std::fs::create_dir_all(&md_dir).unwrap();
+        std::fs::write(
+            md_dir.join("project.toml"),
+            "[project]\nid = \"req\"\nname = \"Required\"\nprefix = \"RQ\"\n\n\
+             [tasks]\nmatch = \"frontmatter\"\n\n\
+             [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n\n\
+             [[fields]]\nname = \"owner\"\ntype = \"str\"\nrequired = true\n\n\
+             [[fields]]\nname = \"points\"\ntype = \"int\"\nrequired = true\n\n\
+             [[fields]]\nname = \"created_at\"\ntype = \"datetime\"\nrequired = true\n\n\
+             [[fields]]\nname = \"approved\"\ntype = \"bool\"\nrequired = true\n\n\
+             [[fields]]\nname = \"kind\"\ntype = \"enum\"\nvalues = [\"bug\", \"feat\"]\nrequired = true\n",
+        )
+        .unwrap();
+        let mut reg = Registry::load_from(home.clone()).unwrap();
+        reg.upsert_project(Project {
+            id: "req".into(),
+            path: Some(md_dir),
+            place: None,
+            backend: BackendKind::Markdown,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            dirs: vec![],
+        });
+        reg.set_default("req").unwrap();
+        reg.save().unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+
+        vcx.simulate_keystrokes("c");
+        vcx.run_until_parked();
+        let modal = view.read_with(&vcx, |w, _| w.quick_create_view()).unwrap();
+        assert_eq!(modal.read_with(&vcx, |m, _| m.required_field_count()), 5);
+
+        vcx.simulate_input("With required fields");
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+        vcx.run_until_parked();
+
+        assert!(view.read_with(&vcx, |w, _| w.quick_create_view().is_some()));
+        assert!(modal.read_with(&vcx, |m, _| m.form_error().is_some()));
+        let svc = CadetService::new(home);
+        assert!(
+            svc.load_project("req", test_today())
+                .unwrap()
+                .tasks
+                .is_empty()
+        );
+
+        vcx.update(|window, cx| {
+            modal.update(cx, |m, cx| {
+                m.required_field_input("owner")
+                    .unwrap()
+                    .update(cx, |s, cx| s.set_value("niels", window, cx));
+                m.required_field_input("points")
+                    .unwrap()
+                    .update(cx, |s, cx| s.set_value("abc", window, cx));
+                m.required_field_input("created_at")
+                    .unwrap()
+                    .update(cx, |s, cx| s.set_value("2026-08-10", window, cx));
+                m.set_required_bool("approved", true, cx);
+                m.set_required_enum("kind", "feat", cx);
+                m.submit(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            modal.read_with(&vcx, |m, _| m
+                .required_field_error("points")
+                .map(str::to_string)),
+            Some("Enter a whole number.".into())
+        );
+        assert_eq!(
+            modal.read_with(&vcx, |m, _| m
+                .required_field_error("created_at")
+                .map(str::to_string)),
+            Some("Use RFC 3339 timestamp, e.g. 2026-08-10T14:30:00Z.".into())
+        );
+        assert!(
+            svc.load_project("req", test_today())
+                .unwrap()
+                .tasks
+                .is_empty()
+        );
+
+        vcx.update(|window, cx| {
+            modal.update(cx, |m, cx| {
+                m.required_field_input("points")
+                    .unwrap()
+                    .update(cx, |s, cx| s.set_value("5", window, cx));
+                m.required_field_input("created_at")
+                    .unwrap()
+                    .update(cx, |s, cx| s.set_value("2026-08-10T14:30:00Z", window, cx));
+                m.submit(window, cx);
+            });
+        });
+
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.quick_create_view().is_none()
+                    && w.model().transient_toast.as_deref() == Some("Created RQ-1")
+            })
+        });
+        let snap = svc.load_project("req", test_today()).unwrap();
+        let created = &snap.tasks[0];
+        let detail = svc.load_task_detail("req", &created.summary.uid).unwrap();
+        assert_eq!(
+            detail.task.fields.get("owner"),
+            Some(&FieldValue::Str("niels".into()))
+        );
+        assert_eq!(detail.task.fields.get("points"), Some(&FieldValue::Int(5)));
+        assert_eq!(
+            detail.task.fields.get("created_at"),
+            Some(&FieldValue::Date("2026-08-10T14:30:00Z".into()))
+        );
+        assert_eq!(
+            detail.task.fields.get("approved"),
+            Some(&FieldValue::Bool(true))
+        );
+        assert_eq!(
+            detail.task.fields.get("kind"),
+            Some(&FieldValue::Str("feat".into()))
+        );
+    }
+
+    #[gpui::test]
+    fn quick_create_more_keeps_modal_open_clears_inputs_and_keeps_project(cx: &mut TestAppContext) {
+        let (_dir, home, _, _) = seed_md_and_db();
+        let (view, handle, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.select_nav(NavTarget::Project("db".into()), window, cx);
+                w.open_quick_create(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        let modal = view.read_with(&vcx, |w, _| w.quick_create_view()).unwrap();
+        assert_eq!(
+            modal.read_with(&vcx, |m, _| m.selected_project_id().to_string()),
+            "db"
+        );
+
+        vcx.update(|window, cx| {
+            modal.update(cx, |m, cx| {
+                m.set_create_more(true, cx);
+                m.body_textarea()
+                    .update(cx, |s, cx| s.set_value("Batch body", window, cx));
+                m.focus_title(window, cx);
+            });
+        });
+        vcx.simulate_input("[alpha] First batch");
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            modal.read_with(vcx, |m, _| m.status_notice() == Some("Created DB-1"))
+        });
+
+        assert!(view.read_with(&vcx, |w, _| w.quick_create_view().is_some()));
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w
+                .model()
+                .transient_toast
+                .as_deref()
+                .map(str::to_string)),
+            Some("Created DB-1".into())
+        );
+        assert_eq!(
+            modal.read_with(&vcx, |m, cx| (
+                m.selected_project_id().to_string(),
+                m.create_more(),
+                m.title_input().read(cx).value().to_string(),
+                m.body_textarea().read(cx).value().to_string(),
+            )),
+            ("db".into(), true, String::new(), String::new())
+        );
+
+        vcx.simulate_input("Second batch");
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            modal.read_with(vcx, |m, _| m.status_notice() == Some("Created DB-2"))
+        });
+
+        let svc = CadetService::new(home);
+        let snap = svc.load_project("db", test_today()).unwrap();
+        assert_eq!(snap.tasks.len(), 2);
+        assert!(snap.tasks.iter().any(|t| t.summary.title == "First batch"));
+        assert!(snap.tasks.iter().any(|t| t.summary.title == "Second batch"));
+    }
+
+    #[gpui::test]
+    fn quick_create_empty_workspace_shows_toast_instead_of_modal(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("empty-cadet");
+        std::fs::create_dir_all(&home).unwrap();
+
+        let (view, _, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+
+        vcx.simulate_keystrokes("c");
+        vcx.run_until_parked();
+
+        assert!(view.read_with(&vcx, |w, _| w.quick_create_view().is_none()));
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().transient_toast.clone()),
+            Some("No projects registered. Run `cadet project add` first.".into())
+        );
+    }
+
+    #[gpui::test]
+    fn global_quick_capture_opens_modal_and_reopens_closed_main_window(cx: &mut TestAppContext) {
+        let (_dir, home, _, _) = seed_md_and_db();
+        let (view, _, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+
+        vcx.update(|_, cx| {
+            let reg = view.read(cx).shortcuts().registry.clone();
+            let action = gpui_shortcutkit::action::ActionRef::new(
+                crate::shortcuts::CTX_GLOBAL,
+                GlobalAction::QuickCapture.id(),
+            );
+            gpui_shortcutkit::GpuiShortcutRegistry::dispatch_global_action(&reg, &action, cx);
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.quick_create_view().is_some())
+        });
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let home2 = dir2.path().join("cadet2");
+        let md2 = dir2.path().join("md2");
+        std::fs::create_dir_all(&md2).unwrap();
+        write_project_toml(
+            &md2.join("project.toml"),
+            "md2",
+            "MD2",
+            "M2",
+            "states = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]",
+        );
+        let mut reg = Registry::load_from(home2.clone()).unwrap();
+        reg.upsert_project(Project {
+            id: "md2".into(),
+            path: Some(md2),
+            place: None,
+            backend: BackendKind::Markdown,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            dirs: vec![],
+        });
+        reg.save().unwrap();
+
+        cx.executor().allow_parking();
+        cx.update(gpui_component::init);
+        let config = DesktopConfig {
+            cadet_home: home2,
+            enable_global_hotkeys: false,
+            enable_watcher: false,
+            watcher_poll_interval: None,
+        };
+        let controller = cx.update(|cx| MainWindowController::new(config, cx));
+        controller.set_today_override(Some(test_today()));
+        cx.update(|cx| controller.open_or_focus(cx));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first_handle = loop {
+            cx.run_until_parked();
+            if let SecondaryWindowSlot::Open(h) = controller.slot()
+                && controller
+                    .active_view()
+                    .is_some_and(|v| v.read_with(cx, |w, _| w.model().workspace_loaded))
+            {
+                break h;
+            }
+            assert!(Instant::now() < deadline, "timed out opening main window");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        let _ = first_handle.update(cx, |_, window, _| window.remove_window());
+        cx.run_until_parked();
+        assert!(controller.slot().handle().is_none());
+
+        cx.update(|cx| {
+            controller
+                .shortcuts()
+                .dispatch_global_action(GlobalAction::QuickCapture, cx);
+        });
+
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if controller.slot().handle().is_some()
+                && controller
+                    .active_view()
+                    .is_some_and(|v| v.read_with(cx, |w, _| w.quick_create_view().is_some()))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline2,
+                "timed out reopening main window for QuickCapture"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn external_editor_command_prefers_gui_editor_and_falls_back_to_os_opener() {
+        let p = Path::new("/tmp/task.md");
+        let (prog, args) = external_editor_command(p, None);
+        #[cfg(target_os = "macos")]
+        assert_eq!(prog, "open");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(prog, "xdg-open");
+        assert_eq!(args, vec![OsString::from("/tmp/task.md")]);
+
+        let (blank_prog, _) = external_editor_command(p, Some("   "));
+        assert_eq!(blank_prog, prog);
+
+        let (custom_prog, custom_args) = external_editor_command(p, Some("code --wait -n"));
+        assert_eq!(custom_prog, "code");
+        assert_eq!(
+            custom_args,
+            vec![
+                OsString::from("--wait"),
+                OsString::from("-n"),
+                OsString::from("/tmp/task.md")
+            ]
+        );
+
+        let (open_prog, open_args) =
+            external_editor_command(p, Some("open -a \"Visual Studio Code\""));
+        assert_eq!(open_prog, "open");
+        assert_eq!(
+            open_args,
+            vec![
+                OsString::from("-a"),
+                OsString::from("Visual Studio Code"),
+                OsString::from("/tmp/task.md")
+            ]
+        );
+
+        let (quoted_prog, quoted_args) = external_editor_command(
+            p,
+            Some("\"/Applications/Visual Studio Code.app/Contents/MacOS/Electron\" --wait"),
+        );
+        assert_eq!(
+            quoted_prog,
+            "/Applications/Visual Studio Code.app/Contents/MacOS/Electron"
+        );
+        assert_eq!(
+            quoted_args,
+            vec![OsString::from("--wait"), OsString::from("/tmp/task.md")]
+        );
+
+        let (single_prog, single_args) =
+            external_editor_command(p, Some("'my editor' --flag=\"a b\" my\\ arg"));
+        assert_eq!(single_prog, "my editor");
+        assert_eq!(
+            single_args,
+            vec![
+                OsString::from("--flag=a b"),
+                OsString::from("my arg"),
+                OsString::from("/tmp/task.md")
+            ]
+        );
+
+        let (_, dash_args) = external_editor_command(Path::new("-notes.md"), None);
+        assert_eq!(dash_args, vec![OsString::from("./-notes.md")]);
+        let (_, custom_dash_args) =
+            external_editor_command(Path::new("-notes.md"), Some("code --wait"));
+        assert_eq!(
+            custom_dash_args,
+            vec![OsString::from("--wait"), OsString::from("./-notes.md")]
+        );
+    }
+
+    #[gpui::test]
+    fn quick_create_validates_empty_title_resets_use_default_due_and_reconciles_invisible_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, md_dir, _db_path) = seed_md_and_db();
+        std::fs::write(
+            md_dir.join("project.toml"),
+            "[project]\nid = \"md\"\nname = \"Markdown\"\nprefix = \"MD\"\n\n\
+             [tasks]\nmatch = \"frontmatter\"\n\n\
+             [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n\n\
+             [defaults]\ndue = \"+2d\"\n",
+        )
+        .unwrap();
+
+        let svc = CadetService::new(home.clone());
+        svc.create_task(
+            "md",
+            CreateDraft {
+                title: "Existing MD".into(),
+                ..Default::default()
+            },
+            test_today(),
+        )
+        .unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().workspace_loaded && w.model().selected_task.is_some()
+            })
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.select_nav(NavTarget::Project("md".into()), window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        vcx.simulate_keystrokes("c");
+        vcx.run_until_parked();
+        let modal = view.read_with(&vcx, |w, _| w.quick_create_view()).unwrap();
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+        vcx.run_until_parked();
+        assert_eq!(
+            modal.read_with(&vcx, |m, _| m.title_error().map(str::to_string)),
+            Some("task title must not be empty".into())
+        );
+        assert!(view.read_with(&vcx, |w, _| w.model().transient_toast.is_none()));
+
+        vcx.update(|window, cx| {
+            modal.update(cx, |m, cx| m.focus_title(window, cx));
+        });
+        vcx.simulate_input("[urgent]");
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+        vcx.run_until_parked();
+        assert_eq!(
+            modal.read_with(&vcx, |m, _| m.title_error().map(str::to_string)),
+            Some("task title must not be empty".into())
+        );
+        assert!(view.read_with(&vcx, |w, _| w.quick_create_view().is_some()));
+
+        vcx.update(|window, cx| {
+            modal.update(cx, |m, cx| {
+                m.set_no_due(true, cx);
+                m.use_default_due(window, cx);
+                m.title_input()
+                    .update(cx, |s, cx| s.set_value("With default due", window, cx));
+            });
+        });
+        vcx.run_until_parked();
+        assert!(!modal.read_with(&vcx, |m, _| m.no_due()));
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.quick_create_view().is_none()
+                    && w.model().transient_toast.as_deref() == Some("Created MD-2")
+            })
+        });
+        let md_snap = svc.load_project("md", test_today()).unwrap();
+        let md_two = md_snap
+            .tasks
+            .iter()
+            .find(|r| r.summary.key == TaskKey::new("MD", 2))
+            .unwrap();
+        assert_eq!(md_two.summary.due.as_deref(), Some("2026-08-12"));
+
+        vcx.simulate_keystrokes("c");
+        vcx.run_until_parked();
+        let modal2 = view.read_with(&vcx, |w, _| w.quick_create_view()).unwrap();
+        vcx.update(|window, cx| {
+            modal2.update(cx, |m, cx| {
+                m.select_project_by_id("db", window, cx);
+                m.focus_title(window, cx);
+            });
+        });
+        vcx.simulate_input("Off-project task");
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.quick_create_view().is_none()
+                    && w.model().transient_toast.as_deref() == Some("Created DB-1")
+            })
+        });
+
+        view.read_with(&vcx, |w, _| {
+            let sel = w.model().selected_task.as_ref().unwrap();
+            assert_eq!(sel.project_id, "md");
+            assert_eq!(sel.uid, md_two.summary.uid);
+            assert!(
+                w.model()
+                    .flat_visible_tasks()
+                    .iter()
+                    .any(|r| r.project_id == sel.project_id && r.summary.uid == sel.uid)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn external_editor_reports_failures_as_non_fatal_toast_and_guards_local_db(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let md_task = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Open in editor".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let db_task = svc
+            .create_task(
+                "db",
+                CreateDraft {
+                    title: "Local DB task".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.set_external_editor_override(Some(Some(
+                    "cadet-nonexistent-editor-binary-xyz".into(),
+                )));
+                w.push_detail(md_task.created.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.detail_editor().is_some())
+        });
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-shift-e").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().transient_toast.as_deref().is_some_and(|m| {
+                    m.contains("Failed to launch `cadet-nonexistent-editor-binary-xyz`")
+                })
+            })
+        });
+
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.set_external_editor_override(Some(Some("/usr/bin/false".into())));
+                w.open_external_editor(&md_task.created, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model()
+                    .transient_toast
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Editor `/usr/bin/false` failed"))
+            })
+        });
+
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.open_external_editor(&db_task.created, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().transient_toast.clone()),
+            Some("External editor is only available for Markdown tasks.".into())
+        );
+    }
+
+    #[gpui::test]
+    fn detail_save_error_rolls_back_optimistic_fields_and_ignores_triage_conflict(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, md_dir, _) = seed_md_and_db();
+        std::fs::write(
+            md_dir.join("project.toml"),
+            "[project]\nid = \"md\"\nname = \"Markdown\"\nprefix = \"MD\"\n\n\
+             [tasks]\nmatch = \"frontmatter\"\n\n\
+             [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n\n\
+             [[fields]]\nname = \"flag\"\ntype = \"bool\"\n\n\
+             [[fields]]\nname = \"items\"\ntype = \"list<string>\"\n\n\
+             [[fields]]\nname = \"note\"\ntype = \"str\"\n",
+        )
+        .unwrap();
+        let svc = CadetService::new(home.clone());
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("flag".into(), FieldValue::Bool(false));
+        fields.insert("items".into(), FieldValue::List(vec!["a".into()]));
+        fields.insert("note".into(), FieldValue::Str("keep".into()));
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Rollback target".into(),
+                    fields,
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+
+        let (view, _handle, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(created.created.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.detail_editor().is_some())
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let mut changes = TaskChanges::default();
+                changes
+                    .fields
+                    .insert("flag".into(), Some(FieldValue::Bool(true)));
+                let mut pending = PendingDetailSave::default();
+                pending.bool_values.insert("flag".into(), Some(true));
+                let editor = w.detail_editor.as_mut().unwrap();
+                if let Some(CustomFieldEditor::Bool { value, dirty, .. }) =
+                    editor.custom_fields.get_mut("flag")
+                {
+                    *value = Some(true);
+                    *dirty = true;
+                }
+                if let Some(CustomFieldEditor::List {
+                    items,
+                    input,
+                    items_dirty,
+                    ..
+                }) = editor.custom_fields.get_mut("items")
+                {
+                    items.push("b".into());
+                    *items_dirty = true;
+                    input.update(cx, |s, cx| s.set_value("b", window, cx));
+                }
+                pending.list_commits.insert(
+                    "items".into(),
+                    (vec!["a".into(), "b".into()], Some("b".into()), false),
+                );
+                if let Some(field) = editor.custom_fields.get_mut("note") {
+                    field.mark_cleared(true, window, cx);
+                }
+                pending.input_texts.insert("note".into(), String::new());
+                let detail_gen = 999;
+                w.pending_detail_saves.insert(detail_gen, pending);
+                w.handle_worker_event(
+                    WorkerEvent::TaskUpdated {
+                        project_id: "md".into(),
+                        uid: created.created.uid.clone(),
+                        detail_generation: Some(detail_gen),
+                        project_generation: 999,
+                        result: Err(ServiceError::Message("disk error".into())),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+
+        view.read_with(&vcx, |w, cx| {
+            let editor = w.detail_editor().unwrap();
+            assert!(!editor.is_dirty());
+            match &editor.custom_fields["flag"] {
+                CustomFieldEditor::Bool { value, error, .. } => {
+                    assert_eq!(*value, Some(false));
+                    assert_eq!(error.as_deref(), Some("disk error"));
+                }
+                _ => panic!("expected bool editor"),
+            }
+            match &editor.custom_fields["items"] {
+                CustomFieldEditor::List {
+                    items,
+                    input,
+                    error,
+                    ..
+                } => {
+                    assert_eq!(*items, vec!["a".to_string()]);
+                    assert_eq!(input.read(cx).value().as_ref(), "");
+                    assert_eq!(error.as_deref(), Some("disk error"));
+                }
+                _ => panic!("expected list editor"),
+            }
+            match &editor.custom_fields["note"] {
+                CustomFieldEditor::Input { input, error, .. } => {
+                    assert_eq!(input.read(cx).value().as_ref(), "keep");
+                    assert_eq!(error.as_deref(), Some("disk error"));
+                }
+                _ => panic!("expected input editor"),
+            }
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.queued_detail_save = Some((TaskChanges::default(), PendingDetailSave::default()));
+                w.pending_triage_toasts
+                    .insert(("md".into(), 777), "Triage ok".into());
+                w.handle_worker_event(
+                    WorkerEvent::TaskUpdated {
+                        project_id: "md".into(),
+                        uid: created.created.uid.clone(),
+                        detail_generation: None,
+                        project_generation: 777,
+                        result: Err(ServiceError::RevisionConflict {
+                            project_id: "md".into(),
+                            uid: created.created.uid.clone(),
+                        }),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+
+        view.read_with(&vcx, |w, _| {
+            assert!(w.queued_detail_save.is_some());
+            assert!(w.detail_editor().unwrap().conflict.is_none());
+            assert!(w.pending_triage_toasts.is_empty());
+            assert_eq!(
+                w.model().transient_toast.as_deref(),
+                Some("Task was modified externally; retry your edit.")
+            );
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.queued_detail_save = None;
+                let stale_snap = w.model().project_snapshot("md").unwrap().clone();
+                let _ = w.model.next_project_gen("md");
+                w.model.transient_toast = None;
+                w.handle_worker_event(
+                    WorkerEvent::ProjectUndone {
+                        project_id: "md".into(),
+                        generation: 0,
+                        result: Ok(stale_snap.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(w.model().transient_toast.is_none());
+
+                let delete_gen = w.model.next_project_gen("md");
+                w.handle_worker_event(
+                    WorkerEvent::TaskDeleted {
+                        project_id: "md".into(),
+                        uid: created.created.uid.clone(),
+                        generation: delete_gen,
+                        result: Ok(stale_snap),
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(w.model().route, Route::List);
+                assert!(w.focus_handle.is_focused(window));
+            });
+        });
+    }
+}

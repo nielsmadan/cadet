@@ -1,0 +1,1105 @@
+use crate::prefs::ThemeMode;
+use crate::service::{
+    ProjectSnapshot, TaskDetailData, TaskRef, TaskRow, WorkspaceSnapshot, project_display_name,
+};
+use cadet_app::render_field_value;
+use cadet_core::{Priority, ProjectConfig, canonical_due_date};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SmartView {
+    Active,
+    Eligible,
+    Overdue,
+    All,
+}
+
+impl SmartView {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SmartView::Active => "Active",
+            SmartView::Eligible => "Eligible",
+            SmartView::Overdue => "Overdue",
+            SmartView::All => "All Tasks",
+        }
+    }
+
+    pub fn key(&self) -> &'static str {
+        match self {
+            SmartView::Active => "active",
+            SmartView::Eligible => "eligible",
+            SmartView::Overdue => "overdue",
+            SmartView::All => "all",
+        }
+    }
+
+    fn matches(&self, row: &TaskRow) -> bool {
+        match self {
+            SmartView::Active => !row.is_terminal,
+            SmartView::Eligible => !row.is_terminal && row.is_eligible,
+            SmartView::Overdue => !row.is_terminal && (row.is_overdue || row.is_due_today),
+            SmartView::All => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum NavTarget {
+    Smart(SmartView),
+    Project(String),
+}
+
+impl Default for NavTarget {
+    fn default() -> Self {
+        NavTarget::Smart(SmartView::Active)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    List,
+    Detail(TaskRef),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListFilter {
+    pub query: String,
+    pub state: Option<String>,
+    pub priority: Option<Priority>,
+    pub tag: Option<String>,
+    pub eligible_only: bool,
+    pub show_terminal: bool,
+}
+
+impl ListFilter {
+    pub fn is_active(&self) -> bool {
+        self.is_active_for(true)
+    }
+
+    pub fn is_active_for(&self, is_project_view: bool) -> bool {
+        !self.query.trim().is_empty()
+            || self.state.is_some()
+            || self.priority.is_some()
+            || self.tag.is_some()
+            || self.eligible_only
+            || (is_project_view && self.show_terminal)
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskGroup {
+    pub id: String,
+    pub label: String,
+    pub project_id: Option<String>,
+    pub is_terminal: bool,
+    pub tasks: Vec<TaskRow>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppModel {
+    pub snapshot: WorkspaceSnapshot,
+    pub nav: NavTarget,
+    pub route: Route,
+    pub filter: ListFilter,
+    pub collapsed_groups: HashSet<String>,
+    pub selected_task: Option<TaskRef>,
+    pub saved_list_selection: Option<TaskRef>,
+    pub active_detail: Option<TaskDetailData>,
+    pub last_mutated_project: Option<String>,
+    pub transient_toast: Option<String>,
+    pub sidebar_collapsed: bool,
+    pub theme_mode: ThemeMode,
+    pub workspace_loaded: bool,
+    pub workspace_gen: u64,
+    pub project_gens: HashMap<String, u64>,
+    pub detail_gen: u64,
+}
+
+impl AppModel {
+    pub fn new(cadet_home: PathBuf, theme_mode: ThemeMode) -> Self {
+        Self {
+            snapshot: WorkspaceSnapshot {
+                cadet_home,
+                default_project: None,
+                global_due_default: None,
+                projects: Vec::new(),
+                registry_error: None,
+            },
+            nav: NavTarget::default(),
+            route: Route::List,
+            filter: ListFilter::default(),
+            collapsed_groups: HashSet::new(),
+            selected_task: None,
+            saved_list_selection: None,
+            active_detail: None,
+            last_mutated_project: None,
+            transient_toast: None,
+            sidebar_collapsed: false,
+            theme_mode,
+            workspace_loaded: false,
+            workspace_gen: 0,
+            project_gens: HashMap::new(),
+            detail_gen: 0,
+        }
+    }
+
+    pub fn task_ref(row: &TaskRow) -> TaskRef {
+        TaskRef {
+            project_id: row.project_id.clone(),
+            uid: row.summary.uid.clone(),
+            key: row.summary.key.clone(),
+        }
+    }
+
+    pub fn next_workspace_gen(&mut self) -> u64 {
+        self.workspace_gen += 1;
+        self.workspace_gen
+    }
+
+    pub fn next_project_gen(&mut self, project_id: &str) -> u64 {
+        let entry = self.project_gens.entry(project_id.to_string()).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    pub fn next_detail_gen(&mut self) -> u64 {
+        self.detail_gen += 1;
+        self.detail_gen
+    }
+
+    pub fn apply_workspace_snapshot(&mut self, generation: u64, snap: WorkspaceSnapshot) -> bool {
+        if generation < self.workspace_gen {
+            return false;
+        }
+        self.workspace_gen = generation;
+        self.workspace_loaded = true;
+        let previous: HashMap<String, ProjectSnapshot> = self
+            .snapshot
+            .projects
+            .drain(..)
+            .map(|p| (p.project.id.clone(), p))
+            .collect();
+
+        let projects = snap
+            .projects
+            .into_iter()
+            .map(|incoming| match previous.get(&incoming.project.id) {
+                Some(prev) if incoming.error.is_some() => {
+                    merge_error_snapshot(prev.clone(), incoming)
+                }
+                _ => incoming,
+            })
+            .collect();
+
+        self.snapshot = WorkspaceSnapshot {
+            cadet_home: snap.cadet_home,
+            default_project: snap.default_project,
+            global_due_default: snap.global_due_default,
+            projects,
+            registry_error: snap.registry_error,
+        };
+        let has_project = |id: &str| self.snapshot.projects.iter().any(|p| p.project.id == id);
+        if let NavTarget::Project(ref id) = self.nav
+            && !has_project(id)
+        {
+            self.nav = NavTarget::Smart(SmartView::Active);
+        }
+        if let Route::Detail(ref task_ref) = self.route
+            && !has_project(&task_ref.project_id)
+        {
+            self.route = Route::List;
+            self.active_detail = None;
+        }
+        if self
+            .active_detail
+            .as_ref()
+            .is_some_and(|d| !has_project(&d.project.id))
+        {
+            self.active_detail = None;
+        }
+        if self
+            .saved_list_selection
+            .as_ref()
+            .is_some_and(|r| !has_project(&r.project_id))
+        {
+            self.saved_list_selection = None;
+        }
+        if self
+            .last_mutated_project
+            .as_ref()
+            .is_some_and(|id| !has_project(id))
+        {
+            self.last_mutated_project = None;
+        }
+        self.project_gens.retain(|id, _| has_project(id));
+        self.reconcile_selection();
+        true
+    }
+
+    pub fn apply_project_snapshot(&mut self, generation: u64, snap: ProjectSnapshot) -> bool {
+        let id = snap.project.id.clone();
+        let current = self.project_gens.get(&id).copied().unwrap_or(0);
+        if generation < current {
+            return false;
+        }
+        self.project_gens.insert(id.clone(), generation);
+
+        if let Some(pos) = self
+            .snapshot
+            .projects
+            .iter()
+            .position(|p| p.project.id == id)
+        {
+            if snap.error.is_some() {
+                let prev = self.snapshot.projects[pos].clone();
+                self.snapshot.projects[pos] = merge_error_snapshot(prev, snap);
+            } else {
+                self.snapshot.projects[pos] = snap;
+            }
+        } else {
+            self.snapshot.projects.push(snap);
+        }
+        self.reconcile_selection();
+        true
+    }
+
+    pub fn apply_detail(&mut self, generation: u64, detail: TaskDetailData) -> bool {
+        if generation < self.detail_gen {
+            return false;
+        }
+        self.detail_gen = generation;
+        if let Route::Detail(ref mut current_ref) = self.route
+            && current_ref.project_id == detail.project.id
+            && current_ref.uid == detail.task.uid.as_str()
+        {
+            current_ref.key = detail.task.key.clone();
+            self.active_detail = Some(detail);
+            return true;
+        }
+        false
+    }
+
+    pub fn visible_groups(&self) -> Vec<TaskGroup> {
+        let query = self.filter.query.trim().to_lowercase();
+        match &self.nav {
+            NavTarget::Project(id) => {
+                let Some(proj) = self.project_snapshot(id) else {
+                    return Vec::new();
+                };
+                let matching: Vec<&TaskRow> = proj
+                    .tasks
+                    .iter()
+                    .filter(|row| matches_filter(row, &self.filter, &query, true, None))
+                    .collect();
+                group_project_tasks(id, proj.config.as_ref(), &matching)
+            }
+            NavTarget::Smart(SmartView::Overdue) => {
+                let mut tasks: Vec<TaskRow> = self
+                    .snapshot
+                    .projects
+                    .iter()
+                    .flat_map(|proj| proj.tasks.iter())
+                    .filter(|row| {
+                        matches_filter(row, &self.filter, &query, false, Some(SmartView::Overdue))
+                    })
+                    .cloned()
+                    .collect();
+                tasks.sort_by(|a, b| {
+                    let da = a
+                        .summary
+                        .due
+                        .as_deref()
+                        .and_then(|d| canonical_due_date(d).ok())
+                        .or_else(|| a.summary.due.clone());
+                    let db = b
+                        .summary
+                        .due
+                        .as_deref()
+                        .and_then(|d| canonical_due_date(d).ok())
+                        .or_else(|| b.summary.due.clone());
+                    da.cmp(&db)
+                        .then_with(|| a.summary.priority.cmp(&b.summary.priority))
+                        .then_with(|| a.summary.key.cmp(&b.summary.key))
+                });
+                if tasks.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![TaskGroup {
+                        id: "smart:overdue".into(),
+                        label: "Overdue & Due Today".into(),
+                        project_id: None,
+                        is_terminal: false,
+                        tasks,
+                    }]
+                }
+            }
+            NavTarget::Smart(view) => self
+                .snapshot
+                .projects
+                .iter()
+                .filter_map(|proj| {
+                    let tasks: Vec<TaskRow> = proj
+                        .tasks
+                        .iter()
+                        .filter(|row| matches_filter(row, &self.filter, &query, false, Some(*view)))
+                        .cloned()
+                        .collect();
+                    if tasks.is_empty() {
+                        return None;
+                    }
+                    Some(TaskGroup {
+                        id: format!("smart:{}:{}", view.key(), proj.project.id),
+                        label: project_display_name(&proj.project, proj.config.as_ref()),
+                        project_id: Some(proj.project.id.clone()),
+                        is_terminal: false,
+                        tasks,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    pub fn flat_visible_tasks(&self) -> Vec<TaskRow> {
+        self.visible_groups()
+            .into_iter()
+            .filter(|group| !self.collapsed_groups.contains(&group.id))
+            .flat_map(|group| group.tasks)
+            .collect()
+    }
+
+    pub fn select_next(&mut self) -> Option<TaskRef> {
+        let rows = self.flat_visible_tasks();
+        if rows.is_empty() {
+            self.selected_task = None;
+            return None;
+        }
+        let next_idx = match &self.selected_task {
+            Some(sel) => rows
+                .iter()
+                .position(|r| r.project_id == sel.project_id && r.summary.uid == sel.uid)
+                .map(|i| (i + 1).min(rows.len() - 1))
+                .unwrap_or(0),
+            None => 0,
+        };
+        let next = Self::task_ref(&rows[next_idx]);
+        self.selected_task = Some(next.clone());
+        Some(next)
+    }
+
+    pub fn select_prev(&mut self) -> Option<TaskRef> {
+        let rows = self.flat_visible_tasks();
+        if rows.is_empty() {
+            self.selected_task = None;
+            return None;
+        }
+        let prev_idx = match &self.selected_task {
+            Some(sel) => rows
+                .iter()
+                .position(|r| r.project_id == sel.project_id && r.summary.uid == sel.uid)
+                .map(|i| i.saturating_sub(1))
+                .unwrap_or(rows.len() - 1),
+            None => rows.len() - 1,
+        };
+        let prev = Self::task_ref(&rows[prev_idx]);
+        self.selected_task = Some(prev.clone());
+        Some(prev)
+    }
+
+    pub fn reconcile_selection(&mut self) {
+        let rows = self.flat_visible_tasks();
+        if let Some(ref sel) = self.selected_task {
+            if let Some(row) = rows
+                .iter()
+                .find(|r| r.project_id == sel.project_id && r.summary.uid == sel.uid)
+            {
+                self.selected_task = Some(Self::task_ref(row));
+            } else {
+                self.selected_task = rows.first().map(Self::task_ref);
+            }
+        } else {
+            self.selected_task = rows.first().map(Self::task_ref);
+        }
+
+        if let Some(ref saved) = self.saved_list_selection
+            && let Some(row) = self
+                .snapshot
+                .projects
+                .iter()
+                .find(|p| p.project.id == saved.project_id)
+                .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == saved.uid))
+        {
+            self.saved_list_selection = Some(Self::task_ref(row));
+        }
+    }
+
+    pub fn push_detail(&mut self, task_ref: TaskRef) {
+        if self.route == Route::List {
+            self.saved_list_selection = self
+                .selected_task
+                .clone()
+                .or_else(|| Some(task_ref.clone()));
+        }
+        let keep_detail = self.active_detail.as_ref().is_some_and(|d| {
+            d.project.id == task_ref.project_id && d.task.uid.as_str() == task_ref.uid
+        });
+        if !keep_detail {
+            self.active_detail = None;
+        }
+        self.selected_task = Some(task_ref.clone());
+        self.route = Route::Detail(task_ref);
+    }
+
+    pub fn pop_detail(&mut self) {
+        self.route = Route::List;
+        self.active_detail = None;
+        if let Some(saved) = self.saved_list_selection.take() {
+            self.selected_task = Some(saved);
+        }
+        self.reconcile_selection();
+    }
+
+    pub fn toggle_group(&mut self, group_id: &str) {
+        if !self.collapsed_groups.remove(group_id) {
+            self.collapsed_groups.insert(group_id.to_string());
+        }
+        self.reconcile_selection();
+    }
+
+    pub fn smart_view_count(&self, view: SmartView) -> usize {
+        self.snapshot
+            .projects
+            .iter()
+            .flat_map(|p| p.tasks.iter())
+            .filter(|row| view.matches(row))
+            .count()
+    }
+
+    pub fn project_active_count(&self, project_id: &str) -> usize {
+        self.project_snapshot(project_id)
+            .map(|p| p.tasks.iter().filter(|r| !r.is_terminal).count())
+            .unwrap_or(0)
+    }
+
+    pub fn project_snapshot(&self, project_id: &str) -> Option<&ProjectSnapshot> {
+        self.snapshot
+            .projects
+            .iter()
+            .find(|p| p.project.id == project_id)
+    }
+
+    pub fn selected_row(&self) -> Option<TaskRow> {
+        let sel = self.selected_task.as_ref()?;
+        self.detail_row(sel)
+    }
+
+    pub fn detail_row(&self, task_ref: &TaskRef) -> Option<TaskRow> {
+        self.snapshot
+            .projects
+            .iter()
+            .find(|p| p.project.id == task_ref.project_id)
+            .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == task_ref.uid))
+            .cloned()
+    }
+
+    pub fn target_row(&self, today: jiff::civil::Date) -> Option<TaskRow> {
+        match &self.route {
+            Route::Detail(task_ref) => self.detail_row(task_ref).or_else(|| {
+                self.active_detail
+                    .as_ref()
+                    .filter(|d| {
+                        d.project.id == task_ref.project_id && d.task.uid.as_str() == task_ref.uid
+                    })
+                    .map(|d| task_row_from_detail(d, today))
+            }),
+            Route::List => self.selected_row(),
+        }
+    }
+
+    pub fn active_project_id(&self) -> Option<&str> {
+        match &self.nav {
+            NavTarget::Project(id) => Some(id.as_str()),
+            NavTarget::Smart(_) => None,
+        }
+    }
+
+    pub fn is_filter_active(&self) -> bool {
+        self.filter
+            .is_active_for(matches!(self.nav, NavTarget::Project(_)))
+    }
+
+    pub fn undo_target_project(&self) -> Option<String> {
+        match &self.route {
+            Route::Detail(task_ref) => Some(task_ref.project_id.clone()),
+            Route::List => match &self.nav {
+                NavTarget::Project(id) => Some(id.clone()),
+                NavTarget::Smart(_) => self.last_mutated_project.clone(),
+            },
+        }
+    }
+
+    pub fn project_tags(&self, project_id: &str) -> Vec<String> {
+        let mut tags = BTreeSet::new();
+        if let Some(proj) = self.project_snapshot(project_id) {
+            for row in &proj.tasks {
+                for tag in &row.summary.tags {
+                    tags.insert(tag.clone());
+                }
+            }
+        }
+        tags.into_iter().collect()
+    }
+}
+
+pub fn allowed_transitions(cfg: &ProjectConfig, current_state: &str) -> Vec<String> {
+    if cfg.workflow.transitions.is_empty() {
+        cfg.workflow.states.clone()
+    } else {
+        cfg.workflow
+            .transitions
+            .get(current_state)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+fn merge_error_snapshot(mut prev: ProjectSnapshot, incoming: ProjectSnapshot) -> ProjectSnapshot {
+    prev.error = incoming.error;
+    prev.warnings = incoming.warnings;
+    prev.reconciled_clean = false;
+    prev
+}
+
+fn task_row_from_detail(detail: &TaskDetailData, today: jiff::civil::Date) -> TaskRow {
+    let is_terminal = detail.config.workflow.terminal.contains(&detail.task.state);
+    let waits: Vec<_> = detail
+        .dependencies
+        .iter()
+        .filter(|dep| dep.reason.is_some())
+        .cloned()
+        .collect();
+    let is_eligible = !is_terminal && waits.is_empty();
+    let today_str = today.to_string();
+    let (is_overdue, is_due_today) = detail
+        .task
+        .due
+        .as_deref()
+        .and_then(|raw| canonical_due_date(raw).ok())
+        .map(|due| (due.as_str() < today_str.as_str(), due == today_str))
+        .unwrap_or((false, false));
+    TaskRow {
+        project_id: detail.project.id.clone(),
+        project_name: project_display_name(&detail.project, Some(&detail.config)),
+        project_prefix: detail.config.prefix.clone(),
+        backend: detail.project.backend,
+        summary: cadet_store_sqlite::TaskSummary {
+            uid: detail.task.uid.as_str().to_string(),
+            key: detail.task.key.clone(),
+            title: detail.task.title.clone(),
+            state: detail.task.state.clone(),
+            updated: Some(detail.task.updated.to_string()),
+            due: detail.task.due.clone(),
+            priority: detail.task.priority,
+            tags: detail.task.tags.clone(),
+            depends_on: detail.task.depends_on.clone(),
+            fields: detail.task.fields.clone(),
+        },
+        waits,
+        is_eligible,
+        eligibility_unknown: false,
+        is_terminal,
+        is_overdue,
+        is_due_today,
+    }
+}
+
+fn group_project_tasks(
+    project_id: &str,
+    config: Option<&ProjectConfig>,
+    matching: &[&TaskRow],
+) -> Vec<TaskGroup> {
+    let Some(cfg) = config else {
+        return if matching.is_empty() {
+            Vec::new()
+        } else {
+            vec![TaskGroup {
+                id: format!("project:{project_id}:other"),
+                label: "Other".into(),
+                project_id: Some(project_id.to_string()),
+                is_terminal: false,
+                tasks: matching.iter().copied().cloned().collect(),
+            }]
+        };
+    };
+
+    let mut groups = Vec::new();
+    for state in &cfg.workflow.states {
+        let tasks: Vec<TaskRow> = matching
+            .iter()
+            .filter(|row| &row.summary.state == state)
+            .copied()
+            .cloned()
+            .collect();
+        if !tasks.is_empty() {
+            groups.push(TaskGroup {
+                id: format!("project:{project_id}:{state}"),
+                label: state.clone(),
+                project_id: Some(project_id.to_string()),
+                is_terminal: cfg.workflow.terminal.contains(state),
+                tasks,
+            });
+        }
+    }
+
+    let other: Vec<TaskRow> = matching
+        .iter()
+        .filter(|row| !cfg.workflow.states.contains(&row.summary.state))
+        .copied()
+        .cloned()
+        .collect();
+    if !other.is_empty() {
+        groups.push(TaskGroup {
+            id: format!("project:{project_id}:other"),
+            label: "Other".into(),
+            project_id: Some(project_id.to_string()),
+            is_terminal: false,
+            tasks: other,
+        });
+    }
+    groups
+}
+
+fn matches_filter(
+    row: &TaskRow,
+    filter: &ListFilter,
+    query_lower: &str,
+    is_project_view: bool,
+    smart_view: Option<SmartView>,
+) -> bool {
+    if let Some(view) = smart_view
+        && !view.matches(row)
+    {
+        return false;
+    }
+    if is_project_view && !filter.show_terminal && filter.state.is_none() && row.is_terminal {
+        return false;
+    }
+    if filter.eligible_only && !row.is_eligible {
+        return false;
+    }
+    if let Some(ref state) = filter.state
+        && &row.summary.state != state
+    {
+        return false;
+    }
+    if let Some(priority) = filter.priority
+        && row.summary.priority != priority
+    {
+        return false;
+    }
+    if let Some(ref tag) = filter.tag
+        && !row.summary.tags.iter().any(|t| t == tag)
+    {
+        return false;
+    }
+    query_lower.is_empty() || matches_query(row, query_lower)
+}
+
+fn matches_query(row: &TaskRow, query_lower: &str) -> bool {
+    row.summary
+        .key
+        .to_string()
+        .to_lowercase()
+        .contains(query_lower)
+        || row.summary.title.to_lowercase().contains(query_lower)
+        || row.summary.state.to_lowercase().contains(query_lower)
+        || row
+            .summary
+            .tags
+            .iter()
+            .any(|tag| tag.to_lowercase().contains(query_lower))
+        || row
+            .summary
+            .fields
+            .values()
+            .any(|v| render_field_value(v).to_lowercase().contains(query_lower))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cadet_core::{Dependency, FieldValue, TaskKey};
+    use cadet_registry::{BackendKind, Project};
+    use cadet_store_sqlite::TaskSummary;
+    use std::collections::BTreeMap;
+
+    fn cfg(transitions: &str) -> ProjectConfig {
+        ProjectConfig::parse(&format!(
+            "[project]\nid = \"p\"\nname = \"Proj\"\nprefix = \"PRJ\"\n\n\
+             [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\n\
+             initial = \"todo\"\nterminal = [\"done\"]\n{transitions}"
+        ))
+        .unwrap()
+    }
+
+    fn row(project_id: &str, uid: &str, num: u32, title: &str, state: &str) -> TaskRow {
+        let mut fields = BTreeMap::new();
+        fields.insert("area".into(), FieldValue::Str(format!("zone-{num}")));
+        TaskRow {
+            project_id: project_id.into(),
+            project_name: format!("Name {project_id}"),
+            project_prefix: project_id.to_ascii_uppercase(),
+            backend: BackendKind::Markdown,
+            summary: TaskSummary {
+                uid: uid.into(),
+                key: TaskKey::new(project_id.to_ascii_uppercase(), num),
+                title: title.into(),
+                state: state.into(),
+                updated: None,
+                due: None,
+                priority: Priority::Normal,
+                tags: Vec::new(),
+                depends_on: Vec::new(),
+                fields,
+            },
+            waits: Vec::new(),
+            is_eligible: true,
+            eligibility_unknown: false,
+            is_terminal: false,
+            is_overdue: false,
+            is_due_today: false,
+        }
+    }
+
+    fn with_meta(
+        mut row: TaskRow,
+        priority: Priority,
+        due: Option<&str>,
+        tags: &[&str],
+    ) -> TaskRow {
+        row.summary.priority = priority;
+        row.summary.due = due.map(str::to_string);
+        row.summary.tags = tags.iter().map(|s| s.to_string()).collect();
+        row
+    }
+
+    fn blocked(mut row: TaskRow) -> TaskRow {
+        row.is_eligible = false;
+        row.waits = vec![Dependency {
+            uid: "dep".into(),
+            key: Some("DEP-1".into()),
+            title: Some("Blocker".into()),
+            state: Some("todo".into()),
+            reason: Some("unfinished"),
+        }];
+        row
+    }
+
+    fn terminal(mut row: TaskRow) -> TaskRow {
+        row.is_terminal = true;
+        row
+    }
+
+    fn overdue(mut row: TaskRow) -> TaskRow {
+        row.is_overdue = true;
+        row
+    }
+
+    fn due_today(mut row: TaskRow) -> TaskRow {
+        row.is_due_today = true;
+        row
+    }
+
+    fn project_snap(
+        id: &str,
+        tasks: Vec<TaskRow>,
+        earliest_pending: Option<i64>,
+    ) -> ProjectSnapshot {
+        ProjectSnapshot {
+            project: Project {
+                id: id.into(),
+                path: Some(PathBuf::from(format!("/tmp/{id}"))),
+                place: None,
+                backend: BackendKind::Markdown,
+                url: None,
+                remote_project: None,
+                token_env: None,
+                dirs: vec![],
+            },
+            config: Some(cfg("")),
+            tasks,
+            warnings: Vec::new(),
+            error: None,
+            pending_adoption: 0,
+            earliest_pending_since_ms: earliest_pending,
+            can_undo: false,
+            reconciled_clean: true,
+            known_paths: HashSet::new(),
+        }
+    }
+
+    fn seeded_model() -> AppModel {
+        let mut model = AppModel::new(PathBuf::from("/tmp/cadet"), ThemeMode::Dark);
+        let p1 = project_snap(
+            "a",
+            vec![
+                with_meta(
+                    row("a", "u1", 1, "Alpha", "todo"),
+                    Priority::Normal,
+                    Some("2026-08-15"),
+                    &["ui"],
+                ),
+                overdue(blocked(with_meta(
+                    row("a", "u2", 2, "Beta", "doing"),
+                    Priority::High,
+                    Some("2026-08-08"),
+                    &["core"],
+                ))),
+                terminal(with_meta(
+                    row("a", "u3", 3, "Gamma", "done"),
+                    Priority::Low,
+                    None,
+                    &[],
+                )),
+                due_today(with_meta(
+                    row("a", "u4", 4, "Delta", "archived"),
+                    Priority::Normal,
+                    Some("2026-08-10"),
+                    &[],
+                )),
+            ],
+            Some(10_000),
+        );
+        let p2 = project_snap(
+            "b",
+            vec![overdue(with_meta(
+                row("b", "u5", 1, "Epsilon", "todo"),
+                Priority::High,
+                Some("2026-08-09"),
+                &["ui"],
+            ))],
+            Some(5_000),
+        );
+        model.apply_workspace_snapshot(
+            1,
+            WorkspaceSnapshot {
+                cadet_home: PathBuf::from("/tmp/cadet"),
+                default_project: Some("a".into()),
+                global_due_default: None,
+                projects: vec![p1, p2],
+                registry_error: None,
+            },
+        );
+        model
+    }
+
+    #[test]
+    fn smart_views_filter_and_sort_correctly() {
+        let mut model = seeded_model();
+        assert_eq!(model.smart_view_count(SmartView::Active), 4);
+        assert_eq!(model.smart_view_count(SmartView::Eligible), 3);
+        assert_eq!(model.smart_view_count(SmartView::Overdue), 3);
+        assert_eq!(model.smart_view_count(SmartView::All), 5);
+
+        model.nav = NavTarget::Smart(SmartView::Overdue);
+        let groups = model.visible_groups();
+        assert_eq!(groups.len(), 1);
+        let keys: Vec<_> = groups[0]
+            .tasks
+            .iter()
+            .map(|t| t.summary.key.to_string())
+            .collect();
+        assert_eq!(keys, vec!["A-2", "B-1", "A-4"]);
+
+        model.nav = NavTarget::Smart(SmartView::Eligible);
+        let eligible_uids: Vec<_> = model
+            .flat_visible_tasks()
+            .into_iter()
+            .map(|r| r.summary.uid)
+            .collect();
+        assert_eq!(eligible_uids, vec!["u1", "u4", "u5"]);
+
+        model.nav = NavTarget::Smart(SmartView::All);
+        assert_eq!(model.flat_visible_tasks().len(), 5);
+    }
+
+    #[test]
+    fn project_view_groups_by_workflow_order_and_respects_filters() {
+        let mut model = seeded_model();
+        model.nav = NavTarget::Project("a".into());
+        let labels: Vec<_> = model
+            .visible_groups()
+            .into_iter()
+            .map(|g| g.label)
+            .collect();
+        assert_eq!(labels, vec!["todo", "doing", "Other"]);
+
+        model.filter.show_terminal = true;
+        let labels: Vec<_> = model
+            .visible_groups()
+            .into_iter()
+            .map(|g| g.label)
+            .collect();
+        assert_eq!(labels, vec!["todo", "doing", "done", "Other"]);
+
+        model.filter.show_terminal = false;
+        model.filter.state = Some("done".into());
+        assert_eq!(model.flat_visible_tasks().len(), 1);
+        assert_eq!(model.flat_visible_tasks()[0].summary.uid, "u3");
+
+        model.filter.clear();
+        model.filter.query = "zone-2".into();
+        assert_eq!(model.flat_visible_tasks().len(), 1);
+        assert_eq!(model.flat_visible_tasks()[0].summary.uid, "u2");
+
+        model.filter.clear();
+        model.filter.tag = Some("ui".into());
+        assert_eq!(model.flat_visible_tasks()[0].summary.uid, "u1");
+    }
+
+    #[test]
+    fn selection_skips_collapsed_groups_survives_renumbers_and_detail_round_trip() {
+        let mut model = seeded_model();
+        model.nav = NavTarget::Project("a".into());
+        model.reconcile_selection();
+        assert_eq!(model.selected_task.as_ref().unwrap().uid, "u1");
+
+        model.toggle_group("project:a:doing");
+        let next = model.select_next().unwrap();
+        assert_eq!(next.uid, "u4");
+        let prev = model.select_prev().unwrap();
+        assert_eq!(prev.uid, "u1");
+
+        model.push_detail(TaskRef {
+            project_id: "a".into(),
+            uid: "u1".into(),
+            key: TaskKey::new("A", 1),
+        });
+        assert!(matches!(model.route, Route::Detail(_)));
+
+        let mut renamed = model.project_snapshot("a").unwrap().clone();
+        renamed.tasks[0].summary.key = TaskKey::new("A", 99);
+        assert!(model.apply_project_snapshot(2, renamed));
+
+        model.pop_detail();
+        assert_eq!(model.route, Route::List);
+        assert_eq!(model.selected_task.as_ref().unwrap().uid, "u1");
+        assert_eq!(
+            model.selected_task.as_ref().unwrap().key,
+            TaskKey::new("A", 99)
+        );
+    }
+
+    #[test]
+    fn stale_generation_rejected_and_error_preserves_previous_tasks() {
+        let mut model = seeded_model();
+        let fresh = project_snap("a", vec![], None);
+        assert!(model.apply_project_snapshot(5, fresh));
+        assert!(model.project_snapshot("a").unwrap().tasks.is_empty());
+
+        let stale = project_snap("a", vec![row("a", "old", 1, "Old", "todo")], None);
+        assert!(!model.apply_project_snapshot(3, stale));
+        assert!(model.project_snapshot("a").unwrap().tasks.is_empty());
+
+        let restored = project_snap("a", vec![row("a", "u1", 1, "Keep", "todo")], Some(2_000));
+        assert!(model.apply_project_snapshot(6, restored));
+
+        let mut errored = project_snap("a", vec![], None);
+        errored.error = Some("transient io error".into());
+        errored.warnings = vec!["disk busy".into()];
+        assert!(model.apply_project_snapshot(7, errored));
+
+        let current = model.project_snapshot("a").unwrap();
+        assert_eq!(current.tasks.len(), 1);
+        assert_eq!(current.tasks[0].summary.title, "Keep");
+        assert_eq!(current.error.as_deref(), Some("transient io error"));
+        assert!(!current.reconciled_clean);
+        assert_eq!(current.earliest_pending_since_ms, Some(2_000));
+    }
+
+    #[test]
+    fn allowed_transitions_respect_workflow_config() {
+        let open_cfg = cfg("");
+        assert_eq!(
+            allowed_transitions(&open_cfg, "todo"),
+            vec!["todo", "doing", "done"]
+        );
+
+        let restricted_cfg =
+            cfg("[workflow.transitions]\ntodo = [\"doing\"]\ndoing = [\"done\"]\ndone = []");
+        assert_eq!(allowed_transitions(&restricted_cfg, "todo"), vec!["doing"]);
+        assert!(allowed_transitions(&restricted_cfg, "done").is_empty());
+    }
+
+    #[test]
+    fn workspace_snapshot_clears_removed_project_detail_and_search_folds_unicode() {
+        let mut model = seeded_model();
+        model.nav = NavTarget::Project("b".into());
+        model.next_project_gen("b");
+        model.push_detail(TaskRef {
+            project_id: "b".into(),
+            uid: "u5".into(),
+            key: TaskKey::new("B", 1),
+        });
+        model.active_detail = Some(TaskDetailData {
+            project: model.project_snapshot("b").unwrap().project.clone(),
+            config: cfg(""),
+            task: cadet_core::Task {
+                uid: cadet_core::TaskUid::generate(),
+                key: TaskKey::new("B", 1),
+                title: "Epsilon".into(),
+                state: "todo".into(),
+                created: jiff::Timestamp::UNIX_EPOCH,
+                updated: jiff::Timestamp::UNIX_EPOCH,
+                due: None,
+                priority: Priority::Normal,
+                tags: Vec::new(),
+                renumbered_from: None,
+                possible_duplicate_of: None,
+                depends_on: Vec::new(),
+                fields: BTreeMap::new(),
+                body: String::new(),
+            },
+            dependencies: Vec::new(),
+            file_path: None,
+            revision: cadet_core::Revision::from_raw("rev"),
+            can_undo: false,
+        });
+
+        let only_a = project_snap("a", vec![row("a", "u1", 1, "Café Übung", "todo")], None);
+        assert!(model.apply_workspace_snapshot(
+            2,
+            WorkspaceSnapshot {
+                cadet_home: PathBuf::from("/tmp/cadet"),
+                default_project: Some("a".into()),
+                global_due_default: None,
+                projects: vec![only_a],
+                registry_error: None,
+            },
+        ));
+        assert_eq!(model.nav, NavTarget::Smart(SmartView::Active));
+        assert_eq!(model.route, Route::List);
+        assert!(model.active_detail.is_none());
+        assert!(!model.project_gens.contains_key("b"));
+
+        model.filter.query = "café".into();
+        assert_eq!(model.flat_visible_tasks().len(), 1);
+        model.filter.query = "übung".into();
+        assert_eq!(model.flat_visible_tasks().len(), 1);
+
+        model.filter.clear();
+        model.filter.show_terminal = true;
+        model.nav = NavTarget::Smart(SmartView::Active);
+        assert!(!model.is_filter_active());
+        model.filter.state = Some("todo".into());
+        assert!(model.is_filter_active());
+        model.filter.clear();
+        model.filter.show_terminal = true;
+        model.nav = NavTarget::Project("a".into());
+        assert!(model.is_filter_active());
+    }
+}

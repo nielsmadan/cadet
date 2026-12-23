@@ -1,0 +1,614 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use cadet_core::TaskKey;
+use cadet_desktop::DesktopConfig;
+use cadet_desktop::prefs::{DesktopPrefs, ThemeMode};
+use cadet_desktop::service::{CadetService, CreateDraft};
+use cadet_desktop::shortcuts::{AppAction, CTX_APP, SHORTCUTS_FILE};
+use cadet_desktop::state::NavTarget;
+use cadet_desktop::theme::CadetPalette;
+use cadet_desktop::window::CadetWindow;
+use cadet_registry::{BackendKind, Project, Registry};
+use gpui::{AnyWindowHandle, AppContext as _, Keystroke, TestAppContext, VisualTestContext};
+use gpui_component::{ActiveTheme as _, Root, WindowExt as _};
+use gpui_shortcutkit::SAVE_DEBOUNCE_DURATION;
+use gpui_shortcutkit::action::{ActionRef, ShortcutAction as _};
+use gpui_shortcutkit::shortcut::Shortcut;
+
+fn test_today() -> jiff::civil::Date {
+    jiff::civil::date(2026, 8, 10)
+}
+
+fn write_project_toml(path: &Path, id: &str, name: &str, prefix: &str, workflow: &str) {
+    let src = format!(
+        "[project]\nid = \"{id}\"\nname = \"{name}\"\nprefix = \"{prefix}\"\n\n\
+         [tasks]\nmatch = \"frontmatter\"\n\n\
+         [workflow]\n{workflow}\n"
+    );
+    std::fs::write(path, src).unwrap();
+}
+
+fn seed_md_and_db() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("cadet");
+    let md_dir = dir.path().join("md");
+    let db_path = dir.path().join("local.db");
+    std::fs::create_dir_all(&md_dir).unwrap();
+    let std_wf =
+        "states = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]";
+    write_project_toml(&md_dir.join("project.toml"), "md", "Markdown", "MD", std_wf);
+    write_project_toml(
+        &db_path.with_extension("toml"),
+        "db",
+        "Local DB",
+        "DB",
+        std_wf,
+    );
+    let mut reg = Registry::load_from(home.clone()).unwrap();
+    reg.upsert_project(Project {
+        id: "md".into(),
+        path: Some(md_dir.clone()),
+        place: None,
+        backend: BackendKind::Markdown,
+        url: None,
+        remote_project: None,
+        token_env: None,
+        dirs: vec![],
+    });
+    reg.upsert_project(Project {
+        id: "db".into(),
+        path: Some(db_path.clone()),
+        place: None,
+        backend: BackendKind::LocalDb,
+        url: None,
+        remote_project: None,
+        token_env: None,
+        dirs: vec![],
+    });
+    reg.set_default("md").unwrap();
+    reg.save().unwrap();
+    (dir, home, md_dir, db_path)
+}
+
+fn wait_until(
+    vcx: &mut VisualTestContext,
+    timeout: Duration,
+    mut pred: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + timeout.max(Duration::from_secs(15));
+    loop {
+        vcx.run_until_parked();
+        if pred(vcx) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for expected desktop state"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn open_window_with_config(
+    config: DesktopConfig,
+    cx: &mut TestAppContext,
+) -> (
+    gpui::Entity<CadetWindow>,
+    AnyWindowHandle,
+    VisualTestContext,
+) {
+    cx.executor().allow_parking();
+    cx.update(gpui_component::init);
+    let mut view_slot = None;
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut win = CadetWindow::new(config, window, cx);
+            win.set_today_override(Some(test_today()));
+            win
+        });
+        view_slot = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = view_slot.unwrap();
+    let handle: AnyWindowHandle = window.into();
+    let vcx = VisualTestContext::from_window(handle, cx);
+    (view, handle, vcx)
+}
+
+fn open_test_window(
+    cadet_home: PathBuf,
+    cx: &mut TestAppContext,
+) -> (
+    gpui::Entity<CadetWindow>,
+    AnyWindowHandle,
+    VisualTestContext,
+) {
+    open_window_with_config(
+        DesktopConfig {
+            cadet_home,
+            enable_global_hotkeys: false,
+            enable_watcher: false,
+            watcher_poll_interval: None,
+        },
+        cx,
+    )
+}
+
+#[gpui::test]
+fn command_palette_filters_jumps_project_and_executes_state_change(cx: &mut TestAppContext) {
+    let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+    let svc = CadetService::new(home.clone());
+    svc.create_task(
+        "md",
+        CreateDraft {
+            title: "Markdown seed task".into(),
+            ..Default::default()
+        },
+        test_today(),
+    )
+    .unwrap();
+    svc.create_task(
+        "db",
+        CreateDraft {
+            title: "Database target task".into(),
+            ..Default::default()
+        },
+        test_today(),
+    )
+    .unwrap();
+
+    let (win, handle, mut vcx) = open_test_window(home.clone(), cx);
+    wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+        win.read_with(vcx, |w, _| {
+            w.model().workspace_loaded && w.model().project_snapshot("db").is_some()
+        })
+    });
+
+    vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-k").unwrap());
+    vcx.run_until_parked();
+
+    let window_id = handle.window_id();
+    let palette_view = win.read_with(&vcx, |w, cx| {
+        assert!(w.shortcuts().registry.read(cx).is_window_owned(window_id));
+        w.shortcuts()
+            .active_palette_view()
+            .expect("palette sheet should open on Cmd+K")
+    });
+    assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+
+    let scored_initial = vcx.read(|cx| {
+        win.read(cx)
+            .shortcuts()
+            .palette
+            .read(cx)
+            .scored_commands("", window_id, cx)
+            .into_iter()
+            .map(|c| c.command.display_name)
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        scored_initial.iter().any(|n| n == "Project: Local DB"),
+        "expected project command in palette: {scored_initial:?}"
+    );
+    assert!(
+        scored_initial
+            .iter()
+            .any(|n| n == "DB-1 · Database target task"),
+        "expected task command in palette: {scored_initial:?}"
+    );
+
+    vcx.simulate_input("Project: Local DB");
+    vcx.run_until_parked();
+    let query = palette_view.read_with(&vcx, |v, cx| v.search_input().read(cx).value().to_string());
+    assert_eq!(query, "Project: Local DB");
+
+    vcx.simulate_keystrokes("enter");
+    wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+        win.read_with(vcx, |w, cx| {
+            w.model().nav == NavTarget::Project("db".into())
+                && w.shortcuts().active_palette_view().is_none()
+                && !w.shortcuts().registry.read(cx).is_window_owned(window_id)
+        })
+    });
+    assert_eq!(
+        win.read_with(&vcx, |w, _| w
+            .model()
+            .selected_task
+            .as_ref()
+            .map(|t| t.key.clone())),
+        Some(TaskKey::new("DB", 1))
+    );
+
+    vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-k").unwrap());
+    vcx.run_until_parked();
+    assert!(win.read_with(&vcx, |w, _| w.shortcuts().active_palette_view().is_some()));
+
+    vcx.simulate_input("Move DB-1 to doing");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("enter");
+
+    wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+        win.read_with(vcx, |w, _| {
+            w.model()
+                .project_snapshot("db")
+                .and_then(|p| p.tasks.first())
+                .is_some_and(|t| t.summary.state == "doing")
+        })
+    });
+
+    let reloaded = CadetService::new(home)
+        .load_project("db", test_today())
+        .unwrap();
+    assert_eq!(reloaded.tasks[0].summary.state, "doing");
+}
+
+#[gpui::test]
+fn legend_suppresses_list_and_preferences_rebinds_and_persists_across_windows(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+    let svc = CadetService::new(home.clone());
+    svc.create_task(
+        "md",
+        CreateDraft {
+            title: "First task".into(),
+            ..Default::default()
+        },
+        test_today(),
+    )
+    .unwrap();
+    svc.create_task(
+        "md",
+        CreateDraft {
+            title: "Second task".into(),
+            ..Default::default()
+        },
+        test_today(),
+    )
+    .unwrap();
+
+    let (win, handle, mut vcx) = open_test_window(home.clone(), cx);
+    wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+        win.read_with(vcx, |w, _| {
+            w.model().workspace_loaded
+                && w.model()
+                    .project_snapshot("md")
+                    .is_some_and(|p| p.tasks.len() == 2)
+        })
+    });
+    assert_eq!(
+        win.read_with(&vcx, |w, _| w
+            .model()
+            .selected_task
+            .as_ref()
+            .map(|t| t.key.clone())),
+        Some(TaskKey::new("MD", 1))
+    );
+
+    vcx.dispatch_keystroke(handle, Keystroke::parse("shift-/").unwrap());
+    vcx.run_until_parked();
+
+    let window_id = handle.window_id();
+    let legend_view = win.read_with(&vcx, |w, cx| {
+        assert!(w.shortcuts().registry.read(cx).is_window_owned(window_id));
+        w.shortcuts()
+            .active_legend_view()
+            .expect("legend dialog should open on shift-/")
+    });
+    assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+
+    let legend_entries = vcx.update(|window, cx| {
+        legend_view
+            .read(cx)
+            .resolved_bindings(window, cx)
+            .groups
+            .into_iter()
+            .flat_map(|g| g.entries)
+            .filter(|e| !e.effective_shortcuts.is_empty())
+            .map(|e| e.action_id)
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        legend_entries.iter().any(|id| id == "command_palette"),
+        "expected command_palette in legend: {legend_entries:?}"
+    );
+    assert!(
+        legend_entries.iter().any(|id| id == "next_task"),
+        "expected next_task in legend: {legend_entries:?}"
+    );
+
+    vcx.simulate_keystrokes("j x");
+    vcx.run_until_parked();
+    assert_eq!(
+        win.read_with(&vcx, |w, _| w
+            .model()
+            .selected_task
+            .as_ref()
+            .map(|t| t.key.clone())),
+        Some(TaskKey::new("MD", 1))
+    );
+    assert_eq!(
+        win.read_with(&vcx, |w, _| w.model().project_snapshot("md").unwrap().tasks
+            [0]
+        .summary
+        .state
+        .clone()),
+        "todo"
+    );
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(win.read_with(&vcx, |w, cx| {
+        !w.shortcuts().registry.read(cx).is_window_owned(window_id)
+    }));
+
+    vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-,").unwrap());
+    wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+        win.read_with(vcx, |w, _| {
+            w.settings_controller().slot().handle().is_some()
+                && w.settings_controller().active_view().is_some()
+        })
+    });
+
+    let (settings_handle, settings_view) = win.read_with(&vcx, |w, _| {
+        (
+            w.settings_controller().slot().handle().unwrap(),
+            w.settings_controller().active_view().unwrap(),
+        )
+    });
+    assert_eq!(vcx.read(|cx| cx.windows().len()), 2);
+
+    let action = ActionRef::new(CTX_APP, AppAction::NewTask.id());
+    let recorder = settings_view.read_with(&vcx, |sv, cx| {
+        sv.preferences_view()
+            .read(cx)
+            .key_bindings()
+            .read(cx)
+            .row_for(&action)
+            .expect("new_task row should exist in ShortcutPreferencesView")
+            .read(cx)
+            .primary_recorder()
+            .clone()
+    });
+
+    let mut settings_vcx = VisualTestContext::from_window(settings_handle, cx);
+    settings_vcx.update(|window, cx| {
+        recorder.update(cx, |rec, cx| rec.start_recording(window, cx));
+    });
+    settings_vcx.run_until_parked();
+    settings_vcx.dispatch_keystroke(settings_handle, Keystroke::parse("alt-cmd-n").unwrap());
+    settings_vcx.run_until_parked();
+
+    let expected_shortcut = Shortcut::parse_ascii("opt+cmd+n").unwrap();
+    let recorded = win.read_with(&settings_vcx, |w, cx| {
+        w.shortcuts().registry.read(cx).shortcuts_for(&action)
+    });
+    assert_eq!(recorded, vec![expected_shortcut.clone()]);
+
+    settings_vcx
+        .executor()
+        .advance_clock(SAVE_DEBOUNCE_DURATION + Duration::from_millis(50));
+    settings_vcx.run_until_parked();
+
+    let shortcuts_path = home.join(SHORTCUTS_FILE);
+    let saved_toml = std::fs::read_to_string(&shortcuts_path).unwrap();
+    assert!(
+        saved_toml.contains("new_task"),
+        "expected new_task override in {shortcuts_path:?}:\n{saved_toml}"
+    );
+
+    let _ = settings_handle.update(cx, |_, window, _| window.remove_window());
+    let _ = handle.update(cx, |_, window, _| window.remove_window());
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| cx.windows().len()), 0);
+
+    let (fresh_win, fresh_handle, mut fresh_vcx) = open_test_window(home, cx);
+    wait_until(&mut fresh_vcx, Duration::from_secs(5), |vcx| {
+        fresh_win.read_with(vcx, |w, _| w.model().workspace_loaded)
+    });
+
+    fresh_vcx.simulate_keystrokes("c");
+    fresh_vcx.run_until_parked();
+    assert!(fresh_win.read_with(&fresh_vcx, |w, _| w.quick_create_view().is_none()));
+
+    fresh_vcx.dispatch_keystroke(fresh_handle, Keystroke::parse("alt-cmd-n").unwrap());
+    fresh_vcx.run_until_parked();
+    assert!(fresh_win.read_with(&fresh_vcx, |w, _| w.quick_create_view().is_some()));
+}
+
+#[gpui::test]
+fn theme_toggle_cycles_modes_updates_theme_and_persists_desktop_toml(cx: &mut TestAppContext) {
+    let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+    let (win, handle, mut vcx) = open_test_window(home.clone(), cx);
+    wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+        win.read_with(vcx, |w, _| w.model().workspace_loaded)
+    });
+    assert_eq!(
+        win.read_with(&vcx, |w, _| w.prefs().theme_mode),
+        ThemeMode::System
+    );
+
+    vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-shift-l").unwrap());
+    vcx.run_until_parked();
+    assert_eq!(
+        win.read_with(&vcx, |w, _| w.prefs().theme_mode),
+        ThemeMode::Dark
+    );
+    vcx.read(|cx| {
+        assert!(cx.theme().is_dark());
+        assert_eq!(cx.theme().background, CadetPalette::dark().canvas);
+    });
+    let (persisted, notice) = DesktopPrefs::load_from(&home);
+    assert_eq!(notice, None);
+    assert_eq!(persisted.theme_mode, ThemeMode::Dark);
+
+    vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-shift-l").unwrap());
+    vcx.run_until_parked();
+    assert_eq!(
+        win.read_with(&vcx, |w, _| w.prefs().theme_mode),
+        ThemeMode::Light
+    );
+    vcx.read(|cx| {
+        assert!(!cx.theme().is_dark());
+        assert_eq!(cx.theme().background, CadetPalette::light().canvas);
+    });
+    let (persisted, notice) = DesktopPrefs::load_from(&home);
+    assert_eq!(notice, None);
+    assert_eq!(persisted.theme_mode, ThemeMode::Light);
+
+    vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-shift-l").unwrap());
+    vcx.run_until_parked();
+    assert_eq!(
+        win.read_with(&vcx, |w, _| w.prefs().theme_mode),
+        ThemeMode::System
+    );
+    let (persisted, notice) = DesktopPrefs::load_from(&home);
+    assert_eq!(notice, None);
+    assert_eq!(persisted.theme_mode, ThemeMode::System);
+}
+
+#[gpui::test]
+fn external_markdown_edit_triggers_watcher_refresh_and_preserves_selection(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("cadet");
+    let md_dir = dir.path().join("md");
+    std::fs::create_dir_all(&md_dir).unwrap();
+    write_project_toml(
+        &md_dir.join("project.toml"),
+        "md",
+        "Markdown",
+        "MD",
+        "states = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]",
+    );
+    let mut reg = Registry::load_from(home.clone()).unwrap();
+    reg.upsert_project(Project {
+        id: "md".into(),
+        path: Some(md_dir.clone()),
+        place: None,
+        backend: BackendKind::Markdown,
+        url: None,
+        remote_project: None,
+        token_env: None,
+        dirs: vec![],
+    });
+    reg.set_default("md").unwrap();
+    reg.save().unwrap();
+
+    let svc = CadetService::new(home.clone());
+    svc.create_task(
+        "md",
+        CreateDraft {
+            title: "First task".into(),
+            ..Default::default()
+        },
+        test_today(),
+    )
+    .unwrap();
+    let created = svc
+        .create_task(
+            "md",
+            CreateDraft {
+                title: "Original second title".into(),
+                ..Default::default()
+            },
+            test_today(),
+        )
+        .unwrap();
+    let second_uid = created.created.uid.clone();
+
+    let (win, _handle, mut vcx) = open_window_with_config(
+        DesktopConfig {
+            cadet_home: home,
+            enable_global_hotkeys: false,
+            enable_watcher: true,
+            watcher_poll_interval: Some(Duration::from_millis(50)),
+        },
+        cx,
+    );
+    wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+        win.read_with(vcx, |w, _| {
+            w.model()
+                .project_snapshot("md")
+                .is_some_and(|p| p.tasks.len() == 2 && !p.known_paths.is_empty())
+        })
+    });
+
+    vcx.simulate_keystrokes("j");
+    vcx.run_until_parked();
+    assert_eq!(
+        win.read_with(&vcx, |w, _| w
+            .model()
+            .selected_task
+            .as_ref()
+            .map(|t| t.uid.clone())),
+        Some(second_uid.clone())
+    );
+
+    let md_files: Vec<PathBuf> = std::fs::read_dir(&md_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .collect();
+    let target_file = md_files
+        .into_iter()
+        .find(|p| {
+            std::fs::read_to_string(p)
+                .map(|s| s.contains(&second_uid))
+                .unwrap_or(false)
+        })
+        .expect("MD-2 markdown file should exist on disk");
+
+    let original = std::fs::read_to_string(&target_file).unwrap();
+    let updated = original.replace("Original second title", "Edited externally on disk");
+    assert_ne!(original, updated);
+    std::fs::write(&target_file, updated).unwrap();
+
+    wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+        win.read_with(vcx, |w, _| {
+            w.model().project_snapshot("md").is_some_and(|p| {
+                p.tasks.iter().any(|t| {
+                    t.summary.uid == second_uid && t.summary.title == "Edited externally on disk"
+                })
+            })
+        })
+    });
+
+    assert_eq!(
+        win.read_with(&vcx, |w, _| w
+            .model()
+            .selected_task
+            .as_ref()
+            .map(|t| t.uid.clone())),
+        Some(second_uid)
+    );
+}
+
+#[gpui::test]
+fn empty_cadet_home_renders_onboarding_empty_state_without_errors(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_home = dir.path().join("empty-cadet-home");
+
+    let (win, _handle, mut vcx) = open_test_window(empty_home, cx);
+    wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+        win.read_with(vcx, |w, _| w.model().workspace_loaded)
+    });
+
+    win.read_with(&vcx, |w, _| {
+        assert!(w.model().snapshot.projects.is_empty());
+        assert_eq!(w.model().snapshot.registry_error, None);
+        assert!(w.model().visible_groups().is_empty());
+        assert!(!w.prefs().save_blocked);
+    });
+
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("empty-no-projects").is_some(),
+        "onboarding empty state should render cleanly"
+    );
+}

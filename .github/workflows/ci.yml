@@ -22,6 +22,19 @@ jobs:
       - uses: extractions/setup-just@v4.0.0
         with:
           just-version: "1.58.0"
+      - run: just check-cli
+
+  check-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: extractions/setup-just@v4.0.0
+        with:
+          just-version: "1.58.0"
       - run: just check
 
   build:
@@ -46,9 +59,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           key: ${{ matrix.target }}
-      - if: runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
-        run: cargo test --locked
-      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - run: cargo build --locked --release -p cadet-cli -p cadet-server --target ${{ matrix.target }}
       - name: Verify native binary versions
         env:
           TARGET: ${{ matrix.target }}

@@ -1,0 +1,2050 @@
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use cadet_app::{check_title, parse_message, parse_tag};
+use cadet_core::{
+    FieldDef, FieldType, FieldValue, Priority, ProjectConfig, resolve_due, select_due_for_new_task,
+};
+use cadet_registry::BackendKind;
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::dialog::DialogId;
+use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::switch::Switch;
+use gpui_component::{Icon, IconName, h_flex, v_flex};
+use gpui_shortcutkit::GpuiShortcutRegistry;
+
+use crate::service::CreateDraft;
+use crate::theme::CadetPalette;
+use crate::views::detail::{field_placeholder, parse_field_input};
+use crate::views::glyphs::{
+    format_due_label, kbd_hint, priority_icon, priority_label, project_monogram,
+    state_status_category, status_glyph, svg_icon,
+};
+use crate::views::triage::{CloseSlot, OwnedDialogSpec, open_owned_dialog};
+
+#[derive(Debug, Clone)]
+pub struct CreateProjectOption {
+    pub id: String,
+    pub name: String,
+    pub prefix: String,
+    pub backend: BackendKind,
+    pub config: Option<ProjectConfig>,
+    pub error: Option<String>,
+    pub existing_tags: Vec<String>,
+}
+
+pub struct CreateContext {
+    pub registry: Entity<GpuiShortcutRegistry>,
+    pub palette: CadetPalette,
+    pub projects: Vec<CreateProjectOption>,
+    pub default_project_id: String,
+    pub global_due_default: Option<String>,
+    pub today: jiff::civil::Date,
+}
+
+pub type CreateSubmitFn = Rc<dyn Fn(String, CreateDraft, bool, &mut Window, &mut App)>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreatePopover {
+    Project,
+    State,
+    Priority,
+    Due,
+    Tags,
+}
+
+pub enum RequiredFieldEditor {
+    Input {
+        def: FieldDef,
+        input: Entity<InputState>,
+        error: Option<String>,
+    },
+    Text {
+        def: FieldDef,
+        textarea: Entity<TextareaState>,
+        error: Option<String>,
+    },
+    Bool {
+        def: FieldDef,
+        value: Option<bool>,
+        error: Option<String>,
+    },
+    Enum {
+        def: FieldDef,
+        options: Vec<String>,
+        value: Option<String>,
+        expanded: bool,
+        error: Option<String>,
+    },
+    List {
+        def: FieldDef,
+        input: Entity<InputState>,
+        error: Option<String>,
+    },
+}
+
+impl RequiredFieldEditor {
+    pub fn def(&self) -> &FieldDef {
+        match self {
+            Self::Input { def, .. }
+            | Self::Text { def, .. }
+            | Self::Bool { def, .. }
+            | Self::Enum { def, .. }
+            | Self::List { def, .. } => def,
+        }
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Input { error, .. }
+            | Self::Text { error, .. }
+            | Self::Bool { error, .. }
+            | Self::Enum { error, .. }
+            | Self::List { error, .. } => error.as_deref(),
+        }
+    }
+
+    fn set_error(&mut self, next: Option<String>) {
+        match self {
+            Self::Input { error, .. }
+            | Self::Text { error, .. }
+            | Self::Bool { error, .. }
+            | Self::Enum { error, .. }
+            | Self::List { error, .. } => *error = next,
+        }
+    }
+
+    fn parse_value(&self, cx: &App) -> Result<FieldValue, String> {
+        match self {
+            Self::Input { def, input, .. } => {
+                let raw = input.read(cx).value().to_string();
+                parse_field_input(def, &raw)?.ok_or_else(|| "Required field.".to_string())
+            }
+            Self::Text { def, textarea, .. } => {
+                let raw = textarea.read(cx).value().to_string();
+                parse_field_input(def, &raw)?.ok_or_else(|| "Required field.".to_string())
+            }
+            Self::Bool { value, .. } => match value {
+                Some(b) => Ok(FieldValue::Bool(*b)),
+                None => Err("Required field.".to_string()),
+            },
+            Self::Enum { value, .. } => match value {
+                Some(s) => Ok(FieldValue::Str(s.clone())),
+                None => Err("Required field.".to_string()),
+            },
+            Self::List { def, input, .. } => {
+                let raw = input.read(cx).value().to_string();
+                parse_field_input(def, &raw)?.ok_or_else(|| "Required field.".to_string())
+            }
+        }
+    }
+
+    fn clear(&mut self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Input { input, error, .. } => {
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+                *error = None;
+            }
+            Self::Text {
+                textarea, error, ..
+            } => {
+                textarea.update(cx, |s, cx| s.set_value("", window, cx));
+                *error = None;
+            }
+            Self::Bool { value, error, .. } => {
+                *value = None;
+                *error = None;
+            }
+            Self::Enum {
+                value,
+                expanded,
+                error,
+                ..
+            } => {
+                *value = None;
+                *expanded = false;
+                *error = None;
+            }
+            Self::List { input, error, .. } => {
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+                *error = None;
+            }
+        }
+    }
+}
+
+pub fn open_quick_create_modal(
+    ctx: CreateContext,
+    on_submit: impl Fn(String, CreateDraft, bool, &mut Window, &mut App) + 'static,
+    on_dismiss: impl Fn(&mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> (DialogId, Entity<QuickCreateView>) {
+    let close_slot: CloseSlot = Rc::new(RefCell::new(None));
+    let view = cx.new(|cx| {
+        QuickCreateView::new(ctx, Rc::clone(&close_slot), Rc::new(on_submit), window, cx)
+    });
+    let focus_title = view.read(cx).title_input.clone();
+    let render_view = view.clone();
+    let palette = view.read(cx).palette;
+
+    let (dialog_id, close_fn) = open_owned_dialog(
+        view.read(cx).registry.clone(),
+        OwnedDialogSpec {
+            title: "New Task".to_string(),
+            width: 580.,
+            initial_focus: Rc::new(move |window, cx| {
+                focus_title.update(cx, |input, cx| input.focus(window, cx));
+            }),
+            body: Rc::new(move |_, _| {
+                div()
+                    .w_full()
+                    .bg(palette.surface_elevated)
+                    .child(render_view.clone())
+                    .into_any_element()
+            }),
+            on_dismiss: Some(Rc::new(on_dismiss)),
+        },
+        window,
+        cx,
+    );
+    *close_slot.borrow_mut() = Some(close_fn);
+    (dialog_id, view)
+}
+
+pub struct QuickCreateView {
+    projects: Vec<CreateProjectOption>,
+    selected_project_idx: usize,
+    global_due_default: Option<String>,
+    today: jiff::civil::Date,
+    palette: CadetPalette,
+    registry: Entity<GpuiShortcutRegistry>,
+    close: CloseSlot,
+    on_submit: CreateSubmitFn,
+    title_input: Entity<InputState>,
+    body_textarea: Entity<TextareaState>,
+    literal: bool,
+    shorthand_preview: Result<(String, String, Vec<String>), String>,
+    title_error: Option<String>,
+    state: String,
+    priority: Priority,
+    due_input: Entity<InputState>,
+    no_due: bool,
+    due_preview: Result<Option<(String, bool)>, String>,
+    selected_tags: BTreeSet<String>,
+    tag_input: Entity<InputState>,
+    tag_error: Option<String>,
+    required_fields: Vec<RequiredFieldEditor>,
+    active_popover: Option<CreatePopover>,
+    create_more: bool,
+    is_submitting: bool,
+    form_error: Option<String>,
+    status_notice: Option<String>,
+    _core_subscriptions: Vec<Subscription>,
+    _field_subscriptions: Vec<Subscription>,
+}
+
+impl QuickCreateView {
+    fn new(
+        ctx: CreateContext,
+        close: CloseSlot,
+        on_submit: CreateSubmitFn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let selected_project_idx = ctx
+            .projects
+            .iter()
+            .position(|p| p.id == ctx.default_project_id)
+            .or_else(|| ctx.projects.iter().position(|p| p.config.is_some()))
+            .unwrap_or(0);
+        let initial_state = ctx.projects[selected_project_idx]
+            .config
+            .as_ref()
+            .map(|c| c.workflow.initial.clone())
+            .unwrap_or_else(|| "todo".to_string());
+
+        let title_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Task title ([tag] Title | description)")
+        });
+        let body_textarea =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("Add description…"));
+        let due_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("today, tomorrow, +3d, 2026-08-20"));
+        let tag_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add tag and press Enter"));
+
+        let mut core_subscriptions = Vec::new();
+
+        core_subscriptions.push(cx.subscribe_in(
+            &title_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    let window_id = window.window_handle().window_id();
+                    this.registry.update(cx, |reg, _| reg.interrupt(window_id));
+                }
+                InputEvent::Change => {
+                    this.refresh_shorthand_preview(cx);
+                    this.title_error = None;
+                    this.form_error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {
+                    this.submit(window, cx);
+                }
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {}
+            },
+        ));
+
+        core_subscriptions.push(cx.subscribe_in(
+            &body_textarea,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    let window_id = window.window_handle().window_id();
+                    this.registry.update(cx, |reg, _| reg.interrupt(window_id));
+                }
+                InputEvent::Change => {
+                    this.form_error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {
+                    this.submit(window, cx);
+                }
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {}
+            },
+        ));
+
+        core_subscriptions.push(cx.subscribe_in(
+            &due_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    let window_id = window.window_handle().window_id();
+                    this.registry.update(cx, |reg, _| reg.interrupt(window_id));
+                }
+                InputEvent::Change => {
+                    if !state.read(cx).value().trim().is_empty() {
+                        this.no_due = false;
+                    }
+                    this.refresh_due_preview(cx);
+                    this.form_error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {
+                    this.submit(window, cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.active_popover = None;
+                    cx.notify();
+                }
+                InputEvent::Blur => {}
+            },
+        ));
+
+        core_subscriptions.push(cx.subscribe_in(
+            &tag_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    let window_id = window.window_handle().window_id();
+                    this.registry.update(cx, |reg, _| reg.interrupt(window_id));
+                }
+                InputEvent::Change => {
+                    let raw = state.read(cx).value().to_string();
+                    this.tag_error = if raw.trim().is_empty() {
+                        None
+                    } else {
+                        parse_tag(&raw).err()
+                    };
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, .. } => {
+                    if *secondary {
+                        this.submit(window, cx);
+                    } else {
+                        this.add_input_tag(window, cx);
+                    }
+                }
+                InputEvent::Blur => {}
+            },
+        ));
+
+        let mut this = Self {
+            projects: ctx.projects,
+            selected_project_idx,
+            global_due_default: ctx.global_due_default,
+            today: ctx.today,
+            palette: ctx.palette,
+            registry: ctx.registry,
+            close,
+            on_submit,
+            title_input,
+            body_textarea,
+            literal: false,
+            shorthand_preview: Ok((String::new(), String::new(), Vec::new())),
+            title_error: None,
+            state: initial_state,
+            priority: Priority::Normal,
+            due_input,
+            no_due: false,
+            due_preview: Ok(None),
+            selected_tags: BTreeSet::new(),
+            tag_input,
+            tag_error: None,
+            required_fields: Vec::new(),
+            active_popover: None,
+            create_more: false,
+            is_submitting: false,
+            form_error: None,
+            status_notice: None,
+            _core_subscriptions: core_subscriptions,
+            _field_subscriptions: Vec::new(),
+        };
+        this.rebuild_required_fields(window, cx);
+        this.refresh_due_preview(cx);
+        this
+    }
+
+    pub fn focus_title(&self, window: &mut Window, cx: &mut App) {
+        self.title_input
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    pub fn title_input(&self) -> &Entity<InputState> {
+        &self.title_input
+    }
+
+    pub fn body_textarea(&self) -> &Entity<TextareaState> {
+        &self.body_textarea
+    }
+
+    pub fn due_input(&self) -> &Entity<InputState> {
+        &self.due_input
+    }
+
+    pub fn tag_input(&self) -> &Entity<InputState> {
+        &self.tag_input
+    }
+
+    pub fn selected_project_id(&self) -> &str {
+        &self.selected_project().id
+    }
+
+    pub fn selected_state(&self) -> &str {
+        &self.state
+    }
+
+    pub fn selected_priority(&self) -> Priority {
+        self.priority
+    }
+
+    pub fn no_due(&self) -> bool {
+        self.no_due
+    }
+
+    pub fn literal(&self) -> bool {
+        self.literal
+    }
+
+    pub fn create_more(&self) -> bool {
+        self.create_more
+    }
+
+    pub fn form_error(&self) -> Option<&str> {
+        self.form_error.as_deref()
+    }
+
+    pub fn title_error(&self) -> Option<&str> {
+        self.title_error.as_deref()
+    }
+
+    pub fn status_notice(&self) -> Option<&str> {
+        self.status_notice.as_deref()
+    }
+
+    pub fn required_field_count(&self) -> usize {
+        self.required_fields.len()
+    }
+
+    pub fn required_field_error(&self, name: &str) -> Option<&str> {
+        self.required_fields
+            .iter()
+            .find(|f| f.def().name == name)
+            .and_then(RequiredFieldEditor::error)
+    }
+
+    pub fn required_field_input(&self, name: &str) -> Option<&Entity<InputState>> {
+        self.required_fields.iter().find_map(|f| match f {
+            RequiredFieldEditor::Input { def, input, .. }
+            | RequiredFieldEditor::List { def, input, .. }
+                if def.name == name =>
+            {
+                Some(input)
+            }
+            _ => None,
+        })
+    }
+
+    pub fn required_field_textarea(&self, name: &str) -> Option<&Entity<TextareaState>> {
+        self.required_fields.iter().find_map(|f| match f {
+            RequiredFieldEditor::Text { def, textarea, .. } if def.name == name => Some(textarea),
+            _ => None,
+        })
+    }
+
+    pub fn set_required_bool(&mut self, name: &str, val: bool, cx: &mut Context<Self>) {
+        if let Some(RequiredFieldEditor::Bool { value, error, .. }) = self
+            .required_fields
+            .iter_mut()
+            .find(|f| f.def().name == name)
+        {
+            *value = Some(val);
+            *error = None;
+            self.form_error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn set_required_enum(&mut self, name: &str, val: &str, cx: &mut Context<Self>) {
+        if let Some(RequiredFieldEditor::Enum {
+            value,
+            expanded,
+            error,
+            ..
+        }) = self
+            .required_fields
+            .iter_mut()
+            .find(|f| f.def().name == name)
+        {
+            *value = Some(val.to_string());
+            *expanded = false;
+            *error = None;
+            self.form_error = None;
+            cx.notify();
+        }
+    }
+
+    pub fn set_literal(&mut self, literal: bool, cx: &mut Context<Self>) {
+        self.literal = literal;
+        self.refresh_shorthand_preview(cx);
+        self.title_error = None;
+        cx.notify();
+    }
+
+    pub fn set_no_due(&mut self, no_due: bool, cx: &mut Context<Self>) {
+        self.no_due = no_due;
+        self.refresh_due_preview(cx);
+        cx.notify();
+    }
+
+    pub fn use_default_due(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.no_due = false;
+        self.due_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.refresh_due_preview(cx);
+        cx.notify();
+    }
+
+    pub fn set_create_more(&mut self, create_more: bool, cx: &mut Context<Self>) {
+        self.create_more = create_more;
+        cx.notify();
+    }
+
+    pub fn select_project_by_id(
+        &mut self,
+        project_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(idx) = self.projects.iter().position(|p| p.id == project_id) {
+            self.select_project(idx, window, cx);
+        }
+    }
+
+    pub fn handle_create_success_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_submitting = false;
+        self.close_modal(window, cx);
+    }
+
+    pub fn handle_create_success_more(
+        &mut self,
+        created_key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_submitting = false;
+        self.form_error = None;
+        self.title_error = None;
+        self.tag_error = None;
+        self.active_popover = None;
+        self.selected_tags.clear();
+        self.title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.body_textarea
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.tag_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        for field in &mut self.required_fields {
+            field.clear(window, cx);
+        }
+        self.shorthand_preview = Ok((String::new(), String::new(), Vec::new()));
+        self.status_notice = Some(format!("Created {created_key}"));
+        self.focus_title(window, cx);
+        cx.notify();
+    }
+
+    pub fn handle_create_error(&mut self, err: String, cx: &mut Context<Self>) {
+        self.is_submitting = false;
+        self.form_error = Some(err);
+        cx.notify();
+    }
+
+    fn selected_project(&self) -> &CreateProjectOption {
+        &self.projects[self.selected_project_idx]
+    }
+
+    fn select_project(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.projects.len() {
+            return;
+        }
+        self.selected_project_idx = idx;
+        self.state = self.projects[idx]
+            .config
+            .as_ref()
+            .map(|c| c.workflow.initial.clone())
+            .unwrap_or_else(|| "todo".to_string());
+        self.active_popover = None;
+        self.form_error = None;
+        self.rebuild_required_fields(window, cx);
+        self.refresh_due_preview(cx);
+        cx.notify();
+    }
+
+    fn rebuild_required_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.required_fields.clear();
+        self._field_subscriptions.clear();
+
+        let defs: Vec<FieldDef> = self
+            .selected_project()
+            .config
+            .as_ref()
+            .map(|cfg| cfg.fields.iter().filter(|f| f.required).cloned().collect())
+            .unwrap_or_default();
+
+        for (idx, def) in defs.into_iter().enumerate() {
+            let editor = match &def.ty {
+                FieldType::Str
+                | FieldType::Int
+                | FieldType::Float
+                | FieldType::Date
+                | FieldType::DateTime => {
+                    let placeholder = field_placeholder(&def.ty);
+                    let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+                    self._field_subscriptions.push(cx.subscribe_in(
+                        &input,
+                        window,
+                        move |this, state, event: &InputEvent, window, cx| match event {
+                            InputEvent::Focus => {
+                                let window_id = window.window_handle().window_id();
+                                this.registry.update(cx, |reg, _| reg.interrupt(window_id));
+                            }
+                            InputEvent::Change => {
+                                let raw = state.read(cx).value().to_string();
+                                if let Some(RequiredFieldEditor::Input { def, error, .. }) =
+                                    this.required_fields.get_mut(idx)
+                                {
+                                    *error = if raw.trim().is_empty() {
+                                        None
+                                    } else {
+                                        parse_field_input(def, &raw).err()
+                                    };
+                                }
+                                this.form_error = None;
+                                cx.notify();
+                            }
+                            InputEvent::PressEnter {
+                                secondary: true, ..
+                            } => {
+                                this.submit(window, cx);
+                            }
+                            InputEvent::PressEnter { .. } | InputEvent::Blur => {}
+                        },
+                    ));
+                    RequiredFieldEditor::Input {
+                        def,
+                        input,
+                        error: None,
+                    }
+                }
+                FieldType::Text => {
+                    let textarea =
+                        cx.new(|cx| TextareaState::new(window, cx).placeholder("Enter text…"));
+                    self._field_subscriptions.push(cx.subscribe_in(
+                        &textarea,
+                        window,
+                        move |this, state, event: &InputEvent, window, cx| match event {
+                            InputEvent::Focus => {
+                                let window_id = window.window_handle().window_id();
+                                this.registry.update(cx, |reg, _| reg.interrupt(window_id));
+                            }
+                            InputEvent::Change => {
+                                let raw = state.read(cx).value().to_string();
+                                if let Some(RequiredFieldEditor::Text { def, error, .. }) =
+                                    this.required_fields.get_mut(idx)
+                                {
+                                    *error = if raw.trim().is_empty() {
+                                        None
+                                    } else {
+                                        parse_field_input(def, &raw).err()
+                                    };
+                                }
+                                this.form_error = None;
+                                cx.notify();
+                            }
+                            InputEvent::PressEnter {
+                                secondary: true, ..
+                            } => {
+                                this.submit(window, cx);
+                            }
+                            InputEvent::PressEnter { .. } | InputEvent::Blur => {}
+                        },
+                    ));
+                    RequiredFieldEditor::Text {
+                        def,
+                        textarea,
+                        error: None,
+                    }
+                }
+                FieldType::Bool => RequiredFieldEditor::Bool {
+                    def,
+                    value: None,
+                    error: None,
+                },
+                FieldType::Enum(options) => RequiredFieldEditor::Enum {
+                    options: options.clone(),
+                    def,
+                    value: None,
+                    expanded: false,
+                    error: None,
+                },
+                FieldType::ListStr => {
+                    let input = cx.new(|cx| {
+                        InputState::new(window, cx).placeholder("Add item(s), comma-separated")
+                    });
+                    self._field_subscriptions.push(cx.subscribe_in(
+                        &input,
+                        window,
+                        move |this, state, event: &InputEvent, window, cx| match event {
+                            InputEvent::Focus => {
+                                let window_id = window.window_handle().window_id();
+                                this.registry.update(cx, |reg, _| reg.interrupt(window_id));
+                            }
+                            InputEvent::Change => {
+                                let raw = state.read(cx).value().to_string();
+                                if let Some(RequiredFieldEditor::List { def, error, .. }) =
+                                    this.required_fields.get_mut(idx)
+                                {
+                                    *error = if raw.trim().is_empty() {
+                                        None
+                                    } else {
+                                        parse_field_input(def, &raw).err()
+                                    };
+                                }
+                                this.form_error = None;
+                                cx.notify();
+                            }
+                            InputEvent::PressEnter {
+                                secondary: true, ..
+                            } => {
+                                this.submit(window, cx);
+                            }
+                            InputEvent::PressEnter { .. } | InputEvent::Blur => {}
+                        },
+                    ));
+                    RequiredFieldEditor::List {
+                        def,
+                        input,
+                        error: None,
+                    }
+                }
+            };
+            self.required_fields.push(editor);
+        }
+    }
+
+    fn refresh_shorthand_preview(&mut self, cx: &App) {
+        let raw = self.title_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            self.shorthand_preview = Ok((String::new(), String::new(), Vec::new()));
+            return;
+        }
+        self.shorthand_preview = parse_message(&raw, self.literal).map(|(title, desc, tt, dt)| {
+            let mut tags = Vec::new();
+            for tag in tt.into_iter().chain(dt) {
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
+            (title, desc, tags)
+        });
+    }
+
+    fn refresh_due_preview(&mut self, cx: &App) {
+        let raw = self.due_input.read(cx).value().to_string();
+        let explicit = {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then_some(trimmed.to_string())
+        };
+        let proj_default = self
+            .selected_project()
+            .config
+            .as_ref()
+            .and_then(|c| c.defaults.due.as_deref());
+        let selected = select_due_for_new_task(
+            explicit.as_deref(),
+            self.no_due,
+            proj_default,
+            self.global_due_default.as_deref(),
+        );
+        self.due_preview = match selected {
+            None => Ok(None),
+            Some(spec) => {
+                let is_default = explicit.is_none();
+                resolve_due(spec, self.today)
+                    .map(|date| Some((date, is_default)))
+                    .map_err(|e| e.to_string())
+            }
+        };
+    }
+
+    fn add_input_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let raw = self.tag_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            return true;
+        }
+        match parse_tag(&raw) {
+            Ok(tag) => {
+                self.selected_tags.insert(tag);
+                self.tag_error = None;
+                self.tag_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.tag_error = Some(err);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn toggle_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
+        if !self.selected_tags.remove(tag) {
+            self.selected_tags.insert(tag.to_string());
+        }
+        cx.notify();
+    }
+
+    fn toggle_popover(
+        &mut self,
+        popover: CreatePopover,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_popover == Some(popover) {
+            self.active_popover = None;
+        } else {
+            self.active_popover = Some(popover);
+            match popover {
+                CreatePopover::Due => {
+                    self.due_input.update(cx, |s, cx| s.focus(window, cx));
+                }
+                CreatePopover::Tags => {
+                    self.tag_input.update(cx, |s, cx| s.focus(window, cx));
+                }
+                CreatePopover::Project | CreatePopover::State | CreatePopover::Priority => {}
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_submitting {
+            return;
+        }
+        self.status_notice = None;
+        self.form_error = None;
+
+        let project = self.selected_project().clone();
+        if project.config.is_none() {
+            self.form_error = Some(
+                project
+                    .error
+                    .unwrap_or_else(|| format!("Project `{}` failed to load config.", project.id)),
+            );
+            cx.notify();
+            return;
+        }
+
+        if !self.add_input_tag(window, cx) {
+            self.active_popover = Some(CreatePopover::Tags);
+            cx.notify();
+            return;
+        }
+
+        let raw_title = self.title_input.read(cx).value().to_string();
+        match parse_message(&raw_title, self.literal) {
+            Ok((parsed_title, _, _, _)) => {
+                if parsed_title.trim().is_empty() {
+                    self.title_error = Some("task title must not be empty".to_string());
+                    self.focus_title(window, cx);
+                    cx.notify();
+                    return;
+                }
+                if let Err(err) = check_title(&parsed_title) {
+                    self.title_error = Some(err);
+                    self.focus_title(window, cx);
+                    cx.notify();
+                    return;
+                }
+                self.title_error = None;
+            }
+            Err(err) => {
+                self.title_error = Some(err);
+                self.focus_title(window, cx);
+                cx.notify();
+                return;
+            }
+        }
+
+        self.refresh_due_preview(cx);
+        if let Err(err) = &self.due_preview {
+            self.form_error = Some(format!("Due date: {err}"));
+            self.active_popover = Some(CreatePopover::Due);
+            cx.notify();
+            return;
+        }
+
+        let mut fields = BTreeMap::new();
+        let mut first_field_err = None;
+        for idx in 0..self.required_fields.len() {
+            let parsed = self.required_fields[idx].parse_value(cx);
+            match parsed {
+                Ok(val) => {
+                    let name = self.required_fields[idx].def().name.clone();
+                    self.required_fields[idx].set_error(None);
+                    fields.insert(name, val);
+                }
+                Err(err) => {
+                    let name = self.required_fields[idx].def().name.clone();
+                    self.required_fields[idx].set_error(Some(err.clone()));
+                    if first_field_err.is_none() {
+                        first_field_err = Some(format!("{name}: {err}"));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_field_err {
+            self.form_error = Some(err);
+            cx.notify();
+            return;
+        }
+
+        let raw_due = self.due_input.read(cx).value().to_string();
+        let due = (!self.no_due && !raw_due.trim().is_empty()).then(|| raw_due.trim().to_string());
+        let body = self.body_textarea.read(cx).value().to_string();
+
+        let draft = CreateDraft {
+            title: raw_title,
+            body,
+            literal: self.literal,
+            state: Some(self.state.clone()),
+            due,
+            no_due: self.no_due,
+            priority: Some(self.priority),
+            tags: self.selected_tags.iter().cloned().collect(),
+            fields,
+        };
+
+        self.is_submitting = true;
+        cx.notify();
+        (self.on_submit)(project.id, draft, self.create_more, window, cx);
+    }
+
+    pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_modal(window, cx);
+    }
+
+    fn close_modal(&self, window: &mut Window, cx: &mut App) {
+        if let Some(close) = self.close.borrow().clone() {
+            close(window, cx);
+        }
+    }
+
+    fn render_project_pill(&self, palette: &CadetPalette, cx: &Context<Self>) -> AnyElement {
+        let proj = self.selected_project();
+        let open = self.active_popover == Some(CreatePopover::Project);
+        let weak = cx.weak_entity();
+        h_flex()
+            .id("create-project-pill")
+            .h(px(26.))
+            .px(px(8.))
+            .gap(px(6.))
+            .items_center()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(if open { palette.accent } else { palette.border })
+            .bg(if open {
+                palette.surface_selected
+            } else {
+                palette.surface
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(palette.surface_hover))
+            .on_click(move |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.toggle_popover(CreatePopover::Project, window, cx);
+                });
+            })
+            .child(project_monogram(
+                &proj.id,
+                &proj.prefix,
+                palette.is_dark,
+                14.,
+            ))
+            .child(
+                div()
+                    .max_w(px(180.))
+                    .truncate()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.text_primary)
+                    .child(proj.name.clone()),
+            )
+            .child(svg_icon("icons/chevron-down.svg", 11., palette.text_muted))
+            .into_any_element()
+    }
+
+    fn render_shorthand_preview(&self, palette: &CadetPalette) -> Option<AnyElement> {
+        if self.literal {
+            return None;
+        }
+        match &self.shorthand_preview {
+            Ok((_, desc, tags)) if !tags.is_empty() || !desc.is_empty() => Some(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .items_center()
+                    .children(tags.iter().map(|tag| {
+                        div()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(palette.accent.alpha(0.35))
+                            .bg(palette.accent_muted)
+                            .text_size(px(11.))
+                            .text_color(palette.text_primary)
+                            .child(format!("#{tag}"))
+                    }))
+                    .when(!desc.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .max_w(px(360.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(palette.text_muted)
+                                .child(format!("Description: {desc}")),
+                        )
+                    })
+                    .into_any_element(),
+            ),
+            Err(err) if self.title_error.is_none() => Some(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette.warning)
+                    .child(err.clone())
+                    .into_any_element(),
+            ),
+            _ => None,
+        }
+    }
+
+    fn render_property_bar(&self, palette: &CadetPalette, cx: &Context<Self>) -> AnyElement {
+        let cfg = self.selected_project().config.as_ref();
+        let state_cat = state_status_category(&self.state, false, cfg);
+        let weak_state = cx.weak_entity();
+        let weak_prio = cx.weak_entity();
+        let weak_due = cx.weak_entity();
+        let weak_tags = cx.weak_entity();
+
+        let (due_label, due_color) = if self.no_due {
+            ("No due".to_string(), palette.text_muted)
+        } else {
+            match &self.due_preview {
+                Ok(Some((date, is_default))) => {
+                    let pretty = format_due_label(date, self.today);
+                    let text = if *is_default {
+                        format!("{pretty} (default)")
+                    } else {
+                        pretty
+                    };
+                    (text, palette.text_primary)
+                }
+                Ok(None) => ("Due".to_string(), palette.text_muted),
+                Err(_) => ("Invalid due".to_string(), palette.danger),
+            }
+        };
+
+        let tag_label = if self.selected_tags.is_empty() {
+            "Tags".to_string()
+        } else {
+            format!("Tags ({})", self.selected_tags.len())
+        };
+
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap(px(6.))
+            .items_center()
+            .child(pill_button(
+                "create-state-pill",
+                self.active_popover == Some(CreatePopover::State),
+                palette,
+                status_glyph(state_cat, palette, 12.),
+                self.state.clone(),
+                palette.text_primary,
+                move |window, cx| {
+                    let _ = weak_state.update(cx, |this, cx| {
+                        this.toggle_popover(CreatePopover::State, window, cx);
+                    });
+                },
+            ))
+            .child(pill_button(
+                "create-priority-pill",
+                self.active_popover == Some(CreatePopover::Priority),
+                palette,
+                priority_icon(self.priority, palette, 12.),
+                priority_label(self.priority).to_string(),
+                palette.text_primary,
+                move |window, cx| {
+                    let _ = weak_prio.update(cx, |this, cx| {
+                        this.toggle_popover(CreatePopover::Priority, window, cx);
+                    });
+                },
+            ))
+            .child(pill_button(
+                "create-due-pill",
+                self.active_popover == Some(CreatePopover::Due),
+                palette,
+                svg_icon("icons/calendar.svg", 12., due_color).into_any_element(),
+                due_label,
+                due_color,
+                move |window, cx| {
+                    let _ = weak_due.update(cx, |this, cx| {
+                        this.toggle_popover(CreatePopover::Due, window, cx);
+                    });
+                },
+            ))
+            .child(pill_button(
+                "create-tags-pill",
+                self.active_popover == Some(CreatePopover::Tags),
+                palette,
+                svg_icon("icons/tag.svg", 12., palette.text_secondary).into_any_element(),
+                tag_label,
+                if self.selected_tags.is_empty() {
+                    palette.text_secondary
+                } else {
+                    palette.text_primary
+                },
+                move |window, cx| {
+                    let _ = weak_tags.update(cx, |this, cx| {
+                        this.toggle_popover(CreatePopover::Tags, window, cx);
+                    });
+                },
+            ))
+            .into_any_element()
+    }
+
+    fn render_active_popover(
+        &self,
+        palette: &CadetPalette,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let popover = self.active_popover?;
+        let inner: AnyElement = match popover {
+            CreatePopover::Project => v_flex()
+                .gap(px(2.))
+                .children(self.projects.iter().enumerate().map(|(idx, proj)| {
+                    let is_selected = idx == self.selected_project_idx;
+                    let weak = cx.weak_entity();
+                    h_flex()
+                        .id(format!("create-project-opt-{}", proj.id))
+                        .h(px(30.))
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .items_center()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .bg(if is_selected {
+                            palette.surface_selected
+                        } else {
+                            palette.surface
+                        })
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .on_click(move |_, window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.select_project(idx, window, cx);
+                            });
+                        })
+                        .child(project_monogram(
+                            &proj.id,
+                            &proj.prefix,
+                            palette.is_dark,
+                            14.,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(palette.text_primary)
+                                .child(proj.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family(palette.mono_font)
+                                .text_size(px(11.))
+                                .text_color(palette.text_muted)
+                                .child(proj.prefix.clone()),
+                        )
+                }))
+                .into_any_element(),
+            CreatePopover::State => {
+                let cfg = self.selected_project().config.as_ref();
+                let states: Vec<String> = cfg
+                    .map(|c| c.workflow.states.clone())
+                    .unwrap_or_else(|| vec![self.state.clone()]);
+                v_flex()
+                    .gap(px(2.))
+                    .children(states.into_iter().map(|st| {
+                        let is_selected = st == self.state;
+                        let cat = state_status_category(&st, false, cfg);
+                        let st_click = st.clone();
+                        let weak = cx.weak_entity();
+                        h_flex()
+                            .id(format!("create-state-opt-{st}"))
+                            .h(px(28.))
+                            .px(px(8.))
+                            .gap(px(8.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                palette.surface_selected
+                            } else {
+                                palette.surface
+                            })
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.state = st_click.clone();
+                                    this.active_popover = None;
+                                    cx.notify();
+                                });
+                            })
+                            .child(status_glyph(cat, palette, 13.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_primary)
+                                    .child(st),
+                            )
+                    }))
+                    .into_any_element()
+            }
+            CreatePopover::Priority => {
+                const PRIOS: [Priority; 3] = [Priority::High, Priority::Normal, Priority::Low];
+                v_flex()
+                    .gap(px(2.))
+                    .children(PRIOS.iter().map(|&prio| {
+                        let is_selected = prio == self.priority;
+                        let label = priority_label(prio);
+                        let weak = cx.weak_entity();
+                        h_flex()
+                            .id(format!("create-priority-opt-{label}"))
+                            .h(px(28.))
+                            .px(px(8.))
+                            .gap(px(8.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                palette.surface_selected
+                            } else {
+                                palette.surface
+                            })
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.priority = prio;
+                                    this.active_popover = None;
+                                    cx.notify();
+                                });
+                            })
+                            .child(priority_icon(prio, palette, 13.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_primary)
+                                    .child(label),
+                            )
+                    }))
+                    .into_any_element()
+            }
+            CreatePopover::Due => {
+                let weak_no_due = cx.weak_entity();
+                let weak_clear = cx.weak_entity();
+                v_flex()
+                    .gap(px(8.))
+                    .child(Input::new(&self.due_input).cleanable(true))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .items_center()
+                            .children(["today", "tomorrow", "+7d"].iter().map(|&spec| {
+                                let weak_preset = cx.weak_entity();
+                                div()
+                                    .id(format!("create-due-preset-{spec}"))
+                                    .px(px(7.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.surface_elevated)
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_secondary)
+                                    .hover(|s| s.bg(palette.surface_hover))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = weak_preset.update(cx, |this, cx| {
+                                            this.no_due = false;
+                                            this.due_input.update(cx, |s, cx| {
+                                                s.set_value(spec, window, cx);
+                                            });
+                                            this.refresh_due_preview(cx);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(spec)
+                            }))
+                            .child(
+                                div()
+                                    .id("create-due-clear-btn")
+                                    .px(px(7.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.surface_elevated)
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_muted)
+                                    .hover(|s| s.bg(palette.surface_hover))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = weak_clear.update(cx, |this, cx| {
+                                            this.use_default_due(window, cx);
+                                        });
+                                    })
+                                    .child("Use default"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(
+                                        Switch::new("create-no-due-switch")
+                                            .checked(self.no_due)
+                                            .on_change(move |checked, _, cx| {
+                                                let val = *checked;
+                                                let _ = weak_no_due.update(cx, |this, cx| {
+                                                    this.set_no_due(val, cx);
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(palette.text_secondary)
+                                            .child("No due (skip default)"),
+                                    ),
+                            )
+                            .child(match &self.due_preview {
+                                Ok(Some((resolved, is_default))) => div()
+                                    .font_family(palette.mono_font)
+                                    .text_size(px(11.))
+                                    .text_color(palette.success)
+                                    .child(if *is_default {
+                                        format!("→ {resolved} (default)")
+                                    } else {
+                                        format!("→ {resolved}")
+                                    })
+                                    .into_any_element(),
+                                Ok(None) => div()
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_muted)
+                                    .child("No due date")
+                                    .into_any_element(),
+                                Err(err) => div()
+                                    .text_size(px(11.))
+                                    .text_color(palette.danger)
+                                    .child(err.clone())
+                                    .into_any_element(),
+                            }),
+                    )
+                    .into_any_element()
+            }
+            CreatePopover::Tags => {
+                let mut all_tags: BTreeSet<String> = self
+                    .selected_project()
+                    .existing_tags
+                    .iter()
+                    .cloned()
+                    .collect();
+                for tag in &self.selected_tags {
+                    all_tags.insert(tag.clone());
+                }
+                v_flex()
+                    .gap(px(6.))
+                    .child(Input::new(&self.tag_input).cleanable(true))
+                    .when_some(self.tag_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette.danger)
+                                .child(err),
+                        )
+                    })
+                    .when(!all_tags.is_empty(), |el| {
+                        el.child(h_flex().flex_wrap().gap(px(4.)).children(
+                            all_tags.into_iter().map(|tag| {
+                                let checked = self.selected_tags.contains(&tag);
+                                let tag_click = tag.clone();
+                                let weak = cx.weak_entity();
+                                h_flex()
+                                    .id(format!("create-tag-opt-{tag}"))
+                                    .h(px(24.))
+                                    .px(px(7.))
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(if checked {
+                                        palette.accent
+                                    } else {
+                                        palette.border
+                                    })
+                                    .bg(if checked {
+                                        palette.accent_muted
+                                    } else {
+                                        palette.surface_elevated
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.surface_hover))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.toggle_tag(&tag_click, cx);
+                                        });
+                                    })
+                                    .when(checked, |el| {
+                                        el.child(
+                                            Icon::new(IconName::Check)
+                                                .size(px(10.))
+                                                .text_color(palette.accent),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(palette.text_primary)
+                                            .child(format!("#{tag}")),
+                                    )
+                            }),
+                        ))
+                    })
+                    .into_any_element()
+            }
+        };
+
+        Some(
+            div()
+                .w_full()
+                .p(px(8.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .child(inner)
+                .into_any_element(),
+        )
+    }
+
+    fn render_required_fields(
+        &self,
+        palette: &CadetPalette,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.required_fields.is_empty() {
+            return None;
+        }
+        Some(
+            v_flex()
+                .w_full()
+                .p(px(10.))
+                .gap(px(10.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(palette.border_subtle)
+                .bg(palette.surface)
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text_muted)
+                        .child("Required Custom Fields"),
+                )
+                .children(
+                    self.required_fields
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, field)| render_required_field(idx, field, palette, cx)),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+fn pill_button(
+    id: &'static str,
+    active: bool,
+    palette: &CadetPalette,
+    icon: AnyElement,
+    label: String,
+    text_color: gpui::Hsla,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    h_flex()
+        .id(id)
+        .h(px(26.))
+        .px(px(8.))
+        .gap(px(5.))
+        .items_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(if active {
+            palette.accent
+        } else {
+            palette.border
+        })
+        .bg(if active {
+            palette.surface_selected
+        } else {
+            palette.surface
+        })
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.surface_hover))
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(icon)
+        .child(div().text_size(px(12.)).text_color(text_color).child(label))
+        .into_any_element()
+}
+
+fn render_required_field(
+    idx: usize,
+    field: &RequiredFieldEditor,
+    palette: &CadetPalette,
+    cx: &Context<QuickCreateView>,
+) -> AnyElement {
+    let def = field.def();
+    let name = def.name.clone();
+    let type_label = match &def.ty {
+        FieldType::Str => "str",
+        FieldType::Text => "text",
+        FieldType::Int => "int",
+        FieldType::Float => "float",
+        FieldType::Date => "date",
+        FieldType::DateTime => "datetime",
+        FieldType::Bool => "bool",
+        FieldType::Enum(_) => "enum",
+        FieldType::ListStr => "list",
+    };
+
+    let control: AnyElement = match field {
+        RequiredFieldEditor::Input { input, .. } | RequiredFieldEditor::List { input, .. } => {
+            Input::new(input).into_any_element()
+        }
+        RequiredFieldEditor::Text { textarea, .. } => {
+            Textarea::new(textarea).h(px(64.)).into_any_element()
+        }
+        RequiredFieldEditor::Bool { value, .. } => {
+            let name_true = name.clone();
+            let name_false = name.clone();
+            let weak_true = cx.weak_entity();
+            let weak_false = cx.weak_entity();
+            h_flex()
+                .gap(px(6.))
+                .child(bool_choice_pill(
+                    format!("create-req-bool-{name}-true"),
+                    "True",
+                    *value == Some(true),
+                    palette,
+                    move |cx| {
+                        let _ = weak_true.update(cx, |this, cx| {
+                            this.set_required_bool(&name_true, true, cx);
+                        });
+                    },
+                ))
+                .child(bool_choice_pill(
+                    format!("create-req-bool-{name}-false"),
+                    "False",
+                    *value == Some(false),
+                    palette,
+                    move |cx| {
+                        let _ = weak_false.update(cx, |this, cx| {
+                            this.set_required_bool(&name_false, false, cx);
+                        });
+                    },
+                ))
+                .into_any_element()
+        }
+        RequiredFieldEditor::Enum {
+            options,
+            value,
+            expanded,
+            ..
+        } => {
+            let weak_toggle = cx.weak_entity();
+            v_flex()
+                .gap(px(4.))
+                .child(
+                    h_flex()
+                        .id(format!("create-req-enum-{name}"))
+                        .h(px(28.))
+                        .w_full()
+                        .px(px(8.))
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface_elevated)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_toggle.update(cx, |this, cx| {
+                                if let Some(RequiredFieldEditor::Enum { expanded, .. }) =
+                                    this.required_fields.get_mut(idx)
+                                {
+                                    *expanded = !*expanded;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(if value.is_some() {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_muted
+                                })
+                                .child(value.clone().unwrap_or_else(|| "Choose…".into())),
+                        )
+                        .child(svg_icon("icons/chevron-down.svg", 12., palette.text_muted)),
+                )
+                .when(*expanded, |el| {
+                    el.child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap(px(4.))
+                            .children(options.iter().map(|opt| {
+                                let selected = value.as_ref() == Some(opt);
+                                let name_opt = name.clone();
+                                let opt_val = opt.clone();
+                                let weak_opt = cx.weak_entity();
+                                div()
+                                    .id(format!("create-req-enum-{name}-opt-{opt}"))
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(if selected {
+                                        palette.accent
+                                    } else {
+                                        palette.border
+                                    })
+                                    .bg(if selected {
+                                        palette.accent_muted
+                                    } else {
+                                        palette.surface_elevated
+                                    })
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_primary)
+                                    .hover(|s| s.bg(palette.surface_hover))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak_opt.update(cx, |this, cx| {
+                                            this.set_required_enum(&name_opt, &opt_val, cx);
+                                        });
+                                    })
+                                    .child(opt.clone())
+                            })),
+                    )
+                })
+                .into_any_element()
+        }
+    };
+
+    v_flex()
+        .w_full()
+        .gap(px(4.))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .gap(px(4.))
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.text_secondary)
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette.danger)
+                                .child("*"),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(palette.mono_font)
+                        .text_size(px(10.))
+                        .text_color(palette.text_muted)
+                        .child(type_label),
+                ),
+        )
+        .child(control)
+        .when_some(field.error(), |el, err| {
+            el.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette.danger)
+                    .child(err.to_string()),
+            )
+        })
+        .into_any_element()
+}
+
+fn bool_choice_pill(
+    id: String,
+    label: &'static str,
+    selected: bool,
+    palette: &CadetPalette,
+    on_click: impl Fn(&mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .h(px(26.))
+        .px(px(10.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(if selected {
+            palette.accent
+        } else {
+            palette.border
+        })
+        .bg(if selected {
+            palette.accent_muted
+        } else {
+            palette.surface_elevated
+        })
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .font_weight(if selected {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if selected {
+            palette.text_primary
+        } else {
+            palette.text_secondary
+        })
+        .hover(|s| s.bg(palette.surface_hover))
+        .on_click(move |_, _, cx| on_click(cx))
+        .child(label)
+        .into_any_element()
+}
+
+impl Render for QuickCreateView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let weak_keys = cx.weak_entity();
+        let weak_literal = cx.weak_entity();
+        let weak_more = cx.weak_entity();
+        let weak_cancel = cx.weak_entity();
+        let weak_submit = cx.weak_entity();
+        let shorthand_preview = self.render_shorthand_preview(&palette);
+        let active_popover = self.render_active_popover(&palette, cx);
+        let required_fields = self.render_required_fields(&palette, cx);
+
+        v_flex()
+            .id("quick-create-modal")
+            .w_full()
+            .p(px(14.))
+            .gap(px(12.))
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    let _ = weak_keys.update(cx, |this, cx| {
+                        if this.active_popover.is_some() {
+                            this.active_popover = None;
+                            cx.notify();
+                        } else {
+                            this.cancel(window, cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "enter"
+                    && (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
+                {
+                    let _ = weak_keys.update(cx, |this, cx| {
+                        this.submit(window, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            })
+            .child(
+                v_flex()
+                    .id("quick-create-scroll")
+                    .w_full()
+                    .max_h(px(460.))
+                    .overflow_y_scroll()
+                    .gap(px(10.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(self.render_project_pill(&palette, cx))
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(palette.text_muted)
+                                            .child("Literal title"),
+                                    )
+                                    .child(
+                                        Switch::new("create-literal-toggle")
+                                            .checked(self.literal)
+                                            .on_change(move |checked, _, cx| {
+                                                let val = *checked;
+                                                let _ = weak_literal.update(cx, |this, cx| {
+                                                    this.set_literal(val, cx);
+                                                });
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(4.))
+                            .child(Input::new(&self.title_input).cleanable(true))
+                            .when_some(self.title_error.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(palette.danger)
+                                        .child(err),
+                                )
+                            })
+                            .when_some(shorthand_preview, |el, preview| el.child(preview)),
+                    )
+                    .child(Textarea::new(&self.body_textarea).h(px(88.)))
+                    .child(self.render_property_bar(&palette, cx))
+                    .when_some(active_popover, |el, pop| el.child(pop))
+                    .when_some(required_fields, |el, fields| el.child(fields))
+                    .when_some(self.status_notice.clone(), |el, msg| {
+                        el.child(
+                            h_flex()
+                                .px(px(8.))
+                                .py(px(6.))
+                                .gap(px(6.))
+                                .items_center()
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(palette.success.alpha(0.4))
+                                .bg(palette.success.alpha(0.12))
+                                .child(svg_icon("icons/circle-check.svg", 13., palette.success))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(palette.text_primary)
+                                        .child(msg),
+                                ),
+                        )
+                    })
+                    .when_some(self.form_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(palette.danger.alpha(0.4))
+                                .bg(palette.danger.alpha(0.12))
+                                .text_size(px(12.))
+                                .text_color(palette.danger)
+                                .child(err),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(palette.border_subtle)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap(px(7.))
+                            .items_center()
+                            .child(
+                                Switch::new("create-more-switch")
+                                    .checked(self.create_more)
+                                    .on_change(move |checked, _, cx| {
+                                        let val = *checked;
+                                        let _ = weak_more.update(cx, |this, cx| {
+                                            this.set_create_more(val, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_secondary)
+                                    .child("Create more"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("create-cancel-btn")
+                                    .h(px(30.))
+                                    .px(px(10.))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .bg(palette.surface)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_secondary)
+                                    .hover(|s| s.bg(palette.surface_hover))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = weak_cancel.update(cx, |this, cx| {
+                                            this.cancel(window, cx);
+                                        });
+                                    })
+                                    .child("Cancel")
+                                    .child(kbd_hint("Esc", &palette)),
+                            )
+                            .child(
+                                div()
+                                    .id("create-submit-btn")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .rounded(px(5.))
+                                    .bg(if self.is_submitting {
+                                        palette.surface_selected
+                                    } else {
+                                        palette.accent
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        if self.is_submitting {
+                                            s
+                                        } else {
+                                            s.bg(palette.accent_hover)
+                                        }
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        let _ = weak_submit.update(cx, |this, cx| {
+                                            this.submit(window, cx);
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if self.is_submitting {
+                                                palette.text_muted
+                                            } else {
+                                                palette.accent_foreground
+                                            })
+                                            .child(if self.is_submitting {
+                                                "Creating…"
+                                            } else {
+                                                "Create Task"
+                                            }),
+                                    )
+                                    .child(kbd_hint("⌘↵", &palette)),
+                            ),
+                    ),
+            )
+    }
+}

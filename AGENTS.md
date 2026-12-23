@@ -1,8 +1,9 @@
 # Cadet
 
-Tasks that live in your files. Cadet is a Rust workspace containing the `cadet` CLI and its
-core, backend, storage, and app crates. The Markdown backend reads and writes hand-editable
-task files; the local-database backend stores tasks only Cadet writes.
+Tasks that live in your files. Cadet is a Rust workspace containing the `cadet` CLI, the
+`cadet-desktop` GPUI app, and its core, backend, storage, and app crates. The Markdown
+backend reads and writes hand-editable task files; the local-database backend stores tasks
+only Cadet writes.
 
 ## Commands
 
@@ -11,7 +12,9 @@ task files; the local-database backend stores tasks only Cadet writes.
 | `just setup` | Prepare dependencies and hooks, then run doctor. |
 | `just doctor` | Verify required tools and Git hooks. |
 | `just run <args>` | Run the `cadet` CLI without installing it. |
-| `just check` | Run the CI test, clippy, and formatting checks. |
+| `just run-app` | Run the `cadet-desktop` GPUI app without installing it. |
+| `just check` | Run the full workspace test, clippy, and formatting checks (macOS / GUI). |
+| `just check-cli` | Run CLI/core checks excluding `cadet-desktop` (Linux CI). |
 
 `just check` is the gate: tests, clippy with `-D warnings`, and `cargo fmt --check`. Run
 it before calling any change done. `just test`, `just lint`, and `just format` run the parts.
@@ -20,7 +23,8 @@ it before calling any change done. `just test`, `just lint`, and `just format` r
 ## Gotchas
 
 - Cadet resolves its registry home in order: `$CADET_HOME`, `$XDG_CONFIG_HOME/cadet`, then `~/.config/cadet`.
-- Every task command, `cadet ls` included, reconciles first and can write to a project's files. Set `CADET_HOME` to a scratch directory before `just run`, or the dev build works on the real registry.
+- Every task command, `cadet ls` and launching `cadet-desktop` included, reconciles first and can write to a project's files. Set `CADET_HOME` to a scratch directory before `just run` or `just run-app`, or the dev build works on the real registry.
+- `crates/desktop` registers `gpui_kit_assets::AllAssets` (not `Assets`) so all Lucide SVG icons resolve, binds `?` as `"shift+/"` (because `gpui-shortcutkit` unshifts `?` on US keyboards) and Delete as `"shift+cmd+backspace"` (leaving `cmd+backspace` free for text inputs), and uses `ProjectWatcher::new_polling` in automated tests while production uses `notify::recommended_watcher`.
 
 ## Comments
 
