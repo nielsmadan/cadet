@@ -240,7 +240,7 @@ path to `<cadet home>/projects/<id>.db`.
   the directory in the configured path once and takes both from there. A link in the path that moves
   while the command runs changes neither. If the `.db` name is itself a link, the database is the
   file it leads to, and the `.toml` is still the one next to the link. The directory is opened
-  first and the link is read through it, so both come from the same directory.
+  first, and links are followed one step at a time from there, so both come from the same directory.
 - A command that waited for the project lock stops if either of them is now somewhere else. If the
   database file has become a link by the time it is opened, it is refused and nothing is written.
 - The command also remembers which directories these are. The `.toml` is read through the open

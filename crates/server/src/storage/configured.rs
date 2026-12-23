@@ -547,6 +547,12 @@ mod tests {
 
     #[test]
     fn a_request_never_pairs_a_database_with_the_config_of_another_selection() {
+        for target in ["direct", "sub/tasks.db", "chain.db", "../home/sub/tasks.db"] {
+            check_selection(target);
+        }
+    }
+
+    fn check_selection(target: &str) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let [home, other, aside] = ["home", "other", "aside"].map(|name| root.join(name));
@@ -574,7 +580,13 @@ mod tests {
                  states = [\"{initial}\", \"done\"]\ninitial = \"{initial}\"\n"
             );
             std::fs::write(folder.join("work.toml"), config).unwrap();
-            std::os::unix::fs::symlink(data.join("tasks.db"), folder.join("work.db")).unwrap();
+            let link = |to: &Path, name| std::os::unix::fs::symlink(to, folder.join(name)).unwrap();
+            link(&Path::new("..").join(prefix), "sub");
+            link(Path::new("sub/tasks.db"), "chain.db");
+            match target {
+                "direct" => link(&data.join("tasks.db"), "work.db"),
+                _ => link(Path::new(target), "work.db"),
+            }
         }
         let request = |project: Option<cadet_registry::Project>| {
             let registry = load();
@@ -616,9 +628,12 @@ mod tests {
             restore();
             found
         });
-        assert!(only_while_resolving.config().unwrap().0.contains("ONE"));
+        assert!(
+            only_while_resolving.config().unwrap().0.contains("ONE"),
+            "{target}"
+        );
         let tasks = only_while_resolving.with_reconciled(None, |app| app.reconciled_tasks());
-        assert_eq!(tasks.unwrap()[0].uid, ours.0);
+        assert_eq!(tasks.unwrap()[0].uid, ours.0, "{target}");
 
         let swapped = std::cell::Cell::new(false);
         let once_resolved = select(&|path| {

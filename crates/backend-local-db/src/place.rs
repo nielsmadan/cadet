@@ -34,38 +34,6 @@ fn may_match(one: &Option<FolderId>, other: &Option<FolderId>) -> bool {
     one.is_none() || other.is_none() || one == other
 }
 
-fn follow(
-    opened: &Folder,
-    folder: &Path,
-    named: &Path,
-    resolve: impl Fn(&Path) -> PathBuf,
-) -> PathBuf {
-    let mut store = named.to_path_buf();
-    // As many links in a row as Linux follows.
-    for _ in 0..40 {
-        let Some(target) = store.file_name().and_then(|name| opened.read_link(name)) else {
-            break;
-        };
-        let target = folder.join(target);
-        let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
-            return resolve(&target);
-        };
-        let parent = resolve(parent);
-        store = parent.join(name);
-        if parent != folder {
-            return resolve(&store);
-        }
-    }
-    // The name as the filesystem spells it, which may differ in case.
-    let spelled = resolve(&store);
-    let same_name = spelled.parent() == store.parent()
-        && spelled
-            .file_name()
-            .zip(store.file_name())
-            .is_some_and(|(one, other)| one.eq_ignore_ascii_case(other));
-    if same_name { spelled } else { store }
-}
-
 impl Place {
     pub fn new(store: PathBuf, config: PathBuf) -> Self {
         Self {
@@ -81,21 +49,20 @@ impl Place {
     pub fn select(folder: &Path, name: &OsStr, resolve: impl Fn(&Path) -> PathBuf) -> Self {
         let named = folder.join(name);
         let opened = Folder::open(folder, None).ok();
-        let store = match &opened {
-            Some(opened) => follow(opened, folder, &named, resolve),
-            None => named.clone(),
-        };
-        let config_id = opened.as_ref().and_then(Folder::id);
-        let store_id = match store.parent() {
-            Some(parent) if parent != folder => FolderId::at(parent),
-            _ => config_id.clone(),
-        };
+        // A link that cannot be followed stays in the path, and is refused when it is opened.
+        let (store, store_id) = opened
+            .as_ref()
+            .and_then(|opened| opened.find(name).ok())
+            .unwrap_or_else(|| (named.clone(), None));
+        // The name as the filesystem spells it, which may differ in case.
+        let spelled = resolve(&store);
+        let same = spelled.as_os_str().eq_ignore_ascii_case(&store);
         Self {
-            store,
+            store: if same { spelled } else { store },
             config: named.with_extension("toml"),
             folders: Some(Folders {
                 store: store_id,
-                config: config_id,
+                config: opened.as_ref().and_then(Folder::id),
             }),
         }
     }
@@ -172,7 +139,15 @@ mod tests {
         symlink("../home/chain.db", home.join("back.db")).unwrap();
         symlink("../data/work.db", home.join("relative.db")).unwrap();
         symlink(data.join("work.db"), home.join("absolute.db")).unwrap();
+        std::fs::create_dir(home.join("inner")).unwrap();
+        symlink("inner/deep.db", home.join("inner.db")).unwrap();
+        symlink("../data", home.join("sub")).unwrap();
+        symlink("sub/work.db", home.join("sub.db")).unwrap();
+        symlink("./sub/../data/new/work.db", home.join("new.db")).unwrap();
         for (name, store) in [
+            ("inner.db", home.join("inner/deep.db")),
+            ("sub.db", data.join("work.db")),
+            ("new.db", data.join("new/work.db")),
             ("plain.db", home.join("plain.db")),
             ("chain.db", home.join("beside.db")),
             ("back.db", home.join("beside.db")),
@@ -182,6 +157,42 @@ mod tests {
             let place = Place::select(&home, name.as_ref(), resolve);
             assert_eq!(place.store, store, "{name}");
             assert_eq!(place.config, home.join(name).with_extension("toml"));
+        }
+    }
+
+    #[test]
+    fn links_are_followed_from_the_opened_folder_after_another_takes_its_path() {
+        for target in [
+            "../ONE/tasks.db",
+            "sub/tasks.db",
+            "chain.db",
+            "inner/tasks.db",
+            "../home/sub/tasks.db",
+            "ABSOLUTE/home/sub/tasks.db",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            for (folder, data) in [("home", "ONE"), ("other", "TWO")] {
+                let target = target.replace("ABSOLUTE", root.to_str().unwrap());
+                let folder = root.join(folder);
+                std::fs::create_dir(root.join(data)).unwrap();
+                std::fs::create_dir_all(folder.join("inner")).unwrap();
+                symlink(format!("../{data}"), folder.join("sub")).unwrap();
+                symlink("sub/tasks.db", folder.join("chain.db")).unwrap();
+                symlink(
+                    root.join(data).join("tasks.db"),
+                    folder.join("inner/tasks.db"),
+                )
+                .unwrap();
+                symlink(target.replace("ONE", data), folder.join("work.db")).unwrap();
+            }
+            let home = root.join("home");
+            let opened = Folder::open(&home, None).unwrap();
+            std::fs::rename(&home, root.join("aside")).unwrap();
+            std::fs::rename(root.join("other"), &home).unwrap();
+            let (store, id) = opened.find("work.db".as_ref()).unwrap();
+            assert_eq!(store, root.join("ONE/tasks.db"), "{target}");
+            assert_eq!(id, FolderId::at(&root.join("ONE")), "{target}");
         }
     }
 

@@ -14,6 +14,7 @@ mod unix {
     use std::io::{Read, Write};
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
     use std::time::SystemTime;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,22 +45,112 @@ mod unix {
         id: FolderId,
     }
 
+    // Opens a folder that can be entered, even one whose files cannot be listed.
+    fn folder_flags() -> OFlags {
+        #[cfg(target_vendor = "apple")]
+        let search = OFlags::from_bits_retain(0x4000_0000);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let search = OFlags::PATH;
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+        let search = OFlags::RDONLY;
+        search | OFlags::DIRECTORY | OFlags::CLOEXEC
+    }
+
+    // The name as the filesystem spells it, which may differ from `name` in case.
+    #[cfg(target_vendor = "apple")]
+    fn spelled(handle: &File, name: &OsStr) -> OsString {
+        let path = rustix::fs::getpath(handle).ok();
+        path.and_then(|path| {
+            let path = PathBuf::from(OsString::from_vec(path.into_bytes()));
+            path.file_name().map(OsStr::to_os_string)
+        })
+        .unwrap_or_else(|| name.to_os_string())
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    fn spelled(_: &File, name: &OsStr) -> OsString {
+        name.to_os_string()
+    }
+
     impl Folder {
-        pub fn open(path: &Path, expected: Option<&FolderId>) -> io::Result<Self> {
-            let handle = File::open(path)?;
+        fn new(path: PathBuf, handle: File) -> io::Result<Self> {
             let id = FolderId::of(&handle.metadata()?);
-            if expected.is_some_and(|expected| *expected != id) {
-                return Err(lost(path));
-            }
-            let path = path.to_path_buf();
             Ok(Self { path, handle, id })
+        }
+
+        pub fn open(path: &Path, expected: Option<&FolderId>) -> io::Result<Self> {
+            let handle = rustix::fs::open(path, folder_flags(), Mode::empty())?;
+            let folder = Self::new(path.to_path_buf(), handle.into())?;
+            match expected {
+                Some(expected) if *expected != folder.id => Err(lost(path)),
+                _ => Ok(folder),
+            }
+        }
+
+        fn again(&self) -> io::Result<Self> {
+            Self::new(self.path.clone(), self.handle.try_clone()?)
+        }
+
+        fn enter(&self, name: &OsStr) -> io::Result<Self> {
+            let flags = folder_flags() | OFlags::NOFOLLOW;
+            let handle = rustix::fs::openat(&self.handle, name, flags, Mode::empty())?.into();
+            let path = match name == ".." {
+                true => self.path.parent().unwrap_or(&self.path).to_path_buf(),
+                false => self.path.join(spelled(&handle, name)),
+            };
+            Self::new(path, handle)
+        }
+
+        // Where the file `name` leads, and the folder it is in unless that is missing. Each step
+        // starts from the folder opened before it, and a link back to this folder's path leads
+        // to this folder, so one that takes its path meanwhile is never used.
+        pub fn find(&self, name: &OsStr) -> io::Result<(PathBuf, Option<FolderId>)> {
+            let mut here = self.again()?;
+            let mut steps = vec![name.to_os_string()];
+            // As many links in a row as Linux follows.
+            let mut links = 40;
+            while let Some(step) = steps.pop() {
+                if step == "/" {
+                    here = Self::open(Path::new("/"), None)?;
+                } else if let Some(target) = here.read_link(&step) {
+                    if links == 0 {
+                        return Err(Errno::LOOP.into());
+                    }
+                    links -= 1;
+                    let parts = target.components().rev();
+                    steps.extend(
+                        parts
+                            .filter(|part| *part != Component::CurDir)
+                            .map(|part| part.as_os_str().to_os_string()),
+                    );
+                    continue;
+                } else if steps.is_empty() && step != ".." {
+                    return Ok((here.path.join(step), Some(here.id)));
+                } else {
+                    here = match here.enter(&step) {
+                        Ok(next) => next,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            let missing = here.path.join(step);
+                            return Ok((
+                                missing.join(steps.iter().rev().collect::<PathBuf>()),
+                                None,
+                            ));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                }
+                if here.path == self.path {
+                    here = self.again()?;
+                }
+            }
+            Ok((here.path, None))
         }
 
         pub fn id(&self) -> Option<FolderId> {
             Some(self.id.clone())
         }
 
-        pub fn read_link(&self, name: &OsStr) -> Option<PathBuf> {
+        fn read_link(&self, name: &OsStr) -> Option<PathBuf> {
             let target = rustix::fs::readlinkat(&self.handle, name, Vec::new()).ok()?;
             Some(OsString::from_vec(target.into_bytes()).into())
         }
@@ -137,8 +228,9 @@ impl Folder {
         None
     }
 
-    pub fn read_link(&self, name: &std::ffi::OsStr) -> Option<PathBuf> {
-        std::fs::read_link(self.0.join(name)).ok()
+    pub fn find(&self, name: &std::ffi::OsStr) -> io::Result<(PathBuf, Option<FolderId>)> {
+        let named = self.0.join(name);
+        Ok((named.canonicalize().unwrap_or(named), None))
     }
 
     pub fn check(&self) -> io::Result<()> {
