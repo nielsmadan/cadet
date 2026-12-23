@@ -639,6 +639,26 @@ impl GitNet {
             .collect())
     }
 
+    pub(crate) fn work_tree(&self) -> &Path {
+        &self.work_tree
+    }
+
+    pub fn can_undo(&self) -> bool {
+        if !self.repo_dir.join("HEAD").exists() {
+            return false;
+        }
+        let Ok(Some(head)) = self.head() else {
+            return false;
+        };
+        matches!(
+            self.last_operation(&head),
+            Ok(Some(Operation {
+                before: Some(_),
+                ..
+            }))
+        )
+    }
+
     /// Reverts the files the last operation wrote, and no others. Snapshots
     /// are not operations, so they are stepped over. Uncommitted edits to
     /// those files are committed first and stay reachable in the reflog.
@@ -1234,5 +1254,32 @@ mod tests {
             matches!(result, Err(GitError::Failed { .. })),
             "expected GitError::Failed, got {result:?}"
         );
+    }
+
+    #[test]
+    fn can_undo_reflects_undoable_operation_history() {
+        let uninit_repo = tempfile::tempdir().unwrap();
+        let uninit_tree = tempfile::tempdir().unwrap();
+        let uninit = GitNet::new(
+            uninit_repo.path().to_path_buf(),
+            uninit_tree.path().to_path_buf(),
+        );
+        assert!(!uninit.can_undo());
+        assert!(!uninit_repo.path().join("HEAD").exists());
+
+        let (_repo, tree, g) = setup();
+        assert!(!g.can_undo());
+
+        let f = tree.path().join("a.md");
+        std::fs::write(&f, "one\n").unwrap();
+        g.commit("first", &[f.display().to_string()]).unwrap();
+        assert!(!g.can_undo());
+
+        std::fs::write(&f, "two\n").unwrap();
+        g.commit("second", &[f.display().to_string()]).unwrap();
+        assert!(g.can_undo());
+
+        g.undo().unwrap();
+        assert!(!g.can_undo());
     }
 }

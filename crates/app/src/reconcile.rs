@@ -153,6 +153,8 @@ pub struct App {
     pub(crate) warnings: std::sync::Mutex<Vec<String>>,
     pub(crate) cache_complete: std::sync::atomic::AtomicBool,
     pub(crate) snapshot_error: std::sync::Mutex<Option<String>>,
+    pub(crate) cached_dependency_snapshot:
+        std::sync::Mutex<Option<(Snapshot, std::collections::BTreeMap<String, Task>)>>,
 }
 
 impl App {
@@ -170,14 +172,57 @@ impl App {
             warnings: std::sync::Mutex::new(Vec::new()),
             cache_complete: std::sync::atomic::AtomicBool::new(false),
             snapshot_error: std::sync::Mutex::new(None),
+            cached_dependency_snapshot: std::sync::Mutex::new(None),
         }
     }
 
+    pub(crate) fn clear_cached_dependency_snapshot(&self) {
+        *self
+            .cached_dependency_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn store_cached_dependency_snapshot(
+        &self,
+        snapshot: Snapshot,
+        tasks: std::collections::BTreeMap<String, Task>,
+    ) {
+        *self
+            .cached_dependency_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((snapshot, tasks));
+    }
+
+    pub(crate) fn take_cached_dependency_snapshot(
+        &self,
+    ) -> Option<(Snapshot, std::collections::BTreeMap<String, Task>)> {
+        self.cached_dependency_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     pub fn clear_index(&self) -> Result<(), AppError> {
+        self.clear_cached_dependency_snapshot();
         self.cache_complete
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.index.clear(&self.project)?;
         Ok(())
+    }
+
+    pub fn earliest_pending_since_ms(&self) -> Result<Option<i64>, AppError> {
+        Ok(self.index.earliest_pending_since_ms(&self.project)?)
+    }
+
+    pub fn indexed_paths(&self) -> Result<Vec<String>, AppError> {
+        Ok(self
+            .index
+            .view(&self.project)?
+            .entries
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect())
     }
 
     pub fn load_project(&self) -> Result<ProjectConfig, AppError> {
@@ -346,6 +391,7 @@ impl App {
         force_adopt: bool,
         immediate_deletion: bool,
     ) -> Result<ReconcileReport, AppError> {
+        self.clear_cached_dependency_snapshot();
         self.cache_complete
             .store(false, std::sync::atomic::Ordering::Relaxed);
         // A backend that has never handed out a cursor gets asked from
@@ -437,8 +483,26 @@ impl App {
                     cursor: snap_cursor.as_ref(),
                 },
             )?;
+            if snap.observed.iter().any(|o| o.unsafe_dependency_target)
+                || parsed.values().any(|task| !task.depends_on.is_empty())
+            {
+                self.store_cached_dependency_snapshot(snap, parsed);
+            }
             return Ok(ReconcileReport::default());
         }
+        let has_duplicate_uid = {
+            let mut seen = std::collections::BTreeSet::new();
+            snap.observed
+                .iter()
+                .filter_map(|o| o.uid.as_ref())
+                .any(|u| !seen.insert(u))
+        };
+        let needs_dep_snapshot = !snap.complete
+            || snap.observed.iter().any(|o| o.unsafe_dependency_target)
+            || !view.pending_deletions.is_empty()
+            || has_duplicate_uid
+            || parsed.values().any(|task| !task.depends_on.is_empty());
+        let raw_snapshot = needs_dep_snapshot.then(|| (snap.clone(), parsed.clone()));
         let clock = ScanClock {
             now_ms,
             grace_ms: GRACE_MS,
@@ -467,6 +531,7 @@ impl App {
             ..Default::default()
         };
         let mut adoption_held = false;
+        let mut wrote_files = false;
         if let Some(Outcome::ScanRejected { reason }) = outcomes
             .iter()
             .find(|o| matches!(o, Outcome::ScanRejected { .. }))
@@ -510,7 +575,11 @@ impl App {
                             }
                             true
                         }
-                        None => self.adopt(path, now_ms, &mut entries, &mut parsed, None)?,
+                        None => {
+                            let ok = self.adopt(path, now_ms, &mut entries, &mut parsed, None)?;
+                            wrote_files |= ok;
+                            ok
+                        }
                     };
                     if !adopted {
                         adoption_held = true;
@@ -583,6 +652,7 @@ impl App {
                     // this the copy carries no breadcrumb at all.
                     let adopted =
                         self.adopt(path, now_ms, &mut entries, &mut parsed, Some(source))?;
+                    wrote_files |= adopted;
                     if !adopted {
                         adoption_held = true;
                         report.held_adoptions += 1;
@@ -695,6 +765,13 @@ impl App {
                 cursor,
             },
         )?;
+        if !wrote_files
+            && report.renumbered == 0
+            && report.scan_rejected.is_none()
+            && let Some((snap, tasks)) = raw_snapshot
+        {
+            self.store_cached_dependency_snapshot(snap, tasks);
+        }
         Ok(report)
     }
 

@@ -1,7 +1,17 @@
 use crate::{App, AppError};
-use cadet_core::{ChangeSet, Dependency, DependencyGraph, ProjectConfig, Task, TaskKey, TaskUid};
+use cadet_core::{
+    BackendError, ChangeSet, Dependency, DependencyGraph, ProjectConfig, Snapshot, Task, TaskKey,
+    TaskUid,
+};
 use cadet_store_sqlite::TaskSummary;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskEligibility {
+    pub waits: Vec<Dependency>,
+    pub is_eligible: bool,
+    pub eligibility_unknown: bool,
+}
 
 pub(crate) struct DependencySnapshot {
     pub complete: bool,
@@ -101,6 +111,14 @@ impl App {
                 "expected a complete project snapshot".into(),
             ));
         };
+        self.dependency_snapshot_from(snapshot, tasks)
+    }
+
+    fn dependency_snapshot_from(
+        &self,
+        snapshot: Snapshot,
+        tasks: BTreeMap<String, Task>,
+    ) -> Result<DependencySnapshot, AppError> {
         let cached = self.index.list_tasks(&self.project, true, &[])?;
         let keys: BTreeMap<_, _> = cached.iter().map(|t| (t.uid.as_str(), &t.key)).collect();
         let tasks = tasks
@@ -131,6 +149,137 @@ impl App {
             unsafe_uids,
             unidentified,
         })
+    }
+
+    pub fn list_eligibility(
+        &self,
+        tasks: &[TaskSummary],
+    ) -> Result<BTreeMap<String, TaskEligibility>, AppError> {
+        let snapshot = match self.take_cached_dependency_snapshot() {
+            Some((snap, raw_tasks)) => Some(self.dependency_snapshot_from(snap, raw_tasks)?),
+            None if tasks.iter().all(|task| task.depends_on.is_empty()) => None,
+            None => Some(self.dependency_snapshot()?),
+        };
+        let Some(snapshot) = snapshot else {
+            let pending_deletions = self.index.view(&self.project)?.pending_deletions;
+            return Ok(tasks
+                .iter()
+                .map(|task| {
+                    let is_eligible = TaskUid::parse(&task.uid)
+                        .is_some_and(|uid| !pending_deletions.contains_key(&uid));
+                    (
+                        task.uid.clone(),
+                        TaskEligibility {
+                            waits: Vec::new(),
+                            is_eligible,
+                            eligibility_unknown: false,
+                        },
+                    )
+                })
+                .collect());
+        };
+        let cfg = self.backend.load_project()?;
+        let graph = snapshot.graph(&cfg.workflow.terminal);
+        let statuses = tasks
+            .iter()
+            .map(|task| {
+                let links = graph.links(&task.uid).unwrap_or(&task.depends_on);
+                let mut direct = graph.direct(links);
+                if !snapshot.complete {
+                    for dependency in &mut direct {
+                        dependency.reason = Some("incomplete_snapshot");
+                    }
+                }
+                let waits: Vec<Dependency> = direct
+                    .into_iter()
+                    .filter(|dependency| dependency.reason.is_some())
+                    .collect();
+                let is_eligible = snapshot.complete
+                    && graph.contains(&task.uid)
+                    && graph.invalid_reason(&task.uid).is_none()
+                    && waits.is_empty();
+                (
+                    task.uid.clone(),
+                    TaskEligibility {
+                        waits,
+                        is_eligible,
+                        eligibility_unknown: !snapshot.complete,
+                    },
+                )
+            })
+            .collect();
+        Ok(statuses)
+    }
+
+    pub fn load_detail_by_uid(
+        &self,
+        uid: &TaskUid,
+    ) -> Result<(Task, Vec<Dependency>, Option<String>), AppError> {
+        if let Some(git) = &self.git {
+            let ChangeSet::Snapshot {
+                snapshot, tasks, ..
+            } = self.backend.scan(None)?
+            else {
+                return Err(AppError::Dependency(
+                    "expected a complete project snapshot".into(),
+                ));
+            };
+            let matching_paths: Vec<&str> = snapshot
+                .observed
+                .iter()
+                .filter(|o| o.uid.as_ref() == Some(uid))
+                .map(|o| o.path.as_str())
+                .collect();
+            if matching_paths.is_empty() {
+                return Err(BackendError::NotFound.into());
+            }
+            let chosen_path = if matching_paths.len() > 1 {
+                let recorded = self
+                    .index
+                    .view(&self.project)?
+                    .entries
+                    .into_iter()
+                    .find(|entry| &entry.uid == uid)
+                    .map(|entry| entry.path);
+                matching_paths
+                    .iter()
+                    .copied()
+                    .find(|p| Some(*p) == recorded.as_deref())
+                    .unwrap_or(matching_paths[0])
+            } else {
+                matching_paths[0]
+            };
+            let task = tasks
+                .get(chosen_path)
+                .cloned()
+                .ok_or(BackendError::NotFound)?;
+            let file_path = Some(
+                git.work_tree()
+                    .join(chosen_path)
+                    .to_string_lossy()
+                    .to_string(),
+            );
+            let deps = if task.depends_on.is_empty() {
+                Vec::new()
+            } else {
+                let cfg = self.backend.load_project()?;
+                let dep_snapshot = self.dependency_snapshot_from(snapshot, tasks)?;
+                let mut direct = dep_snapshot
+                    .graph(&cfg.workflow.terminal)
+                    .direct(&task.depends_on);
+                if !dep_snapshot.complete {
+                    for dependency in &mut direct {
+                        dependency.reason = Some("incomplete_snapshot");
+                    }
+                }
+                direct
+            };
+            return Ok((task, deps, file_path));
+        }
+
+        let task = self.get_by_uid(uid)?.ok_or(BackendError::NotFound)?;
+        let deps = self.task_dependencies(&task)?;
+        Ok((task, deps, None))
     }
 
     fn list_dependencies_with(

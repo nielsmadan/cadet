@@ -1,10 +1,12 @@
 use super::{
-    AssignmentMode, Priority, Project, Registry, apply_assignment, check_title,
-    extract_description_tags, extract_tags, load_config_with_remote, parse_priority, parse_tag,
+    AssignmentMode, Priority, Project, Registry, apply_assignment, load_config_with_remote,
     priority_label, reject_duplicate_names, reject_flag_collisions,
 };
 use crate::prompt::{self, PromptInput};
-use cadet_app::{TaskChanges, TaskDraft};
+use cadet_app::{
+    TaskChanges, TaskDraft, check_title, extract_description_tags, extract_tags, parse_message,
+    parse_priority, parse_tag,
+};
 use cadet_backend_remote::RemoteBackend;
 use cadet_core::{FieldValue, ProjectConfig, resolve_due};
 use std::collections::BTreeMap;
@@ -205,25 +207,6 @@ fn resolve_seed(
         literal: options.literal,
         interactive: options.interactive,
     })
-}
-
-fn parse_message(
-    joined: &str,
-    literal: bool,
-) -> Result<(String, String, Vec<String>, Vec<String>), String> {
-    if literal {
-        return Ok((
-            joined.trim().to_string(),
-            String::new(),
-            Vec::new(),
-            Vec::new(),
-        ));
-    }
-    let (title, description) = joined.split_once(" | ").unwrap_or((joined, ""));
-    let (title, title_tags) = extract_tags(title)?;
-    let (description, description_tags) = extract_description_tags(description)?;
-    cadet_core::reject_newlines("description", &description).map_err(|e| e.to_string())?;
-    Ok((title, description, title_tags, description_tags))
 }
 
 fn collect<R: BufRead, W: Write>(

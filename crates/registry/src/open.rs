@@ -2,9 +2,27 @@ use crate::{BackendKind, Project, Registry};
 use cadet_app::{App, AppError, GitNet};
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::MarkdownBackend;
-use cadet_core::{Backend, BackendError};
+use cadet_core::{Backend, BackendError, ProjectConfig};
 use cadet_store_sqlite::SqliteIndex;
 use std::fs::File;
+use std::path::{Path, PathBuf};
+
+pub fn parse_project_config(src: &str, config_path: &Path) -> Result<ProjectConfig, BackendError> {
+    ProjectConfig::parse(src).map_err(|e| BackendError::malformed_project_config(config_path, e))
+}
+
+pub fn load_project_config(project: &Project) -> Result<(ProjectConfig, PathBuf), AppError> {
+    let config_path = project
+        .config_path()
+        .ok_or_else(|| BackendError::Unsupported {
+            capability: format!("reading local project config for `{}`", project.id),
+        })?;
+    let src = project
+        .read_config()
+        .map_err(|e| BackendError::Io(e.to_string()))?;
+    let cfg = parse_project_config(&src, &config_path)?;
+    Ok((cfg, config_path))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingStore {

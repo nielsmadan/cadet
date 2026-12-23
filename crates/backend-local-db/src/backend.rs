@@ -6,10 +6,13 @@ use cadet_core::{
     fieldcodec::{coerce_stored_field, encode_field},
     revision,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 pub struct LocalDbBackend {
     conn: Connection,
@@ -40,20 +43,20 @@ impl LocalDbBackend {
     pub fn open(db_path: &Path) -> Result<Self, BackendError> {
         let config_path = db_path.with_extension("toml");
         let conn = Connection::open(db_path).map_err(Self::io)?;
-        Self::from_connection(conn, config_path, None, false)
+        Self::from_connection(conn, config_path, None, false, true)
     }
 
     // `place` has its links resolved already, so a link found in it now would lead to another
     // database: SQLite refuses it before anything is created or written.
     pub fn open_at(place: &Place) -> Result<Self, BackendError> {
         let (conn, open) = Self::connect(place, true)?;
-        Self::from_connection(conn, place.config.clone(), Some(open), false)
+        Self::from_connection(conn, place.config.clone(), Some(open), false, true)
     }
 
     // As `open_at`, for a database that is meant to be new if it is missing or blank.
     pub fn initialize(place: &Place) -> Result<Self, BackendError> {
         let (conn, open) = Self::connect(place, true)?;
-        Self::from_connection(conn, place.config.clone(), Some(open), true)
+        Self::from_connection(conn, place.config.clone(), Some(open), true, true)
     }
 
     // As `open_at`, but a missing or blank database is refused and left as it is.
@@ -62,7 +65,7 @@ impl LocalDbBackend {
         if Self::is_blank(&conn)? {
             return Err(Self::stand_in());
         }
-        let backend = Self::from_connection(conn, place.config.clone(), Some(open), false)?;
+        let backend = Self::from_connection(conn, place.config.clone(), Some(open), false, true)?;
         match backend.store_id()? {
             Some(_) => Ok(backend),
             None => Err(Self::stand_in()),
@@ -100,7 +103,7 @@ impl LocalDbBackend {
     // SQLite keeps its journal by path, so nothing is written once that path leads elsewhere.
     fn begin(&self) -> Result<Transaction<'_>, BackendError> {
         self.check_place()?;
-        self.conn.unchecked_transaction().map_err(Self::io)
+        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate).map_err(Self::io)
     }
 
     fn commit(&self, tx: Transaction<'_>) -> Result<(), BackendError> {
@@ -125,7 +128,7 @@ impl LocalDbBackend {
 
     pub fn open_in_memory(config_path: PathBuf) -> Result<Self, BackendError> {
         let conn = Connection::open_in_memory().map_err(Self::io)?;
-        Self::from_connection(conn, config_path, None, true)
+        Self::from_connection(conn, config_path, None, true, false)
     }
 
     fn from_connection(
@@ -133,7 +136,15 @@ impl LocalDbBackend {
         config_path: PathBuf,
         place: Option<OpenPlace>,
         deliberate: bool,
+        file_backed: bool,
     ) -> Result<Self, BackendError> {
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(Self::io)?;
+        if file_backed {
+            let _: String = conn
+                .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
+                .map_err(Self::io)?;
+        }
         let blank = Self::is_blank(&conn)?;
         conn.execute_batch(schema::DDL).map_err(Self::io)?;
         conn.execute(
@@ -998,5 +1009,21 @@ mod tests {
         let titles: Vec<_> = tasks.into_values().map(|task| task.title).collect();
         assert_eq!(titles, ["half written"]);
         assert!(!home.join("t.db").exists());
+    }
+
+    #[test]
+    fn file_backed_backend_enables_wal_and_busy_timeout() {
+        let (dir, _) = backend();
+        let b = LocalDbBackend::open(&dir.path().join("t.db")).unwrap();
+        let mode: String = b
+            .conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap();
+        let timeout: i64 = b
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        assert_eq!(timeout, 5_000);
     }
 }

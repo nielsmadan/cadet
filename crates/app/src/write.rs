@@ -34,6 +34,18 @@ pub struct TaskChanges {
     pub fields: BTreeMap<String, Option<FieldValue>>,
 }
 
+impl TaskChanges {
+    fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.state.is_none()
+            && self.due.is_none()
+            && self.priority.is_none()
+            && self.tags.is_none()
+            && self.body.is_none()
+            && self.fields.is_empty()
+    }
+}
+
 pub(crate) fn validate_blocked_entry(
     cfg: &ProjectConfig,
     from: Option<&str>,
@@ -94,6 +106,7 @@ impl App {
     }
 
     fn refresh_cache(&self) -> Result<(), AppError> {
+        self.clear_cached_dependency_snapshot();
         self.cache_complete
             .store(false, std::sync::atomic::Ordering::Relaxed);
         if self.index.cursor(&self.project)?.is_some() {
@@ -303,6 +316,10 @@ impl App {
             .ok_or_else(|| AppError::NoSuchKey(key.to_string()))
     }
 
+    pub fn can_undo(&self) -> bool {
+        self.git.as_ref().is_some_and(crate::GitNet::can_undo)
+    }
+
     pub fn get_cached_by_key(&self, key: &TaskKey) -> Result<Task, AppError> {
         let summary = self
             .index
@@ -398,6 +415,63 @@ impl App {
         self.update_checked(key, changes, None)
     }
 
+    pub fn update_with_expected_revision(
+        &self,
+        uid: &TaskUid,
+        expected_revision: &Revision,
+        changes: TaskChanges,
+    ) -> Result<Task, AppError> {
+        let task = if self.git.is_some() {
+            let ChangeSet::Snapshot {
+                snapshot, tasks, ..
+            } = self.backend.scan(None)?
+            else {
+                return Err(AppError::Dependency(
+                    "expected a complete project snapshot".into(),
+                ));
+            };
+            let matching_paths: Vec<&str> = snapshot
+                .observed
+                .iter()
+                .filter(|o| o.uid.as_ref() == Some(uid))
+                .map(|o| o.path.as_str())
+                .collect();
+            if matching_paths.is_empty() {
+                return Err(BackendError::NotFound.into());
+            }
+            if matching_paths.len() > 1 {
+                return Err(BackendError::Malformed {
+                    path: matching_paths.join(", "),
+                    reason: format!(
+                        "task UID {} appears in multiple files; reconcile before editing",
+                        uid.as_str()
+                    ),
+                }
+                .into());
+            }
+            tasks
+                .get(matching_paths[0])
+                .cloned()
+                .ok_or(BackendError::NotFound)?
+        } else {
+            self.get_by_uid(uid)?.ok_or(BackendError::NotFound)?
+        };
+        if &revision(&task) != expected_revision {
+            return Err(BackendError::RevisionMismatch.into());
+        }
+        if changes.is_empty() {
+            return Ok(task);
+        }
+        let cfg = self.backend.load_project()?;
+        self.apply_changes_to_task(
+            &cfg,
+            task,
+            expected_revision.clone(),
+            WriteOperation::Edit,
+            changes,
+        )
+    }
+
     pub fn update_checked(
         &self,
         key: &TaskKey,
@@ -408,15 +482,7 @@ impl App {
         // must not rewrite the file, bump `updated`, or leave a git commit
         // behind. `TaskChanges::default()` (e.g. before any field is set by
         // a CLI flag) is exactly this case.
-        if expected.is_none()
-            && changes.title.is_none()
-            && changes.state.is_none()
-            && changes.due.is_none()
-            && changes.priority.is_none()
-            && changes.tags.is_none()
-            && changes.body.is_none()
-            && changes.fields.is_empty()
-        {
+        if expected.is_none() && changes.is_empty() {
             return self.get_by_key(key);
         }
 
@@ -429,8 +495,7 @@ impl App {
             Some((_, _, None)) => WriteOperation::Claim,
             Some((_, _, Some(_))) => WriteOperation::Release,
         };
-        let mut task = self.get_by_key(key)?;
-        let previous_state = task.state.clone();
+        let task = self.get_by_key(key)?;
         if let Some((uid, state, owner)) = expected {
             let actual_owner = task.fields.get("owner");
             let matches_owner = match owner {
@@ -444,6 +509,19 @@ impl App {
                 self.check_prerequisites(&task)?;
             }
         }
+        let expected_rev = revision(&task);
+        self.apply_changes_to_task(&cfg, task, expected_rev, operation, changes)
+    }
+
+    fn apply_changes_to_task(
+        &self,
+        cfg: &ProjectConfig,
+        mut task: Task,
+        expected: Revision,
+        operation: WriteOperation,
+        changes: TaskChanges,
+    ) -> Result<Task, AppError> {
+        let previous_state = task.state.clone();
         if let Some(state) = &changes.state {
             check_transition(&cfg.workflow, &task.state, state)?;
         }
@@ -469,7 +547,6 @@ impl App {
                 return Err(CoreError::UnknownField(name.clone()).into());
             }
         }
-        let expected = revision(&task);
         let state_changed = changes.state.is_some();
         let normalize_due_spelling = changes.due.is_some();
 
@@ -503,8 +580,8 @@ impl App {
         }
         task.updated = Self::now();
 
-        validate_task(&task, &cfg)?;
-        validate_blocked_entry(&cfg, Some(&previous_state), &task.state, &task.fields)?;
+        validate_task(&task, cfg)?;
+        validate_blocked_entry(cfg, Some(&previous_state), &task.state, &task.fields)?;
         self.record_before_write(&self.location(&task.uid));
         self.backend.put(
             task.clone(),
@@ -876,6 +953,7 @@ impl App {
             .into());
         };
         git.undo()?;
+        self.clear_cached_dependency_snapshot();
         Ok(())
     }
 }
@@ -904,5 +982,177 @@ type = "text"
         .unwrap();
         let fields = BTreeMap::from([("hold_reason".into(), FieldValue::Str(" \t ".into()))]);
         assert!(validate_blocked_entry(&cfg, Some("todo"), "blocked", &fields).is_err());
+    }
+}
+
+#[cfg(test)]
+mod desktop_helpers_tests {
+    use super::*;
+    use crate::GitNet;
+    use cadet_backend_markdown::MarkdownBackend;
+    use cadet_store_sqlite::SqliteIndex;
+
+    fn markdown_fixture() -> (tempfile::TempDir, std::path::PathBuf, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(
+            vault.join("project.toml"),
+            "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\n\
+             [tasks]\nmatch = \"frontmatter\"\n\n\
+             [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\n\
+             initial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+        let git = GitNet::new(dir.path().join("p.git"), vault.clone());
+        let app = App::new(
+            Box::new(MarkdownBackend::new(vault.clone())),
+            index,
+            Some(git),
+            "p".into(),
+        );
+        app.reconcile(1_000).unwrap();
+        (dir, vault, app)
+    }
+
+    #[test]
+    fn get_by_uid_survives_a_key_renumber() {
+        let (_dir, vault, app) = markdown_fixture();
+        let first = app.add("First").unwrap();
+        let second = app.add("Second").unwrap();
+
+        let second_path = app.edit_path(&second.key).unwrap();
+        let raw = std::fs::read_to_string(&second_path).unwrap();
+        let rewritten = raw.replace(&second.key.to_string(), &first.key.to_string());
+        std::fs::write(&second_path, rewritten).unwrap();
+
+        let report = app.reconcile(2_000).unwrap();
+        assert_eq!(report.pending_renumber, 1);
+        let report = app.reconcile(2_000 + crate::GRACE_MS + 1).unwrap();
+        assert_eq!(report.renumbered, 1);
+
+        let reloaded = app.get_by_uid(&second.uid).unwrap().unwrap();
+        assert_eq!(reloaded.uid, second.uid);
+        assert_ne!(reloaded.key, first.key);
+        assert_ne!(reloaded.key, second.key);
+        assert_eq!(reloaded.renumbered_from, Some(first.key));
+
+        let (detail, deps, path) = app.load_detail_by_uid(&second.uid).unwrap();
+        assert_eq!(detail.key, reloaded.key);
+        assert!(deps.is_empty());
+        assert!(
+            path.as_deref()
+                .is_some_and(|p| p.starts_with(vault.to_string_lossy().as_ref()))
+        );
+    }
+
+    #[test]
+    fn update_with_expected_revision_rejects_stale_and_updates_current() {
+        let (_dir, _vault, app) = markdown_fixture();
+        let task = app.add("Original").unwrap();
+        let stale_rev = revision(&task);
+
+        let updated = app
+            .update_with_expected_revision(
+                &task.uid,
+                &stale_rev,
+                TaskChanges {
+                    title: Some("Updated".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.title, "Updated");
+
+        let err = app
+            .update_with_expected_revision(
+                &task.uid,
+                &stale_rev,
+                TaskChanges {
+                    title: Some("Should fail".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::Backend(BackendError::RevisionMismatch)
+        ));
+        assert_eq!(app.get_by_uid(&task.uid).unwrap().unwrap().title, "Updated");
+    }
+
+    #[test]
+    fn load_detail_and_list_eligibility_track_prerequisites_and_reuse_snapshot() {
+        let (_dir, vault, app) = markdown_fixture();
+        let blocker = app.add("Blocker").unwrap();
+        let dependent = app.add("Dependent").unwrap();
+        let independent = app.add("Independent").unwrap();
+
+        app.change_dependency(&dependent.key, blocker.uid.as_str(), true)
+            .unwrap();
+        app.reconcile(2_000).unwrap();
+
+        let summaries = app.list(true).unwrap();
+        assert!(app.cached_dependency_snapshot.lock().unwrap().is_some());
+        let eligibility = app.list_eligibility(&summaries).unwrap();
+        assert!(app.cached_dependency_snapshot.lock().unwrap().is_none());
+
+        let dep_elig = &eligibility[dependent.uid.as_str()];
+        assert!(!dep_elig.is_eligible);
+        assert_eq!(dep_elig.waits[0].reason, Some("unfinished"));
+        assert!(eligibility[independent.uid.as_str()].is_eligible);
+
+        let (detail, deps, path) = app.load_detail_by_uid(&dependent.uid).unwrap();
+        assert_eq!(detail.uid, dependent.uid);
+        assert_eq!(deps.len(), 1);
+        assert_eq!(
+            path.as_deref(),
+            Some(vault.join("dependent.md").to_string_lossy().as_ref())
+        );
+
+        app.set_state(&blocker.key, "done").unwrap();
+        app.reconcile(3_000).unwrap();
+        let eligibility = app.list_eligibility(&app.list(true).unwrap()).unwrap();
+        assert!(eligibility[dependent.uid.as_str()].is_eligible);
+    }
+
+    #[test]
+    fn update_with_expected_revision_rejects_duplicate_uid_files_without_writing_copy() {
+        let (_dir, vault, app) = markdown_fixture();
+        let task = app.add("Zebra").unwrap();
+        app.reconcile(2_000).unwrap();
+
+        let original_path = vault.join("zebra.md");
+        let copy_path = vault.join("alpha-copy.md");
+        let original_raw = std::fs::read_to_string(&original_path).unwrap();
+        std::fs::write(&copy_path, &original_raw).unwrap();
+        app.reconcile(3_000).unwrap();
+
+        let (detail, _, detail_path) = app.load_detail_by_uid(&task.uid).unwrap();
+        assert_eq!(
+            detail_path.as_deref(),
+            Some(original_path.to_string_lossy().as_ref())
+        );
+
+        let err = app
+            .update_with_expected_revision(
+                &task.uid,
+                &revision(&detail),
+                TaskChanges {
+                    title: Some("Edited".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::Backend(BackendError::Malformed { .. })
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&original_path).unwrap(),
+            original_raw
+        );
+        assert_eq!(std::fs::read_to_string(&copy_path).unwrap(), original_raw);
     }
 }

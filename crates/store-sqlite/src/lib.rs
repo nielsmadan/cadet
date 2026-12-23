@@ -89,17 +89,24 @@ pub struct SqliteIndex {
     conn: Connection,
 }
 
+fn begin_immediate(conn: &Connection) -> Result<Transaction<'_>, rusqlite::Error> {
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+}
+
 impl SqliteIndex {
     pub fn open(path: &std::path::Path) -> Result<Self, IndexError> {
-        Self::from_connection(Connection::open(path)?)
+        Self::from_connection(Connection::open(path)?, true)
     }
 
     pub fn open_in_memory() -> Result<Self, IndexError> {
-        Self::from_connection(Connection::open_in_memory()?)
+        Self::from_connection(Connection::open_in_memory()?, false)
     }
 
-    fn from_connection(mut conn: Connection) -> Result<Self, IndexError> {
+    fn from_connection(mut conn: Connection, file_backed: bool) -> Result<Self, IndexError> {
         conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        if file_backed {
+            let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
+        }
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let had_dependency_table: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_dependencies')",
@@ -222,7 +229,7 @@ impl SqliteIndex {
     /// Replaces the project's entries wholesale — the index is disposable and
     /// always rebuilt from a complete snapshot.
     pub fn apply(&self, project: &str, entries: &[IndexEntry]) -> Result<(), IndexError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_immediate(&self.conn)?;
         tx.execute("DELETE FROM entries WHERE project = ?1", params![project])?;
         for e in entries {
             Self::upsert_entry_row(&tx, project, e)?;
@@ -238,7 +245,7 @@ impl SqliteIndex {
     /// ones from a delta batch too small to say anything about them (an
     /// empty batch would wipe the table outright).
     pub fn apply_upsert(&self, project: &str, entries: &[IndexEntry]) -> Result<(), IndexError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_immediate(&self.conn)?;
         for e in entries {
             Self::upsert_entry_row(&tx, project, e)?;
         }
@@ -417,13 +424,31 @@ impl SqliteIndex {
     /// (they are awaiting adoption), so only the scan's own live-path set can
     /// judge them. Pass `None` for `live_paths` when the scan was incomplete:
     /// absence is not evidence then, and reaping on it would wipe every
+    pub fn earliest_pending_since_ms(&self, project: &str) -> Result<Option<i64>, IndexError> {
+        let earliest = self.conn.query_row(
+            "SELECT MIN(since_ms) FROM (
+                SELECT since_ms FROM pending WHERE project = ?1
+                UNION ALL
+                SELECT since_ms FROM pending_deletions WHERE project = ?1
+                UNION ALL
+                SELECT since_ms FROM pending_renumbers WHERE project = ?1
+            )",
+            params![project],
+            |row| row.get(0),
+        )?;
+        Ok(earliest)
+    }
+
     /// adoption countdown in the project.
     pub fn reap_orphans(
         &self,
         project: &str,
         live_paths: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<usize, IndexError> {
-        Self::reap_orphans_in(&self.conn, project, live_paths)
+        let tx = begin_immediate(&self.conn)?;
+        let reaped = Self::reap_orphans_in(&tx, project, live_paths)?;
+        tx.commit()?;
+        Ok(reaped)
     }
 
     fn reap_orphans_in(
@@ -555,7 +580,7 @@ impl SqliteIndex {
     }
 
     pub fn reserve_key(&self, project: &str, number: u32) -> Result<(), IndexError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_immediate(&self.conn)?;
         Self::bump_high_water_in(&tx, project, number)?;
         tx.execute(
             "INSERT INTO key_reservations (project, key_num) VALUES (?1, ?2)",
@@ -671,7 +696,7 @@ impl SqliteIndex {
         tasks: &[Task],
         observed: &std::collections::BTreeSet<TaskUid>,
     ) -> Result<(), IndexError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_immediate(&self.conn)?;
         Self::replace_tasks_in(&tx, project, tasks, Some(observed))?;
         tx.commit()?;
         Ok(())
@@ -716,7 +741,7 @@ impl SqliteIndex {
     /// identity they record alone. The counterpart to `cache_upsert_tasks`
     /// for a delta pass that decided a row must not be listed.
     pub fn cache_forget_tasks(&self, project: &str, uids: &[TaskUid]) -> Result<(), IndexError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_immediate(&self.conn)?;
         Self::forget_cached_tasks_in(&tx, project, uids)?;
         tx.commit()?;
         Ok(())
@@ -742,7 +767,7 @@ impl SqliteIndex {
     /// cached task alone. `cache_tasks` deletes the whole project first,
     /// which a delta must not do — it describes a change, not the store.
     pub fn cache_upsert_tasks(&self, project: &str, tasks: &[Task]) -> Result<(), IndexError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_immediate(&self.conn)?;
         Self::upsert_cached_tasks_in(&tx, project, tasks)?;
         tx.commit()?;
         Ok(())
@@ -804,7 +829,7 @@ impl SqliteIndex {
         project: &str,
         commit: SnapshotCommit<'_>,
     ) -> Result<(), IndexError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_immediate(&self.conn)?;
         if commit.clear_pending {
             for table in ["pending", "pending_deletions", "pending_renumbers"] {
                 tx.execute(
@@ -837,7 +862,7 @@ impl SqliteIndex {
     }
 
     pub fn commit_delta(&self, project: &str, commit: DeltaCommit<'_>) -> Result<(), IndexError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_immediate(&self.conn)?;
         for uid in commit.deletes {
             Self::forget_in(&tx, project, uid)?;
         }
@@ -1238,7 +1263,10 @@ impl SqliteIndex {
     /// behind is not just clutter: the path is reused, and whatever file
     /// appears there next inherits a countdown that is already satisfied.
     pub fn forget(&self, project: &str, uid: &TaskUid) -> Result<(), IndexError> {
-        Self::forget_in(&self.conn, project, uid)
+        let tx = begin_immediate(&self.conn)?;
+        Self::forget_in(&tx, project, uid)?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn forget_in(conn: &Connection, project: &str, uid: &TaskUid) -> Result<(), IndexError> {
@@ -1281,7 +1309,10 @@ impl SqliteIndex {
     /// alongside `tasks` — they are as much a part of the derived view as the
     /// row they're keyed on. High-water marks deliberately survive.
     pub fn clear(&self, project: &str) -> Result<(), IndexError> {
-        Self::clear_in(&self.conn, project)
+        let tx = begin_immediate(&self.conn)?;
+        Self::clear_in(&tx, project)?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn clear_in(conn: &Connection, project: &str) -> Result<(), IndexError> {
@@ -1306,7 +1337,7 @@ impl SqliteIndex {
     }
 
     pub fn purge_project(&self, project: &str) -> Result<(), IndexError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = begin_immediate(&self.conn)?;
         for t in [
             "entries",
             "pending",
@@ -2512,5 +2543,46 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn earliest_pending_since_ms_returns_minimum_across_pending_tables() {
+        let i = idx();
+        assert_eq!(i.earliest_pending_since_ms("p").unwrap(), None);
+
+        let uid = TaskUid::generate();
+        i.mark_pending("other", "x.md", &Revision::from_raw("r1"), 1)
+            .unwrap();
+        assert_eq!(i.earliest_pending_since_ms("p").unwrap(), None);
+
+        i.mark_pending("p", "a.md", &Revision::from_raw("r1"), 500)
+            .unwrap();
+        assert_eq!(i.earliest_pending_since_ms("p").unwrap(), Some(500));
+
+        i.mark_pending_renumber("p", "b.md", &Revision::from_raw("r1"), 300)
+            .unwrap();
+        assert_eq!(i.earliest_pending_since_ms("p").unwrap(), Some(300));
+
+        i.mark_pending_deletion("p", &uid, 100).unwrap();
+        assert_eq!(i.earliest_pending_since_ms("p").unwrap(), Some(100));
+
+        i.clear_pending_deletion("p", &uid).unwrap();
+        assert_eq!(i.earliest_pending_since_ms("p").unwrap(), Some(300));
+    }
+
+    #[test]
+    fn file_backed_index_enables_wal_and_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let ix = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+        let mode: String = ix
+            .conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap();
+        let timeout: i64 = ix
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        assert_eq!(timeout, 5_000);
     }
 }

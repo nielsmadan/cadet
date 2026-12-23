@@ -5,7 +5,10 @@ mod json;
 mod project;
 mod prompt;
 
-use cadet_app::{App, AppError, ReconcileReport, RejectReason, TaskChanges};
+use cadet_app::{
+    App, AppError, ReconcileReport, RejectReason, TaskChanges, check_title, parse_priority,
+    parse_tag, render_field_value,
+};
 use cadet_backend_remote::RemoteBackend;
 use cadet_core::{
     Backend, BackendError, Dependency, DueBucket, FieldType, FieldValue, Priority, ProjectConfig,
@@ -543,17 +546,6 @@ fn parse_project_config(
     ProjectConfig::parse(src).map_err(|e| BackendError::malformed_project_config(config_path, e))
 }
 
-fn parse_priority(s: &str) -> Result<Priority, String> {
-    match s.to_ascii_lowercase().as_str() {
-        "high" => Ok(Priority::High),
-        "normal" => Ok(Priority::Normal),
-        "low" => Ok(Priority::Low),
-        other => Err(format!(
-            "unknown priority `{other}` — expected high, normal or low"
-        )),
-    }
-}
-
 fn priority_label(p: Priority) -> &'static str {
     p.as_str()
 }
@@ -562,21 +554,6 @@ fn priority_label(p: Priority) -> &'static str {
 enum AssignmentMode {
     NewTask,
     ExistingTask { today: jiff::civil::Date },
-}
-
-/// A value the user typed, read back the way they typed it. `List` reads
-/// like the `tags` line rather than as `List(["a", "b"])` — `show` is the
-/// only way to see a custom field at all, so debug formatting there is not
-/// a cosmetic problem.
-fn render_field_value(v: &cadet_core::FieldValue) -> String {
-    use cadet_core::FieldValue as V;
-    match v {
-        V::Str(s) | V::Date(s) => s.clone(),
-        V::Int(i) => i.to_string(),
-        V::Float(f) => f.to_string(),
-        V::Bool(b) => b.to_string(),
-        V::List(items) => items.join(", "),
-    }
 }
 
 /// `label: value` lines, every value aligned to one column past the longest
@@ -1014,170 +991,6 @@ fn unknown_field_error(name: &str, config_path: &str) -> String {
     format!("unknown field `{name}` — declare it in {config_path} under [[fields]]")
 }
 
-/// `--tag` used to write its value into the task verbatim, while `--set
-/// tags=a,b` comma-splits and trims — so `--tag "  home  "` and `--tag
-/// "home,urgent"` silently disagreed with the equivalent `--set` spelling,
-/// with no error anywhere and the only symptom being a task quietly
-/// missing from `ls --tag`. Trim here, and reject an embedded comma
-/// outright: repeating `--tag` is the one unambiguous way to give more
-/// than one.
-fn parse_tag(raw: &str) -> Result<String, String> {
-    let t = raw.trim();
-    cadet_core::reject_newlines("tags", t).map_err(|e| e.to_string())?;
-    if t.contains(',') {
-        return Err(format!(
-            "tag `{raw}` contains a comma — repeat --tag instead of joining tags with a comma"
-        ));
-    }
-    // `--set tags=a,,b` drops an empty item; `--tag ""` used to keep one, and
-    // the backends then disagreed about it — markdown drops an empty tag on
-    // the way back out of frontmatter, local-db stores it. Say so rather than
-    // dropping it silently: an explicit `--tag ""` is a mistake, not a stray
-    // separator in a list.
-    if t.is_empty() {
-        return Err("tag is empty — a tag needs a name".to_string());
-    }
-    Ok(t.to_string())
-}
-
-/// The positional title may carry `[tag]` tokens. Each token becomes a tag the
-/// way `--tag` would (same `parse_tag` validation, so a comma or an empty name
-/// is rejected identically). A run at the very start or very end is dropped
-/// from the title — whitespace between the tags ignored (`[bug] [frontend]` is
-/// two tags) — while one in the middle keeps its text, brackets stripped, as
-/// well as becoming a tag (`this [bug] is …` → `this bug is …`, tagged `bug`).
-/// Markdown links are left unchanged.
-fn extract_tags(joined: &str) -> Result<(String, Vec<String>), String> {
-    extract_tags_with_mode(joined, false)
-}
-
-fn extract_description_tags(joined: &str) -> Result<(String, Vec<String>), String> {
-    extract_tags_with_mode(joined, true)
-}
-
-fn extract_tags_with_mode(
-    joined: &str,
-    preserve_adjacent_brackets: bool,
-) -> Result<(String, Vec<String>), String> {
-    let s = joined.trim();
-
-    // Byte ranges of every `[content]` group, plus its content, left to right.
-    let mut groups: Vec<(usize, usize, String)> = Vec::new();
-    let mut open = None;
-    let mut in_code = false;
-    for (i, c) in s.char_indices() {
-        if c == '`' && !escaped_at(s, i) {
-            in_code = !in_code;
-            continue;
-        }
-        if in_code {
-            continue;
-        }
-        match c {
-            '[' if !escaped_at(s, i) => open = Some(i),
-            ']' => {
-                if let Some(start) = open.take()
-                    && !markdown_bracket_group(s, start, i, preserve_adjacent_brackets)
-                {
-                    groups.push((start, i + 1, s[start + 1..i].to_string()));
-                }
-            }
-            _ => {}
-        }
-    }
-    if groups.is_empty() {
-        return Ok((unescape_tag_brackets(s), Vec::new()));
-    }
-
-    // Leading run: consecutive groups from the start, whitespace between them.
-    let mut leading = vec![false; groups.len()];
-    let mut pos = 0usize;
-    for (idx, &(start, end, _)) in groups.iter().enumerate() {
-        if s[pos..start].chars().all(char::is_whitespace) {
-            leading[idx] = true;
-            pos = end;
-        } else {
-            break;
-        }
-    }
-
-    // Trailing run: the mirror from the end.
-    let mut trailing = vec![false; groups.len()];
-    let mut pos = s.len();
-    for idx in (0..groups.len()).rev() {
-        let (start, end, _) = groups[idx];
-        if s[end..pos].chars().all(char::is_whitespace) {
-            trailing[idx] = true;
-            pos = start;
-        } else {
-            break;
-        }
-    }
-
-    let mut tags = Vec::new();
-    let mut out = String::new();
-    let mut cursor = 0usize;
-    for (idx, &(start, end, ref content)) in groups.iter().enumerate() {
-        let tag = parse_tag(content)?;
-        tags.push(tag.clone());
-        out.push_str(&s[cursor..start]);
-        // Dropped from the title when leading/trailing; kept as prose when
-        // middle. The gap before each group is always carried over.
-        if !(leading[idx] || trailing[idx]) {
-            out.push_str(&tag);
-        }
-        cursor = end;
-    }
-    out.push_str(&s[cursor..]);
-    Ok((unescape_tag_brackets(out.trim()), tags))
-}
-
-fn escaped_at(s: &str, index: usize) -> bool {
-    s[..index]
-        .bytes()
-        .rev()
-        .take_while(|byte| *byte == b'\\')
-        .count()
-        % 2
-        == 1
-}
-
-fn markdown_bracket_group(
-    s: &str,
-    start: usize,
-    close: usize,
-    preserve_adjacent_brackets: bool,
-) -> bool {
-    let content = &s[start + 1..close];
-    let before = start
-        .checked_sub(1)
-        .and_then(|index| s.as_bytes().get(index));
-    let after = s.as_bytes().get(close + 1);
-    let checkbox = (!content.is_empty() && content.trim().is_empty())
-        || (matches!(content, "x" | "X")
-            && (start == 0 || s[..start].ends_with("- "))
-            && after.is_some_and(u8::is_ascii_whitespace));
-    checkbox
-        || content.starts_with('^')
-        || matches!(after, Some(b'(' | b':'))
-        || (preserve_adjacent_brackets
-            && (matches!(before, Some(b'[' | b']')) || matches!(after, Some(b'[' | b']'))))
-}
-
-fn unescape_tag_brackets(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek() == Some(&'[') {
-            chars.next();
-            out.push('[');
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// `ls --field` on a reserved name would otherwise fall through to
 /// `cfg.fields` and print "declare it in project.toml under [[fields]]" —
 /// advice that, followed literally, corrupts the config (a `[[fields]]`
@@ -1277,15 +1090,6 @@ fn check_date_bound(flag: &str, raw: &str) -> Result<String, String> {
 /// rule, not a second one that agrees today. Without it `cadet add $'two\nlines'`
 /// writes an orphan frontmatter line, silently truncates the task to `two`, and
 /// a value shaped like `estimate: 999` is injected outright.
-///
-/// Applied here rather than in a backend: local-db stores a multi-line title
-/// correctly, so rejecting everywhere costs it a capability it has — but a CLI
-/// where `add` succeeds on one project and fails on another for the same input
-/// is worse, and a title containing a newline is pathological regardless.
-fn check_title(raw: &str) -> Result<(), String> {
-    cadet_core::reject_newlines("title", raw).map_err(|e| e.to_string())
-}
-
 /// Turns `name=value` into a change. Reserved names are handled directly;
 /// everything else must be declared in project.toml, and the error says so.
 /// Shared by `add --set` and `set` — the single most common defect in this
@@ -1921,7 +1725,8 @@ pub(crate) fn jiff_now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_description_tags, extract_tags, parse_project_config, task_rows};
+    use super::{parse_project_config, task_rows};
+    use cadet_app::{extract_description_tags, extract_tags};
     use cadet_core::{BackendError, FieldValue, Priority, TaskKey};
     use cadet_store_sqlite::TaskSummary;
     use std::collections::BTreeMap;
