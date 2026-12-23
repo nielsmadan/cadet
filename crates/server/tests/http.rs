@@ -792,7 +792,7 @@ fn config_bind_precedence_and_token_validation() {
     let cli_dbg = format!("{cli:?}");
     assert!(cli_dbg.contains("[REDACTED]"));
     assert!(!cli_dbg.contains("super-secret-token"));
-    let cfg = cli.into_config(None, false).unwrap();
+    let cfg = cli.into_config(None, || Ok(false)).unwrap();
     let cfg_dbg = format!("{cfg:?}");
     assert!(cfg_dbg.contains("[REDACTED]"));
     assert!(!cfg_dbg.contains("super-secret-token"));

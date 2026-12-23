@@ -639,11 +639,36 @@ impl Registry {
         project: &Project,
         on_wait: impl FnOnce(Duration),
     ) -> std::io::Result<std::fs::File> {
-        lock_project(&self.root, &project.id, on_wait)
+        let lock = lock_project(&self.root, &project.id, on_wait)?;
+        self.check_unmoved(&project.id, Some(project))?;
+        Ok(lock)
     }
 
-    pub fn repo_dir(&self, project: &str) -> PathBuf {
-        self.root.join("repos").join(format!("{project}.git"))
+    pub fn check_unmoved(&self, id: &str, seen: Option<&Project>) -> std::io::Result<()> {
+        let now = Self::load_from(self.root.clone())?;
+        if now.find(id).map(Project::location) == seen.map(Project::location) {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "project `{id}` was added, moved or removed by another command — check `cadet project \
+             ls` and run this again"
+        )))
+    }
+
+    // Every save goes through here: writing back a copy read earlier would undo what other
+    // commands have registered since.
+    pub fn update<T>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _lock = lock_file(&self.root, "registry", |_| {})
+            .map_err(|e| e.to_string())?
+            .ok_or("the project registry is still locked; run this again")?;
+        let mut current = Self::load_from(self.root.clone()).map_err(|e| e.to_string())?;
+        let result = change(&mut current)?;
+        current.save().map_err(|e| e.to_string())?;
+        *self = current;
+        Ok(result)
     }
 
     pub fn index_path(&self) -> PathBuf {
@@ -656,31 +681,39 @@ pub fn lock_project(
     id: &str,
     on_wait: impl FnOnce(Duration),
 ) -> std::io::Result<std::fs::File> {
+    let name = blake3::hash(id.as_bytes()).to_hex();
+    lock_file(home, name.as_str(), on_wait)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("project `{id}` is still locked; retry when the other Cadet command finishes"),
+        )
+    })
+}
+
+fn lock_file(
+    home: &Path,
+    name: &str,
+    on_wait: impl FnOnce(Duration),
+) -> std::io::Result<Option<std::fs::File>> {
     const WAIT_LIMIT: Duration = Duration::from_secs(10);
     let dir = home.join("locks");
     std::fs::create_dir_all(&dir)?;
-    let name = blake3::hash(id.as_bytes()).to_hex();
     let file = std::fs::File::options()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(name.as_str()))?;
+        .open(dir.join(name))?;
     let deadline = Instant::now() + WAIT_LIMIT;
     let mut on_wait = Some(on_wait);
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(Some(file)),
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(error)) => return Err(error),
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "project `{id}` is still locked; retry when the other Cadet command finishes"
-                ),
-            ));
+            return Ok(None);
         }
         if let Some(on_wait) = on_wait.take() {
             on_wait(WAIT_LIMIT);

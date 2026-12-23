@@ -58,7 +58,7 @@ pub enum Source {
 pub fn select_source(
     db: Option<PathBuf>,
     server_config: Option<PathBuf>,
-    legacy_db_exists: bool,
+    legacy_db_exists: impl FnOnce() -> Result<bool, String>,
 ) -> Result<Source, String> {
     match (db, server_config) {
         (Some(_), Some(_)) => Err(
@@ -70,7 +70,7 @@ pub fn select_source(
         (None, Some(path)) => Ok(Source::Configured {
             server_config: Some(path),
         }),
-        (None, None) if legacy_db_exists => Ok(Source::LegacyStandalone {
+        (None, None) if legacy_db_exists()? => Ok(Source::LegacyStandalone {
             db: LEGACY_DB.into(),
         }),
         (None, None) => Ok(Source::Configured {
@@ -174,7 +174,7 @@ impl Cli {
     pub fn into_config(
         self,
         port_env: Option<&str>,
-        legacy_db_exists: bool,
+        legacy_db_exists: impl FnOnce() -> Result<bool, String>,
     ) -> Result<ServerConfig, String> {
         let token = resolve_token(self.token.as_deref())?;
         let source = select_source(self.db, self.config, legacy_db_exists)?;

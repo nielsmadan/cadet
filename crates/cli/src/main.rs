@@ -320,13 +320,18 @@ pub(crate) fn open_app_with_remote(
 }
 
 pub(crate) fn lock_project(reg: &Registry, project: &Project) -> std::io::Result<std::fs::File> {
-    reg.lock_tasks(project, |limit| {
-        eprintln!(
-            "waiting up to {}s for the lock on project `{}`",
-            limit.as_secs(),
-            project.id
-        );
-    })
+    reg.lock_tasks(project, |limit| announce_wait(&project.id, limit))
+}
+
+pub(crate) fn lock_project_id(reg: &Registry, id: &str) -> std::io::Result<std::fs::File> {
+    cadet_registry::lock_project(&reg.root, id, |limit| announce_wait(id, limit))
+}
+
+fn announce_wait(id: &str, limit: std::time::Duration) {
+    eprintln!(
+        "waiting up to {}s for the lock on project `{id}`",
+        limit.as_secs()
+    );
 }
 
 fn is_unavailable_err(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -1752,7 +1757,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let path = app.edit_path(&k)?;
             drop(lock);
             spawn_editor(&path)?;
-            let _lock = lock_project(&reg, &project)?;
+            let _lock = lock_project(&reg, &project)
+                .map_err(|e| format!("{e}; your edit is saved in {path}"))?;
             // A fresh clock read: editing can take minutes, and the grace
             // periods reconcile applies are measured against it.
             report_reconcile(&app.reconcile(jiff_now_ms())?);

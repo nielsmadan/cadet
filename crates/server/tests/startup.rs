@@ -208,24 +208,27 @@ fn an_explicit_choice_outranks_the_legacy_database() {
     let configured = |server_config| Source::Configured { server_config };
     for legacy in [true, false] {
         assert_eq!(
-            select_source(db(), None, legacy).unwrap(),
+            select_source(db(), None, || Ok(legacy)).unwrap(),
             Source::Standalone {
                 db: "named.db".into()
             }
         );
         assert_eq!(
-            select_source(None, config(), legacy).unwrap(),
+            select_source(None, config(), || Ok(legacy)).unwrap(),
             configured(config())
         );
-        assert!(select_source(db(), config(), legacy).is_err());
+        assert!(select_source(db(), config(), || Ok(legacy)).is_err());
     }
     assert_eq!(
-        select_source(None, None, true).unwrap(),
+        select_source(None, None, || Ok(true)).unwrap(),
         Source::LegacyStandalone {
             db: "cadet.db".into()
         }
     );
-    assert_eq!(select_source(None, None, false).unwrap(), configured(None));
+    assert_eq!(
+        select_source(None, None, || Ok(false)).unwrap(),
+        configured(None)
+    );
 }
 
 #[test]
@@ -234,4 +237,25 @@ fn a_port_alone_does_not_widen_the_default_address() {
     assert_eq!(bind(None, None), "127.0.0.1:8080");
     assert_eq!(bind(None, Some("9000")), "127.0.0.1:9000");
     assert_eq!(bind(Some("0.0.0.0:7000"), Some("9000")), "0.0.0.0:7000");
+}
+
+#[cfg(unix)]
+#[test]
+fn only_an_implicit_choice_looks_for_the_legacy_database() {
+    let machine = Machine::with_project();
+    std::os::unix::fs::symlink("cadet.db", machine.path("cwd/cadet.db")).unwrap();
+    for flag in ["--help", "--version"] {
+        let out = machine.command().arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag}: {out:?}");
+    }
+    let db = machine.path("named.db");
+    machine.started(&["--db", db.to_str().unwrap()], &[]);
+    let config = machine.path("server.toml");
+    std::fs::write(&config, "projects = [\"notes\"]\ncadet_config = \"home\"\n").unwrap();
+    machine.started(&["--config", config.to_str().unwrap()], &[]);
+    assert!(
+        machine
+            .rejected(&[])
+            .contains("could not check for cadet.db")
+    );
 }

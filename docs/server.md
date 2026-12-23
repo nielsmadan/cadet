@@ -80,7 +80,7 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
   and the cached tasks, and writes fail.
 - Deletion, adoption and renumbering wait out the usual grace period
   ([reconcile.md](reconcile.md)).
-- An update or delete needs the current revision. Workflow, fields, prerequisites, ownership and
+- An update or delete needs the current revision, and a claim or release also the current key. Workflow, fields, prerequisites, ownership and
   deletion references are checked again under the lock.
 - A new task needs a key number obtained from `next-key`. Numbers that are never used are
   skipped.

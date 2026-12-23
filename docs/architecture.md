@@ -60,7 +60,7 @@ The server applies client writes through `App::apply_client_write` (`crates/app/
   through UniFFI stays possible: UniFFI consumers cannot implement foreign trait methods that
   borrow Rust values.
 - **`app` never prints.** Non-fatal problems queue in `App::warn`; the CLI drains them with
-  `drain_warnings` after each command (`print_warnings`, `crates/cli/src/main.rs:456`). It
+  `drain_warnings` after each command (`print_warnings`, `crates/cli/src/main.rs:461`). It
   prints each warning once per project per invocation, and escapes control and bidirectional
   override characters in it, as it does in the titles, states, fields and bodies of its
   plain-text output, so a hand-written value cannot rewrite the terminal.

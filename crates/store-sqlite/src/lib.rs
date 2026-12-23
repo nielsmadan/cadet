@@ -4,7 +4,7 @@ use cadet_core::{
     Cursor, FieldValue, IndexEntry, IndexView, Priority, Revision, Task, TaskKey, TaskUid,
     fieldcodec::{decode_field, encode_field},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::BTreeMap;
 
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +57,32 @@ pub struct TaskSummary {
     pub tags: Vec<String>,
     pub depends_on: Vec<String>,
     pub fields: BTreeMap<String, FieldValue>,
+}
+
+struct Source {
+    location: String,
+    store_id: Option<String>,
+}
+
+#[derive(PartialEq, Eq)]
+enum SourceChange {
+    None,
+    Record,
+    Replace,
+}
+
+fn source_change(recorded: Option<&Source>, current: &Source) -> SourceChange {
+    let Some(recorded) = recorded else {
+        return SourceChange::Record;
+    };
+    if recorded.location != current.location {
+        return SourceChange::Replace;
+    }
+    match (&recorded.store_id, &current.store_id) {
+        (Some(old), Some(new)) if old != new => SourceChange::Replace,
+        (None, Some(_)) => SourceChange::Record,
+        _ => SourceChange::None,
+    }
 }
 
 pub struct SqliteIndex {
@@ -467,30 +493,42 @@ impl SqliteIndex {
         location: &str,
         store_id: Option<&str>,
     ) -> Result<(), IndexError> {
-        let tx = self.conn.unchecked_transaction()?;
-        let previous: Option<(String, Option<String>)> = tx
-            .query_row(
-                "SELECT location, store_id FROM sources WHERE project = ?1",
-                params![project],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let replaced = previous.is_some_and(|(old_location, old_id)| {
-            old_location != location
-                || matches!((old_id.as_deref(), store_id), (Some(old), Some(new)) if old != new)
-        });
-        if replaced {
-            Self::clear_in(&tx, project)?;
-            tx.execute("DELETE FROM sources WHERE project = ?1", params![project])?;
+        let current = Source {
+            location: location.to_string(),
+            store_id: store_id.map(str::to_string),
+        };
+        if source_change(Self::source_in(&self.conn, project)?.as_ref(), &current)
+            == SourceChange::None
+        {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        match source_change(Self::source_in(&tx, project)?.as_ref(), &current) {
+            SourceChange::None => return Ok(()),
+            SourceChange::Record => {}
+            SourceChange::Replace => Self::clear_in(&tx, project)?,
         }
         tx.execute(
-            "INSERT INTO sources (project, location, store_id) VALUES (?1, ?2, ?3)
-             ON CONFLICT(project) DO UPDATE SET store_id = excluded.store_id
-             WHERE sources.store_id IS NULL AND excluded.store_id IS NOT NULL",
-            params![project, location, store_id],
+            "INSERT OR REPLACE INTO sources (project, location, store_id) VALUES (?1, ?2, ?3)",
+            params![project, current.location, current.store_id],
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    fn source_in(conn: &Connection, project: &str) -> Result<Option<Source>, IndexError> {
+        Ok(conn
+            .query_row(
+                "SELECT location, store_id FROM sources WHERE project = ?1",
+                params![project],
+                |r| {
+                    Ok(Source {
+                        location: r.get(0)?,
+                        store_id: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     pub fn record_snapshot(&self, project: &str, hash: &str) -> Result<i64, IndexError> {
@@ -1358,6 +1396,44 @@ mod tests {
             assert_eq!(is_warm(&i), keeps, "{before:?} -> {location} {id:?}");
             assert_eq!(i.high_water("p").unwrap(), 7);
         }
+    }
+
+    #[test]
+    fn binding_an_unchanged_source_needs_no_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let i = SqliteIndex::open(&path).unwrap();
+        i.bind_source("p", "/a", Some("x")).unwrap();
+        i.conn.execute_batch("PRAGMA busy_timeout = 0;").unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        i.bind_source("p", "/a", Some("x")).unwrap();
+        assert!(i.bind_source("p", "/b", Some("x")).is_err());
+        other.execute_batch("COMMIT").unwrap();
+        i.bind_source("p", "/b", Some("x")).unwrap();
+    }
+
+    #[test]
+    fn projects_rebound_at_the_same_time_wait_for_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        SqliteIndex::open(&path).unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    let project = format!("p{n}");
+                    start.wait();
+                    for round in 0..20 {
+                        let index = SqliteIndex::open(path).unwrap();
+                        index
+                            .bind_source(&project, &format!("/{round}"), None)
+                            .unwrap();
+                    }
+                });
+            }
+        });
     }
 
     #[test]

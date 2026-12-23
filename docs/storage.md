@@ -166,8 +166,18 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   gives up after ten seconds. Retry once the other command finishes. Concurrent adds each return the key
   of their own task. Interactive add prompts finish before locking, and `cadet edit` releases
   the lock while the editor runs.
+- `cadet project add` and `cadet project rm` take the same lock. After getting it, every command
+  checks that the project still points at the same place, and stops without writing if another
+  command moved or removed it. An edit already saved by the editor stays in its file.
+- Changes to `config.toml` are made one at a time, on a freshly read copy.
 - Each project gets a repository at `<cadet home>/repos/<project id>.git`: an external Git
   directory whose work tree is the project folder, so the folder itself never contains `.git`.
+- The repository's `cadet-source` file names the folder it belongs to, and Cadet uses it only for
+  that folder. A project pointed at another folder gets its own repository under
+  `<cadet home>/repos/by-source/`, and returning to the first folder picks up its history again.
+- A repository with commits but no `cadet-source` was made by an earlier version. Cadet cannot
+  tell which folder its commits came from, so it leaves the repository as it is and starts a new
+  one. `cadet undo` says where the earlier history is kept.
 - The repository's `info/exclude` is seeded with `.obsidian/`, `.trash/`, `.DS_Store`, `*.swp`
   and `*~` when it is created.
 - After every write Cadet commits exactly the files it wrote (author `cadet`), never
@@ -175,7 +185,7 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   after the editor exits.
 - `cadet undo` first commits any uncommitted edits to tracked files, then
   `git reset --hard` to the commit before the last one. The snapshot stays reachable in the
-  reflog.
+  reflog. It stops if that would overwrite a file Cadet does not track.
 - A failed commit (no `git`, a broken repository) is a warning; the task write still stands.
 - The safety net is a recovery aid, not the canonical task store, and never justifies rewriting
   unrelated files.
@@ -191,7 +201,11 @@ The project's registry `path` is the `.db` file; its config is the sibling `.tom
 path to `<cadet home>/projects/<id>.db`.
 
 - Tables (`crates/backend-local-db/src/schema.rs`): `tasks`, `task_tags`, `task_fields`, `task_dependencies`,
-  `deleted` (tombstones) and `meta` (`change_seq`, `prune_floor`).
+  `deleted` (tombstones) and `meta` (`change_seq`, `prune_floor`, `store_id`, `stand_in`).
+- `store_id` identifies the database, so a different one at the same path is noticed even when it
+  is empty. A database created only because its path was opened is marked `stand_in` and gets no
+  id until it holds a task: the real file may be briefly missing. `cadet-server` answers `503`
+  while a stand-in replaces a database whose tasks are still cached.
 - `task_dependencies` stores ordered UID links alongside tasks. Existing databases gain an
   empty relation table when opened, and existing records have no prerequisites. The task
   revision includes nonempty prerequisite lists.

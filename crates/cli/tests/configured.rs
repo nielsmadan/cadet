@@ -624,6 +624,103 @@ fn a_reservation_made_before_a_move_does_not_reach_the_new_store() {
 }
 
 #[test]
+fn an_empty_database_swapped_in_replaces_the_old_tasks() {
+    let f = Fixture::new("local-db");
+    ok(&f.studio(), &["add", "old database"]);
+    ok(&f.mac(), &["ls"]);
+    let template = f.fetch("WOR-1");
+    let reserved = f
+        .remote()
+        .allocate_key_number("WOR".into())
+        .unwrap()
+        .unwrap();
+
+    let empty = f.dir.path().join("empty");
+    add_local(&f.dir.path().join("other-home"), "work", "local-db", &empty);
+    std::fs::copy(&empty, f.store()).unwrap();
+
+    assert_eq!(listed(&f.remote()), vec![]);
+    assert_eq!(f.remote().get(template.uid.clone()).unwrap(), None);
+    assert!(!ok(&f.studio(), &["ls"]).contains("old database"));
+    let late = Task {
+        uid: TaskUid::generate(),
+        key: TaskKey::new("WOR", reserved),
+        ..template
+    };
+    assert!(matches!(
+        f.remote().put(late, None, PutOptions::default()),
+        Err(BackendError::Refused(_))
+    ));
+}
+
+#[test]
+fn a_stand_in_database_is_not_served_as_the_missing_one() {
+    let f = Fixture::new("local-db");
+    ok(&f.studio(), &["add", "kept"]);
+    let uid = f.uid("WOR-1");
+    let aside = f.dir.path().join("aside");
+    std::fs::rename(f.store(), &aside).unwrap();
+    assert!(ok(&f.studio(), &["ls"]).contains("kept"));
+
+    assert!(matches!(
+        f.remote().scan(None),
+        Err(BackendError::Unavailable(_))
+    ));
+    assert!(matches!(
+        f.remote().get(uid.clone()),
+        Err(BackendError::Unavailable(_))
+    ));
+    std::fs::rename(&aside, f.store()).unwrap();
+    assert_eq!(listed(&f.remote()).len(), 1);
+    assert!(f.remote().get(uid).unwrap().is_some());
+}
+
+#[test]
+fn a_claim_or_release_under_an_outdated_key_is_refused() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        ok(&f.studio(), &["add", "one"]);
+        let free = f.fetch("WOR-1");
+        let remote = f.remote();
+        let renumbered = |task: Task| Task {
+            key: TaskKey::new("WOR", 7),
+            ..task
+        };
+        assert!(matches!(
+            put(
+                &remote,
+                &free,
+                renumbered(claimed(&free, "mac")),
+                WriteOperation::Claim
+            ),
+            Err(BackendError::Refused(_))
+        ));
+        assert_eq!(f.fetch("WOR-1").state, "todo");
+        put(&remote, &free, claimed(&free, "mac"), WriteOperation::Claim).unwrap();
+        let held = f.fetch("WOR-1");
+        let mut freed = held.clone();
+        freed.state = "todo".into();
+        freed.fields.remove("owner");
+        assert!(matches!(
+            put(
+                &remote,
+                &held,
+                renumbered(freed.clone()),
+                WriteOperation::Release
+            ),
+            Err(BackendError::Refused(_))
+        ));
+        put(&remote, &held, freed, WriteOperation::Release).unwrap();
+
+        let current = f.fetch("WOR-1");
+        let mut edited = renumbered(current.clone());
+        edited.title = "edited".into();
+        put(&remote, &current, edited, WriteOperation::Edit).unwrap();
+        assert_eq!(f.fetch("WOR-1").title, "edited");
+    }
+}
+
+#[test]
 fn a_field_type_change_reaches_values_already_cached() {
     let f = Fixture::new("local-db");
     f.edit_config(|toml| format!("{toml}\n[[fields]]\nname = \"size\"\ntype = \"int\"\n"));

@@ -34,7 +34,7 @@ command-line tools such as `git` and `gh` keep files a user edits by hand.
 | `credentials.toml` | Remote bearer tokens (Unix mode `0600`) | No, if you store remote tokens here instead of env vars |
 | `server.toml` | Which projects `cadet-server` serves ([server.md](server.md#serving-configured-projects)) | No, if you use it |
 | `index.db` | The index and offline read cache for all projects ([storage.md](storage.md#index)) | Yes, but the key high-water mark goes with it for local backends ([reconcile.md](reconcile.md#gotchas)) |
-| `repos/<id>.git` | Git safety net per Markdown project | Yes, but `undo` history goes with it |
+| `repos/<id>.git`, `repos/by-source/` | Git safety net per Markdown project folder ([storage.md](storage.md#git-safety-net)) | Yes, but `undo` history goes with it |
 | `projects/<id>.db`, `projects/<id>.toml` | Default location of a local-db project | No: this is the project's data |
 
 Set `CADET_HOME` to a scratch directory to try a dev build without touching real projects.

@@ -4,6 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+blake3.workspace = true
 cadet-core = { path = "../core" }
 cadet-backend-markdown = { path = "../backend-markdown" }
 cadet-store-sqlite = { path = "../store-sqlite" }

@@ -179,6 +179,15 @@ impl App {
             }
             Some(operation) => operation,
         };
+        let ownership = matches!(operation, WriteOperation::Claim | WriteOperation::Release);
+        if ownership {
+            let listed = self.index.find_by_key(&self.project, &write.task.key)?;
+            if write.task.key != current.key
+                || listed.is_none_or(|row| row.uid != current.uid.as_str())
+            {
+                return Err(AppError::ClaimConflict);
+            }
+        }
         let cfg = self.backend.load_project()?;
         let next = Task {
             uid: current.uid.clone(),
@@ -188,7 +197,6 @@ impl App {
             possible_duplicate_of: current.possible_duplicate_of.clone(),
             ..write.task
         };
-        let ownership = matches!(operation, WriteOperation::Claim | WriteOperation::Release);
         if ownership {
             self.backend.check_ownership(current.uid.clone())?;
             check_owner_change(&cfg, &current, &next, operation)?;

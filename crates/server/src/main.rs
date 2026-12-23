@@ -10,6 +10,7 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
+    let cli = Cli::parse();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -17,10 +18,9 @@ async fn main() {
         .init();
 
     let port_env = std::env::var("PORT").ok();
-    let legacy_db_exists = exit_on_error(
-        std::fs::exists(LEGACY_DB).map_err(|err| format!("could not check for {LEGACY_DB}: {err}")),
-    );
-    let cfg = exit_on_error(Cli::parse().into_config(port_env.as_deref(), legacy_db_exists));
+    let cfg = exit_on_error(cli.into_config(port_env.as_deref(), || {
+        std::fs::exists(LEGACY_DB).map_err(|err| format!("could not check for {LEGACY_DB}: {err}"))
+    }));
     let storage = exit_on_error(open_storage(&cfg));
 
     let state = AppState::new(storage, cfg.token, cfg.max_body_bytes);

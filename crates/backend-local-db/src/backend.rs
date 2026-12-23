@@ -38,22 +38,39 @@ impl LocalDbBackend {
     pub fn open(db_path: &Path) -> Result<Self, BackendError> {
         let config_path = db_path.with_extension("toml");
         let conn = Connection::open(db_path).map_err(Self::io)?;
-        Self::from_connection(conn, config_path)
+        Self::from_connection(conn, config_path, false)
+    }
+
+    pub fn initialize(db_path: &Path) -> Result<Self, BackendError> {
+        let config_path = db_path.with_extension("toml");
+        let conn = Connection::open(db_path).map_err(Self::io)?;
+        Self::from_connection(conn, config_path, true)
     }
 
     pub fn open_existing(db_path: &Path) -> Result<Self, BackendError> {
         let config_path = db_path.with_extension("toml");
         let flags = OpenFlags::default() & !OpenFlags::SQLITE_OPEN_CREATE;
         let conn = Connection::open_with_flags(db_path, flags).map_err(Self::io)?;
-        Self::from_connection(conn, config_path)
+        Self::from_connection(conn, config_path, false)
     }
 
     pub fn open_in_memory(config_path: PathBuf) -> Result<Self, BackendError> {
         let conn = Connection::open_in_memory().map_err(Self::io)?;
-        Self::from_connection(conn, config_path)
+        Self::from_connection(conn, config_path, true)
     }
 
-    fn from_connection(conn: Connection, config_path: PathBuf) -> Result<Self, BackendError> {
+    fn from_connection(
+        conn: Connection,
+        config_path: PathBuf,
+        deliberate: bool,
+    ) -> Result<Self, BackendError> {
+        let blank: bool = conn
+            .query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'meta')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Self::io)?;
         conn.execute_batch(schema::DDL).map_err(Self::io)?;
         conn.execute(
             "INSERT OR IGNORE INTO meta (k, v) VALUES ('change_seq', '0')",
@@ -71,10 +88,23 @@ impl LocalDbBackend {
             [],
         )
         .map_err(Self::io)?;
+        // A database created merely by opening its path may be standing in for one that is
+        // briefly missing, so it has no identity until it holds a task.
+        if deliberate {
+            conn.execute("DELETE FROM meta WHERE k = 'stand_in'", [])
+                .map_err(Self::io)?;
+        } else if blank {
+            conn.execute(
+                "INSERT OR IGNORE INTO meta (k, v) VALUES ('stand_in', '1')",
+                [],
+            )
+            .map_err(Self::io)?;
+        }
         conn.execute(
-            // An empty file may only be standing in for a database that is briefly missing.
             "INSERT OR IGNORE INTO meta (k, v)
-             SELECT 'store_id', lower(hex(randomblob(16))) WHERE EXISTS (SELECT 1 FROM tasks)",
+             SELECT 'store_id', lower(hex(randomblob(16)))
+             WHERE EXISTS (SELECT 1 FROM tasks)
+                OR NOT EXISTS (SELECT 1 FROM meta WHERE k = 'stand_in')",
             [],
         )
         .map_err(Self::io)?;

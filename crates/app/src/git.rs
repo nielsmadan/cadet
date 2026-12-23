@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, thiserror::Error)]
@@ -9,6 +9,14 @@ pub enum GitError {
     Failed { args: Vec<String>, stderr: String },
     #[error("nothing to undo")]
     NothingToUndo,
+    #[error(
+        "nothing to undo in this folder yet — earlier history is kept in {}, but it is not \
+         recorded as belonging to this folder",
+        .0.display()
+    )]
+    HistoryElsewhere(PathBuf),
+    #[error("undo would overwrite {0}, which cadet does not track — move it aside first")]
+    WouldOverwrite(String),
 }
 
 /// Seeded into the repository's own `info/exclude` (never the vault) so
@@ -27,6 +35,17 @@ const VAULT_EXCLUDE: &str = "\
 pub struct GitNet {
     repo_dir: PathBuf,
     work_tree: PathBuf,
+    source: Option<String>,
+    unrelated_history: Option<PathBuf>,
+}
+
+const SOURCE_FILE: &str = "cadet-source";
+
+// Anything unreadable counts as history, so it is never claimed for a folder.
+fn has_history(repo_dir: &Path) -> bool {
+    let no_branches = std::fs::read_dir(repo_dir.join("refs").join("heads"))
+        .is_ok_and(|mut branches| branches.next().is_none());
+    !no_branches || repo_dir.join("packed-refs").exists()
 }
 
 impl GitNet {
@@ -34,6 +53,39 @@ impl GitNet {
         Self {
             repo_dir,
             work_tree,
+            source: None,
+            unrelated_history: None,
+        }
+    }
+
+    pub fn for_source(repos: &Path, project: &str, work_tree: PathBuf, source: String) -> Self {
+        let primary = repos.join(format!("{project}.git"));
+        let ours = match std::fs::read_to_string(primary.join(SOURCE_FILE)) {
+            Ok(recorded) => recorded == source,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                !primary.join("HEAD").exists() || !has_history(&primary)
+            }
+            Err(_) => false,
+        };
+        let (repo_dir, unrelated_history) = if ours {
+            (primary, None)
+        } else {
+            let name = blake3::hash(format!("{project}\n{source}").as_bytes()).to_hex();
+            let own = repos.join("by-source").join(format!("{name}.git"));
+            (own, Some(primary))
+        };
+        Self {
+            repo_dir,
+            work_tree,
+            source: Some(source),
+            unrelated_history,
+        }
+    }
+
+    fn nothing_to_undo(&self) -> GitError {
+        match &self.unrelated_history {
+            Some(kept) => GitError::HistoryElsewhere(kept.clone()),
+            None => GitError::NothingToUndo,
         }
     }
 
@@ -118,6 +170,12 @@ impl GitNet {
             // edits this file afterwards keeps their changes.
             std::fs::write(self.repo_dir.join("info").join("exclude"), VAULT_EXCLUDE)
                 .map_err(|_| GitError::Unavailable)?;
+        }
+        if let Some(source) = &self.source {
+            let recorded = self.repo_dir.join(SOURCE_FILE);
+            if !recorded.exists() {
+                std::fs::write(recorded, source).map_err(|_| GitError::Unavailable)?;
+            }
         }
         // A bare repo has core.bare=true, which forbids --work-tree operations.
         // Verify rather than blindly re-apply: a crash between `init --bare`
@@ -216,7 +274,7 @@ impl GitNet {
     pub fn undo(&self) -> Result<(), GitError> {
         self.ensure_init()?;
         if !self.head_exists()? {
-            return Err(GitError::NothingToUndo);
+            return Err(self.nothing_to_undo());
         }
         let count: u32 = self
             .run(&["rev-list", "--count", "HEAD"])?
@@ -224,7 +282,7 @@ impl GitNet {
             .parse()
             .unwrap_or(0);
         if count < 2 {
-            return Err(GitError::NothingToUndo);
+            return Err(self.nothing_to_undo());
         }
 
         // Resolve the destination BEFORE taking any snapshot, or the
@@ -235,6 +293,22 @@ impl GitNet {
         // that loses it.
         if !self.run(&["status", "--porcelain"])?.trim().is_empty() {
             self.commit_tracked("snapshot before undo")?;
+        }
+
+        let restored = self.run(&[
+            "diff",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=A",
+            "HEAD",
+            &target,
+        ])?;
+        if let Some(path) = restored
+            .split('\0')
+            .find(|path| !path.is_empty() && self.work_tree.join(path).symlink_metadata().is_ok())
+        {
+            return Err(GitError::WouldOverwrite(path.to_string()));
         }
 
         self.run(&["reset", "--hard", &target])?;
@@ -300,6 +374,20 @@ mod tests {
 
         g.undo().unwrap();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\n");
+    }
+
+    #[test]
+    fn undo_does_not_overwrite_an_untracked_file() {
+        let (_repo, tree, g) = setup();
+        let f = tree.path().join("a.md");
+        let path = [f.display().to_string()];
+        std::fs::write(&f, "one\n").unwrap();
+        g.commit("add", &path).unwrap();
+        std::fs::remove_file(&f).unwrap();
+        g.commit("delete", &path).unwrap();
+        std::fs::write(&f, "written by hand\n").unwrap();
+        assert!(matches!(g.undo(), Err(GitError::WouldOverwrite(path)) if path == "a.md"));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "written by hand\n");
     }
 
     #[test]
