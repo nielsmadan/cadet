@@ -179,13 +179,18 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   tell which folder its commits came from, so it leaves the repository as it is and starts a new
   one. `cadet undo` says where the earlier history is kept.
 - The repository's `info/exclude` is seeded with `.obsidian/`, `.trash/`, `.DS_Store`, `*.swp`
-  and `*~` when it is created.
+  and `*~` when it is created. Its `info/attributes` turns off line-ending and other conversions.
 - After every write Cadet commits exactly the files it wrote (author `cadet`), never
   `add --all`, so the user's other notes never enter the history. `cadet edit` commits the file
   after the editor exits.
-- `cadet undo` first commits any uncommitted edits to tracked files, then
-  `git reset --hard` to the commit before the last one. The snapshot stays reachable in the
-  reflog. It stops if that would overwrite a file Cadet does not track.
+- Before it changes or deletes a file, Cadet commits the file as it is, as `snapshot before
+  write`, unless the repository already holds that content. So the first change to a note Cadet
+  has never recorded can be undone. If that snapshot fails, the write is left out of the history,
+  with a warning.
+- `cadet undo` restores the files changed by the last commit that is not a snapshot, byte for byte,
+  and moves the history back to just before it. Other files stay as they are. Uncommitted edits
+  to tracked files are committed first and stay reachable in the reflog. It stops if it would
+  overwrite a file Cadet does not track.
 - A failed commit (no `git`, a broken repository) is a warning; the task write still stands.
 - The safety net is a recovery aid, not the canonical task store, and never justifies rewriting
   unrelated files.

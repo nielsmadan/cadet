@@ -183,11 +183,37 @@ impl App {
         // tasks in a database has nothing for git to hold, and saying so on
         // every write would be noise about a permanent property.
         let Some(git) = &self.git else { return };
-        if let Err(e) = git.commit(message, paths) {
+        // Committing a write whose earlier state was not recorded would make undo delete the file.
+        let unrecorded = self
+            .snapshot_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let committed = match unrecorded {
+            Some(e) => Err(e),
+            None => git.commit(message, paths).map_err(|e| e.to_string()),
+        };
+        if let Err(e) = committed {
             self.warn(format!(
                 "change saved, but the safety net could not record it: {e}"
             ));
         }
+    }
+
+    pub fn record_before_write(&self, paths: &[String]) {
+        let Some(git) = &self.git else { return };
+        *self
+            .snapshot_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            git.record_before_write(paths).err().map(|e| e.to_string());
+    }
+
+    pub(crate) fn locations(&self, tasks: &[Task]) -> Vec<String> {
+        if self.git.is_none() {
+            return vec![];
+        }
+        tasks.iter().flat_map(|t| self.location(&t.uid)).collect()
     }
 
     /// The file the backend stores this task in, as a one-element pathspec for
@@ -336,6 +362,7 @@ impl App {
             }
         }
         task.updated = Self::now();
+        self.record_before_write(&self.location(&task.uid));
         self.backend
             .put(task.clone(), Some(expected), PutOptions::default())?;
         self.refresh_cache_or_warn();
@@ -467,6 +494,7 @@ impl App {
 
         validate_task(&task, &cfg)?;
         validate_blocked_entry(&cfg, Some(&previous_state), &task.state, &task.fields)?;
+        self.record_before_write(&self.location(&task.uid));
         self.backend.put(
             task.clone(),
             Some(expected),
@@ -528,13 +556,12 @@ impl App {
         for task in &tasks {
             validate_blocked_entry(&cfg, Some(&task.state), to_state, &task.fields)?;
         }
+        let tasks: Vec<Task> = tasks.into_iter().filter(|t| t.state != to_state).collect();
+        self.record_before_write(&self.locations(&tasks));
         let now = Self::now();
         let mut paths = Vec::new();
         let mut moved = 0;
         for mut task in tasks {
-            if task.state == to_state {
-                continue;
-            }
             let expected = revision(&task);
             task.state = to_state.to_string();
             task.updated = now;
@@ -598,6 +625,7 @@ impl App {
         } else {
             None
         };
+        self.record_before_write(&self.locations(&tasks));
         let now = Self::now();
         let mut paths = Vec::new();
         let mut completed = Vec::new();
@@ -677,6 +705,7 @@ impl App {
 
     pub(crate) fn delete_tasks(&self, tasks: &[Task]) -> Result<(), AppError> {
         self.check_deletion_dependencies(tasks)?;
+        self.record_before_write(&self.locations(tasks));
         let mut paths = Vec::new();
         for task in tasks {
             let expected = revision(task);

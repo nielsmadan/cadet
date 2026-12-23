@@ -100,17 +100,7 @@ fn concurrent_claims_have_one_winner_and_release_restores_eligibility() {
         );
         assert_eq!(show(home.path()), initial);
     }
-    let lock_path = std::fs::read_dir(home.path().join("locks"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .open(lock_path)
-        .unwrap();
-    lock.lock().unwrap();
+    let lock = cadet_registry::lock_project(home.path(), "proj", |_| {}).unwrap();
     let spawn = |owner: &str| {
         command(
             home.path(),

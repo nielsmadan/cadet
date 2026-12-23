@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::path::{Path, PathBuf};
@@ -97,6 +99,18 @@ impl Machine {
         (child.wait().unwrap().success(), log)
     }
 
+    fn editor(&self, then: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let editor = self.path("editor.sh");
+        std::fs::write(
+            &editor,
+            format!("#!/bin/sh\nprintf 'typed\\n' >> \"$1\"\n{then}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        editor
+    }
+
     fn rewrite_path(&self, from: &str, to: &str) {
         let edited = self
             .registry()
@@ -173,6 +187,93 @@ fn history_from_before_folders_were_recorded_is_kept_but_not_replayed() {
 }
 
 #[test]
+fn the_first_write_to_an_unrecorded_note_can_be_undone() {
+    for args in [
+        &["set", "2", "body=changed"][..],
+        &["set", "2", "title=changed"],
+        &["mv", "2", "doing"],
+        &["done", "2", "3"],
+        &["depends", "add", "2", "3"],
+        &["edit", "2"],
+        &["rm", "2"],
+        &["rm", "2", "3"],
+        &["project", "state", "rename", "todo", "later", "work"],
+    ] {
+        for edited_first in [true, false] {
+            let m = Machine::new();
+            for title in ["alpha", "beta", "gamma"] {
+                m.ok(&["add", title]);
+                let key = m.ok(&["ls"]).lines().count().to_string();
+                m.ok(&["set", &key, "body=text\n\n  kept exactly  "]);
+            }
+            std::fs::write(m.path("old/mine.md"), "not a task\n").unwrap();
+            std::fs::remove_file(m.path("home/repos/work.git/cadet-source")).unwrap();
+            if edited_first {
+                m.ok(&["set", "1", "body=alpha changed"]);
+            }
+            let notes = || {
+                let mut notes = files(&m.path("old"));
+                notes.retain(|(name, _)| name.ends_with(".md"));
+                notes
+            };
+            let before = notes();
+            let editor = m.editor("");
+
+            m.cadet()
+                .args(args)
+                .env("EDITOR", &editor)
+                .env("VISUAL", &editor)
+                .assert()
+                .success();
+            assert_ne!(notes(), before, "{args:?}");
+            m.ok(&["undo"]);
+            assert_eq!(notes(), before, "{args:?}, edited first: {edited_first}");
+        }
+    }
+}
+
+#[test]
+fn undo_works_from_a_folder_inside_the_project() {
+    for args in [&["set", "1", "body=changed"][..], &["rm", "1"]] {
+        let m = Machine::new();
+        m.ok(&["add", "note"]);
+        let inside = m.path("old/attachments");
+        std::fs::create_dir(&inside).unwrap();
+        let before = m.note("old");
+        m.cadet().args(args).current_dir(&inside).assert().success();
+        m.cadet()
+            .arg("undo")
+            .current_dir(&inside)
+            .assert()
+            .success();
+        assert_eq!(m.note("old"), before, "{args:?}");
+    }
+}
+
+#[test]
+fn notes_already_in_a_newly_chosen_folder_survive_undo() {
+    let m = Machine::new();
+    m.ok(&["add", "old"]);
+    m.move_to("new");
+    for name in ["one", "two"] {
+        let note = format!(
+            "---\nuid: {}\nkey: WORK-{}\ntitle: {name}\nstate: todo\n---\n\n{name}\n",
+            cadet_core::TaskUid::generate().as_str(),
+            name.len() + usize::from(name == "two") + 7
+        );
+        std::fs::write(m.path("new").join(format!("{name}.md")), note).unwrap();
+    }
+    let before = files(&m.path("new"));
+    m.ok(&["set", "10", "body=changed"]);
+    let once = files(&m.path("new"));
+    m.ok(&["set", "11", "body=changed"]);
+    m.ok(&["undo"]);
+    assert_eq!(files(&m.path("new")), once);
+    m.ok(&["undo"]);
+    assert_eq!(files(&m.path("new")), before);
+}
+
+#[test]
 fn a_queued_command_stops_when_its_project_moves() {
     let m = Machine::new();
     m.ok(&["add", "note"]);
@@ -210,24 +311,16 @@ fn a_queued_command_runs_when_only_unrelated_settings_changed() {
     assert!(m.registry().contains(&m.folder("code")));
 }
 
-#[cfg(unix)]
 #[test]
 fn an_edit_is_not_recorded_against_a_project_that_moved_meanwhile() {
-    use std::os::unix::fs::PermissionsExt;
     let m = Machine::new();
     m.ok(&["add", "note"]);
     let history = m.history(&m.path("home/repos/work.git"));
-    let editor = m.path("editor.sh");
-    std::fs::write(
-        &editor,
-        format!(
-            "#!/bin/sh\nprintf 'typed\\n' >> \"$1\"\nexec '{}' project add work --path '{}'\n",
-            env!("CARGO_BIN_EXE_cadet"),
-            m.folder("new")
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let editor = m.editor(&format!(
+        "exec '{}' project add work --path '{}'",
+        env!("CARGO_BIN_EXE_cadet"),
+        m.folder("new")
+    ));
 
     m.cadet()
         .args(["edit", "1"])

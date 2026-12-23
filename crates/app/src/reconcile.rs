@@ -152,6 +152,7 @@ pub struct App {
     /// caller (the CLI) drains this and decides how to show it.
     pub(crate) warnings: std::sync::Mutex<Vec<String>>,
     pub(crate) cache_complete: std::sync::atomic::AtomicBool,
+    pub(crate) snapshot_error: std::sync::Mutex<Option<String>>,
 }
 
 impl App {
@@ -168,6 +169,7 @@ impl App {
             project,
             warnings: std::sync::Mutex::new(Vec::new()),
             cache_complete: std::sync::atomic::AtomicBool::new(false),
+            snapshot_error: std::sync::Mutex::new(None),
         }
     }
 

@@ -754,6 +754,23 @@ fn a_file_edited_outside_cadet_is_not_overwritten() {
 }
 
 #[test]
+fn a_remote_write_to_an_unrecorded_note_can_be_undone_where_it_is_stored() {
+    for args in [&["set", "WOR-2", "body=changed"][..], &["rm", "WOR-2"]] {
+        let f = Fixture::new("markdown");
+        ok(&f.studio(), &["add", "one"]);
+        ok(&f.studio(), &["add", "two"]);
+        std::fs::remove_file(f.studio().join("repos/work.git/cadet-source")).unwrap();
+        ok(&f.mac(), &["set", "WOR-1", "body=changed"]);
+        let read = || ["one.md", "two.md"].map(|name| std::fs::read(f.store().join(name)).ok());
+        let before = read();
+        ok(&f.mac(), args);
+        assert_ne!(read(), before);
+        ok(&f.studio(), &["undo"]);
+        assert_eq!(read(), before, "{args:?}");
+    }
+}
+
+#[test]
 fn a_remote_edit_leaves_unmanaged_frontmatter_and_due_spelling_alone() {
     let f = Fixture::new("markdown");
     ok(&f.studio(), &["add", "note"]);

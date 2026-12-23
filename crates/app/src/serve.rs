@@ -217,6 +217,7 @@ impl App {
         if relinked {
             self.check_links_for_client(Some(&current), &next, &cfg)?;
         }
+        self.record_before_write(&self.location(&current.uid));
         self.backend.put(
             next.clone(),
             Some(revision(&current)),

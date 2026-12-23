@@ -1755,6 +1755,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Edit { key } => {
             let k = parse_key(&app, &key)?;
             let path = app.edit_path(&k)?;
+            app.record_before_write(std::slice::from_ref(&path));
             drop(lock);
             spawn_editor(&path)?;
             let _lock = lock_project(&reg, &project)

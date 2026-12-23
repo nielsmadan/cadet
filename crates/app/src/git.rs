@@ -40,6 +40,10 @@ pub struct GitNet {
 }
 
 const SOURCE_FILE: &str = "cadet-source";
+const BEFORE_WRITE: &str = "snapshot before write";
+const BEFORE_UNDO: &str = "snapshot before undo";
+// Outranks a `.gitattributes` in the folder, so a restored file keeps its exact bytes.
+const KEEP_BYTES: &str = "* -text -filter -ident -working-tree-encoding\n";
 
 // Anything unreadable counts as history, so it is never claimed for a folder.
 fn has_history(repo_dir: &Path) -> bool {
@@ -102,6 +106,7 @@ impl GitNet {
             .arg(&self.repo_dir)
             .arg("--work-tree")
             .arg(&self.work_tree)
+            .arg("--literal-pathspecs")
             .args(args)
             .output()
             .map_err(|_| GitError::Unavailable)?;
@@ -169,6 +174,8 @@ impl GitNet {
             // on the init that actually created the repo, so a user who
             // edits this file afterwards keeps their changes.
             std::fs::write(self.repo_dir.join("info").join("exclude"), VAULT_EXCLUDE)
+                .map_err(|_| GitError::Unavailable)?;
+            std::fs::write(self.repo_dir.join("info").join("attributes"), KEEP_BYTES)
                 .map_err(|_| GitError::Unavailable)?;
         }
         if let Some(source) = &self.source {
@@ -266,52 +273,77 @@ impl GitNet {
         Ok(())
     }
 
-    /// Moves the work tree back to the state before the most recent commit.
-    /// Any uncommitted edit present at the time of the call is preserved
-    /// first as its own commit, so `undo` can never itself be the thing
-    /// that destroys unsaved work — it stays reachable in the repository's
-    /// history and reflog even after the reset.
+    // Without this a file cadet has never recorded would look newly created by the write, and
+    // undoing the write would delete it.
+    pub fn record_before_write(&self, paths: &[String]) -> Result<(), GitError> {
+        self.commit(BEFORE_WRITE, paths)
+    }
+
+    /// Reverts the files the last operation wrote, and no others. Snapshots
+    /// are not operations, so they are stepped over. Uncommitted edits to
+    /// tracked files are committed first and stay reachable in the reflog.
     pub fn undo(&self) -> Result<(), GitError> {
         self.ensure_init()?;
         if !self.head_exists()? {
             return Err(self.nothing_to_undo());
         }
-        let count: u32 = self
-            .run(&["rev-list", "--count", "HEAD"])?
-            .trim()
-            .parse()
-            .unwrap_or(0);
-        if count < 2 {
-            return Err(self.nothing_to_undo());
-        }
-
-        // Resolve the destination BEFORE taking any snapshot, or the
-        // snapshot commit shifts what HEAD~1 means.
-        let target = self.run(&["rev-parse", "HEAD~1"])?.trim().to_string();
-
-        // Preserve any uncommitted work so `undo` can never be the thing
-        // that loses it.
-        if !self.run(&["status", "--porcelain"])?.trim().is_empty() {
-            self.commit_tracked("snapshot before undo")?;
-        }
-
-        let restored = self.run(&[
-            "diff",
-            "-z",
-            "--name-only",
-            "--no-renames",
-            "--diff-filter=A",
+        let found = self.run(&[
+            "rev-list",
+            "-1",
+            "--first-parent",
+            "--parents",
+            "--extended-regexp",
+            "--invert-grep",
+            &format!("--grep=^({BEFORE_WRITE}|{BEFORE_UNDO})$"),
             "HEAD",
-            &target,
         ])?;
-        if let Some(path) = restored
-            .split('\0')
-            .find(|path| !path.is_empty() && self.work_tree.join(path).symlink_metadata().is_ok())
+        let mut commits = found.split_whitespace();
+        let (Some(operation), Some(before)) = (commits.next(), commits.next()) else {
+            return Err(self.nothing_to_undo());
+        };
+        let changes = self.run(&[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-status",
+            before,
+            operation,
+        ])?;
+        let changes: Vec<&str> = changes.split_terminator('\0').collect();
+        let (created, replaced): (Vec<_>, Vec<_>) = changes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[status, path]| (*status, self.work_tree.join(path).display().to_string()))
+            .partition(|(status, _)| *status == "A");
+        if let Some((_, path)) = replaced
+            .iter()
+            .find(|(_, path)| Path::new(path).symlink_metadata().is_ok() && !self.is_tracked(path))
         {
             return Err(GitError::WouldOverwrite(path.to_string()));
         }
 
-        self.run(&["reset", "--hard", &target])?;
+        if !self.run(&["status", "--porcelain"])?.trim().is_empty() {
+            self.commit_tracked(BEFORE_UNDO)?;
+        }
+        if !replaced.is_empty() {
+            let mut args = vec!["checkout", before, "--"];
+            args.extend(replaced.iter().map(|(_, path)| path.as_str()));
+            self.run(&args)?;
+        }
+        for (_, path) in created {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(GitError::Failed {
+                        args: vec!["remove".into(), path],
+                        stderr: e.to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.run(&["reset", "--quiet", "--mixed", before])?;
         Ok(())
     }
 }
@@ -376,6 +408,71 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\n");
     }
 
+    fn write(g: &GitNet, message: &str, path: &Path, text: &str) {
+        let paths = [path.display().to_string()];
+        g.record_before_write(&paths).unwrap();
+        std::fs::write(path, text).unwrap();
+        g.commit(message, &paths).unwrap();
+    }
+
+    #[test]
+    fn each_undo_reverts_one_write_to_files_that_were_never_recorded() {
+        let (_repo, tree, g) = setup();
+        let [a, b, other] = ["a.md", "b.md", "other.md"].map(|name| tree.path().join(name));
+        for path in [&a, &b, &other] {
+            std::fs::write(path, "before\n").unwrap();
+        }
+        write(&g, "first", &a, "after\n");
+        write(&g, "second", &b, "after\n");
+        std::fs::write(&other, "by hand\n").unwrap();
+        let read = || [&a, &b, &other].map(|path| std::fs::read_to_string(path).unwrap());
+
+        g.undo().unwrap();
+        assert_eq!(read(), ["after\n", "before\n", "by hand\n"]);
+        g.undo().unwrap();
+        assert_eq!(read(), ["before\n", "before\n", "by hand\n"]);
+        assert!(matches!(g.undo(), Err(GitError::NothingToUndo)));
+        assert_eq!(read(), ["before\n", "before\n", "by hand\n"]);
+    }
+
+    #[test]
+    fn undo_leaves_hand_edits_to_other_recorded_files_in_place() {
+        let (_repo, tree, g) = setup();
+        let [a, b] = ["a.md", "b.md"].map(|name| tree.path().join(name));
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&b, "b\n").unwrap();
+        write(&g, "first", &a, "a2\n");
+        write(&g, "second", &b, "b2\n");
+        std::fs::write(&a, "by hand\n").unwrap();
+        g.undo().unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "by hand\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "b\n");
+    }
+
+    #[test]
+    fn undo_restores_exact_bytes_whatever_the_folders_attributes_say() {
+        let (_repo, tree, g) = setup();
+        std::fs::write(tree.path().join(".gitattributes"), "* text=auto eol=lf\n").unwrap();
+        let f = tree.path().join("a.md");
+        std::fs::write(&f, "one\r\ntwo\n").unwrap();
+        write(&g, "edit", &f, "changed\n");
+        g.undo().unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"one\r\ntwo\n");
+    }
+
+    #[test]
+    fn a_file_name_is_never_read_as_a_pattern() {
+        let (repo, tree, g) = setup();
+        std::fs::write(tree.path().join("abc.md"), "unrelated\n").unwrap();
+        let f = tree.path().join("a*.md");
+        std::fs::write(&f, "one\n").unwrap();
+        write(&g, "edit", &f, "two\n");
+        let tracked = raw_git(repo.path(), tree.path(), &["ls-files"]);
+        assert_eq!(tracked.trim(), "a*.md");
+        g.undo().unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\n");
+    }
+
     #[test]
     fn undo_does_not_overwrite_an_untracked_file() {
         let (_repo, tree, g) = setup();
@@ -386,7 +483,9 @@ mod tests {
         std::fs::remove_file(&f).unwrap();
         g.commit("delete", &path).unwrap();
         std::fs::write(&f, "written by hand\n").unwrap();
-        assert!(matches!(g.undo(), Err(GitError::WouldOverwrite(path)) if path == "a.md"));
+        assert!(
+            matches!(g.undo(), Err(GitError::WouldOverwrite(path)) if path == f.display().to_string())
+        );
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "written by hand\n");
     }
 

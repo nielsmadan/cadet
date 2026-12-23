@@ -1258,6 +1258,12 @@ impl cadet_core::Backend for IncompleteBackend {
         }
         self.inner.put(task, expected, options)
     }
+    fn location_of(
+        &self,
+        uid: cadet_core::TaskUid,
+    ) -> Result<Option<String>, cadet_core::BackendError> {
+        self.inner.location_of(uid)
+    }
     fn delete(
         &self,
         uid: cadet_core::TaskUid,
@@ -2360,6 +2366,27 @@ fn the_safety_net_never_touches_a_file_cadet_did_not_write() {
         "notes I care about, now edited\n",
         "undo reverted a file cadet never wrote"
     );
+}
+
+#[test]
+fn a_write_whose_earlier_state_was_not_recorded_is_left_out_of_undo() {
+    let f = fixture();
+    f.app.add("first").unwrap();
+    let task = f.app.add("second").unwrap();
+    f.app.set_state(&task.key, "doing").unwrap();
+    let path = f.vault_path.join("second.md");
+    let paths = [path.display().to_string()];
+    let lock = f.repo_dir.join("index.lock");
+    std::fs::write(&path, "edited by hand\n").unwrap();
+    std::fs::write(&lock, "").unwrap();
+    f.app.record_before_write(&paths);
+    std::fs::remove_file(&lock).unwrap();
+    let before = commit_count(&f.repo_dir, &f.vault_path);
+
+    f.app.record_edit(&task.key, &paths[0]);
+    assert_eq!(commit_count(&f.repo_dir, &f.vault_path), before);
+    let warnings = f.app.drain_warnings();
+    assert!(warnings[0].contains("could not record it"), "{warnings:?}");
 }
 
 /// A backend with no work tree (e.g. SQLite-backed) has nothing for git to
