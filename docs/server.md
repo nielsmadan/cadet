@@ -282,6 +282,11 @@ With configured projects, any project route can answer `503`, `POST /v1/projects
 `ProjectConfigResponse.checks_operations` tells a client that the server checks the `operation`
 sent with a task `PUT`.
 
+A client may send `X-Cadet-Command: <ULID>` with a task `PUT` or `DELETE`, using one value for all
+requests of a command. Configured Markdown projects record it, so one `cadet undo` on the server's
+machine reverts the whole command. Any other value is ignored, and each request is then its own
+undo step.
+
 Error responses use JSON `{"code": "<snake_case>", "message": "..."}` (`ErrorResponse` in
 `crates/remote-protocol/src/lib.rs`).
 

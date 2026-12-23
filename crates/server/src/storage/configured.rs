@@ -368,6 +368,7 @@ impl Storage for ConfiguredStorage {
                     task,
                     expected,
                     operation: intent.operation,
+                    command: intent.command,
                     normalize_due_spelling: intent.normalize_due_spelling,
                 })?;
                 Ok((revision, served.change_seq_after_write(app)))
@@ -380,10 +381,11 @@ impl Storage for ConfiguredStorage {
         project_id: &str,
         uid: TaskUid,
         expected: Option<Revision>,
+        command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<i64, StorageError>> {
         self.on_project(project_id, move |served| {
             served.with_reconciled(Some(&uid), |app| {
-                app.delete_for_client(&uid, expected)?;
+                app.delete_for_client(&uid, expected, command)?;
                 Ok(served.change_seq_after_write(app))
             })
         })

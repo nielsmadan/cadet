@@ -3,10 +3,10 @@ use cadet_core::{
     Snapshot, Task, TaskKey, TaskUid, revision,
 };
 use cadet_remote_protocol::{
-    CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse, NextKeyRequest,
-    NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest, PutTaskResponse,
-    ScanResponse, TaskDto, UnownedResponse, UpdateProjectConfigRequest, WriteOperationDto,
-    validate_project_id,
+    COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
+    NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest,
+    PutTaskResponse, ScanResponse, TaskDto, UnownedResponse, UpdateProjectConfigRequest,
+    WriteOperationDto, validate_project_id,
 };
 pub use cadet_remote_protocol::{is_non_loopback_http, normalize_base_url};
 use std::collections::BTreeMap;
@@ -40,6 +40,7 @@ pub struct RemoteBackend {
     token: String,
     config_cache: Arc<RwLock<Option<CachedConfig>>>,
     checks_operations: Arc<AtomicBool>,
+    command: String,
 }
 
 impl fmt::Debug for RemoteBackend {
@@ -90,6 +91,7 @@ impl RemoteBackend {
             token,
             config_cache: Arc::new(RwLock::new(None)),
             checks_operations: Arc::new(AtomicBool::new(false)),
+            command: TaskUid::generate().as_str().to_owned(),
         })
     }
 
@@ -478,6 +480,7 @@ impl Backend for RemoteBackend {
             .agent
             .put(&url)
             .header("Authorization", self.bearer_header())
+            .header(COMMAND_HEADER, &self.command)
             .send_json(&body)
             .map_err(|err| self.map_transport_error(err))?;
 
@@ -496,7 +499,8 @@ impl Backend for RemoteBackend {
         let mut req = self
             .agent
             .delete(&url)
-            .header("Authorization", self.bearer_header());
+            .header("Authorization", self.bearer_header())
+            .header(COMMAND_HEADER, &self.command);
         if let Some(rev) = expected {
             req = req.query("expected_revision", rev.as_str());
         }

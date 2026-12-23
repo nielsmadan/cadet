@@ -29,8 +29,9 @@ pub enum ScanResult {
     },
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WriteIntent {
+    pub command: Option<TaskUid>,
     pub operation: Option<WriteOperation>,
     pub normalize_due_spelling: bool,
 }
@@ -100,6 +101,7 @@ pub trait Storage: Send + Sync + 'static {
         project_id: &str,
         uid: TaskUid,
         expected: Option<Revision>,
+        command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<i64, StorageError>>;
     fn scan(
         &self,

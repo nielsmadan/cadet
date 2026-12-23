@@ -1,3 +1,4 @@
+use crate::git::for_command;
 use crate::reconcile::{App, AppError};
 use cadet_core::*;
 use cadet_store_sqlite::{SnapshotCommit, TaskSummary};
@@ -699,11 +700,15 @@ impl App {
     /// `cadet rm`, for any number of keys. Ten keys leave one commit.
     pub fn delete_many(&self, keys: &[TaskKey]) -> Result<Vec<TaskKey>, AppError> {
         let tasks = self.resolve_batch(keys)?;
-        self.delete_tasks(&tasks)?;
+        self.delete_tasks(&tasks, None)?;
         Ok(tasks.into_iter().map(|t| t.key).collect())
     }
 
-    pub(crate) fn delete_tasks(&self, tasks: &[Task]) -> Result<(), AppError> {
+    pub(crate) fn delete_tasks(
+        &self,
+        tasks: &[Task],
+        command: Option<&TaskUid>,
+    ) -> Result<(), AppError> {
         self.check_deletion_dependencies(tasks)?;
         self.record_before_write(&self.locations(tasks));
         let mut paths = Vec::new();
@@ -724,11 +729,12 @@ impl App {
             // it.
             self.index.forget(&self.project, &task.uid)?;
         }
-        match tasks {
-            [] => {}
-            [one] => self.finish_batch(&format!("remove {}", one.key), &paths),
-            many => self.finish_batch(&format!("remove {} task(s)", many.len()), &paths),
-        }
+        let message = match tasks {
+            [] => return Ok(()),
+            [one] => format!("remove {}", one.key),
+            many => format!("remove {} task(s)", many.len()),
+        };
+        self.finish_batch(&for_command(&message, command), &paths);
         Ok(())
     }
 

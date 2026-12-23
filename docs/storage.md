@@ -188,7 +188,8 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   has never recorded can be undone. If that snapshot fails, the write is left out of the history,
   with a warning.
 - `cadet undo` restores the files changed by the last commit that is not a snapshot, byte for byte,
-  and moves the history back to just before it. Other files stay as they are. Uncommitted edits
+  and moves the history back to just before it. A command sent to `cadet-server` writes one commit
+  per task; undo reverts them together unless another write came in between. Other files stay as they are. Uncommitted edits
   to tracked files are committed first and stay reachable in the reflog. It stops if it would
   overwrite a file Cadet does not track.
 - A failed commit (no `git`, a broken repository) is a warning; the task write still stands.

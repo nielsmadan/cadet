@@ -662,6 +662,7 @@ impl Storage for SqliteStorage {
         project_id: &str,
         uid: TaskUid,
         expected: Option<Revision>,
+        _command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<i64, StorageError>> {
         let project_id = project_id.to_string();
         let retention_secs = self.inner.tombstone_retention_secs;

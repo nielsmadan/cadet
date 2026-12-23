@@ -61,6 +61,17 @@ impl Machine {
         std::fs::read_to_string(self.path("home/config.toml")).unwrap()
     }
 
+    fn uids(&self) -> Vec<String> {
+        ["1", "2", "3"]
+            .iter()
+            .map(|key| {
+                let shown: serde_json::Value =
+                    serde_json::from_str(&self.ok(&["show", key, "--json"])).unwrap();
+                shown["task"]["uid"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
     fn note(&self, folder: &str) -> String {
         std::fs::read_to_string(self.path(folder).join("note.md")).unwrap()
     }
@@ -217,6 +228,7 @@ fn the_first_write_to_an_unrecorded_note_can_be_undone() {
                 notes
             };
             let before = notes();
+            let uids = m.uids();
             let editor = m.editor("");
 
             m.cadet()
@@ -226,8 +238,43 @@ fn the_first_write_to_an_unrecorded_note_can_be_undone() {
                 .assert()
                 .success();
             assert_ne!(notes(), before, "{args:?}");
+            // Renaming a state rewrites every task, so no other task file is unrelated to it.
+            let unrelated: &[&str] = match args[0] {
+                "project" => &["mine.md"],
+                _ => &["mine.md", "alpha.md"],
+            };
+            let by_hand = |notes: Vec<(String, String)>| -> Vec<(String, String)> {
+                notes
+                    .into_iter()
+                    .map(|(name, text)| match unrelated.contains(&name.as_str()) {
+                        true => (name, format!("{text}by hand  \r\n")),
+                        false => (name, text),
+                    })
+                    .collect()
+            };
+            for name in unrelated {
+                let path = m.path("old").join(name);
+                let text = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, format!("{text}by hand  \r\n")).unwrap();
+            }
+
             m.ok(&["undo"]);
-            assert_eq!(notes(), before, "{args:?}, edited first: {edited_first}");
+            let restored = by_hand(before);
+            assert_eq!(notes(), restored, "{args:?}, edited first: {edited_first}");
+            assert_eq!(m.uids(), uids, "{args:?}, edited first: {edited_first}");
+
+            if edited_first {
+                m.ok(&["undo"]);
+                assert!(!m.ok(&["show", "1"]).contains("alpha changed"));
+                let others = |mut notes: Vec<(String, String)>| {
+                    notes.retain(|(name, _)| name != "alpha.md");
+                    notes
+                };
+                assert_eq!(others(notes()), others(restored), "{args:?}");
+            } else {
+                m.refused(&["undo"], "earlier history is kept in");
+                assert_eq!(notes(), restored, "{args:?}");
+            }
         }
     }
 }

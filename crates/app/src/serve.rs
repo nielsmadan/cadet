@@ -1,3 +1,4 @@
+use crate::git::for_command;
 use crate::reconcile::{App, AppError};
 use crate::write::{validate_blocked_entry, validate_due};
 use cadet_core::*;
@@ -9,6 +10,7 @@ pub struct ClientWrite {
     pub expected: Option<Revision>,
     // `None` comes from a client too old to name its operation.
     pub operation: Option<WriteOperation>,
+    pub command: Option<TaskUid>,
     pub normalize_due_spelling: bool,
 }
 
@@ -110,7 +112,7 @@ impl App {
         let Some(current) = self.backend.get(write.task.uid.clone())? else {
             return match write.expected {
                 Some(_) => Err(BackendError::RevisionMismatch.into()),
-                None => self.create_for_client(write.task, write.operation),
+                None => self.create_for_client(write.task, write.operation, write.command.as_ref()),
             };
         };
         match write.expected.as_ref() {
@@ -126,6 +128,7 @@ impl App {
         &self,
         mut task: Task,
         operation: Option<WriteOperation>,
+        command: Option<&TaskUid>,
     ) -> Result<Revision, AppError> {
         if !matches!(operation, None | Some(WriteOperation::Edit)) {
             return Err(AppError::ClaimConflict);
@@ -160,7 +163,7 @@ impl App {
                 task.key
             ));
         }
-        self.finish_client_write(&task, &format!("add {}: {}", task.key, task.title))
+        self.finish_client_write(&task, &format!("add {}: {}", task.key, task.title), command)
     }
 
     fn edit_for_client(&self, current: Task, write: ClientWrite) -> Result<Revision, AppError> {
@@ -233,7 +236,7 @@ impl App {
         } else {
             format!("update {}", next.key)
         };
-        self.finish_client_write(&next, &message)
+        self.finish_client_write(&next, &message, write.command.as_ref())
     }
 
     fn check_links_for_client(
@@ -281,9 +284,14 @@ impl App {
         Ok(())
     }
 
-    fn finish_client_write(&self, task: &Task, message: &str) -> Result<Revision, AppError> {
+    fn finish_client_write(
+        &self,
+        task: &Task,
+        message: &str,
+        command: Option<&TaskUid>,
+    ) -> Result<Revision, AppError> {
         self.refresh_cache_or_warn();
-        self.commit_or_warn(message, &self.location(&task.uid));
+        self.commit_or_warn(&for_command(message, command), &self.location(&task.uid));
         Ok(self
             .backend
             .get(task.uid.clone())
@@ -296,6 +304,7 @@ impl App {
         &self,
         uid: &TaskUid,
         expected: Option<Revision>,
+        command: Option<TaskUid>,
     ) -> Result<(), AppError> {
         let Some(expected) = expected else {
             return refused("a delete must name the revision it was based on");
@@ -307,6 +316,6 @@ impl App {
         if revision(&task) != expected {
             return Err(BackendError::RevisionMismatch.into());
         }
-        self.delete_tasks(&[task])
+        self.delete_tasks(&[task], command.as_ref())
     }
 }

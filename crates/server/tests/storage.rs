@@ -349,7 +349,7 @@ async fn assert_contract_task_crud_and_undeclared_fields(s: &dyn Storage) {
     s.save_project_config("crud", hide_count_cfg, None)
         .await
         .unwrap();
-    s.delete_task("crud", shrunk.uid.clone(), None)
+    s.delete_task("crud", shrunk.uid.clone(), None, None)
         .await
         .unwrap();
 
@@ -396,7 +396,7 @@ async fn assert_contract_conditional_writes_and_missing_targets(s: &dyn Storage)
         StorageError::ProjectNotFound(_)
     ));
     assert!(matches!(
-        s.delete_task("nope", missing_uid.clone(), None)
+        s.delete_task("nope", missing_uid.clone(), None, None)
             .await
             .unwrap_err(),
         StorageError::ProjectNotFound(_)
@@ -427,7 +427,7 @@ async fn assert_contract_conditional_writes_and_missing_targets(s: &dyn Storage)
         StorageError::RevisionMismatch
     ));
     assert!(matches!(
-        s.delete_task("cas", task.uid.clone(), None)
+        s.delete_task("cas", task.uid.clone(), None, None)
             .await
             .unwrap_err(),
         StorageError::NotFound(_)
@@ -459,12 +459,12 @@ async fn assert_contract_conditional_writes_and_missing_targets(s: &dyn Storage)
         StorageError::RevisionMismatch
     ));
     assert!(matches!(
-        s.delete_task("cas", task.uid.clone(), Some(rev1))
+        s.delete_task("cas", task.uid.clone(), Some(rev1), None)
             .await
             .unwrap_err(),
         StorageError::RevisionMismatch
     ));
-    s.delete_task("cas", task.uid.clone(), Some(rev2))
+    s.delete_task("cas", task.uid.clone(), Some(rev2), None)
         .await
         .unwrap();
     assert!(s.get_task("cas", task.uid).await.unwrap().is_none());
@@ -589,7 +589,7 @@ async fn assert_contract_cross_project_isolation(s: &dyn Storage) {
         Some(task_b.clone())
     );
 
-    s.delete_task("iso-a", shared_uid.clone(), None)
+    s.delete_task("iso-a", shared_uid.clone(), None, None)
         .await
         .unwrap();
     assert!(
@@ -659,7 +659,10 @@ async fn allocate_key_number_is_monotonic_and_concurrent() {
         51
     );
 
-    storage.delete_task("keys", jumped.uid, None).await.unwrap();
+    storage
+        .delete_task("keys", jumped.uid, None, None)
+        .await
+        .unwrap();
     assert_eq!(
         storage.allocate_key_number("keys", "WRK").await.unwrap(),
         52
@@ -765,7 +768,7 @@ async fn multi_client_cursors_tombstone_retention_and_epoch_fallback() {
     }
 
     storage
-        .delete_task("sync", t1.uid.clone(), None)
+        .delete_task("sync", t1.uid.clone(), None, None)
         .await
         .unwrap();
 
@@ -811,7 +814,7 @@ async fn multi_client_cursors_tombstone_retention_and_epoch_fallback() {
     assert!(revived_deletes.is_empty());
 
     storage
-        .delete_task("sync", t2.uid.clone(), None)
+        .delete_task("sync", t2.uid.clone(), None, None)
         .await
         .unwrap();
     let ScanResult::Delta {
@@ -886,7 +889,7 @@ async fn multi_client_cursors_tombstone_retention_and_epoch_fallback() {
         panic!("expected snapshot");
     };
     forever
-        .delete_task("keep", tk.uid.clone(), None)
+        .delete_task("keep", tk.uid.clone(), None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -923,7 +926,7 @@ async fn multi_client_cursors_tombstone_retention_and_epoch_fallback() {
         panic!("expected snapshot");
     };
     storage
-        .delete_task("sync-other", other_task.uid.clone(), None)
+        .delete_task("sync-other", other_task.uid.clone(), None, None)
         .await
         .unwrap();
     let other_after_prune = storage
@@ -974,7 +977,7 @@ async fn delete_task_auto_prunes_expired_tombstones() {
     };
 
     storage
-        .delete_task("auto", t1.uid.clone(), None)
+        .delete_task("auto", t1.uid.clone(), None, None)
         .await
         .unwrap();
 
@@ -987,7 +990,7 @@ async fn delete_task_auto_prunes_expired_tombstones() {
     drop(raw);
 
     storage
-        .delete_task("auto", t2.uid.clone(), None)
+        .delete_task("auto", t2.uid.clone(), None, None)
         .await
         .unwrap();
 
@@ -1094,7 +1097,7 @@ async fn concurrent_wal_writers_and_readers_stay_consistent() {
                 seqs.lock().await.push(seq2);
 
                 if i % 3 == 0 {
-                    let seq3 = s.delete_task("wal", t.uid, None).await.unwrap();
+                    let seq3 = s.delete_task("wal", t.uid, None, None).await.unwrap();
                     seqs.lock().await.push(seq3);
                 }
             }

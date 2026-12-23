@@ -754,19 +754,53 @@ fn a_file_edited_outside_cadet_is_not_overwritten() {
 }
 
 #[test]
-fn a_remote_write_to_an_unrecorded_note_can_be_undone_where_it_is_stored() {
-    for args in [&["set", "WOR-2", "body=changed"][..], &["rm", "WOR-2"]] {
-        let f = Fixture::new("markdown");
-        ok(&f.studio(), &["add", "one"]);
-        ok(&f.studio(), &["add", "two"]);
-        std::fs::remove_file(f.studio().join("repos/work.git/cadet-source")).unwrap();
-        ok(&f.mac(), &["set", "WOR-1", "body=changed"]);
-        let read = || ["one.md", "two.md"].map(|name| std::fs::read(f.store().join(name)).ok());
-        let before = read();
-        ok(&f.mac(), args);
-        assert_ne!(read(), before);
-        ok(&f.studio(), &["undo"]);
-        assert_eq!(read(), before, "{args:?}");
+fn one_undo_on_the_studio_reverts_one_remote_command() {
+    for args in [
+        &["set", "WOR-2", "body=changed"][..],
+        &["rm", "WOR-2"],
+        &["rm", "WOR-2", "WOR-3"],
+        &["done", "WOR-2", "WOR-3"],
+    ] {
+        for edited_first in [true, false] {
+            let f = Fixture::new("markdown");
+            for title in ["one", "two", "three"] {
+                ok(&f.studio(), &["add", title]);
+            }
+            std::fs::remove_file(f.studio().join("repos/work.git/cadet-source")).unwrap();
+            let read = |name: &str| std::fs::read(f.store().join(name)).ok();
+            let uid = |key: &str| {
+                let shown: Value =
+                    serde_json::from_str(&ok(&f.studio(), &["show", key, "--json"])).unwrap();
+                shown["task"]["uid"].clone()
+            };
+            let one = read("one.md");
+            if edited_first {
+                ok(&f.mac(), &["set", "WOR-1", "body=changed"]);
+            }
+            let written = || ["two.md", "three.md"].map(read);
+            let before = written();
+            let uids = ["WOR-2", "WOR-3"].map(uid);
+
+            ok(&f.mac(), args);
+            assert_ne!(written(), before);
+            let by_hand = [read("one.md").unwrap(), b"by hand  \r\n".to_vec()].concat();
+            std::fs::write(f.store().join("one.md"), &by_hand).unwrap();
+            std::fs::write(f.store().join("mine.md"), "not a task\n").unwrap();
+
+            ok(&f.studio(), &["undo"]);
+            assert_eq!(written(), before, "{args:?}, edited first: {edited_first}");
+            assert_eq!(["WOR-2", "WOR-3"].map(uid), uids, "{args:?}");
+            assert_eq!(read("one.md").unwrap(), by_hand, "{args:?}");
+            assert_eq!(read("mine.md").unwrap(), b"not a task\n");
+
+            if edited_first {
+                ok(&f.studio(), &["undo"]);
+                assert_eq!(read("one.md"), one, "{args:?}");
+            } else {
+                refused(&f.studio(), &["undo"], "earlier history is kept in");
+            }
+            assert_eq!(written(), before, "{args:?}");
+        }
     }
 }
 

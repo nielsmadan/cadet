@@ -1,3 +1,4 @@
+use cadet_core::TaskUid;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -42,8 +43,24 @@ pub struct GitNet {
 const SOURCE_FILE: &str = "cadet-source";
 const BEFORE_WRITE: &str = "snapshot before write";
 const BEFORE_UNDO: &str = "snapshot before undo";
+const COMMAND: &str = "Cadet-Command: ";
 // Outranks a `.gitattributes` in the folder, so a restored file keeps its exact bytes.
 const KEEP_BYTES: &str = "* -text -filter -ident -working-tree-encoding\n";
+
+// Commits in a row that name the same command are undone as one.
+pub(crate) fn for_command(message: &str, command: Option<&TaskUid>) -> String {
+    command.map_or_else(
+        || message.to_owned(),
+        |id| format!("{message}\n\n{COMMAND}{}", id.as_str()),
+    )
+}
+
+struct Operation {
+    before: String,
+    command: Option<String>,
+    created: Vec<String>,
+    replaced: Vec<String>,
+}
 
 // Anything unreadable counts as history, so it is never claimed for a folder.
 fn has_history(repo_dir: &Path) -> bool {
@@ -279,14 +296,7 @@ impl GitNet {
         self.commit(BEFORE_WRITE, paths)
     }
 
-    /// Reverts the files the last operation wrote, and no others. Snapshots
-    /// are not operations, so they are stepped over. Uncommitted edits to
-    /// tracked files are committed first and stay reachable in the reflog.
-    pub fn undo(&self) -> Result<(), GitError> {
-        self.ensure_init()?;
-        if !self.head_exists()? {
-            return Err(self.nothing_to_undo());
-        }
+    fn last_operation(&self, from: &str) -> Result<Option<Operation>, GitError> {
         let found = self.run(&[
             "rev-list",
             "-1",
@@ -295,12 +305,17 @@ impl GitNet {
             "--extended-regexp",
             "--invert-grep",
             &format!("--grep=^({BEFORE_WRITE}|{BEFORE_UNDO})$"),
-            "HEAD",
+            from,
         ])?;
         let mut commits = found.split_whitespace();
         let (Some(operation), Some(before)) = (commits.next(), commits.next()) else {
-            return Err(self.nothing_to_undo());
+            return Ok(None);
         };
+        let command = self
+            .run(&["show", "--no-patch", "--format=%b", operation])?
+            .trim()
+            .strip_prefix(COMMAND)
+            .map(str::to_owned);
         let changes = self.run(&[
             "diff-tree",
             "-r",
@@ -311,39 +326,78 @@ impl GitNet {
             operation,
         ])?;
         let changes: Vec<&str> = changes.split_terminator('\0').collect();
-        let (created, replaced): (Vec<_>, Vec<_>) = changes
-            .as_chunks::<2>()
-            .0
+        let paths = |created: bool| {
+            changes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|[status, _]| (*status == "A") == created)
+                .map(|[_, path]| self.work_tree.join(path).display().to_string())
+                .collect()
+        };
+        Ok(Some(Operation {
+            before: before.to_owned(),
+            command,
+            created: paths(true),
+            replaced: paths(false),
+        }))
+    }
+
+    /// Reverts the files the last operation wrote, and no others. Snapshots
+    /// are not operations, so they are stepped over. Uncommitted edits to
+    /// tracked files are committed first and stay reachable in the reflog.
+    pub fn undo(&self) -> Result<(), GitError> {
+        self.ensure_init()?;
+        if !self.head_exists()? {
+            return Err(self.nothing_to_undo());
+        }
+        let Some(last) = self.last_operation("HEAD")? else {
+            return Err(self.nothing_to_undo());
+        };
+        let mut operations = vec![last];
+        while let Some(newer) = operations.last().filter(|o| o.command.is_some()) {
+            match self.last_operation(&newer.before)? {
+                Some(older) if older.command == newer.command => operations.push(older),
+                _ => break,
+            }
+        }
+        if let Some(path) = operations
             .iter()
-            .map(|[status, path]| (*status, self.work_tree.join(path).display().to_string()))
-            .partition(|(status, _)| *status == "A");
-        if let Some((_, path)) = replaced
-            .iter()
-            .find(|(_, path)| Path::new(path).symlink_metadata().is_ok() && !self.is_tracked(path))
+            .flat_map(|o| &o.replaced)
+            .find(|path| Path::new(path).symlink_metadata().is_ok() && !self.is_tracked(path))
         {
-            return Err(GitError::WouldOverwrite(path.to_string()));
+            return Err(GitError::WouldOverwrite(path.clone()));
         }
 
         if !self.run(&["status", "--porcelain"])?.trim().is_empty() {
             self.commit_tracked(BEFORE_UNDO)?;
         }
-        if !replaced.is_empty() {
-            let mut args = vec!["checkout", before, "--"];
-            args.extend(replaced.iter().map(|(_, path)| path.as_str()));
+        for operation in &operations {
+            self.revert(operation)?;
+        }
+        if let Some(oldest) = operations.last() {
+            self.run(&["reset", "--quiet", "--mixed", &oldest.before])?;
+        }
+        Ok(())
+    }
+
+    fn revert(&self, operation: &Operation) -> Result<(), GitError> {
+        if !operation.replaced.is_empty() {
+            let mut args = vec!["checkout", &operation.before, "--"];
+            args.extend(operation.replaced.iter().map(String::as_str));
             self.run(&args)?;
         }
-        for (_, path) in created {
-            match std::fs::remove_file(&path) {
+        for path in &operation.created {
+            match std::fs::remove_file(path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err(GitError::Failed {
-                        args: vec!["remove".into(), path],
+                        args: vec!["remove".into(), path.clone()],
                         stderr: e.to_string(),
                     });
                 }
                 _ => {}
             }
         }
-        self.run(&["reset", "--quiet", "--mixed", before])?;
         Ok(())
     }
 }
@@ -433,6 +487,54 @@ mod tests {
         assert_eq!(read(), ["before\n", "before\n", "by hand\n"]);
         assert!(matches!(g.undo(), Err(GitError::NothingToUndo)));
         assert_eq!(read(), ["before\n", "before\n", "by hand\n"]);
+    }
+
+    #[test]
+    fn undo_reverts_a_run_of_commits_from_one_command_together() {
+        let (_repo, tree, g) = setup();
+        let [a, b, c] = ["a.md", "b.md", "c.md"].map(|name| tree.path().join(name));
+        for path in [&a, &b, &c] {
+            std::fs::write(path, "before\n").unwrap();
+        }
+        let [first, second] = [TaskUid::generate(), TaskUid::generate()];
+        let read = || [&a, &b, &c].map(|path| std::fs::read_to_string(path).ok());
+        let is = |texts: [&str; 3]| texts.map(|text| Some(text.to_owned()));
+
+        write(&g, &for_command("one", Some(&first)), &a, "first\n");
+        write(&g, &for_command("one", Some(&second)), &a, "second\n");
+        write(&g, &for_command("two", Some(&second)), &b, "second\n");
+        write(&g, &for_command("three", Some(&second)), &a, "again\n");
+        let paths = [c.display().to_string()];
+        g.record_before_write(&paths).unwrap();
+        std::fs::remove_file(&c).unwrap();
+        g.commit(&for_command("four", Some(&second)), &paths)
+            .unwrap();
+
+        g.undo().unwrap();
+        assert_eq!(read(), is(["first\n", "before\n", "before\n"]));
+        g.undo().unwrap();
+        assert_eq!(read(), is(["before\n", "before\n", "before\n"]));
+    }
+
+    #[test]
+    fn a_refused_undo_changes_none_of_the_commands_files() {
+        let (_repo, tree, g) = setup();
+        let [a, b] = ["a.md", "b.md"].map(|name| tree.path().join(name));
+        let command = TaskUid::generate();
+        for path in [&a, &b] {
+            std::fs::write(path, "before\n").unwrap();
+        }
+        for path in [&a, &b] {
+            let paths = [path.display().to_string()];
+            g.record_before_write(&paths).unwrap();
+            std::fs::remove_file(path).unwrap();
+            g.commit(&for_command("remove", Some(&command)), &paths)
+                .unwrap();
+        }
+        std::fs::write(&a, "written since\n").unwrap();
+        assert!(matches!(g.undo(), Err(GitError::WouldOverwrite(_))));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "written since\n");
+        assert!(!b.exists());
     }
 
     #[test]

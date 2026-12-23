@@ -243,6 +243,7 @@ impl Storage for FailingStorage {
         _project_id: &str,
         _uid: TaskUid,
         _expected: Option<Revision>,
+        _command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<i64, StorageError>> {
         Box::pin(async { Err(StorageError::Internal("secret".into())) })
     }
