@@ -544,4 +544,98 @@ mod tests {
             .collect();
         assert_eq!(kept, [(ours.uid, "ONE-1".to_owned(), "todo".to_owned())]);
     }
+
+    #[test]
+    fn a_request_never_pairs_a_database_with_the_config_of_another_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [home, other, aside] = ["home", "other", "aside"].map(|name| root.join(name));
+        let registry_toml = format!(
+            "[projects.work]\nbackend = \"local-db\"\npath = '{}'\n",
+            home.join("work.db").display()
+        );
+        std::fs::write(root.join("config.toml"), registry_toml).unwrap();
+        let swap = || {
+            std::fs::rename(&home, &aside).unwrap();
+            std::fs::rename(&other, &home).unwrap();
+        };
+        let restore = || {
+            std::fs::rename(&home, &other).unwrap();
+            std::fs::rename(&aside, &home).unwrap();
+        };
+        let load = || Registry::load_existing(root.clone()).unwrap();
+        let lock = cadet_registry::lock_project(&root, "work", |_| {}).unwrap();
+        for (folder, prefix, initial) in [(&other, "TWO", "inbox"), (&home, "ONE", "todo")] {
+            let data = root.join(prefix);
+            std::fs::create_dir(folder).unwrap();
+            std::fs::create_dir(&data).unwrap();
+            let config = format!(
+                "[project]\nid = \"work\"\nprefix = \"{prefix}\"\n[workflow]\n\
+                 states = [\"{initial}\", \"done\"]\ninitial = \"{initial}\"\n"
+            );
+            std::fs::write(folder.join("work.toml"), config).unwrap();
+            std::os::unix::fs::symlink(data.join("tasks.db"), folder.join("work.db")).unwrap();
+        }
+        let request = |project: Option<cadet_registry::Project>| {
+            let registry = load();
+            Served {
+                project: project.unwrap_or_else(|| registry.find("work").unwrap().clone()),
+                registry,
+                lock: &lock,
+            }
+        };
+        let add = |title: &'static str| {
+            let registry = load();
+            let project = registry.find("work").unwrap();
+            let app = registry.open_local_app(project, &lock, MissingStore::Create);
+            let task = app.unwrap().add(title).unwrap();
+            (task.uid, task.key.to_string(), task.state)
+        };
+        let stored = || {
+            let tasks = request(None).with_reconciled(None, |app| app.reconciled_tasks());
+            let tasks = tasks.unwrap().into_iter();
+            tasks
+                .map(|t| (t.uid, t.key.to_string(), t.state))
+                .collect::<Vec<_>>()
+        };
+        let ours = add("ours");
+        swap();
+        let theirs = add("theirs");
+        restore();
+
+        let select = |resolve: &dyn Fn(&Path) -> PathBuf| {
+            let mut project = load().find("work").unwrap().clone();
+            let name = "work.db".as_ref();
+            project.place = Some(cadet_registry::Place::select(&home, name, resolve));
+            request(Some(project))
+        };
+
+        let only_while_resolving = select(&|path| {
+            swap();
+            let found = path.canonicalize().unwrap();
+            restore();
+            found
+        });
+        assert!(only_while_resolving.config().unwrap().0.contains("ONE"));
+        let tasks = only_while_resolving.with_reconciled(None, |app| app.reconciled_tasks());
+        assert_eq!(tasks.unwrap()[0].uid, ours.0);
+
+        let swapped = std::cell::Cell::new(false);
+        let once_resolved = select(&|path| {
+            let found = path.canonicalize().unwrap();
+            if !swapped.replace(true) {
+                swap();
+            }
+            found
+        });
+        assert!(matches!(
+            once_resolved.config(),
+            Err(StorageError::Unavailable(_))
+        ));
+        let refused = once_resolved.with_reconciled(None, |app| app.add("new"));
+        assert!(matches!(refused, Err(StorageError::Unavailable(_))));
+        assert_eq!(stored(), [theirs]);
+        restore();
+        assert_eq!(stored(), [ours]);
+    }
 }

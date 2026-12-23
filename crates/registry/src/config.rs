@@ -173,9 +173,8 @@ fn place_of(backend: BackendKind, path: &Path) -> Option<Place> {
         // The config sits next to the configured name, not next to the file it may link to.
         BackendKind::LocalDb => {
             let path = std::path::absolute(path).ok()?;
-            let named = resolved(path.parent()?).join(path.file_name()?);
-            let config = named.with_extension("toml");
-            Some(Place::bound(resolved(&named), config))
+            let folder = resolved(path.parent()?);
+            Some(Place::select(&folder, path.file_name()?, resolved))
         }
         BackendKind::Remote => None,
     }

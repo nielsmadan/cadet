@@ -34,6 +34,38 @@ fn may_match(one: &Option<FolderId>, other: &Option<FolderId>) -> bool {
     one.is_none() || other.is_none() || one == other
 }
 
+fn follow(
+    opened: &Folder,
+    folder: &Path,
+    named: &Path,
+    resolve: impl Fn(&Path) -> PathBuf,
+) -> PathBuf {
+    let mut store = named.to_path_buf();
+    // As many links in a row as Linux follows.
+    for _ in 0..40 {
+        let Some(target) = store.file_name().and_then(|name| opened.read_link(name)) else {
+            break;
+        };
+        let target = folder.join(target);
+        let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+            return resolve(&target);
+        };
+        let parent = resolve(parent);
+        store = parent.join(name);
+        if parent != folder {
+            return resolve(&store);
+        }
+    }
+    // The name as the filesystem spells it, which may differ in case.
+    let spelled = resolve(&store);
+    let same_name = spelled.parent() == store.parent()
+        && spelled
+            .file_name()
+            .zip(store.file_name())
+            .is_some_and(|(one, other)| one.eq_ignore_ascii_case(other));
+    if same_name { spelled } else { store }
+}
+
 impl Place {
     pub fn new(store: PathBuf, config: PathBuf) -> Self {
         Self {
@@ -43,17 +75,28 @@ impl Place {
         }
     }
 
-    // Also remembers which folders these are, so that others taking their paths are noticed.
-    pub fn bound(store: PathBuf, config: PathBuf) -> Self {
-        let id = |path: &Path| path.parent().and_then(FolderId::at);
-        let folders = Some(Folders {
-            store: id(&store),
-            config: id(&config),
-        });
+    // The database `name` in `folder` and the config next to that name. The folder is opened
+    // first and links in it are read through it, so both files are chosen from one folder even
+    // if another takes its path meanwhile. The folders are remembered for later checks.
+    pub fn select(folder: &Path, name: &OsStr, resolve: impl Fn(&Path) -> PathBuf) -> Self {
+        let named = folder.join(name);
+        let opened = Folder::open(folder, None).ok();
+        let store = match &opened {
+            Some(opened) => follow(opened, folder, &named, resolve),
+            None => named.clone(),
+        };
+        let config_id = opened.as_ref().and_then(Folder::id);
+        let store_id = match store.parent() {
+            Some(parent) if parent != folder => FolderId::at(parent),
+            _ => config_id.clone(),
+        };
         Self {
             store,
-            config,
-            folders,
+            config: named.with_extension("toml"),
+            folders: Some(Folders {
+                store: store_id,
+                config: config_id,
+            }),
         }
     }
 
@@ -105,5 +148,52 @@ impl OpenPlace {
 
     pub fn create_store(&self, path: &Path) -> io::Result<()> {
         self.store.create_if_missing(split(path)?.1)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn resolve(path: &Path) -> PathBuf {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    #[test]
+    fn links_lead_to_the_database_and_the_config_keeps_the_configured_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [home, data] = ["home", "data"].map(|name| root.join(name));
+        for folder in [&home, &data] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        symlink("beside.db", home.join("chain.db")).unwrap();
+        symlink("../home/chain.db", home.join("back.db")).unwrap();
+        symlink("../data/work.db", home.join("relative.db")).unwrap();
+        symlink(data.join("work.db"), home.join("absolute.db")).unwrap();
+        for (name, store) in [
+            ("plain.db", home.join("plain.db")),
+            ("chain.db", home.join("beside.db")),
+            ("back.db", home.join("beside.db")),
+            ("relative.db", data.join("work.db")),
+            ("absolute.db", data.join("work.db")),
+        ] {
+            let place = Place::select(&home, name.as_ref(), resolve);
+            assert_eq!(place.store, store, "{name}");
+            assert_eq!(place.config, home.join(name).with_extension("toml"));
+        }
+    }
+
+    #[test]
+    fn a_folder_that_does_not_exist_yet_can_be_selected_and_used_once_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap().join("home");
+        let place = Place::select(&home, "work.db".as_ref(), resolve);
+        assert_eq!(place.store, home.join("work.db"));
+        std::fs::create_dir(&home).unwrap();
+        place.write_config("made").unwrap();
+        assert_eq!(place.read_config().unwrap(), "made");
+        assert!(place.is_same(&Place::select(&home, "work.db".as_ref(), resolve)));
     }
 }

@@ -9,9 +9,10 @@ mod unix {
     use super::{Path, PathBuf, io, lost};
     use rustix::fs::{AtFlags, Mode, OFlags};
     use rustix::io::Errno;
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::fs::{File, Metadata};
     use std::io::{Read, Write};
+    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::MetadataExt;
     use std::time::SystemTime;
 
@@ -52,6 +53,15 @@ mod unix {
             }
             let path = path.to_path_buf();
             Ok(Self { path, handle, id })
+        }
+
+        pub fn id(&self) -> Option<FolderId> {
+            Some(self.id.clone())
+        }
+
+        pub fn read_link(&self, name: &OsStr) -> Option<PathBuf> {
+            let target = rustix::fs::readlinkat(&self.handle, name, Vec::new()).ok()?;
+            Some(OsString::from_vec(target.into_bytes()).into())
         }
 
         pub fn check(&self) -> io::Result<()> {
@@ -121,6 +131,14 @@ pub(crate) struct Folder(PathBuf);
 impl Folder {
     pub fn open(path: &Path, _: Option<&FolderId>) -> io::Result<Self> {
         path.metadata().map(|_| Self(path.to_path_buf()))
+    }
+
+    pub fn id(&self) -> Option<FolderId> {
+        None
+    }
+
+    pub fn read_link(&self, name: &std::ffi::OsStr) -> Option<PathBuf> {
+        std::fs::read_link(self.0.join(name)).ok()
     }
 
     pub fn check(&self) -> io::Result<()> {

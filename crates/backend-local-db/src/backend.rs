@@ -975,7 +975,7 @@ mod tests {
             )
             .unwrap();
         }
-        let place = Place::bound(home.join("t.db"), home.join("t.toml"));
+        let place = Place::select(&home, "t.db".as_ref(), Path::to_path_buf);
         let b = LocalDbBackend::initialize(&place).unwrap();
         b.put(task(1), None, PutOptions::default()).unwrap();
 
@@ -990,7 +990,7 @@ mod tests {
         assert!(matches!(b.scan(None), Err(BackendError::Unavailable(_))));
         drop(b);
 
-        let moved = Place::bound(aside.join("t.db"), aside.join("t.toml"));
+        let moved = Place::select(&aside, "t.db".as_ref(), Path::to_path_buf);
         let b = LocalDbBackend::open_existing(&moved).unwrap();
         let ChangeSet::Snapshot { tasks, .. } = b.scan(None).unwrap() else {
             panic!("a first scan is a snapshot");
