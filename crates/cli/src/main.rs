@@ -522,10 +522,7 @@ fn load_config_for_app(
     project: &Project,
     app: &App,
 ) -> Result<(ProjectConfig, String), Box<dyn std::error::Error>> {
-    match project.backend {
-        BackendKind::Remote => Ok((app.load_project()?, project.config_display())),
-        BackendKind::Markdown | BackendKind::LocalDb => load_local_config(project),
-    }
+    Ok((app.load_project()?, project.config_display()))
 }
 
 fn load_local_config(
@@ -534,7 +531,7 @@ fn load_local_config(
     let config_path = project
         .config_path()
         .ok_or_else(|| format!("project `{}` has no config path", project.id))?;
-    let src = std::fs::read_to_string(&config_path)?;
+    let src = project.read_config()?;
     let cfg = parse_project_config(&src, &config_path)?;
     Ok((cfg, config_path.display().to_string()))
 }

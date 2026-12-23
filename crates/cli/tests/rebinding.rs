@@ -876,6 +876,45 @@ fn a_queued_command_stops_when_a_link_above_its_database_moves() {
 }
 
 #[test]
+fn a_queued_command_stops_when_another_directory_takes_the_place_of_its_config() {
+    for args in [&["add", "late"][..], &["project", "state", "add", "late"]] {
+        let m = Machine::new();
+        m.ok(&["project", "rm", "work"]);
+        for folder in ["mine", "other"] {
+            std::fs::create_dir(m.path(folder)).unwrap();
+            std::os::unix::fs::symlink(m.path("data.db"), m.path(folder).join("work.db")).unwrap();
+        }
+        let path = m.folder("mine/work.db");
+        let backend = ["--backend", "local-db", "--path", &path];
+        m.ok(&[&["project", "add", "work", "--prefix", "ONE"][..], &backend].concat());
+        m.ok(&["add", "note"]);
+        let ours = std::fs::read_to_string(m.path("mine/work.toml")).unwrap();
+        let theirs = ours.replace("ONE", "TWO");
+        std::fs::write(m.path("other/work.toml"), &theirs).unwrap();
+        let before = std::fs::read(m.path("data.db")).unwrap();
+        let swap = |from: &str, to: &str| std::fs::rename(m.path(from), m.path(to)).unwrap();
+
+        let (succeeded, log) = m.queued(args, || {
+            swap("mine", "aside");
+            swap("other", "mine");
+        });
+        assert!(!succeeded, "{args:?}: {log}");
+        assert!(log.contains("moved or removed by another command"), "{log}");
+        assert_eq!(std::fs::read(m.path("data.db")).unwrap(), before);
+        let config = |folder: &str| std::fs::read_to_string(m.path(folder)).unwrap();
+        assert_eq!(
+            [config("aside/work.toml"), config("mine/work.toml")],
+            [ours, theirs]
+        );
+
+        swap("mine", "other");
+        swap("aside", "mine");
+        assert!(m.ok(&["ls"]).contains("ONE-1"));
+        m.ok(args);
+    }
+}
+
+#[test]
 fn a_queued_registration_stops_when_its_path_leads_elsewhere() {
     for (backend, name) in [("markdown", "link/tasks"), ("local-db", "link/work.db")] {
         let m = Machine::new();

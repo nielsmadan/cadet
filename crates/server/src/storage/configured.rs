@@ -128,7 +128,9 @@ impl Served<'_> {
             .project
             .config_path()
             .ok_or_else(|| failed("no config path".into()))?;
-        let toml = std::fs::read_to_string(&path)
+        let toml = self
+            .project
+            .read_config()
             .map_err(|err| failed(format!("{}: {err}", path.display())))?;
         ProjectConfig::parse(&toml).map_err(|err| failed(format!("{}: {err}", path.display())))?;
         let version = config_version(&self.project.location(), &toml);
@@ -473,5 +475,73 @@ mod tests {
         let mut ours = stored(served());
         ours.sort();
         assert_eq!(ours, [of("ONE-2", "todo"), of("ONE-3", "todo")]);
+    }
+
+    #[test]
+    fn a_request_stops_when_another_directory_takes_the_place_of_the_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let [home, other, aside] = ["home", "other", "aside"].map(|name| dir.path().join(name));
+        let database = dir.path().join("data.db");
+        for (folder, prefix) in [(&home, "ONE"), (&other, "TWO")] {
+            std::fs::create_dir(folder).unwrap();
+            let config = format!(
+                "[project]\nid = \"work\"\nprefix = \"{prefix}\"\n[workflow]\n\
+                 states = [\"todo\", \"done\"]\ninitial = \"todo\"\n"
+            );
+            std::fs::write(folder.join("work.toml"), config).unwrap();
+            std::os::unix::fs::symlink(&database, folder.join("work.db")).unwrap();
+        }
+        let registry_toml = format!(
+            "[projects.work]\nbackend = \"local-db\"\npath = '{}'\n",
+            home.join("work.db").display()
+        );
+        std::fs::write(dir.path().join("config.toml"), registry_toml).unwrap();
+        let load = || Registry::load_existing(dir.path().to_path_buf()).unwrap();
+        let registry = load();
+        let project = registry.find("work").unwrap();
+        let lock = registry.lock_tasks(project, |_| {}).unwrap();
+        let app = registry.open_local_app(project, &lock, MissingStore::Create);
+        let ours = app.unwrap().add("already here").unwrap();
+        let served = || {
+            let registry = load();
+            Served {
+                project: registry.find("work").unwrap().clone(),
+                registry,
+                lock: &lock,
+            }
+        };
+        let swap = || {
+            std::fs::rename(&home, &aside).unwrap();
+            std::fs::rename(&other, &home).unwrap();
+        };
+        let restore = || {
+            std::fs::rename(&home, &other).unwrap();
+            std::fs::rename(&aside, &home).unwrap();
+        };
+
+        let request = served();
+        swap();
+        assert!(matches!(
+            request.config(),
+            Err(StorageError::Unavailable(_))
+        ));
+        assert!(matches!(
+            request.with_reconciled(None, |app| app.add("new")),
+            Err(StorageError::Unavailable(_))
+        ));
+        restore();
+        let refused = served().with_reconciled(None, |app| {
+            swap();
+            app.add("new")
+        });
+        assert!(refused.is_err());
+        restore();
+        let tasks = served().with_reconciled(None, |app| app.reconciled_tasks());
+        let kept: Vec<_> = tasks
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.uid, t.key.to_string(), t.state))
+            .collect();
+        assert_eq!(kept, [(ours.uid, "ONE-1".to_owned(), "todo".to_owned())]);
     }
 }

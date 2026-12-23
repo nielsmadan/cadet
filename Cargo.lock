@@ -284,6 +284,7 @@ dependencies = [
  "cadet-core",
  "jiff",
  "rusqlite",
+ "rustix",
  "tempfile",
 ]
 

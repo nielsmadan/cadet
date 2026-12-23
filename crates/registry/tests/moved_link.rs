@@ -248,3 +248,117 @@ fn a_missing_database_is_created_where_its_link_leads_only_when_asked() {
         assert_eq!(titles(&open(MissingStore::Refuse).unwrap()), ["note"]);
     }
 }
+
+// Another directory takes this one's path; what was here stays reachable at the returned path.
+fn replace(folder: &Path, with: &Path) -> std::path::PathBuf {
+    let aside = folder.with_extension("aside");
+    std::fs::rename(folder, &aside).unwrap();
+    std::fs::rename(with, folder).unwrap();
+    aside
+}
+
+fn stored(home: &Path) -> Vec<(String, String, String, String)> {
+    let registry = Registry::load_from(home.to_path_buf()).unwrap();
+    let project = registry.find("work").unwrap();
+    let lock = registry.lock_tasks(project, |_| {}).unwrap();
+    let app = registry
+        .open_local_app(project, &lock, MissingStore::Refuse)
+        .unwrap();
+    app.reconcile(0).unwrap();
+    let tasks = app.list(true).unwrap().into_iter();
+    tasks
+        .map(|task| (task.uid, task.key.to_string(), task.state, task.title))
+        .collect()
+}
+
+#[test]
+fn a_database_is_not_written_with_the_config_of_a_replacement_directory() {
+    for missing in [MissingStore::Create, MissingStore::Refuse] {
+        for elsewhere in [false, true] {
+            for opened_first in [false, true] {
+                let case = format!("{missing:?}, {elsewhere}, {opened_first}");
+                let dir = tempfile::tempdir().unwrap();
+                let [first, second, _] = two_directories(dir.path());
+                let path = first.join("work.db");
+                let database = if elsewhere {
+                    let database = dir.path().join("data.db");
+                    for folder in [&first, &second] {
+                        point(&folder.join("work.db"), &database);
+                    }
+                    database
+                } else {
+                    path.clone()
+                };
+                let registry = registered(dir.path(), "local-db", &path);
+                let project = registry.find("work").unwrap();
+                let lock = registry.lock_tasks(project, |_| {}).unwrap();
+                let app = registry.open_local_app(project, &lock, MissingStore::Create);
+                app.unwrap().add("ours").unwrap();
+                drop(lock);
+                let before = stored(dir.path());
+                assert_eq!(before[0].1, "ONE-1", "{case}");
+
+                let registry = Registry::load_from(dir.path().to_path_buf()).unwrap();
+                let project = registry.find("work").unwrap();
+                let lock = registry.lock_tasks(project, |_| {}).unwrap();
+                let open = || registry.open_local_app(project, &lock, missing);
+                let (error, aside) = if opened_first {
+                    let app = open().unwrap();
+                    app.reconcile(0).unwrap();
+                    let aside = replace(&first, &second);
+                    (app.add("more").unwrap_err().to_string(), aside)
+                } else {
+                    let aside = replace(&first, &second);
+                    (open().err().unwrap().to_string(), aside)
+                };
+                assert!(
+                    error.contains("was moved or replaced while this command ran"),
+                    "{case}: {error}"
+                );
+                drop(lock);
+                assert!(registry.lock_tasks(project, |_| {}).is_err(), "{case}");
+                if !elsewhere {
+                    assert!(!first.join("work.db").exists(), "{case}");
+                }
+
+                std::fs::rename(&first, &second).unwrap();
+                std::fs::rename(&aside, &first).unwrap();
+                assert!(database.exists(), "{case}");
+                assert_eq!(stored(dir.path()), before, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_config_is_read_from_the_directory_that_was_chosen() {
+    let dir = tempfile::tempdir().unwrap();
+    let [first, second, _] = two_directories(dir.path());
+    let registry = registered(dir.path(), "local-db", &first.join("work.db"));
+    let project = registry.find("work").unwrap();
+    assert!(project.read_config().unwrap().contains("ONE"));
+    replace(&first, &second);
+    let error = project.read_config().unwrap_err().to_string();
+    assert!(error.contains("was moved or replaced"), "{error}");
+}
+
+#[test]
+fn an_edited_config_applies_the_next_time_the_database_is_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let [first, _, _] = two_directories(dir.path());
+    let config = first.join("work.toml");
+    let registry = registered(dir.path(), "local-db", &first.join("work.db"));
+    let project = registry.find("work").unwrap();
+    let lock = registry.lock_tasks(project, |_| {}).unwrap();
+    let add = |title: &str| {
+        let app = registry.open_local_app(project, &lock, MissingStore::Create);
+        app.unwrap().add(title).unwrap().state
+    };
+    assert_eq!(add("before"), "todo");
+    let edited = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("todo", "ready");
+    std::fs::write(first.join("edited"), edited).unwrap();
+    std::fs::rename(first.join("edited"), &config).unwrap();
+    assert_eq!(add("after"), "ready");
+}

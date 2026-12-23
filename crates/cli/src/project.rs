@@ -330,7 +330,8 @@ fn read_workflow(reg: &Registry, id: Option<&str>) -> Result<WorkflowFile, Strin
             let path = project
                 .config_path()
                 .ok_or_else(|| format!("project `{}` has no config path", project.id))?;
-            let src = std::fs::read_to_string(&path)
+            let src = project
+                .read_config()
                 .map_err(|e| format!("could not read {}: {e}", path.display()))?;
             (src, WorkflowSource::Local(path))
         }
@@ -375,7 +376,9 @@ fn write_workflow(f: &mut WorkflowFile, wf: &Workflow) -> Result<(), String> {
         .map_err(|e| format!("that edit would make {display} invalid: {e}"))?;
     match &mut f.source {
         WorkflowSource::Local(path) => {
-            std::fs::write(path, body).map_err(|e| e.to_string())?;
+            let place = f.project.place();
+            let place = place.ok_or_else(|| format!("{} has no folder", path.display()))?;
+            place.write_config(&body).map_err(|e| e.to_string())?;
         }
         WorkflowSource::Remote {
             backend, version, ..
@@ -1046,6 +1049,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     let Place {
         store,
         config: project_toml,
+        ..
     } = &place;
 
     // Bound once: `project.toml` appearing or vanishing between here and the
@@ -1068,7 +1072,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
                 project_toml.display()
             ));
         }
-        std::fs::read_to_string(project_toml).ok()
+        place.read_config().ok()
     } else {
         None
     };
@@ -1151,13 +1155,17 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     }
 
     let _lock = lock_registration(reg, &id, registered.as_ref())?;
-    if project.place().as_ref() != Some(&place) {
-        return Err(format!(
-            "{} was pointed elsewhere while this command was running — run it again",
-            root.display()
-        ));
-    }
-    if std::fs::read_to_string(project_toml).ok() != existing_src {
+    let still_there = || {
+        let now = project.place().filter(|now| now.is_same(&place));
+        now.ok_or_else(|| {
+            format!(
+                "{} was pointed elsewhere while this command was running — run it again",
+                root.display()
+            )
+        })
+    };
+    still_there()?;
+    if place.read_config().ok() != existing_src {
         return Err(format!(
             "{} changed while this command was running — run it again",
             project_toml.display()
@@ -1177,9 +1185,10 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     // unsafe follows: the validation on the next line runs before the write,
     // so a config that is still invalid after preservation errors and
     // touches nothing.
-    match backend {
+    let made = match backend {
         BackendKind::Markdown => {
             std::fs::create_dir_all(store).map_err(|e| e.to_string())?;
+            still_there()?
         }
         BackendKind::LocalDb => {
             for parent in [store, project_toml].into_iter().flat_map(|p| p.parent()) {
@@ -1188,10 +1197,12 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
             // Opens (creating the file if absent) and runs its schema
             // migration now, so a bad `--path` is caught here rather than on
             // the first `cadet ls` against this project.
-            LocalDbBackend::initialize(store, project_toml.clone()).map_err(|e| e.to_string())?;
+            let made = still_there()?;
+            LocalDbBackend::initialize(&made).map_err(|e| e.to_string())?;
+            made
         }
         BackendKind::Remote => unreachable!("handled above"),
-    }
+    };
     let body = render_project_toml(
         existing_src.as_deref(),
         &id,
@@ -1201,7 +1212,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     );
     ProjectConfig::parse(&body)
         .map_err(|e| format!("generated project.toml would not parse: {e}"))?;
-    std::fs::write(project_toml, body).map_err(|e| e.to_string())?;
+    made.write_config(&body).map_err(|e| e.to_string())?;
     register(
         reg,
         Project {

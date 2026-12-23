@@ -1,3 +1,4 @@
+use crate::place::{OpenPlace, Place};
 use crate::schema;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldValue, Observed, Priority, ProjectConfig,
@@ -5,7 +6,7 @@ use cadet_core::{
     fieldcodec::{coerce_stored_field, encode_field},
     revision,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -13,6 +14,7 @@ use std::sync::OnceLock;
 pub struct LocalDbBackend {
     conn: Connection,
     config_path: PathBuf,
+    place: Option<OpenPlace>,
     config: OnceLock<ProjectConfig>,
 }
 
@@ -38,37 +40,72 @@ impl LocalDbBackend {
     pub fn open(db_path: &Path) -> Result<Self, BackendError> {
         let config_path = db_path.with_extension("toml");
         let conn = Connection::open(db_path).map_err(Self::io)?;
-        Self::from_connection(conn, config_path, false)
+        Self::from_connection(conn, config_path, None, false)
     }
 
-    // `db_path` has its links resolved already, so a link found in it now would lead to another
+    // `place` has its links resolved already, so a link found in it now would lead to another
     // database: SQLite refuses it before anything is created or written.
-    pub fn open_resolved(db_path: &Path, config_path: PathBuf) -> Result<Self, BackendError> {
-        let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let conn = Connection::open_with_flags(db_path, flags).map_err(Self::io)?;
-        Self::from_connection(conn, config_path, false)
+    pub fn open_at(place: &Place) -> Result<Self, BackendError> {
+        let (conn, open) = Self::connect(place, true)?;
+        Self::from_connection(conn, place.config.clone(), Some(open), false)
     }
 
-    // As `open_resolved`, for a database that is meant to be new if it is missing or blank.
-    pub fn initialize(db_path: &Path, config_path: PathBuf) -> Result<Self, BackendError> {
-        let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let conn = Connection::open_with_flags(db_path, flags).map_err(Self::io)?;
-        Self::from_connection(conn, config_path, true)
+    // As `open_at`, for a database that is meant to be new if it is missing or blank.
+    pub fn initialize(place: &Place) -> Result<Self, BackendError> {
+        let (conn, open) = Self::connect(place, true)?;
+        Self::from_connection(conn, place.config.clone(), Some(open), true)
     }
 
-    // As `open_resolved`, but a missing or blank database is refused and left as it is.
-    pub fn open_existing(db_path: &Path, config_path: PathBuf) -> Result<Self, BackendError> {
-        let flags = (OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)
-            & !OpenFlags::SQLITE_OPEN_CREATE;
-        let conn = Connection::open_with_flags(db_path, flags).map_err(Self::io)?;
+    // As `open_at`, but a missing or blank database is refused and left as it is.
+    pub fn open_existing(place: &Place) -> Result<Self, BackendError> {
+        let (conn, open) = Self::connect(place, false)?;
         if Self::is_blank(&conn)? {
             return Err(Self::stand_in());
         }
-        let backend = Self::from_connection(conn, config_path, false)?;
+        let backend = Self::from_connection(conn, place.config.clone(), Some(open), false)?;
         match backend.store_id()? {
             Some(_) => Ok(backend),
             None => Err(Self::stand_in()),
         }
+    }
+
+    // SQLite opens by path, so it never creates the file itself, and the folders are checked
+    // again once it has it open.
+    fn connect(place: &Place, create: bool) -> Result<(Connection, OpenPlace), BackendError> {
+        let open = place.open().map_err(Self::lost)?;
+        if create {
+            open.create_store(&place.store).map_err(Self::io)?;
+        }
+        let flags = (OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+            & !OpenFlags::SQLITE_OPEN_CREATE;
+        let conn = Connection::open_with_flags(&place.store, flags).map_err(Self::io)?;
+        open.check().map_err(Self::lost)?;
+        Ok((conn, open))
+    }
+
+    fn lost(e: std::io::Error) -> BackendError {
+        match e.kind() {
+            std::io::ErrorKind::StaleNetworkFileHandle => BackendError::Unavailable(e.to_string()),
+            _ => Self::io(e),
+        }
+    }
+
+    fn check_place(&self) -> Result<(), BackendError> {
+        match &self.place {
+            Some(place) => place.check().map_err(Self::lost),
+            None => Ok(()),
+        }
+    }
+
+    // SQLite keeps its journal by path, so nothing is written once that path leads elsewhere.
+    fn begin(&self) -> Result<Transaction<'_>, BackendError> {
+        self.check_place()?;
+        self.conn.unchecked_transaction().map_err(Self::io)
+    }
+
+    fn commit(&self, tx: Transaction<'_>) -> Result<(), BackendError> {
+        self.check_place()?;
+        tx.commit().map_err(Self::io)
     }
 
     fn stand_in() -> BackendError {
@@ -88,12 +125,13 @@ impl LocalDbBackend {
 
     pub fn open_in_memory(config_path: PathBuf) -> Result<Self, BackendError> {
         let conn = Connection::open_in_memory().map_err(Self::io)?;
-        Self::from_connection(conn, config_path, true)
+        Self::from_connection(conn, config_path, None, true)
     }
 
     fn from_connection(
         conn: Connection,
         config_path: PathBuf,
+        place: Option<OpenPlace>,
         deliberate: bool,
     ) -> Result<Self, BackendError> {
         let blank = Self::is_blank(&conn)?;
@@ -137,6 +175,7 @@ impl LocalDbBackend {
         Ok(Self {
             conn,
             config_path,
+            place,
             config: OnceLock::new(),
         })
     }
@@ -393,7 +432,11 @@ impl Backend for LocalDbBackend {
         }
     }
     fn load_project(&self) -> Result<ProjectConfig, BackendError> {
-        let src = std::fs::read_to_string(&self.config_path).map_err(Self::io)?;
+        let src = match &self.place {
+            Some(place) => place.read_config(),
+            None => std::fs::read_to_string(&self.config_path),
+        }
+        .map_err(Self::io)?;
         ProjectConfig::parse(&src)
             .map_err(|e| BackendError::malformed_project_config(&self.config_path, e))
     }
@@ -540,7 +583,7 @@ impl Backend for LocalDbBackend {
         // `&self`, not `&mut self` — this backend is not shared across
         // threads, so the lack of a compile-time exclusivity check is safe
         // in practice.
-        let tx = self.conn.unchecked_transaction().map_err(Self::io)?;
+        let tx = self.begin()?;
         let seq = Self::bump_seq(&tx)?;
         tx.execute(
             "INSERT OR REPLACE INTO tasks
@@ -612,7 +655,7 @@ impl Backend for LocalDbBackend {
         )
         .map_err(Self::io)?;
 
-        tx.commit().map_err(Self::io)?;
+        self.commit(tx)?;
         Ok(revision(&task))
     }
 
@@ -626,7 +669,7 @@ impl Backend for LocalDbBackend {
 
         // Same atomicity argument as `put`: the row, its tags, its fields
         // and the tombstone insert must land together or not at all.
-        let tx = self.conn.unchecked_transaction().map_err(Self::io)?;
+        let tx = self.begin()?;
         let seq = Self::bump_seq(&tx)?;
         tx.execute(
             "DELETE FROM task_dependencies WHERE uid = ?1",
@@ -650,7 +693,7 @@ impl Backend for LocalDbBackend {
             params![uid.as_str(), seq],
         )
         .map_err(Self::io)?;
-        tx.commit().map_err(Self::io)?;
+        self.commit(tx)?;
         Ok(())
     }
 
@@ -675,6 +718,7 @@ impl Backend for LocalDbBackend {
         // warms the cache once, up front, so no task read below can
         // independently fail on it.
         self.config()?;
+        self.check_place()?;
         let Some(cursor) = since else {
             return self.full_snapshot();
         };
@@ -710,11 +754,11 @@ impl Backend for LocalDbBackend {
         // mid-sequence failure must never leave tombstones pruned with the
         // floor unraised, which would silently hide the deletions that
         // pruning is supposed to have already handed to the caller.
-        let tx = self.conn.unchecked_transaction().map_err(Self::io)?;
+        let tx = self.begin()?;
         tx.execute("DELETE FROM deleted WHERE seq <= ?1", params![seq])
             .map_err(Self::io)?;
         Self::raise_prune_floor(&tx, seq)?;
-        tx.commit().map_err(Self::io)?;
+        self.commit(tx)?;
 
         Ok(ChangeSet::Delta {
             upserts,
@@ -914,5 +958,45 @@ mod tests {
              pruned-but-unacknowledged tombstone is invisible to a later \
              scan at the same cursor"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_stored_when_the_folder_is_replaced_during_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [home, other, aside] = ["home", "other", "aside"].map(|name| root.join(name));
+        for folder in [&home, &other] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(
+                folder.join("t.toml"),
+                "[project]\nid = \"t\"\nprefix = \"T\"\n[workflow]\n\
+                 states = [\"todo\"]\ninitial = \"todo\"\n",
+            )
+            .unwrap();
+        }
+        let place = Place::bound(home.join("t.db"), home.join("t.toml"));
+        let b = LocalDbBackend::initialize(&place).unwrap();
+        b.put(task(1), None, PutOptions::default()).unwrap();
+
+        let tx = b.begin().unwrap();
+        tx.execute("UPDATE tasks SET title = 'changed'", [])
+            .unwrap();
+        std::fs::rename(&home, &aside).unwrap();
+        std::fs::rename(&other, &home).unwrap();
+        assert!(matches!(b.commit(tx), Err(BackendError::Unavailable(_))));
+        let put = b.put(task(2), None, PutOptions::default());
+        assert!(matches!(put, Err(BackendError::Unavailable(_))));
+        assert!(matches!(b.scan(None), Err(BackendError::Unavailable(_))));
+        drop(b);
+
+        let moved = Place::bound(aside.join("t.db"), aside.join("t.toml"));
+        let b = LocalDbBackend::open_existing(&moved).unwrap();
+        let ChangeSet::Snapshot { tasks, .. } = b.scan(None).unwrap() else {
+            panic!("a first scan is a snapshot");
+        };
+        let titles: Vec<_> = tasks.into_values().map(|task| task.title).collect();
+        assert_eq!(titles, ["half written"]);
+        assert!(!home.join("t.db").exists());
     }
 }

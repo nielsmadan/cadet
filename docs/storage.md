@@ -242,6 +242,12 @@ path to `<cadet home>/projects/<id>.db`.
   file it leads to, and the `.toml` is still the one next to the link.
 - A command that waited for the project lock stops if either of them is now somewhere else. If the
   database file has become a link by the time it is opened, it is refused and nothing is written.
+- The command also remembers which directories these are. The `.toml` is read through the open
+  directory, and both directories are checked when the database is opened and again before each
+  change is saved. If another directory has taken the path of either one, the command stops and
+  saves nothing. Editing or replacing the `.toml` inside its directory is fine: the next command
+  uses the new settings. This check needs a Unix system.
+- A different database file put at the same path in the same directory is not noticed.
 - Tables (`crates/backend-local-db/src/schema.rs`): `tasks`, `task_tags`, `task_fields`, `task_dependencies`,
   `deleted` (tombstones) and `meta` (`change_seq`, `prune_floor`, `store_id`, `stand_in`).
 - `store_id` identifies the database, so a different one at the same path is noticed even when it

@@ -1,4 +1,4 @@
-use crate::{BackendKind, Place, Project, Registry};
+use crate::{BackendKind, Project, Registry};
 use cadet_app::{App, AppError, GitNet};
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::MarkdownBackend;
@@ -33,25 +33,25 @@ impl Registry {
             place: Some(place.clone()),
             ..project.clone()
         };
-        let Place { store, config } = place;
         match project.backend {
             BackendKind::Markdown => {
-                let git = GitNet::for_folder(&self.root.join("repos"), &project.id, path, &store)
-                    .map_err(|e| {
-                    BackendError::Io(format!("cannot open {}: {e}", path.display()))
-                })?;
+                let git =
+                    GitNet::for_folder(&self.root.join("repos"), &project.id, path, &place.store)
+                        .map_err(|e| {
+                        BackendError::Io(format!("cannot open {}: {e}", path.display()))
+                    })?;
                 self.open_app(
                     project,
                     lock,
-                    Box::new(MarkdownBackend::new(store)),
+                    Box::new(MarkdownBackend::new(place.store)),
                     Some(git),
                 )
             }
             // No work tree, so nothing for git to hold.
             BackendKind::LocalDb => {
                 let backend = match missing {
-                    MissingStore::Create => LocalDbBackend::open_resolved(&store, config)?,
-                    MissingStore::Refuse => LocalDbBackend::open_existing(&store, config)?,
+                    MissingStore::Create => LocalDbBackend::open_at(&place)?,
+                    MissingStore::Refuse => LocalDbBackend::open_existing(&place)?,
                 };
                 self.open_app(project, lock, Box::new(backend), None)
             }

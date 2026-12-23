@@ -1,3 +1,4 @@
+use cadet_backend_local_db::Place;
 use std::fs::TryLockError;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -162,32 +163,21 @@ impl BackendKind {
     }
 }
 
-// A project's store and its config, chosen together so that one never belongs to another place.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Place {
-    pub store: PathBuf,
-    pub config: PathBuf,
-}
-
-impl Place {
-    fn of(backend: BackendKind, path: &Path) -> Option<Self> {
-        match backend {
-            BackendKind::Markdown => {
-                let store = resolved(path);
-                let config = store.join("project.toml");
-                Some(Self { store, config })
-            }
-            // The config sits next to the configured name, not next to the file it may link to.
-            BackendKind::LocalDb => {
-                let path = std::path::absolute(path).ok()?;
-                let named = resolved(path.parent()?).join(path.file_name()?);
-                Some(Self {
-                    config: named.with_extension("toml"),
-                    store: resolved(&named),
-                })
-            }
-            BackendKind::Remote => None,
+fn place_of(backend: BackendKind, path: &Path) -> Option<Place> {
+    match backend {
+        BackendKind::Markdown => {
+            let store = resolved(path);
+            let config = store.join("project.toml");
+            Some(Place::new(store, config))
         }
+        // The config sits next to the configured name, not next to the file it may link to.
+        BackendKind::LocalDb => {
+            let path = std::path::absolute(path).ok()?;
+            let named = resolved(path.parent()?).join(path.file_name()?);
+            let config = named.with_extension("toml");
+            Some(Place::bound(resolved(&named), config))
+        }
+        BackendKind::Remote => None,
     }
 }
 
@@ -241,10 +231,16 @@ impl Project {
         self.place().map(|place| place.config)
     }
 
+    pub fn read_config(&self) -> io::Result<String> {
+        self.place()
+            .ok_or_else(|| io::Error::other(format!("project `{}` has no config path", self.id)))?
+            .read_config()
+    }
+
     pub fn place(&self) -> Option<Place> {
         self.place
             .clone()
-            .or_else(|| Place::of(self.backend, self.path.as_deref()?))
+            .or_else(|| place_of(self.backend, self.path.as_deref()?))
     }
 
     pub fn remote_id(&self) -> &str {
@@ -490,7 +486,7 @@ impl Registry {
                             reg.projects.push(Project {
                                 id: id.to_string(),
                                 path: Some(PathBuf::from(p)),
-                                place: Place::of(backend, Path::new(p)),
+                                place: place_of(backend, Path::new(p)),
                                 backend,
                                 url: None,
                                 remote_project: None,
@@ -703,8 +699,17 @@ impl Registry {
 
     pub fn check_unmoved(&self, id: &str, seen: Option<&Project>) -> std::io::Result<()> {
         let now = Self::load_from(self.root.clone())?;
-        let place = |project: &Project| (project.location(), project.config_path());
-        if now.find(id).map(place) == seen.map(place) {
+        let unmoved = match (now.find(id), seen) {
+            (Some(now), Some(seen)) => {
+                now.location() == seen.location()
+                    && match (now.place(), seen.place()) {
+                        (Some(now), Some(seen)) => now.is_same(&seen),
+                        _ => true,
+                    }
+            }
+            (now, seen) => now.is_none() && seen.is_none(),
+        };
+        if unmoved {
             return Ok(());
         }
         Err(io::Error::other(format!(
