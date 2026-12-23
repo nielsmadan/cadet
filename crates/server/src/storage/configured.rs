@@ -414,3 +414,64 @@ impl Storage for ConfiguredStorage {
         })
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_uses_one_database_with_its_own_config_when_a_link_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, link] = ["first", "second", "link"].map(|name| dir.path().join(name));
+        let point = |to: &Path| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(to, &link).unwrap();
+        };
+        let registry_toml = format!(
+            "[projects.work]\nbackend = \"local-db\"\npath = '{}'\n",
+            link.join("work.db").display()
+        );
+        std::fs::write(dir.path().join("config.toml"), registry_toml).unwrap();
+        let load = || Registry::load_existing(dir.path().to_path_buf()).unwrap();
+        for (folder, prefix, initial) in [(&second, "TWO", "inbox"), (&first, "ONE", "todo")] {
+            std::fs::create_dir(folder).unwrap();
+            let config = format!(
+                "[project]\nid = \"work\"\nprefix = \"{prefix}\"\n[workflow]\n\
+                 states = [\"{initial}\", \"done\"]\ninitial = \"{initial}\"\n"
+            );
+            std::fs::write(folder.join("work.toml"), config).unwrap();
+            point(folder);
+            let registry = load();
+            let project = registry.find("work").unwrap();
+            let lock = registry.lock_tasks(project, |_| {}).unwrap();
+            let app = registry.open_local_app(project, &lock, MissingStore::Create);
+            app.unwrap().add("already here").unwrap();
+        }
+
+        let lock = cadet_registry::lock_project(dir.path(), "work", |_| {}).unwrap();
+        let served = || {
+            let registry = load();
+            Served {
+                project: registry.find("work").unwrap().clone(),
+                registry,
+                lock: &lock,
+            }
+        };
+        let request = served();
+        point(&second);
+        assert!(request.config().unwrap().0.contains("ONE"));
+        let added = request.with_reconciled(None, |app| app.add("new"));
+        assert_eq!(added.unwrap().key.to_string(), "ONE-3");
+        let stored = |request: Served| -> Vec<(String, String)> {
+            let tasks = request.with_reconciled(None, |app| app.reconciled_tasks());
+            let tasks = tasks.unwrap().into_iter();
+            tasks.map(|t| (t.key.to_string(), t.state)).collect()
+        };
+        let of = |key: &str, state: &str| (key.to_owned(), state.to_owned());
+        assert_eq!(stored(served()), [of("TWO-1", "inbox")]);
+        point(&first);
+        let mut ours = stored(served());
+        ours.sort();
+        assert_eq!(ours, [of("ONE-2", "todo"), of("ONE-3", "todo")]);
+    }
+}

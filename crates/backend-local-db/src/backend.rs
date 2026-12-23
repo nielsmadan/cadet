@@ -41,18 +41,19 @@ impl LocalDbBackend {
         Self::from_connection(conn, config_path, false)
     }
 
-    pub fn initialize(db_path: &Path) -> Result<Self, BackendError> {
-        let config_path = db_path.with_extension("toml");
-        let conn = Connection::open(db_path).map_err(Self::io)?;
-        Self::from_connection(conn, config_path, true)
-    }
-
     // `db_path` has its links resolved already, so a link found in it now would lead to another
     // database: SQLite refuses it before anything is created or written.
     pub fn open_resolved(db_path: &Path, config_path: PathBuf) -> Result<Self, BackendError> {
         let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let conn = Connection::open_with_flags(db_path, flags).map_err(Self::io)?;
         Self::from_connection(conn, config_path, false)
+    }
+
+    // As `open_resolved`, for a database that is meant to be new if it is missing or blank.
+    pub fn initialize(db_path: &Path, config_path: PathBuf) -> Result<Self, BackendError> {
+        let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let conn = Connection::open_with_flags(db_path, flags).map_err(Self::io)?;
+        Self::from_connection(conn, config_path, true)
     }
 
     // As `open_resolved`, but a missing or blank database is refused and left as it is.

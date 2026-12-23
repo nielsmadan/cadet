@@ -162,13 +162,42 @@ impl BackendKind {
     }
 }
 
+// A project's store and its config, chosen together so that one never belongs to another place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub store: PathBuf,
+    pub config: PathBuf,
+}
+
+impl Place {
+    fn of(backend: BackendKind, path: &Path) -> Option<Self> {
+        match backend {
+            BackendKind::Markdown => {
+                let store = resolved(path);
+                let config = store.join("project.toml");
+                Some(Self { store, config })
+            }
+            // The config sits next to the configured name, not next to the file it may link to.
+            BackendKind::LocalDb => {
+                let path = std::path::absolute(path).ok()?;
+                let named = resolved(path.parent()?).join(path.file_name()?);
+                Some(Self {
+                    config: named.with_extension("toml"),
+                    store: resolved(&named),
+                })
+            }
+            BackendKind::Remote => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Project {
     pub id: String,
     pub path: Option<PathBuf>,
     // Where `path` led when the registry was read. One command uses this place throughout, even
     // if a link in `path` moves meanwhile.
-    pub place: Option<PathBuf>,
+    pub place: Option<Place>,
     pub backend: BackendKind,
     pub url: Option<String>,
     pub remote_project: Option<String>,
@@ -209,21 +238,13 @@ impl Project {
     /// this file, and `load_config` in `main.rs`, which reads it back, so
     /// the two halves of this rule can't drift apart.
     pub fn config_path(&self) -> Option<PathBuf> {
-        match self.backend {
-            BackendKind::Markdown => self
-                .place
-                .as_ref()
-                .or(self.path.as_ref())
-                .map(|p| p.join("project.toml")),
-            BackendKind::LocalDb => self.path.as_ref().map(|p| p.with_extension("toml")),
-            BackendKind::Remote => None,
-        }
+        self.place().map(|place| place.config)
     }
 
-    pub(crate) fn place(&self) -> Option<PathBuf> {
+    pub fn place(&self) -> Option<Place> {
         self.place
             .clone()
-            .or_else(|| self.path.as_deref().map(resolved))
+            .or_else(|| Place::of(self.backend, self.path.as_deref()?))
     }
 
     pub fn remote_id(&self) -> &str {
@@ -239,7 +260,7 @@ impl Project {
             ),
             BackendKind::Markdown | BackendKind::LocalDb => self
                 .place()
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|place| place.store.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         };
         format!("{}:{place}", self.backend.as_str())
@@ -469,7 +490,7 @@ impl Registry {
                             reg.projects.push(Project {
                                 id: id.to_string(),
                                 path: Some(PathBuf::from(p)),
-                                place: Some(resolved(Path::new(p))),
+                                place: Place::of(backend, Path::new(p)),
                                 backend,
                                 url: None,
                                 remote_project: None,
@@ -682,7 +703,8 @@ impl Registry {
 
     pub fn check_unmoved(&self, id: &str, seen: Option<&Project>) -> std::io::Result<()> {
         let now = Self::load_from(self.root.clone())?;
-        if now.find(id).map(Project::location) == seen.map(Project::location) {
+        let place = |project: &Project| (project.location(), project.config_path());
+        if now.find(id).map(place) == seen.map(place) {
             return Ok(());
         }
         Err(io::Error::other(format!(

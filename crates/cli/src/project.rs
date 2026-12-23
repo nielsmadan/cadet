@@ -5,7 +5,7 @@ use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::markdown_files_under;
 use cadet_backend_remote::{RemoteBackend, normalize_base_url};
 use cadet_core::{BackendError, ProjectConfig, TaskFilter, TaskKey, Workflow};
-use cadet_registry::{BackendKind, Project, Registry};
+use cadet_registry::{BackendKind, Place, Project, Registry};
 use cadet_remote_protocol::validate_project_id;
 use cadet_store_sqlite::SqliteIndex;
 use clap::Subcommand;
@@ -1025,12 +1025,12 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     };
 
     let root = resolve_path(&path)?;
-    // `Project::config_path` is the single place that knows where a
+    // `Project::place` is the single place that knows where a
     // project's config lives for each backend — shared with `load_config`
     // in `main.rs` so the two can't drift apart. `id` doesn't matter for
     // this lookup, only `path` and `backend` do, so it's fine to derive it
     // from a throwaway value ahead of the real `Project` built below.
-    let project_toml = Project {
+    let project = Project {
         id: id.clone(),
         path: Some(root.clone()),
         place: None,
@@ -1039,9 +1039,14 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         remote_project: None,
         token_env: None,
         dirs: vec![],
-    }
-    .config_path()
-    .expect("local backend has a config path");
+    };
+    let place = project
+        .place()
+        .ok_or_else(|| format!("{} does not name a file", root.display()))?;
+    let Place {
+        store,
+        config: project_toml,
+    } = &place;
 
     // Bound once: `project.toml` appearing or vanishing between here and the
     // adoption guard below would otherwise let a fresh root skip the gate.
@@ -1063,7 +1068,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
                 project_toml.display()
             ));
         }
-        std::fs::read_to_string(&project_toml).ok()
+        std::fs::read_to_string(project_toml).ok()
     } else {
         None
     };
@@ -1084,9 +1089,9 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     // of notes.
     if backend == BackendKind::Markdown {
         if is_readd {
-            ensure_scannable(&root)?;
+            ensure_scannable(store)?;
         } else {
-            let found = count_markdown(&root, Some(MANY_NOTES))?;
+            let found = count_markdown(store, Some(MANY_NOTES))?;
             if found > MANY_NOTES {
                 let question = format!(
                     "{} already holds more than {MANY_NOTES} markdown files — every `.md` under a project root becomes a task. Use it anyway?",
@@ -1105,7 +1110,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
                         root.display()
                     ));
                 }
-                ensure_scannable(&root)?;
+                ensure_scannable(store)?;
             }
             // At or under the limit the wire never tripped — see `markdown_files_under`.
         }
@@ -1146,7 +1151,13 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     }
 
     let _lock = lock_registration(reg, &id, registered.as_ref())?;
-    if std::fs::read_to_string(&project_toml).ok() != existing_src {
+    if project.place().as_ref() != Some(&place) {
+        return Err(format!(
+            "{} was pointed elsewhere while this command was running — run it again",
+            root.display()
+        ));
+    }
+    if std::fs::read_to_string(project_toml).ok() != existing_src {
         return Err(format!(
             "{} changed while this command was running — run it again",
             project_toml.display()
@@ -1168,16 +1179,16 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     // touches nothing.
     match backend {
         BackendKind::Markdown => {
-            std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(store).map_err(|e| e.to_string())?;
         }
         BackendKind::LocalDb => {
-            if let Some(parent) = root.parent() {
+            for parent in [store, project_toml].into_iter().flat_map(|p| p.parent()) {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             // Opens (creating the file if absent) and runs its schema
             // migration now, so a bad `--path` is caught here rather than on
             // the first `cadet ls` against this project.
-            LocalDbBackend::initialize(&root).map_err(|e| e.to_string())?;
+            LocalDbBackend::initialize(store, project_toml.clone()).map_err(|e| e.to_string())?;
         }
         BackendKind::Remote => unreachable!("handled above"),
     }
@@ -1190,18 +1201,12 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     );
     ProjectConfig::parse(&body)
         .map_err(|e| format!("generated project.toml would not parse: {e}"))?;
-    std::fs::write(&project_toml, body).map_err(|e| e.to_string())?;
+    std::fs::write(project_toml, body).map_err(|e| e.to_string())?;
     register(
         reg,
         Project {
-            id: id.clone(),
-            path: Some(root.clone()),
-            place: None,
-            backend,
-            url: None,
-            remote_project: None,
-            token_env: None,
             dirs: resolved_dirs,
+            ..project
         },
     )?;
     println!("created project `{id}` at {}", root.display());

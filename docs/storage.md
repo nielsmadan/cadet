@@ -180,9 +180,7 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   warning, and undo is refused. Any existing repository is left as it is.
 - A command resolves the project path once, when it reads the registry. The configuration, the task
   files, the index, the work tree and the history all come from that one folder, even if a link in
-  the path moves while the command runs. The next command follows the link to its new folder. A
-  local-db path is resolved the same way, but its `.toml` is always looked up next to the configured
-  path. If the database itself has become a link by the time it is opened, it is refused unwritten.
+  the path moves while the command runs. The next command follows the link to its new folder.
 - Undo opens the folder, checks that it is the right one, and makes every change through that open
   folder, including putting files back after a failure. If the folder is moved or replaced
   meanwhile, the changes stay in the original one. Cadet then warns and clears the project's cached
@@ -238,6 +236,12 @@ The project's registry `path` is the `.db` file; its config is the sibling `.tom
 (`scratch.db` pairs with `scratch.toml`). `cadet project add --backend local-db` defaults the
 path to `<cadet home>/projects/<id>.db`.
 
+- A command chooses the database and its `.toml` together, when it reads the registry: it resolves
+  the directory in the configured path once and takes both from there. A link in the path that moves
+  while the command runs changes neither. If the `.db` name is itself a link, the database is the
+  file it leads to, and the `.toml` is still the one next to the link.
+- A command that waited for the project lock stops if either of them is now somewhere else. If the
+  database file has become a link by the time it is opened, it is refused and nothing is written.
 - Tables (`crates/backend-local-db/src/schema.rs`): `tasks`, `task_tags`, `task_fields`, `task_dependencies`,
   `deleted` (tombstones) and `meta` (`change_seq`, `prune_floor`, `store_id`, `stand_in`).
 - `store_id` identifies the database, so a different one at the same path is noticed even when it

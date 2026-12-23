@@ -842,6 +842,70 @@ fn a_queued_command_stops_when_its_project_moves() {
 }
 
 #[test]
+fn a_queued_command_stops_when_a_link_above_its_database_moves() {
+    let m = Machine::new();
+    m.ok(&["project", "rm", "work"]);
+    let path = m.folder("link/work.db");
+    for (folder, prefix) in [("other", "TWO"), ("mine", "ONE")] {
+        std::fs::create_dir(m.path(folder)).unwrap();
+        point_at(&m, folder);
+        let backend = ["--backend", "local-db", "--path", &path];
+        m.ok(&[
+            &["project", "add", "work", "--prefix", prefix][..],
+            &backend,
+        ]
+        .concat());
+        m.ok(&["add", "note"]);
+        m.ok(&["project", "rm", "work"]);
+    }
+    let config = format!("[projects.work]\nbackend = \"local-db\"\npath = '{path}'\n");
+    std::fs::write(m.path("home/config.toml"), config).unwrap();
+    let read = |folder: &str| std::fs::read(m.path(folder).join("work.db")).unwrap();
+    let before = [read("mine"), read("other")];
+
+    let args = ["add", "late", "--project", "work"];
+    let (succeeded, log) = m.queued(&args, || point_at(&m, "other"));
+    assert!(!succeeded, "{args:?}: {log}");
+    assert!(log.contains("moved or removed by another command"), "{log}");
+    assert_eq!([read("mine"), read("other")], before);
+
+    for (folder, key) in [("other", "TWO-1"), ("mine", "ONE-1")] {
+        point_at(&m, folder);
+        assert!(m.ok(&["ls", "--project", "work"]).contains(key), "{folder}");
+    }
+}
+
+#[test]
+fn a_queued_registration_stops_when_its_path_leads_elsewhere() {
+    for (backend, name) in [("markdown", "link/tasks"), ("local-db", "link/work.db")] {
+        let m = Machine::new();
+        m.ok(&["project", "rm", "work"]);
+        for folder in ["mine", "other"] {
+            std::fs::create_dir(m.path(folder)).unwrap();
+        }
+        point_at(&m, "mine");
+        let path = m.folder(name);
+        let args = [
+            "project",
+            "add",
+            "work",
+            "--backend",
+            backend,
+            "--path",
+            &path,
+        ];
+        let (succeeded, log) = m.queued(&args, || point_at(&m, "other"));
+        assert!(!succeeded, "{backend}: {log}");
+        assert!(log.contains("was pointed elsewhere"), "{backend}: {log}");
+        assert!(files(&m.path("mine")).is_empty() && files(&m.path("other")).is_empty());
+        assert!(!m.registry().contains("projects.work"), "{backend}");
+        m.ok(&args);
+        m.ok(&["add", "note"]);
+        assert!(files(&m.path("mine")).is_empty());
+    }
+}
+
+#[test]
 fn a_queued_command_runs_when_only_unrelated_settings_changed() {
     let m = Machine::new();
     let (succeeded, log) = m.queued(&["add", "note"], || {
