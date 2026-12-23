@@ -224,6 +224,43 @@ fn the_history_passes_gits_own_checks() {
     assert_eq!(std::fs::read_to_string(n.tree.join("a.md")).unwrap(), "a\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn undo_restores_links_and_executable_files_as_they_were() {
+    use std::os::unix::fs::PermissionsExt;
+    let n = net();
+    let [link, script] = ["link.md", "script.md"].map(|name| n.tree.join(name));
+    let executable = || script.metadata().unwrap().permissions().mode() & 0o100 != 0;
+    n.write("target.md", "target\n");
+    n.write("script.md", "run\n");
+    std::os::unix::fs::symlink("target.md", &link).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    n.change(&["link.md", "script.md"], |path| {
+        remove(path);
+        std::fs::write(path, "changed\n").unwrap();
+    });
+    assert!(!executable());
+
+    n.git.undo().unwrap();
+    assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("target.md"));
+    assert_eq!(std::fs::read_to_string(&script).unwrap(), "run\n");
+    assert!(executable());
+}
+
+#[test]
+fn undo_restores_more_files_than_fit_in_one_pipe() {
+    let n = net();
+    let names: Vec<String> = (0..2000).map(|i| format!("{i}.md")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    for name in &names {
+        n.write(name, &format!("{name}\n").repeat(20));
+    }
+    let before = n.everything();
+    n.change(&names, rewrite);
+    n.git.undo().unwrap();
+    assert_eq!(n.everything(), before);
+}
+
 #[test]
 fn undo_deletes_nothing_when_the_earlier_text_cannot_be_read_back() {
     let n = net();

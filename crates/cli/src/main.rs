@@ -1883,7 +1883,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Undo => {
             app.undo()?;
-            println!("reverted");
+            // From here on the undo has happened. A failure would invite a retry, and that would
+            // undo the command before it as well.
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), b"reverted\n");
             // `undo` removes the files its operation created, which is not the
             // kind of transient absence the reconcile grace period exists to
             // protect against. Reconcile immediately, treating any
@@ -1893,7 +1895,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             // its own grace period untouched. `clear_index` would wipe that
             // unrelated task's tracking wholesale, dropping it from `list()`
             // without ever formally deleting it.
-            app.reconcile_after_undo(now)?;
+            match app.reconcile_after_undo(now) {
+                Ok(report) if report.scan_rejected.is_some() => report_reconcile(&report),
+                Ok(_) => {}
+                Err(e) => eprintln!(
+                    "⚠ the undo is done, but the task list could not be refreshed: {}",
+                    terminal_safe(&e.to_string())
+                ),
+            }
             print_warnings(&app);
         }
     }

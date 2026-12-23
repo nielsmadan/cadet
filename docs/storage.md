@@ -180,9 +180,17 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   warning, and undo is refused. Any existing repository is left as it is.
 - A command resolves the project path once, when it reads the registry. The configuration, the task
   files, the index, the work tree and the history all come from that one folder, even if a link in
-  the path moves while the command runs. The next command follows the link to its new folder.
-- If the folder itself is moved or replaced while undo runs, Cadet warns and clears the project's
-  cached tasks, so that the next command reads them again.
+  the path moves while the command runs. The next command follows the link to its new folder. A
+  local-db path is resolved the same way, but its `.toml` is always looked up next to the configured
+  path. If the database itself has become a link by the time it is opened, it is refused unwritten.
+- Undo opens the folder, checks that it is the right one, and makes every change through that open
+  folder, including putting files back after a failure. If the folder is moved or replaced
+  meanwhile, the changes stay in the original one. Cadet then warns and clears the project's cached
+  tasks, so that the next command reads them again.
+- Once undo has restored the files and moved the history, it succeeds and prints `reverted`. If the
+  task list cannot be refreshed after that, it only warns, because running `cadet undo` again would
+  undo the command before it too. An undo that fails prints an error and exits with a failure.
+- Undo needs macOS, Linux or another Unix system. Elsewhere it is refused.
 - Cadet checks that the path still leads to that folder before each commit and undo, again just
   before it adds the commit to the history, and again before undo changes the first file. It
   refuses if the path now leads elsewhere. A project pointed at another folder gets its own

@@ -181,12 +181,24 @@ pub struct Project {
 }
 
 // A link pointed at another store is another place, though the configured path stays the same.
-pub(crate) fn resolved(path: &Path) -> PathBuf {
-    let in_folder = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
-    path.canonicalize()
-        .ok()
-        .or_else(in_folder)
-        .unwrap_or_else(|| path.to_path_buf())
+fn resolved(path: &Path) -> PathBuf {
+    // As many links in a row as Linux follows.
+    resolve(path, 40).unwrap_or_else(|| path.to_path_buf())
+}
+
+// Unlike `canonicalize`, also names the place of a store that does not exist yet.
+fn resolve(path: &Path, links: u8) -> Option<PathBuf> {
+    if let Ok(found) = path.canonicalize() {
+        return Some(found);
+    }
+    let folder = match path.parent()? {
+        here if here.as_os_str().is_empty() => Path::new("."),
+        folder => folder,
+    };
+    match path.read_link() {
+        Ok(target) => resolve(&folder.join(target), links.checked_sub(1)?),
+        Err(_) => Some(resolve(folder, links)?.join(path.file_name()?)),
+    }
 }
 
 impl Project {

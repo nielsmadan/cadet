@@ -457,7 +457,7 @@ fn a_link_moved_while_git_runs_stops_the_undo_and_the_recording() {
     let (before, recorded) = (notes(), histories());
     let point_at = |name: &str| format!("ln -sfn '{}' '{}'", m.folder(name), m.folder("link"));
 
-    let undo = with_git(&m, &["undo"], "*checkout-index*--prefix*", &point_at("new"));
+    let undo = with_git(&m, &["undo"], "*cat-file*--batch*", &point_at("new"));
     let log = String::from_utf8(undo.stderr).unwrap();
     assert!(!undo.status.success());
     assert!(log.contains("cannot confirm that"), "{log}");
@@ -538,7 +538,7 @@ fn an_undo_whose_link_moves_late_still_lists_the_folder_it_changed() {
             assert_ne!(listed(&m), tasks, "{args:?}");
 
             let link = format!("ln -sfn '{}' '{}'", m.folder("new"), m.folder("link"));
-            let undo = with_git(&m, &["undo"], "*checkout-index*--force*", &link);
+            let undo = with_git(&m, &["undo"], "*update-ref*undo*", &link);
             let log = String::from_utf8(undo.stderr).unwrap();
             assert!(undo.status.success(), "{args:?}: {log}");
             assert_eq!(undo.stdout, b"reverted\n");
@@ -572,13 +572,89 @@ fn an_undo_whose_folder_is_replaced_late_caches_neither_folder() {
     );
     let log = String::from_utf8(undo.stderr).unwrap();
     assert!(undo.status.success(), "{log}");
-    assert!(log.contains("moved or replaced while undo ran"), "{log}");
+    assert!(log.contains("so its cached tasks were cleared"), "{log}");
     assert_eq!(files(&m.path("aside")), notes);
     assert_eq!(files(&m.path("old")), theirs);
 
     std::fs::rename(m.path("old"), m.path("new")).unwrap();
     std::fs::rename(m.path("aside"), m.path("old")).unwrap();
     assert_eq!(listed(&m), tasks);
+}
+
+#[test]
+fn a_failed_undo_puts_files_back_only_in_its_own_folder() {
+    let m = linked();
+    m.ok(&["rm", "first"]);
+    let (notes, recorded) = (files(&m.path("old")), histories(&m));
+    let theirs = files(&m.path("new"));
+    let swap = |from: &str, to: &str| format!("mv '{}' '{}'", m.folder(from), m.folder(to));
+    let log = undo_with_broken_git(
+        &m,
+        &format!(
+            "{}; {}; echo broken >&2; exit 1",
+            swap("old", "aside"),
+            swap("new", "old")
+        ),
+    );
+    assert!(log.contains("broken"), "{log}");
+    assert!(!log.contains("could not be put back"), "{log}");
+    assert_eq!(files(&m.path("aside")), notes);
+    assert_eq!(files(&m.path("old")), theirs);
+    assert_eq!(histories(&m), recorded);
+}
+
+#[test]
+fn an_undo_that_cannot_refresh_the_list_still_succeeds() {
+    for replaced in [false, true] {
+        let m = linked();
+        let (notes, tasks, recorded) = (files(&m.path("old")), listed(&m), histories(&m));
+        m.ok(&["add", "third"]);
+        let index = rusqlite::Connection::open(m.path("home/index.db")).unwrap();
+        let [ready, go] = ["ready", "go"].map(|name| m.path(name));
+        let swap = format!(
+            "mv '{0}' '{1}'; mkdir '{0}'",
+            m.folder("old"),
+            m.folder("aside")
+        );
+        let then = format!(
+            "{}; : > '{}'; while [ ! -e '{}' ]; do sleep 0.02; done",
+            if replaced { swap.as_str() } else { ":" },
+            ready.display(),
+            go.display()
+        );
+        let undo = std::thread::scope(|scope| {
+            let undo = scope.spawn(|| with_git(&m, &["undo"], "*update-ref*undo*", &then));
+            while !ready.exists() && !undo.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let stuck = index.execute_batch(
+                "CREATE TRIGGER stuck BEFORE DELETE ON entries
+                 BEGIN SELECT RAISE(ABORT, 'the index is stuck'); END",
+            );
+            std::fs::write(&go, "").unwrap();
+            stuck.unwrap();
+            undo.join().unwrap()
+        });
+        let log = String::from_utf8(undo.stderr).unwrap();
+        assert!(undo.status.success(), "{log}");
+        assert_eq!(undo.stdout, b"reverted\n");
+        assert!(log.contains("the undo is done, but"), "{log}");
+        assert!(log.contains("the index is stuck"), "{log}");
+        assert!(!log.contains("were cleared"), "{log}");
+        if replaced {
+            std::fs::remove_dir(m.path("old")).unwrap();
+            std::fs::rename(m.path("aside"), m.path("old")).unwrap();
+        }
+        assert_eq!(files(&m.path("old")), notes);
+        assert_eq!(histories(&m), recorded);
+
+        index.execute_batch("DROP TRIGGER stuck").unwrap();
+        let left: Vec<_> = listed(&m)
+            .into_iter()
+            .filter(|task| tasks.contains(task))
+            .collect();
+        assert_eq!(left, tasks);
+    }
 }
 
 #[test]
@@ -624,9 +700,9 @@ fn a_write_whose_link_moves_while_git_runs_lists_the_folder_it_changed() {
     assert_eq!(listed(&m), tasks[1..]);
 }
 
-// Runs undo with a `git` that misbehaves when it is asked to write files to the project folder.
+// Runs undo with a `git` that fails once the files are restored, at the step that ends the undo.
 fn undo_with_broken_git(m: &Machine, on_write: &str) -> String {
-    let out = with_git(m, &["undo"], "*checkout-index*--force*", on_write);
+    let out = with_git(m, &["undo"], "*update-ref*undo*", on_write);
     assert!(!out.status.success());
     String::from_utf8(out.stderr).unwrap()
 }
@@ -682,10 +758,14 @@ fn a_failed_undo_puts_the_files_back_or_says_that_it_could_not() {
     assert_eq!(files(&m.path("old")), before);
     assert_eq!(m.history(&repo), history);
 
-    let log = undo_with_broken_git(
-        &m,
-        &format!("rm -f '{}'; echo broken >&2; exit 1", beta.display()),
-    );
+    let read_only = format!("chmod 555 '{}'; echo broken >&2; exit 1", m.folder("old"));
+    let log = undo_with_broken_git(&m, &read_only);
+    let writable = std::fs::write(m.path("old/probe"), "").is_ok();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(m.path("old"), mode).unwrap();
+    if writable {
+        return;
+    }
     assert!(log.contains("could not be put back"), "{log}");
     assert_eq!(m.history(&repo), history);
     let kept = history.split_whitespace().next().unwrap();

@@ -29,5 +29,6 @@ axum.workspace = true
 cadet-server = { path = "../server" }
 tempfile = "3"
 predicates = "3"
+rusqlite.workspace = true
 tokio.workspace = true
 ureq.workspace = true

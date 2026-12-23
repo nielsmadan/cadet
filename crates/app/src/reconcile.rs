@@ -323,16 +323,21 @@ impl App {
     pub fn reconcile_after_undo(&self, now_ms: i64) -> Result<ReconcileReport, AppError> {
         let replaced = || self.git.as_ref().is_some_and(crate::GitNet::is_replaced);
         let report = if replaced() {
-            ReconcileReport::default()
+            Ok(ReconcileReport::default())
         } else {
-            self.reconcile_with(now_ms, false, true)?
+            self.reconcile_with(now_ms, false, true)
         };
-        if replaced() {
-            // What was cached may describe either folder; the next command reads it all again.
-            self.clear_index()?;
-            self.warn("the project folder was moved or replaced while undo ran".into());
+        if !replaced() {
+            return report;
         }
-        Ok(report)
+        // What was cached may describe either folder; the next command reads it all again.
+        self.clear_index()?;
+        self.warn(
+            "the project folder was moved or replaced while undo ran, so its cached tasks were \
+             cleared"
+                .into(),
+        );
+        Ok(ReconcileReport::default())
     }
 
     pub(crate) fn reconcile_with(

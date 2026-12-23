@@ -47,11 +47,42 @@ impl LocalDbBackend {
         Self::from_connection(conn, config_path, true)
     }
 
-    pub fn open_existing(db_path: &Path) -> Result<Self, BackendError> {
-        let config_path = db_path.with_extension("toml");
-        let flags = OpenFlags::default() & !OpenFlags::SQLITE_OPEN_CREATE;
+    // `db_path` has its links resolved already, so a link found in it now would lead to another
+    // database: SQLite refuses it before anything is created or written.
+    pub fn open_resolved(db_path: &Path, config_path: PathBuf) -> Result<Self, BackendError> {
+        let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let conn = Connection::open_with_flags(db_path, flags).map_err(Self::io)?;
         Self::from_connection(conn, config_path, false)
+    }
+
+    // As `open_resolved`, but a missing or blank database is refused and left as it is.
+    pub fn open_existing(db_path: &Path, config_path: PathBuf) -> Result<Self, BackendError> {
+        let flags = (OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+            & !OpenFlags::SQLITE_OPEN_CREATE;
+        let conn = Connection::open_with_flags(db_path, flags).map_err(Self::io)?;
+        if Self::is_blank(&conn)? {
+            return Err(Self::stand_in());
+        }
+        let backend = Self::from_connection(conn, config_path, false)?;
+        match backend.store_id()? {
+            Some(_) => Ok(backend),
+            None => Err(Self::stand_in()),
+        }
+    }
+
+    fn stand_in() -> BackendError {
+        BackendError::Unavailable(
+            "the project's database is missing and an empty one is in its place".into(),
+        )
+    }
+
+    fn is_blank(conn: &Connection) -> Result<bool, BackendError> {
+        conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'meta')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(Self::io)
     }
 
     pub fn open_in_memory(config_path: PathBuf) -> Result<Self, BackendError> {
@@ -64,13 +95,7 @@ impl LocalDbBackend {
         config_path: PathBuf,
         deliberate: bool,
     ) -> Result<Self, BackendError> {
-        let blank: bool = conn
-            .query_row(
-                "SELECT NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'meta')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(Self::io)?;
+        let blank = Self::is_blank(&conn)?;
         conn.execute_batch(schema::DDL).map_err(Self::io)?;
         conn.execute(
             "INSERT OR IGNORE INTO meta (k, v) VALUES ('change_seq', '0')",

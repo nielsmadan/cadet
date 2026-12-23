@@ -272,6 +272,7 @@ dependencies = [
  "cadet-store-sqlite",
  "jiff",
  "proptest",
+ "rustix",
  "tempfile",
  "thiserror",
 ]
@@ -332,6 +333,7 @@ dependencies = [
  "jiff",
  "miette",
  "predicates",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

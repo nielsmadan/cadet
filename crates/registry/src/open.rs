@@ -1,4 +1,3 @@
-use crate::config::resolved;
 use crate::{BackendKind, Project, Registry};
 use cadet_app::{App, AppError, GitNet};
 use cadet_backend_local_db::LocalDbBackend;
@@ -43,23 +42,11 @@ impl Registry {
             }
             // No work tree, so nothing for git to hold.
             BackendKind::LocalDb => {
+                let config = path.with_extension("toml");
                 let backend = match missing {
-                    MissingStore::Create => LocalDbBackend::open(path)?,
-                    MissingStore::Refuse => LocalDbBackend::open_existing(path)?,
+                    MissingStore::Create => LocalDbBackend::open_resolved(&place, config)?,
+                    MissingStore::Refuse => LocalDbBackend::open_existing(&place, config)?,
                 };
-                if missing == MissingStore::Refuse && backend.store_id()?.is_none() {
-                    return Err(BackendError::Unavailable(
-                        "the project's database is missing and an empty one is in its place".into(),
-                    )
-                    .into());
-                }
-                if resolved(path) != resolved(&place) {
-                    return Err(BackendError::Unavailable(format!(
-                        "{} was pointed at another database meanwhile",
-                        path.display()
-                    ))
-                    .into());
-                }
                 self.open_app(project, lock, Box::new(backend), None)
             }
             BackendKind::Remote => Err(BackendError::Unsupported {

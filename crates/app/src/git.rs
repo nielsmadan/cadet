@@ -1,3 +1,4 @@
+use crate::folder::{Content, Folder, Found, Kind};
 use cadet_core::TaskUid;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -27,6 +28,8 @@ pub enum GitError {
         .0.display()
     )]
     Unidentified(PathBuf),
+    #[error("cannot open {}: {reason}", .folder.display())]
+    Unopened { folder: PathBuf, reason: String },
     #[error("undo would overwrite {0}, which cadet does not track — move it aside first")]
     WouldOverwrite(String),
     #[error("undo cannot restore {path}: {reason} — nothing was changed")]
@@ -79,7 +82,7 @@ const SOURCE_FILE: &str = "cadet-source";
 // Commit headers, which no task text can reach.
 const SNAPSHOT_HEADER: &str = "cadet-snapshot";
 const COMMAND_HEADER: &str = "cadet-command";
-// Outranks a `.gitattributes` in the folder, so a restored file keeps its exact bytes.
+// Outranks a `.gitattributes` in the folder, so a recorded file keeps its exact bytes.
 const KEEP_BYTES: &str = "* -text -filter -ident -working-tree-encoding\n";
 
 enum Entry<'a> {
@@ -117,10 +120,16 @@ impl Drop for PrivateIndex {
     }
 }
 
-// Files whose contents have been read back in full, ready to be put in the project folder.
-struct Prepared<'a> {
-    index: PrivateIndex,
-    files: &'a Files,
+// Files read back in full, ready to be put in the project folder; `None` is a file to remove.
+type Contents = BTreeMap<String, Option<Content>>;
+
+// Everything an undo needs, read and checked before the first file changes.
+struct Undo {
+    folder: Folder,
+    restore: Contents,
+    recovery: Contents,
+    from: String,
+    to: String,
 }
 
 // A folder that takes over another's path is still a different folder.
@@ -131,9 +140,12 @@ fn identity(number: u64, created: SystemTime) -> Option<String> {
 }
 
 fn source_of(resolved: &Path) -> Option<String> {
-    let about = resolved.metadata().ok()?;
+    source_from(resolved, &resolved.metadata().ok()?)
+}
+
+fn source_from(resolved: &Path, about: &std::fs::Metadata) -> Option<String> {
     #[cfg(unix)]
-    let number = std::os::unix::fs::MetadataExt::ino(&about);
+    let number = std::os::unix::fs::MetadataExt::ino(about);
     #[cfg(not(unix))]
     let number = 0;
     let identity = identity(number, about.created().ok()?)?;
@@ -226,6 +238,16 @@ impl GitNet {
         input: &str,
         args: &[&str],
     ) -> Result<String, GitError> {
+        let out = self.run_for_bytes(index, input, args)?;
+        Ok(String::from_utf8_lossy(&out).to_string())
+    }
+
+    fn run_for_bytes(
+        &self,
+        index: Option<&PrivateIndex>,
+        input: &str,
+        args: &[&str],
+    ) -> Result<Vec<u8>, GitError> {
         let mut git = Command::new("git");
         git.arg("-C")
             .arg(&self.work_tree)
@@ -246,20 +268,25 @@ impl GitNet {
             stderr,
         };
         let mut child = git.spawn().map_err(|_| GitError::Unavailable)?;
-        let sent = child
-            .stdin
-            .take()
-            .map_or(Ok(()), |mut stdin| stdin.write_all(input.as_bytes()));
-        let out = child
-            .wait_with_output()
-            .map_err(|e| failed(e.to_string()))?;
+        let stdin = child.stdin.take();
+        // Git may answer before it has read everything, so writing and reading go side by side.
+        let (sent, out) = std::thread::scope(|scope| {
+            let sending =
+                scope.spawn(|| stdin.map_or(Ok(()), |mut stdin| stdin.write_all(input.as_bytes())));
+            let out = child.wait_with_output();
+            let sent = sending
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("could not write to git")));
+            (sent, out)
+        });
+        let out = out.map_err(|e| failed(e.to_string()))?;
         if !out.status.success() {
             return Err(failed(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
             ));
         }
         sent.map_err(|e| failed(e.to_string()))?;
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        Ok(out.stdout)
     }
 
     fn private_index(&self) -> PrivateIndex {
@@ -324,6 +351,21 @@ impl GitNet {
             return Err(GitError::FolderChanged(configured.clone()));
         }
         Ok(())
+    }
+
+    fn open_folder(&self) -> Result<Folder, GitError> {
+        let unopened = |e: std::io::Error| GitError::Unopened {
+            folder: self.work_tree.clone(),
+            reason: e.to_string(),
+        };
+        let folder = Folder::open(&self.work_tree).map_err(unopened)?;
+        if let Some(Binding { configured, source }) = &self.binding {
+            let about = folder.metadata().map_err(unopened)?;
+            if source.is_none() || source_from(&self.work_tree, &about) != *source {
+                return Err(GitError::FolderChanged(configured.clone()));
+            }
+        }
+        Ok(folder)
     }
 
     // Whether another folder has taken the work tree's place since the history was chosen.
@@ -601,7 +643,12 @@ impl GitNet {
     /// are not operations, so they are stepped over. Uncommitted edits to
     /// those files are committed first and stay reachable in the reflog.
     pub fn undo(&self) -> Result<(), GitError> {
+        self.apply(&self.plan_undo()?)
+    }
+
+    fn plan_undo(&self) -> Result<Undo, GitError> {
         self.ensure_init()?;
+        let folder = self.open_folder()?;
         let Some(head) = self.head()? else {
             return Err(self.nothing_to_undo());
         };
@@ -620,7 +667,7 @@ impl GitNet {
             files.extend(older.files);
             before = older.before.ok_or(GitError::StartsHistory)?;
         }
-        self.check_undo(&files, &self.files_at(&head, &files)?)?;
+        check_undo(&folder, &files, &self.files_at(&head, &files)?)?;
 
         let paths: Vec<String> = files
             .keys()
@@ -628,126 +675,142 @@ impl GitNet {
             .collect();
         self.record(Entry::Snapshot, "snapshot before undo", &paths)?;
         let head = self.head()?.unwrap_or(head);
-        let current = self.files_at(&head, &files)?;
-        let recovery = self.prepare(&current)?;
-        let restore = self.prepare(&files)?;
+        let recovery = self.read_back(&self.files_at(&head, &files)?)?;
+        let restore = self.read_back(&files)?;
         self.check_folder()?;
-        let undone = self
-            .restore(&restore)
-            .and_then(|()| self.remove(&restore))
-            .and_then(|()| self.move_head(&before, &head, "undo"));
+        Ok(Undo {
+            folder,
+            restore,
+            recovery,
+            from: head,
+            to: before,
+        })
+    }
+
+    // Files change only through the open folder, never through its path, which may lead
+    // elsewhere by now.
+    fn apply(&self, undo: &Undo) -> Result<(), GitError> {
+        let undone = put(&undo.folder, &undo.restore)
+            .and_then(|()| self.move_head(&undo.to, &undo.from, "undo"));
         if let Err(cause) = undone {
-            // Both halves run whatever happens to the other, to put back all that can be.
-            let restored = self.restore(&recovery);
-            return Err(match restored.and(self.remove(&recovery)) {
+            return Err(match put_all_possible(&undo.folder, &undo.recovery) {
                 Ok(()) => cause,
                 Err(recovery) => GitError::NotRecovered {
                     cause: Box::new(cause),
                     recovery: Box::new(recovery),
-                    commit: head,
+                    commit: undo.from.clone(),
                     repo: self.repo_dir.clone(),
                 },
             });
         }
-        let _ = self.refresh_index(Some(&head), &before);
+        let _ = self.refresh_index(Some(&undo.from), &undo.to);
         Ok(())
     }
 
-    // Everything that can be known to fail is found here, before the first file changes.
-    fn check_undo(&self, files: &Files, recorded: &Files) -> Result<(), GitError> {
-        let mut folders = BTreeSet::new();
-        for path in files.keys() {
-            let blocked = |reason: String| GitError::Blocked {
-                path: path.clone(),
-                reason,
-            };
-            let mut folder = self.work_tree.clone();
-            for part in Path::new(path).parent().into_iter().flat_map(Path::iter) {
-                let next = folder.join(part);
-                match next.symlink_metadata() {
-                    Ok(found) if found.is_dir() => folder = next,
-                    Ok(_) => {
-                        return Err(blocked(format!("{} is not a folder", next.display())));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(e) => return Err(blocked(e.to_string())),
-                }
-            }
-            folders.insert((folder, path));
-            match self.work_tree.join(path).symlink_metadata() {
-                Ok(found) if found.is_dir() => {
-                    return Err(blocked("a folder is in its place".into()));
-                }
-                Ok(_) if recorded.get(path).is_none_or(Option::is_none) => {
-                    return Err(GitError::WouldOverwrite(path.clone()));
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(blocked(e.to_string())),
-            }
-        }
-        let mut checked = BTreeSet::new();
-        for (folder, path) in &folders {
-            if !checked.insert(folder) {
-                continue;
-            }
-            let probe = folder.join(format!(".cadet-{}.tmp", TaskUid::generate().as_str()));
-            std::fs::File::create_new(&probe)
-                .and_then(|_| std::fs::remove_file(&probe))
-                .map_err(|e| GitError::Blocked {
-                    path: path.to_string(),
-                    reason: format!("{} cannot be written to: {e}", folder.display()),
-                })?;
-        }
-        Ok(())
-    }
-
-    fn prepare<'a>(&self, files: &'a Files) -> Result<Prepared<'a>, GitError> {
-        let entries: String = files
-            .iter()
-            .filter_map(|(path, blob)| {
-                let blob = blob.as_ref()?;
-                Some(format!("{} {}\t{path}\0", blob.mode, blob.id))
-            })
+    fn read_back(&self, files: &Files) -> Result<Contents, GitError> {
+        let args = ["cat-file", "--batch"];
+        let wanted: String = files
+            .values()
+            .flatten()
+            .map(|blob| format!("{}\n", blob.id))
             .collect();
-        let index = self.private_index();
-        self.run_with(
-            Some(&index),
-            &entries,
-            &["update-index", "-z", "--index-info"],
-        )?;
-        let trial = index.0.with_extension("trial");
-        let prefix = format!("--prefix={}/", trial.display());
-        let read_back = self.run_with(Some(&index), "", &["checkout-index", "--all", &prefix]);
-        let _ = std::fs::remove_dir_all(&trial);
-        read_back?;
-        Ok(Prepared { index, files })
-    }
-
-    fn restore(&self, prepared: &Prepared) -> Result<(), GitError> {
-        let index = Some(&prepared.index);
-        // Fails when any file differs, which is expected; files that already match are then left be.
-        let _ = self.run_with(index, "", &["update-index", "-q", "--refresh"]);
-        self.run_with(index, "", &["checkout-index", "--all", "--force"])?;
-        Ok(())
-    }
-
-    fn remove(&self, prepared: &Prepared) -> Result<(), GitError> {
-        prepared
-            .files
+        let found = self.run_for_bytes(None, &wanted, &args)?;
+        let mut rest = found.as_slice();
+        files
             .iter()
-            .filter(|(_, blob)| blob.is_none())
-            .map(
-                |(path, _)| match std::fs::remove_file(self.work_tree.join(path)) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(GitError::Failed {
-                        args: vec!["remove".into(), path.clone()],
-                        stderr: e.to_string(),
-                    }),
-                    _ => Ok(()),
-                },
-            )
-            .fold(Ok(()), Result::and)
+            .map(|(path, blob)| {
+                let Some(blob) = blob else {
+                    return Ok((path.clone(), None));
+                };
+                let bytes = next_blob(&mut rest, &blob.id).ok_or_else(|| GitError::Failed {
+                    args: args.map(str::to_owned).to_vec(),
+                    stderr: format!("the recorded contents of {path} cannot be read"),
+                })?;
+                let kind = match blob.mode.as_str() {
+                    "120000" => Kind::Link,
+                    mode => Kind::File {
+                        executable: mode == "100755",
+                    },
+                };
+                let bytes = bytes.to_vec();
+                Ok((path.clone(), Some(Content { kind, bytes })))
+            })
+            .collect()
     }
+}
+
+// One answer of `git cat-file --batch`: a line with the ID, type and size, then the contents.
+fn next_blob<'a>(rest: &mut &'a [u8], id: &str) -> Option<&'a [u8]> {
+    let end = rest.iter().position(|byte| *byte == b'\n')?;
+    let about = std::str::from_utf8(&rest[..end]).ok()?;
+    let size: usize = about
+        .strip_prefix(id)?
+        .strip_prefix(" blob ")?
+        .parse()
+        .ok()?;
+    let start = end + 1;
+    let bytes = rest.get(start..start.checked_add(size)?)?;
+    *rest = rest.get(start + size + 1..)?;
+    Some(bytes)
+}
+
+fn put_one(folder: &Folder, path: &str, content: Option<&Content>) -> Result<(), GitError> {
+    let (what, done) = match content {
+        Some(content) => ("restore", folder.write(Path::new(path), content)),
+        None => ("remove", folder.remove(Path::new(path))),
+    };
+    done.map_err(|e| GitError::Failed {
+        args: vec![what.into(), path.into()],
+        stderr: e.to_string(),
+    })
+}
+
+// Restores before it removes, so that a failure leaves too much instead of too little.
+fn ordered(contents: &Contents) -> impl Iterator<Item = (&str, Option<&Content>)> {
+    let of = |present: bool| {
+        contents
+            .iter()
+            .map(|(path, content)| (path.as_str(), content.as_ref()))
+            .filter(move |(_, content)| content.is_some() == present)
+    };
+    of(true).chain(of(false))
+}
+
+fn put(folder: &Folder, contents: &Contents) -> Result<(), GitError> {
+    ordered(contents).try_for_each(|(path, content)| put_one(folder, path, content))
+}
+
+fn put_all_possible(folder: &Folder, contents: &Contents) -> Result<(), GitError> {
+    ordered(contents)
+        .map(|(path, content)| put_one(folder, path, content))
+        .fold(Ok(()), Result::and)
+}
+
+// Everything that can be known to fail is found here, before the first file changes.
+fn check_undo(folder: &Folder, files: &Files, recorded: &Files) -> Result<(), GitError> {
+    let blocked = |path: &str, reason: String| GitError::Blocked {
+        path: path.to_owned(),
+        reason,
+    };
+    for path in files.keys() {
+        match folder.find(Path::new(path)) {
+            Ok(Found::Folder) => return Err(blocked(path, "a folder is in its place".into())),
+            Ok(Found::Other) if recorded.get(path).is_none_or(Option::is_none) => {
+                return Err(GitError::WouldOverwrite(path.clone()));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(blocked(path, e.to_string())),
+        }
+    }
+    let mut tried = BTreeSet::new();
+    files
+        .keys()
+        .filter(|path| tried.insert(Path::new(path.as_str()).parent()))
+        .try_for_each(|path| {
+            folder
+                .try_writing(Path::new(path))
+                .map_err(|e| blocked(path, format!("its folder cannot be written to: {e}")))
+        })
 }
 
 #[cfg(test)]
@@ -852,6 +915,49 @@ mod tests {
 
         g.undo().unwrap();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_undo_stays_in_the_folder_it_checked_when_another_takes_its_path() {
+        for fails in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let [tree, aside, other] = ["tree", "aside", "other"].map(|n| dir.path().join(n));
+            let g = GitNet::new(dir.path().join("repo"), tree.clone());
+            let names = ["changed.md", "created.md", "sub/removed.md"];
+            for folder in [&tree, &other] {
+                std::fs::create_dir_all(folder.join("sub")).unwrap();
+            }
+            for name in names {
+                std::fs::write(other.join(name), "not ours\n").unwrap();
+            }
+            std::fs::write(tree.join("changed.md"), "before\n").unwrap();
+            std::fs::write(tree.join("sub/removed.md"), "before\n").unwrap();
+            let paths = names.map(|name| tree.join(name).display().to_string());
+            g.record_before_write(&paths).unwrap();
+            std::fs::write(tree.join("changed.md"), "after\n").unwrap();
+            std::fs::write(tree.join("created.md"), "after\n").unwrap();
+            std::fs::remove_file(tree.join("sub/removed.md")).unwrap();
+            g.commit("change", &paths).unwrap();
+
+            let undo = g.plan_undo().unwrap();
+            std::fs::rename(&tree, &aside).unwrap();
+            std::fs::rename(&other, &tree).unwrap();
+            if fails {
+                std::fs::write(dir.path().join("repo/refs/heads/main.lock"), "").unwrap();
+            }
+            assert_eq!(g.apply(&undo).is_err(), fails);
+
+            let read = |folder: &Path| {
+                names.map(|name| std::fs::read_to_string(folder.join(name)).unwrap_or_default())
+            };
+            assert_eq!(read(&tree), ["not ours\n"; 3]);
+            let expected = match fails {
+                true => ["after\n", "after\n", ""],
+                false => ["before\n", "", "before\n"],
+            };
+            assert_eq!(read(&aside), expected);
+        }
     }
 
     fn write(g: &GitNet, message: &str, path: &Path, text: &str) {
