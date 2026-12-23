@@ -119,7 +119,7 @@ The body is everything after the closing fence, kept verbatim.
 
 - A later write that does not itself set `due` keeps the author's original value text,
   including quotes, while that text still names the task's date (`PutOptions` in
-  `crates/core/src/backend.rs:54`).
+  `crates/core/src/backend.rs:71`).
 - A write that explicitly sets `due` writes the canonical form, even when the calendar date it
   names is the one already in the file.
 - A `due` scalar that does not parse is read through unchanged and written back as that same
@@ -218,8 +218,8 @@ path to `<cadet home>/projects/<id>.db`.
 `crates/backend-remote` talking to `cadet-server` (`crates/server`). See [server.md](server.md)
 for server configuration, deployment, HTTP API, and backup/restore.
 
-- Canonical task data and `project.toml` live on `cadet-server` (defaulting to WAL-mode SQLite
-  behind an async `Storage` trait).
+- Canonical task data and `project.toml` live on the server's machine: in the projects configured
+  there, or in a standalone WAL-mode SQLite database ([server.md](server.md#what-it-serves)).
 - `RemoteBackend` uses synchronous `ureq` 3.x with `rustls` (`ring` crypto provider, bundled
   WebPKI roots) and `max_redirects(0)`, keeping the `cadet` CLI free of an async runtime.
 - `has_authoritative_snapshots` returns `true`, so a complete server snapshot replaces the
@@ -229,11 +229,12 @@ for server configuration, deployment, HTTP API, and backup/restore.
 - `load_project` caches the last `(version, toml, ProjectConfig)` and sends `If-None-Match`
   so unchanged configs return `304 Not Modified`; `save_project` and `save_project_toml` write
   through `PUT /v1/projects/{id}/config` with compare-and-swap.
-- Multi-client delete tombstones are retained for `CADET_TOMBSTONE_RETENTION_SECS` (default 30
-  days) rather than pruned on `scan`. Cursors are `<epoch>:<seq>`; a stale cursor or changed
+- In a standalone database, delete tombstones are retained for `CADET_TOMBSTONE_RETENTION_SECS`
+  (default 30 days) rather than pruned on `scan`. Cursors are `<epoch>:<seq>`; a stale cursor or changed
   epoch triggers a complete snapshot resync.
-- `put` ignores `PutOptions`, undeclared custom fields survive writes on the server, and
-  `adopt`, `edit`, and `undo` report that the backend does not support them.
+- `put` sends its operation and whether to rewrite the `due` spelling; a standalone server ignores
+  both. Undeclared custom fields survive writes on the server, and `adopt`, `edit` and `undo`
+  report that the backend does not support them.
 
 ## Index
 
@@ -250,6 +251,15 @@ fully recovered for local backends ([reconcile.md](reconcile.md#gotchas)).
 | `tasks`, `task_tags`, `task_fields`, `task_dependencies` | Full task cache (`body`, `created`, `updated`, `renumbered_from`, `possible_duplicate_of`, tags, fields, dependencies) read by `ls` and offline `show`; unique per project and key |
 | `project_configs` | Last reconciled `project.toml` per project, used for offline remote `ls`/`show` |
 | `cursors` | Last delta cursor per project |
+| `sources` | Location and database id the project's rows came from |
+| `key_reservations` | Key numbers `cadet-server` handed out that no task uses yet |
+| `snapshots` | Hash and sequence number of the last snapshot `cadet-server` sent |
+
+When a project's registry entry points at another backend, path or URL, or a local-db file is
+replaced by a different database, the next command clears the project's rows, including cursors,
+pending changes and key reservations, and reads the new store afresh. The high-water mark stays.
+An edit to the same store, or a store that is briefly unavailable, goes through the normal grace
+periods, and an index from before `sources` existed is kept.
 
 `SqliteIndex::clear` (behind `App::clear_index`) wipes every table for a project except
 `high_water`; `SqliteIndex::purge_project` removes every table including `high_water` and

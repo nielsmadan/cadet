@@ -24,6 +24,7 @@ record that supersedes it.
 - [0003](decisions/0003-splice-markdown-frontmatter.md): splice Markdown frontmatter instead of re-serialising it
 - [0004](decisions/0004-git-safety-net-outside-the-project.md): a git safety net outside the project folder
 - [0005](decisions/0005-wait-before-destructive-reconcile.md): reconcile waits before any destructive or unrequested write
+- [0006](decisions/0006-serve-configured-projects.md): the server can serve the machine's own projects
 
 ## Reference
 

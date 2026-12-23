@@ -318,12 +318,12 @@ version = "0.1.0"
 dependencies = [
  "assert_cmd",
  "axum",
- "blake3",
  "cadet-app",
  "cadet-backend-local-db",
  "cadet-backend-markdown",
  "cadet-backend-remote",
  "cadet-core",
+ "cadet-registry",
  "cadet-remote-protocol",
  "cadet-server",
  "cadet-store-sqlite",
@@ -336,6 +336,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml_edit",
+ "ureq",
 ]
 
 [[package]]
@@ -347,6 +348,22 @@ dependencies = [
  "thiserror",
  "toml_edit",
  "ulid",
+]
+
+[[package]]
+name = "cadet-registry"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "cadet-app",
+ "cadet-backend-local-db",
+ "cadet-backend-markdown",
+ "cadet-core",
+ "cadet-remote-protocol",
+ "cadet-store-sqlite",
+ "tempfile",
+ "thiserror",
+ "toml_edit",
 ]
 
 [[package]]
@@ -364,7 +381,10 @@ name = "cadet-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "blake3",
+ "cadet-app",
  "cadet-core",
+ "cadet-registry",
  "cadet-remote-protocol",
  "clap",
  "constant_time_eq",
@@ -375,6 +395,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml_edit",
  "tower-http",
  "tracing",
  "tracing-subscriber",

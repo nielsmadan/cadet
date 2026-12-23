@@ -52,6 +52,17 @@ pub enum BackendError {
     MalformedProjectConfig { path: String, reason: String },
     #[error("this backend does not support {capability}")]
     Unsupported { capability: String },
+    #[error("{0}")]
+    Refused(String),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WriteOperation {
+    #[default]
+    Edit,
+    Claim,
+    Release,
+    MoveUnchecked,
 }
 
 /// Per-write policy: how a backend should reconcile the given `Task` against
@@ -62,6 +73,7 @@ pub struct PutOptions {
     /// the default, means the caller is not setting `due`: a backend storing
     /// author-written text keeps that text whenever it denotes the same day.
     pub normalize_due_spelling: bool,
+    pub operation: WriteOperation,
 }
 
 impl BackendError {
@@ -133,6 +145,14 @@ pub trait Backend {
 
     fn has_authoritative_snapshots(&self) -> bool {
         false
+    }
+
+    fn rechecks_claims(&self) -> bool {
+        true
+    }
+
+    fn store_id(&self) -> Result<Option<String>, BackendError> {
+        Ok(None)
     }
 }
 

@@ -234,6 +234,7 @@ impl Storage for FailingStorage {
         _project_id: &str,
         _task: Task,
         _expected: Option<Revision>,
+        _intent: cadet_server::storage::WriteIntent,
     ) -> BoxFuture<'_, Result<(Revision, i64), StorageError>> {
         Box::pin(async { Err(StorageError::Internal("secret".into())) })
     }
@@ -475,6 +476,8 @@ async fn full_http_lifecycle_and_error_contracts() {
     let put_body = serde_json::to_string(&PutTaskRequest {
         task: TaskDto::from(&task),
         expected_revision: None,
+        operation: None,
+        normalize_due_spelling: false,
     })
     .unwrap();
     let resp = send(
@@ -550,6 +553,8 @@ async fn full_http_lifecycle_and_error_contracts() {
     let stale_put = serde_json::to_string(&PutTaskRequest {
         task: TaskDto::from(&task),
         expected_revision: Some("wrong-rev".into()),
+        operation: None,
+        normalize_due_spelling: false,
     })
     .unwrap();
     let resp = send(
@@ -607,6 +612,8 @@ async fn full_http_lifecycle_and_error_contracts() {
     let update_put = serde_json::to_string(&PutTaskRequest {
         task: TaskDto::from(&task),
         expected_revision: Some(rev1),
+        operation: None,
+        normalize_due_spelling: false,
     })
     .unwrap();
     let resp = send(
@@ -752,19 +759,19 @@ async fn body_size_limit_returns_json_413_for_fixed_and_chunked_requests() {
 #[test]
 fn config_bind_precedence_and_token_validation() {
     assert_eq!(
-        resolve_bind(Some("127.0.0.1:9000"), Some("7000")).unwrap(),
+        resolve_bind(Some("127.0.0.1:9000"), Some("7000"), "0.0.0.0").unwrap(),
         "127.0.0.1:9000".parse().unwrap()
     );
     assert_eq!(
-        resolve_bind(Some("  "), Some("7000")).unwrap(),
+        resolve_bind(Some("  "), Some("7000"), "0.0.0.0").unwrap(),
         "0.0.0.0:7000".parse().unwrap()
     );
     assert_eq!(
-        resolve_bind(None, Some("")).unwrap(),
+        resolve_bind(None, Some(""), "0.0.0.0").unwrap(),
         "0.0.0.0:8080".parse().unwrap()
     );
     assert_eq!(
-        resolve_bind(None, None).unwrap(),
+        resolve_bind(None, None, "0.0.0.0").unwrap(),
         "0.0.0.0:8080".parse().unwrap()
     );
     assert!(resolve_token(None).is_err());
@@ -776,7 +783,8 @@ fn config_bind_precedence_and_token_validation() {
 
     let cli = cadet_server::config::Cli {
         bind: None,
-        db: std::path::PathBuf::from("cadet.db"),
+        db: Some(std::path::PathBuf::from("cadet.db")),
+        config: None,
         token: Some("super-secret-token".into()),
         tombstone_retention_secs: 60,
         max_body_bytes: 1024,
@@ -784,7 +792,7 @@ fn config_bind_precedence_and_token_validation() {
     let cli_dbg = format!("{cli:?}");
     assert!(cli_dbg.contains("[REDACTED]"));
     assert!(!cli_dbg.contains("super-secret-token"));
-    let cfg = cli.into_config(None).unwrap();
+    let cfg = cli.into_config(None, false).unwrap();
     let cfg_dbg = format!("{cfg:?}");
     assert!(cfg_dbg.contains("[REDACTED]"));
     assert!(!cfg_dbg.contains("super-secret-token"));

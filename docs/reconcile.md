@@ -2,7 +2,7 @@
 
 How the index converges with a project's backend, and the rules that keep a half-synced folder
 from destroying data. Cadet treats an incomplete or surprising scan as uncertainty, not as
-permission to delete. Entry point: `App::reconcile_with` (`crates/app/src/reconcile.rs:237`).
+permission to delete. Entry point: `App::reconcile_with` (`crates/app/src/reconcile.rs:326`).
 
 ## Contents
 

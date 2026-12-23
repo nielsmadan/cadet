@@ -1,6 +1,9 @@
-use cadet_core::{FieldValue, Priority, Task, TaskKey, TaskUid};
+use cadet_core::{FieldValue, Priority, Task, TaskKey, TaskUid, WriteOperation};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+mod url;
+pub use url::{is_non_loopback_http, normalize_base_url};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +50,8 @@ pub struct CreateProjectRequest {
 pub struct ProjectConfigResponse {
     pub config_toml: String,
     pub version: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checks_operations: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,10 +240,45 @@ impl TryFrom<TaskDto> for Task {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteOperationDto {
+    Edit,
+    Claim,
+    Release,
+    MoveUnchecked,
+}
+
+impl From<WriteOperation> for WriteOperationDto {
+    fn from(operation: WriteOperation) -> Self {
+        match operation {
+            WriteOperation::Edit => Self::Edit,
+            WriteOperation::Claim => Self::Claim,
+            WriteOperation::Release => Self::Release,
+            WriteOperation::MoveUnchecked => Self::MoveUnchecked,
+        }
+    }
+}
+
+impl From<WriteOperationDto> for WriteOperation {
+    fn from(operation: WriteOperationDto) -> Self {
+        match operation {
+            WriteOperationDto::Edit => Self::Edit,
+            WriteOperationDto::Claim => Self::Claim,
+            WriteOperationDto::Release => Self::Release,
+            WriteOperationDto::MoveUnchecked => Self::MoveUnchecked,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PutTaskRequest {
     pub task: TaskDto,
     pub expected_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<WriteOperationDto>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub normalize_due_spelling: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

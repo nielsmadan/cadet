@@ -6,7 +6,7 @@ backend chosen when the project is created:
 - **markdown**: a folder of notes, one file per task with YAML frontmatter. The files stay
   hand-editable and can sit inside an Obsidian vault or a synced folder.
 - **local-db**: a single SQLite file that only Cadet writes.
-- **remote**: a `cadet-server` HTTP backend backed by WAL-mode SQLite, with a local read cache
+- **remote**: projects served by `cadet-server` on another machine, with a local read cache
   in `index.db` for offline `ls` and `show`.
 
 The backend holds the real data, so it stays recoverable and portable. A local SQLite index
@@ -128,12 +128,16 @@ homes do not share that lock.
 
 ## Remote server
 
-Run `cadet-server` locally or deploy it with `Dockerfile`, `railway.toml`, or `render.yaml`:
+`cadet-server` serves the Markdown and local-db projects configured on its machine, so local and
+remote commands edit the same tasks:
 
 ```bash
-CADET_SERVER_TOKEN=dev-secret just serve
-cadet project add work --backend remote --url http://127.0.0.1:8080 --token dev-secret
+CADET_SERVER_TOKEN=dev-secret cadet-server
+cadet project add work --backend remote --url http://127.0.0.1:8080 --token dev-secret   # on the other machine
 ```
+
+It listens on loopback unless you pass `--bind`. With `--db <file>` it serves a standalone
+database instead, which is what `Dockerfile`, `railway.toml` and `render.yaml` deploy.
 
 When the server is unreachable, `cadet ls` and `cadet show` warn on stderr and serve from the
 local `index.db` cache; writes, `--unowned`, and `--eligible` fail fast. See
@@ -157,8 +161,9 @@ protocol and server, the read index, and the CLI:
 - `crates/backend-local-db`: canonical SQLite storage with cursor deltas.
 - `crates/backend-remote`: synchronous HTTP client (`ureq` + `rustls`/`ring`) for `cadet-server`.
 - `crates/store-sqlite`: the disposable local read index.
+- `crates/registry`: `config.toml`, the project lock, and opening local projects for the CLI and server.
 - `crates/cli`: the `cadet` command.
-- `crates/server`: the `cadet-server` HTTP server with WAL SQLite behind an async `Storage` trait.
+- `crates/server`: the `cadet-server` HTTP server, serving configured projects or a standalone SQLite database.
 
 ```bash
 just setup        # fetch dependencies, install git hooks, run doctor

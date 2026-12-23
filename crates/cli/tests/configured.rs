@@ -1,0 +1,1087 @@
+use assert_cmd::Command;
+use cadet_backend_remote::RemoteBackend;
+use cadet_core::{
+    Backend, BackendError, ChangeSet, FieldValue, PutOptions, Task, TaskKey, TaskUid,
+    WriteOperation, revision,
+};
+use cadet_server::http::{AppState, build_router};
+use cadet_server::storage::configured::ConfiguredStorage;
+use cadet_server::storage::sqlite::SqliteStorage;
+use cadet_server::storage::{Storage, StorageError};
+use predicates::prelude::*;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier, mpsc};
+use tokio::sync::oneshot;
+
+const TOKEN: &str = "configured-test-token";
+const BACKENDS: [&str; 2] = ["markdown", "local-db"];
+
+struct Server {
+    url: String,
+    shutdown: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Server {
+    fn start(storage: Arc<dyn Storage>) -> Self {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let router = build_router(AppState::new(storage, TOKEN.into(), 2 * 1024 * 1024));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                ready_tx.send(listener.local_addr().unwrap()).unwrap();
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
+            });
+        });
+        Self {
+            url: format!("http://{}", ready_rx.recv().unwrap()),
+            shutdown: Some(shutdown_tx),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.shutdown.take().unwrap().send(());
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
+fn cadet(home: &Path) -> Command {
+    let mut cmd = Command::cargo_bin("cadet").unwrap();
+    cmd.env("CADET_HOME", home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env_remove("CADET_REMOTE_TOKEN")
+        .env_remove("CADET_PROJECT");
+    cmd
+}
+
+fn ok(home: &Path, args: &[&str]) -> String {
+    let out = cadet(home).args(args).assert().success();
+    String::from_utf8(out.get_output().stdout.clone()).unwrap()
+}
+
+fn refused(home: &Path, args: &[&str], message: &str) {
+    cadet(home)
+        .args(args)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(message));
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    backend: &'static str,
+    server: Server,
+}
+
+impl Fixture {
+    fn new(backend: &'static str) -> Self {
+        Self::with_allowed(backend, None)
+    }
+
+    fn with_allowed(backend: &'static str, allowed: Option<&[String]>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let studio = dir.path().join("studio");
+        add_local(&studio, "work", backend, &dir.path().join("work"));
+        let storage = ConfiguredStorage::open(studio, allowed).unwrap();
+        let server = Server::start(Arc::new(storage));
+        let fixture = Self {
+            dir,
+            backend,
+            server,
+        };
+        fixture
+            .edit_config(|toml| format!("{toml}\n[[fields]]\nname = \"owner\"\ntype = \"str\"\n"));
+        fixture.attach("work").success();
+        fixture
+    }
+
+    fn studio(&self) -> PathBuf {
+        self.dir.path().join("studio")
+    }
+
+    fn mac(&self) -> PathBuf {
+        self.dir.path().join("mac")
+    }
+
+    fn store(&self) -> PathBuf {
+        self.dir.path().join("work")
+    }
+
+    fn attach(&self, id: &str) -> assert_cmd::assert::Assert {
+        cadet(&self.mac())
+            .args(["project", "add", id, "--backend", "remote"])
+            .args(["--url", &self.server.url, "--token", TOKEN])
+            .assert()
+    }
+
+    fn config_path(&self) -> PathBuf {
+        match self.backend {
+            "markdown" => self.store().join("project.toml"),
+            _ => self.store().with_extension("toml"),
+        }
+    }
+
+    fn edit_config(&self, edit: impl FnOnce(&str) -> String) {
+        let path = self.config_path();
+        let toml = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, edit(&toml)).unwrap();
+    }
+
+    fn remote(&self) -> RemoteBackend {
+        self.remote_for("work")
+    }
+
+    fn remote_for(&self, id: &str) -> RemoteBackend {
+        RemoteBackend::new(&self.server.url, id, TOKEN).unwrap()
+    }
+
+    fn uid(&self, key: &str) -> TaskUid {
+        let shown: Value =
+            serde_json::from_str(&ok(&self.studio(), &["show", key, "--json"])).unwrap();
+        TaskUid::parse(shown["task"]["uid"].as_str().unwrap()).unwrap()
+    }
+
+    fn fetch(&self, key: &str) -> Task {
+        self.remote().get(self.uid(key)).unwrap().unwrap()
+    }
+
+    fn request(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let request = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{}/v1{path}", self.server.url))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .header("Content-Type", "application/json")
+            .body(body.map(Value::to_string).unwrap_or_default())
+            .unwrap();
+        let mut response = agent.run(request).unwrap();
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string().unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+}
+
+fn add_local(home: &Path, id: &str, backend: &str, path: &Path) {
+    let path = path.to_str().unwrap();
+    ok(
+        home,
+        &[
+            "project",
+            "add",
+            id,
+            "--backend",
+            backend,
+            "--path",
+            path,
+            "--prefix",
+            &id[..3].to_uppercase(),
+        ],
+    );
+}
+
+fn claimed(task: &Task, owner: &str) -> Task {
+    let mut task = task.clone();
+    task.state = "doing".into();
+    task.fields
+        .insert("owner".into(), FieldValue::Str(owner.into()));
+    task
+}
+
+fn put(
+    remote: &RemoteBackend,
+    base: &Task,
+    next: Task,
+    operation: WriteOperation,
+) -> Result<(), BackendError> {
+    let options = PutOptions {
+        operation,
+        ..Default::default()
+    };
+    remote.put(next, Some(revision(base)), options).map(|_| ())
+}
+
+fn listed(remote: &RemoteBackend) -> Vec<Task> {
+    match remote.scan(None).unwrap() {
+        ChangeSet::Snapshot {
+            snapshot, tasks, ..
+        } => {
+            assert!(snapshot.complete);
+            tasks.into_values().collect()
+        }
+        ChangeSet::Delta { .. } => panic!("a configured project is served as full snapshots"),
+    }
+}
+
+#[test]
+fn both_sides_edit_the_same_store() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        ok(&f.studio(), &["add", "from the studio"]);
+        ok(&f.mac(), &["add", "from the mac"]);
+        ok(&f.mac(), &["set", "WOR-1", "body=first line\nsecond line"]);
+        ok(&f.studio(), &["set", "WOR-2", "title=renamed"]);
+        ok(&f.mac(), &["depends", "add", "WOR-2", "WOR-1"]);
+
+        let on_studio = ok(&f.studio(), &["show", "WOR-1"]);
+        assert!(on_studio.contains("first line\nsecond line"), "{on_studio}");
+        let on_mac = ok(&f.mac(), &["show", "WOR-2"]);
+        assert!(on_mac.contains("renamed"), "{on_mac}");
+        assert!(on_mac.contains("waiting for WOR-1"), "{on_mac}");
+        refused(&f.mac(), &["rm", "WOR-1"], "WOR-2 depends on it");
+
+        ok(&f.studio(), &["depends", "remove", "WOR-2", "WOR-1"]);
+        ok(&f.mac(), &["rm", "WOR-1"]);
+        refused(&f.studio(), &["show", "WOR-1"], "no task with key WOR-1");
+        assert_eq!(listed(&f.remote()).len(), 1);
+    }
+}
+
+#[test]
+fn local_and_remote_adds_never_share_a_key() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        let start = Barrier::new(4);
+        std::thread::scope(|scope| {
+            for (home, name) in [
+                (f.studio(), "studio-a"),
+                (f.studio(), "studio-b"),
+                (f.mac(), "mac-a"),
+                (f.mac(), "mac-b"),
+            ] {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for n in 0..3 {
+                        ok(&home, &["add", &format!("{name} {n}")]);
+                    }
+                });
+            }
+        });
+        let mut keys: Vec<u32> = listed(&f.remote()).iter().map(|t| t.key.number).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, (1..=12).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn only_one_of_two_racing_claimants_wins() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        for round in 1..=3 {
+            let key = format!("WOR-{round}");
+            ok(&f.studio(), &["add", "contested"]);
+            let uid = f.uid(&key);
+            let start = Barrier::new(2);
+            let wins: Vec<bool> = std::thread::scope(|scope| {
+                [(f.studio(), "studio"), (f.mac(), "mac")]
+                    .map(|(home, owner)| {
+                        let (start, key, uid) = (&start, &key, &uid);
+                        scope.spawn(move || {
+                            start.wait();
+                            cadet(&home)
+                                .args(["claim", key, "--uid", uid.as_str(), "--owner", owner])
+                                .args(["--from", "todo", "--to", "doing"])
+                                .output()
+                                .unwrap()
+                                .status
+                                .success()
+                        })
+                    })
+                    .map(|claim| claim.join().unwrap())
+                    .to_vec()
+            });
+            assert_eq!(wins.iter().filter(|won| **won).count(), 1, "{wins:?}");
+            let winner = if wins[0] { "studio" } else { "mac" };
+            assert_eq!(
+                f.fetch(&key).fields["owner"],
+                FieldValue::Str(winner.into())
+            );
+        }
+    }
+}
+
+#[test]
+fn a_write_based_on_an_old_revision_is_refused() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        ok(&f.studio(), &["add", "original"]);
+        let read = f.fetch("WOR-1");
+        ok(&f.studio(), &["set", "WOR-1", "title=changed here"]);
+
+        let mut next = read.clone();
+        next.title = "changed there".into();
+        assert!(matches!(
+            put(&f.remote(), &read, next, WriteOperation::Edit),
+            Err(BackendError::RevisionMismatch)
+        ));
+        assert!(matches!(
+            f.remote().delete(read.uid.clone(), Some(revision(&read))),
+            Err(BackendError::RevisionMismatch)
+        ));
+        assert!(matches!(
+            f.remote().delete(read.uid.clone(), None),
+            Err(BackendError::Refused(_))
+        ));
+        assert_eq!(f.fetch("WOR-1").title, "changed here");
+    }
+}
+
+#[test]
+fn a_claim_rechecks_a_prerequisite_reopened_after_the_read() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        ok(&f.studio(), &["add", "first"]);
+        ok(&f.studio(), &["add", "second"]);
+        ok(&f.studio(), &["depends", "add", "WOR-2", "WOR-1"]);
+        ok(&f.studio(), &["done", "WOR-1"]);
+        let read = f.fetch("WOR-2");
+        ok(&f.studio(), &["mv", "WOR-1", "todo"]);
+
+        let remote = f.remote();
+        match put(&remote, &read, claimed(&read, "mac"), WriteOperation::Claim) {
+            Err(BackendError::Refused(message)) => {
+                assert!(message.contains("WOR-2 is waiting for WOR-1"), "{message}");
+            }
+            other => panic!("expected a refused claim, got {other:?}"),
+        }
+        assert_eq!(f.fetch("WOR-2").state, "todo");
+
+        put(&remote, &read, claimed(&read, "mac"), WriteOperation::Edit).unwrap();
+        assert_eq!(f.fetch("WOR-2").state, "doing");
+    }
+}
+
+#[test]
+fn claim_and_release_check_the_owner_they_change() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        ok(&f.studio(), &["add", "owned"]);
+        ok(&f.studio(), &["add", "unfinished"]);
+        let (free, other) = (f.fetch("WOR-1"), f.fetch("WOR-2"));
+        let remote = f.remote();
+        for not_a_claim in [
+            Task {
+                state: "doing".into(),
+                ..free.clone()
+            },
+            Task {
+                state: "todo".into(),
+                ..claimed(&free, "mac")
+            },
+            claimed(&free, " "),
+            Task {
+                depends_on: vec![other.uid.as_str().to_string()],
+                ..claimed(&free, "mac")
+            },
+        ] {
+            assert!(matches!(
+                put(&remote, &free, not_a_claim, WriteOperation::Claim),
+                Err(BackendError::Refused(_))
+            ));
+        }
+        put(&remote, &free, claimed(&free, "mac"), WriteOperation::Claim).unwrap();
+        let held = f.fetch("WOR-1");
+        assert!(matches!(
+            put(
+                &remote,
+                &held,
+                claimed(&held, "other"),
+                WriteOperation::Claim
+            ),
+            Err(BackendError::Refused(_))
+        ));
+        let uid = held.uid.as_str();
+        ok(
+            &f.mac(),
+            &[
+                "release", "WOR-1", "--uid", uid, "--owner", "mac", "--from", "doing", "--to",
+                "todo",
+            ],
+        );
+        assert!(!f.fetch("WOR-1").fields.contains_key("owner"));
+    }
+}
+
+#[test]
+fn links_are_checked_against_the_tasks_that_exist_now() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        for title in ["first", "second", "third"] {
+            ok(&f.studio(), &["add", title]);
+        }
+        let (first, second) = (f.fetch("WOR-1"), f.fetch("WOR-2"));
+        let gone = f.fetch("WOR-3");
+        ok(&f.studio(), &["rm", "WOR-3"]);
+        let remote = f.remote();
+        let linked = |task: &Task, to: &Task| Task {
+            depends_on: vec![to.uid.as_str().to_string()],
+            ..task.clone()
+        };
+        let refusal = |result| match result {
+            Err(BackendError::Refused(message)) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+
+        let missing = put(&remote, &first, linked(&first, &gone), WriteOperation::Edit);
+        assert!(refusal(missing).contains("does not identify a unique task"));
+        let itself = put(
+            &remote,
+            &first,
+            linked(&first, &first),
+            WriteOperation::Edit,
+        );
+        assert!(refusal(itself).contains("cannot depend on itself"));
+
+        ok(&f.studio(), &["depends", "add", "WOR-2", "WOR-1"]);
+        let cycle = put(
+            &remote,
+            &first,
+            linked(&first, &second),
+            WriteOperation::Edit,
+        );
+        assert!(refusal(cycle).contains("cycle"));
+        let referenced = remote.delete(first.uid.clone(), Some(revision(&first)));
+        assert!(refusal(referenced).contains("WOR-2 depends on it"));
+    }
+}
+
+#[test]
+fn the_server_applies_the_projects_workflow_and_field_rules() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        ok(&f.studio(), &["add", "ruled"]);
+        f.edit_config(|toml| {
+            format!(
+                "{toml}\n[[fields]]\nname = \"hold_reason\"\ntype = \"text\"\n\n[rules]\nrequire_hold_reason = true\n"
+            )
+            .replace("states = [", "states = [\"blocked\", ")
+        });
+        let task = f.fetch("WOR-1");
+        let attempts = [
+            Task {
+                state: "blocked".into(),
+                ..task.clone()
+            },
+            Task {
+                state: "nowhere".into(),
+                ..task.clone()
+            },
+            Task {
+                due: Some("someday".into()),
+                ..task.clone()
+            },
+            Task {
+                title: " ".into(),
+                ..task.clone()
+            },
+        ];
+        for next in attempts {
+            assert!(matches!(
+                put(&f.remote(), &task, next, WriteOperation::Edit),
+                Err(BackendError::Refused(_))
+            ));
+        }
+        assert_eq!(revision(&f.fetch("WOR-1")), revision(&task));
+    }
+}
+
+#[test]
+fn a_config_edit_reaches_the_client_under_a_new_version() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        ok(&f.mac(), &["add", "mover"]);
+        let remote = f.remote();
+        let (original, first) = remote.load_project_toml().unwrap();
+        f.edit_config(|toml| toml.replace("states = [", "states = [\"review\", "));
+
+        let (edited, second) = remote.load_project_toml().unwrap();
+        assert_ne!(first, second);
+        assert!(edited.contains("review"));
+        ok(&f.mac(), &["mv", "WOR-1", "review"]);
+
+        f.edit_config(|_| original.clone());
+        assert_eq!(remote.load_project_toml().unwrap(), (original, first));
+    }
+}
+
+#[test]
+fn moving_a_project_to_another_store_replaces_what_clients_see() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        ok(&f.studio(), &["add", "old store"]);
+        ok(&f.studio(), &["add", "old store too"]);
+        ok(&f.mac(), &["ls"]);
+        let (toml, before) = f.remote().load_project_toml().unwrap();
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        let moved = elsewhere.path().join("moved");
+        let other_home = elsewhere.path().join("home");
+        add_local(&other_home, "work", backend, &moved);
+        ok(&other_home, &["add", "new store"]);
+        let config = match backend {
+            "markdown" => moved.join("project.toml"),
+            _ => moved.with_extension("toml"),
+        };
+        std::fs::write(config, &toml).unwrap();
+        let registry = f.studio().join("config.toml");
+        let edited = std::fs::read_to_string(&registry)
+            .unwrap()
+            .replace(f.store().to_str().unwrap(), moved.to_str().unwrap());
+        std::fs::write(&registry, edited).unwrap();
+
+        let (same_toml, after) = f.remote().load_project_toml().unwrap();
+        assert_eq!(same_toml, toml);
+        assert_ne!(before, after);
+        let titles: Vec<String> = listed(&f.remote()).into_iter().map(|t| t.title).collect();
+        assert_eq!(titles, ["new store"]);
+        assert!(ok(&f.studio(), &["ls"]).contains("new store"));
+        assert!(ok(&f.mac(), &["add", "after the move"]).starts_with("WOR-3"));
+    }
+}
+
+#[test]
+fn a_database_swapped_in_at_the_same_path_is_read_afresh() {
+    let f = Fixture::new("local-db");
+    ok(&f.studio(), &["add", "old database"]);
+    ok(&f.mac(), &["ls"]);
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = elsewhere.path().join("other");
+    let other_home = elsewhere.path().join("home");
+    add_local(&other_home, "work", "local-db", &other);
+    for n in 0..4 {
+        ok(&other_home, &["add", &format!("new database {n}")]);
+    }
+    std::fs::copy(&other, f.store()).unwrap();
+
+    assert_eq!(listed(&f.remote()).len(), 4);
+    assert!(!ok(&f.studio(), &["ls"]).contains("old database"));
+}
+
+#[test]
+fn a_briefly_missing_database_keeps_the_usual_deletion_grace() {
+    let f = Fixture::new("local-db");
+    ok(&f.studio(), &["add", "first"]);
+    ok(&f.studio(), &["add", "second"]);
+    let before = ok(&f.studio(), &["ls"]);
+    let aside = f.dir.path().join("aside");
+    std::fs::rename(f.store(), &aside).unwrap();
+
+    assert_eq!(ok(&f.studio(), &["ls"]), before);
+    std::fs::rename(&aside, f.store()).unwrap();
+    assert_eq!(ok(&f.studio(), &["ls"]), before);
+    assert_eq!(ok(&f.mac(), &["ls"]), before);
+}
+
+#[test]
+fn a_reservation_made_before_a_move_does_not_reach_the_new_store() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        ok(&f.studio(), &["add", "old store"]);
+        let template = f.fetch("WOR-1");
+        let reserved = f
+            .remote()
+            .allocate_key_number("WOR".into())
+            .unwrap()
+            .unwrap();
+        let moved = f.dir.path().join("moved");
+        add_local(&f.dir.path().join("other-home"), "work", backend, &moved);
+        let registry = f.studio().join("config.toml");
+        let edited = std::fs::read_to_string(&registry)
+            .unwrap()
+            .replace(f.store().to_str().unwrap(), moved.to_str().unwrap());
+        std::fs::write(&registry, edited).unwrap();
+
+        let late = Task {
+            uid: TaskUid::generate(),
+            key: TaskKey::new("WOR", reserved),
+            ..template
+        };
+        assert!(matches!(
+            f.remote().put(late, None, PutOptions::default()),
+            Err(BackendError::Refused(message)) if message.contains("not reserved")
+        ));
+        assert!(ok(&f.studio(), &["add", "new store"]).starts_with("WOR-3"));
+    }
+}
+
+#[test]
+fn a_field_type_change_reaches_values_already_cached() {
+    let f = Fixture::new("local-db");
+    f.edit_config(|toml| format!("{toml}\n[[fields]]\nname = \"size\"\ntype = \"int\"\n"));
+    ok(&f.studio(), &["add", "sized", "--set", "size=3"]);
+    assert_eq!(listed(&f.remote())[0].fields["size"], FieldValue::Int(3));
+
+    f.edit_config(|toml| toml.replace("type = \"int\"", "type = \"str\""));
+    assert_eq!(
+        listed(&f.remote())[0].fields["size"],
+        f.fetch("WOR-1").fields["size"]
+    );
+}
+
+#[test]
+fn a_file_edited_outside_cadet_is_not_overwritten() {
+    let f = Fixture::new("markdown");
+    ok(&f.studio(), &["add", "note"]);
+    let read = f.fetch("WOR-1");
+    let file = f.store().join("note.md");
+    let edited = std::fs::read_to_string(&file).unwrap() + "\nwritten in an editor\n";
+    std::fs::write(&file, &edited).unwrap();
+
+    let mut next = read.clone();
+    next.body = "written remotely".into();
+    assert!(matches!(
+        put(&f.remote(), &read, next, WriteOperation::Edit),
+        Err(BackendError::RevisionMismatch)
+    ));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+    assert!(ok(&f.mac(), &["show", "WOR-1"]).contains("written in an editor"));
+}
+
+#[test]
+fn a_remote_edit_leaves_unmanaged_frontmatter_and_due_spelling_alone() {
+    let f = Fixture::new("markdown");
+    ok(&f.studio(), &["add", "note"]);
+    let file = f.store().join("note.md");
+    let raw = std::fs::read_to_string(&file).unwrap().replace(
+        "state: todo",
+        "state: todo\ndue: Dec 31, 2026\nmood: bright",
+    );
+    std::fs::write(&file, raw).unwrap();
+
+    ok(&f.mac(), &["set", "WOR-1", "priority=high"]);
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(kept.contains("due: Dec 31, 2026"), "{kept}");
+    assert!(kept.contains("mood: bright"), "{kept}");
+
+    let unreadable = kept.replace("due: Dec 31, 2026", "due: [soon]");
+    std::fs::write(&file, unreadable).unwrap();
+    ok(&f.mac(), &["set", "WOR-1", "priority=low"]);
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("due: [soon]")
+    );
+    ok(&f.mac(), &["set", "WOR-1", "due="]);
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("due:"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_makes_only_its_project_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+    let set_mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for seen_before in [true, false] {
+        let f = Fixture::new("markdown");
+        ok(&f.studio(), &["add", "readable"]);
+        ok(&f.studio(), &["add", "locked"]);
+        ok(&f.mac(), &["ls"]);
+        let file = if seen_before {
+            f.store().join("locked.md")
+        } else {
+            let stranger = f.store().join("stranger.md");
+            std::fs::write(&stranger, "---\ntitle: new\nstate: todo\n---\n").unwrap();
+            stranger
+        };
+        set_mode(&file, 0o000);
+
+        assert!(matches!(
+            f.remote().scan(None),
+            Err(BackendError::Unavailable(message)) if message.contains("could not be read")
+        ));
+        cadet(&f.mac())
+            .args(["ls"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("readable").and(predicate::str::contains("locked")))
+            .stderr(predicate::str::contains("showing cached data"));
+        refused(&f.mac(), &["add", "blocked"], "could not be read");
+        assert!(f.remote().load_project().is_ok());
+
+        set_mode(&file, 0o644);
+        assert_eq!(listed(&f.remote()).len(), 2);
+    }
+}
+
+#[test]
+fn a_mass_disappearance_is_not_passed_on_to_clients() {
+    let f = Fixture::new("markdown");
+    for n in 0..12 {
+        ok(&f.studio(), &["add", &format!("task {n}")]);
+    }
+    ok(&f.mac(), &["ls"]);
+    let aside = f.dir.path().join("aside");
+    std::fs::create_dir(&aside).unwrap();
+    for n in 0..12 {
+        let name = format!("task-{n}.md");
+        std::fs::rename(f.store().join(&name), aside.join(&name)).unwrap();
+    }
+
+    cadet(&f.mac())
+        .args(["ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("WOR-1 ").and(predicate::str::contains("WOR-12")))
+        .stderr(predicate::str::contains(
+            "large number of tasks disappeared",
+        ));
+}
+
+#[test]
+fn deletion_grace_and_pending_notes_look_the_same_from_both_sides() {
+    let f = Fixture::new("markdown");
+    ok(&f.studio(), &["add", "stays"]);
+    ok(&f.studio(), &["add", "vanishes"]);
+    ok(&f.studio(), &["ls"]);
+    std::fs::remove_file(f.store().join("vanishes.md")).unwrap();
+    std::fs::write(
+        f.store().join("loose.md"),
+        "---\ntitle: loose\nstate: todo\n---\n",
+    )
+    .unwrap();
+
+    let local = ok(&f.studio(), &["ls"]);
+    let remote = ok(&f.mac(), &["ls"]);
+    assert_eq!(local, remote);
+    assert!(remote.contains("vanishes"));
+    assert_eq!(listed(&f.remote()).len(), 2);
+}
+
+#[test]
+fn a_waiting_renumber_is_shown_but_not_written_early() {
+    let f = Fixture::new("markdown");
+    ok(&f.studio(), &["add", "original"]);
+    let copy = std::fs::read_to_string(f.store().join("original.md"))
+        .unwrap()
+        .replace(f.uid("WOR-1").as_str(), TaskUid::generate().as_str())
+        .replace("original", "duplicate");
+    let duplicate = f.store().join("duplicate.md");
+    std::fs::write(&duplicate, copy).unwrap();
+
+    let tasks = listed(&f.remote());
+    let moving = tasks.iter().find(|t| t.title == "duplicate").unwrap();
+    let staying = tasks.iter().find(|t| t.title == "original").unwrap();
+    assert_ne!(moving.key, staying.key);
+
+    let loser = if moving.renumbered_from.is_some() {
+        moving
+    } else {
+        staying
+    };
+    let mut next = loser.clone();
+    next.body = "edited while waiting".into();
+    put(&f.remote(), loser, next, WriteOperation::Edit).unwrap();
+    let stored = f.remote().get(loser.uid.clone()).unwrap().unwrap();
+    assert_eq!(stored.key, TaskKey::new("WOR", 1));
+    assert_eq!(stored.renumbered_from, None);
+    assert!(stored.body.contains("edited while waiting"));
+}
+
+#[test]
+fn unexposed_projects_look_unknown_on_every_route() {
+    let allowed = ["work".to_string()];
+    let f = Fixture::with_allowed("markdown", Some(&allowed));
+    add_local(
+        &f.studio(),
+        "hidden",
+        "markdown",
+        &f.dir.path().join("hidden"),
+    );
+    ok(&f.studio(), &["--project", "hidden", "add", "secret"]);
+    let uid = TaskUid::generate();
+    let task = json!({
+        "uid": uid.as_str(), "key": "HID-1", "title": "x", "state": "todo",
+        "created": "2026-01-01T00:00:00Z", "updated": "2026-01-01T00:00:00Z", "due": null,
+        "priority": "normal", "tags": [], "renumbered_from": null,
+        "possible_duplicate_of": null, "depends_on": [], "fields": {}, "body": "",
+    });
+    let config = json!({ "config_toml": "", "expected_version": null });
+    let write = json!({ "task": task, "expected_revision": null });
+    let task_path = format!("/tasks/{}", uid.as_str());
+    let routes = [
+        ("GET", "/config", None),
+        ("PUT", "/config", Some(&config)),
+        ("POST", "/next-key", Some(&json!({ "prefix": "HID" }))),
+        ("GET", "/scan", None),
+        ("GET", "/unowned", None),
+        ("GET", task_path.as_str(), None),
+        ("PUT", task_path.as_str(), Some(&write)),
+        ("DELETE", task_path.as_str(), None),
+    ]
+    .map(|(method, path, body)| (method, path.to_string(), body.cloned()));
+    for (method, path, body) in routes {
+        let answers = ["hidden", "unknown"].map(|id| {
+            let (status, answer) =
+                f.request(method, &format!("/projects/{id}{path}"), body.as_ref());
+            (status, answer.to_string().replace(id, "<id>"))
+        });
+        assert_eq!(answers[0].0, 404, "{method} {path}");
+        assert!(answers[0].1.contains("project_not_found"), "{answers:?}");
+        assert_eq!(answers[0], answers[1], "{method} {path}");
+    }
+    let (_, projects) = f.request("GET", "/projects", None);
+    let ids: Vec<_> = projects
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| &p["id"])
+        .collect();
+    assert_eq!(ids, ["work"]);
+    f.attach("hidden")
+        .failure()
+        .stderr(predicate::str::contains("no such project is served here"));
+}
+
+#[test]
+fn the_served_projects_are_fixed_at_startup() {
+    let f = Fixture::new("markdown");
+    add_local(
+        &f.studio(),
+        "later",
+        "markdown",
+        &f.dir.path().join("later"),
+    );
+    assert!(matches!(
+        f.remote_for("later").scan(None),
+        Err(BackendError::NotFound)
+    ));
+    ok(&f.studio(), &["project", "rm", "work"]);
+    assert!(matches!(f.remote().scan(None), Err(BackendError::NotFound)));
+}
+
+#[test]
+fn only_local_projects_can_be_selected() {
+    let f = Fixture::new("markdown");
+    let select = |ids: &[&str]| {
+        let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+        ConfiguredStorage::open(f.mac(), Some(&ids)).err().unwrap()
+    };
+    assert!(select(&["work"]).contains("it is a remote project"));
+    assert!(select(&["absent"]).contains("no such project"));
+    let everything = ConfiguredStorage::open(f.mac(), None).unwrap();
+    assert_eq!(everything.served().count(), 0);
+}
+
+#[test]
+fn project_management_stays_on_the_machine_that_stores_it() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        ok(&f.studio(), &["add", "waiting"]);
+        ok(&f.studio(), &["mv", "WOR-1", "doing"]);
+        let config = std::fs::read_to_string(f.config_path()).unwrap();
+        let before = revision(&f.fetch("WOR-1"));
+        for args in [
+            &["project", "state", "add", "extra", "work"][..],
+            &["project", "state", "rename", "doing", "later", "work"],
+            &[
+                "project",
+                "state",
+                "rm",
+                "doing",
+                "work",
+                "--move-to",
+                "done",
+            ],
+            &["doctor", "repair-state", "doing", "done"],
+        ] {
+            cadet(&f.mac())
+                .args(args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("machine"));
+        }
+        assert_eq!(std::fs::read_to_string(f.config_path()).unwrap(), config);
+        assert_eq!(revision(&f.fetch("WOR-1")), before);
+
+        refused(
+            &f.mac(),
+            &[
+                "project",
+                "add",
+                "typo",
+                "--backend",
+                "remote",
+                "--url",
+                &f.server.url,
+                "--token",
+                TOKEN,
+            ],
+            "no such project is served here",
+        );
+        assert!(!ok(&f.mac(), &["project"]).contains("typo"));
+    }
+}
+
+#[test]
+fn a_client_that_does_not_name_its_operation_can_read_and_add_but_not_change() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        ok(&f.studio(), &["add", "existing"]);
+        let path = format!("/projects/work/tasks/{}", f.uid("WOR-1").as_str());
+        let (status, read) = f.request("GET", &path, None);
+        assert_eq!(status, 200);
+        let mut change = read["task"].clone();
+        change["state"] = json!("doing");
+        change["fields"]["owner"] = json!({ "kind": "str", "value": "old client" });
+        let body = json!({ "task": change, "expected_revision": read["revision"] });
+        let (status, answer) = f.request("PUT", &path, Some(&body));
+        assert_eq!(status, 409);
+        assert!(
+            answer["message"]
+                .as_str()
+                .unwrap()
+                .contains("upgrade cadet")
+        );
+        assert_eq!(f.fetch("WOR-1").state, "todo");
+
+        let (_, next) = f.request(
+            "POST",
+            "/projects/work/next-key",
+            Some(&json!({"prefix": "WOR"})),
+        );
+        let uid = TaskUid::generate();
+        let mut added = read["task"].clone();
+        added["uid"] = json!(uid.as_str());
+        added["key"] = json!(format!("WOR-{}", next["number"]));
+        let body = json!({ "task": added, "expected_revision": null });
+        let path = format!("/projects/work/tasks/{}", uid.as_str());
+        assert_eq!(f.request("PUT", &path, Some(&body)).0, 200);
+        assert_eq!(f.request("PUT", &path, Some(&body)).0, 200);
+        assert_eq!(listed(&f.remote()).len(), 2);
+    }
+}
+
+#[test]
+fn a_new_task_needs_a_number_reserved_for_it() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        ok(&f.studio(), &["add", "one"]);
+        ok(&f.studio(), &["add", "two"]);
+        ok(&f.studio(), &["add", "three"]);
+        let template = f.fetch("WOR-1");
+        ok(&f.studio(), &["rm", "WOR-2"]);
+        let remote = f.remote();
+        let create = |number| {
+            let task = Task {
+                uid: TaskUid::generate(),
+                key: TaskKey::new("WOR", number),
+                ..template.clone()
+            };
+            remote.put(task, None, PutOptions::default())
+        };
+        for number in [2, 3, 9] {
+            assert!(matches!(create(number), Err(BackendError::Refused(_))));
+        }
+        let reserved = remote.allocate_key_number("WOR".into()).unwrap().unwrap();
+        assert_eq!(reserved, 4);
+        assert!(ok(&f.studio(), &["add", "local"]).starts_with("WOR-5"));
+        create(reserved).unwrap();
+        assert!(matches!(create(reserved), Err(BackendError::Refused(_))));
+        assert!(matches!(
+            remote.allocate_key_number("ELSE".into()),
+            Err(BackendError::Refused(_))
+        ));
+    }
+}
+
+#[test]
+fn a_missing_store_is_reported_and_not_created() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        let aside = f.dir.path().join("aside");
+        std::fs::rename(f.store(), &aside).unwrap();
+
+        assert_eq!(f.request("GET", "/projects", None), (200, json!([])));
+        let (status, answer) = f.request("GET", "/projects/work/scan", None);
+        assert_eq!(status, 503);
+        let answer = answer.to_string();
+        assert!(!answer.contains(f.dir.path().to_str().unwrap()), "{answer}");
+        assert!(!f.store().exists());
+    }
+}
+
+#[test]
+fn a_busy_project_answers_unavailable_without_blocking_others() {
+    let f = Fixture::new("markdown");
+    let _held = cadet_registry::lock_project(&f.studio(), "work", |_| {}).unwrap();
+    assert!(matches!(
+        f.remote().scan(None),
+        Err(BackendError::Unavailable(message)) if message.contains("busy")
+    ));
+}
+
+#[test]
+fn a_claim_warns_when_the_server_cannot_recheck_prerequisites() {
+    let claim = |home: &Path| {
+        ok(home, &["add", "first"]);
+        ok(home, &["add", "second"]);
+        ok(home, &["depends", "add", "WOR-2", "WOR-1"]);
+        ok(home, &["done", "WOR-1"]);
+        let shown: Value = serde_json::from_str(&ok(home, &["show", "WOR-2", "--json"])).unwrap();
+        let uid = shown["task"]["uid"].as_str().unwrap().to_string();
+        let out = cadet(home)
+            .args(["claim", "WOR-2", "--uid", &uid, "--owner", "me"])
+            .args(["--from", "todo", "--to", "doing"])
+            .assert()
+            .success();
+        String::from_utf8(out.get_output().stderr.clone()).unwrap()
+    };
+    let f = Fixture::new("local-db");
+    assert_eq!(claim(&f.mac()), "");
+
+    let standalone = Server::start(Arc::new(SqliteStorage::open_in_memory(60).unwrap()));
+    let home = tempfile::tempdir().unwrap();
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--prefix",
+            "WOR",
+        ])
+        .args(["--url", &standalone.url, "--token", TOKEN])
+        .assert()
+        .success();
+    let remote = RemoteBackend::new(&standalone.url, "work", TOKEN).unwrap();
+    let (toml, version) = remote.load_project_toml().unwrap();
+    let toml = format!("{toml}\n[[fields]]\nname = \"owner\"\ntype = \"str\"\n");
+    remote.save_project_toml(&toml, Some(version)).unwrap();
+    assert!(claim(home.path()).contains("does not recheck prerequisites"));
+}
+
+#[test]
+fn health_follows_the_registry() {
+    let f = Fixture::new("markdown");
+    let storage = ConfiguredStorage::open(f.studio(), None).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    assert!(rt.block_on(storage.health_check()).is_ok());
+    std::fs::remove_file(f.studio().join("config.toml")).unwrap();
+    assert!(matches!(
+        rt.block_on(storage.health_check()),
+        Err(StorageError::Unavailable(_))
+    ));
+}

@@ -23,6 +23,8 @@ pub struct ReconcileReport {
     /// "a large number of tasks disappeared" and "one file could not be read"
     /// call for completely different responses.
     pub scan_rejected: Option<RejectReason>,
+    // Set even when the scan was accepted.
+    pub incomplete_scan: bool,
 }
 
 pub const GRACE_MS: i64 = 60_000;
@@ -125,6 +127,10 @@ pub enum AppError {
     ClaimConflict,
     #[error("{0}")]
     Dependency(String),
+    #[error("{0}")]
+    Refused(String),
+    #[error("the project cannot be read completely: {0}")]
+    Incomplete(&'static str),
 }
 
 impl AppError {
@@ -182,6 +188,19 @@ impl App {
             .cached_project_config(&self.project)?
             .ok_or_else(|| AppError::NoCachedProject(self.project.clone()))?;
         Ok(ProjectConfig::parse(&toml)?)
+    }
+
+    // Values are coerced to their declared type on read, so a declaration change outdates them.
+    fn cached_values_are_outdated(&self) -> Result<bool, AppError> {
+        if self.backend.has_authoritative_snapshots() || self.index.cursor(&self.project)?.is_none()
+        {
+            return Ok(false);
+        }
+        let current = self.backend.load_project()?.render_toml();
+        Ok(self
+            .index
+            .cached_project_config(&self.project)?
+            .is_some_and(|cached| cached != current))
     }
 
     pub(crate) fn mint_next(&self, prefix: &str, from: u32) -> Result<u32, AppError> {
@@ -322,6 +341,8 @@ impl App {
         // `Snapshot`, so this changes nothing for it.
         let since = if self.index.needs_timestamp_backfill(&self.project)? {
             None
+        } else if self.cached_values_are_outdated()? {
+            Some(Cursor(b"0".to_vec()))
         } else {
             Some(
                 self.index
@@ -423,7 +444,10 @@ impl App {
             }
         }
 
-        let mut report = ReconcileReport::default();
+        let mut report = ReconcileReport {
+            incomplete_scan: !snap.complete,
+            ..Default::default()
+        };
         let mut adoption_held = false;
         if let Some(Outcome::ScanRejected { reason }) = outcomes
             .iter()

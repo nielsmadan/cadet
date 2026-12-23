@@ -1,5 +1,5 @@
 use crate::auth;
-use crate::storage::{ProjectRecord, ScanResult, Storage, StorageError};
+use crate::storage::{ProjectRecord, ScanResult, Storage, StorageError, WriteIntent};
 use axum::body::HttpBody;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{FromRequest, Path, Query, Request, State};
@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
-use cadet_core::{Revision, Task, TaskUid, revision};
+use cadet_core::{Revision, Task, TaskUid, WriteOperation, revision};
 use cadet_remote_protocol::{
     CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse, HealthResponse,
     NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest,
@@ -86,6 +86,9 @@ impl ApiError {
                 ErrorCode::UnsafeOwnership,
                 msg,
             ),
+            StorageError::Unavailable(msg) => {
+                Self::new(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Internal, msg)
+            }
             StorageError::Internal(err) => {
                 tracing::error!(error = %err, "internal storage error");
                 Self::new(
@@ -277,6 +280,7 @@ async fn get_project_config(
         Some(ProjectConfigResponse {
             config_toml: record.config_toml,
             version: record.config_version,
+            checks_operations: state.storage.checks_operations(),
         }),
     ))
 }
@@ -297,6 +301,7 @@ async fn update_project_config(
         Some(ProjectConfigResponse {
             config_toml: record.config_toml,
             version: record.config_version,
+            checks_operations: state.storage.checks_operations(),
         }),
     ))
 }
@@ -386,7 +391,14 @@ async fn put_task(
         ));
     }
     let expected = body.expected_revision.map(Revision::from_raw);
-    let (rev, seq) = state.storage.put_task(&project_id, task, expected).await?;
+    let intent = WriteIntent {
+        operation: body.operation.map(WriteOperation::from),
+        normalize_due_spelling: body.normalize_due_spelling,
+    };
+    let (rev, seq) = state
+        .storage
+        .put_task(&project_id, task, expected, intent)
+        .await?;
     Ok(Json(PutTaskResponse {
         revision: rev.as_str().to_string(),
         seq,

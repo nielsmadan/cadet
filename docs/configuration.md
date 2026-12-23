@@ -15,7 +15,7 @@ declares.
 
 ## Cadet home
 
-Resolved by `Registry::home` (`crates/cli/src/config.rs:148`), first match wins:
+Resolved by `Registry::home` (`crates/registry/src/config.rs:238`), first match wins:
 
 1. `$CADET_HOME`
 2. `$XDG_CONFIG_HOME/cadet`
@@ -32,6 +32,7 @@ command-line tools such as `git` and `gh` keep files a user edits by hand.
 |---|---|---|
 | `config.toml` | The registry (secret-free) | No: it is how Cadet finds every project |
 | `credentials.toml` | Remote bearer tokens (Unix mode `0600`) | No, if you store remote tokens here instead of env vars |
+| `server.toml` | Which projects `cadet-server` serves ([server.md](server.md#serving-configured-projects)) | No, if you use it |
 | `index.db` | The index and offline read cache for all projects ([storage.md](storage.md#index)) | Yes, but the key high-water mark goes with it for local backends ([reconcile.md](reconcile.md#gotchas)) |
 | `repos/<id>.git` | Git safety net per Markdown project | Yes, but `undo` history goes with it |
 | `projects/<id>.db`, `projects/<id>.toml` | Default location of a local-db project | No: this is the project's data |
@@ -211,9 +212,9 @@ does not declare one; `cadet mv <key> <state>` works with any workflow
 ([limitations.md](limitations.md#configuration-and-commands)).
 
 A new project starts from the registry `[workflow]` if one is set, otherwise from the built-in
-template (`TEMPLATE` in `crates/cli/src/main.rs:191`: `todo`, `doing`, `blocked`, `done`).
+template (`TEMPLATE` in `crates/cli/src/main.rs:246`: `todo`, `doing`, `blocked`, `done`).
 `cadet project add --force` on an existing config rewrites only `id`, `name` and `prefix` and
-keeps everything else in the file (`render_project_toml`, `crates/cli/src/project.rs:231`).
+keeps everything else in the file (`render_project_toml`, `crates/cli/src/project.rs:252`).
 A Markdown folder already holding more than 50 `.md` files needs `--yes` or a confirmation at
 the prompt, since every task-shaped note in it becomes a task, and a folder the scan cannot
 read completely is refused.

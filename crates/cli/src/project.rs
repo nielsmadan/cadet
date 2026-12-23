@@ -1,17 +1,17 @@
 use crate::TEMPLATE;
-use crate::config::{BackendKind, Project, Registry};
 use crate::credentials;
 use crate::prompt;
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::markdown_files_under;
 use cadet_backend_remote::{RemoteBackend, normalize_base_url};
 use cadet_core::{BackendError, ProjectConfig, TaskFilter, TaskKey, Workflow};
+use cadet_registry::{BackendKind, Project, Registry};
 use cadet_remote_protocol::validate_project_id;
 use cadet_store_sqlite::SqliteIndex;
 use clap::Subcommand;
 use std::path::{Path, PathBuf};
 
-/// The `--backend` flag's own type, kept separate from `config::BackendKind`
+/// The `--backend` flag's own type, kept separate from `cadet_registry::BackendKind`
 /// the same way `PriorityArg` is kept separate from `cadet_core::Priority` in
 /// `main.rs`: clap derives `--help`'s choice list and the "invalid value"
 /// rejection straight off this enum, so the type clap renders from must be
@@ -311,7 +311,7 @@ impl WorkflowFile {
 fn read_workflow(reg: &Registry, id: Option<&str>) -> Result<WorkflowFile, String> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let project = crate::dirmatch::resolve(reg, id, &cwd)?.project;
-    let lock = reg.lock_tasks(&project).map_err(|e| e.to_string())?;
+    let lock = crate::lock_project(reg, &project).map_err(|e| e.to_string())?;
     let (src, source) = match project.backend {
         BackendKind::Remote => {
             let backend = crate::open_remote(reg, &project).map_err(|e| e.to_string())?;
@@ -701,6 +701,11 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
             Ok(())
         }
         ProjectCmd::Rm { id } => {
+            let _lock = reg
+                .find(&id)
+                .map(|project| crate::lock_project(&reg, project))
+                .transpose()
+                .map_err(|e| e.to_string())?;
             let was_default = reg.default.as_deref() == Some(id.as_str());
             let removed_backend = reg.find(&id).map(|p| p.backend);
             if !reg.remove_project(&id) {

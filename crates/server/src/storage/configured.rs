@@ -1,0 +1,414 @@
+use super::{BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, WriteIntent};
+use cadet_app::{App, AppError, ClientWrite};
+use cadet_core::{BackendError, ProjectConfig, Revision, Task, TaskUid};
+use cadet_registry::{BackendKind, MissingStore, Project, Registry};
+use cadet_remote_protocol::{TaskDto, validate_project_id};
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const LOCAL_ONLY: &str = "this server serves projects configured on its own machine — create \
+                          projects and change their configuration there";
+
+// JavaScript and JSON tooling represents integers exactly only up to 53 bits.
+const VERSION_MASK: u64 = (1 << 53) - 1;
+
+#[derive(Clone)]
+pub struct ConfiguredStorage {
+    home: Arc<Path>,
+    served: Arc<BTreeSet<String>>,
+}
+
+fn unservable_reason(project: &Project) -> Option<String> {
+    if project.backend == BackendKind::Remote {
+        return Some("it is a remote project".into());
+    }
+    if !project.path.as_ref().is_some_and(|path| path.is_absolute()) {
+        return Some("its path is not absolute".into());
+    }
+    validate_project_id(&project.id).err()
+}
+
+fn select_projects(
+    registry: &Registry,
+    allowed: Option<&[String]>,
+) -> Result<BTreeSet<String>, String> {
+    let Some(allowed) = allowed else {
+        return Ok(registry
+            .projects
+            .iter()
+            .filter(|project| match unservable_reason(project) {
+                Some(reason) => {
+                    tracing::warn!(project = %project.id, reason, "project not served");
+                    false
+                }
+                None => true,
+            })
+            .map(|project| project.id.clone())
+            .collect());
+    };
+    allowed
+        .iter()
+        .map(|id| {
+            let project = registry
+                .find(id)
+                .ok_or_else(|| format!("cannot serve `{id}`: no such project is configured"))?;
+            match unservable_reason(project) {
+                Some(reason) => Err(format!("cannot serve `{id}`: {reason}")),
+                None => Ok(id.clone()),
+            }
+        })
+        .collect()
+}
+
+fn config_version(location: &str, config_toml: &str) -> i64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(location.len() as u64).to_le_bytes());
+    hasher.update(location.as_bytes());
+    hasher.update(config_toml.as_bytes());
+    let mut head = [0; 8];
+    head.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+    (u64::from_le_bytes(head) & VERSION_MASK) as i64
+}
+
+fn snapshot_hash(location: &str, tasks: &[Task]) -> Result<String, StorageError> {
+    let tasks: Vec<TaskDto> = tasks.iter().map(TaskDto::from).collect();
+    let body = serde_json::to_vec(&(location, tasks))
+        .map_err(|err| StorageError::Internal(err.to_string()))?;
+    Ok(blake3::hash(&body).to_hex().to_string())
+}
+
+fn unavailable(project: &str, message: &str, detail: impl std::fmt::Display) -> StorageError {
+    tracing::warn!(project, error = %detail, "{message}");
+    StorageError::Unavailable(message.into())
+}
+
+fn app_error(project: &str, uid: Option<&TaskUid>, err: AppError) -> StorageError {
+    match err {
+        AppError::Refused(message) | AppError::Dependency(message) => {
+            StorageError::Conflict(message)
+        }
+        err @ AppError::ClaimConflict => StorageError::Conflict(err.to_string()),
+        AppError::Core(err) => StorageError::BadRequest(err.to_string()),
+        err @ AppError::Incomplete(_) => unavailable(project, &err.to_string(), "incomplete scan"),
+        err @ AppError::KeySpaceExhausted { .. } => {
+            StorageError::KeySpaceExhausted(err.to_string())
+        }
+        AppError::Backend(BackendError::RevisionMismatch) => StorageError::RevisionMismatch,
+        AppError::Backend(BackendError::NotFound) => {
+            StorageError::NotFound(uid.map(TaskUid::as_str).unwrap_or_default().to_string())
+        }
+        AppError::Backend(BackendError::UnsafeOwnership(reason)) => {
+            StorageError::UnsafeOwnership(reason)
+        }
+        AppError::Backend(err @ BackendError::Malformed { .. }) => {
+            tracing::warn!(project, error = %err, "malformed task file");
+            StorageError::Conflict(
+                "the task's file is malformed — repair it on the machine that stores this project"
+                    .into(),
+            )
+        }
+        err => unavailable(project, "the project's store is unavailable", err),
+    }
+}
+
+struct Served<'a> {
+    registry: Registry,
+    project: Project,
+    lock: &'a File,
+}
+
+impl Served<'_> {
+    fn config(&self) -> Result<(String, i64), StorageError> {
+        let id = &self.project.id;
+        let failed =
+            |err: String| unavailable(id, "the project's configuration cannot be read", err);
+        let path = self
+            .project
+            .config_path()
+            .ok_or_else(|| failed("no config path".into()))?;
+        let toml = std::fs::read_to_string(&path)
+            .map_err(|err| failed(format!("{}: {err}", path.display())))?;
+        ProjectConfig::parse(&toml).map_err(|err| failed(format!("{}: {err}", path.display())))?;
+        let version = config_version(&self.project.location(), &toml);
+        Ok((toml, version))
+    }
+
+    fn open(&self) -> Result<App, StorageError> {
+        self.config()?;
+        self.registry
+            .open_local_app(&self.project, self.lock, MissingStore::Refuse)
+            .map_err(|err| app_error(&self.project.id, None, err))
+    }
+
+    fn with_reconciled<T>(
+        &self,
+        uid: Option<&TaskUid>,
+        action: impl FnOnce(&App) -> Result<T, AppError>,
+    ) -> Result<T, StorageError> {
+        let app = self.open()?;
+        let now = jiff::Timestamp::now().as_millisecond();
+        let result = app
+            .reconcile_completely(now)
+            .and_then(|()| action(&app))
+            .map_err(|err| app_error(&self.project.id, uid, err));
+        for warning in app.drain_warnings() {
+            tracing::warn!(project = %self.project.id, "{warning}");
+        }
+        result
+    }
+
+    fn snapshot(&self, app: &App) -> Result<(Vec<Task>, String, i64), StorageError> {
+        let failed = |err| app_error(&self.project.id, None, err);
+        let tasks = app.reconciled_tasks().map_err(failed)?;
+        let hash = snapshot_hash(&self.project.location(), &tasks)?;
+        let seq = app.record_snapshot(&hash).map_err(failed)?;
+        Ok((tasks, format!("snapshot:{hash}"), seq))
+    }
+
+    // The write has landed, so nothing after it may turn the answer into a failure.
+    fn change_seq_after_write(&self, app: &App) -> i64 {
+        match self.snapshot(app) {
+            Ok((_, _, seq)) => seq,
+            Err(err) => {
+                tracing::warn!(project = %self.project.id, error = %err, "change not recorded");
+                app.change_seq().unwrap_or_default()
+            }
+        }
+    }
+
+    fn record(&self) -> Result<ProjectRecord, StorageError> {
+        let (config_toml, config_version) = self.config()?;
+        let change_seq = self
+            .open()?
+            .change_seq()
+            .map_err(|err| app_error(&self.project.id, None, err))?;
+        Ok(ProjectRecord {
+            id: self.project.id.clone(),
+            config_toml,
+            config_version,
+            change_seq,
+        })
+    }
+}
+
+impl ConfiguredStorage {
+    pub fn open(home: PathBuf, allowed: Option<&[String]>) -> Result<Self, String> {
+        let registry = Registry::load_existing(home.clone()).map_err(|err| err.to_string())?;
+        Ok(Self {
+            home: Arc::from(home),
+            served: Arc::new(select_projects(&registry, allowed)?),
+        })
+    }
+
+    pub fn served(&self) -> impl Iterator<Item = &str> {
+        self.served.iter().map(String::as_str)
+    }
+
+    fn with_project<T>(
+        &self,
+        id: &str,
+        action: impl FnOnce(Served<'_>) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let hidden = || StorageError::ProjectNotFound(id.to_string());
+        if !self.served.contains(id) {
+            return Err(hidden());
+        }
+        let lock = cadet_registry::lock_project(&self.home, id, |_| {}).map_err(|err| match err
+            .kind()
+        {
+            std::io::ErrorKind::TimedOut => unavailable(id, "the project is busy — try again", err),
+            _ => unavailable(id, "the project cannot be locked", err),
+        })?;
+        let registry = Registry::load_existing(self.home.to_path_buf()).map_err(|err| {
+            unavailable(id, "the server's project configuration cannot be read", err)
+        })?;
+        let project = registry
+            .find(id)
+            .filter(|project| project.backend != BackendKind::Remote)
+            .cloned()
+            .ok_or_else(hidden)?;
+        if let Some(reason) = unservable_reason(&project) {
+            return Err(unavailable(
+                id,
+                "the project's store is unavailable",
+                reason,
+            ));
+        }
+        action(Served {
+            registry,
+            project,
+            lock: &lock,
+        })
+    }
+
+    fn run<'a, T: Send + 'static>(
+        &self,
+        action: impl FnOnce(Self) -> Result<T, StorageError> + Send + 'static,
+    ) -> BoxFuture<'a, Result<T, StorageError>> {
+        let storage = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || action(storage))
+                .await
+                .map_err(|err| StorageError::Internal(format!("storage task failed: {err}")))?
+        })
+    }
+
+    fn on_project<'a, T: Send + 'static>(
+        &self,
+        id: &str,
+        action: impl FnOnce(Served<'_>) -> Result<T, StorageError> + Send + 'static,
+    ) -> BoxFuture<'a, Result<T, StorageError>> {
+        let id = id.to_string();
+        self.run(move |storage| storage.with_project(&id, action))
+    }
+}
+
+impl Storage for ConfiguredStorage {
+    fn checks_operations(&self) -> bool {
+        true
+    }
+
+    fn health_check(&self) -> BoxFuture<'_, Result<(), StorageError>> {
+        self.run(|storage| {
+            Registry::load_existing(storage.home.to_path_buf())
+                .map(|_| ())
+                .map_err(|err| StorageError::Unavailable(err.to_string()))
+        })
+    }
+
+    fn list_projects(&self) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StorageError>> {
+        self.run(|storage| {
+            Ok(storage
+                .served
+                .iter()
+                .filter_map(|id| {
+                    storage
+                        .with_project(id, |served| served.record())
+                        .inspect_err(|err| {
+                            tracing::warn!(project = %id, error = %err, "project left out of the list");
+                        })
+                        .ok()
+                })
+                .collect())
+        })
+    }
+
+    fn create_project(
+        &self,
+        _id: String,
+        _config_toml: String,
+    ) -> BoxFuture<'_, Result<ProjectRecord, StorageError>> {
+        Box::pin(async {
+            Err(StorageError::Conflict(format!(
+                "no such project is served here, and {LOCAL_ONLY}"
+            )))
+        })
+    }
+
+    fn get_project(
+        &self,
+        project_id: &str,
+    ) -> BoxFuture<'_, Result<Option<ProjectRecord>, StorageError>> {
+        self.on_project(project_id, |served| {
+            let (config_toml, config_version) = served.config()?;
+            Ok(Some(ProjectRecord {
+                id: served.project.id.clone(),
+                config_toml,
+                config_version,
+                change_seq: 0,
+            }))
+        })
+    }
+
+    fn save_project_config(
+        &self,
+        project_id: &str,
+        _config_toml: String,
+        _expected_version: Option<i64>,
+    ) -> BoxFuture<'_, Result<ProjectRecord, StorageError>> {
+        self.on_project(project_id, |_| {
+            Err(StorageError::Conflict(LOCAL_ONLY.into()))
+        })
+    }
+
+    fn allocate_key_number(
+        &self,
+        project_id: &str,
+        prefix: &str,
+    ) -> BoxFuture<'_, Result<u32, StorageError>> {
+        let prefix = prefix.to_string();
+        self.on_project(project_id, move |served| {
+            served.with_reconciled(None, |app| app.reserve_key(&prefix))
+        })
+    }
+
+    fn get_task(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+    ) -> BoxFuture<'_, Result<Option<Task>, StorageError>> {
+        self.on_project(project_id, move |served| {
+            served.with_reconciled(Some(&uid), |app| app.get_by_uid(&uid))
+        })
+    }
+
+    fn put_task(
+        &self,
+        project_id: &str,
+        task: Task,
+        expected: Option<Revision>,
+        intent: WriteIntent,
+    ) -> BoxFuture<'_, Result<(Revision, i64), StorageError>> {
+        self.on_project(project_id, move |served| {
+            let uid = task.uid.clone();
+            served.with_reconciled(Some(&uid), |app| {
+                let revision = app.apply_client_write(ClientWrite {
+                    task,
+                    expected,
+                    operation: intent.operation,
+                    normalize_due_spelling: intent.normalize_due_spelling,
+                })?;
+                Ok((revision, served.change_seq_after_write(app)))
+            })
+        })
+    }
+
+    fn delete_task(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+        expected: Option<Revision>,
+    ) -> BoxFuture<'_, Result<i64, StorageError>> {
+        self.on_project(project_id, move |served| {
+            served.with_reconciled(Some(&uid), |app| {
+                app.delete_for_client(&uid, expected)?;
+                Ok(served.change_seq_after_write(app))
+            })
+        })
+    }
+
+    fn scan(
+        &self,
+        project_id: &str,
+        _since: Option<&str>,
+    ) -> BoxFuture<'_, Result<ScanResult, StorageError>> {
+        self.on_project(project_id, |served| {
+            let (tasks, cursor, _) =
+                served.with_reconciled(None, |app| Ok(served.snapshot(app)))??;
+            Ok(ScanResult::Snapshot { tasks, cursor })
+        })
+    }
+
+    fn unowned_task_uids(
+        &self,
+        project_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<TaskUid>, StorageError>> {
+        self.on_project(project_id, |served| {
+            served.with_reconciled(None, |app| {
+                Ok(app.unowned_task_uids()?.into_iter().collect())
+            })
+        })
+    }
+}

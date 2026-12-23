@@ -1,0 +1,303 @@
+use crate::reconcile::{App, AppError};
+use crate::write::{validate_blocked_entry, validate_due};
+use cadet_core::*;
+
+const MALFORMED_LINKS: &str = "<malformed depends_on>";
+
+pub struct ClientWrite {
+    pub task: Task,
+    pub expected: Option<Revision>,
+    // `None` comes from a client too old to name its operation.
+    pub operation: Option<WriteOperation>,
+    pub normalize_due_spelling: bool,
+}
+
+fn has_link(links: &[String], wanted: &str) -> bool {
+    let uid = TaskUid::parse(wanted);
+    links
+        .iter()
+        .any(|link| link == wanted || (uid.is_some() && TaskUid::parse(link) == uid))
+}
+
+fn owner_of(task: &Task) -> Option<&FieldValue> {
+    task.fields.get("owner")
+}
+
+fn refused<T>(message: impl Into<String>) -> Result<T, AppError> {
+    Err(AppError::Refused(message.into()))
+}
+
+fn check_owner_change(
+    cfg: &ProjectConfig,
+    current: &Task,
+    next: &Task,
+    operation: WriteOperation,
+) -> Result<(), AppError> {
+    if !cfg
+        .fields
+        .iter()
+        .any(|field| field.name == "owner" && field.ty == FieldType::Str && !field.required)
+    {
+        return refused("claim and release require an optional string owner field");
+    }
+    let holds_owner = |task: &Task| {
+        matches!(owner_of(task), Some(FieldValue::Str(owner))
+            if !owner.is_empty() && owner.trim() == owner && !owner.contains(['\n', '\r']))
+    };
+    let owner_moves = match operation {
+        WriteOperation::Claim => owner_of(current).is_none() && holds_owner(next),
+        _ => owner_of(current).is_some() && owner_of(next).is_none(),
+    };
+    if !owner_moves || current.state == next.state || current.depends_on != next.depends_on {
+        return Err(AppError::ClaimConflict);
+    }
+    Ok(())
+}
+
+impl App {
+    // A client evicts whatever a snapshot leaves out, so a partial result is an error.
+    pub fn reconcile_completely(&self, now_ms: i64) -> Result<(), AppError> {
+        let report = self.reconcile(now_ms)?;
+        if report.held_from_list > 0 {
+            return Err(AppError::Incomplete(
+                "tasks with conflicting keys or identities are held back",
+            ));
+        }
+        match report.scan_rejected {
+            Some(RejectReason::SuspectedIncompleteScan) => Err(AppError::Incomplete(
+                "an unexpectedly large number of tasks disappeared",
+            )),
+            Some(RejectReason::Incomplete) => {
+                Err(AppError::Incomplete("some task files could not be read"))
+            }
+            None if report.incomplete_scan => {
+                Err(AppError::Incomplete("some task files could not be read"))
+            }
+            None => Ok(()),
+        }
+    }
+
+    pub fn reconciled_tasks(&self) -> Result<Vec<Task>, AppError> {
+        Ok(self.index.list_cached_tasks(&self.project)?)
+    }
+
+    pub fn record_snapshot(&self, hash: &str) -> Result<i64, AppError> {
+        Ok(self.index.record_snapshot(&self.project, hash)?)
+    }
+
+    pub fn change_seq(&self) -> Result<i64, AppError> {
+        Ok(self.index.change_seq(&self.project)?)
+    }
+
+    pub fn get_by_uid(&self, uid: &TaskUid) -> Result<Option<Task>, AppError> {
+        Ok(self.backend.get(uid.clone())?)
+    }
+
+    pub fn reserve_key(&self, prefix: &str) -> Result<u32, AppError> {
+        let cfg = self.backend.load_project()?;
+        if prefix != cfg.prefix {
+            return refused(format!(
+                "this project's keys start with `{}`, not `{prefix}`",
+                cfg.prefix
+            ));
+        }
+        let next = self.mint_next(prefix, self.index.high_water(&self.project)?)?;
+        self.index.reserve_key(&self.project, next)?;
+        Ok(next)
+    }
+
+    pub fn apply_client_write(&self, write: ClientWrite) -> Result<Revision, AppError> {
+        let Some(current) = self.backend.get(write.task.uid.clone())? else {
+            return match write.expected {
+                Some(_) => Err(BackendError::RevisionMismatch.into()),
+                None => self.create_for_client(write.task, write.operation),
+            };
+        };
+        match write.expected.as_ref() {
+            Some(expected) if *expected == revision(&current) => {
+                self.edit_for_client(current, write)
+            }
+            None if revision(&write.task) == revision(&current) => Ok(revision(&current)),
+            _ => Err(BackendError::RevisionMismatch.into()),
+        }
+    }
+
+    fn create_for_client(
+        &self,
+        mut task: Task,
+        operation: Option<WriteOperation>,
+    ) -> Result<Revision, AppError> {
+        if !matches!(operation, None | Some(WriteOperation::Edit)) {
+            return Err(AppError::ClaimConflict);
+        }
+        let cfg = self.backend.load_project()?;
+        task.renumbered_from = None;
+        task.possible_duplicate_of = None;
+        validate_due(&task.due)?;
+        validate_task(&task, &cfg)?;
+        validate_blocked_entry(&cfg, None, &task.state, &task.fields)?;
+        let number = task.key.number;
+        if !self.index.is_key_reserved(&self.project, number)?
+            || self.index.find_by_key(&self.project, &task.key)?.is_some()
+        {
+            return refused(format!(
+                "{} is not reserved for a new task — add the task again",
+                task.key
+            ));
+        }
+        self.check_links_for_client(None, &task, &cfg)?;
+        self.backend.put(
+            task.clone(),
+            None,
+            PutOptions {
+                normalize_due_spelling: true,
+                ..Default::default()
+            },
+        )?;
+        if let Err(e) = self.index.release_key(&self.project, number) {
+            self.warn(format!(
+                "{} was added, but its key reservation remains: {e}",
+                task.key
+            ));
+        }
+        self.finish_client_write(&task, &format!("add {}: {}", task.key, task.title))
+    }
+
+    fn edit_for_client(&self, current: Task, write: ClientWrite) -> Result<Revision, AppError> {
+        let operation = match write.operation {
+            None => {
+                return refused(
+                    "this server needs a newer cadet client to change tasks — upgrade cadet and \
+                     run the command again",
+                );
+            }
+            Some(WriteOperation::MoveUnchecked) => {
+                return refused(
+                    "moving tasks past the workflow's checks must be done on the machine that \
+                     stores this project",
+                );
+            }
+            Some(operation) => operation,
+        };
+        let cfg = self.backend.load_project()?;
+        let next = Task {
+            uid: current.uid.clone(),
+            key: current.key.clone(),
+            created: current.created,
+            renumbered_from: current.renumbered_from.clone(),
+            possible_duplicate_of: current.possible_duplicate_of.clone(),
+            ..write.task
+        };
+        let ownership = matches!(operation, WriteOperation::Claim | WriteOperation::Release);
+        if ownership {
+            self.backend.check_ownership(current.uid.clone())?;
+            check_owner_change(&cfg, &current, &next, operation)?;
+        }
+        if operation == WriteOperation::Claim {
+            self.check_prerequisites(&current)?;
+        }
+        if next.state != current.state {
+            check_transition(&cfg.workflow, &current.state, &next.state)?;
+        }
+        let normalize_due_spelling = write.normalize_due_spelling || next.due != current.due;
+        if normalize_due_spelling {
+            validate_due(&next.due)?;
+        }
+        validate_task(&next, &cfg)?;
+        validate_blocked_entry(&cfg, Some(&current.state), &next.state, &next.fields)?;
+        let relinked = next.depends_on != current.depends_on;
+        if relinked {
+            self.check_links_for_client(Some(&current), &next, &cfg)?;
+        }
+        self.backend.put(
+            next.clone(),
+            Some(revision(&current)),
+            PutOptions {
+                normalize_due_spelling,
+                operation,
+            },
+        )?;
+        let message = if next.state != current.state {
+            format!("{} -> {}", next.key, next.state)
+        } else if relinked {
+            format!("update {} prerequisites", next.key)
+        } else {
+            format!("update {}", next.key)
+        };
+        self.finish_client_write(&next, &message)
+    }
+
+    fn check_links_for_client(
+        &self,
+        current: Option<&Task>,
+        next: &Task,
+        cfg: &ProjectConfig,
+    ) -> Result<(), AppError> {
+        if current.is_none() && next.depends_on.is_empty() {
+            return Ok(());
+        }
+        let before = current.map(|t| t.depends_on.as_slice()).unwrap_or_default();
+        if has_link(before, MALFORMED_LINKS) {
+            return Err(AppError::Dependency(format!(
+                "{} has malformed depends_on frontmatter; repair it with cadet edit first",
+                next.key
+            )));
+        }
+        let mut snapshot = self.dependency_snapshot()?;
+        if !snapshot.complete {
+            return Err(AppError::Dependency(
+                "cannot change prerequisites from an incomplete project snapshot".into(),
+            ));
+        }
+        let terminal = &cfg.workflow.terminal;
+        if current.is_some() && !snapshot.graph(terminal).contains(next.uid.as_str()) {
+            return Err(AppError::Dependency(format!(
+                "{} has an ambiguous or missing UID",
+                next.key
+            )));
+        }
+        let mut linked = next.clone();
+        linked.depends_on.retain(|link| has_link(before, link));
+        for target in next
+            .depends_on
+            .iter()
+            .filter(|link| !has_link(before, link))
+        {
+            let uid = snapshot.resolve_prerequisite(&linked, target, terminal)?;
+            if has_link(&linked.depends_on, target) || uid.as_str() != target {
+                return refused(format!("{} lists a prerequisite incorrectly", next.key));
+            }
+            snapshot.link_prerequisite(&mut linked, &uid, terminal)?;
+        }
+        Ok(())
+    }
+
+    fn finish_client_write(&self, task: &Task, message: &str) -> Result<Revision, AppError> {
+        self.refresh_cache_or_warn();
+        self.commit_or_warn(message, &self.location(&task.uid));
+        Ok(self
+            .backend
+            .get(task.uid.clone())
+            .ok()
+            .flatten()
+            .map_or_else(|| revision(task), |stored| revision(&stored)))
+    }
+
+    pub fn delete_for_client(
+        &self,
+        uid: &TaskUid,
+        expected: Option<Revision>,
+    ) -> Result<(), AppError> {
+        let Some(expected) = expected else {
+            return refused("a delete must name the revision it was based on");
+        };
+        let task = self
+            .backend
+            .get(uid.clone())?
+            .ok_or(BackendError::NotFound)?;
+        if revision(&task) != expected {
+            return Err(BackendError::RevisionMismatch.into());
+        }
+        self.delete_tasks(&[task])
+    }
+}

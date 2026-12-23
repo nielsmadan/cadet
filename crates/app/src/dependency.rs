@@ -15,6 +15,60 @@ impl DependencySnapshot {
     pub fn graph<'a>(&'a self, terminal: &'a [String]) -> DependencyGraph<'a> {
         DependencyGraph::new(self.tasks.iter(), terminal, &self.unsafe_uids)
     }
+
+    pub fn resolve_prerequisite(
+        &self,
+        task: &Task,
+        target: &str,
+        terminal: &[String],
+    ) -> Result<TaskUid, AppError> {
+        let graph = self.graph(terminal);
+        let uid = TaskUid::parse(target)
+            .filter(|uid| graph.contains(uid.as_str()))
+            .ok_or_else(|| {
+                AppError::Dependency(format!(
+                    "prerequisite {target} does not identify a unique task in this project"
+                ))
+            })?;
+        if uid == task.uid {
+            return Err(AppError::Dependency(format!(
+                "{} cannot depend on itself",
+                task.key
+            )));
+        }
+        Ok(uid)
+    }
+
+    pub fn link_prerequisite(
+        &mut self,
+        task: &mut Task,
+        target: &TaskUid,
+        terminal: &[String],
+    ) -> Result<(), AppError> {
+        let graph = self.graph(terminal);
+        if let Some(reason) = graph.invalid_reason(task.uid.as_str()) {
+            return Err(AppError::Dependency(format!(
+                "{} already has invalid prerequisites ({reason}); repair them before adding another",
+                task.key
+            )));
+        }
+        let link = target.as_str().to_string();
+        let target_key = graph
+            .direct(std::slice::from_ref(&link))
+            .into_iter()
+            .find_map(|dependency| dependency.key)
+            .unwrap_or_else(|| link.clone());
+        task.depends_on.push(link);
+        self.tasks.retain(|t| t.uid != task.uid);
+        self.tasks.push(task.clone());
+        match self.graph(terminal).invalid_reason(task.uid.as_str()) {
+            Some(reason) => Err(AppError::Dependency(format!(
+                "{} cannot depend on {target_key}: {reason}",
+                task.key
+            ))),
+            None => Ok(()),
+        }
+    }
 }
 
 impl App {

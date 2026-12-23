@@ -83,6 +83,17 @@ pub struct Registry {
     doc: Option<toml_edit::DocumentMut>,
 }
 
+pub fn validate_token_env(raw: &str) -> Result<String, String> {
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '=')
+    {
+        return Err(format!("invalid token environment variable name `{raw}`"));
+    }
+    Ok(raw.to_string())
+}
+
 fn write_project_entry(tbl: &mut toml_edit::Table, p: &Project) {
     tbl["backend"] = toml_edit::value(p.backend.as_str());
     match p.backend {
@@ -185,6 +196,22 @@ impl Project {
         self.remote_project.as_deref().unwrap_or(&self.id)
     }
 
+    pub fn location(&self) -> String {
+        let place = match self.backend {
+            BackendKind::Remote => format!(
+                "{}/v1/projects/{}",
+                self.url.as_deref().unwrap_or_default(),
+                self.remote_id()
+            ),
+            BackendKind::Markdown | BackendKind::LocalDb => self
+                .path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        format!("{}:{place}", self.backend.as_str())
+    }
+
     pub fn config_display(&self) -> String {
         match self.backend {
             BackendKind::Remote => format!(
@@ -236,8 +263,22 @@ impl Registry {
     }
 
     pub fn load_from(root: PathBuf) -> std::io::Result<Self> {
+        match std::fs::read_to_string(Self::file(&root)) {
+            Ok(src) => Self::parse(root, &src),
+            Err(_) => Ok(Self::empty(root)),
+        }
+    }
+
+    pub fn load_existing(root: PathBuf) -> std::io::Result<Self> {
         let path = Self::file(&root);
-        let mut reg = Registry {
+        let src = std::fs::read_to_string(&path).map_err(|e| {
+            std::io::Error::new(e.kind(), format!("could not read {}: {e}", path.display()))
+        })?;
+        Self::parse(root, &src)
+    }
+
+    fn empty(root: PathBuf) -> Self {
+        Registry {
             root,
             projects: vec![],
             default: None,
@@ -245,10 +286,12 @@ impl Registry {
             workflow: None,
             defaults: Default::default(),
             doc: None,
-        };
-        let Ok(src) = std::fs::read_to_string(&path) else {
-            return Ok(reg);
-        };
+        }
+    }
+
+    fn parse(root: PathBuf, src: &str) -> std::io::Result<Self> {
+        let path = Self::file(&root);
+        let mut reg = Self::empty(root);
         // A malformed registry must never silently become an empty one — that
         // would make every project it lists invisible, including ones that
         // had nothing to do with whatever corrupted the file. Fail loudly
@@ -325,7 +368,7 @@ impl Registry {
                                 )
                             })?;
                         let url =
-                            cadet_backend_remote::normalize_base_url(raw_url).map_err(|e| {
+                            cadet_remote_protocol::normalize_base_url(raw_url).map_err(|e| {
                                 std::io::Error::new(
                                     std::io::ErrorKind::InvalidData,
                                     format!(
@@ -367,7 +410,7 @@ impl Registry {
                                         ),
                                     )
                                 })?;
-                                crate::credentials::validate_token_env(raw).map_err(|e| {
+                                validate_token_env(raw).map_err(|e| {
                                     std::io::Error::new(
                                         std::io::ErrorKind::InvalidData,
                                         format!("project `{id}` in {}: {e}", path.display()),
@@ -591,45 +634,12 @@ impl Registry {
         self.find(self.default.as_deref()?)
     }
 
-    pub fn lock_tasks(&self, project: &Project) -> std::io::Result<std::fs::File> {
-        let dir = self.root.join("locks");
-        std::fs::create_dir_all(&dir)?;
-        let name = blake3::hash(project.id.as_bytes()).to_hex();
-        let file = std::fs::File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(name.as_str()))?;
-        const WAIT_LIMIT: Duration = Duration::from_secs(10);
-        let deadline = Instant::now() + WAIT_LIMIT;
-        let mut announced = false;
-        loop {
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(error)) => return Err(error),
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "project `{}` is still locked; retry when the other Cadet command finishes",
-                        project.id
-                    ),
-                ));
-            }
-            if !announced {
-                eprintln!(
-                    "waiting up to {}s for the lock on project `{}`",
-                    WAIT_LIMIT.as_secs(),
-                    project.id
-                );
-                announced = true;
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(50)));
-        }
-        Ok(file)
+    pub fn lock_tasks(
+        &self,
+        project: &Project,
+        on_wait: impl FnOnce(Duration),
+    ) -> std::io::Result<std::fs::File> {
+        lock_project(&self.root, &project.id, on_wait)
     }
 
     pub fn repo_dir(&self, project: &str) -> PathBuf {
@@ -638,6 +648,44 @@ impl Registry {
 
     pub fn index_path(&self) -> PathBuf {
         self.root.join("index.db")
+    }
+}
+
+pub fn lock_project(
+    home: &Path,
+    id: &str,
+    on_wait: impl FnOnce(Duration),
+) -> std::io::Result<std::fs::File> {
+    const WAIT_LIMIT: Duration = Duration::from_secs(10);
+    let dir = home.join("locks");
+    std::fs::create_dir_all(&dir)?;
+    let name = blake3::hash(id.as_bytes()).to_hex();
+    let file = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(name.as_str()))?;
+    let deadline = Instant::now() + WAIT_LIMIT;
+    let mut on_wait = Some(on_wait);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "project `{id}` is still locked; retry when the other Cadet command finishes"
+                ),
+            ));
+        }
+        if let Some(on_wait) = on_wait.take() {
+            on_wait(WAIT_LIMIT);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
     }
 }
 

@@ -5,7 +5,7 @@ use cadet_core::{
     fieldcodec::{coerce_stored_field, encode_field},
     revision,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -41,6 +41,13 @@ impl LocalDbBackend {
         Self::from_connection(conn, config_path)
     }
 
+    pub fn open_existing(db_path: &Path) -> Result<Self, BackendError> {
+        let config_path = db_path.with_extension("toml");
+        let flags = OpenFlags::default() & !OpenFlags::SQLITE_OPEN_CREATE;
+        let conn = Connection::open_with_flags(db_path, flags).map_err(Self::io)?;
+        Self::from_connection(conn, config_path)
+    }
+
     pub fn open_in_memory(config_path: PathBuf) -> Result<Self, BackendError> {
         let conn = Connection::open_in_memory().map_err(Self::io)?;
         Self::from_connection(conn, config_path)
@@ -61,6 +68,13 @@ impl LocalDbBackend {
         // to serve it incrementally rather than silently under-report.
         conn.execute(
             "INSERT OR IGNORE INTO meta (k, v) VALUES ('prune_floor', '-1')",
+            [],
+        )
+        .map_err(Self::io)?;
+        conn.execute(
+            // An empty file may only be standing in for a database that is briefly missing.
+            "INSERT OR IGNORE INTO meta (k, v)
+             SELECT 'store_id', lower(hex(randomblob(16))) WHERE EXISTS (SELECT 1 FROM tasks)",
             [],
         )
         .map_err(Self::io)?;
@@ -301,6 +315,13 @@ fn parse_cursor(c: &Cursor) -> Option<i64> {
 }
 
 impl Backend for LocalDbBackend {
+    fn store_id(&self) -> Result<Option<String>, BackendError> {
+        self.conn
+            .query_row("SELECT v FROM meta WHERE k = 'store_id'", [], |r| r.get(0))
+            .optional()
+            .map_err(Self::io)
+    }
+
     fn unowned_task_uids(&self) -> Result<Vec<TaskUid>, BackendError> {
         match self.scan(None)? {
             ChangeSet::Snapshot {

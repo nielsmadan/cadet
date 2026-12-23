@@ -1,4 +1,6 @@
-use super::{BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, sqlite_schema};
+use super::{
+    BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, WriteIntent, sqlite_schema,
+};
 use cadet_core::{
     FieldType, FieldValue, Priority, ProjectConfig, Revision, Task, TaskKey, TaskUid,
     fieldcodec::{coerce_stored_field, encode_field},
@@ -508,6 +510,7 @@ impl Storage for SqliteStorage {
         project_id: &str,
         task: Task,
         expected: Option<Revision>,
+        _intent: WriteIntent,
     ) -> BoxFuture<'_, Result<(Revision, i64), StorageError>> {
         let project_id = project_id.to_string();
         Box::pin(async move {

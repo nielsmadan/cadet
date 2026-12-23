@@ -1,22 +1,19 @@
 mod add;
-mod config;
 mod credentials;
 mod dirmatch;
 mod json;
 mod project;
 mod prompt;
 
-use cadet_app::{App, AppError, GitNet, ReconcileReport, RejectReason, TaskChanges};
-use cadet_backend_local_db::LocalDbBackend;
-use cadet_backend_markdown::MarkdownBackend;
+use cadet_app::{App, AppError, ReconcileReport, RejectReason, TaskChanges};
 use cadet_backend_remote::RemoteBackend;
 use cadet_core::{
     Backend, BackendError, Dependency, DueBucket, FieldType, FieldValue, Priority, ProjectConfig,
     Task, TaskFilter, TaskKey, TaskUid,
 };
-use cadet_store_sqlite::{SqliteIndex, TaskSummary};
+use cadet_registry::{BackendKind, MissingStore, Project, Registry};
+use cadet_store_sqlite::TaskSummary;
 use clap::{Parser, Subcommand};
-use config::{BackendKind, Project, Registry};
 use std::collections::BTreeMap;
 
 #[derive(Parser)]
@@ -305,36 +302,31 @@ fn open_app(
 pub(crate) fn open_app_with_remote(
     reg: &Registry,
     p: &Project,
-    _lock: &std::fs::File,
+    lock: &std::fs::File,
     remote: Option<RemoteBackend>,
 ) -> Result<App, Box<dyn std::error::Error>> {
-    let index = SqliteIndex::open(&reg.index_path())?;
-    let (backend, git): (Box<dyn Backend>, Option<GitNet>) = match p.backend {
-        BackendKind::Markdown => {
-            let path = p
-                .path
-                .clone()
-                .ok_or_else(|| format!("markdown project `{}` is missing `path`", p.id))?;
-            let git = GitNet::new(reg.repo_dir(&p.id), path.clone());
-            (Box::new(MarkdownBackend::new(path)), Some(git))
-        }
-        // No work tree, so nothing for git to hold.
-        BackendKind::LocalDb => {
-            let path = p
-                .path
-                .as_deref()
-                .ok_or_else(|| format!("local-db project `{}` is missing `path`", p.id))?;
-            (Box::new(LocalDbBackend::open(path)?), None)
+    match p.backend {
+        BackendKind::Markdown | BackendKind::LocalDb => {
+            Ok(reg.open_local_app(p, lock, MissingStore::Create)?)
         }
         BackendKind::Remote => {
             let remote = match remote {
                 Some(r) => r,
                 None => open_remote(reg, p)?,
             };
-            (Box::new(remote), None)
+            Ok(reg.open_app(p, lock, Box::new(remote), None)?)
         }
-    };
-    Ok(App::new(backend, index, git, p.id.clone()))
+    }
+}
+
+pub(crate) fn lock_project(reg: &Registry, project: &Project) -> std::io::Result<std::fs::File> {
+    reg.lock_tasks(project, |limit| {
+        eprintln!(
+            "waiting up to {}s for the lock on project `{}`",
+            limit.as_secs(),
+            project.id
+        );
+    })
 }
 
 fn is_unavailable_err(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -964,7 +956,7 @@ fn list_all_projects(
     let today = today(now)?;
     let mut groups = Vec::new();
     for project in &reg.projects {
-        let lock = reg.lock_tasks(project)?;
+        let lock = lock_project(reg, project)?;
         let app = open_app(reg, project, &lock)?;
         groups.push((
             project.id.clone(),
@@ -1553,7 +1545,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let lock = reg.lock_tasks(&project)?;
+    let lock = lock_project(&reg, &project)?;
     let app = open_app_with_remote(&reg, &project, &lock, prepared_remote)?;
     let now = jiff_now_ms();
     match prepared {
@@ -1760,7 +1752,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let path = app.edit_path(&k)?;
             drop(lock);
             spawn_editor(&path)?;
-            let _lock = reg.lock_tasks(&project)?;
+            let _lock = lock_project(&reg, &project)?;
             // A fresh clock read: editing can take minutes, and the grace
             // periods reconcile applies are measured against it.
             report_reconcile(&app.reconcile(jiff_now_ms())?);

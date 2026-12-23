@@ -1,0 +1,18 @@
+[package]
+name = "cadet-registry"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+cadet-app = { path = "../app" }
+cadet-backend-local-db = { path = "../backend-local-db" }
+cadet-backend-markdown = { path = "../backend-markdown" }
+cadet-core = { path = "../core" }
+cadet-remote-protocol = { path = "../remote-protocol" }
+cadet-store-sqlite = { path = "../store-sqlite" }
+blake3.workspace = true
+thiserror.workspace = true
+toml_edit.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

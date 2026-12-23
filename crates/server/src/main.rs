@@ -1,5 +1,8 @@
-use cadet_server::config::Cli;
+use cadet_registry::Registry;
+use cadet_server::config::{Cli, LEGACY_DB, Selection, ServerConfig, Source};
 use cadet_server::http::{AppState, build_router};
+use cadet_server::storage::Storage;
+use cadet_server::storage::configured::ConfiguredStorage;
 use cadet_server::storage::sqlite::SqliteStorage;
 use clap::Parser;
 use std::sync::Arc;
@@ -14,24 +17,11 @@ async fn main() {
         .init();
 
     let port_env = std::env::var("PORT").ok();
-    let cfg = match Cli::parse().into_config(port_env.as_deref()) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            eprintln!("error: {err}");
-            std::process::exit(1);
-        }
-    };
-
-    let storage = match SqliteStorage::open(&cfg.db, cfg.tombstone_retention_secs) {
-        Ok(storage) => Arc::new(storage),
-        Err(err) => {
-            eprintln!(
-                "error: failed to open database `{}`: {err}",
-                cfg.db.display()
-            );
-            std::process::exit(1);
-        }
-    };
+    let legacy_db_exists = exit_on_error(
+        std::fs::exists(LEGACY_DB).map_err(|err| format!("could not check for {LEGACY_DB}: {err}")),
+    );
+    let cfg = exit_on_error(Cli::parse().into_config(port_env.as_deref(), legacy_db_exists));
+    let storage = exit_on_error(open_storage(&cfg));
 
     let state = AppState::new(storage, cfg.token, cfg.max_body_bytes);
     let router = build_router(state);
@@ -44,7 +34,7 @@ async fn main() {
         }
     };
 
-    tracing::info!(bind = %cfg.bind, db = %cfg.db.display(), "cadet-server listening");
+    tracing::info!(bind = %cfg.bind, "cadet-server listening");
     if let Err(err) = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await
@@ -52,6 +42,62 @@ async fn main() {
         tracing::error!(error = %err, "server failed");
         std::process::exit(1);
     }
+}
+
+fn exit_on_error<T>(result: Result<T, String>) -> T {
+    result.unwrap_or_else(|err| {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    })
+}
+
+fn open_storage(cfg: &ServerConfig) -> Result<Arc<dyn Storage>, String> {
+    let server_config = match &cfg.source {
+        Source::Standalone { db } => {
+            tracing::info!(db = %db.display(), "serving a standalone database");
+            return open_standalone(db, cfg.tombstone_retention_secs);
+        }
+        Source::LegacyStandalone { db } => {
+            tracing::warn!(
+                "serving the standalone database `{LEGACY_DB}` found in the working directory, \
+                 as earlier versions did. Pass `--db {LEGACY_DB}` to keep it, or `--config \
+                 <server.toml>` to serve this machine's configured Cadet projects instead"
+            );
+            return open_standalone(db, cfg.tombstone_retention_secs);
+        }
+        Source::Configured { server_config } => server_config,
+    };
+    let selection = Selection::load(server_config.as_deref(), Registry::home())?;
+    let storage = ConfiguredStorage::open(selection.home.clone(), selection.projects.as_deref())
+        .map_err(|err| {
+            format!(
+                "{err}\ncadet-server serves the Cadet projects configured on this machine — add one \
+                 with `cadet project add`, or pass --db <file> to serve a standalone database"
+            )
+        })?;
+    let projects: Vec<&str> = storage.served().collect();
+    if projects.is_empty() {
+        return Err(format!(
+            "no local project to serve in {} — add one with `cadet project add`, or pass --db \
+             <file> to serve a standalone database",
+            selection.home.display()
+        ));
+    }
+    tracing::info!(
+        home = %selection.home.display(),
+        projects = projects.join(", "),
+        "serving configured projects"
+    );
+    Ok(Arc::new(storage))
+}
+
+fn open_standalone(
+    db: &std::path::Path,
+    tombstone_retention_secs: u64,
+) -> Result<Arc<dyn Storage>, String> {
+    let storage = SqliteStorage::open(db, tombstone_retention_secs)
+        .map_err(|err| format!("failed to open database `{}`: {err}", db.display()))?;
+    Ok(Arc::new(storage))
 }
 
 async fn shutdown_signal() {
