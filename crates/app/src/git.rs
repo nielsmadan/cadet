@@ -24,6 +24,22 @@ pub enum GitError {
     WouldOverwrite(String),
     #[error("undo cannot restore {path}: {reason} — nothing was changed")]
     Blocked { path: String, reason: String },
+    #[error(
+        "the last command also created the first entry of this folder's history, so it cannot be \
+         undone — nothing was changed"
+    )]
+    StartsHistory,
+    #[error(
+        "undo failed: {cause} — and the files could not be put back: {recovery}. Their contents \
+         from before the undo are in commit {commit} of {}",
+        .repo.display()
+    )]
+    NotRecovered {
+        cause: Box<GitError>,
+        recovery: Box<GitError>,
+        commit: String,
+        repo: PathBuf,
+    },
 }
 
 /// Seeded into the repository's own `info/exclude` (never the vault) so
@@ -74,7 +90,7 @@ struct Blob {
 type Files = BTreeMap<String, Option<Blob>>;
 
 struct Operation {
-    before: String,
+    before: Option<String>,
     command: Option<String>,
     files: Files,
 }
@@ -87,6 +103,36 @@ impl Drop for PrivateIndex {
         let _ = std::fs::remove_file(&self.0);
         let _ = std::fs::remove_file(self.0.with_extension("lock"));
     }
+}
+
+// Files whose contents have been read back in full, ready to be put in the project folder.
+struct Prepared<'a> {
+    index: PrivateIndex,
+    files: &'a Files,
+}
+
+// A folder that takes over another's path is still a different folder.
+fn identity(folder: &Path) -> std::io::Result<String> {
+    let about = folder.metadata()?;
+    let created = about
+        .created()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(std::io::Error::other)?
+        .as_nanos();
+    #[cfg(unix)]
+    let number = std::os::unix::fs::MetadataExt::ino(&about);
+    #[cfg(not(unix))]
+    let number = 0;
+    Ok(format!("{number}-{created}"))
+}
+
+fn source_of(folder: &Path) -> std::io::Result<String> {
+    let resolved = folder.canonicalize()?;
+    Ok(format!(
+        "markdown:{}\n{}",
+        resolved.display(),
+        identity(&resolved)?
+    ))
 }
 
 fn absolute(path: PathBuf) -> PathBuf {
@@ -114,7 +160,8 @@ impl GitNet {
     // The history belongs to the folder a link points at, not to the link.
     pub fn for_folder(repos: &Path, project: &str, folder: &Path) -> std::io::Result<Self> {
         let work_tree = folder.canonicalize()?;
-        let source = format!("markdown:{}", work_tree.display());
+        // Without an identity the folder gets no history: every use of it is refused below.
+        let source = source_of(folder).unwrap_or_default();
         let primary = repos.join(format!("{project}.git"));
         let ours = match std::fs::read_to_string(primary.join(SOURCE_FILE)) {
             Ok(recorded) => recorded == source,
@@ -247,7 +294,7 @@ impl GitNet {
 
     pub fn ensure_init(&self) -> Result<(), GitError> {
         if let Some(configured) = &self.configured
-            && configured.canonicalize().ok().as_ref() != Some(&self.work_tree)
+            && source_of(configured).ok() != self.source
         {
             return Err(GitError::FolderChanged(configured.clone()));
         }
@@ -382,7 +429,7 @@ impl GitNet {
             &["hash-object", "-t", "commit", "-w", "--stdin"],
         )?;
         self.move_head(commit.trim(), head.as_deref().unwrap_or_default(), "commit")?;
-        self.refresh_index(&paths);
+        let _ = self.refresh_index(head.as_deref(), commit.trim());
         Ok(())
     }
 
@@ -392,10 +439,41 @@ impl GitNet {
     }
 
     // Only for people who look at the repository with git: cadet itself never reads this index.
-    fn refresh_index(&self, paths: &[String]) {
-        let mut args = vec!["reset", "--quiet", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        let _ = self.run(&args);
+    // What they staged themselves stays staged.
+    fn refresh_index(&self, from: Option<&str>, to: &str) -> Result<(), GitError> {
+        let from = match from {
+            Some(commit) => commit.to_owned(),
+            None => self
+                .run(&["hash-object", "-t", "tree", "--stdin"])?
+                .trim()
+                .to_owned(),
+        };
+        let listed = |args: &[&str]| -> Result<BTreeSet<String>, GitError> {
+            let names = self.run(args)?;
+            Ok(names.split_terminator('\0').map(str::to_owned).collect())
+        };
+        let changed = listed(&[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-only",
+            &from,
+            to,
+        ])?;
+        let staged = listed(&[
+            "diff-index",
+            "--cached",
+            "-z",
+            "--no-renames",
+            "--name-only",
+            &from,
+        ])?;
+        let paths: Vec<&str> = changed.difference(&staged).map(String::as_str).collect();
+        if !paths.is_empty() {
+            self.run(&[&["reset", "--quiet", "--"], paths.as_slice()].concat())?;
+        }
+        Ok(())
     }
 
     fn read_commit(&self, id: &str) -> Result<Commit, GitError> {
@@ -417,18 +495,21 @@ impl GitNet {
         let mut id = from.to_owned();
         loop {
             let commit = self.read_commit(&id)?;
+            if !commit.snapshot {
+                let files = match &commit.parent {
+                    Some(before) => self.files_before(before, &id)?,
+                    None => Files::new(),
+                };
+                return Ok(Some(Operation {
+                    before: commit.parent,
+                    command: commit.command,
+                    files,
+                }));
+            }
             let Some(before) = commit.parent else {
                 return Ok(None);
             };
-            if commit.snapshot {
-                id = before;
-                continue;
-            }
-            return Ok(Some(Operation {
-                files: self.files_before(&before, &id)?,
-                before,
-                command: commit.command,
-            }));
+            id = before;
         }
     }
 
@@ -486,34 +567,50 @@ impl GitNet {
         let Some(head) = self.head()? else {
             return Err(self.nothing_to_undo());
         };
-        let Some(mut operation) = self.last_operation(&head)? else {
+        let Some(Operation {
+            before: Some(mut before),
+            command,
+            mut files,
+        }) = self.last_operation(&head)?
+        else {
             return Err(self.nothing_to_undo());
         };
-        while operation.command.is_some()
-            && let Some(older) = self.last_operation(&operation.before)?
-            && older.command == operation.command
+        while command.is_some()
+            && let Some(older) = self.last_operation(&before)?
+            && older.command == command
         {
-            operation.files.extend(older.files);
-            operation.before = older.before;
+            files.extend(older.files);
+            before = older.before.ok_or(GitError::StartsHistory)?;
         }
-        self.check_undo(&operation.files, &self.files_at(&head, &operation.files)?)?;
+        self.check_undo(&files, &self.files_at(&head, &files)?)?;
 
-        let paths: Vec<String> = operation
-            .files
+        let paths: Vec<String> = files
             .keys()
             .map(|path| self.work_tree.join(path).display().to_string())
             .collect();
         self.record(Entry::Snapshot, "snapshot before undo", &paths)?;
         let head = self.head()?.unwrap_or(head);
-        let current = self.files_at(&head, &operation.files)?;
+        let current = self.files_at(&head, &files)?;
+        let recovery = self.prepare(&current)?;
+        let restore = self.prepare(&files)?;
         let undone = self
-            .write_files(&operation.files)
-            .and_then(|()| self.move_head(&operation.before, &head, "undo"));
-        if let Err(error) = undone {
-            let _ = self.write_files(&current);
-            return Err(error);
+            .restore(&restore)
+            .and_then(|()| self.remove(&restore))
+            .and_then(|()| self.move_head(&before, &head, "undo"));
+        if let Err(cause) = undone {
+            // Both halves run whatever happens to the other, to put back all that can be.
+            let restored = self.restore(&recovery);
+            return Err(match restored.and(self.remove(&recovery)) {
+                Ok(()) => cause,
+                Err(recovery) => GitError::NotRecovered {
+                    cause: Box::new(cause),
+                    recovery: Box::new(recovery),
+                    commit: head,
+                    repo: self.repo_dir.clone(),
+                },
+            });
         }
-        self.refresh_index(&paths);
+        let _ = self.refresh_index(Some(&head), &before);
         Ok(())
     }
 
@@ -566,9 +663,8 @@ impl GitNet {
         Ok(())
     }
 
-    // Carries on past a failure, so that a rollback puts back all it can.
-    fn write_files(&self, files: &Files) -> Result<(), GitError> {
-        let restored: String = files
+    fn prepare<'a>(&self, files: &'a Files) -> Result<Prepared<'a>, GitError> {
+        let entries: String = files
             .iter()
             .filter_map(|(path, blob)| {
                 let blob = blob.as_ref()?;
@@ -576,15 +672,30 @@ impl GitNet {
             })
             .collect();
         let index = self.private_index();
-        let written = self
-            .run_with(
-                Some(&index),
-                &restored,
-                &["update-index", "-z", "--index-info"],
-            )
-            .and_then(|_| self.run_with(Some(&index), "", &["checkout-index", "--all", "--force"]))
-            .map(|_| ());
-        let removed = files
+        self.run_with(
+            Some(&index),
+            &entries,
+            &["update-index", "-z", "--index-info"],
+        )?;
+        let trial = index.0.with_extension("trial");
+        let prefix = format!("--prefix={}/", trial.display());
+        let read_back = self.run_with(Some(&index), "", &["checkout-index", "--all", &prefix]);
+        let _ = std::fs::remove_dir_all(&trial);
+        read_back?;
+        Ok(Prepared { index, files })
+    }
+
+    fn restore(&self, prepared: &Prepared) -> Result<(), GitError> {
+        let index = Some(&prepared.index);
+        // Fails when any file differs, which is expected; files that already match are then left be.
+        let _ = self.run_with(index, "", &["update-index", "-q", "--refresh"]);
+        self.run_with(index, "", &["checkout-index", "--all", "--force"])?;
+        Ok(())
+    }
+
+    fn remove(&self, prepared: &Prepared) -> Result<(), GitError> {
+        prepared
+            .files
             .iter()
             .filter(|(_, blob)| blob.is_none())
             .map(
@@ -596,8 +707,7 @@ impl GitNet {
                     _ => Ok(()),
                 },
             )
-            .fold(Ok(()), Result::and);
-        written.and(removed)
+            .fold(Ok(()), Result::and)
     }
 }
 

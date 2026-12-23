@@ -338,6 +338,103 @@ fn an_edit_is_not_recorded_when_the_folder_link_moved_meanwhile() {
 }
 
 #[test]
+fn a_new_folder_at_the_same_path_does_not_get_the_old_ones_history() {
+    for registered_again in [true, false] {
+        let m = Machine::new();
+        m.ok(&["add", "note"]);
+        m.ok(&["set", "note", "body=first folder"]);
+        let first = m.note("old");
+        let repo = m.path("home/repos/work.git");
+        let history = m.history(&repo);
+
+        std::fs::rename(m.path("old"), m.path("retired")).unwrap();
+        if registered_again {
+            m.ok(&["project", "rm", "work"]);
+            m.move_to("old");
+        } else {
+            std::fs::create_dir(m.path("old")).unwrap();
+            let config = m.path("retired/project.toml");
+            std::fs::copy(config, m.path("old/project.toml")).unwrap();
+        }
+        std::fs::write(m.path("old/note.md"), &first).unwrap();
+        m.refused(&["undo"], "earlier history is kept in");
+        assert_eq!(m.note("old"), first);
+        m.ok(&["set", "note", "body=second folder"]);
+        m.ok(&["undo"]);
+        assert_eq!(m.note("old"), first);
+        assert_eq!(m.history(&repo), history);
+
+        std::fs::rename(m.path("old"), m.path("second")).unwrap();
+        std::fs::rename(m.path("retired"), m.path("old")).unwrap();
+        m.ok(&["undo"]);
+        assert!(!m.note("old").contains("first folder"));
+    }
+}
+
+// Runs undo with a `git` that misbehaves when it is asked to write files to the project folder.
+fn undo_with_broken_git(m: &Machine, on_write: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = m.path("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|folder| folder.join("git"))
+        .find(|git| git.is_file())
+        .unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *checkout-index*--force*) {on_write} ;; esac\n\
+         exec '{}' \"$@\"\n",
+        real.display()
+    );
+    std::fs::write(bin.join("git"), script).unwrap();
+    let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(bin.join("git"), mode).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let out = m.cadet().arg("undo").env("PATH", path).output().unwrap();
+    assert!(!out.status.success());
+    String::from_utf8(out.stderr).unwrap()
+}
+
+#[test]
+fn a_failed_undo_puts_the_files_back_or_says_that_it_could_not() {
+    let m = Machine::new();
+    for title in ["alpha", "beta"] {
+        m.ok(&["add", title]);
+    }
+    m.ok(&["rm", "1", "2"]);
+    m.ok(&["undo"]);
+    m.ok(&["set", "2", "body=changed"]);
+    let repo = m.path("home/repos/work.git");
+    let (before, history) = (files(&m.path("old")), m.history(&repo));
+    let beta = m.path("old/beta.md");
+
+    let once = m.path("failed-once");
+    let log = undo_with_broken_git(
+        &m,
+        &format!(
+            "if [ ! -e '{0}' ]; then : > '{0}'; rm '{1}'; echo broken >&2; exit 1; fi",
+            once.display(),
+            beta.display()
+        ),
+    );
+    assert!(log.contains("broken"), "{log}");
+    assert!(!log.contains("could not be put back"), "{log}");
+    assert_eq!(files(&m.path("old")), before);
+    assert_eq!(m.history(&repo), history);
+
+    let log = undo_with_broken_git(
+        &m,
+        &format!("rm -f '{}'; echo broken >&2; exit 1", beta.display()),
+    );
+    assert!(log.contains("could not be put back"), "{log}");
+    assert_eq!(m.history(&repo), history);
+    let kept = history.split_whitespace().next().unwrap();
+    assert!(log.contains(kept), "{log}");
+}
+
+#[test]
 fn undo_works_from_a_folder_inside_the_project() {
     for args in [&["set", "1", "body=changed"][..], &["rm", "1"]] {
         let m = Machine::new();

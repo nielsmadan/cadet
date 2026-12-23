@@ -1,4 +1,5 @@
 use cadet_app::GitNet;
+use cadet_core::TaskUid;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -221,4 +222,80 @@ fn the_history_passes_gits_own_checks() {
     n.raw(&["gc", "--quiet"]);
     n.git.undo().unwrap();
     assert_eq!(std::fs::read_to_string(n.tree.join("a.md")).unwrap(), "a\n");
+}
+
+#[test]
+fn undo_deletes_nothing_when_the_earlier_text_cannot_be_read_back() {
+    let n = net();
+    n.write("a.md", "a\n");
+    n.change(&["a.md", "created.md"], rewrite);
+    let id = n.raw(&["rev-parse", "HEAD~1:a.md"]);
+    let (folder, file) = id.trim().split_at(2);
+    let object = n.repo.join("objects").join(folder).join(file);
+    let kept = n.repo.join("kept");
+    std::fs::rename(&object, &kept).unwrap();
+    n.refuses_and_changes_nothing();
+
+    std::fs::rename(&kept, &object).unwrap();
+    n.git.undo().unwrap();
+    let texts = n.everything().into_iter().map(|(_, text)| text.unwrap());
+    assert_eq!(texts.collect::<Vec<_>>(), ["a\n"]);
+}
+
+#[test]
+fn content_staged_by_hand_survives_cadets_changes_to_the_same_file() {
+    let n = net();
+    n.write("a.md", "a\n");
+    n.write("b.md", "b\n");
+    n.change(&["a.md"], rewrite);
+    for name in ["a.md", "b.md", "new.md"] {
+        n.write(name, "staged by hand\n");
+        n.raw(&["add", name]);
+        n.write(name, "in the folder\n");
+    }
+    let staged = || ["a.md", "b.md", "new.md"].map(|name| n.raw(&["show", &format!(":{name}")]));
+    let by_hand = ["staged by hand\n"; 3];
+
+    n.change(&["a.md", "b.md", "new.md"], rewrite);
+    assert_eq!(staged(), by_hand);
+    n.change(&["a.md", "b.md", "new.md"], remove);
+    assert_eq!(staged(), by_hand);
+    n.git.undo().unwrap();
+    assert_eq!(staged(), by_hand);
+    n.git.undo().unwrap();
+    assert_eq!(staged(), by_hand);
+    let texts = n.everything().into_iter().map(|(_, text)| text.unwrap());
+    assert_eq!(texts.collect::<Vec<_>>(), ["in the folder\n"; 3]);
+}
+
+#[test]
+fn cadets_own_changes_leave_nothing_staged() {
+    let n = net();
+    n.write("a.md", "a\n");
+    n.change(&["a.md"], rewrite);
+    n.change(&["b.md"], rewrite);
+    n.change(&["a.md"], remove);
+    n.git.undo().unwrap();
+    assert_eq!(n.raw(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_batch_that_started_the_history_is_undone_whole_or_not_at_all() {
+    let n = net();
+    n.write("mine.md", "mine\n");
+    let command = TaskUid::generate();
+    let create = |name: &str| {
+        let paths = [n.tree.join(name).display().to_string()];
+        n.git.record_before_write(&paths).unwrap();
+        n.write(name, "created\n");
+        n.git
+            .commit_for_command("add", &paths, Some(&command))
+            .unwrap();
+    };
+    create("one.md");
+    create("two.md");
+    n.refuses_and_changes_nothing();
+    n.change(&["mine.md"], rewrite);
+    n.git.undo().unwrap();
+    n.refuses_and_changes_nothing();
 }
