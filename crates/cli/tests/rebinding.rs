@@ -143,6 +143,22 @@ fn files(folder: &Path) -> Vec<(String, String)> {
     files
 }
 
+#[cfg(target_os = "macos")]
+fn files_under(folder: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(folder)
+        .unwrap()
+        .flat_map(|entry| {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => files_under(&path),
+                false => vec![path],
+            }
+        })
+        .collect();
+    found.sort();
+    found
+}
+
 #[test]
 fn undo_in_a_new_folder_never_restores_the_old_folders_text() {
     let m = Machine::new();
@@ -371,8 +387,103 @@ fn a_new_folder_at_the_same_path_does_not_get_the_old_ones_history() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_without_a_creation_time_is_written_to_but_never_recorded() {
+    use std::os::macos::fs::FileTimesExt;
+    let m = Machine::new();
+    m.ok(&["add", "note"]);
+    m.ok(&["set", "1", "body=recorded"]);
+    let created = std::fs::metadata(m.path("old")).unwrap().created().unwrap();
+    let set_created = |name: &str, time| {
+        let times = std::fs::FileTimes::new().set_created(time);
+        let folder = std::fs::File::open(m.path(name)).unwrap();
+        folder.set_times(times).unwrap();
+    };
+    let repos = || files_under(&m.path("home/repos"));
+    let unrecorded = |args: &[&str]| {
+        let reason = predicate::str::contains("reports no creation time");
+        let saved = predicate::str::contains("change saved, but");
+        m.cadet()
+            .args(args)
+            .assert()
+            .success()
+            .stderr(reason.and(saved));
+    };
+
+    set_created("old", std::time::UNIX_EPOCH);
+    let before = repos();
+    unrecorded(&["set", "1", "body=unrecorded"]);
+    let note = m.note("old");
+    assert!(note.contains("unrecorded"));
+    m.refused(&["undo"], "reports no creation time");
+    assert_eq!(m.note("old"), note);
+    assert_eq!(repos(), before);
+
+    set_created("old", created);
+    m.ok(&["undo"]);
+    assert!(!m.note("old").contains("recorded"));
+
+    m.ok(&["project", "add", "fresh", "--path", &m.folder("fresh")]);
+    set_created("fresh", std::time::UNIX_EPOCH);
+    unrecorded(&["add", "note", "--project", "fresh"]);
+    m.refused(&["undo", "--project", "fresh"], "reports no creation time");
+    assert!(m.path("fresh/note.md").exists());
+    assert!(!m.path("home/repos/fresh.git").exists());
+}
+
+#[test]
+fn a_link_moved_while_git_runs_stops_the_undo_and_the_recording() {
+    let m = Machine::new();
+    m.move_to("new");
+    m.ok(&["add", "note"]);
+    let link = m.path("link");
+    std::os::unix::fs::symlink(m.path("old"), &link).unwrap();
+    m.ok(&["project", "rm", "work"]);
+    m.move_back_to("link");
+    m.ok(&["add", "note"]);
+    m.ok(&["set", "note", "body=changed"]);
+    let notes = || (m.note("old"), m.note("new"));
+    let histories = || {
+        let mut repos: Vec<_> = std::fs::read_dir(m.path("home/repos/by-source"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .chain([m.path("home/repos/work.git")])
+            .collect();
+        repos.sort();
+        let read: Vec<_> = repos.iter().map(|repo| m.history(repo)).collect();
+        read
+    };
+    let (before, recorded) = (notes(), histories());
+    let point_at = |name: &str| format!("ln -sfn '{}' '{}'", m.folder(name), m.folder("link"));
+
+    let undo = with_git(&m, &["undo"], "*checkout-index*--prefix*", &point_at("new"));
+    let log = String::from_utf8(undo.stderr).unwrap();
+    assert!(!undo.status.success());
+    assert!(log.contains("cannot confirm that"), "{log}");
+    assert_eq!((notes(), histories()), (before.clone(), recorded.clone()));
+
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(m.path("old"), &link).unwrap();
+    let args = ["set", "note", "body=again"];
+    let set = with_git(&m, &args, "*hash-object*commit*", &point_at("new"));
+    let log = String::from_utf8(set.stderr).unwrap();
+    assert!(set.status.success(), "{log}");
+    assert!(log.contains("cannot confirm that"), "{log}");
+    assert_eq!(notes().1, before.1);
+    assert!(notes().0.contains("again"));
+    assert_eq!(histories(), recorded);
+}
+
 // Runs undo with a `git` that misbehaves when it is asked to write files to the project folder.
 fn undo_with_broken_git(m: &Machine, on_write: &str) -> String {
+    let out = with_git(m, &["undo"], "*checkout-index*--force*", on_write);
+    assert!(!out.status.success());
+    String::from_utf8(out.stderr).unwrap()
+}
+
+// Runs a command with a `git` that first does `then` when its arguments match `when`.
+fn with_git(m: &Machine, args: &[&str], when: &str, then: &str) -> std::process::Output {
     use std::os::unix::fs::PermissionsExt;
     let bin = m.path("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -381,7 +492,7 @@ fn undo_with_broken_git(m: &Machine, on_write: &str) -> String {
         .find(|git| git.is_file())
         .unwrap();
     let script = format!(
-        "#!/bin/sh\ncase \"$*\" in *checkout-index*--force*) {on_write} ;; esac\n\
+        "#!/bin/sh\ncase \"$*\" in {when}) {then} ;; esac\n\
          exec '{}' \"$@\"\n",
         real.display()
     );
@@ -392,9 +503,7 @@ fn undo_with_broken_git(m: &Machine, on_write: &str) -> String {
         std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    let out = m.cadet().arg("undo").env("PATH", path).output().unwrap();
-    assert!(!out.status.success());
-    String::from_utf8(out.stderr).unwrap()
+    m.cadet().args(args).env("PATH", path).output().unwrap()
 }
 
 #[test]

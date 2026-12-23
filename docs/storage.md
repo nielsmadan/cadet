@@ -175,11 +175,15 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
 - The repository's `cadet-source` file names the folder it belongs to: its path with links
   resolved, its inode number and its creation time. Cadet uses the repository only for that
   folder, so a new folder at the same path, or one restored from a backup, starts its own history
-  and the earlier one is kept. On a filesystem that reports no creation time, changes are not
-  recorded, with a warning, and undo is unavailable. It checks again before each commit and undo,
-  and refuses if the project path now leads elsewhere. A project pointed at another folder gets
-  its own repository under `<cadet home>/repos/by-source/`, and returning to the first folder
-  picks up its history again.
+  and the earlier one is kept. On a filesystem that reports no creation time, or reports it as
+  1 January 1970 as macOS does when it is missing, changes are saved but not recorded, with a
+  warning, and undo is refused. Any existing repository is left as it is.
+- The project path is resolved once, and both the work tree and the history come from that one
+  folder. Cadet checks that the path still leads to it before each commit and undo, again just
+  before it adds the commit to the history, and again before undo changes the first file. It
+  refuses if the path now leads elsewhere. A project pointed at another folder gets its own
+  repository under `<cadet home>/repos/by-source/`, and returning to the first folder picks up its
+  history again.
 - A repository with commits but no `cadet-source` was made by an earlier version. Cadet cannot
   tell which folder its commits came from, so it leaves the repository as it is and starts a new
   one. This happens once per project: `cadet undo` cannot go back past that upgrade, and says

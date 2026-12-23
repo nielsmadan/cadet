@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
@@ -20,6 +21,12 @@ pub enum GitError {
     HistoryElsewhere(PathBuf),
     #[error("cannot confirm that {} is still the folder this history belongs to", .0.display())]
     FolderChanged(PathBuf),
+    #[error(
+        "{} is on a filesystem that reports no creation time, so its changes are not recorded and \
+         cannot be undone",
+        .0.display()
+    )]
+    Unidentified(PathBuf),
     #[error("undo would overwrite {0}, which cadet does not track — move it aside first")]
     WouldOverwrite(String),
     #[error("undo cannot restore {path}: {reason} — nothing was changed")]
@@ -58,9 +65,14 @@ const VAULT_EXCLUDE: &str = "\
 pub struct GitNet {
     repo_dir: PathBuf,
     work_tree: PathBuf,
-    configured: Option<PathBuf>,
-    source: Option<String>,
+    binding: Option<Binding>,
     unrelated_history: Option<PathBuf>,
+}
+
+// The project path as configured, and the folder it led to when the history was chosen.
+struct Binding {
+    configured: PathBuf,
+    source: Option<String>,
 }
 
 const SOURCE_FILE: &str = "cadet-source";
@@ -112,27 +124,20 @@ struct Prepared<'a> {
 }
 
 // A folder that takes over another's path is still a different folder.
-fn identity(folder: &Path) -> std::io::Result<String> {
-    let about = folder.metadata()?;
-    let created = about
-        .created()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(std::io::Error::other)?
-        .as_nanos();
+fn identity(number: u64, created: SystemTime) -> Option<String> {
+    let created = created.duration_since(UNIX_EPOCH).ok()?;
+    // macOS reports a missing creation time as the epoch.
+    (created.as_secs() > 0).then(|| format!("{number}-{}", created.as_nanos()))
+}
+
+fn source_of(resolved: &Path) -> Option<String> {
+    let about = resolved.metadata().ok()?;
     #[cfg(unix)]
     let number = std::os::unix::fs::MetadataExt::ino(&about);
     #[cfg(not(unix))]
     let number = 0;
-    Ok(format!("{number}-{created}"))
-}
-
-fn source_of(folder: &Path) -> std::io::Result<String> {
-    let resolved = folder.canonicalize()?;
-    Ok(format!(
-        "markdown:{}\n{}",
-        resolved.display(),
-        identity(&resolved)?
-    ))
+    let identity = identity(number, about.created().ok()?)?;
+    Some(format!("markdown:{}\n{identity}", resolved.display()))
 }
 
 fn absolute(path: PathBuf) -> PathBuf {
@@ -151,8 +156,7 @@ impl GitNet {
         Self {
             repo_dir: absolute(repo_dir),
             work_tree: absolute(work_tree),
-            configured: None,
-            source: None,
+            binding: None,
             unrelated_history: None,
         }
     }
@@ -160,11 +164,10 @@ impl GitNet {
     // The history belongs to the folder a link points at, not to the link.
     pub fn for_folder(repos: &Path, project: &str, folder: &Path) -> std::io::Result<Self> {
         let work_tree = folder.canonicalize()?;
-        // Without an identity the folder gets no history: every use of it is refused below.
-        let source = source_of(folder).unwrap_or_default();
+        let source = source_of(&work_tree);
         let primary = repos.join(format!("{project}.git"));
         let ours = match std::fs::read_to_string(primary.join(SOURCE_FILE)) {
-            Ok(recorded) => recorded == source,
+            Ok(recorded) => Some(recorded) == source,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 !primary.join("HEAD").exists() || !has_history(&primary)
             }
@@ -173,6 +176,7 @@ impl GitNet {
         let (repo_dir, unrelated_history) = if ours {
             (primary, None)
         } else {
+            let source = source.as_deref().unwrap_or_default();
             let name = blake3::hash(format!("{project}\n{source}").as_bytes()).to_hex();
             let own = repos.join("by-source").join(format!("{name}.git"));
             (own, Some(primary))
@@ -180,8 +184,10 @@ impl GitNet {
         Ok(Self {
             repo_dir: absolute(repo_dir),
             work_tree,
-            configured: Some(folder.to_path_buf()),
-            source: Some(source),
+            binding: Some(Binding {
+                configured: folder.to_path_buf(),
+                source,
+            }),
             unrelated_history,
         })
     }
@@ -292,12 +298,26 @@ impl GitNet {
         Ok(out.status.success())
     }
 
-    pub fn ensure_init(&self) -> Result<(), GitError> {
-        if let Some(configured) = &self.configured
-            && source_of(configured).ok() != self.source
-        {
+    // The project path must still lead to the work tree, and the work tree must still be the
+    // folder the history was chosen for.
+    fn check_folder(&self) -> Result<(), GitError> {
+        let Some(Binding { configured, source }) = &self.binding else {
+            return Ok(());
+        };
+        if source.is_none() {
+            return Err(GitError::Unidentified(configured.clone()));
+        }
+        let leads_here = configured
+            .canonicalize()
+            .is_ok_and(|resolved| resolved == self.work_tree);
+        if !leads_here || source_of(&self.work_tree) != *source {
             return Err(GitError::FolderChanged(configured.clone()));
         }
+        Ok(())
+    }
+
+    pub fn ensure_init(&self) -> Result<(), GitError> {
+        self.check_folder()?;
         let just_created = !self.repo_dir.join("HEAD").exists();
         if just_created {
             std::fs::create_dir_all(&self.repo_dir).map_err(|_| GitError::Unavailable)?;
@@ -322,7 +342,7 @@ impl GitNet {
             std::fs::write(self.repo_dir.join("info").join("attributes"), KEEP_BYTES)
                 .map_err(|_| GitError::Unavailable)?;
         }
-        if let Some(source) = &self.source {
+        if let Some(source) = self.binding.as_ref().and_then(|b| b.source.as_ref()) {
             let recorded = self.repo_dir.join(SOURCE_FILE);
             if !recorded.exists() {
                 std::fs::write(recorded, source).map_err(|_| GitError::Unavailable)?;
@@ -428,6 +448,7 @@ impl GitNet {
             &commit,
             &["hash-object", "-t", "commit", "-w", "--stdin"],
         )?;
+        self.check_folder()?;
         self.move_head(commit.trim(), head.as_deref().unwrap_or_default(), "commit")?;
         let _ = self.refresh_index(head.as_deref(), commit.trim());
         Ok(())
@@ -593,6 +614,7 @@ impl GitNet {
         let current = self.files_at(&head, &files)?;
         let recovery = self.prepare(&current)?;
         let restore = self.prepare(&files)?;
+        self.check_folder()?;
         let undone = self
             .restore(&restore)
             .and_then(|()| self.remove(&restore))
@@ -742,6 +764,50 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    #[test]
+    fn a_missing_creation_time_identifies_no_folder() {
+        use std::time::Duration;
+        let at = |time| identity(7, time);
+        assert_eq!(at(UNIX_EPOCH), None);
+        assert_eq!(at(UNIX_EPOCH - Duration::from_secs(1)), None);
+        assert_eq!(
+            at(UNIX_EPOCH + Duration::from_secs(1)),
+            Some("7-1000000000".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_history_is_refused_unless_work_tree_and_source_are_the_same_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, link, repos] =
+            ["first", "second", "link", "repos"].map(|name| dir.path().join(name));
+        for folder in [&first, &second] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("a.md"), "text\n").unwrap();
+        }
+        let choose = |folder: &Path| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(folder, &link).unwrap();
+            GitNet::for_folder(&repos, "work", &link).unwrap()
+        };
+        let of_first = choose(&first);
+        let of_second = choose(&second);
+        let mixed = GitNet {
+            work_tree: of_first.work_tree.clone(),
+            ..choose(&second)
+        };
+        for (net, folder) in [(&mixed, &first), (&of_first, &first)] {
+            let written = net.commit("write", &[folder.join("a.md").display().to_string()]);
+            assert!(matches!(written, Err(GitError::FolderChanged(_))));
+            assert!(matches!(net.undo(), Err(GitError::FolderChanged(_))));
+        }
+        assert!(!repos.exists());
+        of_second
+            .commit("write", &[second.join("a.md").display().to_string()])
+            .unwrap();
     }
 
     #[test]
