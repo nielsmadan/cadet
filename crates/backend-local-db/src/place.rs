@@ -52,13 +52,10 @@ impl Place {
         // A link that cannot be followed stays in the path, and is refused when it is opened.
         let (store, store_id) = opened
             .as_ref()
-            .and_then(|opened| opened.find(name).ok())
+            .and_then(|opened| opened.find(name, resolve).ok())
             .unwrap_or_else(|| (named.clone(), None));
-        // The name as the filesystem spells it, which may differ in case.
-        let spelled = resolve(&store);
-        let same = spelled.as_os_str().eq_ignore_ascii_case(&store);
         Self {
-            store: if same { spelled } else { store },
+            store,
             config: named.with_extension("toml"),
             folders: Some(Folders {
                 store: store_id,
@@ -190,10 +187,41 @@ mod tests {
             let opened = Folder::open(&home, None).unwrap();
             std::fs::rename(&home, root.join("aside")).unwrap();
             std::fs::rename(root.join("other"), &home).unwrap();
-            let (store, id) = opened.find("work.db".as_ref()).unwrap();
+            let (store, id) = opened.find("work.db".as_ref(), resolve).unwrap();
             assert_eq!(store, root.join("ONE/tasks.db"), "{target}");
             assert_eq!(id, FolderId::at(&root.join("ONE")), "{target}");
         }
+    }
+
+    #[test]
+    fn only_another_spelling_of_the_same_file_is_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let select = |name: &str, found: &str| {
+            let place = Place::select(&home, name.as_ref(), |_| home.join(found));
+            assert_eq!(place.config, home.join(name).with_extension("toml"));
+            place.store
+        };
+        std::fs::write(home.join("work.db"), "").unwrap();
+        let ignores_case = home.join("WORK.db").exists();
+        if ignores_case {
+            assert_eq!(select("WORK.db", "work.db"), home.join("work.db"));
+            assert_eq!(
+                Place::select(&home, "WORK.db".as_ref(), resolve).store,
+                home.join("work.db")
+            );
+        } else {
+            assert_eq!(select("WORK.db", "work.db"), home.join("WORK.db"));
+            std::fs::write(home.join("WORK.db"), "").unwrap();
+            assert_eq!(select("WORK.db", "work.db"), home.join("WORK.db"));
+            std::fs::hard_link(home.join("work.db"), home.join("Work.db")).unwrap();
+            assert_eq!(select("Work.db", "work.db"), home.join("Work.db"));
+            symlink("Linked.db", home.join("linked.db")).unwrap();
+            std::fs::write(home.join("Linked.db"), "").unwrap();
+            assert_eq!(select("Linked.db", "linked.db"), home.join("Linked.db"));
+        }
+        std::fs::write(home.join("other.db"), "").unwrap();
+        assert_eq!(select("other.db", "work.db"), home.join("other.db"));
     }
 
     #[test]

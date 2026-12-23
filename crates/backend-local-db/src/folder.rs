@@ -104,7 +104,11 @@ mod unix {
         // Where the file `name` leads, and the folder it is in unless that is missing. Each step
         // starts from the folder opened before it, and a link back to this folder's path leads
         // to this folder, so one that takes its path meanwhile is never used.
-        pub fn find(&self, name: &OsStr) -> io::Result<(PathBuf, Option<FolderId>)> {
+        pub fn find(
+            &self,
+            name: &OsStr,
+            resolve: impl Fn(&Path) -> PathBuf,
+        ) -> io::Result<(PathBuf, Option<FolderId>)> {
             let mut here = self.again()?;
             let mut steps = vec![name.to_os_string()];
             // As many links in a row as Linux follows.
@@ -125,7 +129,13 @@ mod unix {
                     );
                     continue;
                 } else if steps.is_empty() && step != ".." {
-                    return Ok((here.path.join(step), Some(here.id)));
+                    let named = here.path.join(&step);
+                    let spelled = resolve(&named);
+                    let spelled = spelled
+                        .file_name()
+                        .filter(|name| here.is_one_entry(&step, name));
+                    let store = spelled.map_or(named, |name| here.path.join(name));
+                    return Ok((store, Some(here.id)));
                 } else {
                     here = match here.enter(&step) {
                         Ok(next) => next,
@@ -144,6 +154,17 @@ mod unix {
                 }
             }
             Ok((here.path, None))
+        }
+
+        // Whether both names are spellings of one entry. A file with a single link has only one
+        // name, so two names that reach it can differ only in how the filesystem compares them.
+        fn is_one_entry(&self, one: &OsStr, other: &OsStr) -> bool {
+            let about = |name| {
+                let about =
+                    rustix::fs::statat(&self.handle, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+                (about.st_nlink == 1).then_some((about.st_dev, about.st_ino))
+            };
+            about(one).is_some_and(|found| about(other) == Some(found))
         }
 
         pub fn id(&self) -> Option<FolderId> {
@@ -228,9 +249,12 @@ impl Folder {
         None
     }
 
-    pub fn find(&self, name: &std::ffi::OsStr) -> io::Result<(PathBuf, Option<FolderId>)> {
-        let named = self.0.join(name);
-        Ok((named.canonicalize().unwrap_or(named), None))
+    pub fn find(
+        &self,
+        name: &std::ffi::OsStr,
+        resolve: impl Fn(&Path) -> PathBuf,
+    ) -> io::Result<(PathBuf, Option<FolderId>)> {
+        Ok((resolve(&self.0.join(name)), None))
     }
 
     pub fn check(&self) -> io::Result<()> {

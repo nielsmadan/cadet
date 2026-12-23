@@ -362,3 +362,45 @@ fn an_edited_config_applies_the_next_time_the_database_is_opened() {
     std::fs::rename(first.join("edited"), &config).unwrap();
     assert_eq!(add("after"), "ready");
 }
+
+#[test]
+fn a_database_whose_name_differs_only_in_case_is_opened_as_the_filesystem_sees_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let mut added = Vec::new();
+    for (name, prefix) in [("work", "ONE"), ("WORK", "TWO")] {
+        let config = home.join(name).with_extension("toml");
+        if !config.exists() {
+            std::fs::write(&config, CONFIG.replace("WORK", prefix)).unwrap();
+        }
+        let registry = registered(&home, "local-db", &home.join(name).with_extension("db"));
+        let mut project = registry.find("work").unwrap().clone();
+        let lock = registry.lock_tasks(&project, |_| {}).unwrap();
+        // The lookup finds the lower-case name, as if it had been asked for.
+        let other = home.join("work.db");
+        let name = format!("{name}.db");
+        let place = cadet_registry::Place::select(&home, name.as_ref(), |_| other.clone());
+        project.place = Some(place);
+        let app = registry.open_local_app(&project, &lock, MissingStore::Create);
+        added.push(app.unwrap().add(prefix).unwrap());
+    }
+    let tasks: Vec<_> = added
+        .iter()
+        .map(|task| (task.uid.as_str().to_owned(), task.key.to_string()))
+        .collect();
+    let read = |name: &str| -> Vec<_> {
+        registered(&home, "local-db", &home.join(name));
+        let stored = stored(&home).into_iter();
+        let mut found: Vec<_> = stored.map(|(uid, key, ..)| (uid, key)).collect();
+        found.sort_by(|a, b| a.1.cmp(&b.1));
+        found
+    };
+    let ignores_case = home.join("CONFIG.TOML").exists();
+    if ignores_case {
+        assert_eq!([read("work.db"), read("WORK.db")], [tasks.clone(), tasks]);
+    } else {
+        assert_eq!(read("work.db"), [tasks[0].clone()]);
+        assert_eq!(read("WORK.db"), [tasks[1].clone()]);
+        assert!(tasks[0].1.starts_with("ONE-") && tasks[1].1.starts_with("TWO-"));
+    }
+}
