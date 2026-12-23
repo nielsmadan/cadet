@@ -177,6 +177,15 @@ pub struct Project {
     pub dirs: Vec<PathBuf>,
 }
 
+// A link pointed at another store is another place, though the configured path stays the same.
+fn resolved(path: &Path) -> PathBuf {
+    let in_folder = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
+    path.canonicalize()
+        .ok()
+        .or_else(in_folder)
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 impl Project {
     /// Where this project's hand-editable config lives: inside the folder
     /// for `markdown` (`path` names the folder), in the sibling `.toml` next
@@ -205,8 +214,8 @@ impl Project {
             ),
             BackendKind::Markdown | BackendKind::LocalDb => self
                 .path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
+                .as_deref()
+                .map(|p| resolved(p).to_string_lossy().into_owned())
                 .unwrap_or_default(),
         };
         format!("{}:{place}", self.backend.as_str())
@@ -263,9 +272,10 @@ impl Registry {
     }
 
     pub fn load_from(root: PathBuf) -> std::io::Result<Self> {
-        match std::fs::read_to_string(Self::file(&root)) {
-            Ok(src) => Self::parse(root, &src),
-            Err(_) => Ok(Self::empty(root)),
+        // A link whose target is missing also reads as not found, but it is not an empty registry.
+        match Self::file(&root).symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::empty(root)),
+            _ => Self::load_existing(root),
         }
     }
 

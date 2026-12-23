@@ -75,8 +75,8 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 - Each request takes the project lock, reconciles as a local command does, and then acts. If the
   lock is not free within 10 seconds the answer is `503`.
 - A project that cannot be read completely (an unreadable file, a cloud placeholder, a sudden
-  mass disappearance, a missing folder or database) answers `503`. Other projects are
-  unaffected. On `503`, or when the server is down, `cadet ls` and `cadet show` print a warning
+  mass disappearance, a missing folder or database, or a database that a local command created in
+  place of a missing one) answers `503`. Other projects are unaffected. On `503`, or when the server is down, `cadet ls` and `cadet show` print a warning
   and the cached tasks, and writes fail.
 - Deletion, adoption and renumbering wait out the usual grace period
   ([reconcile.md](reconcile.md)).
@@ -283,9 +283,10 @@ With configured projects, any project route can answer `503`, `POST /v1/projects
 sent with a task `PUT`.
 
 A client may send `X-Cadet-Command: <ULID>` with a task `PUT` or `DELETE`, using one value for all
-requests of a command. Configured Markdown projects record it, so one `cadet undo` on the server's
-machine reverts the whole command. Any other value is ignored, and each request is then its own
-undo step.
+requests of one command. Configured Markdown projects record it, so one `cadet undo` on the
+server's machine reverts neighbouring writes with the same value together; another write in between
+splits them. Without the header, or with any other value, each request is its own undo step. The
+CLI sends a new value for each command. Library users opt in with `RemoteBackend::for_command`.
 
 Error responses use JSON `{"code": "<snake_case>", "message": "..."}` (`ErrorResponse` in
 `crates/remote-protocol/src/lib.rs`).

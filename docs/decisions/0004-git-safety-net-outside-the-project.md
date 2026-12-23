@@ -23,6 +23,6 @@ inside a repository or vault the user manages themselves.
 
 - Sync tools never replicate git internals, and Cadet never touches a repository the user owns.
 - `cadet undo` reverts the files Cadet's last operation changed, and no others. Uncommitted edits
-  to tracked files are committed first, so undo cannot destroy them; notes Cadet never wrote stay
+  to those files are committed first, so undo cannot destroy them; notes Cadet never wrote stay
   out of the history.
 - `cadet undo` is unavailable for local-db projects.

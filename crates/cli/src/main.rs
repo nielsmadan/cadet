@@ -314,6 +314,7 @@ pub(crate) fn open_app_with_remote(
                 Some(r) => r,
                 None => open_remote(reg, p)?,
             };
+            let remote = remote.for_command(TaskUid::generate());
             Ok(reg.open_app(p, lock, Box::new(remote), None)?)
         }
     }
@@ -1882,9 +1883,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Undo => {
             app.undo()?;
-            // `undo` rewrites the work tree wholesale via `git reset --hard`,
-            // not the kind of transient absence the reconcile grace period
-            // exists to protect against. Reconcile immediately, treating any
+            // `undo` removes the files its operation created, which is not the
+            // kind of transient absence the reconcile grace period exists to
+            // protect against. Reconcile immediately, treating any
             // uid observed absent for the first time as deleted at once
             // rather than pending — but ONLY a fresh absence: a task that
             // was already mid pending-deletion for an unrelated reason keeps

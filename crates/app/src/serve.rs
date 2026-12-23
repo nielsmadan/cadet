@@ -1,4 +1,3 @@
-use crate::git::for_command;
 use crate::reconcile::{App, AppError};
 use crate::write::{validate_blocked_entry, validate_due};
 use cadet_core::*;
@@ -291,7 +290,7 @@ impl App {
         command: Option<&TaskUid>,
     ) -> Result<Revision, AppError> {
         self.refresh_cache_or_warn();
-        self.commit_or_warn(&for_command(message, command), &self.location(&task.uid));
+        self.commit_for_command_or_warn(message, &self.location(&task.uid), command);
         Ok(self
             .backend
             .get(task.uid.clone())

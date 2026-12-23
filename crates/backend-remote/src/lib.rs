@@ -40,7 +40,7 @@ pub struct RemoteBackend {
     token: String,
     config_cache: Arc<RwLock<Option<CachedConfig>>>,
     checks_operations: Arc<AtomicBool>,
-    command: String,
+    command: Option<TaskUid>,
 }
 
 impl fmt::Debug for RemoteBackend {
@@ -91,8 +91,16 @@ impl RemoteBackend {
             token,
             config_cache: Arc::new(RwLock::new(None)),
             checks_operations: Arc::new(AtomicBool::new(false)),
-            command: TaskUid::generate().as_str().to_owned(),
+            command: None,
         })
+    }
+
+    // For one user command: the server undoes adjacent writes that share this id together.
+    pub fn for_command(self, id: TaskUid) -> Self {
+        Self {
+            command: Some(id),
+            ..self
+        }
     }
 
     pub fn project_exists(&self) -> Result<bool, BackendError> {
@@ -476,11 +484,14 @@ impl Backend for RemoteBackend {
             operation: Some(WriteOperationDto::from(options.operation)),
             normalize_due_spelling: options.normalize_due_spelling,
         };
-        let mut resp = self
+        let mut req = self
             .agent
             .put(&url)
-            .header("Authorization", self.bearer_header())
-            .header(COMMAND_HEADER, &self.command)
+            .header("Authorization", self.bearer_header());
+        if let Some(id) = &self.command {
+            req = req.header(COMMAND_HEADER, id.as_str());
+        }
+        let mut resp = req
             .send_json(&body)
             .map_err(|err| self.map_transport_error(err))?;
 
@@ -499,8 +510,10 @@ impl Backend for RemoteBackend {
         let mut req = self
             .agent
             .delete(&url)
-            .header("Authorization", self.bearer_header())
-            .header(COMMAND_HEADER, &self.command);
+            .header("Authorization", self.bearer_header());
+        if let Some(id) = &self.command {
+            req = req.header(COMMAND_HEADER, id.as_str());
+        }
         if let Some(rev) = expected {
             req = req.query("expected_revision", rev.as_str());
         }

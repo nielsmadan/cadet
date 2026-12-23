@@ -280,6 +280,64 @@ fn the_first_write_to_an_unrecorded_note_can_be_undone() {
 }
 
 #[test]
+fn undo_follows_the_folder_a_linked_project_path_points_at() {
+    let m = Machine::new();
+    let link = m.path("link");
+    let point_at = |name: &str| {
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(m.path(name), &link).unwrap();
+    };
+    m.move_to("new");
+    m.ok(&["add", "note"]);
+    m.move_back_to("old");
+    m.ok(&["project", "rm", "work"]);
+    point_at("old");
+    m.move_back_to("link");
+    m.ok(&["add", "note"]);
+    let added = m.note("old");
+    m.ok(&["set", "note", "body=old folder"]);
+    let (old, new) = (m.note("old"), m.note("new"));
+
+    point_at("new");
+    m.refused(&["undo"], "nothing to undo");
+    assert_eq!((m.note("old"), m.note("new")), (old, new.clone()));
+    assert_eq!(m.ok(&["ls"]).lines().count(), 1);
+
+    point_at("old");
+    m.ok(&["undo"]);
+    assert_eq!((m.note("old"), m.note("new")), (added, new));
+}
+
+#[test]
+fn an_edit_is_not_recorded_when_the_folder_link_moved_meanwhile() {
+    let m = Machine::new();
+    m.move_to("new");
+    m.ok(&["add", "note"]);
+    let new = m.note("new");
+    let link = m.path("link");
+    std::os::unix::fs::symlink(m.path("old"), &link).unwrap();
+    m.ok(&["project", "rm", "work"]);
+    m.move_back_to("link");
+    m.ok(&["add", "note"]);
+    let editor = m.editor(&format!(
+        "ln -sfn '{}' '{}'",
+        m.folder("new"),
+        m.folder("link")
+    ));
+    let out = m
+        .cadet()
+        .args(["edit", "note"])
+        .env("EDITOR", &editor)
+        .output()
+        .unwrap();
+    let log = String::from_utf8(out.stderr).unwrap();
+    assert!(m.note("old").contains("typed"), "{log}");
+    assert_eq!(m.note("new"), new);
+    m.refused(&["undo"], "nothing to undo");
+    assert_eq!(m.note("new"), new);
+}
+
+#[test]
 fn undo_works_from_a_folder_inside_the_project() {
     for args in [&["set", "1", "body=changed"][..], &["rm", "1"]] {
         let m = Machine::new();

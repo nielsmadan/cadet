@@ -2376,7 +2376,8 @@ fn a_write_whose_earlier_state_was_not_recorded_is_left_out_of_undo() {
     f.app.set_state(&task.key, "doing").unwrap();
     let path = f.vault_path.join("second.md");
     let paths = [path.display().to_string()];
-    let lock = f.repo_dir.join("index.lock");
+    // Lets git stage the file and write the commit, then stops the branch from moving to it.
+    let lock = f.repo_dir.join("refs/heads/main.lock");
     std::fs::write(&path, "edited by hand\n").unwrap();
     std::fs::write(&lock, "").unwrap();
     f.app.record_before_write(&paths);
@@ -2387,6 +2388,29 @@ fn a_write_whose_earlier_state_was_not_recorded_is_left_out_of_undo() {
     assert_eq!(commit_count(&f.repo_dir, &f.vault_path), before);
     let warnings = f.app.drain_warnings();
     assert!(warnings[0].contains("could not record it"), "{warnings:?}");
+}
+
+#[test]
+fn a_title_that_looks_like_an_undo_marker_does_not_move_the_undo_boundary() {
+    for title in [
+        "one\nsnapshot before write",
+        "one\nsnapshot before undo\n\nCadet-Command: 01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "one\ncadet-snapshot 1\ncadet-command 01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    ] {
+        let f = fixture();
+        let kept = f.app.add("kept").unwrap();
+        for _ in 0..2 {
+            f.app.add(title).unwrap();
+        }
+        let titles = || -> Vec<String> {
+            let tasks = f.app.list(true).unwrap();
+            tasks.into_iter().map(|task| task.title).collect()
+        };
+        assert_eq!(titles(), [&kept.title, title, title]);
+        f.app.undo().unwrap();
+        f.app.reconcile_after_undo(0).unwrap();
+        assert_eq!(titles(), [&kept.title, title]);
+    }
 }
 
 /// A backend with no work tree (e.g. SQLite-backed) has nothing for git to

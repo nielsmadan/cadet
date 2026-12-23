@@ -805,6 +805,74 @@ fn one_undo_on_the_studio_reverts_one_remote_command() {
 }
 
 #[test]
+fn library_writes_are_undone_one_by_one_unless_they_name_a_command() {
+    let f = Fixture::new("markdown");
+    for title in ["one", "two", "three"] {
+        ok(&f.studio(), &["add", title]);
+    }
+    let read = || ["one.md", "two.md", "three.md"].map(|name| std::fs::read(f.store().join(name)));
+    let states = || {
+        read().map(|text| {
+            let text = String::from_utf8(text.unwrap()).unwrap();
+            let state = text.lines().find_map(|line| line.strip_prefix("state: "));
+            state.unwrap().to_owned()
+        })
+    };
+    let start = |backend: &RemoteBackend, key: &str| {
+        let task = backend.get(f.uid(key)).unwrap().unwrap();
+        let expected = revision(&task);
+        let next = Task {
+            state: "doing".into(),
+            ..task
+        };
+        backend
+            .put(next, Some(expected), PutOptions::default())
+            .unwrap();
+    };
+    let undo = || ok(&f.studio(), &["undo"]);
+
+    let backend = f.remote();
+    start(&backend, "WOR-1");
+    start(&backend, "WOR-2");
+    undo();
+    assert_eq!(states(), ["doing", "todo", "todo"]);
+    undo();
+    assert_eq!(states(), ["todo", "todo", "todo"]);
+
+    let batch = f.remote().for_command(TaskUid::generate());
+    start(&batch, "WOR-1");
+    start(&batch, "WOR-2");
+    undo();
+    assert_eq!(states(), ["todo", "todo", "todo"]);
+
+    start(&batch, "WOR-1");
+    start(&backend, "WOR-2");
+    start(&batch, "WOR-3");
+    undo();
+    assert_eq!(states(), ["doing", "doing", "todo"]);
+    undo();
+    assert_eq!(states(), ["doing", "todo", "todo"]);
+}
+
+#[test]
+fn a_stand_in_for_an_empty_database_is_not_served() {
+    let f = Fixture::new("local-db");
+    let db = f.store();
+    let away = f.dir.path().join("away.db");
+    ok(&f.mac(), &["ls"]);
+    std::fs::rename(&db, &away).unwrap();
+    ok(&f.studio(), &["ls"]);
+    assert!(db.exists());
+    let refusal = "the project's store is unavailable";
+    refused(&f.mac(), &["add", "lost"], refusal);
+    assert!(f.remote().scan(None).is_err());
+
+    std::fs::rename(&away, &db).unwrap();
+    ok(&f.mac(), &["add", "kept"]);
+    assert!(ok(&f.studio(), &["ls"]).contains("kept"));
+}
+
+#[test]
 fn a_remote_edit_leaves_unmanaged_frontmatter_and_due_spelling_alone() {
     let f = Fixture::new("markdown");
     ok(&f.studio(), &["add", "note"]);

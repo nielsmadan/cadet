@@ -1,4 +1,3 @@
-use crate::git::for_command;
 use crate::reconcile::{App, AppError};
 use cadet_core::*;
 use cadet_store_sqlite::{SnapshotCommit, TaskSummary};
@@ -180,6 +179,15 @@ impl App {
     /// `paths` names exactly the files cadet wrote. A backend with no
     /// filesystem reports none, and then there is nothing to commit.
     pub(crate) fn commit_or_warn(&self, message: &str, paths: &[String]) {
+        self.commit_for_command_or_warn(message, paths, None);
+    }
+
+    pub(crate) fn commit_for_command_or_warn(
+        &self,
+        message: &str,
+        paths: &[String],
+        command: Option<&TaskUid>,
+    ) {
         // No work tree, no safety net. Not a warning: a backend that stores
         // tasks in a database has nothing for git to hold, and saying so on
         // every write would be noise about a permanent property.
@@ -192,7 +200,9 @@ impl App {
             .take();
         let committed = match unrecorded {
             Some(e) => Err(e),
-            None => git.commit(message, paths).map_err(|e| e.to_string()),
+            None => git
+                .commit_for_command(message, paths, command)
+                .map_err(|e| e.to_string()),
         };
         if let Err(e) = committed {
             self.warn(format!(
@@ -734,7 +744,8 @@ impl App {
             [one] => format!("remove {}", one.key),
             many => format!("remove {} task(s)", many.len()),
         };
-        self.finish_batch(&for_command(&message, command), &paths);
+        self.refresh_cache_or_warn();
+        self.commit_for_command_or_warn(&message, &paths, command);
         Ok(())
     }
 

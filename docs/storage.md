@@ -172,12 +172,14 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
 - Changes to `config.toml` are made one at a time, on a freshly read copy.
 - Each project gets a repository at `<cadet home>/repos/<project id>.git`: an external Git
   directory whose work tree is the project folder, so the folder itself never contains `.git`.
-- The repository's `cadet-source` file names the folder it belongs to, and Cadet uses it only for
-  that folder. A project pointed at another folder gets its own repository under
+- The repository's `cadet-source` file names the folder it belongs to, with links resolved, and
+  Cadet uses it only for that folder. It checks again before each commit and undo, and refuses if
+  the project path now leads elsewhere. A project pointed at another folder gets its own repository under
   `<cadet home>/repos/by-source/`, and returning to the first folder picks up its history again.
 - A repository with commits but no `cadet-source` was made by an earlier version. Cadet cannot
   tell which folder its commits came from, so it leaves the repository as it is and starts a new
-  one. `cadet undo` says where the earlier history is kept.
+  one. This happens once per project: `cadet undo` cannot go back past that upgrade, and says
+  where the earlier history is kept.
 - The repository's `info/exclude` is seeded with `.obsidian/`, `.trash/`, `.DS_Store`, `*.swp`
   and `*~` when it is created. Its `info/attributes` turns off line-ending and other conversions.
 - After a command writes, Cadet commits exactly the files it wrote (author `cadet`), never
@@ -187,11 +189,18 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   write`, unless the repository already holds that content. So the first change to a note Cadet
   has never recorded can be undone. If that snapshot fails, the write is left out of the history,
   with a warning.
+- Each commit is staged separately from the repository's own index, so a commit that fails leaves
+  nothing behind for the next one, and anything staged there by hand stays as it was. Snapshots
+  and command IDs are marked in commit headers, never in the message, which can hold task titles.
 - `cadet undo` restores the files changed by the last commit that is not a snapshot, byte for byte,
-  and moves the history back to just before it. A command sent to `cadet-server` writes one commit
-  per task; undo reverts them together unless another write came in between. Other files stay as they are. Uncommitted edits
-  to tracked files are committed first and stay reachable in the reflog. It stops if it would
-  overwrite a file Cadet does not track.
+  and moves the history back to just before it. Other files stay as they are. Uncommitted edits
+  to the files it restores are committed first and stay reachable in the reflog.
+- A command sent to `cadet-server` writes one commit per task. Undo reverts neighbouring commits of
+  one command together. A write by anyone else in between splits the command into separate undo
+  steps.
+- Before changing anything, undo checks every file it will touch and the folders above them. It
+  refuses if a file Cadet does not track, a folder or a link is in the way, or if a folder cannot
+  be written to. If a write fails later, it puts the files back.
 - A failed commit (no `git`, a broken repository) is a warning; the task write still stands.
 - The safety net is a recovery aid, not the canonical task store, and never justifies rewriting
   unrelated files.

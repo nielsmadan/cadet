@@ -28,12 +28,9 @@ impl Registry {
         })?;
         match project.backend {
             BackendKind::Markdown => {
-                let git = GitNet::for_source(
-                    &self.root.join("repos"),
-                    &project.id,
-                    path.to_path_buf(),
-                    project.location(),
-                );
+                let git = GitNet::for_folder(&self.root.join("repos"), &project.id, path).map_err(
+                    |e| BackendError::Io(format!("cannot open {}: {e}", path.display())),
+                )?;
                 let backend = MarkdownBackend::new(path.to_path_buf());
                 self.open_app(project, lock, Box::new(backend), Some(git))
             }
@@ -43,18 +40,13 @@ impl Registry {
                     MissingStore::Create => LocalDbBackend::open(path)?,
                     MissingStore::Refuse => LocalDbBackend::open_existing(path)?,
                 };
-                let stands_in = backend.store_id()?.is_none();
-                let app = self.open_app(project, lock, Box::new(backend), None)?;
-                if missing == MissingStore::Refuse
-                    && stands_in
-                    && !app.reconciled_tasks()?.is_empty()
-                {
+                if missing == MissingStore::Refuse && backend.store_id()?.is_none() {
                     return Err(BackendError::Unavailable(
                         "the project's database is missing and an empty one is in its place".into(),
                     )
                     .into());
                 }
-                Ok(app)
+                self.open_app(project, lock, Box::new(backend), None)
             }
             BackendKind::Remote => Err(BackendError::Unsupported {
                 capability: format!("opening remote project `{}` as a local store", project.id),
