@@ -180,10 +180,10 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   one. `cadet undo` says where the earlier history is kept.
 - The repository's `info/exclude` is seeded with `.obsidian/`, `.trash/`, `.DS_Store`, `*.swp`
   and `*~` when it is created. Its `info/attributes` turns off line-ending and other conversions.
-- After every write Cadet commits exactly the files it wrote (author `cadet`), never
+- After a command writes, Cadet commits exactly the files it wrote (author `cadet`), never
   `add --all`, so the user's other notes never enter the history. `cadet edit` commits the file
   after the editor exits.
-- Before it changes or deletes a file, Cadet commits the file as it is, as `snapshot before
+- Before a command changes or deletes a task, Cadet commits the file as it is, as `snapshot before
   write`, unless the repository already holds that content. So the first change to a note Cadet
   has never recorded can be undone. If that snapshot fails, the write is left out of the history,
   with a warning.
