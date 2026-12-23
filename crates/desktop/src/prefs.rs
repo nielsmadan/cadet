@@ -4,6 +4,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+pub const DEFAULT_SIDEBAR_WIDTH: u16 = 224;
+pub const MIN_SIDEBAR_WIDTH: u16 = 160;
+pub const MAX_SIDEBAR_WIDTH: u16 = 440;
+
+pub fn clamp_sidebar_width(width: f32) -> u16 {
+    if !width.is_finite() {
+        return DEFAULT_SIDEBAR_WIDTH;
+    }
+    width
+        .round()
+        .clamp(f32::from(MIN_SIDEBAR_WIDTH), f32::from(MAX_SIDEBAR_WIDTH)) as u16
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeMode {
     #[default]
@@ -43,6 +56,7 @@ impl ThemeMode {
 pub struct DesktopPrefs {
     pub theme_mode: ThemeMode,
     pub sidebar_collapsed: bool,
+    pub sidebar_width: u16,
     pub last_nav: Option<String>,
     pub hints_enabled: bool,
     pub save_blocked: bool,
@@ -53,6 +67,7 @@ impl Default for DesktopPrefs {
         Self {
             theme_mode: ThemeMode::System,
             sidebar_collapsed: false,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             last_nav: None,
             hints_enabled: true,
             save_blocked: false,
@@ -125,6 +140,9 @@ impl DesktopPrefs {
 
         doc["theme_mode"] = toml_edit::value(self.theme_mode.as_str());
         doc["sidebar_collapsed"] = toml_edit::value(self.sidebar_collapsed);
+        doc["sidebar_width"] = toml_edit::value(i64::from(clamp_sidebar_width(f32::from(
+            self.sidebar_width,
+        ))));
         match &self.last_nav {
             Some(nav) => doc["last_nav"] = toml_edit::value(nav.as_str()),
             None => {
@@ -180,6 +198,20 @@ fn parse_document(doc: &toml_edit::DocumentMut, path: &Path) -> Result<DesktopPr
         })?;
     }
 
+    if let Some(item) = doc.get("sidebar_width") {
+        let raw = item
+            .as_integer()
+            .map(|v| v as f32)
+            .or_else(|| item.as_float().map(|v| v as f32))
+            .ok_or_else(|| {
+                format!(
+                    "invalid `sidebar_width` in {}: expected number",
+                    path.display()
+                )
+            })?;
+        prefs.sidebar_width = clamp_sidebar_width(raw);
+    }
+
     if let Some(item) = doc.get("last_nav") {
         let nav = item
             .as_str()
@@ -230,6 +262,7 @@ mod tests {
 
         prefs.theme_mode = ThemeMode::Light;
         prefs.sidebar_collapsed = true;
+        prefs.sidebar_width = 310;
         prefs.last_nav = Some("project:work".to_string());
         prefs.hints_enabled = false;
         prefs.save_to(dir.path()).unwrap();
@@ -296,5 +329,26 @@ mod tests {
         let (reloaded, err) = DesktopPrefs::load_from(dir.path());
         assert_eq!(err, None);
         assert_eq!(reloaded.last_nav, None);
+    }
+
+    #[test]
+    fn sidebar_width_clamps_on_load_and_rejects_non_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = DesktopPrefs::path(dir.path());
+
+        std::fs::write(&path, "sidebar_width = 999\n").unwrap();
+        let (prefs, err) = DesktopPrefs::load_from(dir.path());
+        assert_eq!(err, None);
+        assert_eq!(prefs.sidebar_width, MAX_SIDEBAR_WIDTH);
+
+        std::fs::write(&path, "sidebar_width = 40\n").unwrap();
+        let (prefs, err) = DesktopPrefs::load_from(dir.path());
+        assert_eq!(err, None);
+        assert_eq!(prefs.sidebar_width, MIN_SIDEBAR_WIDTH);
+
+        std::fs::write(&path, "sidebar_width = \"wide\"\n").unwrap();
+        let (prefs, err) = DesktopPrefs::load_from(dir.path());
+        assert!(prefs.save_blocked);
+        assert!(err.unwrap().contains("sidebar_width"));
     }
 }

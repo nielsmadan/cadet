@@ -9,18 +9,21 @@ use cadet_app::{GRACE_MS, TaskChanges};
 use cadet_core::{FieldValue, Priority};
 use cadet_registry::BackendKind;
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, CursorStyle, Entity,
+    FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Render, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TitlebarOptions, WeakEntity,
-    Window, WindowBounds, WindowOptions, div, point, prelude::FluentBuilder as _, px, size,
+    Window, WindowBounds, WindowOptions, div, prelude::FluentBuilder as _, px, size,
 };
-use gpui_component::Root;
-use gpui_component::h_flex;
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::{Root, TitleBar, h_flex, v_flex};
 use gpui_shortcutkit::{ActiveContextGuard, ShortcutHintOverlay, ShortcutHost};
 
 use crate::DesktopConfig;
-use crate::prefs::{DesktopPrefs, ThemeMode};
+use crate::prefs::{
+    DEFAULT_SIDEBAR_WIDTH, DesktopPrefs, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, ThemeMode,
+    clamp_sidebar_width,
+};
 use crate::service::{
     CadetWorker, CreateDraft, ServiceError, TaskRef, WorkerCommand, WorkerEnqueue, WorkerEvent,
     now_ms, project_display_name, today_local,
@@ -39,7 +42,7 @@ use crate::views::detail::{
     CustomFieldEditor, DetailEditorState, DetailViewProps, ExternalConflict, PendingDetailSave,
     detail_prerequisite_candidates, open_enum_picker, open_prerequisite_picker, render_detail_view,
 };
-use crate::views::glyphs::svg_icon;
+use crate::views::glyphs::{kbd_hint, svg_icon};
 use crate::views::list::{ListViewProps, render_list_view, selected_child_index};
 use crate::views::sidebar::render_sidebar;
 use crate::views::triage::{
@@ -329,10 +332,9 @@ impl MainWindowController {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
                 title: Some("Cadet".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(12.0), px(12.0))),
+                ..TitleBar::title_bar_options()
             }),
-            ..Default::default()
+            ..TitleBar::window_options()
         };
 
         let config = self.config.clone();
@@ -465,6 +467,7 @@ pub struct CadetWindow {
     toast_task: Option<Task<()>>,
     active_requests: usize,
     was_active: bool,
+    sidebar_drag: Option<(f32, f32)>,
     today_override: Option<jiff::civil::Date>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -661,6 +664,7 @@ impl CadetWindow {
             toast_task: None,
             active_requests: 0,
             was_active,
+            sidebar_drag: None,
             today_override: None,
             _tasks: tasks,
             _subscriptions: vec![search_sub, appearance_sub, activation_sub],
@@ -671,6 +675,10 @@ impl CadetWindow {
 
     pub fn model(&self) -> &AppModel {
         &self.model
+    }
+
+    pub fn sidebar_width(&self) -> u16 {
+        self.prefs.sidebar_width
     }
 
     pub fn detail_editor(&self) -> Option<&DetailEditorState> {
@@ -1532,10 +1540,55 @@ impl CadetWindow {
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_drag = None;
         self.model.sidebar_collapsed = !self.model.sidebar_collapsed;
         self.prefs.sidebar_collapsed = self.model.sidebar_collapsed;
         self.save_prefs(cx);
         cx.notify();
+    }
+
+    fn start_sidebar_resize(&mut self, start_x: f32, cx: &mut Context<Self>) {
+        self.sidebar_drag = Some((start_x, f32::from(self.prefs.sidebar_width)));
+        cx.notify();
+    }
+
+    fn update_sidebar_resize(
+        &mut self,
+        current_x: f32,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((start_x, start_w)) = self.sidebar_drag else {
+            return;
+        };
+        let max_w = if viewport_width.is_finite() && viewport_width > 0.0 {
+            (viewport_width - 360.0)
+                .clamp(f32::from(MIN_SIDEBAR_WIDTH), f32::from(MAX_SIDEBAR_WIDTH))
+        } else {
+            f32::from(MAX_SIDEBAR_WIDTH)
+        };
+        let target = (start_w + (current_x - start_x)).min(max_w);
+        let next = clamp_sidebar_width(target);
+        if next != self.prefs.sidebar_width {
+            self.prefs.sidebar_width = next;
+            cx.notify();
+        }
+    }
+
+    fn finish_sidebar_resize(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_drag.take().is_some() {
+            self.save_prefs(cx);
+            cx.notify();
+        }
+    }
+
+    fn reset_sidebar_width(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_drag = None;
+        if self.prefs.sidebar_width != DEFAULT_SIDEBAR_WIDTH {
+            self.prefs.sidebar_width = DEFAULT_SIDEBAR_WIDTH;
+            self.save_prefs(cx);
+            cx.notify();
+        }
     }
 
     pub fn toggle_eligible_filter(&mut self, cx: &mut Context<Self>) {
@@ -3181,7 +3234,6 @@ impl CadetWindow {
             task_ref: &task_ref,
             editor: self.detail_editor.as_ref(),
             project_tasks,
-            sidebar_collapsed: self.model.sidebar_collapsed,
             today: self.today(),
             palette: &self.palette,
             weak,
@@ -3279,7 +3331,142 @@ impl Render for CadetWindow {
         };
 
         let toast = self.render_toast(cx);
-        let content = h_flex()
+        let weak_sidebar_toggle = weak.clone();
+        let weak_palette = weak.clone();
+        let sidebar_icon = if self.model.sidebar_collapsed {
+            "icons/panel-left-open.svg"
+        } else {
+            "icons/panel-left-close.svg"
+        };
+        let title_bar = TitleBar::new()
+            .bg(palette.sidebar)
+            .border_color(palette.border_subtle)
+            .child(
+                h_flex()
+                    .w_full()
+                    .h_full()
+                    .pr(px(12.))
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("titlebar-sidebar-toggle-btn")
+                                    .size(px(24.))
+                                    .rounded(px(5.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.surface_hover))
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak_sidebar_toggle.update(cx, |this, cx| {
+                                            this.toggle_sidebar(cx);
+                                        });
+                                    })
+                                    .child(svg_icon(sidebar_icon, 14., palette.text_secondary)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary)
+                                    .child("Cadet"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .id("titlebar-palette-btn")
+                            .h(px(22.))
+                            .px(px(6.))
+                            .gap(px(6.))
+                            .items_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_palette.update(cx, |this, cx| {
+                                    this.handle_app_action(
+                                        AppAction::CommandPalette,
+                                        Some(window),
+                                        cx,
+                                    );
+                                });
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_muted)
+                                    .child("Commands"),
+                            )
+                            .child(kbd_hint("⌘K", &palette)),
+                    ),
+            );
+
+        let is_resizing_sidebar = self.sidebar_drag.is_some();
+        let sidebar_width = f32::from(self.prefs.sidebar_width);
+        let resize_handle = div()
+            .id("sidebar-resize-handle")
+            .w(px(5.))
+            .ml(px(-3.))
+            .mr(px(-2.))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .justify_center()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        this.reset_sidebar_width(cx);
+                    } else {
+                        this.start_sidebar_resize(f32::from(event.position.x), cx);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .w(px(2.))
+                    .h_full()
+                    .bg(if is_resizing_sidebar {
+                        palette.accent
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| s.bg(palette.accent.alpha(0.7))),
+            );
+
+        let body = h_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .when(!self.model.sidebar_collapsed, |el| {
+                el.child(render_sidebar(
+                    &self.model,
+                    &palette,
+                    self.prefs.theme_mode,
+                    sidebar_width,
+                    weak,
+                ))
+                .child(resize_handle)
+            })
+            .child(div().flex_1().min_w_0().min_h_0().h_full().child(main_pane));
+
+        let content = v_flex()
             .id("cadet-window-root")
             .track_focus(&self.focus_handle)
             .relative()
@@ -3287,15 +3474,37 @@ impl Render for CadetWindow {
             .min_h_0()
             .bg(palette.canvas)
             .text_color(palette.text_primary)
-            .when(!self.model.sidebar_collapsed, |el| {
-                el.child(render_sidebar(
-                    &self.model,
-                    &palette,
-                    self.prefs.theme_mode,
-                    weak,
-                ))
+            .when(is_resizing_sidebar, |el| {
+                el.cursor(CursorStyle::ResizeLeftRight)
             })
-            .child(div().flex_1().min_w_0().min_h_0().h_full().child(main_pane))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if this.sidebar_drag.is_none() {
+                    return;
+                }
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.finish_sidebar_resize(cx);
+                    return;
+                }
+                this.update_sidebar_resize(
+                    f32::from(event.position.x),
+                    f32::from(window.viewport_size().width),
+                    cx,
+                );
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_sidebar_resize(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_sidebar_resize(cx);
+                }),
+            )
+            .child(title_bar)
+            .child(body)
             .when_some(toast, |el, toast_el| el.child(toast_el));
 
         ShortcutHost::new(
@@ -6602,5 +6811,52 @@ type = "list<string>"
                 assert!(w.focus_handle.is_focused(window));
             });
         });
+    }
+
+    #[gpui::test]
+    fn sidebar_resize_drags_clamps_persists_and_restores_across_restarts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let (view, _handle, mut vcx) = open_test_window(home.clone(), cx);
+
+        view.read_with(&vcx, |w, _| {
+            assert_eq!(w.sidebar_width(), DEFAULT_SIDEBAR_WIDTH);
+        });
+
+        vcx.update(|_window, cx| {
+            view.update(cx, |w, cx| {
+                w.start_sidebar_resize(224.0, cx);
+                w.update_sidebar_resize(314.0, 1220.0, cx);
+                assert_eq!(w.sidebar_width(), 314);
+                w.update_sidebar_resize(900.0, 1220.0, cx);
+                assert_eq!(w.sidebar_width(), MAX_SIDEBAR_WIDTH);
+                w.update_sidebar_resize(300.0, 1220.0, cx);
+                assert_eq!(w.sidebar_width(), 300);
+                w.finish_sidebar_resize(cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |_| {
+            let (prefs, err) = DesktopPrefs::load_from(&home);
+            err.is_none() && prefs.sidebar_width == 300
+        });
+
+        let (view2, _handle2, mut vcx2) = open_test_window(home.clone(), cx);
+        view2.read_with(&vcx2, |w, _| {
+            assert_eq!(w.sidebar_width(), 300);
+        });
+
+        vcx2.update(|_window, cx| {
+            view2.update(cx, |w, cx| {
+                w.reset_sidebar_width(cx);
+            });
+        });
+        wait_until(&mut vcx2, Duration::from_secs(5), |_| {
+            let (prefs, err) = DesktopPrefs::load_from(&home);
+            err.is_none() && prefs.sidebar_width == DEFAULT_SIDEBAR_WIDTH
+        });
+        drop(dir);
     }
 }

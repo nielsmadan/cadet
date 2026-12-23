@@ -15,6 +15,7 @@ pub fn render_sidebar(
     model: &AppModel,
     palette: &CadetPalette,
     theme_mode: ThemeMode,
+    width: f32,
     weak: WeakEntity<CadetWindow>,
 ) -> AnyElement {
     let smart_items = [
@@ -198,57 +199,18 @@ pub fn render_sidebar(
         ThemeMode::Light => ("icons/sun.svg", "Theme: Light"),
     };
 
-    let weak_collapse = weak.clone();
     let weak_legend = weak.clone();
     let weak_prefs = weak.clone();
     let weak_theme = weak;
 
     v_flex()
         .id("cadet-sidebar")
-        .w(px(224.))
+        .w(px(width))
         .flex_shrink_0()
         .h_full()
         .bg(palette.sidebar)
         .border_r_1()
         .border_color(palette.border_subtle)
-        .child(
-            h_flex()
-                .h(px(38.))
-                .w_full()
-                .flex_shrink_0()
-                .pl(px(if cfg!(target_os = "macos") { 74. } else { 12. }))
-                .pr(px(8.))
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child("Cadet"),
-                )
-                .child(
-                    div()
-                        .id("sidebar-collapse-btn")
-                        .size(px(24.))
-                        .rounded(px(5.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(palette.surface_hover))
-                        .on_click(move |_, _, cx| {
-                            let _ = weak_collapse.update(cx, |this, cx| {
-                                this.toggle_sidebar(cx);
-                            });
-                        })
-                        .child(svg_icon(
-                            "icons/panel-left-close.svg",
-                            14.,
-                            palette.text_muted,
-                        )),
-                ),
-        )
         .child(
             v_flex()
                 .flex_shrink_0()

@@ -1376,7 +1376,6 @@ pub struct DetailViewProps<'a> {
     pub task_ref: &'a TaskRef,
     pub editor: Option<&'a DetailEditorState>,
     pub project_tasks: &'a [TaskRow],
-    pub sidebar_collapsed: bool,
     pub today: jiff::civil::Date,
     pub palette: &'a CadetPalette,
     pub weak: WeakEntity<CadetWindow>,
@@ -1388,7 +1387,6 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         task_ref,
         editor,
         project_tasks,
-        sidebar_collapsed,
         today,
         palette,
         weak,
@@ -1396,7 +1394,7 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
     } = props;
 
     let Some(editor) = editor else {
-        return render_loading_detail(task_ref, sidebar_collapsed, palette, weak);
+        return render_loading_detail(task_ref, palette, weak);
     };
 
     let detail = &editor.detail;
@@ -1412,7 +1410,6 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         detail.project.backend,
         can_undo,
         has_markdown_file,
-        sidebar_collapsed,
         palette,
         &weak,
     );
@@ -1445,15 +1442,9 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
 
 fn render_loading_detail(
     task_ref: &TaskRef,
-    sidebar_collapsed: bool,
     palette: &CadetPalette,
     weak: WeakEntity<CadetWindow>,
 ) -> AnyElement {
-    let mac_inset = if sidebar_collapsed && cfg!(target_os = "macos") {
-        74.
-    } else {
-        16.
-    };
     v_flex()
         .flex_1()
         .min_w_0()
@@ -1465,8 +1456,7 @@ fn render_loading_detail(
                 .h(px(44.))
                 .w_full()
                 .flex_shrink_0()
-                .pl(px(mac_inset))
-                .pr(px(16.))
+                .px(px(16.))
                 .border_b_1()
                 .border_color(palette.border_subtle)
                 .gap(px(10.))
@@ -1538,15 +1528,9 @@ fn render_breadcrumb(
     backend: BackendKind,
     can_undo: bool,
     has_markdown_file: bool,
-    sidebar_collapsed: bool,
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
 ) -> AnyElement {
-    let mac_inset = if sidebar_collapsed && cfg!(target_os = "macos") {
-        74.
-    } else {
-        16.
-    };
     let key_str = task_ref.key.to_string();
     let key_for_copy = key_str.clone();
     let weak_copy = weak.clone();
@@ -1563,8 +1547,7 @@ fn render_breadcrumb(
         .h(px(44.))
         .w_full()
         .flex_shrink_0()
-        .pl(px(mac_inset))
-        .pr(px(16.))
+        .px(px(16.))
         .border_b_1()
         .border_color(palette.border_subtle)
         .items_center()

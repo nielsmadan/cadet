@@ -135,7 +135,8 @@ Cadet warns on stderr if an existing `credentials.toml` exposes group or other p
 
 - **`desktop.toml`** (`crates/desktop/src/prefs.rs`): edited with `toml_edit` so unknown keys
   survive saves, and written via temp file and rename. Keys: `theme_mode` (`"system"`,
-  `"dark"`, or `"light"`), `sidebar_collapsed` (bool), `last_nav` (`"smart:<view>"` or
+  `"dark"`, or `"light"`), `sidebar_collapsed` (bool), `sidebar_width` (integer pixels,
+  clamped to `160..=440`), `last_nav` (`"smart:<view>"` or
   `"project:<id>"`), and `hints_enabled` (bool). If `desktop.toml` fails to parse, the app
   falls back to defaults, surfaces a banner, and blocks saving so a malformed file is never
   overwritten.

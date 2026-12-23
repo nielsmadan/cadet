@@ -177,13 +177,6 @@ fn render_header(
         }
     };
 
-    let mac_inset = if model.sidebar_collapsed && cfg!(target_os = "macos") {
-        74.
-    } else {
-        16.
-    };
-
-    let weak_expand = weak.clone();
     let weak_new = weak.clone();
     let weak_refresh = weak.clone();
     let weak_undo = weak.clone();
@@ -192,8 +185,7 @@ fn render_header(
         .h(px(44.))
         .w_full()
         .flex_shrink_0()
-        .pl(px(mac_inset))
-        .pr(px(16.))
+        .px(px(16.))
         .border_b_1()
         .border_color(palette.border_subtle)
         .items_center()
@@ -204,29 +196,6 @@ fn render_header(
                 .min_w_0()
                 .gap(px(8.))
                 .items_center()
-                .when(model.sidebar_collapsed, |el| {
-                    el.child(
-                        div()
-                            .id("list-expand-sidebar-btn")
-                            .size(px(24.))
-                            .rounded(px(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, _, cx| {
-                                let _ = weak_expand.update(cx, |this, cx| {
-                                    this.toggle_sidebar(cx);
-                                });
-                            })
-                            .child(svg_icon(
-                                "icons/panel-left-open.svg",
-                                14.,
-                                palette.text_secondary,
-                            )),
-                    )
-                })
                 .child(title_icon)
                 .child(
                     div()
