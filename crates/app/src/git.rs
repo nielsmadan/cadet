@@ -161,9 +161,19 @@ impl GitNet {
         }
     }
 
-    // The history belongs to the folder a link points at, not to the link.
-    pub fn for_folder(repos: &Path, project: &str, folder: &Path) -> std::io::Result<Self> {
+    // The history belongs to `folder`, which is where the `configured` path led, links resolved.
+    pub fn for_folder(
+        repos: &Path,
+        project: &str,
+        configured: &Path,
+        folder: &Path,
+    ) -> std::io::Result<Self> {
         let work_tree = folder.canonicalize()?;
+        if work_tree != folder {
+            return Err(std::io::Error::other(
+                "a link has taken the place of the project folder",
+            ));
+        }
         let source = source_of(&work_tree);
         let primary = repos.join(format!("{project}.git"));
         let ours = match std::fs::read_to_string(primary.join(SOURCE_FILE)) {
@@ -185,7 +195,7 @@ impl GitNet {
             repo_dir: absolute(repo_dir),
             work_tree,
             binding: Some(Binding {
-                configured: folder.to_path_buf(),
+                configured: configured.to_path_buf(),
                 source,
             }),
             unrelated_history,
@@ -310,10 +320,17 @@ impl GitNet {
         let leads_here = configured
             .canonicalize()
             .is_ok_and(|resolved| resolved == self.work_tree);
-        if !leads_here || source_of(&self.work_tree) != *source {
+        if !leads_here || self.is_replaced() {
             return Err(GitError::FolderChanged(configured.clone()));
         }
         Ok(())
+    }
+
+    // Whether another folder has taken the work tree's place since the history was chosen.
+    pub(crate) fn is_replaced(&self) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(|binding| source_of(&self.work_tree) != binding.source)
     }
 
     pub fn ensure_init(&self) -> Result<(), GitError> {
@@ -791,7 +808,7 @@ mod tests {
         let choose = |folder: &Path| {
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(folder, &link).unwrap();
-            GitNet::for_folder(&repos, "work", &link).unwrap()
+            GitNet::for_folder(&repos, "work", &link, &link.canonicalize().unwrap()).unwrap()
         };
         let of_first = choose(&first);
         let of_second = choose(&second);

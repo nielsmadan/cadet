@@ -178,8 +178,12 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   and the earlier one is kept. On a filesystem that reports no creation time, or reports it as
   1 January 1970 as macOS does when it is missing, changes are saved but not recorded, with a
   warning, and undo is refused. Any existing repository is left as it is.
-- The project path is resolved once, and both the work tree and the history come from that one
-  folder. Cadet checks that the path still leads to it before each commit and undo, again just
+- A command resolves the project path once, when it reads the registry. The configuration, the task
+  files, the index, the work tree and the history all come from that one folder, even if a link in
+  the path moves while the command runs. The next command follows the link to its new folder.
+- If the folder itself is moved or replaced while undo runs, Cadet warns and clears the project's
+  cached tasks, so that the next command reads them again.
+- Cadet checks that the path still leads to that folder before each commit and undo, again just
   before it adds the commit to the history, and again before undo changes the first file. It
   refuses if the path now leads elsewhere. A project pointed at another folder gets its own
   repository under `<cadet home>/repos/by-source/`, and returning to the first folder picks up its

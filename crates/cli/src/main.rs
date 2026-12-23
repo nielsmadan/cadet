@@ -1883,6 +1883,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Undo => {
             app.undo()?;
+            println!("reverted");
             // `undo` removes the files its operation created, which is not the
             // kind of transient absence the reconcile grace period exists to
             // protect against. Reconcile immediately, treating any
@@ -1893,7 +1894,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             // unrelated task's tracking wholesale, dropping it from `list()`
             // without ever formally deleting it.
             app.reconcile_after_undo(now)?;
-            println!("reverted");
             print_warnings(&app);
         }
     }

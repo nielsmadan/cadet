@@ -321,7 +321,18 @@ impl App {
     /// this pass — mid grace period for a reason unrelated to the undo —
     /// is left exactly as it was; see `ScanClock::immediate_deletion`.
     pub fn reconcile_after_undo(&self, now_ms: i64) -> Result<ReconcileReport, AppError> {
-        self.reconcile_with(now_ms, false, true)
+        let replaced = || self.git.as_ref().is_some_and(crate::GitNet::is_replaced);
+        let report = if replaced() {
+            ReconcileReport::default()
+        } else {
+            self.reconcile_with(now_ms, false, true)?
+        };
+        if replaced() {
+            // What was cached may describe either folder; the next command reads it all again.
+            self.clear_index()?;
+            self.warn("the project folder was moved or replaced while undo ran".into());
+        }
+        Ok(report)
     }
 
     pub(crate) fn reconcile_with(

@@ -166,6 +166,9 @@ impl BackendKind {
 pub struct Project {
     pub id: String,
     pub path: Option<PathBuf>,
+    // Where `path` led when the registry was read. One command uses this place throughout, even
+    // if a link in `path` moves meanwhile.
+    pub place: Option<PathBuf>,
     pub backend: BackendKind,
     pub url: Option<String>,
     pub remote_project: Option<String>,
@@ -178,7 +181,7 @@ pub struct Project {
 }
 
 // A link pointed at another store is another place, though the configured path stays the same.
-fn resolved(path: &Path) -> PathBuf {
+pub(crate) fn resolved(path: &Path) -> PathBuf {
     let in_folder = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
     path.canonicalize()
         .ok()
@@ -195,10 +198,20 @@ impl Project {
     /// the two halves of this rule can't drift apart.
     pub fn config_path(&self) -> Option<PathBuf> {
         match self.backend {
-            BackendKind::Markdown => self.path.as_ref().map(|p| p.join("project.toml")),
+            BackendKind::Markdown => self
+                .place
+                .as_ref()
+                .or(self.path.as_ref())
+                .map(|p| p.join("project.toml")),
             BackendKind::LocalDb => self.path.as_ref().map(|p| p.with_extension("toml")),
             BackendKind::Remote => None,
         }
+    }
+
+    pub(crate) fn place(&self) -> Option<PathBuf> {
+        self.place
+            .clone()
+            .or_else(|| self.path.as_deref().map(resolved))
     }
 
     pub fn remote_id(&self) -> &str {
@@ -213,9 +226,8 @@ impl Project {
                 self.remote_id()
             ),
             BackendKind::Markdown | BackendKind::LocalDb => self
-                .path
-                .as_deref()
-                .map(|p| resolved(p).to_string_lossy().into_owned())
+                .place()
+                .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         };
         format!("{}:{place}", self.backend.as_str())
@@ -432,6 +444,7 @@ impl Registry {
                         reg.projects.push(Project {
                             id: id.to_string(),
                             path: None,
+                            place: None,
                             backend,
                             url: Some(url),
                             remote_project,
@@ -444,6 +457,7 @@ impl Registry {
                             reg.projects.push(Project {
                                 id: id.to_string(),
                                 path: Some(PathBuf::from(p)),
+                                place: Some(resolved(Path::new(p))),
                                 backend,
                                 url: None,
                                 remote_project: None,
@@ -756,6 +770,7 @@ mod tests {
         Project {
             id: id.into(),
             path: Some(path.into()),
+            place: None,
             backend,
             url: None,
             remote_project: None,
@@ -1046,6 +1061,7 @@ mod tests {
         reg.upsert_project(Project {
             id: "work".into(),
             path: None,
+            place: None,
             backend: BackendKind::Remote,
             url: Some("https://cadet.example.com".into()),
             remote_project: Some("team-work".into()),

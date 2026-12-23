@@ -475,6 +475,155 @@ fn a_link_moved_while_git_runs_stops_the_undo_and_the_recording() {
     assert_eq!(histories(), recorded);
 }
 
+const THEIRS: [&str; 4] = ["theirs 1", "theirs 2", "theirs 3", "theirs 4"];
+
+// A project reached through a link, and another folder the link may point at. That folder has
+// more notes, so some of its keys are free here and its notes would show up in a mixed list.
+fn linked() -> Machine {
+    let m = Machine::new();
+    m.move_to("new");
+    for title in THEIRS {
+        m.ok(&["add", title]);
+    }
+    point_at(&m, "old");
+    m.ok(&["project", "rm", "work"]);
+    m.move_back_to("link");
+    m.ok(&["add", "first"]);
+    m.ok(&["add", "second"]);
+    m
+}
+
+fn point_at(m: &Machine, name: &str) {
+    let _ = std::fs::remove_file(m.path("link"));
+    std::os::unix::fs::symlink(m.path(name), m.path("link")).unwrap();
+}
+
+fn listed(m: &Machine) -> Vec<(String, String)> {
+    let listed: serde_json::Value =
+        serde_json::from_str(&m.ok(&["ls", "--all", "--json"])).unwrap();
+    let text = |task: &serde_json::Value, name: &str| task[name].as_str().unwrap().to_owned();
+    let mut tasks: Vec<_> = listed["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| (text(task, "title"), text(task, "uid")))
+        .collect();
+    tasks.sort();
+    tasks
+}
+
+fn histories(m: &Machine) -> Vec<String> {
+    let mut repos: Vec<_> = std::fs::read_dir(m.path("home/repos/by-source"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .chain([m.path("home/repos/work.git")])
+        .collect();
+    repos.sort();
+    repos.iter().map(|repo| m.history(repo)).collect()
+}
+
+#[test]
+fn an_undo_whose_link_moves_late_still_lists_the_folder_it_changed() {
+    for args in [
+        &["set", "first", "title=changed"][..],
+        &["add", "third"],
+        &["rm", "first"],
+    ] {
+        for returns_at_once in [true, false] {
+            let m = linked();
+            let (notes, tasks) = (files(&m.path("old")), listed(&m));
+            let recorded = histories(&m);
+            let theirs = files(&m.path("new"));
+            m.ok(args);
+            assert_ne!(listed(&m), tasks, "{args:?}");
+
+            let link = format!("ln -sfn '{}' '{}'", m.folder("new"), m.folder("link"));
+            let undo = with_git(&m, &["undo"], "*checkout-index*--force*", &link);
+            let log = String::from_utf8(undo.stderr).unwrap();
+            assert!(undo.status.success(), "{args:?}: {log}");
+            assert_eq!(undo.stdout, b"reverted\n");
+            assert_eq!(files(&m.path("old")), notes, "{args:?}");
+            assert_eq!(files(&m.path("new")), theirs, "{args:?}");
+            assert_eq!(histories(&m), recorded, "{args:?}");
+
+            if !returns_at_once {
+                let titles: Vec<_> = listed(&m).into_iter().map(|(title, _)| title).collect();
+                assert_eq!(titles, THEIRS, "{args:?}");
+            }
+            point_at(&m, "old");
+            assert_eq!(listed(&m), tasks, "{args:?}");
+            assert_eq!(files(&m.path("old")), notes, "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn an_undo_whose_folder_is_replaced_late_caches_neither_folder() {
+    let m = linked();
+    let (notes, tasks) = (files(&m.path("old")), listed(&m));
+    let theirs = files(&m.path("new"));
+    m.ok(&["add", "third"]);
+    let swap = |from: &str, to: &str| format!("mv '{}' '{}'", m.folder(from), m.folder(to));
+    let undo = with_git(
+        &m,
+        &["undo"],
+        "*update-ref*undo*",
+        &format!("{}; {}", swap("old", "aside"), swap("new", "old")),
+    );
+    let log = String::from_utf8(undo.stderr).unwrap();
+    assert!(undo.status.success(), "{log}");
+    assert!(log.contains("moved or replaced while undo ran"), "{log}");
+    assert_eq!(files(&m.path("aside")), notes);
+    assert_eq!(files(&m.path("old")), theirs);
+
+    std::fs::rename(m.path("old"), m.path("new")).unwrap();
+    std::fs::rename(m.path("aside"), m.path("old")).unwrap();
+    assert_eq!(listed(&m), tasks);
+}
+
+#[test]
+fn an_edit_stops_when_the_link_moved_and_another_command_ran_meanwhile() {
+    let m = linked();
+    let tasks = listed(&m);
+    let recorded = histories(&m);
+    let editor = m.editor(&format!(
+        "ln -sfn '{}' '{}'; exec '{}' ls",
+        m.folder("new"),
+        m.folder("link"),
+        env!("CARGO_BIN_EXE_cadet"),
+    ));
+    m.cadet()
+        .args(["edit", "first"])
+        .env("EDITOR", &editor)
+        .env("VISUAL", &editor)
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("moved or removed by another command")
+                .and(predicate::str::contains("your edit is saved in")),
+        );
+    let edited = std::fs::read_to_string(m.path("old/first.md")).unwrap();
+    assert!(edited.ends_with("typed\n"));
+    assert_eq!(histories(&m), recorded);
+    let titles: Vec<_> = listed(&m).into_iter().map(|(title, _)| title).collect();
+    assert_eq!(titles, THEIRS);
+    point_at(&m, "old");
+    assert_eq!(listed(&m), tasks);
+}
+
+#[test]
+fn a_write_whose_link_moves_while_git_runs_lists_the_folder_it_changed() {
+    let m = linked();
+    let tasks = listed(&m);
+    let theirs = files(&m.path("new"));
+    let link = format!("ln -sfn '{}' '{}'", m.folder("new"), m.folder("link"));
+    let set = with_git(&m, &["rm", "first"], "*hash-object*commit*", &link);
+    assert!(set.status.success());
+    assert_eq!(files(&m.path("new")), theirs);
+    point_at(&m, "old");
+    assert_eq!(listed(&m), tasks[1..]);
+}
+
 // Runs undo with a `git` that misbehaves when it is asked to write files to the project folder.
 fn undo_with_broken_git(m: &Machine, on_write: &str) -> String {
     let out = with_git(m, &["undo"], "*checkout-index*--force*", on_write);

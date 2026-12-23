@@ -1,3 +1,4 @@
+use crate::config::resolved;
 use crate::{BackendKind, Project, Registry};
 use cadet_app::{App, AppError, GitNet};
 use cadet_backend_local_db::LocalDbBackend;
@@ -26,13 +27,19 @@ impl Registry {
                 project.id
             ))
         })?;
+        let place = project.place().unwrap_or_else(|| path.to_path_buf());
         match project.backend {
             BackendKind::Markdown => {
-                let git = GitNet::for_folder(&self.root.join("repos"), &project.id, path).map_err(
-                    |e| BackendError::Io(format!("cannot open {}: {e}", path.display())),
-                )?;
-                let backend = MarkdownBackend::new(path.to_path_buf());
-                self.open_app(project, lock, Box::new(backend), Some(git))
+                let git = GitNet::for_folder(&self.root.join("repos"), &project.id, path, &place)
+                    .map_err(|e| {
+                    BackendError::Io(format!("cannot open {}: {e}", path.display()))
+                })?;
+                self.open_app(
+                    project,
+                    lock,
+                    Box::new(MarkdownBackend::new(place)),
+                    Some(git),
+                )
             }
             // No work tree, so nothing for git to hold.
             BackendKind::LocalDb => {
@@ -44,6 +51,13 @@ impl Registry {
                     return Err(BackendError::Unavailable(
                         "the project's database is missing and an empty one is in its place".into(),
                     )
+                    .into());
+                }
+                if resolved(path) != resolved(&place) {
+                    return Err(BackendError::Unavailable(format!(
+                        "{} was pointed at another database meanwhile",
+                        path.display()
+                    ))
                     .into());
                 }
                 self.open_app(project, lock, Box::new(backend), None)

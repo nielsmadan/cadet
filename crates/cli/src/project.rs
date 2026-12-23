@@ -1033,6 +1033,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     let project_toml = Project {
         id: id.clone(),
         path: Some(root.clone()),
+        place: None,
         backend,
         url: None,
         remote_project: None,
@@ -1195,6 +1196,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         Project {
             id: id.clone(),
             path: Some(root.clone()),
+            place: None,
             backend,
             url: None,
             remote_project: None,
@@ -1337,6 +1339,7 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
         Project {
             id: id.clone(),
             path: None,
+            place: None,
             backend: BackendKind::Remote,
             url: Some(url.clone()),
             remote_project,
