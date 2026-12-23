@@ -2,6 +2,7 @@ pub mod schema;
 
 use cadet_core::{
     Cursor, FieldValue, IndexEntry, IndexView, Priority, Revision, Task, TaskKey, TaskUid,
+    fieldcodec::{decode_field, encode_field},
 };
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
@@ -10,6 +11,36 @@ use std::collections::BTreeMap;
 pub enum IndexError {
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("malformed cached data: {0}")]
+    Malformed(String),
+}
+
+pub struct CachedTask {
+    pub task: Task,
+    pub updated_known: bool,
+}
+
+pub struct SnapshotCommit<'a> {
+    pub clear_pending: bool,
+    pub high_water: Option<u32>,
+    pub entries: Option<&'a [IndexEntry]>,
+    pub tasks: Option<&'a [Task]>,
+    pub observed_tasks: Option<&'a std::collections::BTreeSet<TaskUid>>,
+    pub reap_live_paths: Option<&'a std::collections::BTreeSet<String>>,
+    pub config_toml: &'a str,
+    pub cursor: Option<&'a Cursor>,
+}
+
+pub struct DeltaCommit<'a> {
+    pub deletes: &'a [TaskUid],
+    pub settled_renumbers: &'a [String],
+    pub high_water: Option<u32>,
+    pub clear_pending_deletions: &'a [TaskUid],
+    pub entries: &'a [IndexEntry],
+    pub forget_tasks: &'a [TaskUid],
+    pub upsert_tasks: &'a [Task],
+    pub config_toml: &'a str,
+    pub cursor: Option<&'a Cursor>,
 }
 
 /// What a list view needs. Deliberately not a full `Task`: rendering a list
@@ -28,51 +59,6 @@ pub struct TaskSummary {
     pub fields: BTreeMap<String, FieldValue>,
 }
 
-fn encode_field(v: &FieldValue) -> (&'static str, String) {
-    match v {
-        FieldValue::Str(s) => ("str", s.clone()),
-        FieldValue::Int(i) => ("int", i.to_string()),
-        FieldValue::Float(f) => ("float", f.to_string()),
-        FieldValue::Bool(b) => ("bool", b.to_string()),
-        FieldValue::Date(d) => ("date", d.clone()),
-        // A bare `join` collapses `[]` and `[""]` to the same string ("").
-        // Reserve "" for the empty list and prefix every non-empty list with
-        // a leading separator, so `[""]` encodes as "\u{1f}" and decodes back
-        // to one empty-string element instead of zero elements.
-        FieldValue::List(items) => {
-            if items.is_empty() {
-                ("list", String::new())
-            } else {
-                ("list", format!("\u{1f}{}", items.join("\u{1f}")))
-            }
-        }
-    }
-}
-
-fn decode_field(kind: &str, raw: &str) -> FieldValue {
-    match kind {
-        "int" => raw
-            .parse()
-            .map(FieldValue::Int)
-            .unwrap_or_else(|_| FieldValue::Str(raw.into())),
-        "float" => raw
-            .parse()
-            .map(FieldValue::Float)
-            .unwrap_or_else(|_| FieldValue::Str(raw.into())),
-        "bool" => FieldValue::Bool(raw == "true"),
-        "date" => FieldValue::Date(raw.into()),
-        "list" => {
-            if raw.is_empty() {
-                FieldValue::List(vec![])
-            } else {
-                let rest = raw.strip_prefix('\u{1f}').unwrap_or(raw);
-                FieldValue::List(rest.split('\u{1f}').map(str::to_string).collect())
-            }
-        }
-        _ => FieldValue::Str(raw.into()),
-    }
-}
-
 pub struct SqliteIndex {
     conn: Connection,
 }
@@ -86,22 +72,58 @@ impl SqliteIndex {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
-    fn from_connection(conn: Connection) -> Result<Self, IndexError> {
-        let had_dependency_table: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_dependencies')", [], |row| row.get(0))?;
-        let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(schema::DDL)?;
-        let has_updated: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'updated')",
+    fn from_connection(mut conn: Connection) -> Result<Self, IndexError> {
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let had_dependency_table: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_dependencies')",
             [],
             |row| row.get(0),
         )?;
-        if !has_updated {
-            tx.execute("ALTER TABLE tasks ADD COLUMN updated TEXT", [])?;
+        let had_tasks_table: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks')",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut existing_task_cols = std::collections::BTreeSet::new();
+        if had_tasks_table {
+            let mut st = tx.prepare("PRAGMA table_info(tasks)")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(1))?;
+            for row in rows {
+                existing_task_cols.insert(row?);
+            }
         }
-        tx.execute("CREATE INDEX IF NOT EXISTS tasks_missing_updated ON tasks(project) WHERE updated IS NULL", [])?;
+        tx.execute_batch(schema::DDL)?;
         if !had_dependency_table {
             tx.execute("DELETE FROM cursors", [])?;
         }
+        if had_tasks_table {
+            let required = [
+                ("body", "TEXT NOT NULL DEFAULT ''"),
+                ("created", "TEXT NOT NULL DEFAULT ''"),
+                ("updated", "TEXT"),
+                ("renumbered_from", "TEXT"),
+                ("possible_duplicate_of", "TEXT"),
+            ];
+            let mut migrated = false;
+            for (col, spec) in required {
+                if !existing_task_cols.contains(col) {
+                    tx.execute(&format!("ALTER TABLE tasks ADD COLUMN {col} {spec}"), [])?;
+                    migrated = true;
+                }
+            }
+            if migrated {
+                tx.execute("DELETE FROM tasks", [])?;
+                tx.execute("DELETE FROM task_tags", [])?;
+                tx.execute("DELETE FROM task_fields", [])?;
+                tx.execute("DELETE FROM task_dependencies", [])?;
+                tx.execute("DELETE FROM cursors", [])?;
+            }
+        }
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS tasks_missing_updated ON tasks(project) WHERE updated IS NULL",
+            [],
+        )?;
         tx.commit()?;
         if conn.execute_batch(schema::UNIQUE_KEY_INDEX).is_err() {
             // A cache built before the constraint existed may already hold
@@ -260,7 +282,15 @@ impl SqliteIndex {
     /// a task that vanishes, returns, then vanishes again is deleted with no grace
     /// period at all, because the original absence timestamp is still on record.
     pub fn clear_pending_deletion(&self, project: &str, uid: &TaskUid) -> Result<(), IndexError> {
-        self.conn.execute(
+        Self::clear_pending_deletion_in(&self.conn, project, uid)
+    }
+
+    fn clear_pending_deletion_in(
+        conn: &Connection,
+        project: &str,
+        uid: &TaskUid,
+    ) -> Result<(), IndexError> {
+        conn.execute(
             "DELETE FROM pending_deletions WHERE project = ?1 AND uid = ?2",
             params![project, uid.as_str()],
         )?;
@@ -307,7 +337,15 @@ impl SqliteIndex {
     }
 
     pub fn clear_pending_renumber(&self, project: &str, path: &str) -> Result<(), IndexError> {
-        self.conn.execute(
+        Self::clear_pending_renumber_in(&self.conn, project, path)
+    }
+
+    fn clear_pending_renumber_in(
+        conn: &Connection,
+        project: &str,
+        path: &str,
+    ) -> Result<(), IndexError> {
+        conn.execute(
             "DELETE FROM pending_renumbers WHERE project = ?1 AND path = ?2",
             params![project, path],
         )?;
@@ -359,7 +397,15 @@ impl SqliteIndex {
         project: &str,
         live_paths: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<usize, IndexError> {
-        let mut reaped = self.conn.execute(
+        Self::reap_orphans_in(&self.conn, project, live_paths)
+    }
+
+    fn reap_orphans_in(
+        conn: &Connection,
+        project: &str,
+        live_paths: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<usize, IndexError> {
+        let mut reaped = conn.execute(
             "DELETE FROM pending_deletions
              WHERE project = ?1
                AND uid NOT IN (SELECT uid FROM entries WHERE project = ?1)",
@@ -369,9 +415,7 @@ impl SqliteIndex {
             return Ok(reaped);
         };
         for table in ["pending", "pending_renumbers"] {
-            let mut st = self
-                .conn
-                .prepare(&format!("SELECT path FROM {table} WHERE project = ?1"))?;
+            let mut st = conn.prepare(&format!("SELECT path FROM {table} WHERE project = ?1"))?;
             let rows = st.query_map(params![project], |r| r.get::<_, String>(0))?;
             let mut orphans = Vec::new();
             for row in rows {
@@ -381,7 +425,7 @@ impl SqliteIndex {
                 }
             }
             for path in orphans {
-                reaped += self.conn.execute(
+                reaped += conn.execute(
                     &format!("DELETE FROM {table} WHERE project = ?1 AND path = ?2"),
                     params![project, path],
                 )?;
@@ -404,7 +448,11 @@ impl SqliteIndex {
 
     /// Monotonic: keys are never reused, so this only ever increases (§5).
     pub fn bump_high_water(&self, project: &str, value: u32) -> Result<(), IndexError> {
-        self.conn.execute(
+        Self::bump_high_water_in(&self.conn, project, value)
+    }
+
+    fn bump_high_water_in(conn: &Connection, project: &str, value: u32) -> Result<(), IndexError> {
+        conn.execute(
             "INSERT INTO high_water (project, value) VALUES (?1, ?2)
              ON CONFLICT(project) DO UPDATE SET value = excluded.value
              WHERE high_water.value < excluded.value",
@@ -446,8 +494,9 @@ impl SqliteIndex {
         // must surface as one.
         conn.execute(
             "INSERT INTO tasks
-             (project, uid, key_num, key_prefix, title, state, due, priority, updated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (project, uid, key_num, key_prefix, title, state, due, priority,
+              body, created, updated, renumbered_from, possible_duplicate_of)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 project,
                 t.uid.as_str(),
@@ -461,7 +510,13 @@ impl SqliteIndex {
                     Priority::Normal => 1,
                     Priority::Low => 2,
                 },
+                t.body,
+                t.created.to_string(),
                 updated,
+                t.renumbered_from.as_ref().map(ToString::to_string),
+                t.possible_duplicate_of
+                    .as_ref()
+                    .map(|u| u.as_str().to_string()),
             ],
         )?;
         for (i, tag) in t.tags.iter().enumerate() {
@@ -497,30 +552,43 @@ impl SqliteIndex {
         observed: &std::collections::BTreeSet<TaskUid>,
     ) -> Result<(), IndexError> {
         let tx = self.conn.unchecked_transaction()?;
-        let saved: BTreeMap<String, Option<String>> = {
-            let mut query = tx.prepare("SELECT uid, updated FROM tasks WHERE project = ?1")?;
+        Self::replace_tasks_in(&tx, project, tasks, Some(observed))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn replace_tasks_in(
+        conn: &Connection,
+        project: &str,
+        tasks: &[Task],
+        observed: Option<&std::collections::BTreeSet<TaskUid>>,
+    ) -> Result<(), IndexError> {
+        let saved: BTreeMap<String, Option<String>> = if observed.is_some() {
+            let mut query = conn.prepare("SELECT uid, updated FROM tasks WHERE project = ?1")?;
             let rows = query.query_map(params![project], |row| Ok((row.get(0)?, row.get(1)?)))?;
             rows.collect::<Result<_, _>>()?
+        } else {
+            BTreeMap::new()
         };
-        tx.execute("DELETE FROM tasks WHERE project = ?1", params![project])?;
-        tx.execute("DELETE FROM task_tags WHERE project = ?1", params![project])?;
-        tx.execute(
+        conn.execute("DELETE FROM tasks WHERE project = ?1", params![project])?;
+        conn.execute("DELETE FROM task_tags WHERE project = ?1", params![project])?;
+        conn.execute(
             "DELETE FROM task_dependencies WHERE project = ?1",
             params![project],
         )?;
-        tx.execute(
+        conn.execute(
             "DELETE FROM task_fields WHERE project = ?1",
             params![project],
         )?;
         for task in tasks {
-            let updated = if observed.contains(&task.uid) {
-                Some(task.updated.to_string())
-            } else {
-                saved.get(task.uid.as_str()).cloned().flatten()
+            let updated = match observed {
+                Some(ids) if !ids.contains(&task.uid) => {
+                    saved.get(task.uid.as_str()).cloned().flatten()
+                }
+                _ => Some(task.updated.to_string()),
             };
-            Self::insert_one(&tx, project, task, updated.as_deref())?;
+            Self::insert_one(conn, project, task, updated.as_deref())?;
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -529,15 +597,24 @@ impl SqliteIndex {
     /// for a delta pass that decided a row must not be listed.
     pub fn cache_forget_tasks(&self, project: &str, uids: &[TaskUid]) -> Result<(), IndexError> {
         let tx = self.conn.unchecked_transaction()?;
+        Self::forget_cached_tasks_in(&tx, project, uids)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn forget_cached_tasks_in(
+        conn: &Connection,
+        project: &str,
+        uids: &[TaskUid],
+    ) -> Result<(), IndexError> {
         for uid in uids {
             for table in ["tasks", "task_tags", "task_fields", "task_dependencies"] {
-                tx.execute(
+                conn.execute(
                     &format!("DELETE FROM {table} WHERE project = ?1 AND uid = ?2"),
                     params![project, uid.as_str()],
                 )?;
             }
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -546,14 +623,122 @@ impl SqliteIndex {
     /// which a delta must not do — it describes a change, not the store.
     pub fn cache_upsert_tasks(&self, project: &str, tasks: &[Task]) -> Result<(), IndexError> {
         let tx = self.conn.unchecked_transaction()?;
+        Self::upsert_cached_tasks_in(&tx, project, tasks)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn upsert_cached_tasks_in(
+        conn: &Connection,
+        project: &str,
+        tasks: &[Task],
+    ) -> Result<(), IndexError> {
         for t in tasks {
             // A plain INSERT would collide on the primary key for a task that
             // is merely being updated, which is the common case for a delta.
-            tx.execute(
+            // Delete every incoming uid before inserting so key swaps in one delta do not collide.
+            conn.execute(
                 "DELETE FROM tasks WHERE project = ?1 AND uid = ?2",
                 params![project, t.uid.as_str()],
             )?;
-            Self::insert_one(&tx, project, t, Some(&t.updated.to_string()))?;
+        }
+        for t in tasks {
+            let updated = t.updated.to_string();
+            Self::insert_one(conn, project, t, Some(&updated))?;
+        }
+        Ok(())
+    }
+
+    pub fn cache_project_config(&self, project: &str, config_toml: &str) -> Result<(), IndexError> {
+        Self::upsert_project_config_in(&self.conn, project, config_toml)
+    }
+
+    fn upsert_project_config_in(
+        conn: &Connection,
+        project: &str,
+        config_toml: &str,
+    ) -> Result<(), IndexError> {
+        conn.execute(
+            "INSERT INTO project_configs (project, config_toml) VALUES (?1, ?2)
+             ON CONFLICT(project) DO UPDATE SET config_toml = excluded.config_toml
+             WHERE project_configs.config_toml != excluded.config_toml",
+            params![project, config_toml],
+        )?;
+        Ok(())
+    }
+
+    pub fn cached_project_config(&self, project: &str) -> Result<Option<String>, IndexError> {
+        match self.conn.query_row(
+            "SELECT config_toml FROM project_configs WHERE project = ?1",
+            params![project],
+            |r| r.get(0),
+        ) {
+            Ok(toml) => Ok(Some(toml)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn commit_snapshot(
+        &self,
+        project: &str,
+        commit: SnapshotCommit<'_>,
+    ) -> Result<(), IndexError> {
+        let tx = self.conn.unchecked_transaction()?;
+        if commit.clear_pending {
+            for table in ["pending", "pending_deletions", "pending_renumbers"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE project = ?1"),
+                    params![project],
+                )?;
+            }
+        }
+        if let Some(hw) = commit.high_water {
+            Self::bump_high_water_in(&tx, project, hw)?;
+        }
+        if let Some(entries) = commit.entries {
+            tx.execute("DELETE FROM entries WHERE project = ?1", params![project])?;
+            for e in entries {
+                Self::upsert_entry_row(&tx, project, e)?;
+            }
+        }
+        if !commit.clear_pending {
+            Self::reap_orphans_in(&tx, project, commit.reap_live_paths)?;
+        }
+        if let Some(tasks) = commit.tasks {
+            Self::replace_tasks_in(&tx, project, tasks, commit.observed_tasks)?;
+        }
+        Self::upsert_project_config_in(&tx, project, commit.config_toml)?;
+        if let Some(cursor) = commit.cursor {
+            Self::set_cursor_in(&tx, project, cursor)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn commit_delta(&self, project: &str, commit: DeltaCommit<'_>) -> Result<(), IndexError> {
+        let tx = self.conn.unchecked_transaction()?;
+        for uid in commit.deletes {
+            Self::forget_in(&tx, project, uid)?;
+        }
+        for path in commit.settled_renumbers {
+            Self::clear_pending_renumber_in(&tx, project, path)?;
+        }
+        if let Some(hw) = commit.high_water {
+            Self::bump_high_water_in(&tx, project, hw)?;
+        }
+        for uid in commit.clear_pending_deletions {
+            Self::clear_pending_deletion_in(&tx, project, uid)?;
+        }
+        for e in commit.entries {
+            Self::upsert_entry_row(&tx, project, e)?;
+        }
+        Self::forget_cached_tasks_in(&tx, project, commit.forget_tasks)?;
+        Self::upsert_cached_tasks_in(&tx, project, commit.upsert_tasks)?;
+        Self::reap_orphans_in(&tx, project, None)?;
+        Self::upsert_project_config_in(&tx, project, commit.config_toml)?;
+        if let Some(cursor) = commit.cursor {
+            Self::set_cursor_in(&tx, project, cursor)?;
         }
         tx.commit()?;
         Ok(())
@@ -579,7 +764,11 @@ impl SqliteIndex {
     }
 
     pub fn set_cursor(&self, project: &str, cursor: &Cursor) -> Result<(), IndexError> {
-        self.conn.execute(
+        Self::set_cursor_in(&self.conn, project, cursor)
+    }
+
+    fn set_cursor_in(conn: &Connection, project: &str, cursor: &Cursor) -> Result<(), IndexError> {
+        conn.execute(
             "INSERT INTO cursors (project, cursor) VALUES (?1, ?2)
              ON CONFLICT(project) DO UPDATE SET cursor = excluded.cursor",
             params![project, cursor.0],
@@ -606,13 +795,109 @@ impl SqliteIndex {
         })
     }
 
-    fn hydrate(&self, project: &str, out: &mut [TaskSummary]) -> Result<(), IndexError> {
+    fn row_to_cached_task(
+        r: &rusqlite::Row<'_>,
+        allow_null_updated: bool,
+    ) -> Result<CachedTask, IndexError> {
+        let uid_str: String = r.get(0)?;
+        let key_num: i64 = r.get(1)?;
+        let key_prefix: String = r.get(2)?;
+        let title: String = r.get(3)?;
+        let state: String = r.get(4)?;
+        let due: Option<String> = r.get(5)?;
+        let priority: i64 = r.get(6)?;
+        let body: String = r.get(7)?;
+        let created_str: String = r.get(8)?;
+        let updated_opt: Option<String> = r.get(9)?;
+        let renumbered_from_str: Option<String> = r.get(10)?;
+        let possible_dup_str: Option<String> = r.get(11)?;
+
+        let uid = TaskUid::parse(&uid_str)
+            .ok_or_else(|| IndexError::Malformed(format!("invalid cached uid `{uid_str}`")))?;
+        let key_number = u32::try_from(key_num)
+            .map_err(|_| IndexError::Malformed(format!("invalid cached key number {key_num}")))?;
+        let created = if allow_null_updated && created_str.is_empty() && updated_opt.is_none() {
+            jiff::Timestamp::UNIX_EPOCH
+        } else {
+            created_str.parse::<jiff::Timestamp>().map_err(|e| {
+                IndexError::Malformed(format!(
+                    "invalid cached created timestamp `{created_str}`: {e}"
+                ))
+            })?
+        };
+        let (updated, updated_known) = match updated_opt {
+            Some(updated_str) => (
+                updated_str.parse::<jiff::Timestamp>().map_err(|e| {
+                    IndexError::Malformed(format!(
+                        "invalid cached updated timestamp `{updated_str}`: {e}"
+                    ))
+                })?,
+                true,
+            ),
+            None if allow_null_updated => (jiff::Timestamp::UNIX_EPOCH, false),
+            None => {
+                return Err(IndexError::Malformed(
+                    "missing cached updated timestamp".into(),
+                ));
+            }
+        };
+        let renumbered_from = match renumbered_from_str {
+            None => None,
+            Some(s) => Some(TaskKey::parse(&s).ok_or_else(|| {
+                IndexError::Malformed(format!("invalid cached renumbered_from `{s}`"))
+            })?),
+        };
+        let possible_duplicate_of = match possible_dup_str {
+            None => None,
+            Some(s) => Some(TaskUid::parse(&s).ok_or_else(|| {
+                IndexError::Malformed(format!("invalid cached possible_duplicate_of `{s}`"))
+            })?),
+        };
+
+        Ok(CachedTask {
+            task: Task {
+                uid,
+                key: TaskKey::new(key_prefix, key_number),
+                title,
+                state,
+                created,
+                updated,
+                due,
+                priority: match priority {
+                    0 => Priority::High,
+                    2 => Priority::Low,
+                    _ => Priority::Normal,
+                },
+                tags: Vec::new(),
+                renumbered_from,
+                possible_duplicate_of,
+                depends_on: Vec::new(),
+                fields: BTreeMap::new(),
+                body,
+            },
+            updated_known,
+        })
+    }
+
+    fn row_to_task(r: &rusqlite::Row<'_>) -> Result<Task, IndexError> {
+        Ok(Self::row_to_cached_task(r, false)?.task)
+    }
+
+    fn hydrate_children<T>(
+        &self,
+        project: &str,
+        out: &mut [T],
+        uid_of: impl Fn(&T) -> &str,
+        mut push_tag: impl FnMut(&mut T, String),
+        mut push_dep: impl FnMut(&mut T, String),
+        mut insert_field: impl FnMut(&mut T, String, FieldValue),
+    ) -> Result<(), IndexError> {
         if out.is_empty() {
             return Ok(());
         }
         let mut by_uid: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for (i, s) in out.iter().enumerate() {
-            by_uid.insert(s.uid.clone(), i);
+        for (i, item) in out.iter().enumerate() {
+            by_uid.insert(uid_of(item).to_string(), i);
         }
         let mut st = self
             .conn
@@ -623,7 +908,7 @@ impl SqliteIndex {
         for row in rows {
             let (uid, tag) = row?;
             if let Some(&i) = by_uid.get(uid.as_str()) {
-                out[i].tags.push(tag);
+                push_tag(&mut out[i], tag);
             }
         }
         let mut st = self.conn.prepare(
@@ -635,7 +920,7 @@ impl SqliteIndex {
         for row in rows {
             let (uid, prerequisite) = row?;
             if let Some(&i) = by_uid.get(uid.as_str()) {
-                out[i].depends_on.push(prerequisite);
+                push_dep(&mut out[i], prerequisite);
             }
         }
         let mut st = self
@@ -652,10 +937,126 @@ impl SqliteIndex {
         for row in rows {
             let (uid, name, kind, value) = row?;
             if let Some(&i) = by_uid.get(uid.as_str()) {
-                out[i].fields.insert(name, decode_field(&kind, &value));
+                insert_field(&mut out[i], name, decode_field(&kind, &value));
             }
         }
         Ok(())
+    }
+
+    fn hydrate(&self, project: &str, out: &mut [TaskSummary]) -> Result<(), IndexError> {
+        self.hydrate_children(
+            project,
+            out,
+            |s| s.uid.as_str(),
+            |s, tag| s.tags.push(tag),
+            |s, dep| s.depends_on.push(dep),
+            |s, name, val| {
+                s.fields.insert(name, val);
+            },
+        )
+    }
+
+    fn hydrate_tasks(&self, project: &str, out: &mut [Task]) -> Result<(), IndexError> {
+        self.hydrate_children(
+            project,
+            out,
+            |t| t.uid.as_str(),
+            |t, tag| t.tags.push(tag),
+            |t, dep| t.depends_on.push(dep),
+            |t, name, val| {
+                t.fields.insert(name, val);
+            },
+        )
+    }
+
+    fn hydrate_one_task(&self, project: &str, task: &mut Task) -> Result<(), IndexError> {
+        let uid = task.uid.as_str();
+        let mut st = self
+            .conn
+            .prepare("SELECT tag FROM task_tags WHERE project = ?1 AND uid = ?2 ORDER BY ord")?;
+        for row in st.query_map(params![project, uid], |r| r.get::<_, String>(0))? {
+            task.tags.push(row?);
+        }
+        let mut st = self.conn.prepare(
+            "SELECT prerequisite FROM task_dependencies WHERE project = ?1 AND uid = ?2 ORDER BY ord",
+        )?;
+        for row in st.query_map(params![project, uid], |r| r.get::<_, String>(0))? {
+            task.depends_on.push(row?);
+        }
+        let mut st = self
+            .conn
+            .prepare("SELECT name, kind, value FROM task_fields WHERE project = ?1 AND uid = ?2")?;
+        for row in st.query_map(params![project, uid], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (name, kind, value) = row?;
+            task.fields.insert(name, decode_field(&kind, &value));
+        }
+        Ok(())
+    }
+
+    pub fn get_cached_task(
+        &self,
+        project: &str,
+        uid: &TaskUid,
+    ) -> Result<Option<Task>, IndexError> {
+        let mut st = self.conn.prepare(
+            "SELECT uid, key_num, key_prefix, title, state, due, priority,
+                    body, created, updated, renumbered_from, possible_duplicate_of
+             FROM tasks WHERE project = ?1 AND uid = ?2",
+        )?;
+        let mut rows = st.query(params![project, uid.as_str()])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let mut task = Self::row_to_task(row)?;
+        self.hydrate_one_task(project, &mut task)?;
+        Ok(Some(task))
+    }
+
+    pub fn list_cached_tasks(&self, project: &str) -> Result<Vec<Task>, IndexError> {
+        let mut st = self.conn.prepare(
+            "SELECT uid, key_num, key_prefix, title, state, due, priority,
+                    body, created, updated, renumbered_from, possible_duplicate_of
+             FROM tasks WHERE project = ?1
+             ORDER BY due IS NULL, due, priority, key_num",
+        )?;
+        let mut rows = st.query(params![project])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(Self::row_to_task(row)?);
+        }
+        self.hydrate_tasks(project, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn list_cached_entries(&self, project: &str) -> Result<Vec<CachedTask>, IndexError> {
+        let mut st = self.conn.prepare(
+            "SELECT uid, key_num, key_prefix, title, state, due, priority,
+                    body, created, updated, renumbered_from, possible_duplicate_of
+             FROM tasks WHERE project = ?1
+             ORDER BY due IS NULL, due, priority, key_num",
+        )?;
+        let mut rows = st.query(params![project])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(Self::row_to_cached_task(row, true)?);
+        }
+        self.hydrate_children(
+            project,
+            &mut out,
+            |c| c.task.uid.as_str(),
+            |c, tag| c.task.tags.push(tag),
+            |c, dep| c.task.depends_on.push(dep),
+            |c, name, val| {
+                c.task.fields.insert(name, val);
+            },
+        )?;
+        Ok(out)
     }
 
     /// The list view. One query — never touches the backend (spec §3).
@@ -717,8 +1118,11 @@ impl SqliteIndex {
     /// behind is not just clutter: the path is reused, and whatever file
     /// appears there next inherits a countdown that is already satisfied.
     pub fn forget(&self, project: &str, uid: &TaskUid) -> Result<(), IndexError> {
-        let path: Option<String> = self
-            .conn
+        Self::forget_in(&self.conn, project, uid)
+    }
+
+    fn forget_in(conn: &Connection, project: &str, uid: &TaskUid) -> Result<(), IndexError> {
+        let path: Option<String> = conn
             .query_row(
                 "SELECT path FROM entries WHERE project = ?1 AND uid = ?2",
                 params![project, uid.as_str()],
@@ -737,14 +1141,14 @@ impl SqliteIndex {
             "task_fields",
             "task_dependencies",
         ] {
-            self.conn.execute(
+            conn.execute(
                 &format!("DELETE FROM {table} WHERE project = ?1 AND uid = ?2"),
                 params![project, uid.as_str()],
             )?;
         }
         if let Some(path) = path {
             for table in ["pending", "pending_renumbers"] {
-                self.conn.execute(
+                conn.execute(
                     &format!("DELETE FROM {table} WHERE project = ?1 AND path = ?2"),
                     params![project, path],
                 )?;
@@ -773,6 +1177,30 @@ impl SqliteIndex {
                 params![project],
             )?;
         }
+        Ok(())
+    }
+
+    pub fn purge_project(&self, project: &str) -> Result<(), IndexError> {
+        let tx = self.conn.unchecked_transaction()?;
+        for t in [
+            "entries",
+            "pending",
+            "pending_deletions",
+            "pending_renumbers",
+            "tasks",
+            "task_tags",
+            "task_fields",
+            "task_dependencies",
+            "cursors",
+            "high_water",
+            "project_configs",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {t} WHERE project = ?1"),
+                params![project],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 }
@@ -1622,5 +2050,236 @@ mod tests {
     fn list_field_round_trips_the_empty_list() {
         let (kind, encoded) = encode_field(&FieldValue::List(vec![]));
         assert_eq!(decode_field(kind, &encoded), FieldValue::List(vec![]));
+    }
+
+    #[test]
+    fn migrates_legacy_tasks_table_clearing_tasks_and_cursors_but_keeping_high_water() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks (
+                 project TEXT NOT NULL,
+                 uid TEXT NOT NULL,
+                 key_num INTEGER NOT NULL,
+                 key_prefix TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 state TEXT NOT NULL,
+                 due TEXT,
+                 priority INTEGER NOT NULL,
+                 PRIMARY KEY (project, uid)
+             );
+             CREATE TABLE high_water (project TEXT PRIMARY KEY, value INTEGER NOT NULL);
+             CREATE TABLE cursors (project TEXT PRIMARY KEY, cursor BLOB NOT NULL);
+             INSERT INTO tasks VALUES ('p', '01ARZ3NDEKTSV4RRFFQ69G5FAV', 1, 'P', 'old', 'todo', NULL, 1);
+             INSERT INTO high_water VALUES ('p', 42);
+             INSERT INTO cursors VALUES ('p', X'31');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let ix = SqliteIndex::open(&path).unwrap();
+        let uid = TaskUid::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
+        assert_eq!(ix.get_cached_task("p", &uid).unwrap(), None);
+        assert!(ix.list_cached_tasks("p").unwrap().is_empty());
+        assert_eq!(ix.cursor("p").unwrap(), None);
+        assert_eq!(ix.high_water("p").unwrap(), 42);
+    }
+
+    #[test]
+    fn full_task_and_project_config_round_trip_and_purge() {
+        let ix = idx();
+        let uid = TaskUid::generate();
+        let dep = TaskUid::generate();
+        let dup = TaskUid::generate();
+        let mut t = Task {
+            uid: uid.clone(),
+            key: TaskKey::new("P", 7),
+            title: "full task".into(),
+            state: "doing".into(),
+            created: "2026-08-01T10:20:30Z".parse().unwrap(),
+            updated: "2026-08-02T11:22:33Z".parse().unwrap(),
+            due: Some("2026-09-10".into()),
+            priority: Priority::High,
+            tags: vec!["alpha".into(), "beta".into()],
+            renumbered_from: Some(TaskKey::new("OLD", 2)),
+            possible_duplicate_of: Some(dup),
+            depends_on: vec![dep.as_str().to_string()],
+            fields: BTreeMap::new(),
+            body: "line 1\nline 2\n".into(),
+        };
+        t.fields
+            .insert("owner".into(), FieldValue::Str("niels".into()));
+        t.fields.insert("points".into(), FieldValue::Int(5));
+
+        ix.cache_tasks("p", std::slice::from_ref(&t)).unwrap();
+        ix.bump_high_water("p", 7).unwrap();
+        ix.cache_project_config("p", "[project]\nid = \"p\"\n")
+            .unwrap();
+        ix.cache_project_config("q", "[project]\nid = \"q\"\n")
+            .unwrap();
+
+        assert_eq!(ix.get_cached_task("p", &uid).unwrap(), Some(t.clone()));
+        assert_eq!(ix.list_cached_tasks("p").unwrap(), vec![t]);
+        assert_eq!(
+            ix.cached_project_config("p").unwrap().as_deref(),
+            Some("[project]\nid = \"p\"\n")
+        );
+
+        ix.purge_project("p").unwrap();
+        assert_eq!(ix.get_cached_task("p", &uid).unwrap(), None);
+        assert_eq!(ix.high_water("p").unwrap(), 0);
+        assert_eq!(ix.cached_project_config("p").unwrap(), None);
+        assert_eq!(
+            ix.cached_project_config("q").unwrap().as_deref(),
+            Some("[project]\nid = \"q\"\n")
+        );
+    }
+
+    #[test]
+    fn migrates_partial_legacy_tasks_table_and_clears_child_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks (
+                 project TEXT NOT NULL,
+                 uid TEXT NOT NULL,
+                 key_num INTEGER NOT NULL,
+                 key_prefix TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 state TEXT NOT NULL,
+                 due TEXT,
+                 priority INTEGER NOT NULL,
+                 body TEXT NOT NULL DEFAULT '',
+                 created TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY (project, uid)
+             );
+             CREATE TABLE task_tags (
+                 project TEXT NOT NULL,
+                 uid TEXT NOT NULL,
+                 ord INTEGER NOT NULL,
+                 tag TEXT NOT NULL,
+                 PRIMARY KEY (project, uid, ord)
+             );
+             CREATE TABLE task_fields (
+                 project TEXT NOT NULL,
+                 uid TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 value TEXT NOT NULL,
+                 PRIMARY KEY (project, uid, name)
+             );
+             CREATE TABLE task_dependencies (
+                 project TEXT NOT NULL,
+                 uid TEXT NOT NULL,
+                 ord INTEGER NOT NULL,
+                 prerequisite TEXT NOT NULL,
+                 PRIMARY KEY (project, uid, ord)
+             );
+             CREATE TABLE high_water (project TEXT PRIMARY KEY, value INTEGER NOT NULL);
+             CREATE TABLE cursors (project TEXT PRIMARY KEY, cursor BLOB NOT NULL);
+             INSERT INTO tasks VALUES ('p', '01ARZ3NDEKTSV4RRFFQ69G5FAV', 1, 'P', 'old', 'todo', NULL, 1, '', '');
+             INSERT INTO task_tags VALUES ('p', '01ARZ3NDEKTSV4RRFFQ69G5FAV', 0, 'ops');
+             INSERT INTO task_fields VALUES ('p', '01ARZ3NDEKTSV4RRFFQ69G5FAV', 'area', 'str', 'api');
+             INSERT INTO task_dependencies VALUES ('p', '01ARZ3NDEKTSV4RRFFQ69G5FAV', 0, '01ARZ3NDEKTSV4RRFFQ69G5FAW');
+             INSERT INTO high_water VALUES ('p', 19);
+             INSERT INTO cursors VALUES ('p', X'31');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let ix = SqliteIndex::open(&path).unwrap();
+        assert!(ix.list_cached_tasks("p").unwrap().is_empty());
+        assert_eq!(ix.cursor("p").unwrap(), None);
+        assert_eq!(ix.high_water("p").unwrap(), 19);
+        for table in ["task_tags", "task_fields", "task_dependencies"] {
+            let count: i64 = ix
+                .conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE project = 'p'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "{table} must be cleared on migration");
+        }
+    }
+
+    #[test]
+    fn cached_task_reads_return_malformed_on_corrupt_columns() {
+        let valid_uid = TaskUid::generate();
+        let cases = [
+            (
+                "bad-uid",
+                1i64,
+                "2026-08-01T10:20:30Z",
+                "2026-08-01T10:20:30Z",
+                None,
+                None,
+            ),
+            (
+                valid_uid.as_str(),
+                -1i64,
+                "2026-08-01T10:20:30Z",
+                "2026-08-01T10:20:30Z",
+                None,
+                None,
+            ),
+            (
+                valid_uid.as_str(),
+                1i64,
+                "not-a-timestamp",
+                "2026-08-01T10:20:30Z",
+                None,
+                None,
+            ),
+            (
+                valid_uid.as_str(),
+                1i64,
+                "2026-08-01T10:20:30Z",
+                "not-a-timestamp",
+                None,
+                None,
+            ),
+            (
+                valid_uid.as_str(),
+                1i64,
+                "2026-08-01T10:20:30Z",
+                "2026-08-01T10:20:30Z",
+                Some("bad-key"),
+                None,
+            ),
+            (
+                valid_uid.as_str(),
+                1i64,
+                "2026-08-01T10:20:30Z",
+                "2026-08-01T10:20:30Z",
+                None,
+                Some("bad-dup-uid"),
+            ),
+        ];
+
+        for (uid, key_num, created, updated, renumbered_from, possible_duplicate_of) in cases {
+            let ix = idx();
+            ix.conn
+                .execute(
+                    "INSERT INTO tasks (project, uid, key_num, key_prefix, title, state, due, priority,
+                                        body, created, updated, renumbered_from, possible_duplicate_of)
+                     VALUES ('p', ?1, ?2, 'P', 't', 'todo', NULL, 1, '', ?3, ?4, ?5, ?6)",
+                    params![uid, key_num, created, updated, renumbered_from, possible_duplicate_of],
+                )
+                .unwrap();
+            assert!(matches!(
+                ix.list_cached_tasks("p"),
+                Err(IndexError::Malformed(_))
+            ));
+            if let Some(parsed_uid) = TaskUid::parse(uid) {
+                assert!(matches!(
+                    ix.get_cached_task("p", &parsed_uid),
+                    Err(IndexError::Malformed(_))
+                ));
+            }
+        }
     }
 }

@@ -1,0 +1,821 @@
+use cadet_core::{Priority, Revision, Task, TaskKey, TaskUid};
+use cadet_remote_protocol::{
+    CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse, HealthResponse,
+    NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest,
+    PutTaskResponse, ScanResponse, TaskDto, UnownedResponse, UpdateProjectConfigRequest,
+};
+use cadet_server::config::{resolve_bind, resolve_token};
+use cadet_server::http::{AppState, build_router};
+use cadet_server::storage::sqlite::SqliteStorage;
+use cadet_server::storage::{BoxFuture, ProjectRecord, ScanResult, Storage, StorageError};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::SocketAddr;
+use std::process::Command;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+const TEST_TOKEN: &str = "s3cr3t-test-token";
+
+struct HttpResp {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl HttpResp {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn json<T: serde::de::DeserializeOwned>(&self) -> T {
+        serde_json::from_str(&self.body)
+            .unwrap_or_else(|e| panic!("invalid json ({e}) in body: {:?}", self.body))
+    }
+}
+
+async fn send_raw(addr: SocketAddr, req: String) -> HttpResp {
+    tokio::task::spawn_blocking(move || {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        let (head, body_raw) = text
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("missing header separator in {text:?}"));
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut resp_headers = Vec::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                resp_headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+        let body = if resp_headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked")
+        }) {
+            decode_chunked(body_raw)
+        } else {
+            body_raw.to_string()
+        };
+        HttpResp {
+            status,
+            headers: resp_headers,
+            body,
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn send(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> HttpResp {
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !body.is_empty()
+        && !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+    {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    if !body.is_empty()
+        && !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    send_raw(addr, req).await
+}
+
+fn decode_chunked(mut s: &str) -> String {
+    let mut out = String::new();
+    while let Some((len_hex, rest)) = s.split_once("\r\n") {
+        let len = usize::from_str_radix(len_hex.trim(), 16).unwrap();
+        if len == 0 {
+            break;
+        }
+        out.push_str(&rest[..len]);
+        s = &rest[len + 2..];
+    }
+    out
+}
+
+async fn send_chunked(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> HttpResp {
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+         Transfer-Encoding: chunked\r\nContent-Type: application/json\r\n"
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    if !body.is_empty() {
+        req.push_str(&format!("{:x}\r\n{body}\r\n", body.len()));
+    }
+    req.push_str("0\r\n\r\n");
+    send_raw(addr, req).await
+}
+
+async fn spawn_server(storage: Arc<dyn Storage>, max_body_bytes: usize) -> SocketAddr {
+    let state = AppState::new(storage, TEST_TOKEN.into(), max_body_bytes);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    addr
+}
+
+fn project_config(id: &str, with_owner: bool) -> String {
+    let owner = if with_owner {
+        "\n[[fields]]\nname = \"owner\"\ntype = \"string\"\n"
+    } else {
+        ""
+    };
+    format!(
+        "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"WRK\"\n\n\
+         [tasks]\nmatch = \"frontmatter\"\n\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n{owner}"
+    )
+}
+
+fn sample_task(key_num: u32, title: &str) -> Task {
+    Task {
+        uid: TaskUid::generate(),
+        key: TaskKey::new("WRK", key_num),
+        title: title.into(),
+        state: "todo".into(),
+        created: "2026-01-02T03:04:05Z".parse().unwrap(),
+        updated: "2026-01-02T03:04:05Z".parse().unwrap(),
+        due: None,
+        priority: Priority::Normal,
+        tags: vec!["http".into()],
+        renumbered_from: None,
+        possible_duplicate_of: None,
+        depends_on: vec![],
+        fields: BTreeMap::new(),
+        body: "notes".into(),
+    }
+}
+
+struct FailingStorage;
+
+impl Storage for FailingStorage {
+    fn health_check(&self) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Err(StorageError::Internal("secret db path /var/x".into())) })
+    }
+    fn list_projects(&self) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StorageError>> {
+        Box::pin(async { Err(StorageError::Internal("secret db path /var/x".into())) })
+    }
+    fn create_project(
+        &self,
+        _id: String,
+        _config_toml: String,
+    ) -> BoxFuture<'_, Result<ProjectRecord, StorageError>> {
+        Box::pin(async { Err(StorageError::Internal("secret".into())) })
+    }
+    fn get_project(
+        &self,
+        _project_id: &str,
+    ) -> BoxFuture<'_, Result<Option<ProjectRecord>, StorageError>> {
+        Box::pin(async { Err(StorageError::Internal("secret".into())) })
+    }
+    fn save_project_config(
+        &self,
+        _project_id: &str,
+        _config_toml: String,
+        _expected_version: Option<i64>,
+    ) -> BoxFuture<'_, Result<ProjectRecord, StorageError>> {
+        Box::pin(async { Err(StorageError::Internal("secret".into())) })
+    }
+    fn allocate_key_number(
+        &self,
+        _project_id: &str,
+        _prefix: &str,
+    ) -> BoxFuture<'_, Result<u32, StorageError>> {
+        Box::pin(async { Err(StorageError::Internal("secret".into())) })
+    }
+    fn get_task(
+        &self,
+        _project_id: &str,
+        _uid: TaskUid,
+    ) -> BoxFuture<'_, Result<Option<Task>, StorageError>> {
+        Box::pin(async { Err(StorageError::Internal("secret".into())) })
+    }
+    fn put_task(
+        &self,
+        _project_id: &str,
+        _task: Task,
+        _expected: Option<Revision>,
+    ) -> BoxFuture<'_, Result<(Revision, i64), StorageError>> {
+        Box::pin(async { Err(StorageError::Internal("secret".into())) })
+    }
+    fn delete_task(
+        &self,
+        _project_id: &str,
+        _uid: TaskUid,
+        _expected: Option<Revision>,
+    ) -> BoxFuture<'_, Result<i64, StorageError>> {
+        Box::pin(async { Err(StorageError::Internal("secret".into())) })
+    }
+    fn scan(
+        &self,
+        _project_id: &str,
+        _since: Option<&str>,
+    ) -> BoxFuture<'_, Result<ScanResult, StorageError>> {
+        Box::pin(async { Err(StorageError::Internal("secret".into())) })
+    }
+    fn unowned_task_uids(
+        &self,
+        _project_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<TaskUid>, StorageError>> {
+        Box::pin(async { Err(StorageError::Internal("secret".into())) })
+    }
+}
+
+#[tokio::test]
+async fn healthz_is_public_and_reports_unhealthy_storage() {
+    let ok_addr = spawn_server(Arc::new(SqliteStorage::open_in_memory(60).unwrap()), 1024).await;
+    let resp = send(ok_addr, "GET", "/healthz", &[], "").await;
+    assert_eq!(resp.status, 200);
+    let body: HealthResponse = resp.json();
+    assert_eq!(body.status, "ok");
+    assert_eq!(body.version, env!("CARGO_PKG_VERSION"));
+
+    let bad_addr = spawn_server(Arc::new(FailingStorage), 1024).await;
+    let resp = send(bad_addr, "GET", "/healthz", &[], "").await;
+    assert_eq!(resp.status, 503);
+    let err: ErrorResponse = resp.json();
+    assert_eq!(err.code, ErrorCode::Internal);
+    assert_eq!(err.message, "storage unavailable");
+
+    let auth_header = format!("Bearer {TEST_TOKEN}");
+    let resp = send(
+        bad_addr,
+        "GET",
+        "/v1/projects",
+        &[("Authorization", &auth_header)],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status, 500);
+    let err: ErrorResponse = resp.json();
+    assert_eq!(err.code, ErrorCode::Internal);
+    assert_eq!(err.message, "internal server error");
+}
+
+#[tokio::test]
+async fn bearer_auth_enforces_rfc6750_and_exact_token() {
+    let addr = spawn_server(Arc::new(SqliteStorage::open_in_memory(60).unwrap()), 1024).await;
+    let wrong = "Bearer wrong-token";
+    let prefix = format!("Bearer {}", &TEST_TOKEN[..TEST_TOKEN.len() - 1]);
+    let double_space = format!("Bearer  {TEST_TOKEN}");
+    let basic = format!("Basic {TEST_TOKEN}");
+
+    let rejected: Vec<Vec<(&str, &str)>> = vec![
+        vec![],
+        vec![("Authorization", &basic)],
+        vec![("Authorization", "Bearer ")],
+        vec![("Authorization", wrong)],
+        vec![("Authorization", &prefix)],
+        vec![("Authorization", &double_space)],
+        vec![
+            ("Authorization", "Bearer s3cr3t-test-token"),
+            ("Authorization", "Bearer s3cr3t-test-token"),
+        ],
+    ];
+    for headers in rejected {
+        let resp = send(addr, "GET", "/v1/projects", &headers, "").await;
+        assert_eq!(resp.status, 401, "headers: {headers:?}");
+        let err: ErrorResponse = resp.json();
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+    }
+
+    let unauth_unknown = send(addr, "GET", "/v1/unknown", &[], "").await;
+    assert_eq!(unauth_unknown.status, 401);
+    assert_eq!(
+        unauth_unknown.json::<ErrorResponse>().code,
+        ErrorCode::Unauthorized
+    );
+
+    let auth_val = format!("Bearer {TEST_TOKEN}");
+    let auth_unknown = send(
+        addr,
+        "GET",
+        "/v1/unknown",
+        &[("Authorization", &auth_val)],
+        "",
+    )
+    .await;
+    assert_eq!(auth_unknown.status, 404);
+    assert_eq!(
+        auth_unknown.json::<ErrorResponse>().code,
+        ErrorCode::NotFound
+    );
+
+    for scheme in ["Bearer", "bearer", "BeArEr"] {
+        let val = format!("{scheme} {TEST_TOKEN}");
+        let resp = send(addr, "GET", "/v1/projects", &[("Authorization", &val)], "").await;
+        assert_eq!(resp.status, 200, "scheme: {scheme}");
+        let projects: Vec<ProjectSummaryDto> = resp.json();
+        assert!(projects.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn full_http_lifecycle_and_error_contracts() {
+    let addr = spawn_server(
+        Arc::new(SqliteStorage::open_in_memory(60).unwrap()),
+        64 * 1024,
+    )
+    .await;
+    let auth_val = format!("Bearer {TEST_TOKEN}");
+    let auth = [("Authorization", auth_val.as_str())];
+
+    let create_body = serde_json::to_string(&CreateProjectRequest {
+        id: "work".into(),
+        config_toml: project_config("work", false),
+    })
+    .unwrap();
+    let resp = send(addr, "POST", "/v1/projects", &auth, &create_body).await;
+    assert_eq!(resp.status, 201);
+    let created: ProjectSummaryDto = resp.json();
+    assert_eq!(created.id, "work");
+    assert_eq!(created.config_version, 1);
+
+    let resp = send(addr, "GET", "/v1/projects", &auth, "").await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.json::<Vec<ProjectSummaryDto>>(), vec![created]);
+
+    let dup = send(addr, "POST", "/v1/projects", &auth, &create_body).await;
+    assert_eq!(dup.status, 409);
+    assert_eq!(dup.json::<ErrorResponse>().code, ErrorCode::Conflict);
+
+    let bad_toml = serde_json::to_string(&CreateProjectRequest {
+        id: "broken".into(),
+        config_toml: "not toml {{{".into(),
+    })
+    .unwrap();
+    let resp = send(addr, "POST", "/v1/projects", &auth, &bad_toml).await;
+    assert_eq!(resp.status, 400);
+    assert_eq!(resp.json::<ErrorResponse>().code, ErrorCode::BadRequest);
+
+    let resp = send(addr, "GET", "/v1/projects/work/config", &auth, "").await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.header("etag"), Some("\"1\""));
+    let cfg: ProjectConfigResponse = resp.json();
+    assert_eq!(cfg.version, 1);
+
+    for inm in ["\"1\"", "W/\"1\"", "*"] {
+        let resp = send(
+            addr,
+            "GET",
+            "/v1/projects/work/config",
+            &[("Authorization", &auth_val), ("If-None-Match", inm)],
+            "",
+        )
+        .await;
+        assert_eq!(resp.status, 304, "If-None-Match: {inm}");
+        assert_eq!(resp.header("etag"), Some("\"1\""));
+        assert!(resp.body.is_empty());
+    }
+
+    let resp = send(
+        addr,
+        "GET",
+        "/v1/projects/work/config",
+        &[("Authorization", &auth_val), ("If-None-Match", "\"99\"")],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+
+    let resp = send(addr, "GET", "/v1/projects/work/unowned", &auth, "").await;
+    assert_eq!(resp.status, 422);
+    assert_eq!(
+        resp.json::<ErrorResponse>().code,
+        ErrorCode::UnsafeOwnership
+    );
+
+    let update_cfg_body = serde_json::to_string(&UpdateProjectConfigRequest {
+        config_toml: project_config("work", true),
+        expected_version: Some(1),
+    })
+    .unwrap();
+    let resp = send(
+        addr,
+        "PUT",
+        "/v1/projects/work/config",
+        &auth,
+        &update_cfg_body,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.header("etag"), Some("\"2\""));
+    assert_eq!(resp.json::<ProjectConfigResponse>().version, 2);
+
+    let resp = send(
+        addr,
+        "PUT",
+        "/v1/projects/work/config",
+        &auth,
+        &update_cfg_body,
+    )
+    .await;
+    assert_eq!(resp.status, 409);
+    assert_eq!(
+        resp.json::<ErrorResponse>().code,
+        ErrorCode::RevisionMismatch
+    );
+
+    let next_body = serde_json::to_string(&NextKeyRequest {
+        prefix: "WRK".into(),
+    })
+    .unwrap();
+    let resp = send(
+        addr,
+        "POST",
+        "/v1/projects/work/next-key",
+        &auth,
+        &next_body,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.json::<NextKeyResponse>().number, 1);
+
+    let mut task = sample_task(1, "first task");
+    let uid = task.uid.as_str().to_string();
+    let put_body = serde_json::to_string(&PutTaskRequest {
+        task: TaskDto::from(&task),
+        expected_revision: None,
+    })
+    .unwrap();
+    let resp = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{uid}"),
+        &auth,
+        &put_body,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let put_resp: PutTaskResponse = resp.json();
+    let rev1 = put_resp.revision.clone();
+
+    let resp = send(
+        addr,
+        "GET",
+        &format!("/v1/projects/work/tasks/{uid}"),
+        &auth,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let got: GetTaskResponse = resp.json();
+    assert_eq!(got.revision, rev1);
+    assert_eq!(Task::try_from(got.task).unwrap(), task);
+
+    let missing_uid = TaskUid::generate().as_str().to_string();
+    let resp = send(
+        addr,
+        "GET",
+        &format!("/v1/projects/work/tasks/{missing_uid}"),
+        &auth,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status, 404);
+    assert_eq!(resp.json::<ErrorResponse>().code, ErrorCode::NotFound);
+
+    let resp = send(
+        addr,
+        "GET",
+        &format!("/v1/projects/nope/tasks/{uid}"),
+        &auth,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status, 404);
+    assert_eq!(
+        resp.json::<ErrorResponse>().code,
+        ErrorCode::ProjectNotFound
+    );
+
+    let resp = send(addr, "GET", "/v1/projects/work/tasks/not-a-ulid", &auth, "").await;
+    assert_eq!(resp.status, 400);
+    assert_eq!(resp.json::<ErrorResponse>().code, ErrorCode::BadRequest);
+
+    let mismatch_resp = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{missing_uid}"),
+        &auth,
+        &put_body,
+    )
+    .await;
+    assert_eq!(mismatch_resp.status, 400);
+    assert_eq!(
+        mismatch_resp.json::<ErrorResponse>().code,
+        ErrorCode::BadRequest
+    );
+
+    task.title = "updated".into();
+    let stale_put = serde_json::to_string(&PutTaskRequest {
+        task: TaskDto::from(&task),
+        expected_revision: Some("wrong-rev".into()),
+    })
+    .unwrap();
+    let resp = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{uid}"),
+        &auth,
+        &stale_put,
+    )
+    .await;
+    assert_eq!(resp.status, 409);
+    assert_eq!(
+        resp.json::<ErrorResponse>().code,
+        ErrorCode::RevisionMismatch
+    );
+
+    let resp = send(addr, "GET", "/v1/projects/work/unowned", &auth, "").await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.json::<UnownedResponse>().uids, vec![uid.clone()]);
+
+    let resp = send(addr, "GET", "/v1/projects/work/scan", &auth, "").await;
+    assert_eq!(resp.status, 200);
+    let ScanResponse::Snapshot {
+        complete,
+        tasks,
+        cursor,
+    } = resp.json()
+    else {
+        panic!("expected snapshot");
+    };
+    assert!(complete);
+    assert_eq!(tasks.len(), 1);
+
+    let resp = send(
+        addr,
+        "GET",
+        &format!("/v1/projects/work/scan?since={cursor}"),
+        &auth,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let ScanResponse::Delta {
+        upserts,
+        deletes,
+        cursor: empty_delta_cursor,
+    } = resp.json()
+    else {
+        panic!("expected delta");
+    };
+    assert!(upserts.is_empty());
+    assert!(deletes.is_empty());
+    assert_eq!(empty_delta_cursor, cursor);
+
+    let update_put = serde_json::to_string(&PutTaskRequest {
+        task: TaskDto::from(&task),
+        expected_revision: Some(rev1),
+    })
+    .unwrap();
+    let resp = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{uid}"),
+        &auth,
+        &update_put,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+
+    let resp = send(
+        addr,
+        "GET",
+        &format!("/v1/projects/work/scan?since={cursor}"),
+        &auth,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let ScanResponse::Delta {
+        upserts,
+        deletes,
+        cursor: after_upsert_cursor,
+    } = resp.json()
+    else {
+        panic!("expected delta after upsert");
+    };
+    assert_eq!(upserts.len(), 1);
+    assert_eq!(Task::try_from(upserts[0].clone()).unwrap(), task);
+    assert!(deletes.is_empty());
+    assert_ne!(after_upsert_cursor, cursor);
+
+    for qs in ["?since=abc", "?since="] {
+        let resp = send(
+            addr,
+            "GET",
+            &format!("/v1/projects/work/scan{qs}"),
+            &auth,
+            "",
+        )
+        .await;
+        assert_eq!(resp.status, 200, "qs: {qs}");
+        assert!(
+            matches!(
+                resp.json::<ScanResponse>(),
+                ScanResponse::Snapshot { complete: true, .. }
+            ),
+            "qs: {qs}"
+        );
+    }
+
+    let resp = send(
+        addr,
+        "DELETE",
+        &format!("/v1/projects/work/tasks/{uid}?expected_revision=wrong"),
+        &auth,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status, 409);
+    assert_eq!(
+        resp.json::<ErrorResponse>().code,
+        ErrorCode::RevisionMismatch
+    );
+
+    let resp = send(
+        addr,
+        "DELETE",
+        &format!("/v1/projects/work/tasks/{uid}?expected_revision="),
+        &auth,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status, 204);
+
+    let resp = send(
+        addr,
+        "GET",
+        &format!("/v1/projects/work/scan?since={after_upsert_cursor}"),
+        &auth,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let ScanResponse::Delta {
+        upserts,
+        deletes,
+        cursor: after_delete_cursor,
+    } = resp.json()
+    else {
+        panic!("expected delta after delete");
+    };
+    assert!(upserts.is_empty());
+    assert_eq!(deletes, vec![uid.clone()]);
+    assert_ne!(after_delete_cursor, after_upsert_cursor);
+
+    let resp = send(
+        addr,
+        "DELETE",
+        &format!("/v1/projects/work/tasks/{uid}"),
+        &auth,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status, 404);
+    assert_eq!(resp.json::<ErrorResponse>().code, ErrorCode::NotFound);
+
+    let resp = send(addr, "POST", "/v1/projects", &auth, "{broken").await;
+    assert_eq!(resp.status, 400);
+    assert_eq!(resp.json::<ErrorResponse>().code, ErrorCode::BadRequest);
+}
+
+#[tokio::test]
+async fn body_size_limit_returns_json_413_for_fixed_and_chunked_requests() {
+    let limit = 64;
+    let addr = spawn_server(Arc::new(SqliteStorage::open_in_memory(60).unwrap()), limit).await;
+    let auth_val = format!("Bearer {TEST_TOKEN}");
+    let auth = [("Authorization", auth_val.as_str())];
+
+    let exact_bad_json = "x".repeat(limit);
+    let resp = send(addr, "POST", "/v1/projects", &auth, &exact_bad_json).await;
+    assert_eq!(resp.status, 400);
+    assert_eq!(resp.json::<ErrorResponse>().code, ErrorCode::BadRequest);
+
+    let over = "x".repeat(limit + 1);
+    let resp = send(addr, "POST", "/v1/projects", &auth, &over).await;
+    assert_eq!(resp.status, 413);
+    assert_eq!(
+        resp.json::<ErrorResponse>().code,
+        ErrorCode::PayloadTooLarge
+    );
+
+    let resp = send_chunked(addr, "POST", "/v1/projects", &auth, &over).await;
+    assert_eq!(resp.status, 413);
+    assert_eq!(
+        resp.json::<ErrorResponse>().code,
+        ErrorCode::PayloadTooLarge
+    );
+}
+
+#[test]
+fn config_bind_precedence_and_token_validation() {
+    assert_eq!(
+        resolve_bind(Some("127.0.0.1:9000"), Some("7000")).unwrap(),
+        "127.0.0.1:9000".parse().unwrap()
+    );
+    assert_eq!(
+        resolve_bind(Some("  "), Some("7000")).unwrap(),
+        "0.0.0.0:7000".parse().unwrap()
+    );
+    assert_eq!(
+        resolve_bind(None, Some("")).unwrap(),
+        "0.0.0.0:8080".parse().unwrap()
+    );
+    assert_eq!(
+        resolve_bind(None, None).unwrap(),
+        "0.0.0.0:8080".parse().unwrap()
+    );
+    assert!(resolve_token(None).is_err());
+    assert!(resolve_token(Some("   ")).is_err());
+    assert!(resolve_token(Some(" abc")).is_err());
+    assert!(resolve_token(Some("abc ")).is_err());
+    assert!(resolve_token(Some("abc\n")).is_err());
+    assert_eq!(resolve_token(Some("abc")).unwrap(), "abc");
+
+    let cli = cadet_server::config::Cli {
+        bind: None,
+        db: std::path::PathBuf::from("cadet.db"),
+        token: Some("super-secret-token".into()),
+        tombstone_retention_secs: 60,
+        max_body_bytes: 1024,
+    };
+    let cli_dbg = format!("{cli:?}");
+    assert!(cli_dbg.contains("[REDACTED]"));
+    assert!(!cli_dbg.contains("super-secret-token"));
+    let cfg = cli.into_config(None).unwrap();
+    let cfg_dbg = format!("{cfg:?}");
+    assert!(cfg_dbg.contains("[REDACTED]"));
+    assert!(!cfg_dbg.contains("super-secret-token"));
+}
+
+#[test]
+fn binary_reports_version_and_fails_closed_without_token() {
+    let bin = env!("CARGO_BIN_EXE_cadet-server");
+
+    let ver = Command::new(bin).arg("--version").output().unwrap();
+    assert!(
+        ver.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ver.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        format!("cadet-server {}", env!("CARGO_PKG_VERSION"))
+    );
+
+    let missing = Command::new(bin)
+        .env_remove("CADET_SERVER_TOKEN")
+        .env("PORT", "0")
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+
+    let blank = Command::new(bin)
+        .env("CADET_SERVER_TOKEN", "   ")
+        .env("PORT", "0")
+        .output()
+        .unwrap();
+    assert!(!blank.status.success());
+}

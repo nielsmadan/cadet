@@ -1,6 +1,6 @@
 use crate::reconcile::{App, AppError};
 use cadet_core::*;
-use cadet_store_sqlite::TaskSummary;
+use cadet_store_sqlite::{SnapshotCommit, TaskSummary};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Everything `add_with` needs to create a task. `title` is the only
@@ -93,18 +93,13 @@ impl App {
         jiff::Timestamp::now()
     }
 
-    /// Re-reads the backend once and refreshes the cached display data, so an
-    /// index-backed `list()` is correct immediately after a mutation.
-    /// One pass, not one pass per task.
-    ///
-    /// It has no identity-resolution pass of its own, so it must not blindly
-    /// trust the scan as the complete picture. Both places that used to make
-    /// it wrong now run through the same two functions `reconcile_with` uses:
-    /// `resolve_duplicates` (one path per uid, one task per key) and
-    /// `assemble_cache` (a task mid pending-deletion grace period is
-    /// legitimately absent from disk right now, and a bare scan-and-replace
-    /// would drop it from `list()` the moment *any* write ran).
     fn refresh_cache(&self) -> Result<(), AppError> {
+        self.cache_complete
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if self.index.cursor(&self.project)?.is_some() {
+            self.reconcile_with(Self::now().as_millisecond(), false, false)?;
+            return Ok(());
+        }
         if let ChangeSet::Snapshot {
             snapshot,
             mut tasks,
@@ -115,17 +110,17 @@ impl App {
             cursor: _,
         } = self.backend.scan(None)?
         {
-            let prefix = self.backend.load_project()?.prefix;
+            let cfg = self.backend.load_project()?;
             // Resolutions are discarded here on purpose: this path never
             // writes to a user file. It only has to leave the cache
             // consistent with what reconcile will settle on.
-            self.resolve_duplicates(&mut tasks, &prefix)?;
+            self.resolve_duplicates(&mut tasks, &cfg.prefix)?;
             let observed: BTreeSet<&str> = snapshot
                 .observed
                 .iter()
                 .filter_map(|o| o.uid.as_ref().map(TaskUid::as_str))
                 .collect();
-            let previously_cached = self.index.list_tasks(&self.project, true, &[])?;
+            let previously_cached = self.index.list_cached_entries(&self.project)?;
             // Queued, not dropped: a rejected pre-command reconcile returns
             // before it assembles anything, so this is the only pass that
             // sees these rows. Text the pre-command reconcile already warned
@@ -136,13 +131,24 @@ impl App {
                 snapshot.complete,
                 tasks,
                 &observed,
-                previously_cached.iter(),
+                previously_cached.iter().map(|entry| &entry.task),
             )?;
             for notice in hidden {
                 self.warn(notice);
             }
-            self.index
-                .cache_tasks_observed(&self.project, &cached, &observed_tasks)?;
+            self.index.commit_snapshot(
+                &self.project,
+                SnapshotCommit {
+                    clear_pending: false,
+                    high_water: None,
+                    entries: None,
+                    tasks: Some(&cached),
+                    observed_tasks: Some(&observed_tasks),
+                    reap_live_paths: None,
+                    config_toml: &cfg.render_toml(),
+                    cursor: None,
+                },
+            )?;
         }
         Ok(())
     }
@@ -204,7 +210,7 @@ impl App {
 
     pub fn add_with(&self, draft: TaskDraft) -> Result<Task, AppError> {
         let cfg = self.backend.load_project()?;
-        let next = self.mint_next(self.index.high_water(&self.project)?)?;
+        let next = self.mint_next(&cfg.prefix, self.index.high_water(&self.project)?)?;
         let now = Self::now();
         let task = Task {
             uid: TaskUid::generate(),
@@ -256,6 +262,18 @@ impl App {
             TaskUid::parse(&summary.uid).ok_or_else(|| AppError::NoSuchKey(key.to_string()))?;
         self.backend
             .get(uid)?
+            .ok_or_else(|| AppError::NoSuchKey(key.to_string()))
+    }
+
+    pub fn get_cached_by_key(&self, key: &TaskKey) -> Result<Task, AppError> {
+        let summary = self
+            .index
+            .find_by_key(&self.project, key)?
+            .ok_or_else(|| AppError::NoSuchKey(key.to_string()))?;
+        let uid =
+            TaskUid::parse(&summary.uid).ok_or_else(|| AppError::NoSuchKey(key.to_string()))?;
+        self.index
+            .get_cached_task(&self.project, &uid)?
             .ok_or_else(|| AppError::NoSuchKey(key.to_string()))
     }
 
@@ -747,6 +765,24 @@ impl App {
         filter: &TaskFilter,
     ) -> Result<Vec<TaskSummary>, AppError> {
         let cfg = self.backend.load_project()?;
+        self.list_with_config(&cfg, all, filter)
+    }
+
+    pub fn list_cached_filtered(
+        &self,
+        all: bool,
+        filter: &TaskFilter,
+    ) -> Result<Vec<TaskSummary>, AppError> {
+        let cfg = self.load_cached_project()?;
+        self.list_with_config(&cfg, all, filter)
+    }
+
+    fn list_with_config(
+        &self,
+        cfg: &ProjectConfig,
+        all: bool,
+        filter: &TaskFilter,
+    ) -> Result<Vec<TaskSummary>, AppError> {
         // Naming a state explicitly is itself a request to see it, so the
         // terminal-state exclusion defers to that: `--state done` must not
         // be silently emptied by the same hiding that `--all` exists to

@@ -7,6 +7,7 @@ declares.
 
 - [Cadet home](#cadet-home)
 - [Registry: `config.toml`](#registry-configtoml)
+- [Remote credentials: `credentials.toml`](#remote-credentials-credentialstoml)
 - [Project selection](#project-selection)
 - [Project config: `project.toml`](#project-config-projecttoml)
 - [Due dates and defaults](#due-dates-and-defaults)
@@ -29,8 +30,9 @@ command-line tools such as `git` and `gh` keep files a user edits by hand.
 
 | Path under the home | Contents | Disposable |
 |---|---|---|
-| `config.toml` | The registry | No: it is how Cadet finds every project |
-| `index.db` | The index for all projects ([storage.md](storage.md#index)) | Yes, but the key high-water mark goes with it ([reconcile.md](reconcile.md#gotchas)) |
+| `config.toml` | The registry (secret-free) | No: it is how Cadet finds every project |
+| `credentials.toml` | Remote bearer tokens (Unix mode `0600`) | No, if you store remote tokens here instead of env vars |
+| `index.db` | The index and offline read cache for all projects ([storage.md](storage.md#index)) | Yes, but the key high-water mark goes with it for local backends ([reconcile.md](reconcile.md#gotchas)) |
 | `repos/<id>.git` | Git safety net per Markdown project | Yes, but `undo` history goes with it |
 | `projects/<id>.db`, `projects/<id>.toml` | Default location of a local-db project | No: this is the project's data |
 
@@ -54,6 +56,13 @@ terminal = ["done"]
 path = "/home/me/notes/projects/work/tasks"
 backend = "markdown"
 dirs = ["/home/me/code/work-app"]
+
+[projects.shared]
+backend = "remote"
+url = "https://cadet.example.com"
+remote_project = "team"
+token_env = "CADET_TEAM_TOKEN"
+dirs = ["/home/me/code/team-app"]
 ```
 
 | Key | Meaning |
@@ -62,16 +71,59 @@ dirs = ["/home/me/code/work-app"]
 | `project_root` | `cadet project add` offers `<project_root>/<id>/tasks` as the path of a new Markdown project |
 | `[defaults] due` | Due specification for new tasks in every project; a project's own `[defaults]` wins |
 | `[workflow]` | Workflow copied into projects created from now on (`cadet project state set-default`). Existing projects are not affected |
-| `[projects.<id>] path` | Markdown: the project folder. Local-db: the `.db` file |
-| `[projects.<id>] backend` | `markdown` (the default when absent) or `local-db`; any other value is an error |
+| `[projects.<id>] path` | Markdown: the project folder. Local-db: the `.db` file. Omitted for `remote` |
+| `[projects.<id>] backend` | `markdown` (the default when absent), `local-db`, or `remote`; any other value is an error |
+| `[projects.<id>] url` | Normalized base URL (`http://` or `https://`, no trailing slash) for `remote` projects |
+| `[projects.<id>] remote_project` | Optional project id on the remote server when it differs from the local `<id>` |
+| `[projects.<id>] token_env` | Optional environment variable name holding the bearer token for this remote project |
 | `[projects.<id>] dirs` | Directory patterns that select this project |
 
 Cadet edits this file with `toml_edit`: keys and comments it does not know survive a save, and
 the save goes through a temp file and a rename. A registry that does not parse, or an invalid
 `[workflow]` or `[defaults]` in it, stops every command with an error naming the file.
+`config.toml` never stores bearer tokens.
 
 Paths given to `cadet project add` and `cadet project dirs` are tilde-expanded and stored
-absolute. `cadet project rm` forgets a project and never deletes its files.
+absolute. `cadet project rm` forgets a project, purges its local index entries, and removes
+its `[projects.<id>]` entry from `credentials.toml` if present; it never deletes task files or
+remote server data.
+
+## Remote credentials: `credentials.toml`
+
+Remote projects register with:
+
+```bash
+cadet project add work --backend remote --url https://cadet.example.com --token "$TOKEN"
+# or reference an environment variable instead of storing the token on disk:
+cadet project add work --backend remote --url https://cadet.example.com --token-env CADET_WORK_TOKEN
+```
+
+If the remote project does not exist on the server yet, `project add` creates it; otherwise it
+attaches to the existing remote project (pass `--force` with `--name`/`--prefix` to update an
+existing remote project's metadata). Pass `--remote-project <remote-id>` when the local alias
+differs from the server's project id.
+
+When `--token` is passed, Cadet stores it in `<cadet home>/credentials.toml` written atomically
+with Unix mode `0600`:
+
+```toml
+[projects.work]
+token = "..."
+
+[servers."https://cadet.example.com"]
+token = "..."
+```
+
+Token resolution order for a remote project:
+
+1. `project.token_env` in `config.toml` (if configured, fails loudly when unset or empty; never
+   falls through)
+2. `CADET_REMOTE_TOKEN` (if set and non-empty)
+3. `credentials.toml` `[projects.<id>]`
+4. `credentials.toml` `[servers."<normalized_url>"]`
+
+Cadet warns on stderr if an existing `credentials.toml` exposes group or other permissions
+(`mode & 0o077 != 0`) or if a token is sent over non-loopback `http://`.
 
 ## Project selection
 
@@ -92,8 +144,9 @@ pattern with more literal leading components wins; a tie between two projects is
 
 ## Project config: `project.toml`
 
-Markdown projects keep it in the project folder; local-db projects next to the `.db` file.
-Parsed by `ProjectConfig::parse` (`crates/core/src/config.rs:211`).
+Markdown projects keep it in the project folder; local-db projects next to the `.db` file;
+remote projects store it on `cadet-server` (and cache the last reconciled copy in `index.db`
+for offline `ls`/`show`). Parsed by `ProjectConfig::parse` (`crates/core/src/config.rs`).
 
 ```toml
 [project]

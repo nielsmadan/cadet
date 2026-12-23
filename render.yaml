@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: cadet-server
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /healthz
+    disk:
+      name: cadet-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: CADET_SERVER_DB
+        value: /data/cadet.db
+      - key: CADET_SERVER_TOKEN
+        sync: false

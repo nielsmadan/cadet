@@ -1,9 +1,13 @@
 use crate::TEMPLATE;
 use crate::config::{BackendKind, Project, Registry};
+use crate::credentials;
 use crate::prompt;
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::markdown_files_under;
+use cadet_backend_remote::{RemoteBackend, normalize_base_url};
 use cadet_core::{BackendError, ProjectConfig, TaskFilter, TaskKey, Workflow};
+use cadet_remote_protocol::validate_project_id;
+use cadet_store_sqlite::SqliteIndex;
 use clap::Subcommand;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +20,7 @@ use std::path::{Path, PathBuf};
 pub enum BackendArg {
     Markdown,
     LocalDb,
+    Remote,
 }
 
 impl From<BackendArg> for BackendKind {
@@ -23,6 +28,7 @@ impl From<BackendArg> for BackendKind {
         match b {
             BackendArg::Markdown => BackendKind::Markdown,
             BackendArg::LocalDb => BackendKind::LocalDb,
+            BackendArg::Remote => BackendKind::Remote,
         }
     }
 }
@@ -30,20 +36,35 @@ impl From<BackendArg> for BackendKind {
 #[derive(Subcommand)]
 pub enum ProjectCmd {
     /// Register a project and create its store: a folder of notes for
-    /// `markdown`, a single database file for `local-db`
+    /// `markdown`, a single database file for `local-db`, or a remote server
+    /// for `remote`
     Add {
         id: String,
-        /// Where this project's tasks live: `markdown` (a folder of files)
-        /// or `local-db` (a single SQLite file). Defaults to `markdown`.
+        /// Where this project's tasks live: `markdown` (a folder of files),
+        /// `local-db` (a single SQLite file), or `remote` (a cadet-server).
+        /// Defaults to `markdown`.
         #[arg(long, value_enum, ignore_case = true)]
         backend: Option<BackendArg>,
         #[arg(long)]
         path: Option<String>,
+        /// Base URL of the remote server (with `--backend remote`)
+        #[arg(long)]
+        url: Option<String>,
+        /// Project id on the remote server if different from `<id>`
+        #[arg(long = "remote-project")]
+        remote_project: Option<String>,
+        /// Bearer token to save in credentials.toml (mode 0600)
+        #[arg(long, conflicts_with = "token_env")]
+        token: Option<String>,
+        /// Environment variable holding the remote bearer token
+        #[arg(long = "token-env")]
+        token_env: Option<String>,
         #[arg(long)]
         prefix: Option<String>,
         #[arg(long)]
         name: Option<String>,
-        /// Overwrite an existing project.toml at this path
+        /// Overwrite an existing project.toml at this path (or update an
+        /// existing remote project's name/prefix)
         #[arg(long)]
         force: bool,
         /// Use the path even when it already holds many notes
@@ -261,32 +282,74 @@ pub fn render_project_toml(
 /// `state` subcommand goes through this: read, mutate the `Workflow` value,
 /// hand it back to `write_workflow`. Nothing formats a `[workflow]` table by
 /// hand, and nothing re-derives the state rules.
+enum WorkflowSource {
+    Local(PathBuf),
+    Remote {
+        backend: Box<RemoteBackend>,
+        version: i64,
+        display: String,
+    },
+}
+
 struct WorkflowFile {
     lock: std::fs::File,
     project: Project,
-    path: PathBuf,
+    source: WorkflowSource,
     doc: toml_edit::DocumentMut,
     workflow: Workflow,
+}
+
+impl WorkflowFile {
+    fn display(&self) -> String {
+        match &self.source {
+            WorkflowSource::Local(path) => path.display().to_string(),
+            WorkflowSource::Remote { display, .. } => display.clone(),
+        }
+    }
 }
 
 fn read_workflow(reg: &Registry, id: Option<&str>) -> Result<WorkflowFile, String> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let project = crate::dirmatch::resolve(reg, id, &cwd)?.project;
     let lock = reg.lock_tasks(&project).map_err(|e| e.to_string())?;
-    let path = project.config_path();
-    let src = std::fs::read_to_string(&path)
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let (src, source) = match project.backend {
+        BackendKind::Remote => {
+            let backend = crate::open_remote(reg, &project).map_err(|e| e.to_string())?;
+            let (src, version) = backend.load_project_toml().map_err(|e| e.to_string())?;
+            let display = project.config_display();
+            (
+                src,
+                WorkflowSource::Remote {
+                    backend: Box::new(backend),
+                    version,
+                    display,
+                },
+            )
+        }
+        BackendKind::Markdown | BackendKind::LocalDb => {
+            let path = project
+                .config_path()
+                .ok_or_else(|| format!("project `{}` has no config path", project.id))?;
+            let src = std::fs::read_to_string(&path)
+                .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+            (src, WorkflowSource::Local(path))
+        }
+    };
+    let display = match &source {
+        WorkflowSource::Local(path) => path.display().to_string(),
+        WorkflowSource::Remote { display, .. } => display.clone(),
+    };
     let doc: toml_edit::DocumentMut = src
         .parse()
-        .map_err(|e| format!("{} is not valid TOML: {e}", path.display()))?;
+        .map_err(|e| format!("{display} is not valid TOML: {e}"))?;
     let item = doc
         .get("workflow")
-        .ok_or_else(|| format!("{} has no [workflow] table", path.display()))?;
+        .ok_or_else(|| format!("{display} has no [workflow] table"))?;
     let workflow = Workflow::from_toml_item(item).map_err(|e| e.to_string())?;
     Ok(WorkflowFile {
         lock,
         project,
-        path,
+        source,
         doc,
         workflow,
     })
@@ -307,9 +370,29 @@ fn write_workflow(f: &mut WorkflowFile, wf: &Workflow) -> Result<(), String> {
             .expect("just ensured a table"),
     );
     let body = f.doc.to_string();
+    let display = f.display();
     ProjectConfig::parse(&body)
-        .map_err(|e| format!("that edit would make {} invalid: {e}", f.path.display()))?;
-    std::fs::write(&f.path, body).map_err(|e| e.to_string())?;
+        .map_err(|e| format!("that edit would make {display} invalid: {e}"))?;
+    match &mut f.source {
+        WorkflowSource::Local(path) => {
+            std::fs::write(path, body).map_err(|e| e.to_string())?;
+        }
+        WorkflowSource::Remote {
+            backend, version, ..
+        } => {
+            let new_version =
+                backend
+                    .save_project_toml(&body, Some(*version))
+                    .map_err(|e| match e {
+                        BackendError::RevisionMismatch => {
+                            "remote project config changed concurrently — retry the command"
+                                .to_string()
+                        }
+                        other => other.to_string(),
+                    })?;
+            *version = new_version;
+        }
+    }
     f.workflow = wf.clone();
     Ok(())
 }
@@ -318,11 +401,19 @@ fn known_states(wf: &Workflow) -> String {
     wf.states.join(", ")
 }
 
+fn open_workflow_app(reg: &Registry, f: &WorkflowFile) -> Result<cadet_app::App, String> {
+    let remote = match &f.source {
+        WorkflowSource::Remote { backend, .. } => Some((**backend).clone()),
+        WorkflowSource::Local(_) => None,
+    };
+    crate::open_app_with_remote(reg, &f.project, &f.lock, remote).map_err(|e| e.to_string())
+}
+
 /// The tasks currently in `state`, with a fresh index behind them. The
 /// callers rewrite the workflow around what this returns, so a listing short
 /// by a held row would strand that task in a state nothing declares.
 fn tasks_in(reg: &Registry, f: &WorkflowFile, state: &str) -> Result<Vec<TaskKey>, String> {
-    let app = crate::open_app(reg, &f.project, &f.lock).map_err(|e| e.to_string())?;
+    let app = open_workflow_app(reg, f)?;
     let report = app
         .reconcile(crate::jiff_now_ms())
         .map_err(|e| e.to_string())?;
@@ -355,7 +446,7 @@ fn tasks_in(reg: &Registry, f: &WorkflowFile, state: &str) -> Result<Vec<TaskKey
 }
 
 fn move_them(reg: &Registry, f: &WorkflowFile, keys: &[TaskKey], to: &str) -> Result<(), String> {
-    let app = crate::open_app(reg, &f.project, &f.lock).map_err(|e| e.to_string())?;
+    let app = open_workflow_app(reg, f)?;
     let moved = app.move_tasks(keys, to).map_err(|e| e.to_string())?;
     crate::print_warnings(&app);
     println!("moved {moved} task(s) to `{to}`");
@@ -441,7 +532,7 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             if wf.initial == state {
                 return Err(format!(
                     "`{state}` is where new tasks start — set another `initial` in {} first",
-                    f.path.display()
+                    f.display()
                 ));
             }
             if wf.states.len() == 1 {
@@ -484,7 +575,7 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             // leaves `to` declared and defeats the retry it asks for.
             let holders = tasks_in(reg, &f, &from)?;
 
-            let app = crate::open_app(reg, &f.project, &f.lock).map_err(|e| e.to_string())?;
+            let app = open_workflow_app(reg, &f)?;
             app.check_blocked_entries(&holders, &to)
                 .map_err(|e| e.to_string())?;
 
@@ -506,7 +597,11 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             write_workflow(&mut f, &widened)?;
 
             if !holders.is_empty() {
-                move_them(reg, &f, &holders, &to)?;
+                move_them(reg, &f, &holders, &to).map_err(|e| {
+                    format!(
+                        "{e} — `{to}` is now declared alongside `{from}`; finish with `cadet project state rm {from} --move-to {to}`"
+                    )
+                })?;
             }
 
             let mut wf = widened;
@@ -525,7 +620,11 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
                     }
                 }
             }
-            write_workflow(&mut f, &wf)?;
+            write_workflow(&mut f, &wf).map_err(|e| {
+                format!(
+                    "{e} — `{to}` is now declared alongside `{from}`; finish with `cadet project state rm {from} --move-to {to}`"
+                )
+            })?;
             println!("renamed `{from}` to `{to}`");
             Ok(())
         }
@@ -603,23 +702,36 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
         }
         ProjectCmd::Rm { id } => {
             let was_default = reg.default.as_deref() == Some(id.as_str());
+            let removed_backend = reg.find(&id).map(|p| p.backend);
             if !reg.remove_project(&id) {
                 return Err(format!(
                     "unknown project `{id}` — configured project(s): {}",
                     reg.known_projects()
                 ));
             }
+            if reg.index_path().exists() {
+                let index = SqliteIndex::open(&reg.index_path()).map_err(|e| e.to_string())?;
+                index.purge_project(&id).map_err(|e| e.to_string())?;
+            }
+            if credentials::exists(&reg.root) {
+                credentials::remove_project_token(&reg.root, &id)?;
+            }
             reg.save().map_err(|e| e.to_string())?;
+            let untouched = if removed_backend == Some(BackendKind::Remote) {
+                "its remote data was not touched"
+            } else {
+                "its files were not touched"
+            };
             if !was_default {
-                println!("forgot project `{id}` — its files were not touched");
+                println!("forgot project `{id}` — {untouched}");
             } else {
                 match &reg.default {
                     Some(new_default) => println!(
-                        "forgot project `{id}` — its files were not touched; default project is now `{new_default}`"
+                        "forgot project `{id}` — {untouched}; default project is now `{new_default}`"
                     ),
-                    None => println!(
-                        "forgot project `{id}` — its files were not touched; no default project is set"
-                    ),
+                    None => {
+                        println!("forgot project `{id}` — {untouched}; no default project is set")
+                    }
                 }
             }
             Ok(())
@@ -628,6 +740,10 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
             id,
             backend,
             path,
+            url,
+            remote_project,
+            token,
+            token_env,
             prefix,
             name,
             force,
@@ -639,6 +755,10 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
                 id,
                 backend,
                 path,
+                url,
+                remote_project,
+                token,
+                token_env,
                 prefix,
                 name,
                 force,
@@ -656,6 +776,10 @@ struct NewProject {
     id: String,
     backend: Option<BackendArg>,
     path: Option<String>,
+    url: Option<String>,
+    remote_project: Option<String>,
+    token: Option<String>,
+    token_env: Option<String>,
     prefix: Option<String>,
     name: Option<String>,
     force: bool,
@@ -732,12 +856,21 @@ fn list(reg: &Registry) -> Result<(), String> {
         } else {
             " "
         };
-        println!(
-            "{marker} {:<12} {:<9} {}",
-            p.id,
-            p.backend.as_str(),
-            p.path.display()
-        );
+        let location = match p.backend {
+            BackendKind::Remote => {
+                let url = p.url.as_deref().unwrap_or("");
+                match &p.remote_project {
+                    Some(rp) if rp != &p.id => format!("{url} ({rp})"),
+                    _ => url.to_string(),
+                }
+            }
+            BackendKind::Markdown | BackendKind::LocalDb => p
+                .path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+        };
+        println!("{marker} {:<12} {:<9} {location}", p.id, p.backend.as_str());
         for d in &p.dirs {
             println!("{:<24}dir: {}", "", d.display());
         }
@@ -757,6 +890,10 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         id,
         backend,
         path,
+        url,
+        remote_project,
+        token,
+        token_env,
         prefix,
         name,
         force,
@@ -781,11 +918,41 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
             let got = prompt::ask("backend", Some(BackendKind::Markdown.as_str()))
                 .map_err(|e| e.to_string())?;
             BackendKind::parse(&got).ok_or_else(|| {
-                format!("unknown backend `{got}` — expected `markdown` or `local-db`")
+                format!("unknown backend `{got}` — expected `markdown`, `local-db`, or `remote`")
             })?
         }
         None => BackendKind::Markdown,
     };
+
+    if backend == BackendKind::Remote {
+        return add_remote(
+            reg,
+            RemoteProjectArgs {
+                id,
+                path,
+                url,
+                remote_project,
+                token,
+                token_env,
+                prefix,
+                name,
+                force,
+                dirs: resolved_dirs,
+                interactive,
+            },
+        );
+    }
+
+    for (flag, present) in [
+        ("--url", url.is_some()),
+        ("--remote-project", remote_project.is_some()),
+        ("--token", token.is_some()),
+        ("--token-env", token_env.is_some()),
+    ] {
+        if present {
+            return Err(format!("{flag} only applies to `--backend remote`"));
+        }
+    }
 
     let default_path = match backend {
         BackendKind::Markdown => reg
@@ -801,6 +968,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
                 .display()
                 .to_string(),
         ),
+        BackendKind::Remote => unreachable!("handled above"),
     };
 
     let path = match (path, interactive) {
@@ -826,11 +994,15 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     // from a throwaway value ahead of the real `Project` built below.
     let project_toml = Project {
         id: id.clone(),
-        path: root.clone(),
+        path: Some(root.clone()),
         backend,
+        url: None,
+        remote_project: None,
+        token_env: None,
         dirs: vec![],
     }
-    .config_path();
+    .config_path()
+    .expect("local backend has a config path");
 
     // Bound once: `project.toml` appearing or vanishing between here and the
     // adoption guard below would otherwise let a fresh root skip the gate.
@@ -960,6 +1132,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
             // the first `cadet ls` against this project.
             LocalDbBackend::open(&root).map_err(|e| e.to_string())?;
         }
+        BackendKind::Remote => unreachable!("handled above"),
     }
     let body = render_project_toml(
         existing_src.as_deref(),
@@ -973,8 +1146,11 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     std::fs::write(&project_toml, body).map_err(|e| e.to_string())?;
     reg.upsert_project(Project {
         id: id.clone(),
-        path: root.clone(),
+        path: Some(root.clone()),
         backend,
+        url: None,
+        remote_project: None,
+        token_env: None,
         dirs: resolved_dirs.clone(),
     });
     if reg.default.is_none() {
@@ -983,6 +1159,188 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     reg.save().map_err(|e| e.to_string())?;
     println!("created project `{id}` at {}", root.display());
     Ok(())
+}
+
+struct RemoteProjectArgs {
+    id: String,
+    path: Option<String>,
+    url: Option<String>,
+    remote_project: Option<String>,
+    token: Option<String>,
+    token_env: Option<String>,
+    prefix: Option<String>,
+    name: Option<String>,
+    force: bool,
+    dirs: Vec<PathBuf>,
+    interactive: bool,
+}
+
+fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String> {
+    let RemoteProjectArgs {
+        id,
+        path,
+        url,
+        remote_project,
+        token,
+        token_env,
+        prefix,
+        name,
+        force,
+        dirs,
+        interactive,
+    } = args;
+    if path.is_some() {
+        return Err("--path does not apply to `--backend remote`; use --url".into());
+    }
+    let raw_url = match (url, interactive) {
+        (Some(u), _) => u,
+        (None, true) => {
+            let got = prompt::ask("url", None).map_err(|e| e.to_string())?;
+            if got.is_empty() {
+                return Err("a remote URL is required — pass --url".into());
+            }
+            got
+        }
+        (None, false) => return Err("a remote URL is required — pass --url".into()),
+    };
+    let url = normalize_base_url(&raw_url)?;
+    let remote_id = remote_project.as_deref().unwrap_or(&id).to_string();
+    validate_project_id(&remote_id)?;
+    let token_env = token_env
+        .map(|v| credentials::validate_token_env(&v))
+        .transpose()?;
+    let explicit_token = token.map(|v| credentials::validate_token(&v)).transpose()?;
+
+    let existing_project = reg.find(&id).cloned();
+    let origin_changed = existing_project.as_ref().is_some_and(|p| {
+        p.backend != BackendKind::Remote
+            || p.url
+                .as_deref()
+                .and_then(|u| normalize_base_url(u).ok())
+                .as_deref()
+                != Some(url.as_str())
+    });
+    let target_changed = origin_changed
+        || existing_project
+            .as_ref()
+            .is_some_and(|p| p.remote_id() != remote_id);
+
+    let resolved_token = if let Some(ref var) = token_env {
+        credentials::resolve_token_env(var)?
+    } else if let Some(ref tok) = explicit_token {
+        tok.clone()
+    } else {
+        let lookup_id = (!origin_changed).then_some(id.as_str());
+        credentials::resolve_token(&reg.root, lookup_id, &url, None)?
+    };
+    credentials::warn_if_insecure_url(&url);
+
+    let remote =
+        RemoteBackend::new(&url, &remote_id, &resolved_token).map_err(|e| e.to_string())?;
+    let existed = remote.project_exists().map_err(|e| e.to_string())?;
+    if existed {
+        if (prefix.is_some() || name.is_some()) && !force {
+            return Err(format!(
+                "remote project `{remote_id}` already exists — pass --force to change its name or prefix, or omit --prefix/--name to attach"
+            ));
+        }
+        if force {
+            let (existing_toml, version) = remote.load_project_toml().map_err(|e| e.to_string())?;
+            let existing = ProjectConfig::parse(&existing_toml).ok();
+            let (resolved_name, resolved_prefix) =
+                resolve_remote_metadata(&remote_id, existing.as_ref(), name, prefix, interactive)?;
+            let body = render_project_toml(
+                Some(&existing_toml),
+                &remote_id,
+                &resolved_name,
+                &resolved_prefix,
+                reg.workflow.as_ref(),
+            );
+            ProjectConfig::parse(&body)
+                .map_err(|e| format!("generated project config would not parse: {e}"))?;
+            remote
+                .save_project_toml(&body, Some(version))
+                .map_err(|e| e.to_string())?;
+        }
+    } else {
+        let (resolved_name, resolved_prefix) =
+            resolve_remote_metadata(&remote_id, None, name, prefix, interactive)?;
+        let body = render_project_toml(
+            None,
+            &remote_id,
+            &resolved_name,
+            &resolved_prefix,
+            reg.workflow.as_ref(),
+        );
+        ProjectConfig::parse(&body)
+            .map_err(|e| format!("generated project config would not parse: {e}"))?;
+        remote.create_project(&body).map_err(|e| e.to_string())?;
+    }
+
+    if let Some(ref tok) = explicit_token {
+        credentials::save_project_token(&reg.root, &id, tok)?;
+    } else if origin_changed && credentials::exists(&reg.root) {
+        credentials::remove_project_token(&reg.root, &id)?;
+    }
+    if target_changed && reg.index_path().exists() {
+        let index = SqliteIndex::open(&reg.index_path()).map_err(|e| e.to_string())?;
+        index.purge_project(&id).map_err(|e| e.to_string())?;
+    }
+    reg.upsert_project(Project {
+        id: id.clone(),
+        path: None,
+        backend: BackendKind::Remote,
+        url: Some(url.clone()),
+        remote_project,
+        token_env,
+        dirs,
+    });
+    if reg.default.is_none() {
+        reg.default = Some(id.clone());
+    }
+    reg.save().map_err(|e| e.to_string())?;
+    let action = if existed { "attached" } else { "created" };
+    if remote_id != id {
+        println!("{action} remote project `{id}` ({remote_id}) at {url}");
+    } else {
+        println!("{action} remote project `{id}` at {url}");
+    }
+    Ok(())
+}
+
+fn resolve_remote_metadata(
+    remote_id: &str,
+    existing: Option<&ProjectConfig>,
+    name: Option<String>,
+    prefix: Option<String>,
+    interactive: bool,
+) -> Result<(String, String), String> {
+    let default_prefix = existing
+        .map(|c| c.prefix.clone())
+        .unwrap_or_else(|| derive_prefix(remote_id));
+    let default_name = existing
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| derive_name(remote_id));
+    let prefix = match prefix {
+        Some(p) => p,
+        None if interactive => {
+            prompt::ask("prefix", Some(&default_prefix)).map_err(|e| e.to_string())?
+        }
+        None => default_prefix,
+    };
+    let name = match name {
+        Some(n) => n,
+        None if interactive => {
+            prompt::ask("name", Some(&default_name)).map_err(|e| e.to_string())?
+        }
+        None => default_name,
+    };
+    if prefix.trim().is_empty() {
+        return Err(format!(
+            "id `{remote_id}` yields no usable prefix — pass --prefix"
+        ));
+    }
+    Ok((name, prefix))
 }
 
 #[cfg(test)]

@@ -63,9 +63,9 @@ fi
 
 built_path() {
     if [ -n "$binaries" ]; then
-        echo "$binaries/binary-$1/cadet"
+        echo "$binaries/binary-$2/$1"
     else
-        echo "$repo_root/target/$1/release/cadet"
+        echo "$repo_root/target/$2/release/$1"
     fi
 }
 
@@ -85,7 +85,7 @@ if [ -z "$binaries" ]; then
     cd "$repo_root"
     for target in "${targets[@]}"; do
         echo "Building $target..."
-        cargo build --locked --release -p cadet-cli --target-dir "$repo_root/target" --target "$target"
+        cargo build --locked --release -p cadet-cli -p cadet-server --target-dir "$repo_root/target" --target "$target"
     done
 fi
 
@@ -94,19 +94,25 @@ has() {
 }
 
 if has aarch64-apple-darwin && has x86_64-apple-darwin; then
-    echo "Combining the macOS targets into a universal binary..."
+    echo "Combining the macOS targets into universal binaries..."
     lipo -create -output "$stage/cadet-macos-universal" \
-        "$(built_path aarch64-apple-darwin)" \
-        "$(built_path x86_64-apple-darwin)"
+        "$(built_path cadet aarch64-apple-darwin)" \
+        "$(built_path cadet x86_64-apple-darwin)"
     lipo -info "$stage/cadet-macos-universal"
+    lipo -create -output "$stage/cadet-server-macos-universal" \
+        "$(built_path cadet-server aarch64-apple-darwin)" \
+        "$(built_path cadet-server x86_64-apple-darwin)"
+    lipo -info "$stage/cadet-server-macos-universal"
 fi
 
 if has aarch64-unknown-linux-gnu; then
-    cp "$(built_path aarch64-unknown-linux-gnu)" "$stage/cadet-linux-aarch64"
+    cp "$(built_path cadet aarch64-unknown-linux-gnu)" "$stage/cadet-linux-aarch64"
+    cp "$(built_path cadet-server aarch64-unknown-linux-gnu)" "$stage/cadet-server-linux-aarch64"
 fi
 
 if has x86_64-unknown-linux-gnu; then
-    cp "$(built_path x86_64-unknown-linux-gnu)" "$stage/cadet-linux-x86_64"
+    cp "$(built_path cadet x86_64-unknown-linux-gnu)" "$stage/cadet-linux-x86_64"
+    cp "$(built_path cadet-server x86_64-unknown-linux-gnu)" "$stage/cadet-server-linux-x86_64"
 fi
 
 shopt -s nullglob
@@ -120,10 +126,19 @@ fi
 chmod +x "${produced[@]}"
 
 if [ -n "${CADET_RELEASE_EXPECTED_VERSION:-}" ]; then
-    actual="$("$stage/cadet-macos-universal" --version)"
-    if [ "$actual" != "cadet $CADET_RELEASE_EXPECTED_VERSION" ]; then
-        echo "assembled binary version $actual does not match workspace version $CADET_RELEASE_EXPECTED_VERSION" >&2
-        exit 1
+    if [ -e "$stage/cadet-macos-universal" ]; then
+        actual="$("$stage/cadet-macos-universal" --version)"
+        if [ "$actual" != "cadet $CADET_RELEASE_EXPECTED_VERSION" ]; then
+            echo "assembled binary version $actual does not match workspace version $CADET_RELEASE_EXPECTED_VERSION" >&2
+            exit 1
+        fi
+    fi
+    if [ -e "$stage/cadet-server-macos-universal" ]; then
+        actual="$("$stage/cadet-server-macos-universal" --version)"
+        if [ "$actual" != "cadet-server $CADET_RELEASE_EXPECTED_VERSION" ]; then
+            echo "assembled server binary version $actual does not match workspace version $CADET_RELEASE_EXPECTED_VERSION" >&2
+            exit 1
+        fi
     fi
 fi
 

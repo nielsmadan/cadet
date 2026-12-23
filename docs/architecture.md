@@ -18,22 +18,26 @@ high-water mark ([reconcile.md](reconcile.md#gotchas)).
 
 Two pieces of local state are not rebuilt by reconciliation:
 
-- the registry (`config.toml`), which tells a fresh installation where each backend lives;
+- the registry (`config.toml`) and any stored remote tokens (`credentials.toml`), which tell a
+  fresh installation where each backend lives and how to authenticate;
 - the git safety net of each Markdown project, whose undo history goes with it.
 
-The local-db backend is itself canonical storage, so its database is not the same thing as the
-disposable index.
+The local-db and remote backends are themselves canonical storage, so their databases are not
+the same thing as the disposable index.
 
 ## Crates
 
 | Crate | Owns | Depends on |
 |---|---|---|
-| `core` | Task model, `project.toml` parsing, validation, workflow transitions, identity resolution, key-collision resolution, revision hashing, due-date parsing, list filters, the `Backend` trait and its conformance suite | no I/O crates |
+| `core` | Task model, `project.toml` parsing and TOML rendering, shared field codec, validation, workflow transitions, identity resolution, key-collision resolution, revision hashing, due-date parsing, list filters, the `Backend` trait and its conformance suite | no I/O crates |
+| `remote-protocol` | HTTP wire DTOs, `Task` <-> `TaskDto` conversion, `validate_project_id` | `core`, `serde`, `jiff` |
 | `backend-markdown` | One Markdown file per task; frontmatter parsing and splicing; cloud-placeholder probing | `core` |
 | `backend-local-db` | Tasks in a SQLite file, with a change sequence that serves deltas | `core`, `rusqlite` |
+| `backend-remote` | Synchronous HTTP client (`ureq` + `rustls`/`ring`) talking to `cadet-server` | `core`, `remote-protocol`, `ureq`, `rustls` |
 | `store-sqlite` | The disposable read index shared by every project (`SqliteIndex`) | `core`, `rusqlite` |
-| `app` | `App`: reconciliation, the write path, deletion guards, the git safety net | `core`, `store-sqlite`, `backend-markdown` |
-| `cli` | The `cadet` binary: registry, project selection, argument parsing, output | all of the above |
+| `app` | `App`: reconciliation, the write path, deletion guards, offline cache reads, the git safety net | `core`, `store-sqlite`, `backend-markdown` |
+| `cli` | The `cadet` binary: registry, `credentials.toml`, project selection, argument parsing, output | all client crates |
+| `server` | The `cadet-server` HTTP server (`axum`, `tokio`), bearer auth middleware, async `Storage` trait and WAL SQLite implementation | `core`, `remote-protocol`, `rusqlite`, `axum`, `tokio` |
 
 `app` sees backends only through `Box<dyn Backend>`. The index has no trait: `app` holds the
 concrete `SqliteIndex`, and `core` defines only the `IndexView` and `IndexEntry` it reads
@@ -58,8 +62,13 @@ thin caller of `App`.
   prints each warning once per project per invocation, and escapes control and bidirectional
   override characters in it, as it does in the titles, states, fields and bodies of its
   plain-text output, so a hand-written value cannot rewrite the terminal.
-- **The CLI reads `project.toml` itself** for argument checks (field names, states) because
-  `App` does not expose its backend (`load_config` in `crates/cli/src/main.rs`).
+- **The CLI loads project config** for argument checks (field names, states) through
+  `load_config_for_app` and `load_config_with_remote` (`crates/cli/src/main.rs`). For local
+  backends they read `project.toml` directly; for remote projects they call
+  `App::load_project` (or `RemoteBackend::load_project` before `App` is opened), which
+  fetches from the server with `ETag`/`If-None-Match` caching. Offline `ls` and `show` fall
+  back to the cached `project_configs` row in `index.db` via `App::load_cached_project`
+  (`list_project_offline` and `show_task_cached`).
 
 ## How a command runs
 
@@ -78,16 +87,24 @@ thin caller of `App`.
    included, so any command can adopt notes, renumber keys or confirm deletions.
 7. The command runs:
    - `ls` reads the index's display cache. `show` and `edit` read the task from the backend.
-     Prerequisite display and eligibility use a fresh project snapshot when needed. Cadet
+     For remote projects, when the server is unreachable (`BackendError::Unavailable`), `ls`
+     (including `--state`, `--field`, `--all-projects`, `--json`) and `show` (including
+     numeric/prefix lookup, body, fields, dependencies, `--json`) warn on stderr and serve
+     from `index.db`; writes, `--unowned`, and `--eligible` fail fast, and auth/config/TLS
+     errors never fall back to cache.
+     Prerequisite display and eligibility use a fresh project snapshot when needed (reusing
+     the reconciled `index.db` full-task cache on authoritative cursor backends). Cadet
      computes direct waits and invalid graph paths from UID edges and configured terminal
      states; `--eligible` filters waits out of the list. The scan is shared across the list,
      and claim rechecks prerequisites under the same project lock as ownership. A dependency
      edit and deletion check use a complete project snapshot before writing.
-   - Writes go through `App` (`crates/app/src/write.rs`): validate in `core`, then
+   - Writes go through `App` (`crates/app/src/write.rs`): validate in `core`, allocate keys
+     via `Backend::allocate_key_number` when supported (else local `high_water`), then
      `Backend::put` with the revision the task was read at, then refresh the display cache
-     with a fresh `scan(None)`, then commit the written files to the git safety net. A failed
-     cache refresh or commit becomes a warning, never an error, because the backend write has
-     already landed and a retry would duplicate it.
+     (via incremental delta reconcile when a cursor exists, or `scan(None)` on Markdown), then
+     commit the written files to the git safety net. A failed cache refresh or commit becomes
+     a warning, never an error, because the backend write has already landed and a retry would
+     duplicate it.
    - `undo` resets the safety net and then reconciles with immediate deletion
      (`App::reconcile_after_undo`).
 
@@ -99,8 +116,9 @@ at least once, so command latency grows with the folder size.
 - `crates/core/src/conformance.rs`: the contract every backend must pass (round-trip of every
   persisted field, a default `put` carrying a task forward unchanged, stale-revision rejection,
   scans seeing external changes, complete `scan(None)`, deletion, deltas reconstructing the
-  snapshot). Both backends' `tests/backend.rs` run it, and
-  `crates/core/tests/conformance.rs` proves it fails a deliberately broken backend.
+  snapshot). All three backends' `tests/backend.rs` run it (`backend-remote` over real HTTP
+  against a live `cadet-server`), and `crates/core/tests/conformance.rs` proves it fails a
+  deliberately broken backend.
 - `crates/app/tests/properties.rs`: deleting the index and reconciling again yields the same
   tasks with the same keys.
 - `crates/app/tests/reconcile.rs` and `crates/cli/tests/cli.rs`: end-to-end behaviour of

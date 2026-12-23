@@ -1,14 +1,14 @@
 use super::{
     AssignmentMode, Priority, Project, Registry, apply_assignment, check_title,
-    extract_description_tags, extract_tags, load_config, parse_priority, parse_tag, priority_label,
-    reject_duplicate_names, reject_flag_collisions,
+    extract_description_tags, extract_tags, load_config_with_remote, parse_priority, parse_tag,
+    priority_label, reject_duplicate_names, reject_flag_collisions,
 };
 use crate::prompt::{self, PromptInput};
 use cadet_app::{TaskChanges, TaskDraft};
+use cadet_backend_remote::RemoteBackend;
 use cadet_core::{FieldValue, ProjectConfig, resolve_due};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
-use std::path::Path;
 
 pub struct Options {
     pub title: Vec<String>,
@@ -38,7 +38,7 @@ struct Seed {
 
 struct Context<'a> {
     cfg: &'a ProjectConfig,
-    config_path: &'a Path,
+    config_path: &'a str,
     global_due: Option<&'a str>,
     today: jiff::civil::Date,
     is_tty: bool,
@@ -48,9 +48,10 @@ pub fn prepare(
     options: Options,
     reg: &Registry,
     project: &Project,
+    remote: Option<&RemoteBackend>,
     today: jiff::civil::Date,
 ) -> Result<Option<TaskDraft>, Box<dyn std::error::Error>> {
-    let (cfg, config_path) = load_config(project)?;
+    let (cfg, config_path) = load_config_with_remote(reg, project, remote)?;
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let mut writer = std::io::stderr();
@@ -108,7 +109,7 @@ fn prepare_with<R: BufRead, W: Write>(
 fn resolve_seed(
     options: Options,
     cfg: &ProjectConfig,
-    config_path: &Path,
+    config_path: &str,
     global_due: Option<&str>,
 ) -> Result<Seed, String> {
     reject_duplicate_names(&options.set)?;
@@ -547,7 +548,7 @@ terminal = ["done"]
             options,
             Context {
                 cfg: &cfg,
-                config_path: Path::new("/tmp/project.toml"),
+                config_path: "/tmp/project.toml",
                 global_due: None,
                 today: "2026-08-09".parse().unwrap(),
                 is_tty,
@@ -692,7 +693,7 @@ required = true
             options(&[]),
             Context {
                 cfg: &cfg,
-                config_path: Path::new("/tmp/project.toml"),
+                config_path: "/tmp/project.toml",
                 global_due: None,
                 today: "2026-08-09".parse().unwrap(),
                 is_tty: true,
@@ -732,7 +733,7 @@ type = "text"
             options(&[]),
             Context {
                 cfg: &cfg,
-                config_path: Path::new("/tmp/project.toml"),
+                config_path: "/tmp/project.toml",
                 global_due: None,
                 today: "2026-08-09".parse().unwrap(),
                 is_tty: true,

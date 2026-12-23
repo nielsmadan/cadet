@@ -345,6 +345,74 @@ impl ProjectConfig {
             require_hold_reason,
         })
     }
+
+    pub fn render_toml(&self) -> String {
+        let mut doc = toml_edit::DocumentMut::new();
+
+        let mut project = toml_edit::Table::new();
+        project["id"] = toml_edit::value(self.id.as_str());
+        project["name"] = toml_edit::value(self.name.as_str());
+        project["prefix"] = toml_edit::value(self.prefix.as_str());
+        doc["project"] = toml_edit::Item::Table(project);
+
+        let mut tasks = toml_edit::Table::new();
+        tasks["match"] = toml_edit::value(match self.match_mode {
+            MatchMode::Frontmatter => "frontmatter",
+            MatchMode::All => "all",
+        });
+        if !self.include.is_empty() {
+            tasks["include"] = toml_edit::value(to_array(&self.include));
+        }
+        if !self.exclude.is_empty() {
+            tasks["exclude"] = toml_edit::value(to_array(&self.exclude));
+        }
+        doc["tasks"] = toml_edit::Item::Table(tasks);
+
+        let mut workflow = toml_edit::Table::new();
+        self.workflow.write_into(&mut workflow);
+        doc["workflow"] = toml_edit::Item::Table(workflow);
+
+        if !self.defaults.is_empty() {
+            let mut defaults = toml_edit::Table::new();
+            self.defaults.write_into(&mut defaults);
+            doc["defaults"] = toml_edit::Item::Table(defaults);
+        }
+
+        if self.require_hold_reason {
+            let mut rules = toml_edit::Table::new();
+            rules["require_hold_reason"] = toml_edit::value(true);
+            doc["rules"] = toml_edit::Item::Table(rules);
+        }
+
+        if !self.fields.is_empty() {
+            let mut arr = toml_edit::ArrayOfTables::new();
+            for def in &self.fields {
+                let mut t = toml_edit::Table::new();
+                t["name"] = toml_edit::value(def.name.as_str());
+                match &def.ty {
+                    FieldType::Str => t["type"] = toml_edit::value("str"),
+                    FieldType::Text => t["type"] = toml_edit::value("text"),
+                    FieldType::Int => t["type"] = toml_edit::value("int"),
+                    FieldType::Float => t["type"] = toml_edit::value("float"),
+                    FieldType::Bool => t["type"] = toml_edit::value("bool"),
+                    FieldType::Date => t["type"] = toml_edit::value("date"),
+                    FieldType::DateTime => t["type"] = toml_edit::value("datetime"),
+                    FieldType::ListStr => t["type"] = toml_edit::value("list<string>"),
+                    FieldType::Enum(values) => {
+                        t["type"] = toml_edit::value("enum");
+                        t["values"] = toml_edit::value(to_array(values));
+                    }
+                }
+                if def.required {
+                    t["required"] = toml_edit::value(true);
+                }
+                arr.push(t);
+            }
+            doc["fields"] = toml_edit::Item::ArrayOfTables(arr);
+        }
+
+        doc.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -591,5 +659,114 @@ doing = ["done"]
         assert!(out.contains("# and me"), "{out}");
         assert!(out.contains("mystery = 7"), "{out}");
         assert_eq!(workflow_of(&out).unwrap(), wf);
+    }
+
+    #[test]
+    fn render_toml_round_trips_all_field_types_workflow_tasks_and_defaults() {
+        let mut transitions = std::collections::BTreeMap::new();
+        transitions.insert("todo".to_string(), vec!["doing".to_string()]);
+        transitions.insert("doing".to_string(), vec!["done".to_string()]);
+        transitions.insert("done".to_string(), vec![]);
+
+        let cfg = ProjectConfig {
+            id: "work".into(),
+            name: "Work".into(),
+            prefix: "WRK".into(),
+            match_mode: MatchMode::All,
+            include: vec!["tasks/**/*.md".into()],
+            exclude: vec!["archive/**".into()],
+            workflow: Workflow {
+                states: vec!["todo".into(), "doing".into(), "done".into()],
+                initial: "todo".into(),
+                terminal: vec!["done".into()],
+                transitions,
+            },
+            defaults: Defaults {
+                due: Some("+7d".into()),
+            },
+            fields: vec![
+                FieldDef {
+                    name: "s".into(),
+                    ty: FieldType::Str,
+                    required: true,
+                },
+                FieldDef {
+                    name: "t".into(),
+                    ty: FieldType::Text,
+                    required: false,
+                },
+                FieldDef {
+                    name: "i".into(),
+                    ty: FieldType::Int,
+                    required: false,
+                },
+                FieldDef {
+                    name: "f".into(),
+                    ty: FieldType::Float,
+                    required: false,
+                },
+                FieldDef {
+                    name: "b".into(),
+                    ty: FieldType::Bool,
+                    required: false,
+                },
+                FieldDef {
+                    name: "d".into(),
+                    ty: FieldType::Date,
+                    required: false,
+                },
+                FieldDef {
+                    name: "dt".into(),
+                    ty: FieldType::DateTime,
+                    required: false,
+                },
+                FieldDef {
+                    name: "e".into(),
+                    ty: FieldType::Enum(vec!["alpha".into(), "beta".into()]),
+                    required: true,
+                },
+                FieldDef {
+                    name: "l".into(),
+                    ty: FieldType::ListStr,
+                    required: true,
+                },
+                FieldDef {
+                    name: "hold_reason".into(),
+                    ty: FieldType::Text,
+                    required: false,
+                },
+            ],
+            require_hold_reason: true,
+        };
+
+        let rendered = cfg.render_toml();
+        assert_eq!(ProjectConfig::parse(&rendered).unwrap(), cfg);
+    }
+
+    #[test]
+    fn render_toml_omits_defaults_and_fields_when_empty() {
+        let cfg = ProjectConfig {
+            id: "minimal".into(),
+            name: "Minimal".into(),
+            prefix: "MIN".into(),
+            match_mode: MatchMode::Frontmatter,
+            include: vec![],
+            exclude: vec![],
+            workflow: Workflow {
+                states: vec!["open".into(), "closed".into()],
+                initial: "open".into(),
+                terminal: vec!["closed".into()],
+                transitions: Default::default(),
+            },
+            defaults: Defaults::default(),
+            fields: vec![],
+            require_hold_reason: false,
+        };
+
+        let rendered = cfg.render_toml();
+        assert!(!rendered.contains("[defaults]"), "{rendered}");
+        assert!(!rendered.contains("[[fields]]"), "{rendered}");
+        assert!(!rendered.contains("[rules]"), "{rendered}");
+        assert_eq!(ProjectConfig::parse(&rendered).unwrap(), cfg);
     }
 }

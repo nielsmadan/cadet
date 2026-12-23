@@ -1,0 +1,1085 @@
+use cadet_core::{FieldValue, Priority, Task, TaskKey, TaskUid, revision};
+use cadet_server::storage::sqlite::SqliteStorage;
+use cadet_server::storage::{ScanResult, Storage, StorageError};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+fn config_with_fields(id: &str, prefix: &str, states: &[&str], fields: &str) -> String {
+    let states_toml = states
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let initial = states[0];
+    let terminal = states[states.len() - 1];
+    format!(
+        "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"{prefix}\"\n\n\
+         [tasks]\nmatch = \"frontmatter\"\n\n\
+         [workflow]\nstates = [{states_toml}]\ninitial = \"{initial}\"\nterminal = [\"{terminal}\"]\n\n\
+         {fields}"
+    )
+}
+
+fn base_config(id: &str) -> String {
+    config_with_fields(
+        id,
+        "WRK",
+        &["todo", "doing", "done"],
+        "[[fields]]\nname = \"count\"\ntype = \"int\"\n\n\
+         [[fields]]\nname = \"score\"\ntype = \"float\"\n\n\
+         [[fields]]\nname = \"flag\"\ntype = \"bool\"\n\n\
+         [[fields]]\nname = \"when\"\ntype = \"date\"\n\n\
+         [[fields]]\nname = \"label\"\ntype = \"string\"\n\n\
+         [[fields]]\nname = \"items\"\ntype = \"list<string>\"\n",
+    )
+}
+
+fn sample_task(key_num: u32, title: &str) -> Task {
+    Task {
+        uid: TaskUid::generate(),
+        key: TaskKey::new("WRK", key_num),
+        title: title.into(),
+        state: "todo".into(),
+        created: "2026-01-02T03:04:05.123456Z".parse().unwrap(),
+        updated: "2026-01-03T04:05:06.654321Z".parse().unwrap(),
+        due: Some("2026-8-10".into()),
+        priority: Priority::High,
+        tags: vec!["a,b".into(), " quoted ".into(), "#hash".into()],
+        renumbered_from: Some(TaskKey::new("OLD", key_num + 10)),
+        possible_duplicate_of: Some(TaskUid::generate()),
+        depends_on: vec![TaskUid::generate().as_str().into(), "legacy-ref".into()],
+        fields: BTreeMap::new(),
+        body: "---\ntitle: fake\n---\nbody\tline\n".into(),
+    }
+}
+
+async fn assert_contract_health_check(s: &dyn Storage) {
+    s.health_check().await.unwrap();
+}
+
+async fn assert_contract_projects_and_config_cas(s: &dyn Storage) {
+    assert!(s.list_projects().await.unwrap().is_empty());
+    assert!(s.get_project("missing").await.unwrap().is_none());
+
+    let bad_id = s
+        .create_project("../bad".into(), base_config("../bad"))
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_id, StorageError::BadRequest(_)), "{bad_id:?}");
+
+    let bad_toml = s
+        .create_project("work".into(), "not toml {{{".into())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(bad_toml, StorageError::BadRequest(_)),
+        "{bad_toml:?}"
+    );
+
+    let mismatch = s
+        .create_project("work".into(), base_config("other"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(mismatch, StorageError::BadRequest(_)),
+        "{mismatch:?}"
+    );
+
+    let p_b = s
+        .create_project("beta".into(), base_config("beta"))
+        .await
+        .unwrap();
+    let p_a = s
+        .create_project("alpha".into(), base_config("alpha"))
+        .await
+        .unwrap();
+    assert_eq!(p_a.config_version, 1);
+    assert_eq!(p_a.change_seq, 0);
+
+    let dup = s
+        .create_project("alpha".into(), base_config("alpha"))
+        .await
+        .unwrap_err();
+    assert!(matches!(dup, StorageError::Conflict(_)), "{dup:?}");
+
+    let list = s.list_projects().await.unwrap();
+    assert_eq!(list, vec![p_a.clone(), p_b]);
+    assert_eq!(s.get_project("alpha").await.unwrap(), Some(p_a));
+
+    let mut t = sample_task(1, "active");
+    t.state = "doing".into();
+    t.fields.insert("count".into(), FieldValue::Int(42));
+    s.put_task("alpha", t.clone(), None).await.unwrap();
+
+    let ScanResult::Snapshot {
+        cursor: old_cursor, ..
+    } = s.scan("alpha", None).await.unwrap()
+    else {
+        panic!("expected snapshot");
+    };
+
+    let stale = s
+        .save_project_config("alpha", base_config("alpha"), Some(99))
+        .await
+        .unwrap_err();
+    assert!(matches!(stale, StorageError::RevisionMismatch), "{stale:?}");
+
+    let drop_state = s
+        .save_project_config(
+            "alpha",
+            config_with_fields("alpha", "WRK", &["todo", "done"], ""),
+            Some(1),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(drop_state, StorageError::Conflict(_)),
+        "{drop_state:?}"
+    );
+
+    let coerced_cfg = config_with_fields(
+        "alpha",
+        "WRK",
+        &["todo", "doing", "done"],
+        "[[fields]]\nname = \"count\"\ntype = \"string\"\n",
+    );
+    let updated_proj = s
+        .save_project_config("alpha", coerced_cfg.clone(), Some(1))
+        .await
+        .unwrap();
+    assert_eq!(updated_proj.config_version, 2);
+    assert_eq!(updated_proj.change_seq, 2);
+    assert_eq!(updated_proj.config_toml, coerced_cfg);
+
+    let ScanResult::Snapshot { tasks, cursor } = s.scan("alpha", Some(&old_cursor)).await.unwrap()
+    else {
+        panic!("config edit must raise prune_floor and force a snapshot");
+    };
+    assert_ne!(cursor, old_cursor);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0].fields.get("count"),
+        Some(&FieldValue::Str("42".into()))
+    );
+
+    let missing_save = s
+        .save_project_config("missing", base_config("missing"), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(missing_save, StorageError::ProjectNotFound(_)),
+        "{missing_save:?}"
+    );
+
+    let bad_save_toml = s
+        .save_project_config("alpha", "not toml {{{".into(), Some(2))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(bad_save_toml, StorageError::BadRequest(_)),
+        "{bad_save_toml:?}"
+    );
+
+    let bad_save_id = s
+        .save_project_config("alpha", base_config("beta"), Some(2))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(bad_save_id, StorageError::BadRequest(_)),
+        "{bad_save_id:?}"
+    );
+
+    let drop_unused_state_cfg = config_with_fields("alpha", "WRK", &["doing", "done"], "");
+    let unconditional = s
+        .save_project_config("alpha", drop_unused_state_cfg.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(unconditional.config_version, 3);
+    assert_eq!(unconditional.config_toml, drop_unused_state_cfg);
+}
+
+async fn assert_contract_task_crud_and_undeclared_fields(s: &dyn Storage) {
+    s.create_project("crud".into(), base_config("crud"))
+        .await
+        .unwrap();
+
+    let mut task = sample_task(1, r#"- "Ship: v2" #1 -- [now]"#);
+    task.fields.insert("count".into(), FieldValue::Int(-7));
+    task.fields.insert("score".into(), FieldValue::Float(3.5));
+    task.fields.insert("flag".into(), FieldValue::Bool(true));
+    task.fields
+        .insert("when".into(), FieldValue::Date("2026-12-22".into()));
+    task.fields
+        .insert("label".into(), FieldValue::Str("a\nb".into()));
+    task.fields.insert(
+        "items".into(),
+        FieldValue::List(vec!["".into(), "x,y".into()]),
+    );
+
+    let (rev, seq1) = s.put_task("crud", task.clone(), None).await.unwrap();
+    assert_eq!(seq1, 1);
+    assert_eq!(rev, revision(&task));
+    assert_eq!(
+        s.get_task("crud", task.uid.clone()).await.unwrap(),
+        Some(task.clone())
+    );
+
+    let mut empty_list_task = sample_task(1, "same key allowed");
+    empty_list_task
+        .fields
+        .insert("items".into(), FieldValue::List(vec![]));
+    s.put_task("crud", empty_list_task.clone(), None)
+        .await
+        .unwrap();
+    let got_empty = s
+        .get_task("crud", empty_list_task.uid.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got_empty.fields.get("items"),
+        Some(&FieldValue::List(vec![]))
+    );
+
+    let reduced_cfg = config_with_fields(
+        "crud",
+        "WRK",
+        &["todo", "doing", "done"],
+        "[[fields]]\nname = \"label\"\ntype = \"string\"\n",
+    );
+    s.save_project_config("crud", reduced_cfg, Some(1))
+        .await
+        .unwrap();
+
+    let mut hidden_view = s.get_task("crud", task.uid.clone()).await.unwrap().unwrap();
+    assert_eq!(hidden_view.fields.get("count"), None);
+    let expected_hidden_rev = revision(&hidden_view);
+    hidden_view.title = "updated while count undeclared".into();
+    let (rev2, _) = s
+        .put_task("crud", hidden_view.clone(), Some(expected_hidden_rev))
+        .await
+        .unwrap();
+    assert_eq!(rev2, revision(&hidden_view));
+
+    s.save_project_config("crud", base_config("crud"), Some(2))
+        .await
+        .unwrap();
+    let restored = s.get_task("crud", task.uid.clone()).await.unwrap().unwrap();
+    assert_eq!(restored.title, "updated while count undeclared");
+    assert_eq!(restored.fields.get("count"), Some(&FieldValue::Int(-7)));
+    assert_eq!(
+        restored.fields.get("items"),
+        Some(&FieldValue::List(vec!["".into(), "x,y".into()]))
+    );
+
+    let mut minimal_normal = Task {
+        uid: TaskUid::generate(),
+        key: TaskKey::new("WRK", 2),
+        title: "normal priority minimal".into(),
+        state: "todo".into(),
+        created: "2026-01-02T03:04:05Z".parse().unwrap(),
+        updated: "2026-01-02T03:04:05Z".parse().unwrap(),
+        due: None,
+        priority: Priority::Normal,
+        tags: vec![],
+        renumbered_from: None,
+        possible_duplicate_of: None,
+        depends_on: vec![],
+        fields: BTreeMap::new(),
+        body: String::new(),
+    };
+    s.put_task("crud", minimal_normal.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_task("crud", minimal_normal.uid.clone())
+            .await
+            .unwrap(),
+        Some(minimal_normal.clone())
+    );
+
+    minimal_normal.uid = TaskUid::generate();
+    minimal_normal.key = TaskKey::new("WRK", 3);
+    minimal_normal.priority = Priority::Low;
+    s.put_task("crud", minimal_normal.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_task("crud", minimal_normal.uid.clone())
+            .await
+            .unwrap(),
+        Some(minimal_normal)
+    );
+
+    let mut shrunk = restored.clone();
+    shrunk.fields.remove("label");
+    shrunk.tags = vec!["only-tag".into()];
+    shrunk.depends_on.clear();
+    s.put_task("crud", shrunk.clone(), None).await.unwrap();
+    let got_shrunk = s
+        .get_task("crud", shrunk.uid.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_shrunk, shrunk);
+
+    let hide_count_cfg = config_with_fields(
+        "crud",
+        "WRK",
+        &["todo", "doing", "done"],
+        "[[fields]]\nname = \"label\"\ntype = \"string\"\n",
+    );
+    s.save_project_config("crud", hide_count_cfg, None)
+        .await
+        .unwrap();
+    s.delete_task("crud", shrunk.uid.clone(), None)
+        .await
+        .unwrap();
+
+    let revived_empty = Task {
+        uid: shrunk.uid.clone(),
+        key: TaskKey::new("WRK", 9),
+        title: "revived without children".into(),
+        state: "todo".into(),
+        created: "2026-01-04T00:00:00Z".parse().unwrap(),
+        updated: "2026-01-04T00:00:00Z".parse().unwrap(),
+        due: None,
+        priority: Priority::Normal,
+        tags: vec![],
+        renumbered_from: None,
+        possible_duplicate_of: None,
+        depends_on: vec![],
+        fields: BTreeMap::new(),
+        body: String::new(),
+    };
+    s.put_task("crud", revived_empty.clone(), None)
+        .await
+        .unwrap();
+    s.save_project_config("crud", base_config("crud"), None)
+        .await
+        .unwrap();
+    let after_redeclare = s
+        .get_task("crud", revived_empty.uid.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_redeclare, revived_empty);
+}
+
+async fn assert_contract_conditional_writes_and_missing_targets(s: &dyn Storage) {
+    let missing_uid = TaskUid::generate();
+    assert!(matches!(
+        s.get_task("nope", missing_uid.clone()).await.unwrap_err(),
+        StorageError::ProjectNotFound(_)
+    ));
+    assert!(matches!(
+        s.put_task("nope", sample_task(1, "x"), None)
+            .await
+            .unwrap_err(),
+        StorageError::ProjectNotFound(_)
+    ));
+    assert!(matches!(
+        s.delete_task("nope", missing_uid.clone(), None)
+            .await
+            .unwrap_err(),
+        StorageError::ProjectNotFound(_)
+    ));
+    assert!(matches!(
+        s.scan("nope", None).await.unwrap_err(),
+        StorageError::ProjectNotFound(_)
+    ));
+    assert!(matches!(
+        s.unowned_task_uids("nope").await.unwrap_err(),
+        StorageError::ProjectNotFound(_)
+    ));
+    assert!(matches!(
+        s.allocate_key_number("nope", "WRK").await.unwrap_err(),
+        StorageError::ProjectNotFound(_)
+    ));
+
+    s.create_project("cas".into(), base_config("cas"))
+        .await
+        .unwrap();
+
+    let mut task = sample_task(1, "v1");
+    let bogus_rev = revision(&task);
+    assert!(matches!(
+        s.put_task("cas", task.clone(), Some(bogus_rev))
+            .await
+            .unwrap_err(),
+        StorageError::RevisionMismatch
+    ));
+    assert!(matches!(
+        s.delete_task("cas", task.uid.clone(), None)
+            .await
+            .unwrap_err(),
+        StorageError::NotFound(_)
+    ));
+
+    let (rev1, _) = s.put_task("cas", task.clone(), None).await.unwrap();
+    task.title = "v2".into();
+    let (rev2, _) = s
+        .put_task("cas", task.clone(), Some(rev1.clone()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.put_task("cas", task.clone(), Some(rev1.clone()))
+            .await
+            .unwrap_err(),
+        StorageError::RevisionMismatch
+    ));
+    assert!(matches!(
+        s.delete_task("cas", task.uid.clone(), Some(rev1))
+            .await
+            .unwrap_err(),
+        StorageError::RevisionMismatch
+    ));
+    s.delete_task("cas", task.uid.clone(), Some(rev2))
+        .await
+        .unwrap();
+    assert!(s.get_task("cas", task.uid).await.unwrap().is_none());
+}
+
+async fn assert_contract_unowned_task_uids(s: &dyn Storage) {
+    s.create_project("no-owner".into(), base_config("no-owner"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.unowned_task_uids("no-owner").await.unwrap_err(),
+        StorageError::UnsafeOwnership(_)
+    ));
+
+    let required_owner_cfg = config_with_fields(
+        "req-owner",
+        "WRK",
+        &["todo", "done"],
+        "[[fields]]\nname = \"owner\"\ntype = \"string\"\nrequired = true\n",
+    );
+    s.create_project("req-owner".into(), required_owner_cfg)
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.unowned_task_uids("req-owner").await.unwrap_err(),
+        StorageError::UnsafeOwnership(_)
+    ));
+
+    let int_owner_cfg = config_with_fields(
+        "int-owner",
+        "WRK",
+        &["todo", "done"],
+        "[[fields]]\nname = \"owner\"\ntype = \"int\"\n",
+    );
+    s.create_project("int-owner".into(), int_owner_cfg)
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.unowned_task_uids("int-owner").await.unwrap_err(),
+        StorageError::UnsafeOwnership(_)
+    ));
+
+    let owner_cfg = config_with_fields(
+        "owned",
+        "WRK",
+        &["todo", "done"],
+        "[[fields]]\nname = \"owner\"\ntype = \"string\"\n",
+    );
+    s.create_project("owned".into(), owner_cfg).await.unwrap();
+
+    let mut owned = sample_task(1, "owned");
+    owned
+        .fields
+        .insert("owner".into(), FieldValue::Str("alice".into()));
+    let unowned = sample_task(2, "unowned");
+    s.put_task("owned", owned, None).await.unwrap();
+    s.put_task("owned", unowned.clone(), None).await.unwrap();
+
+    let uids = s.unowned_task_uids("owned").await.unwrap();
+    assert_eq!(uids, vec![unowned.uid]);
+}
+
+async fn assert_contract_cross_project_isolation(s: &dyn Storage) {
+    let cfg_a = config_with_fields(
+        "iso-a",
+        "WRK",
+        &["todo", "done"],
+        "[[fields]]\nname = \"owner\"\ntype = \"string\"\n\n\
+         [[fields]]\nname = \"count\"\ntype = \"int\"\n",
+    );
+    let cfg_b = config_with_fields(
+        "iso-b",
+        "WRK",
+        &["todo", "done"],
+        "[[fields]]\nname = \"owner\"\ntype = \"string\"\n\n\
+         [[fields]]\nname = \"count\"\ntype = \"int\"\n",
+    );
+    s.create_project("iso-a".into(), cfg_a).await.unwrap();
+    s.create_project("iso-b".into(), cfg_b).await.unwrap();
+
+    let shared_uid = TaskUid::generate();
+    let mut task_a = sample_task(1, "project a");
+    task_a.uid = shared_uid.clone();
+    task_a.fields.insert("count".into(), FieldValue::Int(1));
+
+    let mut task_b = sample_task(1, "project b");
+    task_b.uid = shared_uid.clone();
+    task_b.fields.insert("count".into(), FieldValue::Int(2));
+    task_b
+        .fields
+        .insert("owner".into(), FieldValue::Str("bob".into()));
+
+    s.put_task("iso-a", task_a.clone(), None).await.unwrap();
+    s.put_task("iso-b", task_b.clone(), None).await.unwrap();
+
+    assert_eq!(
+        s.unowned_task_uids("iso-a").await.unwrap(),
+        vec![shared_uid.clone()]
+    );
+    assert_eq!(s.unowned_task_uids("iso-b").await.unwrap(), Vec::new());
+
+    let coerced_a = config_with_fields(
+        "iso-a",
+        "WRK",
+        &["todo", "done"],
+        "[[fields]]\nname = \"owner\"\ntype = \"string\"\n\n\
+         [[fields]]\nname = \"count\"\ntype = \"string\"\n",
+    );
+    s.save_project_config("iso-a", coerced_a, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_task("iso-b", shared_uid.clone()).await.unwrap(),
+        Some(task_b.clone())
+    );
+
+    s.delete_task("iso-a", shared_uid.clone(), None)
+        .await
+        .unwrap();
+    assert!(
+        s.get_task("iso-a", shared_uid.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        s.get_task("iso-b", shared_uid.clone()).await.unwrap(),
+        Some(task_b)
+    );
+}
+
+#[tokio::test]
+async fn sqlite_storage_satisfies_contract_in_memory() {
+    let storage = SqliteStorage::open_in_memory(2_592_000).unwrap();
+    assert_contract_health_check(&storage).await;
+    assert_contract_projects_and_config_cas(&storage).await;
+    assert_contract_task_crud_and_undeclared_fields(&storage).await;
+    assert_contract_conditional_writes_and_missing_targets(&storage).await;
+    assert_contract_unowned_task_uids(&storage).await;
+    assert_contract_cross_project_isolation(&storage).await;
+}
+
+#[tokio::test]
+async fn allocate_key_number_is_monotonic_and_concurrent() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = SqliteStorage::open(&dir.path().join("cadet.db"), 2_592_000).unwrap();
+    storage.health_check().await.unwrap();
+    storage
+        .create_project("keys".into(), base_config("keys"))
+        .await
+        .unwrap();
+
+    let bad_prefix = storage
+        .allocate_key_number("keys", "OTH")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(bad_prefix, StorageError::BadRequest(_)),
+        "{bad_prefix:?}"
+    );
+
+    let mut handles = Vec::new();
+    for _ in 0..24 {
+        let s = storage.clone();
+        handles.push(tokio::spawn(async move {
+            s.allocate_key_number("keys", "WRK").await.unwrap()
+        }));
+    }
+    let mut got = Vec::new();
+    for h in handles {
+        got.push(h.await.unwrap());
+    }
+    got.sort_unstable();
+    let expected: Vec<u32> = (1..=24).collect();
+    assert_eq!(got, expected);
+
+    let jumped = sample_task(50, "jumped");
+    storage
+        .put_task("keys", jumped.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.allocate_key_number("keys", "WRK").await.unwrap(),
+        51
+    );
+
+    storage.delete_task("keys", jumped.uid, None).await.unwrap();
+    assert_eq!(
+        storage.allocate_key_number("keys", "WRK").await.unwrap(),
+        52
+    );
+
+    let mut foreign_prefix = sample_task(500, "foreign prefix");
+    foreign_prefix.key = TaskKey::new("OTH", 500);
+    storage
+        .put_task("keys", foreign_prefix, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.allocate_key_number("keys", "WRK").await.unwrap(),
+        53
+    );
+
+    let mut max_task = sample_task(1, "max key");
+    max_task.key = TaskKey::new("WRK", u32::MAX);
+    storage.put_task("keys", max_task, None).await.unwrap();
+    let exhausted = storage
+        .allocate_key_number("keys", "WRK")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(exhausted, StorageError::KeySpaceExhausted(_)),
+        "{exhausted:?}"
+    );
+}
+
+#[tokio::test]
+async fn health_check_does_not_grow_wal_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("wal-check.db");
+    let storage = SqliteStorage::open(&db_path, 60).unwrap();
+    storage
+        .create_project("p".into(), base_config("p"))
+        .await
+        .unwrap();
+    drop(storage);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(conn);
+
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+    let before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
+    let storage = SqliteStorage::open(&db_path, 60).unwrap();
+    for _ in 0..5 {
+        storage.health_check().await.unwrap();
+    }
+
+    let after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn multi_client_cursors_tombstone_retention_and_epoch_fallback() {
+    let storage = SqliteStorage::open_in_memory(60).unwrap();
+    storage
+        .create_project("sync".into(), base_config("sync"))
+        .await
+        .unwrap();
+
+    let t1 = sample_task(1, "one");
+    let t2 = sample_task(2, "two");
+    storage.put_task("sync", t1.clone(), None).await.unwrap();
+    storage.put_task("sync", t2.clone(), None).await.unwrap();
+
+    let ScanResult::Delta {
+        upserts: legacy_upserts,
+        cursor: cursor_after_puts,
+        ..
+    } = storage.scan("sync", Some("0")).await.unwrap()
+    else {
+        panic!("bare 0 cursor must be accepted while prune_floor < 0");
+    };
+    assert_eq!(legacy_upserts.len(), 2);
+
+    let epoch = cursor_after_puts.split_once(':').unwrap().0.to_string();
+    for bad_cursor in [
+        "other-epoch:0".to_string(),
+        "garbage".to_string(),
+        format!("{epoch}:+1"),
+        format!("{epoch}:-1"),
+        format!("{epoch}:999"),
+    ] {
+        let res = storage.scan("sync", Some(&bad_cursor)).await.unwrap();
+        assert!(
+            matches!(res, ScanResult::Snapshot { .. }),
+            "expected snapshot fallback for cursor `{bad_cursor}`"
+        );
+    }
+
+    storage
+        .delete_task("sync", t1.uid.clone(), None)
+        .await
+        .unwrap();
+
+    let ScanResult::Delta {
+        deletes: client_a_deletes,
+        cursor: cursor_a,
+        ..
+    } = storage
+        .scan("sync", Some(&cursor_after_puts))
+        .await
+        .unwrap()
+    else {
+        panic!("client A expected delta");
+    };
+    assert_eq!(client_a_deletes, vec![t1.uid.clone()]);
+
+    let ScanResult::Delta {
+        deletes: client_b_deletes,
+        ..
+    } = storage
+        .scan("sync", Some(&cursor_after_puts))
+        .await
+        .unwrap()
+    else {
+        panic!("client A scan must not prune tombstones needed by client B");
+    };
+    assert_eq!(client_b_deletes, vec![t1.uid.clone()]);
+
+    storage.put_task("sync", t1.clone(), None).await.unwrap();
+    let ScanResult::Delta {
+        upserts: revived,
+        deletes: revived_deletes,
+        cursor: cursor_after_revive,
+    } = storage.scan("sync", Some(&cursor_a)).await.unwrap()
+    else {
+        panic!("expected delta after revive");
+    };
+    assert_eq!(revived.len(), 1);
+    assert_eq!(revived[0].uid, t1.uid);
+    assert!(revived_deletes.is_empty());
+
+    storage
+        .delete_task("sync", t2.uid.clone(), None)
+        .await
+        .unwrap();
+    let ScanResult::Delta {
+        cursor: cursor_after_delete_t2,
+        ..
+    } = storage
+        .scan("sync", Some(&cursor_after_revive))
+        .await
+        .unwrap()
+    else {
+        panic!("expected delta after deleting t2");
+    };
+    let now_secs = jiff::Timestamp::now().as_second();
+    assert_eq!(
+        storage
+            .prune_tombstones_at("sync", now_secs + 30)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        storage
+            .prune_tombstones_at("sync", now_secs + 61)
+            .await
+            .unwrap(),
+        1
+    );
+
+    assert!(matches!(
+        storage
+            .scan("sync", Some(&cursor_after_puts))
+            .await
+            .unwrap(),
+        ScanResult::Snapshot { .. }
+    ));
+    assert!(matches!(
+        storage
+            .scan("sync", Some(&cursor_after_revive))
+            .await
+            .unwrap(),
+        ScanResult::Snapshot { .. }
+    ));
+    assert!(matches!(
+        storage.scan("sync", Some("0")).await.unwrap(),
+        ScanResult::Snapshot { .. }
+    ));
+    let ScanResult::Delta {
+        upserts: fresh_upserts,
+        deletes: fresh_deletes,
+        ..
+    } = storage
+        .scan("sync", Some(&cursor_after_delete_t2))
+        .await
+        .unwrap()
+    else {
+        panic!("cursor at prune_floor must still receive a delta");
+    };
+    assert_eq!(fresh_upserts, Vec::new());
+    assert_eq!(fresh_deletes, Vec::new());
+
+    let forever = SqliteStorage::open_in_memory(0).unwrap();
+    forever
+        .create_project("keep".into(), base_config("keep"))
+        .await
+        .unwrap();
+    let tk = sample_task(1, "kept tombstone");
+    forever.put_task("keep", tk.clone(), None).await.unwrap();
+    let ScanResult::Snapshot { cursor: c0, .. } = forever.scan("keep", None).await.unwrap() else {
+        panic!("expected snapshot");
+    };
+    forever
+        .delete_task("keep", tk.uid.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        forever
+            .prune_tombstones_at("keep", now_secs + 1_000_000)
+            .await
+            .unwrap(),
+        0
+    );
+    let ScanResult::Delta { deletes, .. } = forever.scan("keep", Some(&c0)).await.unwrap() else {
+        panic!("retention 0 must retain tombstones forever");
+    };
+    assert_eq!(deletes, vec![tk.uid]);
+
+    storage
+        .create_project("sync-other".into(), base_config("sync-other"))
+        .await
+        .unwrap();
+    let other_task = sample_task(1, "other");
+    storage
+        .put_task("sync-other", other_task.clone(), None)
+        .await
+        .unwrap();
+    let ScanResult::Snapshot {
+        cursor: other_cursor,
+        ..
+    } = storage.scan("sync-other", None).await.unwrap()
+    else {
+        panic!("expected snapshot");
+    };
+    storage
+        .delete_task("sync-other", other_task.uid.clone(), None)
+        .await
+        .unwrap();
+    let other_after_prune = storage
+        .prune_tombstones_at("sync", now_secs + 1_000)
+        .await
+        .unwrap();
+    assert_eq!(other_after_prune, 0);
+    let ScanResult::Delta {
+        deletes: other_deletes,
+        ..
+    } = storage
+        .scan("sync-other", Some(&other_cursor))
+        .await
+        .unwrap()
+    else {
+        panic!("pruning one project must not affect another project's tombstones");
+    };
+    assert_eq!(other_deletes, vec![other_task.uid]);
+}
+
+#[tokio::test]
+async fn delete_task_auto_prunes_expired_tombstones() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("auto-prune.db");
+    let storage = SqliteStorage::open(&db_path, 60).unwrap();
+    storage
+        .create_project("auto".into(), base_config("auto"))
+        .await
+        .unwrap();
+
+    let t1 = sample_task(1, "first");
+    let t2 = sample_task(2, "second");
+    storage.put_task("auto", t1.clone(), None).await.unwrap();
+    storage.put_task("auto", t2.clone(), None).await.unwrap();
+
+    let ScanResult::Snapshot {
+        cursor: before_deletes,
+        ..
+    } = storage.scan("auto", None).await.unwrap()
+    else {
+        panic!("expected snapshot");
+    };
+
+    storage
+        .delete_task("auto", t1.uid.clone(), None)
+        .await
+        .unwrap();
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute(
+        "UPDATE deleted SET deleted_at = deleted_at - 120 WHERE project_id = 'auto' AND uid = ?1",
+        rusqlite::params![t1.uid.as_str()],
+    )
+    .unwrap();
+    drop(raw);
+
+    storage
+        .delete_task("auto", t2.uid.clone(), None)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        storage.scan("auto", Some(&before_deletes)).await.unwrap(),
+        ScanResult::Snapshot { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn health_check_fails_on_readonly_wal_database() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("readonly.db");
+    let storage = SqliteStorage::open(&db_path, 60).unwrap();
+    storage.health_check().await.unwrap();
+    drop(storage);
+
+    for suffix in ["", "-wal", "-shm"] {
+        let path = std::path::PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if path.exists() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+    }
+
+    let ro_storage = SqliteStorage::open(&db_path, 60).unwrap();
+    let err = ro_storage.health_check().await.unwrap_err();
+    assert!(matches!(err, StorageError::Internal(_)), "{err:?}");
+
+    for suffix in ["", "-wal", "-shm"] {
+        let path = std::path::PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if path.exists() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+}
+
+fn assert_task_children_match_title(task: &Task) {
+    let parts: Vec<&str> = task.title.split('-').collect();
+    assert_eq!(parts.len(), 3, "unexpected title `{}`", task.title);
+    let w: usize = parts[0].strip_prefix('w').unwrap().parse().unwrap();
+    let i: usize = parts[1].strip_prefix('i').unwrap().parse().unwrap();
+    let v: usize = parts[2].strip_prefix('v').unwrap().parse().unwrap();
+    assert_eq!(
+        task.tags,
+        vec![
+            format!("writer:{w}"),
+            format!("item:{i}"),
+            format!("rev:{v}")
+        ]
+    );
+    assert_eq!(task.depends_on, vec![format!("dep-{w}-{i}-v{v}")]);
+    assert_eq!(
+        task.fields.get("count"),
+        Some(&FieldValue::Int((w * 1000 + i * 10 + v) as i64))
+    );
+}
+
+#[tokio::test]
+async fn concurrent_wal_writers_and_readers_stay_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = SqliteStorage::open(&dir.path().join("nested/cadet.db"), 2_592_000).unwrap();
+    storage
+        .create_project("wal".into(), base_config("wal"))
+        .await
+        .unwrap();
+
+    let writer_count = 4usize;
+    let per_writer = 15usize;
+    let mut handles = Vec::new();
+    let seqs = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    for w in 0..writer_count {
+        let s = storage.clone();
+        let seqs = Arc::clone(&seqs);
+        handles.push(tokio::spawn(async move {
+            for i in 0..per_writer {
+                let mut t = sample_task((w * 100 + i + 1) as u32, &format!("w{w}-i{i}-v1"));
+                t.tags = vec![format!("writer:{w}"), format!("item:{i}"), "rev:1".into()];
+                t.depends_on = vec![format!("dep-{w}-{i}-v1")];
+                t.fields.insert(
+                    "count".into(),
+                    FieldValue::Int((w * 1000 + i * 10 + 1) as i64),
+                );
+                let (_, seq1) = s.put_task("wal", t.clone(), None).await.unwrap();
+                seqs.lock().await.push(seq1);
+
+                t.title = format!("w{w}-i{i}-v2");
+                t.tags = vec![format!("writer:{w}"), format!("item:{i}"), "rev:2".into()];
+                t.depends_on = vec![format!("dep-{w}-{i}-v2")];
+                t.fields.insert(
+                    "count".into(),
+                    FieldValue::Int((w * 1000 + i * 10 + 2) as i64),
+                );
+                let (_, seq2) = s.put_task("wal", t.clone(), None).await.unwrap();
+                seqs.lock().await.push(seq2);
+
+                if i % 3 == 0 {
+                    let seq3 = s.delete_task("wal", t.uid, None).await.unwrap();
+                    seqs.lock().await.push(seq3);
+                }
+            }
+        }));
+    }
+
+    for _ in 0..4 {
+        let s = storage.clone();
+        handles.push(tokio::spawn(async move {
+            let mut cursor: Option<String> = None;
+            for _ in 0..20 {
+                match s.scan("wal", cursor.as_deref()).await.unwrap() {
+                    ScanResult::Snapshot {
+                        tasks,
+                        cursor: next,
+                    } => {
+                        for task in tasks {
+                            assert_task_children_match_title(&task);
+                        }
+                        cursor = Some(next);
+                    }
+                    ScanResult::Delta {
+                        upserts,
+                        cursor: next,
+                        ..
+                    } => {
+                        for task in upserts {
+                            assert_task_children_match_title(&task);
+                        }
+                        cursor = Some(next);
+                    }
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    let deletes_per_writer = (0..per_writer).filter(|i| i % 3 == 0).count();
+    let expected_ops = writer_count * (per_writer * 2 + deletes_per_writer);
+    let expected_remaining = writer_count * (per_writer - deletes_per_writer);
+
+    let mut collected = seqs.lock().await.clone();
+    collected.sort_unstable();
+    let expected_seqs: Vec<i64> = (1..=expected_ops as i64).collect();
+    assert_eq!(collected, expected_seqs);
+
+    let ScanResult::Snapshot { tasks, .. } = storage.scan("wal", None).await.unwrap() else {
+        panic!("expected snapshot");
+    };
+    for task in &tasks {
+        assert_task_children_match_title(task);
+    }
+    let unique_uids: HashSet<_> = tasks.iter().map(|t| t.uid.clone()).collect();
+    assert_eq!(unique_uids.len(), expected_remaining);
+}

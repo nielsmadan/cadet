@@ -83,6 +83,41 @@ pub struct Registry {
     doc: Option<toml_edit::DocumentMut>,
 }
 
+fn write_project_entry(tbl: &mut toml_edit::Table, p: &Project) {
+    tbl["backend"] = toml_edit::value(p.backend.as_str());
+    match p.backend {
+        BackendKind::Remote => {
+            tbl.remove("path");
+            if let Some(url) = &p.url {
+                tbl["url"] = toml_edit::value(url.as_str());
+            } else {
+                tbl.remove("url");
+            }
+            match &p.remote_project {
+                Some(rp) => tbl["remote_project"] = toml_edit::value(rp.as_str()),
+                None => {
+                    tbl.remove("remote_project");
+                }
+            }
+            match &p.token_env {
+                Some(te) => tbl["token_env"] = toml_edit::value(te.as_str()),
+                None => {
+                    tbl.remove("token_env");
+                }
+            }
+        }
+        BackendKind::Markdown | BackendKind::LocalDb => {
+            if let Some(path) = &p.path {
+                tbl["path"] = toml_edit::value(path.to_string_lossy().as_ref());
+            }
+            tbl.remove("url");
+            tbl.remove("remote_project");
+            tbl.remove("token_env");
+        }
+    }
+    write_dirs(tbl, &p.dirs);
+}
+
 /// Which backend a project's data lives in. Absent in the file means
 /// `Markdown` — the only backend that existed before this field did, so a
 /// registry with no `backend` key must keep working untouched. An
@@ -94,6 +129,7 @@ pub enum BackendKind {
     #[default]
     Markdown,
     LocalDb,
+    Remote,
 }
 
 impl BackendKind {
@@ -101,6 +137,7 @@ impl BackendKind {
         match self {
             BackendKind::Markdown => "markdown",
             BackendKind::LocalDb => "local-db",
+            BackendKind::Remote => "remote",
         }
     }
 
@@ -108,6 +145,7 @@ impl BackendKind {
         match s {
             "markdown" => Some(BackendKind::Markdown),
             "local-db" => Some(BackendKind::LocalDb),
+            "remote" => Some(BackendKind::Remote),
             _ => None,
         }
     }
@@ -116,8 +154,11 @@ impl BackendKind {
 #[derive(Debug, Clone)]
 pub struct Project {
     pub id: String,
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
     pub backend: BackendKind,
+    pub url: Option<String>,
+    pub remote_project: Option<String>,
+    pub token_env: Option<String>,
     /// Directories whose contents belong to this project, as glob patterns.
     /// A command run from a matching directory selects this project without
     /// `--project`. Empty for every project that has never configured one,
@@ -132,10 +173,29 @@ impl Project {
     /// see `LocalDbBackend::open`). Shared by `project::add`, which writes
     /// this file, and `load_config` in `main.rs`, which reads it back, so
     /// the two halves of this rule can't drift apart.
-    pub fn config_path(&self) -> PathBuf {
+    pub fn config_path(&self) -> Option<PathBuf> {
         match self.backend {
-            BackendKind::Markdown => self.path.join("project.toml"),
-            BackendKind::LocalDb => self.path.with_extension("toml"),
+            BackendKind::Markdown => self.path.as_ref().map(|p| p.join("project.toml")),
+            BackendKind::LocalDb => self.path.as_ref().map(|p| p.with_extension("toml")),
+            BackendKind::Remote => None,
+        }
+    }
+
+    pub fn remote_id(&self) -> &str {
+        self.remote_project.as_deref().unwrap_or(&self.id)
+    }
+
+    pub fn config_display(&self) -> String {
+        match self.backend {
+            BackendKind::Remote => format!(
+                "{}/v1/projects/{}/config",
+                self.url.as_deref().unwrap_or(""),
+                self.remote_id()
+            ),
+            BackendKind::Markdown | BackendKind::LocalDb => self
+                .config_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
         }
     }
 }
@@ -230,35 +290,115 @@ impl Registry {
         }
         if let Some(tbl) = doc.get("projects").and_then(|p| p.as_table_like()) {
             for (id, item) in tbl.iter() {
-                if let Some(p) = item.get("path").and_then(|v| v.as_str()) {
-                    let backend = match item.get("backend").and_then(|v| v.as_str()) {
-                        None => BackendKind::Markdown,
-                        Some(raw) => BackendKind::parse(raw).ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                format!(
-                                    "project `{id}` in {}: unknown backend `{raw}` — expected `markdown` or `local-db`",
-                                    path.display()
-                                ),
-                            )
-                        })?,
-                    };
-                    let dirs = item
-                        .get("dirs")
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str())
-                                .map(PathBuf::from)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    reg.projects.push(Project {
-                        id: id.to_string(),
-                        path: PathBuf::from(p),
-                        backend,
-                        dirs,
-                    });
+                let backend = match item.get("backend").and_then(|v| v.as_str()) {
+                    None => BackendKind::Markdown,
+                    Some(raw) => BackendKind::parse(raw).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "project `{id}` in {}: unknown backend `{raw}` — expected `markdown`, `local-db`, or `remote`",
+                                path.display()
+                            ),
+                        )
+                    })?,
+                };
+                let dirs = item
+                    .get("dirs")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .map(PathBuf::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match backend {
+                    BackendKind::Remote => {
+                        let raw_url =
+                            item.get("url").and_then(|v| v.as_str()).ok_or_else(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!(
+                                        "project `{id}` in {}: remote backend requires `url`",
+                                        path.display()
+                                    ),
+                                )
+                            })?;
+                        let url =
+                            cadet_backend_remote::normalize_base_url(raw_url).map_err(|e| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!(
+                                        "project `{id}` in {}: invalid `url`: {e}",
+                                        path.display()
+                                    ),
+                                )
+                            })?;
+                        let remote_project = match item.get("remote_project") {
+                            None => None,
+                            Some(v) => {
+                                let raw = v.as_str().ok_or_else(|| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!(
+                                            "project `{id}` in {}: `remote_project` must be a string",
+                                            path.display()
+                                        ),
+                                    )
+                                })?;
+                                cadet_remote_protocol::validate_project_id(raw).map_err(|e| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!("project `{id}` in {}: {e}", path.display()),
+                                    )
+                                })?;
+                                Some(raw.to_string())
+                            }
+                        };
+                        let token_env = match item.get("token_env") {
+                            None => None,
+                            Some(v) => {
+                                let raw = v.as_str().ok_or_else(|| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!(
+                                            "project `{id}` in {}: `token_env` must be a string",
+                                            path.display()
+                                        ),
+                                    )
+                                })?;
+                                crate::credentials::validate_token_env(raw).map_err(|e| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!("project `{id}` in {}: {e}", path.display()),
+                                    )
+                                })?;
+                                Some(raw.to_string())
+                            }
+                        };
+                        reg.projects.push(Project {
+                            id: id.to_string(),
+                            path: None,
+                            backend,
+                            url: Some(url),
+                            remote_project,
+                            token_env,
+                            dirs,
+                        });
+                    }
+                    BackendKind::Markdown | BackendKind::LocalDb => {
+                        if let Some(p) = item.get("path").and_then(|v| v.as_str()) {
+                            reg.projects.push(Project {
+                                id: id.to_string(),
+                                path: Some(PathBuf::from(p)),
+                                backend,
+                                url: None,
+                                remote_project: None,
+                                token_env: None,
+                                dirs,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -368,16 +508,10 @@ impl Registry {
         }
         for p in &self.projects {
             match projects.get_mut(&p.id).and_then(|item| item.as_table_mut()) {
-                Some(existing) => {
-                    existing["path"] = toml_edit::value(p.path.to_string_lossy().as_ref());
-                    existing["backend"] = toml_edit::value(p.backend.as_str());
-                    write_dirs(existing, &p.dirs);
-                }
+                Some(existing) => write_project_entry(existing, p),
                 None => {
                     let mut entry = toml_edit::Table::new();
-                    entry["path"] = toml_edit::value(p.path.to_string_lossy().as_ref());
-                    entry["backend"] = toml_edit::value(p.backend.as_str());
-                    write_dirs(&mut entry, &p.dirs);
+                    write_project_entry(&mut entry, p);
                     projects.insert(&p.id, toml_edit::Item::Table(entry));
                 }
             }
@@ -527,18 +661,25 @@ mod tests {
     /// Cadet targets, and `load` is (correctly) a hard error on a malformed
     /// registry — so an unescaped write here locks the user out of every
     /// project they have, not just this one.
+    fn local_project(id: &str, path: impl Into<PathBuf>, backend: BackendKind) -> Project {
+        Project {
+            id: id.into(),
+            path: Some(path.into()),
+            backend,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            dirs: vec![],
+        }
+    }
+
     #[test]
     fn a_path_with_quotes_and_backslashes_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let awkward = PathBuf::from(r#"/tmp/say "hi"\back\slash"#);
         registry(
             dir.path(),
-            vec![Project {
-                id: "personal".into(),
-                path: awkward.clone(),
-                backend: BackendKind::Markdown,
-                dirs: vec![],
-            }],
+            vec![local_project("personal", &awkward, BackendKind::Markdown)],
             Some("personal"),
         )
         .save()
@@ -547,7 +688,7 @@ mod tests {
         let loaded = Registry::load_from(dir.path().to_path_buf()).unwrap();
         assert_eq!(loaded.default.as_deref(), Some("personal"));
         assert_eq!(loaded.projects.len(), 1);
-        assert_eq!(loaded.projects[0].path, awkward);
+        assert_eq!(loaded.projects[0].path.as_deref(), Some(awkward.as_path()));
     }
 
     #[test]
@@ -555,12 +696,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         registry(
             dir.path(),
-            vec![Project {
-                id: "my project".into(),
-                path: PathBuf::from("/tmp/v"),
-                backend: BackendKind::Markdown,
-                dirs: vec![],
-            }],
+            vec![local_project("my project", "/tmp/v", BackendKind::Markdown)],
             None,
         )
         .save()
@@ -577,18 +713,8 @@ mod tests {
         registry(
             dir.path(),
             vec![
-                Project {
-                    id: "p".into(),
-                    path: PathBuf::from("/old"),
-                    backend: BackendKind::Markdown,
-                    dirs: vec![],
-                },
-                Project {
-                    id: "p".into(),
-                    path: PathBuf::from("/new"),
-                    backend: BackendKind::Markdown,
-                    dirs: vec![],
-                },
+                local_project("p", "/old", BackendKind::Markdown),
+                local_project("p", "/new", BackendKind::Markdown),
             ],
             None,
         )
@@ -597,7 +723,7 @@ mod tests {
 
         let loaded = Registry::load_from(dir.path().to_path_buf()).unwrap();
         assert_eq!(loaded.projects.len(), 1);
-        assert_eq!(loaded.projects[0].path, PathBuf::from("/new"));
+        assert_eq!(loaded.projects[0].path.as_deref(), Some(Path::new("/new")));
     }
 
     #[test]
@@ -615,18 +741,8 @@ mod tests {
     fn removing_the_default_project_promotes_another() {
         let dir = tempfile::tempdir().unwrap();
         let mut reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
-        reg.upsert_project(Project {
-            id: "a".into(),
-            path: "/tmp/a".into(),
-            backend: BackendKind::Markdown,
-            dirs: vec![],
-        });
-        reg.upsert_project(Project {
-            id: "b".into(),
-            path: "/tmp/b".into(),
-            backend: BackendKind::Markdown,
-            dirs: vec![],
-        });
+        reg.upsert_project(local_project("a", "/tmp/a", BackendKind::Markdown));
+        reg.upsert_project(local_project("b", "/tmp/b", BackendKind::Markdown));
         reg.set_default("a").unwrap();
 
         assert!(reg.remove_project("a"));
@@ -638,12 +754,7 @@ mod tests {
     fn removing_the_last_project_clears_the_default() {
         let dir = tempfile::tempdir().unwrap();
         let mut reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
-        reg.upsert_project(Project {
-            id: "only".into(),
-            path: "/tmp/only".into(),
-            backend: BackendKind::Markdown,
-            dirs: vec![],
-        });
+        reg.upsert_project(local_project("only", "/tmp/only", BackendKind::Markdown));
         reg.set_default("only").unwrap();
         assert!(reg.remove_project("only"));
         assert_eq!(reg.default, None);
@@ -668,15 +779,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
         let odd = PathBuf::from(r#"/tmp/say "hi"\back"#);
-        reg.upsert_project(Project {
-            id: "odd".into(),
-            path: odd.clone(),
-            backend: BackendKind::Markdown,
-            dirs: vec![],
-        });
+        reg.upsert_project(local_project("odd", &odd, BackendKind::Markdown));
         reg.save().unwrap();
         let again = Registry::load_from(dir.path().to_path_buf()).unwrap();
-        assert_eq!(again.projects[0].path, odd);
+        assert_eq!(again.projects[0].path.as_deref(), Some(odd.as_path()));
     }
 
     /// Guards against a future regression where `load` or `save` starts
@@ -689,12 +795,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         registry(
             dir.path(),
-            vec![Project {
-                id: "a".into(),
-                path: "/tmp/a".into(),
-                backend: BackendKind::Markdown,
-                dirs: vec![],
-            }],
+            vec![local_project("a", "/tmp/a", BackendKind::Markdown)],
             Some("a"),
         )
         .save()
@@ -707,7 +808,10 @@ mod tests {
         let loaded = Registry::load_from(dir.path().to_path_buf()).unwrap();
         assert_eq!(loaded.default.as_deref(), Some("a"));
         assert_eq!(loaded.projects.len(), 1);
-        assert_eq!(loaded.projects[0].path, PathBuf::from("/tmp/a"));
+        assert_eq!(
+            loaded.projects[0].path.as_deref(),
+            Some(Path::new("/tmp/a"))
+        );
     }
 
     #[test]
@@ -721,12 +825,7 @@ mod tests {
         .unwrap();
 
         let mut reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
-        reg.upsert_project(Project {
-            id: "a".into(),
-            path: "/tmp/a-new".into(),
-            backend: BackendKind::Markdown,
-            dirs: vec![],
-        });
+        reg.upsert_project(local_project("a", "/tmp/a-new", BackendKind::Markdown));
         reg.save().unwrap();
 
         let raw = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
@@ -735,7 +834,10 @@ mod tests {
 
         let again = Registry::load_from(dir.path().to_path_buf()).unwrap();
         assert_eq!(again.projects.len(), 1);
-        assert_eq!(again.projects[0].path, PathBuf::from("/tmp/a-new"));
+        assert_eq!(
+            again.projects[0].path.as_deref(),
+            Some(Path::new("/tmp/a-new"))
+        );
     }
 
     /// Two `cadet` processes saving against the same root must not share a
@@ -759,12 +861,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         registry(
             dir.path(),
-            vec![Project {
-                id: "a".into(),
-                path: "/tmp/a".into(),
-                backend: BackendKind::Markdown,
-                dirs: vec![],
-            }],
+            vec![local_project("a", "/tmp/a", BackendKind::Markdown)],
             Some("a"),
         )
         .save()
@@ -837,12 +934,11 @@ mod tests {
     fn the_backend_kind_round_trips_through_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
-        reg.upsert_project(Project {
-            id: "scratch".into(),
-            path: "/tmp/scratch.db".into(),
-            backend: BackendKind::LocalDb,
-            dirs: vec![],
-        });
+        reg.upsert_project(local_project(
+            "scratch",
+            "/tmp/scratch.db",
+            BackendKind::LocalDb,
+        ));
         reg.save().unwrap();
 
         let raw = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
@@ -850,6 +946,50 @@ mod tests {
 
         let again = Registry::load_from(dir.path().to_path_buf()).unwrap();
         assert_eq!(again.projects[0].backend, BackendKind::LocalDb);
+    }
+
+    #[test]
+    fn remote_project_round_trips_and_omits_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+        reg.upsert_project(Project {
+            id: "work".into(),
+            path: None,
+            backend: BackendKind::Remote,
+            url: Some("https://cadet.example.com".into()),
+            remote_project: Some("team-work".into()),
+            token_env: Some("WORK_TOKEN".into()),
+            dirs: vec![PathBuf::from("/tmp/repo")],
+        });
+        reg.save().unwrap();
+
+        let raw = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(raw.contains("backend = \"remote\""), "{raw}");
+        assert!(raw.contains("url = \"https://cadet.example.com\""), "{raw}");
+        assert!(raw.contains("remote_project = \"team-work\""), "{raw}");
+        assert!(raw.contains("token_env = \"WORK_TOKEN\""), "{raw}");
+        assert!(!raw.contains("path ="), "{raw}");
+
+        let loaded = Registry::load_from(dir.path().to_path_buf()).unwrap();
+        let p = &loaded.projects[0];
+        assert_eq!(p.backend, BackendKind::Remote);
+        assert_eq!(p.path, None);
+        assert_eq!(p.url.as_deref(), Some("https://cadet.example.com"));
+        assert_eq!(p.remote_project.as_deref(), Some("team-work"));
+        assert_eq!(p.token_env.as_deref(), Some("WORK_TOKEN"));
+        assert_eq!(p.remote_id(), "team-work");
+    }
+
+    #[test]
+    fn remote_project_without_url_fails_loudly() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[projects.work]\nbackend = \"remote\"\n",
+        )
+        .unwrap();
+        let err = Registry::load_from(dir.path().to_path_buf()).unwrap_err();
+        assert!(err.to_string().contains("url"), "{err}");
     }
 
     #[test]

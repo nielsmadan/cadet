@@ -35,8 +35,16 @@ CREATE TABLE IF NOT EXISTS tasks (
     state     TEXT NOT NULL,
     due       TEXT,
     priority  INTEGER NOT NULL,
+    body      TEXT NOT NULL DEFAULT '',
+    created   TEXT NOT NULL DEFAULT '',
     updated   TEXT,
+    renumbered_from TEXT,
+    possible_duplicate_of TEXT,
     PRIMARY KEY (project, uid)
+);
+CREATE TABLE IF NOT EXISTS project_configs (
+    project     TEXT PRIMARY KEY,
+    config_toml TEXT NOT NULL
 );
 -- Paths whose key is due to be renumbered but has not been written back yet.
 -- Renumbering is one of the three situations in which reconcile writes to a

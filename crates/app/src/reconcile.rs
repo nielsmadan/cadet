@@ -1,6 +1,6 @@
 use crate::git::GitNet;
 use cadet_core::*;
-use cadet_store_sqlite::{SqliteIndex, TaskSummary};
+use cadet_store_sqlite::{CachedTask, DeltaCommit, SnapshotCommit, SqliteIndex};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct ReconcileReport {
@@ -63,22 +63,31 @@ fn entries_match(current: &[IndexEntry], next: &[IndexEntry]) -> bool {
 fn cache_matches<'a>(
     task_count: usize,
     tasks: impl Iterator<Item = &'a Task>,
-    cached: &std::collections::BTreeMap<String, TaskSummary>,
+    cached: &std::collections::BTreeMap<String, CachedTask>,
     observed: Option<&std::collections::BTreeSet<TaskUid>>,
 ) -> bool {
     task_count == cached.len()
         && tasks.into_iter().all(|task| {
-            cached.get(task.uid.as_str()).is_some_and(|summary| {
-                summary.key == task.key
-                    && summary.title == task.title
-                    && summary.state == task.state
-                    && (observed.is_some_and(|ids| !ids.contains(&task.uid))
-                        || summary.updated.as_deref() == Some(task.updated.to_string().as_str()))
-                    && summary.due == task.due
-                    && summary.priority == task.priority
-                    && summary.tags == task.tags
-                    && summary.depends_on == task.depends_on
-                    && summary.fields == task.fields
+            cached.get(task.uid.as_str()).is_some_and(|entry| {
+                let is_observed = observed.is_none_or(|ids| ids.contains(&task.uid));
+                if is_observed {
+                    entry.updated_known && entry.task == *task
+                } else {
+                    entry.task.uid == task.uid
+                        && entry.task.key == task.key
+                        && entry.task.title == task.title
+                        && entry.task.state == task.state
+                        && entry.task.created == task.created
+                        && (!entry.updated_known || entry.task.updated == task.updated)
+                        && entry.task.due == task.due
+                        && entry.task.priority == task.priority
+                        && entry.task.tags == task.tags
+                        && entry.task.renumbered_from == task.renumbered_from
+                        && entry.task.possible_duplicate_of == task.possible_duplicate_of
+                        && entry.task.depends_on == task.depends_on
+                        && entry.task.fields == task.fields
+                        && entry.task.body == task.body
+                }
             })
         })
 }
@@ -110,10 +119,18 @@ pub enum AppError {
     KeySpaceExhausted { project: String, exhausted: u32 },
     #[error("no task with key {0}")]
     NoSuchKey(String),
+    #[error("no cached project data for `{0}` — sync while online first")]
+    NoCachedProject(String),
     #[error("task no longer matches the expected identity, state, or owner")]
     ClaimConflict,
     #[error("{0}")]
     Dependency(String),
+}
+
+impl AppError {
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Backend(BackendError::Unavailable(_)))
+    }
 }
 
 pub struct App {
@@ -128,6 +145,7 @@ pub struct App {
     /// `app` is a library and must not print to the terminal itself; a
     /// caller (the CLI) drains this and decides how to show it.
     pub(crate) warnings: std::sync::Mutex<Vec<String>>,
+    pub(crate) cache_complete: std::sync::atomic::AtomicBool,
 }
 
 impl App {
@@ -143,20 +161,47 @@ impl App {
             git,
             project,
             warnings: std::sync::Mutex::new(Vec::new()),
+            cache_complete: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     pub fn clear_index(&self) -> Result<(), AppError> {
+        self.cache_complete
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         self.index.clear(&self.project)?;
         Ok(())
     }
 
-    pub(crate) fn mint_next(&self, from: u32) -> Result<u32, AppError> {
-        from.checked_add(1)
-            .ok_or_else(|| AppError::KeySpaceExhausted {
+    pub fn load_project(&self) -> Result<ProjectConfig, AppError> {
+        Ok(self.backend.load_project()?)
+    }
+
+    pub fn load_cached_project(&self) -> Result<ProjectConfig, AppError> {
+        let toml = self
+            .index
+            .cached_project_config(&self.project)?
+            .ok_or_else(|| AppError::NoCachedProject(self.project.clone()))?;
+        Ok(ProjectConfig::parse(&toml)?)
+    }
+
+    pub(crate) fn mint_next(&self, prefix: &str, from: u32) -> Result<u32, AppError> {
+        match self.backend.allocate_key_number(prefix.to_string()) {
+            Ok(Some(n)) => {
+                self.index.bump_high_water(&self.project, n)?;
+                Ok(n)
+            }
+            Ok(None) => from
+                .checked_add(1)
+                .ok_or_else(|| AppError::KeySpaceExhausted {
+                    project: self.project.clone(),
+                    exhausted: from,
+                }),
+            Err(BackendError::KeySpaceExhausted) => Err(AppError::KeySpaceExhausted {
                 project: self.project.clone(),
-                exhausted: from,
-            })
+                exhausted: u32::MAX,
+            }),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Standing renumber state, for `cadet doctor`.
@@ -188,6 +233,22 @@ impl App {
     pub(crate) fn warn(&self, message: String) {
         let mut w = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
         w.push(message);
+    }
+
+    fn hold_back_rows(
+        &self,
+        parsed: &mut std::collections::BTreeMap<String, Task>,
+        ids: &std::collections::BTreeSet<&str>,
+        floor: u32,
+        held_from_list: &mut usize,
+    ) {
+        let needed = ids.iter().filter(|id| parsed.contains_key(**id)).count() as u64;
+        for id in ids {
+            if let Some(task) = parsed.remove(*id) {
+                self.warn(held_back_warning(floor, needed, &task.title));
+                *held_from_list += 1;
+            }
+        }
     }
 
     fn report_unsettled(&self, resolved: &DuplicateResolution) {
@@ -242,12 +303,14 @@ impl App {
         self.reconcile_with(now_ms, false, true)
     }
 
-    fn reconcile_with(
+    pub(crate) fn reconcile_with(
         &self,
         now_ms: i64,
         force_adopt: bool,
         immediate_deletion: bool,
     ) -> Result<ReconcileReport, AppError> {
+        self.cache_complete
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         // A backend that has never handed out a cursor gets asked from
         // sequence zero rather than `None`. `ChangeSet::Snapshot` carries no
         // cursor, so a reconcile that took the snapshot path would have
@@ -280,6 +343,18 @@ impl App {
                 return self.apply_delta(upserts, deletes, cursor, now_ms);
             }
         };
+        let cfg = self.backend.load_project()?;
+        let cfg_toml = cfg.render_toml();
+        if self.backend.has_authoritative_snapshots() && snap.complete {
+            return self.apply_authoritative_snapshot(
+                &cfg,
+                &cfg_toml,
+                snap,
+                parsed,
+                snap_cursor,
+                now_ms,
+            );
+        }
         // Spec §5: the high-water mark is the maximum over the keys LIVE IN
         // THE SNAPSHOT, the stored mark, and quarantined files' keys — not
         // the stored mark alone. Deleting the index takes the stored mark
@@ -287,7 +362,7 @@ impl App {
         // without this every rebuild starts minting at 1 again and hands out
         // keys that are already on disk. Must run before the outcomes loop:
         // `adopt` mints from this mark.
-        let prefix = self.backend.load_project()?.prefix;
+        let prefix = cfg.prefix.as_str();
         let max_key = parsed
             .values()
             .filter(|t| t.key.prefix == prefix)
@@ -298,11 +373,11 @@ impl App {
         }
 
         let view = self.index.view(&self.project)?;
-        let cached_by_uid: std::collections::BTreeMap<String, TaskSummary> = self
+        let cached_by_uid: std::collections::BTreeMap<String, CachedTask> = self
             .index
-            .list_tasks(&self.project, true, &[])?
+            .list_cached_entries(&self.project)?
             .into_iter()
-            .map(|summary| (summary.uid.clone(), summary))
+            .map(|entry| (entry.task.uid.as_str().to_string(), entry))
             .collect();
         if snapshot_matches_index(&snap, &view)
             && view.pending.is_empty()
@@ -310,6 +385,19 @@ impl App {
             && self.index.pending_renumbers(&self.project)?.is_empty()
             && cache_matches(parsed.len(), parsed.values(), &cached_by_uid, None)
         {
+            self.index.commit_snapshot(
+                &self.project,
+                SnapshotCommit {
+                    clear_pending: false,
+                    high_water: None,
+                    entries: None,
+                    tasks: None,
+                    observed_tasks: None,
+                    reap_live_paths: None,
+                    config_toml: &cfg_toml,
+                    cursor: snap_cursor.as_ref(),
+                },
+            )?;
             return Ok(ReconcileReport::default());
         }
         let clock = ScanClock {
@@ -489,7 +577,7 @@ impl App {
             }
         }
 
-        let resolved = self.resolve_duplicates(&mut parsed, &prefix)?;
+        let resolved = self.resolve_duplicates(&mut parsed, prefix)?;
         self.report_unsettled(&resolved);
         self.apply_renumbers(
             now_ms,
@@ -500,21 +588,12 @@ impl App {
             &mut report,
         )?;
 
-        if !entries_match(&view.entries, &entries) {
-            self.index.apply(&self.project, &entries)?;
-        }
+        let entries_changed = !entries_match(&view.entries, &entries);
         // `apply` replaces `entries` wholesale, so any uid it just dropped
         // leaves its pending-deletion row behind with nothing left to reap
         // it. Read AFTER `apply` for exactly that reason.
         let live_paths: std::collections::BTreeSet<String> =
             snap.observed.iter().map(|o| o.path.clone()).collect();
-        self.index.reap_orphans(
-            &self.project,
-            // An incomplete scan is not evidence a path is gone, so the
-            // path-keyed tables keep their rows until a whole-scan view says
-            // otherwise. Same reasoning as §5 guard 1 for deletions.
-            snap.complete.then_some(&live_paths),
-        )?;
         // Cache the parsed content so every later read is a SQL query, never a
         // file read (spec §3). The scan already parsed these — this is free.
         // Runs AFTER the outcomes loop and the reap above so it sees this
@@ -530,21 +609,18 @@ impl App {
             snap.complete,
             parsed,
             &observed_uids,
-            cached_by_uid.values(),
+            cached_by_uid.values().map(|entry| &entry.task),
         )?;
         report.held_from_list += hidden.len();
         for notice in hidden {
             self.warn(notice);
         }
-        if !cache_matches(
+        let cache_changed = !cache_matches(
             cached.len(),
             cached.iter(),
             &cached_by_uid,
             Some(&observed_tasks),
-        ) {
-            self.index
-                .cache_tasks_observed(&self.project, &cached, &observed_tasks)?;
-        }
+        );
         // A backend that can resume incrementally hands back a cursor even
         // on the snapshot path (a stale or lost cursor falling back to a
         // full resync, or a first-ever scan) — store it, or every reconcile
@@ -556,12 +632,181 @@ impl App {
         // A refused pass holds the cursor for `apply_delta`'s reason at the
         // matching guard below; the next scan asks from zero and warns again.
         // A held adoption is the third such pass: its file is still unstamped.
-        if !resolved.refused()
-            && !adoption_held
-            && let Some(c) = snap_cursor
+        let cursor = if !resolved.refused() && !adoption_held {
+            snap_cursor.as_ref()
+        } else {
+            None
+        };
+        self.index.commit_snapshot(
+            &self.project,
+            SnapshotCommit {
+                clear_pending: false,
+                high_water: None,
+                entries: entries_changed.then_some(entries.as_slice()),
+                tasks: cache_changed.then_some(cached.as_slice()),
+                observed_tasks: Some(&observed_tasks),
+                // An incomplete scan is not evidence a path is gone, so the
+                // path-keyed tables keep their rows until a whole-scan view says
+                // otherwise. Same reasoning as §5 guard 1 for deletions.
+                reap_live_paths: snap.complete.then_some(&live_paths),
+                config_toml: &cfg_toml,
+                cursor,
+            },
+        )?;
+        Ok(report)
+    }
+
+    fn apply_authoritative_snapshot(
+        &self,
+        cfg: &ProjectConfig,
+        cfg_toml: &str,
+        snap: Snapshot,
+        mut parsed: std::collections::BTreeMap<String, Task>,
+        snap_cursor: Option<Cursor>,
+        now_ms: i64,
+    ) -> Result<ReconcileReport, AppError> {
+        let view = self.index.view(&self.project)?;
+        let cached_by_uid: std::collections::BTreeMap<String, CachedTask> = self
+            .index
+            .list_cached_entries(&self.project)?
+            .into_iter()
+            .map(|entry| (entry.task.uid.as_str().to_string(), entry))
+            .collect();
+        if snapshot_matches_index(&snap, &view)
+            && view.pending.is_empty()
+            && view.pending_deletions.is_empty()
+            && self.index.pending_renumbers(&self.project)?.is_empty()
+            && cache_matches(parsed.len(), parsed.values(), &cached_by_uid, None)
         {
-            self.index.set_cursor(&self.project, &c)?;
+            self.index.commit_snapshot(
+                &self.project,
+                SnapshotCommit {
+                    clear_pending: false,
+                    high_water: None,
+                    entries: None,
+                    tasks: None,
+                    observed_tasks: None,
+                    reap_live_paths: None,
+                    config_toml: cfg_toml,
+                    cursor: snap_cursor.as_ref(),
+                },
+            )?;
+            self.cache_complete
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(ReconcileReport::default());
         }
+
+        let known: std::collections::BTreeMap<TaskUid, i64> = view
+            .entries
+            .iter()
+            .map(|e| (e.uid.clone(), e.first_seen_ms))
+            .collect();
+        let observed_uids: std::collections::BTreeSet<TaskUid> =
+            parsed.values().map(|t| t.uid.clone()).collect();
+        let mut report = ReconcileReport::default();
+        for uid in &observed_uids {
+            if known.contains_key(uid) {
+                report.updated += 1;
+            } else {
+                report.adopted += 1;
+            }
+        }
+        report.deleted = known
+            .keys()
+            .filter(|uid| !observed_uids.contains(*uid))
+            .count();
+
+        let resolved = self.resolve_duplicates(&mut parsed, &cfg.prefix)?;
+        self.report_unsettled(&resolved);
+        let mut updated_revs: std::collections::BTreeMap<TaskUid, Revision> =
+            std::collections::BTreeMap::new();
+        for (i, change) in resolved.changes.iter().enumerate() {
+            let Some(task) = parsed.get_mut(&change.path) else {
+                continue;
+            };
+            match self.backend.allocate_key_number(cfg.prefix.clone()) {
+                Ok(Some(n)) => {
+                    task.key = TaskKey::new(cfg.prefix.clone(), n);
+                }
+                Ok(None) => {}
+                Err(BackendError::KeySpaceExhausted) => {
+                    let dropped: std::collections::BTreeSet<&str> = resolved.changes[i..]
+                        .iter()
+                        .map(|c| c.path.as_str())
+                        .collect();
+                    self.hold_back_rows(
+                        &mut parsed,
+                        &dropped,
+                        u32::MAX,
+                        &mut report.held_from_list,
+                    );
+                    break;
+                }
+                Err(err) => return Err(err.into()),
+            }
+            let rev = self.backend.put(
+                task.clone(),
+                Some(change.on_disk.clone()),
+                PutOptions::default(),
+            )?;
+            self.index.bump_high_water(&self.project, task.key.number)?;
+            updated_revs.insert(task.uid.clone(), rev);
+            report.renumbered += 1;
+        }
+
+        let entries: Vec<IndexEntry> = parsed
+            .iter()
+            .map(|(path, task)| IndexEntry {
+                uid: task.uid.clone(),
+                path: path.clone(),
+                revision: updated_revs
+                    .get(&task.uid)
+                    .cloned()
+                    .unwrap_or_else(|| revision(task)),
+                first_seen_ms: known.get(&task.uid).copied().unwrap_or(now_ms),
+            })
+            .collect();
+        let (cached, hidden) = self.assemble_cache(
+            false,
+            parsed,
+            &std::collections::BTreeSet::new(),
+            std::iter::empty(),
+        )?;
+        report.held_from_list += hidden.len();
+        for notice in hidden {
+            self.warn(notice);
+        }
+        let high_water = if resolved.refused() {
+            None
+        } else {
+            cached
+                .iter()
+                .filter(|t| t.key.prefix == cfg.prefix)
+                .map(|t| t.key.number)
+                .max()
+        };
+        let cursor = if !resolved.refused() && report.held_from_list == 0 {
+            snap_cursor.as_ref()
+        } else {
+            None
+        };
+        self.index.commit_snapshot(
+            &self.project,
+            SnapshotCommit {
+                clear_pending: true,
+                high_water,
+                entries: Some(&entries),
+                tasks: Some(&cached),
+                observed_tasks: None,
+                reap_live_paths: None,
+                config_toml: cfg_toml,
+                cursor,
+            },
+        )?;
+        self.cache_complete.store(
+            !resolved.refused() && report.held_from_list == 0,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Ok(report)
     }
 
@@ -576,14 +821,13 @@ impl App {
         cursor: Cursor,
         now_ms: i64,
     ) -> Result<ReconcileReport, AppError> {
-        let mut report = ReconcileReport::default();
-
-        for uid in &deletes {
-            self.index.forget(&self.project, uid)?;
-            report.deleted += 1;
-        }
-
-        let prefix = self.backend.load_project()?.prefix;
+        let cfg = self.backend.load_project()?;
+        let cfg_toml = cfg.render_toml();
+        let prefix = cfg.prefix.as_str();
+        let mut report = ReconcileReport {
+            deleted: deletes.len(),
+            ..Default::default()
+        };
 
         // §5's duplicate-key sweep, reused rather than reimplemented (the
         // snapshot path's `cache_tasks` enforces the same `tasks_unique_key`
@@ -601,31 +845,26 @@ impl App {
             .map(|t| (t.uid.as_str().to_string(), t))
             .collect();
         let delivered: Vec<TaskUid> = parsed.values().map(|t| t.uid.clone()).collect();
-        let resolved = self.resolve_duplicates(&mut parsed, &prefix)?;
+        let resolved = self.resolve_duplicates(&mut parsed, prefix)?;
         self.report_unsettled(&resolved);
-        // `resolve_duplicates` fills both halves of a `DuplicateResolution`,
-        // so both arms have to spend both. This is `apply_renumbers`'s opening
-        // loop, which the snapshot arm runs for exactly the same reason: a
-        // path that came back settled kept the key it already had, and any
-        // `pending_renumbers` row still held for it is obsolete. `reap_orphans`
-        // does not cover it — the delta arm passes `None` for `live_paths`, and
-        // a settled task is live anyway. Left behind, the row makes `cadet
-        // doctor` report a pending renumber forever, and its grace check is
-        // already satisfied, so the next duplicate to land at that path is
-        // renumbered with no grace period at all.
-        for path in &resolved.settled {
-            self.index.clear_pending_renumber(&self.project, path)?;
-        }
 
         // Counted before anything is written, so the whole batch fits or none of
         // it runs: at the ceiling a later mint would otherwise fail with earlier
         // renumbers already persisted.
+        // Exclude UIDs deleted or re-upserted in this delta so commit_delta's deferred deletes
+        // and key swaps do not collide against stale pre-delta index rows.
+        let deleted_uids: std::collections::BTreeSet<&str> =
+            deletes.iter().map(TaskUid::as_str).collect();
         let mut colliding: Vec<String> = Vec::new();
         for (id, task) in parsed.iter() {
             let Some(existing) = self.index.find_by_key(&self.project, &task.key)? else {
                 continue;
             };
-            if existing.uid != task.uid.as_str() {
+            let vacated = deleted_uids.contains(existing.uid.as_str())
+                || parsed
+                    .get(&existing.uid)
+                    .is_some_and(|other| other.key != task.key);
+            if existing.uid != task.uid.as_str() && !vacated {
                 colliding.push(id.clone());
             }
         }
@@ -659,17 +898,41 @@ impl App {
                 }
             }
         } else {
-            for change in &resolved.changes {
-                let Some(task) = parsed.get(&change.path) else {
+            let mut next = floor;
+            let mut remote_exhausted = false;
+            for (i, change) in resolved.changes.iter().enumerate() {
+                let Some(task) = parsed.get_mut(&change.path) else {
                     continue;
                 };
+                match self.backend.allocate_key_number(prefix.to_string()) {
+                    Ok(Some(n)) => {
+                        task.key = TaskKey::new(prefix.to_string(), n);
+                    }
+                    Ok(None) => {}
+                    Err(BackendError::KeySpaceExhausted) => {
+                        let mut dropped: std::collections::BTreeSet<&str> = resolved.changes[i..]
+                            .iter()
+                            .map(|c| c.path.as_str())
+                            .collect();
+                        dropped.extend(colliding.iter().map(String::as_str));
+                        self.hold_back_rows(
+                            &mut parsed,
+                            &dropped,
+                            u32::MAX,
+                            &mut report.held_from_list,
+                        );
+                        remote_exhausted = true;
+                        break;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
                 self.backend.put(
                     task.clone(),
                     Some(change.on_disk.clone()),
                     PutOptions::default(),
                 )?;
-                self.index
-                    .bump_high_water(&self.project, change.to.number)?;
+                self.index.bump_high_water(&self.project, task.key.number)?;
+                next = next.max(task.key.number);
                 report.renumbered += 1;
             }
             // A duplicate can also arrive one upsert at a time: this task's key
@@ -679,19 +942,34 @@ impl App {
             // task in this collision we have a full, real record for (fresh from
             // the backend); the already-cached task is only a display summary,
             // not enough to safely rewrite without risking real data loss.
-            let mut next = floor;
-            for id in &colliding {
-                let Some(task) = parsed.get_mut(id) else {
-                    continue;
-                };
-                let on_disk = revision(task);
-                next = self.mint_next(next)?;
-                task.renumbered_from = Some(task.key.clone());
-                task.key = TaskKey::new(prefix.clone(), next);
-                self.backend
-                    .put(task.clone(), Some(on_disk), PutOptions::default())?;
-                self.index.bump_high_water(&self.project, next)?;
-                report.renumbered += 1;
+            if !remote_exhausted {
+                for (i, id) in colliding.iter().enumerate() {
+                    let Some(task) = parsed.get_mut(id) else {
+                        continue;
+                    };
+                    let on_disk = revision(task);
+                    next = match self.mint_next(prefix, next) {
+                        Ok(n) => n,
+                        Err(AppError::KeySpaceExhausted { exhausted, .. }) => {
+                            let dropped: std::collections::BTreeSet<&str> =
+                                colliding[i..].iter().map(String::as_str).collect();
+                            self.hold_back_rows(
+                                &mut parsed,
+                                &dropped,
+                                exhausted,
+                                &mut report.held_from_list,
+                            );
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    task.renumbered_from = Some(task.key.clone());
+                    task.key = TaskKey::new(prefix.to_string(), next);
+                    self.backend
+                        .put(task.clone(), Some(on_disk), PutOptions::default())?;
+                    self.index.bump_high_water(&self.project, next)?;
+                    report.renumbered += 1;
+                }
             }
         }
 
@@ -700,20 +978,17 @@ impl App {
         // refused pass is the exception — it held its cursor to retry, so it
         // must leave the mark exactly where it found it or the ceiling it
         // reported becomes permanent.
-        if !resolved.refused()
-            && let Some(max) = parsed
+        let high_water = if resolved.refused() {
+            None
+        } else {
+            parsed
                 .values()
                 .filter(|t| t.key.prefix == prefix)
                 .map(|t| t.key.number)
                 .max()
-        {
-            self.index.bump_high_water(&self.project, max)?;
-        }
+        };
 
-        // A task this project's index has never heard of is an adoption, not
-        // an update — matching the snapshot path's own `Outcome::Adopt` vs.
-        // `Outcome::Update` split. Read before `apply_upsert` mutates
-        // `entries`, or every upsert would already look known.
+        // Read before commit_delta mutates entries, or every upsert would already look known.
         let known: std::collections::BTreeSet<TaskUid> = self
             .index
             .view(&self.project)?
@@ -727,17 +1002,9 @@ impl App {
             } else {
                 report.adopted += 1;
             }
-            // The same rule the snapshot arm's `Update` and `Rename` outcomes
-            // apply, for the same reason: reclaiming a uid MUST retire any
-            // pending-deletion record for it, or a task that vanishes,
-            // returns, then vanishes again is deleted immediately next scan.
-            // `reap_orphans` below does not cover it — `apply_upsert` puts the
-            // uid back in `entries`, so the stale row has an owner and
-            // survives. A local-db project only writes such a record from the
-            // snapshot arm (a stale cursor, or a rebuilt index), which is
-            // exactly the state this arm then has to clear up after.
-            self.index.clear_pending_deletion(&self.project, &t.uid)?;
         }
+        let clear_pending_deletions: Vec<TaskUid> =
+            parsed.values().map(|t| t.uid.clone()).collect();
 
         let entries: Vec<IndexEntry> = parsed
             .values()
@@ -748,12 +1015,6 @@ impl App {
                 first_seen_ms: now_ms,
             })
             .collect();
-        // `apply_upsert`, never `apply`: `apply` replaces the project's
-        // `entries` wholesale, and a delta describes a change, not the
-        // store — handing it only this batch's uids would silently forget
-        // every other uid's identity (an empty, no-op delta batch would wipe
-        // the table outright).
-        self.index.apply_upsert(&self.project, &entries)?;
 
         // Through `assemble_cache`, the same final uniqueness sweep the
         // snapshot path gets, rather than a second copy of it: a row that
@@ -782,25 +1043,34 @@ impl App {
             .filter(|uid| !kept.contains(uid))
             .cloned()
             .collect();
-        self.index.cache_forget_tasks(&self.project, &forget)?;
-        // Touch only what changed. `cache_tasks` replaces a whole project and
-        // would need every task re-read from the backend to rebuild — one
-        // query per cached task, which is worse than the single scan this
-        // path exists to avoid.
-        self.index.cache_upsert_tasks(&self.project, &swept)?;
-        // A defensive backstop, not a load-bearing step for this backend
-        // under ordinary single-consumer operation (its `pending*` tables
-        // are only ever written by the snapshot path): if an earlier
-        // snapshot-arm pass left a `pending_deletions` row for a uid this
-        // delta just forgot in a way `forget` didn't already clean up, this
-        // reaps it rather than leaving it to read as "already mid grace
-        // period" forever.
-        self.index.reap_orphans(&self.project, None)?;
         // Advancing over a pass that held rows would consume the delta: the next
         // scan returns nothing and the row is silently missing from then on.
-        if !held_back && !resolved.refused() {
-            self.index.set_cursor(&self.project, &cursor)?;
-        }
+        let next_cursor = if !held_back && !resolved.refused() && report.held_from_list == 0 {
+            Some(&cursor)
+        } else {
+            None
+        };
+        self.index.commit_delta(
+            &self.project,
+            DeltaCommit {
+                deletes: &deletes,
+                settled_renumbers: &resolved.settled,
+                high_water,
+                clear_pending_deletions: &clear_pending_deletions,
+                entries: &entries,
+                forget_tasks: &forget,
+                upsert_tasks: &swept,
+                config_toml: &cfg_toml,
+                cursor: next_cursor,
+            },
+        )?;
+        self.cache_complete.store(
+            self.backend.has_authoritative_snapshots()
+                && !held_back
+                && !resolved.refused()
+                && report.held_from_list == 0,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Ok(report)
     }
 
@@ -996,7 +1266,7 @@ impl App {
         complete: bool,
         parsed: std::collections::BTreeMap<String, Task>,
         observed_uids: &std::collections::BTreeSet<&str>,
-        previously_cached: impl Iterator<Item = &'a TaskSummary>,
+        previously_cached: impl Iterator<Item = &'a Task>,
     ) -> Result<(Vec<Task>, Vec<String>), AppError> {
         let pending_deletions = self.index.view(&self.project)?.pending_deletions;
         let mut candidates: Vec<Task> = parsed.into_values().collect();
@@ -1056,7 +1326,7 @@ impl App {
         let cfg = self.backend.load_project()?;
         // Ahead of `Backend::adopt`: §5 lets Cadet write this file only in order
         // to adopt it, and a hold must not half-perform that.
-        let next = match self.mint_next(self.index.high_water(&self.project)?) {
+        let next = match self.mint_next(&cfg.prefix, self.index.high_water(&self.project)?) {
             Ok(next) => next,
             Err(AppError::KeySpaceExhausted { exhausted, .. }) => {
                 self.warn(format!(
@@ -1204,49 +1474,15 @@ fn unresolvable_duplicate_warning(floor: u32, needed: u64, key: &TaskKey, title:
 /// "gone" from "still counting down").
 pub(crate) fn carry_absent_tasks<'a>(
     pending_deletions: &std::collections::BTreeMap<TaskUid, i64>,
-    cached: impl Iterator<Item = &'a TaskSummary>,
+    cached: impl Iterator<Item = &'a Task>,
     observed: &std::collections::BTreeSet<&str>,
     complete: bool,
 ) -> Vec<Task> {
     cached
-        .filter(|s| !observed.contains(s.uid.as_str()))
-        .filter(|s| {
-            // An incomplete snapshot is not evidence of absence at all (§5
-            // guard 1) — a single unreadable file or an unmaterialised cloud
-            // placeholder makes it so. Under one, nothing the scan missed may
-            // be dropped, whatever its deletion state.
-            !complete || TaskUid::parse(&s.uid).is_some_and(|u| pending_deletions.contains_key(&u))
-        })
-        .map(task_from_summary)
+        .filter(|t| !observed.contains(t.uid.as_str()))
+        .filter(|t| !complete || pending_deletions.contains_key(&t.uid))
+        .cloned()
         .collect()
-}
-
-/// Reconstructs just enough of a `Task` to round-trip through `cache_tasks`,
-/// for a task the scan didn't observe this cycle (only pending deletion).
-/// `cache_tasks` persists uid/key/title/state/due/priority/tags/fields —
-/// Display data is carried over; an unknown timestamp uses a placeholder here
-/// while the cache retains its unknown value.
-fn task_from_summary(s: &TaskSummary) -> Task {
-    Task {
-        uid: TaskUid::parse(&s.uid).unwrap_or_else(TaskUid::generate),
-        key: s.key.clone(),
-        title: s.title.clone(),
-        state: s.state.clone(),
-        created: jiff::Timestamp::UNIX_EPOCH,
-        updated: s
-            .updated
-            .as_deref()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(jiff::Timestamp::UNIX_EPOCH),
-        due: s.due.clone(),
-        priority: s.priority,
-        tags: s.tags.clone(),
-        renumbered_from: None,
-        possible_duplicate_of: None,
-        depends_on: s.depends_on.clone(),
-        fields: s.fields.clone(),
-        body: String::new(),
-    }
 }
 
 #[cfg(test)]

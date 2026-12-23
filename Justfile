@@ -43,6 +43,10 @@ uninstall:
 run *ARGS:
     @cargo run -q -p cadet-cli -- {{ARGS}}
 
+# Run the remote server from the workspace: `CADET_SERVER_TOKEN=dev just serve`
+serve *ARGS:
+    @cargo run -q -p cadet-server -- {{ARGS}}
+
 # Open the registry in $EDITOR.
 conf:
     @# Second copy of the resolution order in `Registry::home`; keep them in step.

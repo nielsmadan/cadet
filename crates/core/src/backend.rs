@@ -36,8 +36,12 @@ pub enum ChangeSet {
 pub enum BackendError {
     #[error("io: {0}")]
     Io(String),
+    #[error("backend unavailable: {0}")]
+    Unavailable(String),
     #[error("revision mismatch — the file changed underneath us")]
     RevisionMismatch,
+    #[error("key space exhausted")]
+    KeySpaceExhausted,
     #[error("not found")]
     NotFound,
     #[error("cannot safely check task ownership: {0}")]
@@ -121,6 +125,14 @@ pub trait Backend {
     /// default returns `None`, and such a backend gets no safety net at all.
     fn location_of(&self, _uid: TaskUid) -> Result<Option<String>, BackendError> {
         Ok(None)
+    }
+
+    fn allocate_key_number(&self, _prefix: String) -> Result<Option<u32>, BackendError> {
+        Ok(None)
+    }
+
+    fn has_authoritative_snapshots(&self) -> bool {
+        false
     }
 }
 

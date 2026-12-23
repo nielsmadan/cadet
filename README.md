@@ -6,6 +6,8 @@ backend chosen when the project is created:
 - **markdown**: a folder of notes, one file per task with YAML frontmatter. The files stay
   hand-editable and can sit inside an Obsidian vault or a synced folder.
 - **local-db**: a single SQLite file that only Cadet writes.
+- **remote**: a `cadet-server` HTTP backend backed by WAL-mode SQLite, with a local read cache
+  in `index.db` for offline `ls` and `show`.
 
 The backend holds the real data, so it stays recoverable and portable. A local SQLite index
 keeps commands fast and can be deleted at any time: the next command rebuilds it from the
@@ -124,29 +126,46 @@ on stderr after a successful write. All competing Cadet processes must use the s
 `CADET_HOME` and project ID to share the project lock. External editors and separate Cadet
 homes do not share that lock.
 
+## Remote server
+
+Run `cadet-server` locally or deploy it with `Dockerfile`, `railway.toml`, or `render.yaml`:
+
+```bash
+CADET_SERVER_TOKEN=dev-secret just serve
+cadet project add work --backend remote --url http://127.0.0.1:8080 --token dev-secret
+```
+
+When the server is unreachable, `cadet ls` and `cadet show` warn on stderr and serve from the
+local `index.db` cache; writes, `--unowned`, and `--eligible` fail fast. See
+[docs/server.md](docs/server.md) for deployment, configuration, backups, and security.
+
 ## Documentation
 
 [docs/overview.md](docs/overview.md) indexes the design docs: architecture, reconciliation,
-storage formats and the Markdown file contract, configuration, known limitations, and the
-decision records.
+storage formats and the Markdown file contract, `cadet-server`, configuration, known
+limitations, and the decision records.
 
 ## Development
 
-The workspace holds a pure domain crate, application orchestration, two backends, the read
-index, and the CLI:
+The workspace holds a pure domain crate, application orchestration, three backends, the HTTP
+protocol and server, the read index, and the CLI:
 
 - `crates/core`: tasks, workflows, validation, identity, the `Backend` trait, and the index view identity resolution reads.
-- `crates/app`: reconciliation, writes, deletion safety, and the optional git safety net.
+- `crates/remote-protocol`: HTTP wire DTOs shared by `cadet-server` and `cadet-backend-remote`.
+- `crates/app`: reconciliation, writes, deletion safety, offline cache reads, and the optional git safety net.
 - `crates/backend-markdown`: one Markdown file per task.
 - `crates/backend-local-db`: canonical SQLite storage with cursor deltas.
+- `crates/backend-remote`: synchronous HTTP client (`ureq` + `rustls`/`ring`) for `cadet-server`.
 - `crates/store-sqlite`: the disposable local read index.
 - `crates/cli`: the `cadet` command.
+- `crates/server`: the `cadet-server` HTTP server with WAL SQLite behind an async `Storage` trait.
 
 ```bash
 just setup        # fetch dependencies, install git hooks, run doctor
 just check        # tests, clippy with -D warnings, cargo fmt --check
 just test         # tests only
 just run ls       # run the dev build without installing it
+CADET_SERVER_TOKEN=dev just serve   # run cadet-server locally
 ```
 
 Every task command reconciles first and can write to project files, so set `CADET_HOME` to a
@@ -155,15 +174,16 @@ scratch directory before `just run`.
 ## Release tooling
 
 `just release --dry-run` previews the curtains release; publication is performed separately.
-`just build-release` builds the four supported Rust targets, assembles a universal macOS binary
-and two Linux binaries in `dist/`, and writes `SHA256SUMS`. Pass target triples to build a
-subset; both macOS targets are required for the universal binary. The targets and any cross
-linkers must already be installed.
+`just build-release` builds both `cadet` and `cadet-server` for the four supported Rust
+targets, assembles universal macOS binaries and Linux binaries in `dist/`, and writes
+`SHA256SUMS`. Pass target triples to build a subset; both macOS targets are required for the
+universal binaries. The targets and any cross linkers must already be installed.
 
 For CI, `just check-dist binaries` assembles downloads laid out as
-`binaries/binary-<target>/cadet` for `aarch64-apple-darwin`, `x86_64-apple-darwin`,
-`aarch64-unknown-linux-gnu`, and `x86_64-unknown-linux-gnu`. Run it on macOS: it needs
-`lipo` and checks that the universal binary's `--version` matches the workspace version.
-The resulting files are `cadet-macos-universal`, `cadet-linux-aarch64`,
-`cadet-linux-x86_64`, and `SHA256SUMS`. A publishing workflow must also compare that
-version with the release tag and check each Linux binary on a compatible runner.
+`binaries/binary-<target>/{cadet,cadet-server}` for `aarch64-apple-darwin`,
+`x86_64-apple-darwin`, `aarch64-unknown-linux-gnu`, and `x86_64-unknown-linux-gnu`. Run it on
+macOS: it needs `lipo` and checks that both universal binaries' `--version` outputs match the
+workspace version. The resulting files are `cadet-macos-universal`, `cadet-linux-aarch64`,
+`cadet-linux-x86_64`, `cadet-server-macos-universal`, `cadet-server-linux-aarch64`,
+`cadet-server-linux-x86_64`, and `SHA256SUMS`. A publishing workflow must also compare those
+versions with the release tag and check each Linux binary on a compatible runner.

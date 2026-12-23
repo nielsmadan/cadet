@@ -1,0 +1,18 @@
+[package]
+name = "cadet-backend-remote"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+cadet-core = { path = "../core" }
+cadet-remote-protocol = { path = "../remote-protocol" }
+jiff.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+cadet-server = { path = "../server" }
+tokio.workspace = true

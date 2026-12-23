@@ -1,0 +1,491 @@
+use cadet_core::{FieldValue, Priority, Task, TaskKey, TaskUid};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    Unauthorized,
+    BadRequest,
+    NotFound,
+    ProjectNotFound,
+    Conflict,
+    KeySpaceExhausted,
+    RevisionMismatch,
+    UnsafeOwnership,
+    PayloadTooLarge,
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorResponse {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSummaryDto {
+    pub id: String,
+    pub config_toml: String,
+    pub config_version: i64,
+    pub change_seq: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateProjectRequest {
+    pub id: String,
+    pub config_toml: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectConfigResponse {
+    pub config_toml: String,
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProjectConfigRequest {
+    pub config_toml: String,
+    pub expected_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextKeyRequest {
+    pub prefix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextKeyResponse {
+    pub number: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorityDto {
+    High,
+    Normal,
+    Low,
+}
+
+impl From<Priority> for PriorityDto {
+    fn from(p: Priority) -> Self {
+        match p {
+            Priority::High => Self::High,
+            Priority::Normal => Self::Normal,
+            Priority::Low => Self::Low,
+        }
+    }
+}
+
+impl From<PriorityDto> for Priority {
+    fn from(p: PriorityDto) -> Self {
+        match p {
+            PriorityDto::High => Self::High,
+            PriorityDto::Normal => Self::Normal,
+            PriorityDto::Low => Self::Low,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum FieldValueDto {
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Date(String),
+    List(Vec<String>),
+}
+
+impl From<&FieldValue> for FieldValueDto {
+    fn from(v: &FieldValue) -> Self {
+        match v {
+            FieldValue::Str(s) => Self::Str(s.clone()),
+            FieldValue::Int(i) => Self::Int(*i),
+            FieldValue::Float(f) => Self::Float(*f),
+            FieldValue::Bool(b) => Self::Bool(*b),
+            FieldValue::Date(d) => Self::Date(d.clone()),
+            FieldValue::List(items) => Self::List(items.clone()),
+        }
+    }
+}
+
+impl TryFrom<FieldValueDto> for FieldValue {
+    type Error = String;
+
+    fn try_from(v: FieldValueDto) -> Result<Self, Self::Error> {
+        match v {
+            FieldValueDto::Str(s) => Ok(Self::Str(s)),
+            FieldValueDto::Int(i) => Ok(Self::Int(i)),
+            FieldValueDto::Float(f) => {
+                if !f.is_finite() {
+                    return Err(format!("non-finite float field value: {f}"));
+                }
+                Ok(Self::Float(f))
+            }
+            FieldValueDto::Bool(b) => Ok(Self::Bool(b)),
+            FieldValueDto::Date(d) => Ok(Self::Date(d)),
+            FieldValueDto::List(items) => Ok(Self::List(items)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskDto {
+    pub uid: String,
+    pub key: String,
+    pub title: String,
+    pub state: String,
+    pub created: String,
+    pub updated: String,
+    pub due: Option<String>,
+    pub priority: PriorityDto,
+    pub tags: Vec<String>,
+    pub renumbered_from: Option<String>,
+    pub possible_duplicate_of: Option<String>,
+    pub depends_on: Vec<String>,
+    pub fields: BTreeMap<String, FieldValueDto>,
+    pub body: String,
+}
+
+impl From<&Task> for TaskDto {
+    fn from(t: &Task) -> Self {
+        Self {
+            uid: t.uid.as_str().to_string(),
+            key: t.key.to_string(),
+            title: t.title.clone(),
+            state: t.state.clone(),
+            created: t.created.to_string(),
+            updated: t.updated.to_string(),
+            due: t.due.clone(),
+            priority: t.priority.into(),
+            tags: t.tags.clone(),
+            renumbered_from: t.renumbered_from.as_ref().map(TaskKey::to_string),
+            possible_duplicate_of: t
+                .possible_duplicate_of
+                .as_ref()
+                .map(|u| u.as_str().to_string()),
+            depends_on: t.depends_on.clone(),
+            fields: t
+                .fields
+                .iter()
+                .map(|(k, v)| (k.clone(), FieldValueDto::from(v)))
+                .collect(),
+            body: t.body.clone(),
+        }
+    }
+}
+
+impl TryFrom<TaskDto> for Task {
+    type Error = String;
+
+    fn try_from(dto: TaskDto) -> Result<Self, Self::Error> {
+        let uid = TaskUid::parse(&dto.uid).ok_or_else(|| format!("invalid uid `{}`", dto.uid))?;
+        let key = TaskKey::parse(&dto.key).ok_or_else(|| format!("invalid key `{}`", dto.key))?;
+        let created = dto
+            .created
+            .parse::<jiff::Timestamp>()
+            .map_err(|e| format!("invalid created timestamp `{}`: {e}", dto.created))?;
+        let updated = dto
+            .updated
+            .parse::<jiff::Timestamp>()
+            .map_err(|e| format!("invalid updated timestamp `{}`: {e}", dto.updated))?;
+        let renumbered_from = dto
+            .renumbered_from
+            .as_deref()
+            .map(|s| TaskKey::parse(s).ok_or_else(|| format!("invalid renumbered_from `{s}`")))
+            .transpose()?;
+        let possible_duplicate_of = dto
+            .possible_duplicate_of
+            .as_deref()
+            .map(|s| {
+                TaskUid::parse(s).ok_or_else(|| format!("invalid possible_duplicate_of `{s}`"))
+            })
+            .transpose()?;
+        let mut fields = BTreeMap::new();
+        for (name, val) in dto.fields {
+            fields.insert(
+                name.clone(),
+                FieldValue::try_from(val).map_err(|e| format!("field `{name}`: {e}"))?,
+            );
+        }
+        Ok(Self {
+            uid,
+            key,
+            title: dto.title,
+            state: dto.state,
+            created,
+            updated,
+            due: dto.due,
+            priority: dto.priority.into(),
+            tags: dto.tags,
+            renumbered_from,
+            possible_duplicate_of,
+            depends_on: dto.depends_on,
+            fields,
+            body: dto.body,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PutTaskRequest {
+    pub task: TaskDto,
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutTaskResponse {
+    pub revision: String,
+    pub seq: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetTaskResponse {
+    pub task: TaskDto,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScanResponse {
+    Snapshot {
+        complete: bool,
+        tasks: Vec<TaskDto>,
+        cursor: String,
+    },
+    Delta {
+        upserts: Vec<TaskDto>,
+        deletes: Vec<String>,
+        cursor: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnownedResponse {
+    pub uids: Vec<String>,
+}
+
+pub fn validate_project_id(id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("project id must not be empty".into());
+    }
+    if id.len() > 64 {
+        return Err("project id must be at most 64 characters".into());
+    }
+    if id == "." || id == ".." {
+        return Err(format!("invalid project id `{id}`"));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!(
+            "invalid project id `{id}`: use only ASCII letters, digits, `-`, `_`, or `.`"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full_task() -> Task {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "s".into(),
+            FieldValue::Str("hello\nworld: \"quoted\"".into()),
+        );
+        fields.insert("i".into(), FieldValue::Int(-42));
+        fields.insert("f".into(), FieldValue::Float(3.5));
+        fields.insert("b".into(), FieldValue::Bool(true));
+        fields.insert("d".into(), FieldValue::Date("2026-12-22".into()));
+        fields.insert("empty_list".into(), FieldValue::List(vec![]));
+        fields.insert(
+            "list".into(),
+            FieldValue::List(vec!["".into(), "a\u{1f}b".into()]),
+        );
+
+        Task {
+            uid: TaskUid::generate(),
+            key: TaskKey::new("WRK", 7),
+            title: "title: with [brackets] & \"quotes\"\n---".into(),
+            state: "doing".into(),
+            created: "2026-01-02T03:04:05.123456Z".parse().unwrap(),
+            updated: "2026-01-03T04:05:06.654321Z".parse().unwrap(),
+            due: Some("Dec 31, 2026".into()),
+            priority: Priority::High,
+            tags: vec!["tag:1".into(), "with space".into(), "unicode-✓".into()],
+            renumbered_from: Some(TaskKey::new("OLD", 3)),
+            possible_duplicate_of: Some(TaskUid::generate()),
+            depends_on: vec![
+                TaskUid::generate().as_str().to_string(),
+                "legacy-ref".into(),
+            ],
+            fields,
+            body: "---\nfrontmatter: fake\n---\nbody with\ttabs and \u{1f} separators\n".into(),
+        }
+    }
+
+    #[test]
+    fn task_dto_json_round_trips_all_fields() {
+        let original = full_task();
+        let dto = TaskDto::from(&original);
+        let json = serde_json::to_string(&dto).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["priority"], serde_json::json!("high"));
+        assert_eq!(
+            value["fields"]["s"],
+            serde_json::json!({"kind": "str", "value": "hello\nworld: \"quoted\""})
+        );
+        assert_eq!(
+            value["fields"]["i"],
+            serde_json::json!({"kind": "int", "value": -42})
+        );
+        assert_eq!(
+            value["fields"]["f"],
+            serde_json::json!({"kind": "float", "value": 3.5})
+        );
+        assert_eq!(
+            value["fields"]["b"],
+            serde_json::json!({"kind": "bool", "value": true})
+        );
+        assert_eq!(
+            value["fields"]["d"],
+            serde_json::json!({"kind": "date", "value": "2026-12-22"})
+        );
+        assert_eq!(
+            value["fields"]["empty_list"],
+            serde_json::json!({"kind": "list", "value": []})
+        );
+        assert_eq!(
+            value["fields"]["list"],
+            serde_json::json!({"kind": "list", "value": ["", "a\u{1f}b"]})
+        );
+
+        let decoded: TaskDto = serde_json::from_str(&json).unwrap();
+        let round_tripped = Task::try_from(decoded).unwrap();
+        assert_eq!(round_tripped, original);
+    }
+
+    #[test]
+    fn task_dto_rejects_invalid_identifiers_timestamps_and_non_finite_floats() {
+        let base = TaskDto::from(&full_task());
+
+        let mut bad_uid = base.clone();
+        bad_uid.uid = "not-a-ulid".into();
+        let err = Task::try_from(bad_uid).unwrap_err();
+        assert!(err.contains("uid"), "unexpected error: {err}");
+
+        let mut bad_key = base.clone();
+        bad_key.key = "NO_DASH".into();
+        let err = Task::try_from(bad_key).unwrap_err();
+        assert!(err.contains("key"), "unexpected error: {err}");
+
+        let mut bad_created = base.clone();
+        bad_created.created = "yesterday".into();
+        let err = Task::try_from(bad_created).unwrap_err();
+        assert!(err.contains("created"), "unexpected error: {err}");
+
+        let mut bad_updated = base.clone();
+        bad_updated.updated = "tomorrow".into();
+        let err = Task::try_from(bad_updated).unwrap_err();
+        assert!(err.contains("updated"), "unexpected error: {err}");
+
+        let mut bad_renumbered = base.clone();
+        bad_renumbered.renumbered_from = Some("bad".into());
+        let err = Task::try_from(bad_renumbered).unwrap_err();
+        assert!(err.contains("renumbered_from"), "unexpected error: {err}");
+
+        let mut bad_dup = base.clone();
+        bad_dup.possible_duplicate_of = Some("bad".into());
+        let err = Task::try_from(bad_dup).unwrap_err();
+        assert!(
+            err.contains("possible_duplicate_of"),
+            "unexpected error: {err}"
+        );
+
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad_float = base.clone();
+            bad_float
+                .fields
+                .insert("f".into(), FieldValueDto::Float(non_finite));
+            let err = Task::try_from(bad_float).unwrap_err();
+            assert!(
+                err.contains("field `f`") && err.contains("non-finite float"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_response_and_error_response_round_trip_json() {
+        let dto = TaskDto::from(&full_task());
+        let snap = ScanResponse::Snapshot {
+            complete: true,
+            tasks: vec![dto.clone()],
+            cursor: "01ABC:12".into(),
+        };
+        let snap_json = serde_json::to_string(&snap).unwrap();
+        let snap_val: serde_json::Value = serde_json::from_str(&snap_json).unwrap();
+        assert_eq!(snap_val["kind"], serde_json::json!("snapshot"));
+        assert_eq!(snap_val["complete"], serde_json::json!(true));
+        assert_eq!(snap_val["cursor"], serde_json::json!("01ABC:12"));
+        assert_eq!(
+            serde_json::from_str::<ScanResponse>(&snap_json).unwrap(),
+            snap
+        );
+
+        let delta = ScanResponse::Delta {
+            upserts: vec![dto],
+            deletes: vec![TaskUid::generate().as_str().to_string()],
+            cursor: "01ABC:13".into(),
+        };
+        let delta_json = serde_json::to_string(&delta).unwrap();
+        let delta_val: serde_json::Value = serde_json::from_str(&delta_json).unwrap();
+        assert_eq!(delta_val["kind"], serde_json::json!("delta"));
+        assert_eq!(delta_val["cursor"], serde_json::json!("01ABC:13"));
+        assert_eq!(
+            serde_json::from_str::<ScanResponse>(&delta_json).unwrap(),
+            delta
+        );
+
+        let err = ErrorResponse {
+            code: ErrorCode::RevisionMismatch,
+            message: "stale".into(),
+        };
+        let err_json = serde_json::to_string(&err).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&err_json).unwrap(),
+            serde_json::json!({"code": "revision_mismatch", "message": "stale"})
+        );
+        assert_eq!(
+            serde_json::from_str::<ErrorResponse>(&err_json).unwrap(),
+            err
+        );
+    }
+
+    #[test]
+    fn validate_project_id_checks_bounds_and_charset() {
+        assert!(validate_project_id("work").is_ok());
+        assert!(validate_project_id("my-proj_1.2").is_ok());
+        assert!(validate_project_id(&"a".repeat(64)).is_ok());
+
+        assert!(validate_project_id("").is_err());
+        assert!(validate_project_id(&"a".repeat(65)).is_err());
+        assert!(validate_project_id(".").is_err());
+        assert!(validate_project_id("..").is_err());
+        assert!(validate_project_id("a/b").is_err());
+        assert!(validate_project_id("a\\b").is_err());
+        assert!(validate_project_id("a b").is_err());
+        assert!(validate_project_id("café").is_err());
+    }
+}

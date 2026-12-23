@@ -47,7 +47,7 @@ jobs:
         with:
           key: release-${{ matrix.target }}
       - run: cargo build --locked --release --target ${{ matrix.target }}
-      - name: Verify native binary version
+      - name: Verify native binary versions
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -55,10 +55,14 @@ jobs:
           expected=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           actual=$("target/$TARGET/release/cadet" --version)
           test "$actual" = "cadet $expected"
+          actual_server=$("target/$TARGET/release/cadet-server" --version)
+          test "$actual_server" = "cadet-server $expected"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: binary-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/cadet
+          path: |
+            target/${{ matrix.target }}/release/cadet
+            target/${{ matrix.target }}/release/cadet-server
           if-no-files-found: error
 
   publish:
@@ -89,11 +93,17 @@ jobs:
       - name: Verify version matches tag
         run: |
           set -euo pipefail
+          tag_version="${RELEASE_TAG#v}"
           binary_version="$(./dist/cadet-macos-universal --version)"
           binary_version="${binary_version#cadet }"
-          tag_version="${RELEASE_TAG#v}"
           if [ "$binary_version" != "$tag_version" ]; then
             echo "Cargo.toml version $binary_version does not match tag $tag_version" >&2
+            exit 1
+          fi
+          server_version="$(./dist/cadet-server-macos-universal --version)"
+          server_version="${server_version#cadet-server }"
+          if [ "$server_version" != "$tag_version" ]; then
+            echo "cadet-server version $server_version does not match tag $tag_version" >&2
             exit 1
           fi
       - uses: actions/attest-build-provenance@v4.2.2

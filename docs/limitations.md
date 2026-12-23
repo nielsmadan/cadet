@@ -4,8 +4,7 @@ These items are current limitations, not implemented behavior.
 
 ## Highest priority
 
-- Local-database writes still call a full snapshot refresh and rebuild the complete cache, leaving the stored cursor stale and making writes much slower than reads.
-- Read-time normalization reaches only the Markdown backend's parseable `due` scalars, so local-db rows and an unparseable `due` are still compared and sorted as raw text, declared `Date` fields are compared as raw text for equality alone, and all three stay canonical only while every write goes through Cadet.
+- Read-time normalization reaches only the Markdown backend's parseable `due` scalars, so local-db and remote rows and an unparseable `due` are still compared and sorted as raw text, declared `Date` fields are compared as raw text for equality alone, and all three stay canonical only while every write goes through Cadet.
 - Duplicate frontmatter keys use the last value and read-time workflow state is not validated against the project configuration.
 - A row the key ceiling holds back is absent from `ls` and `ls --json` while the command still exits 0, so a stderr warning is the only notice that the listing is short.
 - Reconciliation runs ahead of every command and a held project can never answer from a stored cursor, so for as long as the hold stands each command replays a delta that only grows.
@@ -34,8 +33,10 @@ These items are current limitations, not implemented behavior.
 
 ## Backend parity
 
-- The two backends round-trip a padded title, an empty tag and a blank `due` differently: Markdown trims every frontmatter scalar, drops an empty list item and reads a blank `due` as none, while local-db keeps all three. The CLI's own trimming hides this, and the conformance suite asserts neither way (`assert_round_trip` in `crates/core/src/conformance.rs`).
-- `Backend::save_project` returns `Unsupported` on both backends. Nothing calls it; the CLI rewrites `project.toml` itself through `render_project_toml` in `crates/cli/src/project.rs`.
+- The backends round-trip a padded title, an empty tag and a blank `due` differently: Markdown trims every frontmatter scalar, drops an empty list item and reads a blank `due` as none, while `local-db` and `remote` keep all three. The CLI's own trimming hides this, and the conformance suite asserts neither way (`assert_round_trip` in `crates/core/src/conformance.rs`).
+- `Backend::save_project` is implemented on `remote`, but still returns `Unsupported` on `markdown` and `local-db` (the CLI rewrites local `project.toml` files directly through `render_project_toml` in `crates/cli/src/project.rs`).
+- On `remote`, `claim` and dependency-aware writes verify prerequisite state against a snapshot before issuing a conditional `put` on the target task. A narrow cross-task TOCTOU window remains if another client reopens a prerequisite between the snapshot check and the `put`, because the server's revision check guards only the target task.
+- `RemoteBackend` validates TLS certificates against `ureq`'s bundled WebPKI root certificates (`RootCerts::WebPki`) rather than the operating system's trust store, so private or custom OS-installed CA certificates are not trusted by default.
 
 ## Structural cleanup
 

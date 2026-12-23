@@ -1,5 +1,5 @@
 use crate::{App, AppError};
-use cadet_core::{ChangeSet, Dependency, DependencyGraph, Task, TaskKey, TaskUid};
+use cadet_core::{ChangeSet, Dependency, DependencyGraph, ProjectConfig, Task, TaskKey, TaskUid};
 use cadet_store_sqlite::TaskSummary;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,7 +18,27 @@ impl DependencySnapshot {
 }
 
 impl App {
+    fn cached_dependency_snapshot(&self) -> Result<DependencySnapshot, AppError> {
+        let tasks = self.index.list_cached_tasks(&self.project)?;
+        let cached = self.index.list_tasks(&self.project, true, &[])?;
+        Ok(DependencySnapshot {
+            complete: true,
+            tasks,
+            cached,
+            unsafe_uids: BTreeSet::new(),
+            unidentified: Vec::new(),
+        })
+    }
+
     pub(crate) fn dependency_snapshot(&self) -> Result<DependencySnapshot, AppError> {
+        if self.backend.has_authoritative_snapshots()
+            && self
+                .cache_complete
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && self.index.cursor(&self.project)?.is_some()
+        {
+            return self.cached_dependency_snapshot();
+        }
         let ChangeSet::Snapshot {
             snapshot, tasks, ..
         } = self.backend.scan(None)?
@@ -59,21 +79,12 @@ impl App {
         })
     }
 
-    pub fn list_dependencies(
-        &self,
+    fn list_dependencies_with(
         tasks: &mut Vec<TaskSummary>,
         eligible: bool,
-    ) -> Result<BTreeMap<String, Vec<Dependency>>, AppError> {
-        if !eligible && tasks.iter().all(|task| task.depends_on.is_empty()) {
-            return Ok(BTreeMap::new());
-        }
-        let snapshot = self.dependency_snapshot()?;
-        if eligible && !snapshot.complete {
-            return Err(AppError::Dependency(
-                "cannot check prerequisites from an incomplete project snapshot".into(),
-            ));
-        }
-        let cfg = self.backend.load_project()?;
+        snapshot: &DependencySnapshot,
+        cfg: &ProjectConfig,
+    ) -> BTreeMap<String, Vec<Dependency>> {
         let graph = snapshot.graph(&cfg.workflow.terminal);
         let statuses: BTreeMap<_, _> = tasks
             .iter()
@@ -97,7 +108,54 @@ impl App {
                         .is_none_or(|links| links.iter().all(|link| link.reason.is_none()))
             });
         }
-        Ok(statuses)
+        statuses
+    }
+
+    pub fn list_dependencies(
+        &self,
+        tasks: &mut Vec<TaskSummary>,
+        eligible: bool,
+    ) -> Result<BTreeMap<String, Vec<Dependency>>, AppError> {
+        if !eligible && tasks.iter().all(|task| task.depends_on.is_empty()) {
+            return Ok(BTreeMap::new());
+        }
+        let snapshot = self.dependency_snapshot()?;
+        if eligible && !snapshot.complete {
+            return Err(AppError::Dependency(
+                "cannot check prerequisites from an incomplete project snapshot".into(),
+            ));
+        }
+        let cfg = self.backend.load_project()?;
+        Ok(Self::list_dependencies_with(
+            tasks, eligible, &snapshot, &cfg,
+        ))
+    }
+
+    pub fn cached_list_dependencies(
+        &self,
+        tasks: &mut Vec<TaskSummary>,
+    ) -> Result<BTreeMap<String, Vec<Dependency>>, AppError> {
+        if tasks.iter().all(|task| task.depends_on.is_empty()) {
+            return Ok(BTreeMap::new());
+        }
+        let snapshot = self.cached_dependency_snapshot()?;
+        let cfg = self.load_cached_project()?;
+        Ok(Self::list_dependencies_with(tasks, false, &snapshot, &cfg))
+    }
+
+    fn task_dependencies_with(
+        task: &Task,
+        snapshot: &DependencySnapshot,
+        cfg: &ProjectConfig,
+    ) -> Vec<Dependency> {
+        let graph = snapshot.graph(&cfg.workflow.terminal);
+        let mut direct = graph.direct(&task.depends_on);
+        if !snapshot.complete {
+            for dependency in &mut direct {
+                dependency.reason = Some("incomplete_snapshot");
+            }
+        }
+        direct
     }
 
     pub fn task_dependencies(&self, task: &Task) -> Result<Vec<Dependency>, AppError> {
@@ -106,14 +164,16 @@ impl App {
         }
         let snapshot = self.dependency_snapshot()?;
         let cfg = self.backend.load_project()?;
-        let graph = snapshot.graph(&cfg.workflow.terminal);
-        let mut direct = graph.direct(&task.depends_on);
-        if !snapshot.complete {
-            for dependency in &mut direct {
-                dependency.reason = Some("incomplete_snapshot");
-            }
+        Ok(Self::task_dependencies_with(task, &snapshot, &cfg))
+    }
+
+    pub fn cached_task_dependencies(&self, task: &Task) -> Result<Vec<Dependency>, AppError> {
+        if task.depends_on.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(direct)
+        let snapshot = self.cached_dependency_snapshot()?;
+        let cfg = self.load_cached_project()?;
+        Ok(Self::task_dependencies_with(task, &snapshot, &cfg))
     }
 
     pub(crate) fn check_prerequisites(&self, task: &Task) -> Result<(), AppError> {

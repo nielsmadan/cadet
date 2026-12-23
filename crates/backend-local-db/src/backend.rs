@@ -1,7 +1,9 @@
 use crate::schema;
 use cadet_core::{
-    Backend, BackendError, ChangeSet, Cursor, FieldType, FieldValue, Observed, Priority,
-    ProjectConfig, PutOptions, Revision, Snapshot, Task, TaskKey, TaskUid, revision,
+    Backend, BackendError, ChangeSet, Cursor, FieldValue, Observed, Priority, ProjectConfig,
+    PutOptions, Revision, Snapshot, Task, TaskKey, TaskUid,
+    fieldcodec::{coerce_stored_field, encode_field},
+    revision,
 };
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
@@ -12,50 +14,6 @@ pub struct LocalDbBackend {
     conn: Connection,
     config_path: PathBuf,
     config: OnceLock<ProjectConfig>,
-}
-
-/// Mirrors `crates/store-sqlite/src/lib.rs::encode_field`/`decode_field`
-/// exactly. A bare `join` collapses `[]` and `[""]` to the same string —
-/// that bug was found and fixed once already in this codebase.
-fn encode_field(v: &FieldValue) -> (&'static str, String) {
-    match v {
-        FieldValue::Str(s) => ("str", s.clone()),
-        FieldValue::Int(i) => ("int", i.to_string()),
-        FieldValue::Float(f) => ("float", f.to_string()),
-        FieldValue::Bool(b) => ("bool", b.to_string()),
-        FieldValue::Date(d) => ("date", d.clone()),
-        FieldValue::List(items) => {
-            if items.is_empty() {
-                ("list", String::new())
-            } else {
-                ("list", format!("\u{1f}{}", items.join("\u{1f}")))
-            }
-        }
-    }
-}
-
-fn decode_field(kind: &str, raw: &str) -> FieldValue {
-    match kind {
-        "int" => raw
-            .parse()
-            .map(FieldValue::Int)
-            .unwrap_or_else(|_| FieldValue::Str(raw.into())),
-        "float" => raw
-            .parse()
-            .map(FieldValue::Float)
-            .unwrap_or_else(|_| FieldValue::Str(raw.into())),
-        "bool" => FieldValue::Bool(raw == "true"),
-        "date" => FieldValue::Date(raw.into()),
-        "list" => {
-            if raw.is_empty() {
-                FieldValue::List(vec![])
-            } else {
-                let rest = raw.strip_prefix('\u{1f}').unwrap_or(raw);
-                FieldValue::List(rest.split('\u{1f}').map(str::to_string).collect())
-            }
-        }
-        _ => FieldValue::Str(raw.into()),
-    }
 }
 
 fn priority_to_i64(p: Priority) -> i64 {
@@ -71,29 +29,6 @@ fn priority_from_i64(v: i64) -> Priority {
         0 => Priority::High,
         2 => Priority::Low,
         _ => Priority::Normal,
-    }
-}
-
-/// Coerces a field's stored `value` text to whatever `FieldType` is
-/// *currently* declared for it. Mirrors `MarkdownBackend::coerce_field`,
-/// which does the same for a raw frontmatter scalar: the value a field was
-/// written with can predate a later edit to `project.toml`, and the
-/// declaration governs what `task.fields` reports, not the `kind` tag
-/// stored at write time.
-fn coerce_stored_field(ty: &FieldType, raw: &str) -> FieldValue {
-    match ty {
-        FieldType::Int => raw
-            .parse()
-            .map(FieldValue::Int)
-            .unwrap_or_else(|_| FieldValue::Str(raw.into())),
-        FieldType::Float => raw
-            .parse()
-            .map(FieldValue::Float)
-            .unwrap_or_else(|_| FieldValue::Str(raw.into())),
-        FieldType::Bool => FieldValue::Bool(raw == "true"),
-        FieldType::Date | FieldType::DateTime => FieldValue::Date(raw.into()),
-        FieldType::Str | FieldType::Text | FieldType::Enum(_) => FieldValue::Str(raw.into()),
-        FieldType::ListStr => decode_field("list", raw),
     }
 }
 

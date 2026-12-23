@@ -1,0 +1,12 @@
+[package]
+name = "cadet-remote-protocol"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+cadet-core = { path = "../core" }
+serde.workspace = true
+jiff.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

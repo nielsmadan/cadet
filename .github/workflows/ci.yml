@@ -49,7 +49,7 @@ jobs:
       - if: runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
         run: cargo test --locked
       - run: cargo build --locked --release --target ${{ matrix.target }}
-      - name: Verify native binary version
+      - name: Verify native binary versions
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -57,11 +57,15 @@ jobs:
           expected=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           actual=$("target/$TARGET/release/cadet" --version)
           test "$actual" = "cadet $expected"
+          actual_server=$("target/$TARGET/release/cadet-server" --version)
+          test "$actual_server" = "cadet-server $expected"
       - if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: binary-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/cadet
+          path: |
+            target/${{ matrix.target }}/release/cadet
+            target/${{ matrix.target }}/release/cadet-server
           if-no-files-found: error
           retention-days: 1
 

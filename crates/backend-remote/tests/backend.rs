@@ -1,0 +1,619 @@
+use cadet_backend_remote::RemoteBackend;
+use cadet_core::conformance;
+use cadet_core::{
+    Backend, BackendError, ChangeSet, Cursor, FieldValue, Priority, ProjectConfig, PutOptions,
+    Task, TaskKey, TaskUid,
+};
+use cadet_server::http::{AppState, build_router};
+use cadet_server::storage::sqlite::SqliteStorage;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::sync::Arc;
+use std::sync::mpsc;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+const TEST_TOKEN: &str = "remote-test-secret-token";
+
+struct LiveServer {
+    base_url: String,
+    shutdown: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LiveServer {
+    fn start() -> Self {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let storage = Arc::new(SqliteStorage::open_in_memory(2_592_000).unwrap());
+                let state = AppState::new(storage, TEST_TOKEN.into(), 2 * 1024 * 1024);
+                let router = build_router(state);
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                ready_tx.send(addr).unwrap();
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
+            });
+        });
+        let addr = ready_rx.recv().unwrap();
+        Self {
+            base_url: format!("http://{addr}"),
+            shutdown: Some(shutdown_tx),
+            thread: Some(thread),
+        }
+    }
+
+    fn backend(&self, project_id: &str) -> RemoteBackend {
+        self.backend_with_token(project_id, TEST_TOKEN)
+    }
+
+    fn backend_with_token(&self, project_id: &str, token: &str) -> RemoteBackend {
+        RemoteBackend::new(&self.base_url, project_id, token).unwrap()
+    }
+}
+
+impl Drop for LiveServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn project_toml(id: &str, prefix: &str, extra_fields: &str) -> String {
+    format!(
+        r#"[project]
+id = "{id}"
+name = "Test {id}"
+prefix = "{prefix}"
+
+[workflow]
+states = ["todo", "todo-moved", "doing", "done"]
+initial = "todo"
+terminal = ["done"]
+{extra_fields}"#
+    )
+}
+
+fn make_task(prefix: &str, num: u32, title: &str) -> Task {
+    let mut fields = BTreeMap::new();
+    fields.insert("owner".into(), FieldValue::Str("alice".into()));
+    Task {
+        uid: TaskUid::generate(),
+        key: TaskKey::new(prefix, num),
+        title: title.into(),
+        state: "todo".into(),
+        created: "2026-01-02T03:04:05Z".parse().unwrap(),
+        updated: "2026-01-02T03:04:05Z".parse().unwrap(),
+        due: None,
+        priority: Priority::Normal,
+        tags: vec!["alpha".into()],
+        renumbered_from: None,
+        possible_duplicate_of: None,
+        depends_on: Vec::new(),
+        fields,
+        body: "hello".into(),
+    }
+}
+
+struct ScriptedResponse {
+    status: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+fn spawn_scripted_http(
+    responses: Vec<ScriptedResponse>,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut requests = Vec::with_capacity(responses.len());
+        for ScriptedResponse {
+            status,
+            headers,
+            body,
+        } in responses
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let mut response = format!("HTTP/1.1 {status}\r\n");
+            for (k, v) in headers {
+                response.push_str(&format!("{k}: {v}\r\n"));
+            }
+            response.push_str(&format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+            stream.write_all(response.as_bytes()).unwrap();
+            let _ = stream.flush();
+        }
+        requests
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn spawn_one_shot_http(
+    status: &str,
+    headers: &[(&str, &str)],
+    body: &'static str,
+) -> (String, std::thread::JoinHandle<()>) {
+    let owned_headers = headers
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    let (url, handle) = spawn_scripted_http(vec![ScriptedResponse {
+        status: status.to_string(),
+        headers: owned_headers,
+        body: body.to_string(),
+    }]);
+    let wrapper = std::thread::spawn(move || {
+        let _ = handle.join().unwrap();
+    });
+    (url, wrapper)
+}
+
+fn setup_project(server: &LiveServer, id: &str, extra_fields: &str) -> RemoteBackend {
+    let backend = server.backend(id);
+    assert!(!backend.project_exists().unwrap());
+    backend
+        .create_project(&project_toml(id, "WRK", extra_fields))
+        .unwrap();
+    assert!(backend.project_exists().unwrap());
+    backend
+}
+
+#[test]
+fn conformance_suite_passes_over_http() {
+    let server = LiveServer::start();
+    let owner_field = r#"
+[[fields]]
+name = "owner"
+type = "str"
+"#;
+
+    let b1 = setup_project(&server, "c-snap", owner_field);
+    conformance::assert_scan_is_a_complete_snapshot(&b1);
+
+    let b2 = setup_project(&server, "c-stale", owner_field);
+    conformance::assert_stale_revision_is_rejected(&b2, make_task("WRK", 1, "stale"));
+
+    let b3 = setup_project(&server, "c-round", owner_field);
+    conformance::assert_round_trip(&b3, make_task("WRK", 1, "round"));
+
+    let b4 = setup_project(&server, "c-carry", owner_field);
+    conformance::assert_default_put_carries_the_task_forward(&b4, make_task("WRK", 1, "carry"));
+
+    let b5 = setup_project(&server, "c-del", owner_field);
+    conformance::assert_delete_removes_the_task(&b5, make_task("WRK", 1, "delete"));
+
+    let b6 = setup_project(&server, "c-detect", owner_field);
+    conformance::assert_scan_detects_a_change(&b6, make_task("WRK", 1, "detect"));
+
+    let b7 = setup_project(&server, "c-delta", owner_field);
+    conformance::assert_deltas_reconstruct_the_snapshot(&b7, make_task("WRK", 1, "seed"), true);
+}
+
+#[test]
+fn config_etag_updates_and_reflects_other_client_changes() {
+    let server = LiveServer::start();
+    let client_a = setup_project(&server, "cfg-etag", "");
+    let client_b = server.backend("cfg-etag");
+
+    let cfg1 = client_a.load_project().unwrap();
+    assert_eq!(cfg1.name, "Test cfg-etag");
+    let cfg1_cached = client_a.load_project().unwrap();
+    assert_eq!(cfg1_cached, cfg1);
+
+    let (toml_b, ver_b) = client_b.load_project_toml().unwrap();
+    assert_eq!(ver_b, 1);
+    let updated_toml = toml_b.replace("Test cfg-etag", "Renamed cfg-etag");
+    let ver_new = client_b
+        .save_project_toml(&updated_toml, Some(ver_b))
+        .unwrap();
+    assert_eq!(ver_new, 2);
+
+    let stale = client_a.save_project_toml(&toml_b, Some(ver_b));
+    assert!(matches!(stale, Err(BackendError::RevisionMismatch)));
+
+    let cfg2 = client_a.load_project().unwrap();
+    assert_eq!(cfg2.name, "Renamed cfg-etag");
+
+    let mut cfg3 = ProjectConfig::parse(&updated_toml).unwrap();
+    cfg3.name = "Saved via trait".into();
+    client_a.save_project(cfg3).unwrap();
+    let loaded = client_b.load_project().unwrap();
+    assert_eq!(loaded.name, "Saved via trait");
+}
+
+#[test]
+fn allocate_key_number_and_multi_client_deletes() {
+    let server = LiveServer::start();
+    let client_a = setup_project(&server, "multi", "");
+    let client_b = server.backend("multi");
+
+    assert!(client_a.has_authoritative_snapshots());
+    assert_eq!(client_a.allocate_key_number("WRK".into()).unwrap(), Some(1));
+    assert_eq!(client_b.allocate_key_number("WRK".into()).unwrap(), Some(2));
+    assert_eq!(client_a.allocate_key_number("WRK".into()).unwrap(), Some(3));
+
+    let task = make_task("WRK", 1, "shared");
+    let mut no_owner = task.clone();
+    no_owner.fields.clear();
+    client_a
+        .put(no_owner.clone(), None, PutOptions::default())
+        .unwrap();
+
+    let ChangeSet::Snapshot {
+        cursor: Some(cursor_b),
+        ..
+    } = client_b.scan(None).unwrap()
+    else {
+        panic!("expected snapshot with cursor");
+    };
+
+    client_a.delete(no_owner.uid.clone(), None).unwrap();
+    let ChangeSet::Delta {
+        deletes: deletes_a, ..
+    } = client_a.scan(Some(cursor_b.clone())).unwrap()
+    else {
+        panic!("expected delta for client_a");
+    };
+    assert_eq!(deletes_a, vec![no_owner.uid.clone()]);
+
+    let ChangeSet::Delta {
+        deletes: deletes_b, ..
+    } = client_b.scan(Some(cursor_b)).unwrap()
+    else {
+        panic!("expected delta for client_b");
+    };
+    assert_eq!(deletes_b, vec![no_owner.uid]);
+}
+
+#[test]
+fn unowned_missing_project_and_unsupported_methods() {
+    let server = LiveServer::start();
+    let no_owner_cfg = setup_project(&server, "unowned-err", "");
+    assert!(matches!(
+        no_owner_cfg.unowned_task_uids(),
+        Err(BackendError::UnsafeOwnership(_))
+    ));
+
+    let owner_field = r#"
+[[fields]]
+name = "owner"
+type = "str"
+"#;
+    let with_owner_cfg = setup_project(&server, "unowned-ok", owner_field);
+    let owned = make_task("WRK", 1, "owned");
+    let mut unowned = make_task("WRK", 2, "unowned");
+    unowned.fields.clear();
+    with_owner_cfg
+        .put(owned, None, PutOptions::default())
+        .unwrap();
+    with_owner_cfg
+        .put(unowned.clone(), None, PutOptions::default())
+        .unwrap();
+    assert_eq!(
+        with_owner_cfg.unowned_task_uids().unwrap(),
+        vec![unowned.uid.clone()]
+    );
+    assert!(with_owner_cfg.check_ownership(unowned.uid.clone()).is_ok());
+    assert_eq!(
+        with_owner_cfg.location_of(unowned.uid.clone()).unwrap(),
+        None
+    );
+    assert!(matches!(
+        with_owner_cfg.adopt(
+            "ignored.md".into(),
+            TaskUid::generate(),
+            TaskKey::new("WRK", 9),
+            "2026-01-02T03:04:05Z".parse().unwrap(),
+        ),
+        Err(BackendError::Unsupported { .. })
+    ));
+
+    let missing_project = server.backend("does-not-exist");
+    assert!(matches!(
+        missing_project.get(TaskUid::generate()),
+        Err(BackendError::NotFound)
+    ));
+    assert!(matches!(
+        missing_project.load_project(),
+        Err(BackendError::NotFound)
+    ));
+    assert!(matches!(
+        missing_project.scan(None),
+        Err(BackendError::NotFound)
+    ));
+}
+
+#[test]
+fn failure_classification_covers_offline_auth_proxy_redirects_and_bad_delta() {
+    let server = LiveServer::start();
+    let _ = setup_project(&server, "auth-check", "");
+
+    let bad_token = "wrong-secret-never-leak";
+    let wrong_auth = server.backend_with_token("auth-check", bad_token);
+    match wrong_auth.load_project() {
+        Err(BackendError::Io(msg)) => {
+            assert!(!msg.contains(bad_token));
+        }
+        other => panic!("expected BackendError::Io for 401, got {other:?}"),
+    }
+
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let offline = RemoteBackend::new(
+        format!("http://127.0.0.1:{closed_port}"),
+        "auth-check",
+        TEST_TOKEN,
+    )
+    .unwrap();
+    assert!(matches!(
+        offline.load_project(),
+        Err(BackendError::Unavailable(_))
+    ));
+
+    let (url_502, h_502) = spawn_one_shot_http(
+        "502 Bad Gateway",
+        &[("Content-Type", "text/html")],
+        "<h1>502 Bad Gateway</h1>",
+    );
+    let proxy_502 = RemoteBackend::new(url_502, "p", TEST_TOKEN).unwrap();
+    assert!(matches!(
+        proxy_502.scan(None),
+        Err(BackendError::Unavailable(msg)) if msg.contains("502")
+    ));
+    h_502.join().unwrap();
+
+    let (url_401, h_401) = spawn_one_shot_http(
+        "401 Unauthorized",
+        &[("Content-Type", "text/html")],
+        "<html>nope</html>",
+    );
+    let proxy_401 = RemoteBackend::new(url_401, "p", TEST_TOKEN).unwrap();
+    assert!(matches!(
+        proxy_401.scan(None),
+        Err(BackendError::Io(msg)) if msg.contains("authentication failed")
+    ));
+    h_401.join().unwrap();
+
+    let (url_302, h_302) =
+        spawn_one_shot_http("302 Found", &[("Location", "http://127.0.0.1:1/evil")], "");
+    let redirect = RemoteBackend::new(url_302, "p", TEST_TOKEN).unwrap();
+    assert!(matches!(
+        redirect.scan(None),
+        Err(BackendError::Io(msg)) if msg.contains("redirect")
+    ));
+    h_302.join().unwrap();
+
+    let (url_bad_delta, h_bad_delta) = spawn_one_shot_http(
+        "200 OK",
+        &[("Content-Type", "application/json")],
+        r#"{"kind":"delta","upserts":[],"deletes":["not-a-ulid"],"cursor":"ep:1"}"#,
+    );
+    let bad_delta = RemoteBackend::new(url_bad_delta, "p", TEST_TOKEN).unwrap();
+    assert!(matches!(
+        bad_delta.scan(Some(Cursor(b"ep:0".to_vec()))),
+        Err(BackendError::Malformed { path, .. }) if path == "not-a-ulid"
+    ));
+    h_bad_delta.join().unwrap();
+
+    let (url_bad_cfg, h_bad_cfg) = spawn_one_shot_http(
+        "400 Bad Request",
+        &[("Content-Type", "application/json")],
+        r#"{"code":"bad_request","message":"invalid config"}"#,
+    );
+    let bad_cfg = RemoteBackend::new(&url_bad_cfg, "p", TEST_TOKEN).unwrap();
+    assert!(matches!(
+        bad_cfg.save_project_toml("broken", None),
+        Err(BackendError::MalformedProjectConfig { path, reason })
+            if path == format!("{url_bad_cfg}/v1/projects/p/config") && reason == "invalid config"
+    ));
+    h_bad_cfg.join().unwrap();
+
+    let (url_echo, h_echo) = spawn_one_shot_http(
+        "500 Internal Server Error",
+        &[("Content-Type", "text/plain")],
+        "echoed remote-test-secret-token",
+    );
+    let echo = RemoteBackend::new(url_echo, "p", TEST_TOKEN).unwrap();
+    match echo.scan(None) {
+        Err(BackendError::Io(msg)) => {
+            assert!(msg.contains("[REDACTED]"));
+            assert!(!msg.contains(TEST_TOKEN));
+        }
+        other => panic!("expected redacted BackendError::Io, got {other:?}"),
+    }
+    h_echo.join().unwrap();
+
+    let (url_403, h_403) = spawn_one_shot_http(
+        "403 Forbidden",
+        &[("Content-Type", "text/plain")],
+        "forbidden",
+    );
+    let proxy_403 = RemoteBackend::new(url_403, "p", TEST_TOKEN).unwrap();
+    assert!(matches!(
+        proxy_403.scan(None),
+        Err(BackendError::Io(msg)) if msg.contains("authentication failed")
+    ));
+    h_403.join().unwrap();
+
+    for status in ["503 Service Unavailable", "504 Gateway Timeout"] {
+        let (url, h) =
+            spawn_one_shot_http(status, &[("Content-Type", "text/plain")], "unavailable");
+        let backend = RemoteBackend::new(url, "p", TEST_TOKEN).unwrap();
+        assert!(matches!(
+            backend.scan(None),
+            Err(BackendError::Unavailable(_))
+        ));
+        h.join().unwrap();
+    }
+
+    let (url_304, h_304) = spawn_one_shot_http("304 Not Modified", &[], "");
+    let unexpected_304 = RemoteBackend::new(url_304, "p", TEST_TOKEN).unwrap();
+    assert!(matches!(
+        unexpected_304.scan(None),
+        Err(BackendError::Io(msg)) if msg.contains("304 Not Modified") && !msg.contains("redirect")
+    ));
+    h_304.join().unwrap();
+
+    let (url_404_other, h_404_other) = spawn_one_shot_http(
+        "404 Not Found",
+        &[("Content-Type", "text/html")],
+        "<html>wrong path</html>",
+    );
+    let wrong_404 = RemoteBackend::new(url_404_other, "p", TEST_TOKEN).unwrap();
+    assert!(matches!(
+        wrong_404.project_exists(),
+        Err(BackendError::NotFound)
+    ));
+    h_404_other.join().unwrap();
+
+    let (url_bad_create, h_bad_create) = spawn_one_shot_http(
+        "201 Created",
+        &[("Content-Type", "application/json")],
+        r#"{"id":"p","config_version":1,"change_seq":0,"config_toml":"not valid toml = ["}"#,
+    );
+    let bad_create = RemoteBackend::new(url_bad_create, "p", TEST_TOKEN).unwrap();
+    assert!(matches!(
+        bad_create.create_project(&project_toml("p", "WRK", "")),
+        Err(BackendError::MalformedProjectConfig { .. })
+    ));
+    h_bad_create.join().unwrap();
+}
+
+#[test]
+fn config_etag_sends_if_none_match_handles_304_retry_and_clears_cache_on_404() {
+    let toml_v1 = project_toml("p", "WRK", "");
+    let toml_v1_recreated = toml_v1.replace("Test p", "Recreated p");
+    let body_v1 = serde_json::json!({
+        "config_toml": toml_v1,
+        "version": 1,
+    })
+    .to_string();
+    let body_recreated = serde_json::json!({
+        "config_toml": toml_v1_recreated,
+        "version": 1,
+    })
+    .to_string();
+    let json_ct = vec![("Content-Type".into(), "application/json".into())];
+    let not_found_body =
+        r#"{"code":"project_not_found","message":"project p not found"}"#.to_string();
+
+    let (url, handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "200 OK".into(),
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("ETag".into(), "\"1\"".into()),
+            ],
+            body: body_v1.clone(),
+        },
+        ScriptedResponse {
+            status: "304 Not Modified".into(),
+            headers: vec![],
+            body: String::new(),
+        },
+        ScriptedResponse {
+            status: "404 Not Found".into(),
+            headers: json_ct.clone(),
+            body: not_found_body,
+        },
+        ScriptedResponse {
+            status: "200 OK".into(),
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("ETag".into(), "\"1\"".into()),
+            ],
+            body: body_recreated,
+        },
+    ]);
+
+    let backend = RemoteBackend::new(url, "p", TEST_TOKEN).unwrap();
+    let cfg1 = backend.load_project().unwrap();
+    assert_eq!(cfg1.name, "Test p");
+
+    let cfg1_304 = backend.load_project().unwrap();
+    assert_eq!(cfg1_304, cfg1);
+
+    assert!(matches!(
+        backend.load_project(),
+        Err(BackendError::NotFound)
+    ));
+
+    let cfg_recreated = backend.load_project().unwrap();
+    assert_eq!(cfg_recreated.name, "Recreated p");
+
+    let requests = handle.join().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(!requests[0].to_ascii_lowercase().contains("if-none-match:"));
+    assert!(
+        requests[1]
+            .to_ascii_lowercase()
+            .contains("if-none-match: \"1\"")
+    );
+    assert!(
+        requests[2]
+            .to_ascii_lowercase()
+            .contains("if-none-match: \"1\"")
+    );
+    assert!(!requests[3].to_ascii_lowercase().contains("if-none-match:"));
+
+    let (retry_url, retry_handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "304 Not Modified".into(),
+            headers: vec![],
+            body: String::new(),
+        },
+        ScriptedResponse {
+            status: "200 OK".into(),
+            headers: json_ct,
+            body: body_v1,
+        },
+    ]);
+    let retry_backend = RemoteBackend::new(retry_url, "p", TEST_TOKEN).unwrap();
+    let recovered = retry_backend.load_project().unwrap();
+    assert_eq!(recovered.name, "Test p");
+    let retry_requests = retry_handle.join().unwrap();
+    assert_eq!(retry_requests.len(), 2);
+    assert!(
+        !retry_requests[1]
+            .to_ascii_lowercase()
+            .contains("if-none-match:")
+    );
+}
+
+#[test]
+fn next_key_exhaustion_maps_to_key_space_exhausted() {
+    let json_ct = vec![("Content-Type".into(), "application/json".into())];
+    let (url, handle) = spawn_scripted_http(vec![ScriptedResponse {
+        status: "409 Conflict".into(),
+        headers: json_ct,
+        body: r#"{"code":"key_space_exhausted","message":"key space exhausted for prefix `WRK`"}"#
+            .into(),
+    }]);
+
+    let backend = RemoteBackend::new(url, "p", TEST_TOKEN).unwrap();
+    let err = backend.allocate_key_number("WRK".into()).unwrap_err();
+    assert!(matches!(err, BackendError::KeySpaceExhausted), "{err:?}");
+    handle.join().unwrap();
+}

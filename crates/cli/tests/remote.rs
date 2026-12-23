@@ -1,0 +1,1233 @@
+use assert_cmd::Command;
+use cadet_backend_remote::RemoteBackend;
+use cadet_server::http::{AppState, build_router};
+use cadet_server::storage::sqlite::SqliteStorage;
+use cadet_store_sqlite::SqliteIndex;
+use predicates::prelude::*;
+use serde_json::Value;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::{Arc, mpsc};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+const TEST_TOKEN: &str = "cli-remote-secret-token";
+
+struct LiveServer {
+    base_url: String,
+    shutdown: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LiveServer {
+    fn start() -> Self {
+        Self::start_with_token(TEST_TOKEN)
+    }
+
+    fn start_with_token(token: &str) -> Self {
+        let token = token.to_string();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let storage = Arc::new(SqliteStorage::open_in_memory(2_592_000).unwrap());
+                let state = AppState::new(storage, token, 2 * 1024 * 1024);
+                let router = build_router(state);
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                ready_tx.send(addr).unwrap();
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
+            });
+        });
+        let addr = ready_rx.recv().unwrap();
+        Self {
+            base_url: format!("http://{addr}"),
+            shutdown: Some(shutdown_tx),
+            thread: Some(thread),
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for LiveServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn cadet(home: &Path) -> Command {
+    let mut cmd = Command::cargo_bin("cadet").unwrap();
+    cmd.env("CADET_HOME", home)
+        .env_remove("CADET_REMOTE_TOKEN")
+        .env_remove("CADET_PROJECT");
+    cmd
+}
+
+fn add_custom_fields(base_url: &str, remote_id: &str) {
+    let remote = RemoteBackend::new(base_url, remote_id, TEST_TOKEN).unwrap();
+    let (raw, version) = remote.load_project_toml().unwrap();
+    let updated = format!(
+        "{raw}\n[[fields]]\nname = \"owner\"\ntype = \"str\"\n\n[[fields]]\nname = \"team\"\ntype = \"str\"\n"
+    );
+    remote.save_project_toml(&updated, Some(version)).unwrap();
+}
+
+#[test]
+fn remote_create_attach_workflow_and_state_edits() {
+    let server = LiveServer::start();
+    let home1 = tempfile::tempdir().unwrap();
+    let home2 = tempfile::tempdir().unwrap();
+
+    cadet(home1.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &format!("{}/", server.base_url),
+            "--prefix",
+            "WRK",
+            "--name",
+            "Work",
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("created remote project `work`"));
+
+    let config_raw = std::fs::read_to_string(home1.path().join("config.toml")).unwrap();
+    assert!(!config_raw.contains(TEST_TOKEN), "{config_raw}");
+    assert!(!config_raw.contains("path ="), "{config_raw}");
+    assert!(config_raw.contains("backend = \"remote\""), "{config_raw}");
+
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(home1.path().join("credentials.toml"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "unexpected mode {:o}", mode & 0o777);
+    }
+
+    cadet(home1.path())
+        .args(["project", "ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("remote"))
+        .stdout(predicate::str::contains(&server.base_url));
+
+    cadet(home2.path())
+        .args([
+            "project",
+            "add",
+            "alias",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--remote-project",
+            "work",
+            "--prefix",
+            "NOPE",
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--force"));
+
+    cadet(home2.path())
+        .args([
+            "project",
+            "add",
+            "alias",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--remote-project",
+            "work",
+            "--name",
+            "Team Work",
+            "--force",
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "attached remote project `alias` (work)",
+        ));
+
+    let remote = RemoteBackend::new(&server.base_url, "work", TEST_TOKEN).unwrap();
+    let (cfg_toml, _) = remote.load_project_toml().unwrap();
+    assert!(cfg_toml.contains("prefix = \"WRK\""), "{cfg_toml}");
+    assert!(cfg_toml.contains("name = \"Team Work\""), "{cfg_toml}");
+
+    add_custom_fields(&server.base_url, "work");
+
+    cadet(home1.path())
+        .args(["add", "Build server | Details here", "--set", "team=infra"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("WRK-1"));
+
+    cadet(home2.path())
+        .args(["add", "Deploy client"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("WRK-2"));
+
+    cadet(home1.path())
+        .args(["depends", "add", "WRK-2", "WRK-1"])
+        .assert()
+        .success();
+
+    let show_out = cadet(home1.path())
+        .args(["show", "WRK-1", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let shown: Value = serde_json::from_slice(&show_out).unwrap();
+    let uid1 = shown["task"]["uid"].as_str().unwrap().to_string();
+    assert_eq!(shown["task"]["fields"]["team"], "infra");
+    assert_eq!(shown["task"]["body"], "\nDetails here\n");
+
+    cadet(home1.path())
+        .args([
+            "claim", "WRK-1", "--uid", &uid1, "--owner", "alice", "--from", "todo", "--to", "doing",
+        ])
+        .assert()
+        .success();
+
+    cadet(home2.path())
+        .args([
+            "release", "WRK-1", "--uid", &uid1, "--owner", "alice", "--from", "doing", "--to",
+            "todo",
+        ])
+        .assert()
+        .success();
+
+    cadet(home1.path())
+        .args(["set", "WRK-1", "priority=high"])
+        .assert()
+        .success();
+
+    cadet(home1.path())
+        .args(["mv", "WRK-1", "doing"])
+        .assert()
+        .success();
+
+    cadet(home1.path())
+        .args(["project", "state", "add", "review", "--after", "doing"])
+        .assert()
+        .success();
+
+    cadet(home1.path())
+        .args(["mv", "WRK-1", "review"])
+        .assert()
+        .success();
+
+    cadet(home1.path())
+        .args(["project", "state", "rename", "review", "in-review"])
+        .assert()
+        .success();
+
+    cadet(home2.path())
+        .args(["show", "WRK-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("in-review"))
+        .stdout(predicate::str::contains("priority: high"));
+
+    cadet(home1.path())
+        .args(["project", "state", "rm", "in-review", "--move-to", "todo"])
+        .assert()
+        .success();
+
+    cadet(home1.path())
+        .args(["done", "WRK-1"])
+        .assert()
+        .success();
+
+    let ls_after_done = cadet(home2.path())
+        .args(["ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("WRK-2"))
+        .get_output()
+        .stdout
+        .clone();
+    let ls_after_done_str = String::from_utf8(ls_after_done).unwrap();
+    assert!(
+        !ls_after_done_str
+            .lines()
+            .any(|line| line.starts_with("WRK-1")),
+        "{ls_after_done_str}"
+    );
+    assert!(
+        ls_after_done_str.contains("depends on WRK-1 Build server (done)"),
+        "{ls_after_done_str}"
+    );
+
+    cadet(home1.path()).args(["rm", "WRK-2"]).assert().success();
+
+    cadet(home2.path())
+        .args(["ls", "--all"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("WRK-1"))
+        .stdout(predicate::str::contains("WRK-2").not());
+}
+
+#[test]
+fn concurrent_clients_allocate_distinct_keys() {
+    let server = LiveServer::start();
+    let home1 = tempfile::tempdir().unwrap();
+    let home2 = tempfile::tempdir().unwrap();
+
+    cadet(home1.path())
+        .args([
+            "project",
+            "add",
+            "sync",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--prefix",
+            "SYN",
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+    cadet(home2.path())
+        .args([
+            "project",
+            "add",
+            "sync",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    let h1 = home1.path().to_path_buf();
+    let h2 = home2.path().to_path_buf();
+    let t1 = std::thread::spawn(move || {
+        let mut keys = Vec::new();
+        for i in 0..5 {
+            let out = cadet(&h1)
+                .args(["add", &format!("client1-{i}")])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let line = String::from_utf8(out).unwrap();
+            keys.push(line.split_whitespace().next().unwrap().to_string());
+        }
+        keys
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut keys = Vec::new();
+        for i in 0..5 {
+            let out = cadet(&h2)
+                .args(["add", &format!("client2-{i}")])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let line = String::from_utf8(out).unwrap();
+            keys.push(line.split_whitespace().next().unwrap().to_string());
+        }
+        keys
+    });
+
+    let mut all_keys = t1.join().unwrap();
+    all_keys.extend(t2.join().unwrap());
+    all_keys.sort();
+    all_keys.dedup();
+    assert_eq!(all_keys.len(), 10, "duplicate keys: {all_keys:?}");
+}
+
+#[test]
+fn offline_reads_fall_back_and_writes_fail_fast() {
+    let mut server = LiveServer::start();
+    let home = tempfile::tempdir().unwrap();
+    let local_vault = tempfile::tempdir().unwrap();
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "local",
+            "--path",
+            local_vault.path().to_str().unwrap(),
+            "--prefix",
+            "LOC",
+        ])
+        .assert()
+        .success();
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "remote",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--prefix",
+            "REM",
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    add_custom_fields(&server.base_url, "remote");
+
+    cadet(home.path())
+        .args(["--project", "local", "add", "Local task"])
+        .assert()
+        .success();
+
+    cadet(home.path())
+        .args([
+            "--project",
+            "remote",
+            "add",
+            "Alpha body task | Full cached body",
+            "--set",
+            "team=core",
+        ])
+        .assert()
+        .success();
+
+    cadet(home.path())
+        .args([
+            "--project",
+            "remote",
+            "add",
+            "Beta dependent",
+            "--state",
+            "doing",
+        ])
+        .assert()
+        .success();
+
+    cadet(home.path())
+        .args(["--project", "remote", "depends", "add", "REM-2", "REM-1"])
+        .assert()
+        .success();
+
+    cadet(home.path())
+        .args(["--project", "remote", "ls"])
+        .assert()
+        .success();
+
+    server.stop();
+
+    cadet(home.path())
+        .args(["--project", "remote", "ls"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("remote server unreachable"))
+        .stderr(predicate::str::contains("showing cached data"))
+        .stdout(predicate::str::contains("REM-1"))
+        .stdout(predicate::str::contains("REM-2"));
+
+    let state_doing = cadet(home.path())
+        .args(["--project", "remote", "ls", "--state", "doing"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("showing cached data"))
+        .stdout(predicate::str::contains("REM-2"))
+        .get_output()
+        .stdout
+        .clone();
+    let state_doing_str = String::from_utf8(state_doing).unwrap();
+    assert!(
+        !state_doing_str
+            .lines()
+            .any(|line| line.starts_with("REM-1")),
+        "{state_doing_str}"
+    );
+    assert!(
+        state_doing_str.contains("waiting for REM-1"),
+        "{state_doing_str}"
+    );
+
+    cadet(home.path())
+        .args(["--project", "remote", "ls", "--field", "team=core"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("showing cached data"))
+        .stdout(predicate::str::contains("REM-1"))
+        .stdout(predicate::str::contains("REM-2").not());
+
+    let ls_json = cadet(home.path())
+        .args(["--project", "remote", "ls", "--json"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("showing cached data"))
+        .get_output()
+        .stdout
+        .clone();
+    let ls_val: Value = serde_json::from_slice(&ls_json).unwrap();
+    assert_eq!(ls_val["tasks"].as_array().unwrap().len(), 2);
+
+    cadet(home.path())
+        .args(["ls", "--all-projects"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("showing cached data"))
+        .stdout(predicate::str::contains("LOC-1"))
+        .stdout(predicate::str::contains("REM-1"));
+
+    let all_doing = cadet(home.path())
+        .args(["ls", "--all-projects", "--state", "doing"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("showing cached data"))
+        .stdout(predicate::str::contains("REM-2"))
+        .get_output()
+        .stdout
+        .clone();
+    let all_doing_str = String::from_utf8(all_doing).unwrap();
+    assert!(
+        !all_doing_str.lines().any(|line| line.starts_with("REM-1")),
+        "{all_doing_str}"
+    );
+
+    cadet(home.path())
+        .args(["--project", "remote", "show", "REM-1"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("showing cached data"))
+        .stdout(predicate::str::contains("Full cached body"))
+        .stdout(predicate::str::contains("team:  core"));
+
+    cadet(home.path())
+        .args(["--project", "remote", "show", "1"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("showing cached data"))
+        .stdout(predicate::str::contains("REM-1"));
+
+    cadet(home.path())
+        .args(["--project", "remote", "show", "Beta"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("showing cached data"))
+        .stdout(predicate::str::contains("REM-2"));
+
+    let show_rem1_json = cadet(home.path())
+        .args(["--project", "remote", "show", "REM-1", "--json"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("showing cached data"))
+        .get_output()
+        .stdout
+        .clone();
+    let show_rem1_val: Value = serde_json::from_slice(&show_rem1_json).unwrap();
+    assert_eq!(show_rem1_val["task"]["body"], "\nFull cached body\n");
+    assert_eq!(show_rem1_val["task"]["fields"]["team"], "core");
+
+    let show_json = cadet(home.path())
+        .args(["--project", "remote", "show", "REM-2", "--json"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("showing cached data"))
+        .get_output()
+        .stdout
+        .clone();
+    let show_val: Value = serde_json::from_slice(&show_json).unwrap();
+    assert_eq!(show_val["task"]["key"], "REM-2");
+    assert_eq!(show_val["task"]["depends_on"][0]["key"], "REM-1");
+
+    for fail_args in [
+        vec!["--project", "remote", "ls", "--unowned"],
+        vec!["--project", "remote", "ls", "--eligible"],
+        vec!["ls", "--all-projects", "--unowned"],
+        vec!["--project", "remote", "add", "Should fail"],
+        vec!["--project", "remote", "mv", "REM-1", "done"],
+        vec!["--project", "remote", "set", "REM-1", "priority=high"],
+        vec!["--project", "remote", "done", "REM-1"],
+        vec!["--project", "remote", "rm", "REM-1"],
+    ] {
+        cadet(home.path())
+            .args(&fail_args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("showing cached data").not());
+    }
+
+    for (cmd_args, msg) in [
+        (vec!["--project", "remote", "adopt"], "adopt"),
+        (vec!["--project", "remote", "edit", "REM-1"], "edit"),
+        (vec!["--project", "remote", "undo"], "undo"),
+    ] {
+        cadet(home.path())
+            .args(&cmd_args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("does not support"))
+            .stderr(predicate::str::contains(msg));
+    }
+}
+
+#[test]
+fn never_synced_remote_project_fails_clearly_offline() {
+    let mut server = LiveServer::start();
+    let home1 = tempfile::tempdir().unwrap();
+    let home2 = tempfile::tempdir().unwrap();
+
+    cadet(home1.path())
+        .args([
+            "project",
+            "add",
+            "fresh",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    cadet(home2.path())
+        .args([
+            "project",
+            "add",
+            "fresh",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    server.stop();
+
+    cadet(home2.path())
+        .args(["ls"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no cached project data"));
+
+    cadet(home2.path())
+        .args(["show", "FRES-1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no cached project data"));
+}
+
+#[test]
+fn auth_failure_never_falls_back_to_cache() {
+    let server = LiveServer::start();
+    let home = tempfile::tempdir().unwrap();
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "authp",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["add", "Cached task"])
+        .assert()
+        .success();
+    cadet(home.path()).args(["ls"]).assert().success();
+
+    std::fs::write(
+        home.path().join("credentials.toml"),
+        "[projects.authp]\ntoken = \"wrong-token\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        home.path().join("credentials.toml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    cadet(home.path())
+        .args(["ls"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("authentication failed"))
+        .stderr(predicate::str::contains("showing cached data").not());
+}
+
+#[test]
+fn token_env_and_credentials_lifecycle() {
+    let server = LiveServer::start();
+    let home = tempfile::tempdir().unwrap();
+    let local_vault = tempfile::tempdir().unwrap();
+
+    cadet(home.path())
+        .env("MY_CUSTOM_TOKEN", TEST_TOKEN)
+        .args([
+            "project",
+            "add",
+            "envproj",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token-env",
+            "MY_CUSTOM_TOKEN",
+        ])
+        .assert()
+        .success();
+
+    assert!(!home.path().join("credentials.toml").exists());
+    let cfg = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    assert!(!cfg.contains(TEST_TOKEN), "{cfg}");
+    assert!(cfg.contains("token_env = \"MY_CUSTOM_TOKEN\""), "{cfg}");
+
+    cadet(home.path())
+        .env("CADET_REMOTE_TOKEN", TEST_TOKEN)
+        .env_remove("MY_CUSTOM_TOKEN")
+        .args(["ls"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("MY_CUSTOM_TOKEN"));
+
+    cadet(home.path())
+        .env("MY_CUSTOM_TOKEN", TEST_TOKEN)
+        .args(["add", "Env task"])
+        .assert()
+        .success();
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "local",
+            "--path",
+            local_vault.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["project", "rm", "local"])
+        .assert()
+        .success();
+    assert!(!home.path().join("credentials.toml").exists());
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "credproj",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    let creds_path = home.path().join("credentials.toml");
+    let mut creds = std::fs::read_to_string(&creds_path).unwrap();
+    creds.push_str(&format!(
+        "\n[servers.\"{}\"]\ntoken = \"{TEST_TOKEN}\"\n",
+        server.base_url
+    ));
+    std::fs::write(&creds_path, creds).unwrap();
+
+    cadet(home.path())
+        .args(["--project", "credproj", "add", "Cred task"])
+        .assert()
+        .success();
+
+    cadet(home.path())
+        .args(["project", "rm", "credproj"])
+        .assert()
+        .success();
+
+    let creds_after = std::fs::read_to_string(&creds_path).unwrap();
+    assert!(
+        !creds_after.contains("[projects.credproj]"),
+        "{creds_after}"
+    );
+    assert!(
+        creds_after.contains(&format!("[servers.\"{}\"]", server.base_url)),
+        "{creds_after}"
+    );
+
+    let index = SqliteIndex::open(&home.path().join("index.db")).unwrap();
+    assert_eq!(index.cached_project_config("credproj").unwrap(), None);
+    assert!(index.list_cached_tasks("credproj").unwrap().is_empty());
+}
+
+#[test]
+fn rejects_mismatched_backend_flags_and_missing_token_env() {
+    let home = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "bad1",
+            "--backend",
+            "remote",
+            "--url",
+            "http://127.0.0.1:1",
+            "--path",
+            vault.path().to_str().unwrap(),
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--path"));
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "bad2",
+            "--path",
+            vault.path().to_str().unwrap(),
+            "--url",
+            "http://127.0.0.1:1",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--url"));
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "bad3",
+            "--backend",
+            "remote",
+            "--url",
+            "http://127.0.0.1:1",
+            "--token",
+            TEST_TOKEN,
+            "--token-env",
+            "SOME_VAR",
+        ])
+        .assert()
+        .failure();
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "bad4",
+            "--backend",
+            "remote",
+            "--url",
+            "http://127.0.0.1:1",
+            "--remote-project",
+            "bad/id",
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .failure();
+
+    cadet(home.path())
+        .env_remove("CADET_TEST_UNSET_ADD_TOKEN")
+        .args([
+            "project",
+            "add",
+            "bad5",
+            "--backend",
+            "remote",
+            "--url",
+            "http://127.0.0.1:1",
+            "--token-env",
+            "CADET_TEST_UNSET_ADD_TOKEN",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("CADET_TEST_UNSET_ADD_TOKEN"));
+}
+
+#[test]
+fn readding_remote_project_against_new_url_does_not_leak_old_token_and_purges_cache() {
+    let server_a = LiveServer::start_with_token("token-server-a");
+    let mut server_b = LiveServer::start_with_token("token-server-b");
+    let home = tempfile::tempdir().unwrap();
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &server_a.base_url,
+            "--token",
+            "token-server-a",
+        ])
+        .assert()
+        .success();
+
+    cadet(home.path())
+        .args(["add", "Task on server A"])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Task on server A"));
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &server_b.base_url,
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no remote token found"));
+
+    let creds_path = home.path().join("credentials.toml");
+    let mut creds = std::fs::read_to_string(&creds_path).unwrap();
+    creds.push_str(&format!(
+        "\n[servers.\"{}\"]\ntoken = \"token-server-b\"\n",
+        server_b.base_url
+    ));
+    std::fs::write(&creds_path, creds).unwrap();
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &server_b.base_url,
+        ])
+        .assert()
+        .success();
+
+    let creds_after = std::fs::read_to_string(&creds_path).unwrap();
+    assert!(!creds_after.contains("[projects.work]"), "{creds_after}");
+
+    server_b.stop();
+
+    cadet(home.path())
+        .args(["ls"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no cached project data"))
+        .stderr(predicate::str::contains("showing cached data").not());
+}
+
+#[cfg(unix)]
+#[test]
+fn loose_credentials_mode_and_non_loopback_http_warn_once() {
+    let server = LiveServer::start();
+    let home = tempfile::tempdir().unwrap();
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    let creds_path = home.path().join("credentials.toml");
+    std::fs::set_permissions(&creds_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let add_out = cadet(home.path())
+        .args(["add", "Warn once task"])
+        .output()
+        .unwrap();
+    assert!(add_out.status.success());
+    let add_err = String::from_utf8_lossy(&add_out.stderr);
+    assert_eq!(
+        add_err.matches("has permissive mode 644").count(),
+        1,
+        "{add_err}"
+    );
+
+    let ls_out = cadet(home.path())
+        .args(["ls", "--state", "todo"])
+        .output()
+        .unwrap();
+    assert!(ls_out.status.success());
+    let ls_err = String::from_utf8_lossy(&ls_out.stderr);
+    assert_eq!(
+        ls_err.matches("has permissive mode 644").count(),
+        1,
+        "{ls_err}"
+    );
+
+    let state_out = cadet(home.path())
+        .args(["project", "state", "rm", "blocked"])
+        .output()
+        .unwrap();
+    assert!(state_out.status.success());
+    let state_err = String::from_utf8_lossy(&state_out.stderr);
+    assert_eq!(
+        state_err.matches("has permissive mode 644").count(),
+        1,
+        "{state_err}"
+    );
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "insecure",
+            "--backend",
+            "remote",
+            "--url",
+            "http://example.invalid:1",
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("plain HTTP"));
+}
+
+#[test]
+fn offline_all_projects_eligible_fails_fast_and_offline_errors_omit_cached_warning() {
+    let mut server = LiveServer::start();
+    let home = tempfile::tempdir().unwrap();
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "synced",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["--project", "synced", "add", "Synced task"])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["--project", "synced", "ls"])
+        .assert()
+        .success();
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "never",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    server.stop();
+
+    cadet(home.path())
+        .args(["ls", "--all-projects", "--eligible"])
+        .assert()
+        .failure();
+
+    cadet(home.path())
+        .args(["--project", "synced", "ls", "--state", "nonexistent"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unknown state"))
+        .stderr(predicate::str::contains("showing cached data").not());
+
+    cadet(home.path())
+        .args(["--project", "never", "show", "NEV-1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no cached project data"))
+        .stderr(predicate::str::contains("showing cached data").not());
+}
+
+#[test]
+fn remote_project_state_ls_set_default_and_conflict() {
+    let server = LiveServer::start();
+    let home = tempfile::tempdir().unwrap();
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    cadet(home.path())
+        .args(["project", "state", "ls", "work"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("todo  (initial)"))
+        .stdout(predicate::str::contains("done  (terminal)"));
+
+    cadet(home.path())
+        .args([
+            "project", "state", "add", "review", "--after", "doing", "work",
+        ])
+        .assert()
+        .success();
+
+    cadet(home.path())
+        .args(["project", "state", "set-default", "work"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("review"));
+
+    let config_raw = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    assert!(config_raw.contains("review"), "{config_raw}");
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let conflict_thread = std::thread::spawn(move || {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let app = Router::new().route(
+                "/v1/projects/conflict/config",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "version": 1,
+                        "config_toml": "[project]\nid = \"conflict\"\nname = \"Conflict\"\nprefix = \"CNF\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+                    }))
+                })
+                .put(|| async {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "code": "revision_mismatch",
+                            "message": "config version mismatch"
+                        })),
+                    )
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            ready_tx.send(addr).unwrap();
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+    });
+    let conflict_addr = ready_rx.recv().unwrap();
+    let conflict_url = format!("http://{conflict_addr}");
+
+    let conflict_home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        conflict_home.path().join("config.toml"),
+        format!(
+            "default = \"conflict\"\n\n[projects.conflict]\nbackend = \"remote\"\nurl = \"{conflict_url}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        conflict_home.path().join("credentials.toml"),
+        format!("[projects.conflict]\ntoken = \"{TEST_TOKEN}\"\n"),
+    )
+    .unwrap();
+
+    cadet(conflict_home.path())
+        .args(["project", "state", "add", "doing", "conflict"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "remote project config changed concurrently",
+        ));
+
+    let _ = shutdown_tx.send(());
+    let _ = conflict_thread.join();
+}

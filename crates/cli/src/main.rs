@@ -1,16 +1,18 @@
 mod add;
 mod config;
+mod credentials;
 mod dirmatch;
 mod json;
 mod project;
 mod prompt;
 
-use cadet_app::{App, GitNet, ReconcileReport, RejectReason, TaskChanges};
+use cadet_app::{App, AppError, GitNet, ReconcileReport, RejectReason, TaskChanges};
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::MarkdownBackend;
+use cadet_backend_remote::RemoteBackend;
 use cadet_core::{
     Backend, BackendError, Dependency, DueBucket, FieldType, FieldValue, Priority, ProjectConfig,
-    TaskFilter, TaskKey, TaskUid,
+    Task, TaskFilter, TaskKey, TaskUid,
 };
 use cadet_store_sqlite::{SqliteIndex, TaskSummary};
 use clap::{Parser, Subcommand};
@@ -279,21 +281,77 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+pub(crate) fn open_remote(
+    reg: &Registry,
+    p: &Project,
+) -> Result<RemoteBackend, Box<dyn std::error::Error>> {
+    let url = p
+        .url
+        .as_deref()
+        .ok_or_else(|| format!("remote project `{}` is missing `url`", p.id))?;
+    let token = credentials::resolve_token(&reg.root, Some(&p.id), url, p.token_env.as_deref())?;
+    credentials::warn_if_insecure_url(url);
+    Ok(RemoteBackend::new(url, p.remote_id(), token)?)
+}
+
 fn open_app(
     reg: &Registry,
     p: &Project,
+    lock: &std::fs::File,
+) -> Result<App, Box<dyn std::error::Error>> {
+    open_app_with_remote(reg, p, lock, None)
+}
+
+pub(crate) fn open_app_with_remote(
+    reg: &Registry,
+    p: &Project,
     _lock: &std::fs::File,
+    remote: Option<RemoteBackend>,
 ) -> Result<App, Box<dyn std::error::Error>> {
     let index = SqliteIndex::open(&reg.index_path())?;
     let (backend, git): (Box<dyn Backend>, Option<GitNet>) = match p.backend {
         BackendKind::Markdown => {
-            let git = GitNet::new(reg.repo_dir(&p.id), p.path.clone());
-            (Box::new(MarkdownBackend::new(p.path.clone())), Some(git))
+            let path = p
+                .path
+                .clone()
+                .ok_or_else(|| format!("markdown project `{}` is missing `path`", p.id))?;
+            let git = GitNet::new(reg.repo_dir(&p.id), path.clone());
+            (Box::new(MarkdownBackend::new(path)), Some(git))
         }
         // No work tree, so nothing for git to hold.
-        BackendKind::LocalDb => (Box::new(LocalDbBackend::open(&p.path)?), None),
+        BackendKind::LocalDb => {
+            let path = p
+                .path
+                .as_deref()
+                .ok_or_else(|| format!("local-db project `{}` is missing `path`", p.id))?;
+            (Box::new(LocalDbBackend::open(path)?), None)
+        }
+        BackendKind::Remote => {
+            let remote = match remote {
+                Some(r) => r,
+                None => open_remote(reg, p)?,
+            };
+            (Box::new(remote), None)
+        }
     };
     Ok(App::new(backend, index, git, p.id.clone()))
+}
+
+fn is_unavailable_err(err: &(dyn std::error::Error + 'static)) -> bool {
+    err.downcast_ref::<AppError>()
+        .is_some_and(AppError::is_unavailable)
+        || err
+            .downcast_ref::<BackendError>()
+            .is_some_and(|e| matches!(e, BackendError::Unavailable(_)))
+}
+
+fn warn_offline(project_id: Option<&str>, err: &str) {
+    match project_id {
+        Some(id) => {
+            eprintln!("⚠ project `{id}`: remote server unreachable ({err}); showing cached data")
+        }
+        None => eprintln!("⚠ remote server unreachable ({err}); showing cached data"),
+    }
 }
 
 fn report_reconcile(report: &cadet_app::ReconcileReport) {
@@ -348,7 +406,23 @@ fn parse_key(app: &App, raw: &str) -> Result<TaskKey, Box<dyn std::error::Error>
     if let Some(k) = TaskKey::parse(raw) {
         return Ok(k);
     }
-    let tasks = app.list(true)?;
+    resolve_key_from_tasks(raw, &app.list(true)?)
+}
+
+fn parse_key_cached(app: &App, raw: &str) -> Result<TaskKey, Box<dyn std::error::Error>> {
+    if let Some(k) = TaskKey::parse(raw) {
+        return Ok(k);
+    }
+    resolve_key_from_tasks(
+        raw,
+        &app.list_cached_filtered(true, &TaskFilter::default())?,
+    )
+}
+
+fn resolve_key_from_tasks(
+    raw: &str,
+    tasks: &[TaskSummary],
+) -> Result<TaskKey, Box<dyn std::error::Error>> {
     let lower = raw.to_lowercase();
     let title_matches: Vec<_> = tasks
         .iter()
@@ -429,17 +503,42 @@ fn escaped(s: &str, keep: &str) -> String {
     out
 }
 
-/// `App` never exposes its backend outside the crate (see `write.rs`), so the
-/// CLI reads and parses `project.toml` itself. This is also what gives
-/// `apply_assignment` and the `ls --field` parser the exact path to name in
-/// an "unknown field" error.
-fn load_config(
+fn load_config_with_remote(
+    reg: &Registry,
     project: &Project,
-) -> Result<(ProjectConfig, std::path::PathBuf), Box<dyn std::error::Error>> {
-    let config_path = project.config_path();
+    remote: Option<&RemoteBackend>,
+) -> Result<(ProjectConfig, String), Box<dyn std::error::Error>> {
+    match project.backend {
+        BackendKind::Remote => {
+            let cfg = match remote {
+                Some(r) => r.load_project()?,
+                None => open_remote(reg, project)?.load_project()?,
+            };
+            Ok((cfg, project.config_display()))
+        }
+        BackendKind::Markdown | BackendKind::LocalDb => load_local_config(project),
+    }
+}
+
+fn load_config_for_app(
+    project: &Project,
+    app: &App,
+) -> Result<(ProjectConfig, String), Box<dyn std::error::Error>> {
+    match project.backend {
+        BackendKind::Remote => Ok((app.load_project()?, project.config_display())),
+        BackendKind::Markdown | BackendKind::LocalDb => load_local_config(project),
+    }
+}
+
+fn load_local_config(
+    project: &Project,
+) -> Result<(ProjectConfig, String), Box<dyn std::error::Error>> {
+    let config_path = project
+        .config_path()
+        .ok_or_else(|| format!("project `{}` has no config path", project.id))?;
     let src = std::fs::read_to_string(&config_path)?;
     let cfg = parse_project_config(&src, &config_path)?;
-    Ok((cfg, config_path))
+    Ok((cfg, config_path.display().to_string()))
 }
 
 fn parse_project_config(
@@ -540,8 +639,22 @@ fn require_complete_ownership_scan(report: &ReconcileReport) -> Result<(), &'sta
 
 fn list_filter(
     project: &Project,
+    app: &App,
     options: &ListOptions,
     today: jiff::civil::Date,
+) -> Result<TaskFilter, Box<dyn std::error::Error>> {
+    let cfg = if options.states.is_empty() && options.fields.is_empty() {
+        None
+    } else {
+        Some(load_config_for_app(project, app)?)
+    };
+    list_filter_with_config(options, today, cfg.as_ref().map(|(c, d)| (c, d.as_str())))
+}
+
+fn list_filter_with_config(
+    options: &ListOptions,
+    today: jiff::civil::Date,
+    cfg: Option<(&ProjectConfig, &str)>,
 ) -> Result<TaskFilter, Box<dyn std::error::Error>> {
     let due_before = options
         .due_before
@@ -564,12 +677,7 @@ fn list_filter(
         Some(d) => DueBucket::from(d).bounds(today)?,
     };
     reject_duplicate_names(&options.fields)?;
-    let cfg = if options.states.is_empty() && options.fields.is_empty() {
-        None
-    } else {
-        Some(load_config(project)?)
-    };
-    if let Some((cfg, _)) = &cfg {
+    if let Some((cfg, _)) = cfg {
         for state in &options.states {
             if !cfg.workflow.states.contains(state) {
                 return Err(format!(
@@ -588,7 +696,7 @@ fn list_filter(
         due_after,
         fields: Vec::new(),
     };
-    if let Some((cfg, config_path)) = &cfg {
+    if let Some((cfg, config_path)) = cfg {
         for pair in &options.fields {
             let name = assignment_name(pair)?;
             if let Some(msg) = reserved_field_redirect(&name) {
@@ -600,6 +708,184 @@ fn list_filter(
         }
     }
     Ok(filter)
+}
+
+fn list_project(
+    project: &Project,
+    app: &App,
+    options: &ListOptions,
+    today: jiff::civil::Date,
+    now: i64,
+    all_projects: bool,
+) -> Result<ListedTasks, Box<dyn std::error::Error>> {
+    let allow_offline =
+        project.backend == BackendKind::Remote && !options.unowned && !options.eligible;
+    let offline_label = all_projects.then_some(project.id.as_str());
+    let report = match app.reconcile(now) {
+        Ok(r) => r,
+        Err(e) if allow_offline && e.is_unavailable() => {
+            return list_project_offline(
+                project,
+                app,
+                options,
+                today,
+                offline_label,
+                &e.to_string(),
+            );
+        }
+        Err(e) => return Err(e.into()),
+    };
+    report_reconcile(&report);
+    if options.unowned || options.eligible {
+        let res = require_complete_ownership_scan(&report);
+        if all_projects {
+            res.map_err(|error| format!("project `{}`: {error}", project.id))?;
+        } else {
+            res?;
+        }
+    }
+    print_warnings(app);
+    let filter = match list_filter(project, app, options, today) {
+        Ok(f) => f,
+        Err(e) if allow_offline && is_unavailable_err(&*e) => {
+            return list_project_offline(
+                project,
+                app,
+                options,
+                today,
+                offline_label,
+                &e.to_string(),
+            );
+        }
+        Err(e) if all_projects => return Err(format!("project `{}`: {e}", project.id).into()),
+        Err(e) => return Err(e),
+    };
+    match filtered_tasks(app, options, &filter) {
+        Ok(tasks) => Ok(tasks),
+        Err(e) if allow_offline && e.is_unavailable() => {
+            list_project_offline(project, app, options, today, offline_label, &e.to_string())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn list_project_offline(
+    project: &Project,
+    app: &App,
+    options: &ListOptions,
+    today: jiff::civil::Date,
+    offline_label: Option<&str>,
+    reason: &str,
+) -> Result<ListedTasks, Box<dyn std::error::Error>> {
+    let cfg = app.load_cached_project()?;
+    let config_display = project.config_display();
+    let filter = list_filter_with_config(options, today, Some((&cfg, &config_display)))?;
+    let mut rows = app.list_cached_filtered(options.all, &filter)?;
+    let dependencies = app.cached_list_dependencies(&mut rows)?;
+    warn_offline(offline_label, reason);
+    Ok(ListedTasks { rows, dependencies })
+}
+
+fn show_task(
+    project: &Project,
+    app: &App,
+    raw_key: &str,
+    now: i64,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let allow_offline = project.backend == BackendKind::Remote;
+    let report = match app.reconcile(now) {
+        Ok(r) => r,
+        Err(e) if allow_offline && e.is_unavailable() => {
+            return show_task_cached(project, app, raw_key, json, &e.to_string());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    report_reconcile(&report);
+    print_warnings(app);
+    let online = (|| -> Result<(Task, Vec<Dependency>), Box<dyn std::error::Error>> {
+        let k = parse_key(app, raw_key)?;
+        let t = app.get_by_key(&k)?;
+        let dependencies = app.task_dependencies(&t)?;
+        Ok((t, dependencies))
+    })();
+    match online {
+        Ok((t, dependencies)) => print_show(&project.id, &t, &dependencies, json),
+        Err(e) if allow_offline && is_unavailable_err(&*e) => {
+            show_task_cached(project, app, raw_key, json, &e.to_string())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn show_task_cached(
+    project: &Project,
+    app: &App,
+    raw_key: &str,
+    json: bool,
+    reason: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Check cached config first so a never-synced project reports NoCachedProject instead of NoSuchKey.
+    let _ = app.load_cached_project()?;
+    let k = parse_key_cached(app, raw_key)?;
+    let t = app.get_cached_by_key(&k)?;
+    let dependencies = app.cached_task_dependencies(&t)?;
+    warn_offline(None, reason);
+    print_show(&project.id, &t, &dependencies, json)
+}
+
+fn print_show(
+    project_id: &str,
+    t: &Task,
+    dependencies: &[Dependency],
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&json::ShowOutput::new(json::TaskOutput::from_task(
+                project_id,
+                t,
+                dependencies,
+            )))?
+        );
+        return Ok(());
+    }
+    println!("{}  {}", t.key, terminal_safe(&t.title));
+    let mut rows = vec![("state".to_string(), t.state.clone())];
+    // `normal` is every task's default, so a line for it would appear
+    // on every task and say nothing.
+    if t.priority != Priority::Normal {
+        rows.push((
+            "priority".to_string(),
+            priority_label(t.priority).to_string(),
+        ));
+    }
+    if let Some(d) = &t.due {
+        rows.push(("due".to_string(), d.clone()));
+    }
+    if !t.tags.is_empty() {
+        rows.push(("tags".to_string(), t.tags.join(", ")));
+    }
+    // `fields` is a `BTreeMap`, so this order is already stable
+    // across runs without a sort.
+    for (name, value) in &t.fields {
+        rows.push((name.clone(), render_field_value(value)));
+    }
+    // Every label and value here is hand-written frontmatter, which
+    // nothing validates at read time.
+    let rows: Vec<(String, String)> = rows
+        .into_iter()
+        .map(|(label, value)| (terminal_safe(&label), terminal_safe(&value)))
+        .collect();
+    print_labelled(&rows);
+    for dependency in dependencies {
+        println!("  {}", terminal_safe(&dependency_label(dependency)));
+    }
+    if !t.body.trim().is_empty() {
+        println!("\n{}", terminal_safe_body(t.body.trim()));
+    }
+    Ok(())
 }
 
 fn column_width<'a>(min: usize, values: impl Iterator<Item = &'a str>) -> usize {
@@ -680,16 +966,10 @@ fn list_all_projects(
     for project in &reg.projects {
         let lock = reg.lock_tasks(project)?;
         let app = open_app(reg, project, &lock)?;
-        let report = app.reconcile(now)?;
-        report_reconcile(&report);
-        if options.unowned || options.eligible {
-            require_complete_ownership_scan(&report)
-                .map_err(|error| format!("project `{}`: {error}", project.id))?;
-        }
-        print_warnings(&app);
-        let filter = list_filter(project, options, today)
-            .map_err(|error| format!("project `{}`: {error}", project.id))?;
-        groups.push((project.id.clone(), filtered_tasks(&app, options, &filter)?));
+        groups.push((
+            project.id.clone(),
+            list_project(project, &app, options, today, now, true)?,
+        ));
     }
     if json {
         let tasks = groups
@@ -732,14 +1012,11 @@ fn list_all_projects(
 /// Shared by `apply_assignment`'s undeclared-field branch and `ls --field`,
 /// so the two ways of naming an undeclared field never drift into two
 /// different error messages.
-fn unknown_field_error(name: &str, config_path: &std::path::Path) -> String {
+fn unknown_field_error(name: &str, config_path: &str) -> String {
     if name == "depends_on" {
         return "`depends_on` is reserved for prerequisites; use cadet depends add/remove".into();
     }
-    format!(
-        "unknown field `{name}` — declare it in {} under [[fields]]",
-        config_path.display()
-    )
+    format!("unknown field `{name}` — declare it in {config_path} under [[fields]]")
 }
 
 /// `--tag` used to write its value into the task verbatim, while `--set
@@ -981,7 +1258,7 @@ fn reject_flag_collisions(set: &[String], given: &[(&str, &str, bool)]) -> Resul
 fn declared_assignment(
     cfg: &ProjectConfig,
     pair: &str,
-    config_path: &std::path::Path,
+    config_path: &str,
 ) -> Result<(String, cadet_core::FieldValue), String> {
     cadet_core::parse_assignment(cfg, pair).map_err(|e| match e {
         cadet_core::CoreError::UnknownField(name) => unknown_field_error(&name, config_path),
@@ -1022,7 +1299,7 @@ fn apply_assignment(
     cfg: &ProjectConfig,
     changes: &mut TaskChanges,
     pair: &str,
-    config_path: &std::path::Path,
+    config_path: &str,
     mode: AssignmentMode,
 ) -> Result<(), String> {
     let (name, raw) = pair
@@ -1209,6 +1486,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         AddError(Box<dyn std::error::Error>),
         Other(Cmd),
     }
+    let mut prepared_remote: Option<RemoteBackend> = None;
     let prepared = match command {
         Cmd::Add {
             title,
@@ -1232,29 +1510,114 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 state,
                 set,
             };
-            match add::prepare(options, &reg, &project, today(started_at)?) {
+            if project.backend == BackendKind::Remote {
+                prepared_remote = Some(open_remote(&reg, &project)?);
+            }
+            match add::prepare(
+                options,
+                &reg,
+                &project,
+                prepared_remote.as_ref(),
+                today(started_at)?,
+            ) {
                 Ok(Some(draft)) => Prepared::Add(draft),
                 Ok(None) => return Ok(()),
+                Err(error) if project.backend == BackendKind::Remote => return Err(error),
                 Err(error) => Prepared::AddError(error),
             }
         }
         command => Prepared::Other(command),
     };
 
+    if project.backend == BackendKind::Remote {
+        match &prepared {
+            Prepared::Other(Cmd::Adopt) => {
+                return Err(
+                    "this backend does not support adopt — a remote project has no loose notes to adopt; every task is already written with a uid"
+                        .into(),
+                );
+            }
+            Prepared::Other(Cmd::Edit { .. }) => {
+                return Err(
+                    "this backend does not support edit — remote tasks have no local file to open in $EDITOR; use `cadet set` instead"
+                        .into(),
+                );
+            }
+            Prepared::Other(Cmd::Undo) => {
+                return Err(
+                    "this backend does not support undo — remote projects have no local git history"
+                        .into(),
+                );
+            }
+            _ => {}
+        }
+    }
+
     let lock = reg.lock_tasks(&project)?;
-    let app = open_app(&reg, &project, &lock)?;
+    let app = open_app_with_remote(&reg, &project, &lock, prepared_remote)?;
     let now = jiff_now_ms();
+    match prepared {
+        Prepared::Other(Cmd::Ls {
+            all_projects: _,
+            all,
+            states,
+            tags,
+            priority,
+            due,
+            due_before,
+            due_after,
+            fields,
+            unowned,
+            eligible,
+            json,
+        }) => {
+            let options = ListOptions {
+                all,
+                states,
+                tags,
+                priority,
+                due,
+                due_before,
+                due_after,
+                fields,
+                unowned,
+                eligible,
+            };
+            let tasks = list_project(&project, &app, &options, today(now)?, now, false)?;
+            if json {
+                let tasks = tasks
+                    .rows
+                    .iter()
+                    .map(|task| {
+                        json::TaskSummaryOutput::from_summary(
+                            &project.id,
+                            task,
+                            tasks
+                                .dependencies
+                                .get(&task.uid)
+                                .map(Vec::as_slice)
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string(&json::ListOutput::new(tasks))?);
+            } else {
+                if tasks.rows.is_empty() {
+                    println!("no tasks");
+                }
+                print_task_rows(&tasks);
+            }
+            return Ok(());
+        }
+        Prepared::Other(Cmd::Show { key, json }) => {
+            return show_task(&project, &app, &key, now, json);
+        }
+        _ => {}
+    }
+
     let report = app.reconcile(now)?;
     report_reconcile(&report);
-    if matches!(
-        &prepared,
-        Prepared::Other(
-            Cmd::Claim(_)
-                | Cmd::Release(_)
-                | Cmd::Ls { unowned: true, .. }
-                | Cmd::Ls { eligible: true, .. }
-        )
-    ) {
+    if matches!(&prepared, Prepared::Other(Cmd::Claim(_) | Cmd::Release(_))) {
         require_complete_ownership_scan(&report)?;
     }
     if (matches!(&prepared, Prepared::Other(Cmd::Depends { .. })) && report.held_from_list > 0)
@@ -1289,7 +1652,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let reconciled = report.scan_rejected.is_none() && report.held_from_list == 0;
     match command {
         Cmd::Claim(args) | Cmd::Release(args) => {
-            let cfg = load_config(&project)?.0;
+            let cfg = load_config_for_app(&project, &app)?.0;
             if !cfg
                 .fields
                 .iter()
@@ -1376,7 +1739,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Set { key, assignments } => {
             let k = parse_key(&app, &key)?;
             reject_duplicate_names(&assignments)?;
-            let (cfg, config_path) = load_config(&project)?;
+            let (cfg, config_path) = load_config_for_app(&project, &app)?;
             let mut changes = TaskChanges::default();
             for pair in &assignments {
                 apply_assignment(
@@ -1391,58 +1754,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}  {}", t.key, terminal_safe(&t.title));
             print_warnings(&app);
         }
-        Cmd::Ls {
-            all_projects: _,
-            all,
-            states,
-            tags,
-            priority,
-            due,
-            due_before,
-            due_after,
-            fields,
-            unowned,
-            eligible,
-            json,
-        } => {
-            let options = ListOptions {
-                all,
-                states,
-                tags,
-                priority,
-                due,
-                due_before,
-                due_after,
-                fields,
-                unowned,
-                eligible,
-            };
-            let filter = list_filter(&project, &options, today(now)?)?;
-            let tasks = filtered_tasks(&app, &options, &filter)?;
-            if json {
-                let tasks = tasks
-                    .rows
-                    .iter()
-                    .map(|task| {
-                        json::TaskSummaryOutput::from_summary(
-                            &project.id,
-                            task,
-                            tasks
-                                .dependencies
-                                .get(&task.uid)
-                                .map(Vec::as_slice)
-                                .unwrap_or_default(),
-                        )
-                    })
-                    .collect();
-                println!("{}", serde_json::to_string(&json::ListOutput::new(tasks))?);
-            } else {
-                if tasks.rows.is_empty() {
-                    println!("no tasks");
-                }
-                print_task_rows(&tasks);
-            }
-        }
+        Cmd::Ls { .. } => unreachable!("handled above"),
         Cmd::Edit { key } => {
             let k = parse_key(&app, &key)?;
             let path = app.edit_path(&k)?;
@@ -1455,56 +1767,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.record_edit(&k, &path);
             print_warnings(&app);
         }
-        Cmd::Show { key, json } => {
-            let k = parse_key(&app, &key)?;
-            let t = app.get_by_key(&k)?;
-            let dependencies = app.task_dependencies(&t)?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&json::ShowOutput::new(json::TaskOutput::from_task(
-                        &project.id,
-                        &t,
-                        &dependencies,
-                    )))?
-                );
-                return Ok(());
-            }
-            println!("{}  {}", t.key, terminal_safe(&t.title));
-            let mut rows = vec![("state".to_string(), t.state.clone())];
-            // `normal` is every task's default, so a line for it would appear
-            // on every task and say nothing.
-            if t.priority != Priority::Normal {
-                rows.push((
-                    "priority".to_string(),
-                    priority_label(t.priority).to_string(),
-                ));
-            }
-            if let Some(d) = &t.due {
-                rows.push(("due".to_string(), d.clone()));
-            }
-            if !t.tags.is_empty() {
-                rows.push(("tags".to_string(), t.tags.join(", ")));
-            }
-            // `fields` is a `BTreeMap`, so this order is already stable
-            // across runs without a sort.
-            for (name, value) in &t.fields {
-                rows.push((name.clone(), render_field_value(value)));
-            }
-            // Every label and value here is hand-written frontmatter, which
-            // nothing validates at read time.
-            let rows: Vec<(String, String)> = rows
-                .into_iter()
-                .map(|(label, value)| (terminal_safe(&label), terminal_safe(&value)))
-                .collect();
-            print_labelled(&rows);
-            for dependency in dependencies {
-                println!("  {}", terminal_safe(&dependency_label(&dependency)));
-            }
-            if !t.body.trim().is_empty() {
-                println!("\n{}", terminal_safe_body(t.body.trim()));
-            }
-        }
+        Cmd::Show { .. } => unreachable!("handled above"),
         Cmd::Done { keys, json } => {
             let report = app.complete_tasks(&resolve_keys(&app, &keys)?, reconciled)?;
             print_state_change(&app, report, json, true)?;

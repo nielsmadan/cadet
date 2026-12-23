@@ -9,6 +9,7 @@ What each store holds and the invariants Cadet keeps when writing to it. Configu
 - [Markdown read and write contract](#markdown-read-and-write-contract)
 - [Git safety net](#git-safety-net)
 - [Local-db backend](#local-db-backend)
+- [Remote backend](#remote-backend)
 - [Index](#index)
 
 ## Markdown backend
@@ -212,23 +213,48 @@ path to `<cadet home>/projects/<id>.db`.
   treat it as an opaque locator until the contract is renamed. `adopt`, `edit` and `undo`
   report that the backend does not support them.
 
+## Remote backend
+
+`crates/backend-remote` talking to `cadet-server` (`crates/server`). See [server.md](server.md)
+for server configuration, deployment, HTTP API, and backup/restore.
+
+- Canonical task data and `project.toml` live on `cadet-server` (defaulting to WAL-mode SQLite
+  behind an async `Storage` trait).
+- `RemoteBackend` uses synchronous `ureq` 3.x with `rustls` (`ring` crypto provider, bundled
+  WebPKI roots) and `max_redirects(0)`, keeping the `cadet` CLI free of an async runtime.
+- `has_authoritative_snapshots` returns `true`, so a complete server snapshot replaces the
+  local index immediately without Markdown's drop guard or 60-second deletion grace periods.
+- `allocate_key_number` calls `POST /v1/projects/{id}/next-key` so concurrent clients receive
+  distinct monotonic key numbers.
+- `load_project` caches the last `(version, toml, ProjectConfig)` and sends `If-None-Match`
+  so unchanged configs return `304 Not Modified`; `save_project` and `save_project_toml` write
+  through `PUT /v1/projects/{id}/config` with compare-and-swap.
+- Multi-client delete tombstones are retained for `CADET_TOMBSTONE_RETENTION_SECS` (default 30
+  days) rather than pruned on `scan`. Cursors are `<epoch>:<seq>`; a stale cursor or changed
+  epoch triggers a complete snapshot resync.
+- `put` ignores `PutOptions`, undeclared custom fields survive writes on the server, and
+  `adopt`, `edit`, and `undo` report that the backend does not support them.
+
 ## Index
 
 `crates/store-sqlite`. One `index.db` in the Cadet home serves every project; each row carries
 the project id. All of it is derived from the backends (see
 [ADR 0001](decisions/0001-disposable-index.md)), except that the key high-water mark cannot be
-fully recovered ([reconcile.md](reconcile.md#gotchas)).
+fully recovered for local backends ([reconcile.md](reconcile.md#gotchas)).
 
 | Tables | Purpose |
 |---|---|
 | `entries` | Last known path and revision per uid |
 | `pending`, `pending_deletions`, `pending_renumbers` | Grace-period bookkeeping for reconcile |
 | `high_water` | Highest key number allocated per project |
-| `tasks`, `task_tags`, `task_fields`, `task_dependencies` | Display cache read by `ls`; unique per project and key |
+| `tasks`, `task_tags`, `task_fields`, `task_dependencies` | Full task cache (`body`, `created`, `updated`, `renumbered_from`, `possible_duplicate_of`, tags, fields, dependencies) read by `ls` and offline `show`; unique per project and key |
+| `project_configs` | Last reconciled `project.toml` per project, used for offline remote `ls`/`show` |
 | `cursors` | Last delta cursor per project |
 
 `SqliteIndex::clear` (behind `App::clear_index`) wipes every table for a project except
-`high_water`. No command calls it; deleting `index.db` is the user-facing rebuild.
+`high_water`; `SqliteIndex::purge_project` removes every table including `high_water` and
+`project_configs` when `cadet project rm` forgets a project. Deleting `index.db` is the
+user-facing rebuild.
 
 `ls` sorts in SQL by due date (empty last, compared as text), then priority, then key number;
 `App::list_filtered` then groups the rows stably by the workflow's state order, with undeclared

@@ -18,10 +18,14 @@ class CheckDistTests(unittest.TestCase):
             (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0"\n')
             binaries = root / 'binaries "$(touch injected)'
             for target in TARGETS:
-                path = binaries / f"binary-{target}" / "cadet"
-                path.parent.mkdir(parents=True)
-                path.write_text('#!/bin/sh\necho "cadet 0.1.0"\n')
-                path.chmod(0o755)
+                directory = binaries / f"binary-{target}"
+                directory.mkdir(parents=True)
+                cli = directory / "cadet"
+                cli.write_text('#!/bin/sh\necho "cadet 0.1.0"\n')
+                cli.chmod(0o755)
+                srv = directory / "cadet-server"
+                srv.write_text('#!/bin/sh\necho "cadet-server 0.1.0"\n')
+                srv.chmod(0o755)
             tools = root / "bin"
             tools.mkdir()
             lipo = tools / "lipo"
@@ -36,6 +40,12 @@ class CheckDistTests(unittest.TestCase):
             original = (root / "dist/SHA256SUMS").read_bytes()
             (binaries / "binary-aarch64-apple-darwin/cadet").write_text('#!/bin/sh\necho "cadet 0.1.1"\n')
             (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.2.0"\n')
+            result = run()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not match workspace version 0.2.0", result.stderr)
+            self.assertEqual((root / "dist/SHA256SUMS").read_bytes(), original)
+            (binaries / "binary-aarch64-apple-darwin/cadet").write_text('#!/bin/sh\necho "cadet 0.2.0"\n')
+            (binaries / "binary-aarch64-apple-darwin/cadet-server").write_text('#!/bin/sh\necho "cadet-server 0.1.9"\n')
             result = run()
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("does not match workspace version 0.2.0", result.stderr)

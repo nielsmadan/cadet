@@ -2431,19 +2431,21 @@ fn local_db_add_with_preserves_the_body() {
 
 #[test]
 fn a_delta_updates_the_cache_without_a_full_rescan() {
-    let f = local_db_fixture();
-    let a = f.app.add("first").unwrap();
-    f.app.add("second").unwrap();
-    f.app.reconcile(1_000).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_key_fixture(&dir, 0);
+    let mut a = app.add("first").unwrap();
+    app.add("second").unwrap();
+    app.reconcile(1_000).unwrap();
 
-    f.app.set_state(&a.key, "doing").unwrap();
-    let report = f.app.reconcile(2_000).unwrap();
+    a.state = "doing".into();
+    cadet_core::Backend::put(&raw, a.clone(), None, cadet_core::PutOptions::default()).unwrap();
+    let report = app.reconcile(2_000).unwrap();
 
     assert_eq!(
         report.updated, 1,
         "only the changed task should be in the delta"
     );
-    let listed = f.app.list(true).unwrap();
+    let listed = app.list(true).unwrap();
     assert_eq!(listed.len(), 2);
     assert!(listed.iter().all(|task| task.updated.is_some()));
     assert_eq!(
@@ -2479,18 +2481,19 @@ fn deleting_the_index_rebuilds_a_local_db_project_from_the_backend() {
 /// above does not, which is exactly why it missed this.
 #[test]
 fn a_lost_cursor_after_the_prune_floor_has_risen_still_recovers_to_delta_mode() {
-    let f = local_db_fixture();
-    f.app.add("one").unwrap();
-    f.app.reconcile(1_000).unwrap();
-    f.app.add("two").unwrap();
-    f.app.reconcile(2_000).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, raw) = delta_key_fixture(&dir, 0);
+    app.add("one").unwrap();
+    app.reconcile(1_000).unwrap();
+    app.add("two").unwrap();
+    app.reconcile(2_000).unwrap();
     // The floor has now risen past zero: two deltas have been served and
     // consumed.
 
-    f.app.clear_index().unwrap();
-    let snapshot_report = f.app.reconcile(3_000).unwrap();
+    app.clear_index().unwrap();
+    let snapshot_report = app.reconcile(3_000).unwrap();
     assert_eq!(
-        f.app.list(true).unwrap().len(),
+        app.list(true).unwrap().len(),
         2,
         "the rebuild itself must still recover both tasks"
     );
@@ -2500,15 +2503,16 @@ fn a_lost_cursor_after_the_prune_floor_has_risen_still_recovers_to_delta_mode() 
     // a cheap delta containing only that one change, not another full
     // snapshot of everything. Under the bug this stays a snapshot forever,
     // because no cursor was ever stored by the reconcile just above.
-    f.app.add("three").unwrap();
-    let r = f.app.reconcile(4_000).unwrap();
+    let three = arriving_task(&cadet_core::TaskKey::new("P", 3), "three", 1);
+    cadet_core::Backend::put(&raw, three, None, cadet_core::PutOptions::default()).unwrap();
+    let r = app.reconcile(4_000).unwrap();
     assert_eq!(
         r.adopted + r.updated,
         1,
         "a persisted cursor must have been stored by the snapshot-fallback \
          reconcile — otherwise every later reconcile re-adopts everything, got {r:?}"
     );
-    assert_eq!(f.app.list(true).unwrap().len(), 3);
+    assert_eq!(app.list(true).unwrap().len(), 3);
 }
 
 /// Review finding 3 (IMPORTANT): `apply_delta` ran neither `resolve_duplicates`
@@ -3746,4 +3750,744 @@ fn a_pass_with_nothing_to_renumber_at_the_ceiling_is_silent() {
         .collect();
     listed.sort();
     assert_eq!(listed, vec!["arrival".to_string(), "resident".to_string()]);
+}
+
+struct MockState {
+    config: cadet_core::ProjectConfig,
+    load_project_error: Option<String>,
+    scan_results:
+        std::collections::VecDeque<Result<cadet_core::ChangeSet, cadet_core::BackendError>>,
+    scan_calls: Vec<Option<cadet_core::Cursor>>,
+    next_keys: std::collections::VecDeque<u32>,
+    exhaust_keys: bool,
+    allocate_calls: usize,
+    authoritative: bool,
+    put_calls: Vec<cadet_core::Task>,
+    get_tasks: std::collections::BTreeMap<cadet_core::TaskUid, cadet_core::Task>,
+}
+
+#[derive(Clone)]
+struct MockBackend(std::sync::Arc<std::sync::Mutex<MockState>>);
+
+impl MockBackend {
+    fn new(config_toml: &str, authoritative: bool) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(MockState {
+            config: cadet_core::ProjectConfig::parse(config_toml).unwrap(),
+            load_project_error: None,
+            scan_results: std::collections::VecDeque::new(),
+            scan_calls: Vec::new(),
+            next_keys: std::collections::VecDeque::new(),
+            exhaust_keys: false,
+            allocate_calls: 0,
+            authoritative,
+            put_calls: Vec::new(),
+            get_tasks: std::collections::BTreeMap::new(),
+        })))
+    }
+}
+
+impl cadet_core::Backend for MockBackend {
+    fn load_project(&self) -> Result<cadet_core::ProjectConfig, cadet_core::BackendError> {
+        let state = self.0.lock().unwrap();
+        if let Some(msg) = &state.load_project_error {
+            return Err(cadet_core::BackendError::Unavailable(msg.clone()));
+        }
+        Ok(state.config.clone())
+    }
+
+    fn save_project(&self, cfg: cadet_core::ProjectConfig) -> Result<(), cadet_core::BackendError> {
+        self.0.lock().unwrap().config = cfg;
+        Ok(())
+    }
+
+    fn get(
+        &self,
+        uid: cadet_core::TaskUid,
+    ) -> Result<Option<cadet_core::Task>, cadet_core::BackendError> {
+        let state = self.0.lock().unwrap();
+        if let Some(task) = state.get_tasks.get(&uid) {
+            return Ok(Some(task.clone()));
+        }
+        Err(cadet_core::BackendError::Unavailable("offline".into()))
+    }
+
+    fn put(
+        &self,
+        task: cadet_core::Task,
+        _expected: Option<cadet_core::Revision>,
+        _options: cadet_core::PutOptions,
+    ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
+        let rev = cadet_core::revision(&task);
+        self.0.lock().unwrap().put_calls.push(task);
+        Ok(rev)
+    }
+
+    fn delete(
+        &self,
+        _uid: cadet_core::TaskUid,
+        _expected: Option<cadet_core::Revision>,
+    ) -> Result<(), cadet_core::BackendError> {
+        Ok(())
+    }
+
+    fn adopt(
+        &self,
+        _path: String,
+        _uid: cadet_core::TaskUid,
+        _key: cadet_core::TaskKey,
+        _now: jiff::Timestamp,
+    ) -> Result<cadet_core::Task, cadet_core::BackendError> {
+        Err(cadet_core::BackendError::Unsupported {
+            capability: "adopt".into(),
+        })
+    }
+
+    fn scan(
+        &self,
+        since: Option<cadet_core::Cursor>,
+    ) -> Result<cadet_core::ChangeSet, cadet_core::BackendError> {
+        let mut state = self.0.lock().unwrap();
+        state.scan_calls.push(since);
+        state
+            .scan_results
+            .pop_front()
+            .unwrap_or_else(|| Err(cadet_core::BackendError::Unavailable("offline".into())))
+    }
+
+    fn allocate_key_number(
+        &self,
+        _prefix: String,
+    ) -> Result<Option<u32>, cadet_core::BackendError> {
+        let mut state = self.0.lock().unwrap();
+        state.allocate_calls += 1;
+        if state.exhaust_keys {
+            return Err(cadet_core::BackendError::KeySpaceExhausted);
+        }
+        Ok(state.next_keys.pop_front())
+    }
+
+    fn has_authoritative_snapshots(&self) -> bool {
+        self.0.lock().unwrap().authoritative
+    }
+}
+
+fn snapshot_of(
+    tasks: &[cadet_core::Task],
+    fixed_rev: Option<&str>,
+    cursor: Option<&str>,
+) -> cadet_core::ChangeSet {
+    let mut observed = Vec::new();
+    let mut map = std::collections::BTreeMap::new();
+    for t in tasks {
+        let path = t.uid.as_str().to_string();
+        observed.push(cadet_core::Observed {
+            uid: Some(t.uid.clone()),
+            path: path.clone(),
+            revision: fixed_rev
+                .map(cadet_core::Revision::from_raw)
+                .unwrap_or_else(|| cadet_core::revision(t)),
+            unsafe_dependency_target: false,
+            unidentified_dependencies: Vec::new(),
+        });
+        map.insert(path, t.clone());
+    }
+    cadet_core::ChangeSet::Snapshot {
+        snapshot: cadet_core::Snapshot {
+            complete: true,
+            observed,
+        },
+        tasks: map,
+        cursor: cursor.map(|c| cadet_core::Cursor(c.as_bytes().to_vec())),
+    }
+}
+
+const REMOTE_TEST_CFG: &str = r#"
+[project]
+id = "p"
+name = "P"
+prefix = "P"
+[workflow]
+states = ["todo", "doing", "done"]
+initial = "todo"
+terminal = ["done"]
+[[fields]]
+name = "area"
+type = "str"
+"#;
+
+#[test]
+fn authoritative_snapshot_replaces_cache_immediately_after_mass_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("index.db");
+    let mock = MockBackend::new(REMOTE_TEST_CFG, true);
+    let tasks: Vec<cadet_core::Task> = (1..=10)
+        .map(|n| {
+            arriving_task(
+                &cadet_core::TaskKey::new("P", n),
+                &format!("t{n}"),
+                n as i64,
+            )
+        })
+        .collect();
+    mock.0
+        .lock()
+        .unwrap()
+        .scan_results
+        .push_back(Ok(snapshot_of(&tasks, None, Some("e:10"))));
+    mock.0
+        .lock()
+        .unwrap()
+        .scan_results
+        .push_back(Ok(snapshot_of(&tasks[..2], None, Some("e:18"))));
+
+    let app = App::new(
+        Box::new(mock),
+        cadet_store_sqlite::SqliteIndex::open(&db_path).unwrap(),
+        None,
+        "p".into(),
+    );
+    assert_eq!(app.reconcile(1_000).unwrap().adopted, 10);
+
+    let inspector = cadet_store_sqlite::SqliteIndex::open(&db_path).unwrap();
+    let rev = cadet_core::revision(&tasks[0]);
+    inspector
+        .mark_pending("p", "stale.md", &rev, 1_000)
+        .unwrap();
+    inspector
+        .mark_pending_deletion("p", &tasks[0].uid, 1_000)
+        .unwrap();
+    inspector
+        .mark_pending_renumber("p", tasks[0].uid.as_str(), &rev, 1_000)
+        .unwrap();
+
+    let report = app.reconcile(2_000).unwrap();
+    assert_eq!(report.scan_rejected, None);
+    assert_eq!(report.deleted, 8);
+    let listed: Vec<String> = app
+        .list(true)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.title)
+        .collect();
+    assert_eq!(listed, vec!["t1", "t2"]);
+
+    let view = inspector.view("p").unwrap();
+    assert!(view.pending.is_empty());
+    assert!(view.pending_deletions.is_empty());
+    assert!(inspector.pending_renumbers("p").unwrap().is_empty());
+}
+
+#[test]
+fn cache_matches_detects_full_task_changes_even_when_revision_is_unchanged() {
+    let mock = MockBackend::new(REMOTE_TEST_CFG, false);
+    let base = arriving_task(&cadet_core::TaskKey::new("P", 1), "t1", 1);
+    let mut updated = base.clone();
+    updated.updated = "2026-08-03T00:00:00Z".parse().unwrap();
+    let mut renumbered = updated.clone();
+    renumbered.renumbered_from = Some(cadet_core::TaskKey::new("OLD", 1));
+    let mut duplicated = renumbered.clone();
+    duplicated.possible_duplicate_of = Some(cadet_core::TaskUid::generate());
+    let mut bodied = duplicated.clone();
+    bodied.body = "new body".into();
+
+    let versions = [base.clone(), updated, renumbered, duplicated, bodied];
+    for v in &versions {
+        mock.0
+            .lock()
+            .unwrap()
+            .scan_results
+            .push_back(Ok(snapshot_of(std::slice::from_ref(v), Some("same"), None)));
+    }
+
+    let app = App::new(
+        Box::new(mock),
+        cadet_store_sqlite::SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+    for expected in &versions {
+        app.reconcile(1_000).unwrap();
+        assert_eq!(app.get_cached_by_key(&base.key).unwrap(), *expected);
+    }
+}
+
+#[test]
+fn apply_delta_persists_config_and_leaves_cache_untouched_when_load_project_unavailable() {
+    let mock = MockBackend::new(REMOTE_TEST_CFG, true);
+    let t1 = arriving_task(&cadet_core::TaskKey::new("P", 1), "first", 1);
+    let t2 = arriving_task(&cadet_core::TaskKey::new("P", 2), "second", 2);
+    mock.0
+        .lock()
+        .unwrap()
+        .scan_results
+        .push_back(Ok(snapshot_of(
+            std::slice::from_ref(&t1),
+            None,
+            Some("e:1"),
+        )));
+
+    let app = App::new(
+        Box::new(mock.clone()),
+        cadet_store_sqlite::SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+    app.reconcile(1_000).unwrap();
+
+    {
+        let mut s = mock.0.lock().unwrap();
+        s.load_project_error = Some("down".into());
+        s.scan_results.push_back(Ok(cadet_core::ChangeSet::Delta {
+            upserts: vec![t2.clone()],
+            deletes: vec![t1.uid.clone()],
+            cursor: cadet_core::Cursor(b"e:3".to_vec()),
+        }));
+    }
+    let err = app.reconcile(2_000).unwrap_err();
+    assert!(err.is_unavailable());
+    assert_eq!(app.get_cached_by_key(&t1.key).unwrap(), t1);
+    assert!(app.get_cached_by_key(&t2.key).is_err());
+
+    let updated_cfg = format!("{REMOTE_TEST_CFG}\n[[fields]]\nname = \"owner\"\ntype = \"str\"\n");
+    {
+        let mut s = mock.0.lock().unwrap();
+        s.load_project_error = None;
+        s.config = cadet_core::ProjectConfig::parse(&updated_cfg).unwrap();
+        s.scan_results.push_back(Ok(cadet_core::ChangeSet::Delta {
+            upserts: vec![t2.clone()],
+            deletes: vec![t1.uid.clone()],
+            cursor: cadet_core::Cursor(b"e:3".to_vec()),
+        }));
+    }
+    app.reconcile(3_000).unwrap();
+    assert_eq!(
+        app.load_cached_project()
+            .unwrap()
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["area", "owner"]
+    );
+    assert!(app.get_cached_by_key(&t1.key).is_err());
+    assert_eq!(app.get_cached_by_key(&t2.key).unwrap(), t2);
+}
+
+#[test]
+fn refresh_cache_uses_delta_when_cursor_exists_and_add_uses_allocate_key_number() {
+    let mock = MockBackend::new(REMOTE_TEST_CFG, true);
+    mock.0
+        .lock()
+        .unwrap()
+        .scan_results
+        .push_back(Ok(snapshot_of(&[], None, Some("e:0"))));
+
+    let app = App::new(
+        Box::new(mock.clone()),
+        cadet_store_sqlite::SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+    app.reconcile(1_000).unwrap();
+    mock.0.lock().unwrap().scan_calls.clear();
+
+    let created_template = arriving_task(&cadet_core::TaskKey::new("P", 12), "remote task", 1);
+    {
+        let mut s = mock.0.lock().unwrap();
+        s.next_keys.push_back(12);
+        s.scan_results.push_back(Ok(cadet_core::ChangeSet::Delta {
+            upserts: vec![created_template.clone()],
+            deletes: vec![],
+            cursor: cadet_core::Cursor(b"e:12".to_vec()),
+        }));
+    }
+    let added = app.add("remote task").unwrap();
+    assert_eq!(added.key, cadet_core::TaskKey::new("P", 12));
+    {
+        let s = mock.0.lock().unwrap();
+        assert_eq!(s.allocate_calls, 1);
+        assert_eq!(
+            s.scan_calls,
+            vec![Some(cadet_core::Cursor(b"e:0".to_vec()))]
+        );
+    }
+    assert_eq!(
+        app.get_cached_by_key(&added.key).unwrap().title,
+        "remote task"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let (local_app, _raw) = delta_key_fixture(&dir, 0);
+    local_app.reconcile(1_000).unwrap();
+    let local_added = local_app.add("local task").unwrap();
+    assert_eq!(local_added.key, cadet_core::TaskKey::new("P", 1));
+    assert_eq!(
+        local_app.get_cached_by_key(&local_added.key).unwrap(),
+        local_added
+    );
+}
+
+#[test]
+fn offline_read_methods_serve_full_cached_tasks_and_fail_cleanly_when_never_synced() {
+    let empty_app = App::new(
+        Box::new(MockBackend::new(REMOTE_TEST_CFG, true)),
+        cadet_store_sqlite::SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+    assert!(matches!(
+        empty_app.load_cached_project(),
+        Err(AppError::NoCachedProject(_))
+    ));
+    assert!(matches!(
+        empty_app.list_cached_filtered(false, &cadet_core::TaskFilter::default()),
+        Err(AppError::NoCachedProject(_))
+    ));
+    assert!(matches!(
+        empty_app.get_cached_by_key(&cadet_core::TaskKey::new("P", 1)),
+        Err(AppError::NoSuchKey(_))
+    ));
+
+    let mock = MockBackend::new(REMOTE_TEST_CFG, true);
+    let mut dep = arriving_task(&cadet_core::TaskKey::new("P", 1), "prereq", 1);
+    dep.state = "done".into();
+    let mut task = arriving_task(&cadet_core::TaskKey::new("P", 2), "main", 2);
+    task.body = "details here".into();
+    task.tags = vec!["ops".into()];
+    task.depends_on = vec![dep.uid.as_str().to_string()];
+    task.fields
+        .insert("area".into(), cadet_core::FieldValue::Str("api".into()));
+
+    mock.0
+        .lock()
+        .unwrap()
+        .scan_results
+        .push_back(Ok(snapshot_of(
+            &[dep.clone(), task.clone()],
+            None,
+            Some("e:2"),
+        )));
+
+    let app = App::new(
+        Box::new(mock.clone()),
+        cadet_store_sqlite::SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+    app.reconcile(1_000).unwrap();
+
+    mock.0.lock().unwrap().load_project_error = Some("offline".into());
+    mock.0.lock().unwrap().scan_calls.clear();
+
+    let cfg = app.load_cached_project().unwrap();
+    assert_eq!(cfg.prefix, "P");
+    let full = app.get_cached_by_key(&task.key).unwrap();
+    assert_eq!(full, task);
+
+    let filter = cadet_core::TaskFilter {
+        states: vec!["todo".into()],
+        fields: vec![("area".into(), cadet_core::FieldValue::Str("api".into()))],
+        ..Default::default()
+    };
+    let mut listed = app.list_cached_filtered(false, &filter).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].uid, task.uid.as_str());
+
+    let deps = app.cached_list_dependencies(&mut listed).unwrap();
+    assert_eq!(deps[task.uid.as_str()].len(), 1);
+    assert_eq!(deps[task.uid.as_str()][0].reason, None);
+
+    let task_deps = app.cached_task_dependencies(&full).unwrap();
+    assert_eq!(task_deps.len(), 1);
+    assert_eq!(task_deps[0].uid, dep.uid.as_str());
+    assert_eq!(mock.0.lock().unwrap().scan_calls, Vec::new());
+
+    let mut online_listed = listed.clone();
+    mock.0.lock().unwrap().load_project_error = None;
+    let online_deps = app.list_dependencies(&mut online_listed, false).unwrap();
+    assert_eq!(online_deps[task.uid.as_str()].len(), 1);
+    assert_eq!(mock.0.lock().unwrap().scan_calls, Vec::new());
+}
+
+#[test]
+fn intra_batch_duplicate_renumbering_uses_allocate_key_number() {
+    let mock = MockBackend::new(REMOTE_TEST_CFG, true);
+    let a = arriving_task(&cadet_core::TaskKey::new("P", 5), "winner", 1);
+    let b = arriving_task(&cadet_core::TaskKey::new("P", 5), "loser", 2);
+    {
+        let mut s = mock.0.lock().unwrap();
+        s.next_keys.push_back(11);
+        s.scan_results
+            .push_back(Ok(snapshot_of(&[a.clone(), b.clone()], None, Some("e:2"))));
+    }
+    let app = App::new(
+        Box::new(mock.clone()),
+        cadet_store_sqlite::SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+    assert_eq!(app.reconcile(1_000).unwrap().renumbered, 1);
+    assert_eq!(
+        app.get_cached_by_key(&cadet_core::TaskKey::new("P", 11))
+            .unwrap()
+            .uid,
+        b.uid
+    );
+    assert_eq!(mock.0.lock().unwrap().allocate_calls, 1);
+
+    let c = arriving_task(&cadet_core::TaskKey::new("P", 12), "delta-winner", 3);
+    let d = arriving_task(&cadet_core::TaskKey::new("P", 12), "delta-loser", 4);
+    {
+        let mut s = mock.0.lock().unwrap();
+        s.next_keys.push_back(20);
+        s.scan_results.push_back(Ok(cadet_core::ChangeSet::Delta {
+            upserts: vec![c.clone(), d.clone()],
+            deletes: vec![],
+            cursor: cadet_core::Cursor(b"e:4".to_vec()),
+        }));
+    }
+    assert_eq!(app.reconcile(2_000).unwrap().renumbered, 1);
+    assert_eq!(
+        app.get_cached_by_key(&cadet_core::TaskKey::new("P", 20))
+            .unwrap()
+            .uid,
+        d.uid
+    );
+    assert_eq!(mock.0.lock().unwrap().allocate_calls, 2);
+}
+
+#[test]
+fn failed_refresh_after_complete_tasks_reports_unblocked_unavailable() {
+    let mock = MockBackend::new(REMOTE_TEST_CFG, true);
+    let prereq = arriving_task(&cadet_core::TaskKey::new("P", 1), "prereq", 1);
+    let mut dependent = arriving_task(&cadet_core::TaskKey::new("P", 2), "dependent", 2);
+    dependent.depends_on = vec![prereq.uid.as_str().to_string()];
+    {
+        let mut s = mock.0.lock().unwrap();
+        s.get_tasks.insert(prereq.uid.clone(), prereq.clone());
+        s.scan_results.push_back(Ok(snapshot_of(
+            &[prereq.clone(), dependent.clone()],
+            None,
+            Some("e:2"),
+        )));
+    }
+
+    let app = App::new(
+        Box::new(mock.clone()),
+        cadet_store_sqlite::SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+    app.reconcile(1_000).unwrap();
+
+    let report = app
+        .complete_tasks(std::slice::from_ref(&prereq.key), true)
+        .unwrap();
+    assert_eq!(report.unblocked, None);
+    let warnings = app.drain_warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("unblocked tasks unavailable")),
+        "expected unavailable warning, got: {warnings:?}"
+    );
+}
+
+#[test]
+fn delta_delete_and_key_reuse_does_not_renumber_incoming_task() {
+    let mock = MockBackend::new(REMOTE_TEST_CFG, true);
+    let old = arriving_task(&cadet_core::TaskKey::new("P", 1), "old", 1);
+    let replacement = arriving_task(&cadet_core::TaskKey::new("P", 1), "replacement", 2);
+    {
+        let mut s = mock.0.lock().unwrap();
+        s.scan_results.push_back(Ok(snapshot_of(
+            std::slice::from_ref(&old),
+            None,
+            Some("e:1"),
+        )));
+        s.scan_results.push_back(Ok(cadet_core::ChangeSet::Delta {
+            upserts: vec![replacement.clone()],
+            deletes: vec![old.uid.clone()],
+            cursor: cadet_core::Cursor(b"e:2".to_vec()),
+        }));
+    }
+
+    let app = App::new(
+        Box::new(mock.clone()),
+        cadet_store_sqlite::SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+    app.reconcile(1_000).unwrap();
+    let report = app.reconcile(2_000).unwrap();
+
+    assert_eq!(report.renumbered, 0);
+    assert_eq!(report.deleted, 1);
+    assert!(mock.0.lock().unwrap().put_calls.is_empty());
+    let cached = app
+        .get_cached_by_key(&cadet_core::TaskKey::new("P", 1))
+        .unwrap();
+    assert_eq!(cached.uid, replacement.uid);
+    assert_eq!(cached.renumbered_from, None);
+}
+
+#[test]
+fn delta_key_swap_does_not_renumber_or_fail() {
+    let mock = MockBackend::new(REMOTE_TEST_CFG, true);
+    let a = arriving_task(&cadet_core::TaskKey::new("P", 1), "A", 1);
+    let b = arriving_task(&cadet_core::TaskKey::new("P", 2), "B", 2);
+    let mut a_swapped = a.clone();
+    a_swapped.key = cadet_core::TaskKey::new("P", 2);
+    let mut b_swapped = b.clone();
+    b_swapped.key = cadet_core::TaskKey::new("P", 1);
+    {
+        let mut s = mock.0.lock().unwrap();
+        s.scan_results
+            .push_back(Ok(snapshot_of(&[a.clone(), b.clone()], None, Some("e:2"))));
+        s.scan_results.push_back(Ok(cadet_core::ChangeSet::Delta {
+            upserts: vec![a_swapped.clone(), b_swapped.clone()],
+            deletes: vec![],
+            cursor: cadet_core::Cursor(b"e:4".to_vec()),
+        }));
+    }
+
+    let app = App::new(
+        Box::new(mock.clone()),
+        cadet_store_sqlite::SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+    app.reconcile(1_000).unwrap();
+    let report = app.reconcile(2_000).unwrap();
+
+    assert_eq!(report.renumbered, 0);
+    assert!(mock.0.lock().unwrap().put_calls.is_empty());
+    assert_eq!(
+        app.get_cached_by_key(&cadet_core::TaskKey::new("P", 2))
+            .unwrap()
+            .uid,
+        a.uid
+    );
+    assert_eq!(
+        app.get_cached_by_key(&cadet_core::TaskKey::new("P", 1))
+            .unwrap()
+            .uid,
+        b.uid
+    );
+}
+
+#[test]
+fn authoritative_snapshot_holds_back_rows_on_remote_key_space_exhaustion() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("index.db");
+    let mock = MockBackend::new(REMOTE_TEST_CFG, true);
+    let a = arriving_task(&cadet_core::TaskKey::new("P", 1), "winner", 1);
+    let b = arriving_task(&cadet_core::TaskKey::new("P", 1), "loser", 2);
+    {
+        let mut s = mock.0.lock().unwrap();
+        s.exhaust_keys = true;
+        s.scan_results
+            .push_back(Ok(snapshot_of(&[a.clone(), b.clone()], None, Some("e:2"))));
+    }
+
+    let app = App::new(
+        Box::new(mock.clone()),
+        cadet_store_sqlite::SqliteIndex::open(&db_path).unwrap(),
+        None,
+        "p".into(),
+    );
+    let report = app.reconcile(1_000).unwrap();
+
+    assert_eq!(report.held_from_list, 1);
+    assert_eq!(report.renumbered, 0);
+    assert!(mock.0.lock().unwrap().put_calls.is_empty());
+    assert_eq!(
+        app.get_cached_by_key(&cadet_core::TaskKey::new("P", 1))
+            .unwrap()
+            .uid,
+        a.uid
+    );
+    assert_eq!(app.list(true).unwrap().len(), 1);
+    let inspector = cadet_store_sqlite::SqliteIndex::open(&db_path).unwrap();
+    assert_eq!(inspector.cursor("p").unwrap(), None);
+    assert!(!app.drain_warnings().is_empty());
+}
+
+#[test]
+fn delta_holds_back_rows_on_remote_key_space_exhaustion() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("index.db");
+    let mock = MockBackend::new(REMOTE_TEST_CFG, true);
+    let resident = arriving_task(&cadet_core::TaskKey::new("P", 1), "resident", 1);
+    let incoming_dup = arriving_task(&cadet_core::TaskKey::new("P", 1), "incoming dup", 2);
+    {
+        let mut s = mock.0.lock().unwrap();
+        s.scan_results.push_back(Ok(snapshot_of(
+            std::slice::from_ref(&resident),
+            None,
+            Some("e:1"),
+        )));
+    }
+
+    let app = App::new(
+        Box::new(mock.clone()),
+        cadet_store_sqlite::SqliteIndex::open(&db_path).unwrap(),
+        None,
+        "p".into(),
+    );
+    app.reconcile(1_000).unwrap();
+
+    {
+        let mut s = mock.0.lock().unwrap();
+        s.exhaust_keys = true;
+        s.scan_results.push_back(Ok(cadet_core::ChangeSet::Delta {
+            upserts: vec![incoming_dup],
+            deletes: vec![],
+            cursor: cadet_core::Cursor(b"e:2".to_vec()),
+        }));
+    }
+    let report = app.reconcile(2_000).unwrap();
+
+    assert_eq!(report.held_from_list, 1);
+    assert_eq!(report.renumbered, 0);
+    assert!(mock.0.lock().unwrap().put_calls.is_empty());
+    let inspector = cadet_store_sqlite::SqliteIndex::open(&db_path).unwrap();
+    assert_eq!(
+        inspector.cursor("p").unwrap(),
+        Some(cadet_core::Cursor(b"e:1".to_vec()))
+    );
+    assert_eq!(
+        app.get_cached_by_key(&cadet_core::TaskKey::new("P", 1))
+            .unwrap()
+            .uid,
+        resident.uid
+    );
+    assert!(!app.drain_warnings().is_empty());
+
+    let b1 = arriving_task(&cadet_core::TaskKey::new("P", 2), "batch winner", 3);
+    let b2 = arriving_task(&cadet_core::TaskKey::new("P", 2), "batch loser", 4);
+    mock.0
+        .lock()
+        .unwrap()
+        .scan_results
+        .push_back(Ok(cadet_core::ChangeSet::Delta {
+            upserts: vec![b1.clone(), b2],
+            deletes: vec![],
+            cursor: cadet_core::Cursor(b"e:3".to_vec()),
+        }));
+    let report2 = app.reconcile(3_000).unwrap();
+
+    assert_eq!(report2.held_from_list, 1);
+    assert_eq!(report2.renumbered, 0);
+    assert!(mock.0.lock().unwrap().put_calls.is_empty());
+    assert_eq!(
+        inspector.cursor("p").unwrap(),
+        Some(cadet_core::Cursor(b"e:1".to_vec()))
+    );
+    assert_eq!(
+        app.get_cached_by_key(&cadet_core::TaskKey::new("P", 2))
+            .unwrap()
+            .uid,
+        b1.uid
+    );
 }
