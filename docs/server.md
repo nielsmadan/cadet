@@ -1,11 +1,14 @@
 # Remote server (`cadet-server`)
 
-`cadet-server` is a lightweight Rust HTTP server that hosts one or more Cadet projects over
-HTTPS/HTTP. Clients connect to it using `cadet-backend-remote` (`--backend remote`) while
+`cadet-server` is a lightweight Rust HTTP server that serves one or more Cadet projects over
+HTTP. It serves either the projects configured on its own machine, so local and remote commands
+edit the same tasks, or a standalone database of its own. Clients connect to it using `cadet-backend-remote` (`--backend remote`) while
 keeping a local read cache in `index.db` for fast queries and offline `ls`/`show`.
 
 ## Contents
 
+- [What it serves](#what-it-serves)
+- [Serving configured projects](#serving-configured-projects)
 - [Architecture](#architecture)
 - [Configuration](#configuration)
 - [Running locally](#running-locally)
@@ -15,13 +18,91 @@ keeping a local read cache in `index.db` for fast queries and offline `ls`/`show
 - [HTTP API](#http-api)
 - [Adding Postgres via `Storage`](#adding-postgres-via-storage)
 
+## What it serves
+
+The first match decides:
+
+| Selection | Serves | Default address |
+|---|---|---|
+| `--db` or `CADET_SERVER_DB` | That standalone database | `0.0.0.0` |
+| `--config` or `CADET_SERVER_CONFIG` | Configured projects, as that file selects | `127.0.0.1` |
+| Neither, and `./cadet.db` exists | That standalone database, as earlier versions did, with a startup warning | `0.0.0.0` |
+| Neither | Configured projects of this machine's Cadet home | `127.0.0.1` |
+
+Setting both a database and a server config is an error. A `server.toml` in the Cadet home does
+not override an existing `./cadet.db`; pass it with `--config` to switch.
+
+## Serving configured projects
+
+On the machine that stores the tasks, with its projects already registered
+(`cadet project add`):
+
+```bash
+CADET_SERVER_TOKEN="$TOKEN" cadet-server
+```
+
+This serves every local project in the Cadet home on `127.0.0.1:8080`. To serve only one, write
+`<cadet home>/server.toml`, or any file you pass with `--config`:
+
+```toml
+projects = ["work"]
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `cadet_config` | The [Cadet home](configuration.md) of the server process | A Cadet `config.toml`, or the directory holding it. A relative path starts at the server config file |
+| `projects` | Every local project | Project ids to serve. Any other project answers as if it did not exist |
+
+An unknown key, an empty list, or an id that is missing or belongs to a remote project stops the
+server at startup. Without `projects`, remote projects are skipped with a warning. The set is
+fixed at startup: restart the server to serve a project added later. A project removed from the
+registry stops being served at once.
+
+On the other machine, attach to the existing project by its id:
+
+```bash
+cadet project add work --backend remote --url https://cadet.example.com --token "$TOKEN"
+```
+
+To let other machines connect, put a TLS proxy or a private network in front, or set `--bind`.
+`PORT` changes only the port. Run the server as the user who owns the task files, with the same
+`CADET_HOME` as local commands, because both must use the same locks and index.
+
+To keep a standalone deployment, name its database: `cadet-server --db /path/to/cadet.db`.
+
+### How requests behave
+
+- Each request takes the project lock, reconciles as a local command does, and then acts. If the
+  lock is not free within 10 seconds the answer is `503`.
+- A project that cannot be read completely (an unreadable file, a cloud placeholder, a sudden
+  mass disappearance, a missing folder or database, or a database that a local command created in
+  place of a missing one) answers `503`. Other projects are unaffected. On `503`, or when the server is down, `cadet ls` and `cadet show` print a warning
+  and the cached tasks, and writes fail.
+- Deletion, adoption and renumbering wait out the usual grace period
+  ([reconcile.md](reconcile.md)).
+- An update or delete needs the current revision, and a claim or release also the current key. Workflow, fields, prerequisites, ownership and
+  deletion references are checked again under the lock.
+- A new task needs a key number obtained from `next-key`. Numbers that are never used are
+  skipped.
+- Adding, removing and configuring projects, workflow changes and `doctor repair-state` run
+  only on the machine that stores the project; remotely they are refused.
+
+### Client versions
+
+| Client | Server | Behaviour |
+|---|---|---|
+| Before operations were added | Configured projects | Reads, adds and deletes work; edits, moves and claims are refused with a request to upgrade |
+| Current | Standalone or older | Works as before. A claim on a task with prerequisites warns that the server did not recheck them |
+
 ## Architecture
 
 - **`crates/server`** (`cadet-server`): `axum` 0.8 HTTP server with constant-time bearer auth
   middleware, structured JSON errors, and graceful `SIGINT`/`SIGTERM` shutdown.
 - **`Storage` trait** (`crates/server/src/storage/mod.rs`): async persistence boundary held as
   `Arc<dyn Storage>`. HTTP handlers and auth do not depend on SQLite directly.
-- **`SqliteStorage`** (`crates/server/src/storage/sqlite.rs`): default embedded backend using
+- **`ConfiguredStorage`** (`crates/server/src/storage/configured.rs`): opens the machine's own
+  projects through `crates/registry` and `App`, on Tokio's blocking pool.
+- **`SqliteStorage`** (`crates/server/src/storage/sqlite.rs`): standalone storage using
   WAL-mode SQLite (`PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`,
   `busy_timeout = 5000`), a serialized writer connection, and a bounded read-only connection pool.
 - **`crates/remote-protocol`**: shared wire DTOs and `validate_project_id` used by both
@@ -29,7 +110,11 @@ keeping a local read cache in `index.db` for fast queries and offline `ls`/`show
 - **`crates/backend-remote`**: synchronous HTTP client (`ureq` 3.x + `rustls`/`ring`, no Tokio
   in `cadet` CLI) implementing `cadet_core::Backend`.
 
-Each project on the server carries an immutable ULID `epoch`, a monotonic `change_seq`, a
+For configured projects, `scan` always returns a complete snapshot, the cursor is a hash of that
+snapshot, and `config_version` is a hash of the project's location and config text. Versions are
+compared for equality only and do not increase.
+
+Each project in a standalone database carries an immutable ULID `epoch`, a monotonic `change_seq`, a
 `prune_floor`, a `config_version`, and a `high_water` key counter:
 
 - Cursors encode as `<epoch>:<seq>`.
@@ -49,18 +134,20 @@ Every option can be passed as a CLI flag or environment variable:
 
 | Flag | Environment variable | Default | Purpose |
 |---|---|---|---|
-| `--bind` | `CADET_SERVER_BIND` | `0.0.0.0:$PORT`, else `0.0.0.0:8080` | Socket address to listen on |
-| `--db` | `CADET_SERVER_DB` | `cadet.db` (`/data/cadet.db` in Docker) | Path to the SQLite database file |
+| `--bind` | `CADET_SERVER_BIND` | Port `$PORT`, else `8080`, on the address under [What it serves](#what-it-serves) | Socket address to listen on |
+| `--db` | `CADET_SERVER_DB` | — (`/data/cadet.db` in Docker) | Standalone SQLite database to serve |
+| `--config` | `CADET_SERVER_CONFIG` | `<cadet home>/server.toml` if present | Server config for configured projects |
 | `--token` | `CADET_SERVER_TOKEN` | *(required)* | Static bearer token; server refuses to start if unset, empty, or padded with whitespace |
-| `--tombstone-retention-secs` | `CADET_TOMBSTONE_RETENTION_SECS` | `2592000` (30 days) | Seconds to keep delete tombstones before pruning (`0` retains forever) |
+| `--tombstone-retention-secs` | `CADET_TOMBSTONE_RETENTION_SECS` | `2592000` (30 days) | Seconds a standalone database keeps delete tombstones before pruning (`0` retains forever) |
 | `--max-body-bytes` | `CADET_MAX_BODY_BYTES` | `2097152` (2 MiB) | Maximum request body size in bytes (must be `> 0`) |
 | `--version` | — | — | Prints `cadet-server <version>` and exits |
 | — | `RUST_LOG` | `info` | `tracing_subscriber` log filter |
 
-Bind address precedence: `--bind` / `CADET_SERVER_BIND`, then `0.0.0.0:$PORT` when `PORT` is
-set and non-empty, then `0.0.0.0:8080`.
+`--bind` / `CADET_SERVER_BIND` takes precedence over `PORT`.
 
 ## Running locally
+
+With a standalone database:
 
 ```bash
 CADET_SERVER_TOKEN=dev-secret \
@@ -86,6 +173,8 @@ cadet project add work \
 ```
 
 ## Deploying
+
+These deployments serve a standalone database; the image sets `CADET_SERVER_DB`.
 
 ### Docker
 
@@ -136,6 +225,8 @@ storage mounted at `/data`, exposing port `8080` and probing `/healthz`.
 
 ## WAL-safe backup and restore
 
+This applies to a standalone database. Configured projects are backed up where they are stored.
+
 Because `SqliteStorage` runs in WAL mode, copying `cadet.db` while the server is running can
 produce a corrupt backup if `-wal` and `-shm` are out of sync.
 
@@ -162,6 +253,8 @@ replace `cadet.db` with the backup, and start `cadet-server` again.
 - **Fail-closed auth**: `cadet-server` refuses to start if `CADET_SERVER_TOKEN` is unset or
   empty. All `/v1/*` endpoints require `Authorization: Bearer <token>` (RFC 6750
   case-insensitive scheme) checked with constant-time comparison.
+- **One token, all served projects**: anyone with the token can read and write every project the
+  server serves. Use `projects` to limit them. Responses leave out server paths; the log has them.
 - **No secret logging**: HTTP request spans record only method and path, never `Authorization`
   headers or query strings; CLI and server `Debug` impls redact tokens.
 - **Client credentials**: `config.toml` never stores tokens. Tokens live in environment
@@ -172,7 +265,7 @@ replace `cadet.db` with the backup, and start `cadet-server` again.
 
 | Method & path | Auth | Purpose |
 |---|---|---|
-| `GET /healthz` | No | Checks storage is open read-write and acquirable (`is_readonly` + `BEGIN IMMEDIATE; ROLLBACK`); returns `200` `HealthResponse` or `503` |
+| `GET /healthz` | No | Standalone: checks storage is open read-write and acquirable (`is_readonly` + `BEGIN IMMEDIATE; ROLLBACK`). Configured: checks the registry can be read, not each project. Returns `200` `HealthResponse` or `503` |
 | `GET /v1/projects` | Bearer | Lists projects (`200` `Vec<ProjectSummaryDto>`) |
 | `POST /v1/projects` | Bearer | Creates a project (`201` `ProjectSummaryDto`, `400`, `409`) |
 | `GET /v1/projects/{project_id}/config` | Bearer | Returns `ProjectConfigResponse` with `ETag: "<version>"`; supports `If-None-Match` -> `304` |
@@ -183,6 +276,17 @@ replace `cadet.db` with the backup, and start `cadet-server` again.
 | `PUT /v1/projects/{project_id}/tasks/{uid}` | Bearer | Upserts a task with optional `expected_revision` CAS (`200`, `400`, `404`, `409`) |
 | `DELETE /v1/projects/{project_id}/tasks/{uid}` | Bearer | Deletes a task with optional `?expected_revision=<rev>` (`204`, `400`, `404`, `409`) |
 | `GET /v1/projects/{project_id}/unowned` | Bearer | Lists task UIDs missing optional string `owner` field (`200`, `404`, `422`) |
+
+With configured projects, any project route can answer `503`, `POST /v1/projects` and
+`PUT …/config` answer `409`, and `GET /v1/projects` leaves out a project that is unavailable.
+`ProjectConfigResponse.checks_operations` tells a client that the server checks the `operation`
+sent with a task `PUT`.
+
+A client may send `X-Cadet-Command: <ULID>` with a task `PUT` or `DELETE`, using one value for all
+requests of one command. Configured Markdown projects record it, so one `cadet undo` on the
+server's machine reverts neighbouring writes with the same value together; another write in between
+splits them. Without the header, or with any other value, each request is its own undo step. The
+CLI sends a new value for each command. Library users opt in with `RemoteBackend::for_command`.
 
 Error responses use JSON `{"code": "<snake_case>", "message": "..."}` (`ErrorResponse` in
 `crates/remote-protocol/src/lib.rs`).

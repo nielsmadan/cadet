@@ -1,5 +1,5 @@
 use crate::auth;
-use crate::storage::{ProjectRecord, ScanResult, Storage, StorageError};
+use crate::storage::{ProjectRecord, ScanResult, Storage, StorageError, WriteIntent};
 use axum::body::HttpBody;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{FromRequest, Path, Query, Request, State};
@@ -8,11 +8,12 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
-use cadet_core::{Revision, Task, TaskUid, revision};
+use cadet_core::{Revision, Task, TaskUid, WriteOperation, revision};
 use cadet_remote_protocol::{
-    CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse, HealthResponse,
-    NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest,
-    PutTaskResponse, ScanResponse, TaskDto, UnownedResponse, UpdateProjectConfigRequest,
+    COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
+    HealthResponse, NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto,
+    PutTaskRequest, PutTaskResponse, ScanResponse, TaskDto, UnownedResponse,
+    UpdateProjectConfigRequest,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -86,6 +87,9 @@ impl ApiError {
                 ErrorCode::UnsafeOwnership,
                 msg,
             ),
+            StorageError::Unavailable(msg) => {
+                Self::new(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::Internal, msg)
+            }
             StorageError::Internal(err) => {
                 tracing::error!(error = %err, "internal storage error");
                 Self::new(
@@ -277,6 +281,7 @@ async fn get_project_config(
         Some(ProjectConfigResponse {
             config_toml: record.config_toml,
             version: record.config_version,
+            checks_operations: state.storage.checks_operations(),
         }),
     ))
 }
@@ -297,6 +302,7 @@ async fn update_project_config(
         Some(ProjectConfigResponse {
             config_toml: record.config_toml,
             version: record.config_version,
+            checks_operations: state.storage.checks_operations(),
         }),
     ))
 }
@@ -369,6 +375,7 @@ async fn get_task(
 async fn put_task(
     State(state): State<AppState>,
     Path((project_id, raw_uid)): Path<(String, String)>,
+    headers: HeaderMap,
     JsonBody(body): JsonBody<PutTaskRequest>,
 ) -> Result<Json<PutTaskResponse>, ApiError> {
     let path_uid = parse_uid(&raw_uid)?;
@@ -386,7 +393,15 @@ async fn put_task(
         ));
     }
     let expected = body.expected_revision.map(Revision::from_raw);
-    let (rev, seq) = state.storage.put_task(&project_id, task, expected).await?;
+    let intent = WriteIntent {
+        command: command_of(&headers),
+        operation: body.operation.map(WriteOperation::from),
+        normalize_due_spelling: body.normalize_due_spelling,
+    };
+    let (rev, seq) = state
+        .storage
+        .put_task(&project_id, task, expected, intent)
+        .await?;
     Ok(Json(PutTaskResponse {
         revision: rev.as_str().to_string(),
         seq,
@@ -396,6 +411,7 @@ async fn put_task(
 async fn delete_task(
     State(state): State<AppState>,
     Path((project_id, raw_uid)): Path<(String, String)>,
+    headers: HeaderMap,
     query: Result<Query<DeleteTaskQuery>, QueryRejection>,
 ) -> Result<StatusCode, ApiError> {
     let uid = parse_uid(&raw_uid)?;
@@ -412,7 +428,7 @@ async fn delete_task(
         .map(Revision::from_raw);
     state
         .storage
-        .delete_task(&project_id, uid, expected)
+        .delete_task(&project_id, uid, expected, command_of(&headers))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -434,6 +450,10 @@ fn project_summary(p: ProjectRecord) -> ProjectSummaryDto {
         config_version: p.config_version,
         change_seq: p.change_seq,
     }
+}
+
+fn command_of(headers: &HeaderMap) -> Option<TaskUid> {
+    TaskUid::parse(headers.get(COMMAND_HEADER)?.to_str().ok()?)
 }
 
 fn parse_uid(raw: &str) -> Result<TaskUid, ApiError> {

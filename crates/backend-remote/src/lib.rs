@@ -3,14 +3,16 @@ use cadet_core::{
     Snapshot, Task, TaskKey, TaskUid, revision,
 };
 use cadet_remote_protocol::{
-    CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse, NextKeyRequest,
-    NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest, PutTaskResponse,
-    ScanResponse, TaskDto, UnownedResponse, UpdateProjectConfigRequest, validate_project_id,
+    COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
+    NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest,
+    PutTaskResponse, ScanResponse, TaskDto, UnownedResponse, UpdateProjectConfigRequest,
+    WriteOperationDto, validate_project_id,
 };
+pub use cadet_remote_protocol::{is_non_loopback_http, normalize_base_url};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
-use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use ureq::Agent;
@@ -37,6 +39,8 @@ pub struct RemoteBackend {
     project_id: String,
     token: String,
     config_cache: Arc<RwLock<Option<CachedConfig>>>,
+    checks_operations: Arc<AtomicBool>,
+    command: Option<TaskUid>,
 }
 
 impl fmt::Debug for RemoteBackend {
@@ -86,7 +90,17 @@ impl RemoteBackend {
             project_id,
             token,
             config_cache: Arc::new(RwLock::new(None)),
+            checks_operations: Arc::new(AtomicBool::new(false)),
+            command: None,
         })
+    }
+
+    // For one user command: the server undoes adjacent writes that share this id together.
+    pub fn for_command(self, id: TaskUid) -> Self {
+        Self {
+            command: Some(id),
+            ..self
+        }
     }
 
     pub fn project_exists(&self) -> Result<bool, BackendError> {
@@ -102,6 +116,8 @@ impl RemoteBackend {
         match status {
             200..=299 => {
                 let payload: ProjectConfigResponse = self.read_json(resp)?;
+                self.checks_operations
+                    .store(payload.checks_operations, Ordering::Relaxed);
                 let cfg = self.parse_config(&payload.config_toml)?;
                 self.store_cached_config(payload.version, payload.config_toml, cfg);
                 Ok(true)
@@ -177,6 +193,8 @@ impl RemoteBackend {
         }
 
         let payload: ProjectConfigResponse = self.read_json(resp)?;
+        self.checks_operations
+            .store(payload.checks_operations, Ordering::Relaxed);
         let cfg = self.parse_config(&payload.config_toml)?;
         self.store_cached_config(payload.version, payload.config_toml, cfg);
         Ok(payload.version)
@@ -227,6 +245,8 @@ impl RemoteBackend {
             }
             200..=299 => {
                 let payload: ProjectConfigResponse = self.read_json(resp)?;
+                self.checks_operations
+                    .store(payload.checks_operations, Ordering::Relaxed);
                 let cfg = self.parse_config(&payload.config_toml)?;
                 self.store_cached_config(payload.version, payload.config_toml.clone(), cfg.clone());
                 Ok((payload.config_toml, payload.version, cfg))
@@ -348,6 +368,8 @@ impl RemoteBackend {
             422 if code == Some(ErrorCode::UnsafeOwnership) => {
                 BackendError::UnsafeOwnership(message)
             }
+            400 if code == Some(ErrorCode::BadRequest) => BackendError::Refused(message),
+            409 if code == Some(ErrorCode::Conflict) => BackendError::Refused(message),
             502..=504 => BackendError::Unavailable(message),
             _ => BackendError::Io(message),
         }
@@ -453,17 +475,23 @@ impl Backend for RemoteBackend {
         &self,
         task: Task,
         expected: Option<Revision>,
-        _options: PutOptions,
+        options: PutOptions,
     ) -> Result<Revision, BackendError> {
         let url = self.task_url(&task.uid);
         let body = PutTaskRequest {
             task: TaskDto::from(&task),
             expected_revision: expected.map(|r| r.as_str().to_string()),
+            operation: Some(WriteOperationDto::from(options.operation)),
+            normalize_due_spelling: options.normalize_due_spelling,
         };
-        let mut resp = self
+        let mut req = self
             .agent
             .put(&url)
-            .header("Authorization", self.bearer_header())
+            .header("Authorization", self.bearer_header());
+        if let Some(id) = &self.command {
+            req = req.header(COMMAND_HEADER, id.as_str());
+        }
+        let mut resp = req
             .send_json(&body)
             .map_err(|err| self.map_transport_error(err))?;
 
@@ -483,6 +511,9 @@ impl Backend for RemoteBackend {
             .agent
             .delete(&url)
             .header("Authorization", self.bearer_header());
+        if let Some(id) = &self.command {
+            req = req.header(COMMAND_HEADER, id.as_str());
+        }
         if let Some(rev) = expected {
             req = req.query("expected_revision", rev.as_str());
         }
@@ -618,115 +649,10 @@ impl Backend for RemoteBackend {
     fn has_authoritative_snapshots(&self) -> bool {
         true
     }
-}
 
-pub fn normalize_base_url(raw: &str) -> Result<String, String> {
-    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("remote URL must not contain whitespace or control characters".into());
+    fn rechecks_claims(&self) -> bool {
+        self.checks_operations.load(Ordering::Relaxed)
     }
-    if raw.contains('?') {
-        return Err("remote URL must not contain a query string".into());
-    }
-    if raw.contains('#') {
-        return Err("remote URL must not contain a fragment".into());
-    }
-    if raw.contains('@') {
-        return Err("remote URL must not contain userinfo".into());
-    }
-    if raw.contains('\\') {
-        return Err("remote URL must not contain backslashes".into());
-    }
-
-    let (scheme_raw, rest) = raw
-        .split_once("://")
-        .ok_or_else(|| "remote URL must use http:// or https://".to_string())?;
-    let scheme = scheme_raw.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return Err("remote URL must use http:// or https://".into());
-    }
-
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    if authority.is_empty() {
-        return Err("remote URL must include a host".into());
-    }
-
-    let host_port = if authority.starts_with('[') {
-        let close = authority
-            .find(']')
-            .ok_or_else(|| "remote URL has an unclosed IPv6 host bracket".to_string())?;
-        let host = &authority[..=close];
-        if host.len() == 2 {
-            return Err("remote URL must include a host".into());
-        }
-        let after = &authority[close + 1..];
-        if let Some(port) = after.strip_prefix(':') {
-            validate_port(port)?;
-            format!("{}:{port}", host.to_ascii_lowercase())
-        } else if after.is_empty() {
-            host.to_ascii_lowercase()
-        } else {
-            return Err("remote URL has an invalid authority".into());
-        }
-    } else {
-        if authority.contains('[') || authority.contains(']') {
-            return Err("remote URL has invalid brackets in host".into());
-        }
-        match authority.split_once(':') {
-            Some((host, port)) => {
-                if host.is_empty() {
-                    return Err("remote URL must include a host".into());
-                }
-                if port.contains(':') {
-                    return Err("remote URL IPv6 hosts must be wrapped in brackets".into());
-                }
-                validate_port(port)?;
-                format!("{}:{port}", host.to_ascii_lowercase())
-            }
-            None => authority.to_ascii_lowercase(),
-        }
-    };
-
-    let trimmed_path = path.trim_end_matches('/');
-    Ok(format!("{scheme}://{host_port}{trimmed_path}"))
-}
-
-pub fn is_non_loopback_http(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, right)| right);
-    let host = if let Some(inner) = host_port.strip_prefix('[') {
-        inner.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    if host.is_empty() {
-        return false;
-    }
-    if host == "localhost" || host == "localhost." || host.ends_with(".localhost") {
-        return false;
-    }
-    !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-}
-
-fn validate_port(port: &str) -> Result<(), String> {
-    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("invalid port `{port}` in remote URL"));
-    }
-    let parsed: u16 = port
-        .parse()
-        .map_err(|_| format!("invalid port `{port}` in remote URL"))?;
-    if parsed == 0 {
-        return Err("port in remote URL must be greater than 0".into());
-    }
-    Ok(())
 }
 
 fn read_error_body(resp: &mut Response<Body>) -> Vec<u8> {
@@ -749,62 +675,6 @@ fn is_rustls_io_error(err: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn normalize_base_url_lowercases_and_trims() {
-        assert_eq!(
-            normalize_base_url("HTTPS://Example.COM:8443/api///").unwrap(),
-            "https://example.com:8443/api"
-        );
-        assert_eq!(
-            normalize_base_url("http://127.0.0.1:8080/").unwrap(),
-            "http://127.0.0.1:8080"
-        );
-        assert_eq!(
-            normalize_base_url("http://[2001:DB8::1]:9000/").unwrap(),
-            "http://[2001:db8::1]:9000"
-        );
-        assert_eq!(normalize_base_url("http://[::1]/").unwrap(), "http://[::1]");
-
-        for bad in [
-            "",
-            "example.com",
-            "ftp://example.com",
-            "https://",
-            "https:///path",
-            "https://user:pass@example.com",
-            "https://example.com?foo=bar",
-            "https://example.com#frag",
-            " https://example.com",
-            "https://example.com/a b",
-            "https://example.com:abc",
-            "https://example.com:0",
-            "https://example.com:99999",
-            "https://example.com:",
-            "https://[::1",
-            "https://example.com\\foo",
-            "http://evil.com\\@localhost",
-        ] {
-            assert!(
-                normalize_base_url(bad).is_err(),
-                "expected error for {bad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn non_loopback_http_detection() {
-        assert!(is_non_loopback_http("http://example.com"));
-        assert!(is_non_loopback_http("http://192.168.1.5:8080"));
-        assert!(is_non_loopback_http("http://evil.com\\@localhost"));
-        assert!(!is_non_loopback_http("https://example.com"));
-        assert!(!is_non_loopback_http("http://127.0.0.1:8080"));
-        assert!(!is_non_loopback_http("http://127.0.0.2:8080"));
-        assert!(!is_non_loopback_http("http://localhost:8080"));
-        assert!(!is_non_loopback_http("http://sub.localhost:8080"));
-        assert!(!is_non_loopback_http("http://[::1]:8080"));
-        assert!(!is_non_loopback_http("http://[0:0:0:0:0:0:0:1]:8080"));
-    }
 
     #[test]
     fn new_rejects_empty_and_whitespace_tokens() {

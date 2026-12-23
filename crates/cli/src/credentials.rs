@@ -1,4 +1,5 @@
 use cadet_backend_remote::{is_non_loopback_http, normalize_base_url};
+pub use cadet_registry::validate_token_env;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -29,17 +30,6 @@ pub fn validate_token(raw: &str) -> Result<String, String> {
         return Err(
             "remote token must be non-empty and contain no whitespace or control characters".into(),
         );
-    }
-    Ok(raw.to_string())
-}
-
-pub fn validate_token_env(raw: &str) -> Result<String, String> {
-    if raw.is_empty()
-        || raw
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '=')
-    {
-        return Err(format!("invalid token environment variable name `{raw}`"));
     }
     Ok(raw.to_string())
 }

@@ -23,6 +23,8 @@ These items are current limitations, not implemented behavior.
 - `get`, `put` and `location_of` each find a task by walking and parsing the whole folder (`path_for` in `crates/backend-markdown/src/backend.rs`), so one write walks it several more times on top of the reconcile scan and the cache refresh.
 - Cloud-placeholder detection is macOS-only (`is_placeholder` in `crates/backend-markdown/src/probe.rs`). Elsewhere a placeholder is probed and read like any other file and never marks the snapshot incomplete.
 - A task file whose `uid` stops parsing is an adoption candidate in a complete snapshot, so after the grace period its old uid is deleted from the index and adoption stamps a new uid and key with no `renumbered_from` pointing back.
+- `cadet undo` starts afresh after an upgrade from a version that did not record a repository's folder, and after a project folder is renamed, replaced or restored from a backup. The earlier history stays under `<cadet home>/repos/`, but only `git` can read it back.
+- Adopting a note and renumbering a key are not recorded as operations, so `cadet undo` straight after one reverts the command before it. The rewritten file is recorded the next time a command changes it.
 - The Git safety repository does not yet perform the planned 90-day history squash.
 - Quarantine and `doctor` cover only part of the planned malformed/conflict states.
 
@@ -35,7 +37,10 @@ These items are current limitations, not implemented behavior.
 
 - The backends round-trip a padded title, an empty tag and a blank `due` differently: Markdown trims every frontmatter scalar, drops an empty list item and reads a blank `due` as none, while `local-db` and `remote` keep all three. The CLI's own trimming hides this, and the conformance suite asserts neither way (`assert_round_trip` in `crates/core/src/conformance.rs`).
 - `Backend::save_project` is implemented on `remote`, but still returns `Unsupported` on `markdown` and `local-db` (the CLI rewrites local `project.toml` files directly through `render_project_toml` in `crates/cli/src/project.rs`).
-- On `remote`, `claim` and dependency-aware writes verify prerequisite state against a snapshot before issuing a conditional `put` on the target task. A narrow cross-task TOCTOU window remains if another client reopens a prerequisite between the snapshot check and the `put`, because the server's revision check guards only the target task.
+- On `remote` with a standalone server, `claim` and dependency-aware writes verify prerequisite state against a snapshot before issuing a conditional `put` on the target task. A narrow cross-task TOCTOU window remains if another client reopens a prerequisite between the snapshot check and the `put`, because the server's revision check guards only the target task.
+- With configured projects, each remote command makes several requests and a Markdown project is scanned for each, so large folders are slower remotely. With 1,000 notes on one machine, a debug build took about 0.75 s for a remote write and 0.3 s for a local one.
+- A create whose number was reserved before the project moved to another store is refused; run `cadet add` again.
+- `cadet ls` and `cadet show` say "remote server unreachable" for any `503`, including when the server answered that one project cannot be read completely. The reason follows in the same warning.
 - `RemoteBackend` validates TLS certificates against `ureq`'s bundled WebPKI root certificates (`RootCerts::WebPki`) rather than the operating system's trust store, so private or custom OS-installed CA certificates are not trusted by default.
 
 ## Structural cleanup

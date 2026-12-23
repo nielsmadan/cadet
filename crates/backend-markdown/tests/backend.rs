@@ -461,6 +461,7 @@ fn write_an_explicit_due_replaces_a_block_list_due() {
         None,
         PutOptions {
             normalize_due_spelling: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -575,6 +576,7 @@ fn write_explicit_canonical_due_replaces_equivalent_raw_spelling() {
         None,
         PutOptions {
             normalize_due_spelling: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -598,6 +600,7 @@ fn write_changed_due_as_new_canonical_value() {
         None,
         PutOptions {
             normalize_due_spelling: true,
+            ..Default::default()
         },
     )
     .unwrap();

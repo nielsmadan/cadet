@@ -1,7 +1,8 @@
+pub mod configured;
 pub mod sqlite;
 mod sqlite_schema;
 
-use cadet_core::{Revision, Task, TaskUid};
+use cadet_core::{Revision, Task, TaskUid, WriteOperation};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -28,6 +29,13 @@ pub enum ScanResult {
     },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WriteIntent {
+    pub command: Option<TaskUid>,
+    pub operation: Option<WriteOperation>,
+    pub normalize_due_spelling: bool,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("bad request: {0}")]
@@ -44,11 +52,16 @@ pub enum StorageError {
     RevisionMismatch,
     #[error("unsafe ownership: {0}")]
     UnsafeOwnership(String),
+    #[error("unavailable: {0}")]
+    Unavailable(String),
     #[error("internal storage error: {0}")]
     Internal(String),
 }
 
 pub trait Storage: Send + Sync + 'static {
+    fn checks_operations(&self) -> bool {
+        false
+    }
     fn health_check(&self) -> BoxFuture<'_, Result<(), StorageError>>;
     fn list_projects(&self) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StorageError>>;
     fn create_project(
@@ -81,12 +94,14 @@ pub trait Storage: Send + Sync + 'static {
         project_id: &str,
         task: Task,
         expected: Option<Revision>,
+        intent: WriteIntent,
     ) -> BoxFuture<'_, Result<(Revision, i64), StorageError>>;
     fn delete_task(
         &self,
         project_id: &str,
         uid: TaskUid,
         expected: Option<Revision>,
+        command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<i64, StorageError>>;
     fn scan(
         &self,

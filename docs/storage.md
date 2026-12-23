@@ -119,7 +119,7 @@ The body is everything after the closing fence, kept verbatim.
 
 - A later write that does not itself set `due` keeps the author's original value text,
   including quotes, while that text still names the task's date (`PutOptions` in
-  `crates/core/src/backend.rs:54`).
+  `crates/core/src/backend.rs:71`).
 - A write that explicitly sets `due` writes the canonical form, even when the calendar date it
   names is the one already in the file.
 - A `due` scalar that does not parse is read through unchanged and written back as that same
@@ -166,16 +166,62 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   gives up after ten seconds. Retry once the other command finishes. Concurrent adds each return the key
   of their own task. Interactive add prompts finish before locking, and `cadet edit` releases
   the lock while the editor runs.
+- `cadet project add` and `cadet project rm` take the same lock. After getting it, every command
+  checks that the project still points at the same place, and stops without writing if another
+  command moved or removed it. An edit already saved by the editor stays in its file.
+- Changes to `config.toml` are made one at a time, on a freshly read copy.
 - Each project gets a repository at `<cadet home>/repos/<project id>.git`: an external Git
   directory whose work tree is the project folder, so the folder itself never contains `.git`.
+- The repository's `cadet-source` file names the folder it belongs to: its path with links
+  resolved, its inode number and its creation time. Cadet uses the repository only for that
+  folder, so a new folder at the same path, or one restored from a backup, starts its own history
+  and the earlier one is kept. On a filesystem that reports no creation time, or reports it as
+  1 January 1970 as macOS does when it is missing, changes are saved but not recorded, with a
+  warning, and undo is refused. Any existing repository is left as it is.
+- A command resolves the project path once, when it reads the registry. The configuration, the task
+  files, the index, the work tree and the history all come from that one folder, even if a link in
+  the path moves while the command runs. The next command follows the link to its new folder.
+- Undo opens the folder, checks that it is the right one, and makes every change through that open
+  folder, including putting files back after a failure. If the folder is moved or replaced
+  meanwhile, the changes stay in the original one. Cadet then warns and clears the project's cached
+  tasks, so that the next command reads them again.
+- Once undo has restored the files and moved the history, it succeeds and prints `reverted`. If the
+  task list cannot be refreshed after that, it only warns, because running `cadet undo` again would
+  undo the command before it too. An undo that fails prints an error and exits with a failure.
+- Undo needs macOS, Linux or another Unix system. Elsewhere it is refused.
+- Cadet checks that the path still leads to that folder before each commit and undo, again just
+  before it adds the commit to the history, and again before undo changes the first file. It
+  refuses if the path now leads elsewhere. A project pointed at another folder gets its own
+  repository under `<cadet home>/repos/by-source/`, and returning to the first folder picks up its
+  history again.
+- A repository with commits but no `cadet-source` was made by an earlier version. Cadet cannot
+  tell which folder its commits came from, so it leaves the repository as it is and starts a new
+  one. This happens once per project: `cadet undo` cannot go back past that upgrade, and says
+  where the earlier history is kept.
 - The repository's `info/exclude` is seeded with `.obsidian/`, `.trash/`, `.DS_Store`, `*.swp`
-  and `*~` when it is created.
-- After every write Cadet commits exactly the files it wrote (author `cadet`), never
+  and `*~` when it is created. Its `info/attributes` turns off line-ending and other conversions.
+- After a command writes, Cadet commits exactly the files it wrote (author `cadet`), never
   `add --all`, so the user's other notes never enter the history. `cadet edit` commits the file
   after the editor exits.
-- `cadet undo` first commits any uncommitted edits to tracked files, then
-  `git reset --hard` to the commit before the last one. The snapshot stays reachable in the
-  reflog.
+- Before a command changes or deletes a task, Cadet commits the file as it is, as `snapshot before
+  write`, unless the repository already holds that content. So the first change to a note Cadet
+  has never recorded can be undone. If that snapshot fails, the write is left out of the history,
+  with a warning.
+- Each commit is staged separately from the repository's own index, so a commit that fails leaves
+  nothing behind for the next one, and anything staged there by hand stays as it was, even for a
+  file Cadet changes. Snapshots and command IDs are marked in commit headers, never in the
+  message, which can hold task titles.
+- `cadet undo` restores the files changed by the last commit that is not a snapshot, byte for byte,
+  and moves the history back to just before it. Other files stay as they are. Uncommitted edits
+  to the files it restores are committed first and stay reachable in the reflog.
+- A command sent to `cadet-server` writes one commit per task. Undo reverts neighbouring commits of
+  one command together. A write by anyone else in between splits the command into separate undo
+  steps.
+- Before changing anything, undo checks every file it will touch and the folders above them. It
+  refuses if a file Cadet does not track, a folder or a link is in the way, or if a folder cannot
+  be written to. It also reads back everything it will write. If a write still fails, it puts the
+  files back; if that fails too, it says so and names the commit that holds their contents.
+- The first commit of a history cannot be undone. A command that made it is refused as a whole.
 - A failed commit (no `git`, a broken repository) is a warning; the task write still stands.
 - The safety net is a recovery aid, not the canonical task store, and never justifies rewriting
   unrelated files.
@@ -190,8 +236,27 @@ The project's registry `path` is the `.db` file; its config is the sibling `.tom
 (`scratch.db` pairs with `scratch.toml`). `cadet project add --backend local-db` defaults the
 path to `<cadet home>/projects/<id>.db`.
 
+- A command chooses the database and its `.toml` together, when it reads the registry: it resolves
+  the directory in the configured path once and takes both from there. A link in the path that moves
+  while the command runs changes neither. If the `.db` name is itself a link, the database is the
+  file it leads to, and the `.toml` is still the one next to the link. The directory is opened
+  first, and links are followed one step at a time from there, so both come from the same directory.
+- On a filesystem that ignores case, `Work.db` and `work.db` are one database. Where case matters
+  they are two, and the configured spelling decides.
+- A command that waited for the project lock stops if either of them is now somewhere else. If the
+  database file has become a link by the time it is opened, it is refused and nothing is written.
+- The command also remembers which directories these are. The `.toml` is read through the open
+  directory, and both directories are checked when the database is opened and again before each
+  change is saved. If another directory has taken the path of either one, the command stops and
+  saves nothing. Editing or replacing the `.toml` inside its directory is fine: the next command
+  uses the new settings. This check needs a Unix system.
+- A different database file put at the same path in the same directory is not noticed.
 - Tables (`crates/backend-local-db/src/schema.rs`): `tasks`, `task_tags`, `task_fields`, `task_dependencies`,
-  `deleted` (tombstones) and `meta` (`change_seq`, `prune_floor`).
+  `deleted` (tombstones) and `meta` (`change_seq`, `prune_floor`, `store_id`, `stand_in`).
+- `store_id` identifies the database, so a different one at the same path is noticed even when it
+  is empty. A database created only because its path was opened is marked `stand_in` and gets no
+  id until it holds a task: the real file may be briefly missing. `cadet-server` answers `503`
+  while a stand-in replaces a database whose tasks are still cached.
 - `task_dependencies` stores ordered UID links alongside tasks. Existing databases gain an
   empty relation table when opened, and existing records have no prerequisites. The task
   revision includes nonempty prerequisite lists.
@@ -218,8 +283,8 @@ path to `<cadet home>/projects/<id>.db`.
 `crates/backend-remote` talking to `cadet-server` (`crates/server`). See [server.md](server.md)
 for server configuration, deployment, HTTP API, and backup/restore.
 
-- Canonical task data and `project.toml` live on `cadet-server` (defaulting to WAL-mode SQLite
-  behind an async `Storage` trait).
+- Canonical task data and `project.toml` live on the server's machine: in the projects configured
+  there, or in a standalone WAL-mode SQLite database ([server.md](server.md#what-it-serves)).
 - `RemoteBackend` uses synchronous `ureq` 3.x with `rustls` (`ring` crypto provider, bundled
   WebPKI roots) and `max_redirects(0)`, keeping the `cadet` CLI free of an async runtime.
 - `has_authoritative_snapshots` returns `true`, so a complete server snapshot replaces the
@@ -229,11 +294,12 @@ for server configuration, deployment, HTTP API, and backup/restore.
 - `load_project` caches the last `(version, toml, ProjectConfig)` and sends `If-None-Match`
   so unchanged configs return `304 Not Modified`; `save_project` and `save_project_toml` write
   through `PUT /v1/projects/{id}/config` with compare-and-swap.
-- Multi-client delete tombstones are retained for `CADET_TOMBSTONE_RETENTION_SECS` (default 30
-  days) rather than pruned on `scan`. Cursors are `<epoch>:<seq>`; a stale cursor or changed
+- In a standalone database, delete tombstones are retained for `CADET_TOMBSTONE_RETENTION_SECS`
+  (default 30 days) rather than pruned on `scan`. Cursors are `<epoch>:<seq>`; a stale cursor or changed
   epoch triggers a complete snapshot resync.
-- `put` ignores `PutOptions`, undeclared custom fields survive writes on the server, and
-  `adopt`, `edit`, and `undo` report that the backend does not support them.
+- `put` sends its operation and whether to rewrite the `due` spelling; a standalone server ignores
+  both. Undeclared custom fields survive writes on the server, and `adopt`, `edit` and `undo`
+  report that the backend does not support them.
 
 ## Index
 
@@ -250,6 +316,15 @@ fully recovered for local backends ([reconcile.md](reconcile.md#gotchas)).
 | `tasks`, `task_tags`, `task_fields`, `task_dependencies` | Full task cache (`body`, `created`, `updated`, `renumbered_from`, `possible_duplicate_of`, tags, fields, dependencies) read by `ls` and offline `show`; unique per project and key |
 | `project_configs` | Last reconciled `project.toml` per project, used for offline remote `ls`/`show` |
 | `cursors` | Last delta cursor per project |
+| `sources` | Location and database id the project's rows came from |
+| `key_reservations` | Key numbers `cadet-server` handed out that no task uses yet |
+| `snapshots` | Hash and sequence number of the last snapshot `cadet-server` sent |
+
+When a project's registry entry points at another backend, path or URL, or a local-db file is
+replaced by a different database, the next command clears the project's rows, including cursors,
+pending changes and key reservations, and reads the new store afresh. The high-water mark stays.
+An edit to the same store, or a store that is briefly unavailable, goes through the normal grace
+periods, and an index from before `sources` existed is kept.
 
 `SqliteIndex::clear` (behind `App::clear_index`) wipes every table for a project except
 `high_water`; `SqliteIndex::purge_project` removes every table including `high_water` and

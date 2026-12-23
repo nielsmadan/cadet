@@ -1,0 +1,261 @@
+use cadet_server::config::{Selection, Source, resolve_bind, select_source};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+const PROJECT: &str = "[project]\nid = \"notes\"\nname = \"Notes\"\nprefix = \"NOT\"\n\n\
+                       [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n";
+
+struct Machine {
+    dir: tempfile::TempDir,
+}
+
+impl Machine {
+    fn new() -> Self {
+        let machine = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        for dir in ["home", "cwd", "notes"] {
+            std::fs::create_dir(machine.path(dir)).unwrap();
+        }
+        std::fs::write(machine.path("notes/project.toml"), PROJECT).unwrap();
+        machine
+    }
+
+    fn with_project() -> Self {
+        let machine = Self::new();
+        machine.register("home");
+        machine
+    }
+
+    fn register(&self, home: &str) {
+        std::fs::write(
+            self.path(home).join("config.toml"),
+            format!(
+                "[projects.notes]\nbackend = \"markdown\"\npath = \"{}\"\n",
+                self.path("notes").display()
+            ),
+        )
+        .unwrap();
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cadet-server"));
+        command
+            .env_clear()
+            .env("CADET_HOME", self.path("home"))
+            .env("CADET_SERVER_TOKEN", "startup-test-token")
+            .env("NO_COLOR", "1")
+            .env("PORT", "0")
+            .current_dir(self.path("cwd"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn started(&self, args: &[&str], env: &[(&str, &Path)]) -> String {
+        let mut child = self
+            .command()
+            .args(args)
+            .envs(env.iter().copied())
+            .spawn()
+            .unwrap();
+        let log = log_until_listening(&mut child);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        log
+    }
+
+    fn rejected(&self, args: &[&str]) -> String {
+        let out = self.command().args(args).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    }
+}
+
+fn log_until_listening(child: &mut Child) -> String {
+    let mut log = String::new();
+    let mut lines = BufReader::new(child.stdout.take().unwrap());
+    while lines.read_line(&mut log).unwrap() > 0 {
+        if log.contains("listening") {
+            return log;
+        }
+    }
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut log)
+        .unwrap();
+    panic!("the server stopped before listening: {log}");
+}
+
+#[test]
+fn a_fresh_installation_serves_configured_projects_on_loopback() {
+    let machine = Machine::with_project();
+    let log = machine.started(&[], &[]);
+    assert!(log.contains("serving configured projects"), "{log}");
+    assert!(log.contains("projects=\"notes\""), "{log}");
+    assert!(log.contains("bind=127.0.0.1:"), "{log}");
+    assert!(!machine.path("cwd/cadet.db").exists());
+}
+
+#[test]
+fn an_implicit_database_from_an_earlier_version_keeps_being_served() {
+    let machine = Machine::with_project();
+    machine.started(&["--db", "cadet.db"], &[]);
+
+    let log = machine.started(&[], &[]);
+    assert!(log.contains("serving the standalone database"), "{log}");
+    assert!(log.contains("--config"), "{log}");
+    assert!(log.contains("bind=0.0.0.0:"), "{log}");
+
+    let config = machine.path("server.toml");
+    std::fs::write(&config, "cadet_config = \"home/config.toml\"\n").unwrap();
+    let log = machine.started(&["--config", config.to_str().unwrap()], &[]);
+    assert!(log.contains("serving configured projects"), "{log}");
+    let log = machine.started(&[], &[("CADET_SERVER_CONFIG", &config)]);
+    assert!(log.contains("serving configured projects"), "{log}");
+}
+
+#[test]
+fn a_named_database_is_served_standalone_whatever_is_configured() {
+    let machine = Machine::with_project();
+    let db = machine.path("named.db");
+    for log in [
+        machine.started(&["--db", db.to_str().unwrap()], &[]),
+        machine.started(&[], &[("CADET_SERVER_DB", &db)]),
+    ] {
+        assert!(log.contains("serving a standalone database"), "{log}");
+        assert!(log.contains("bind=0.0.0.0:"), "{log}");
+    }
+    assert!(db.exists());
+}
+
+#[test]
+fn a_selection_that_cannot_be_honoured_stops_the_server() {
+    let machine = Machine::with_project();
+    let config = machine.path("server.toml");
+    let config = config.to_str().unwrap();
+    for (contents, message) in [
+        ("project = [\"notes\"]", "unknown key `project`"),
+        ("projects = []", "non-empty list"),
+        ("projects = \"notes\"", "non-empty list"),
+        ("projects = [\"notes\", 3]", "non-empty list"),
+        ("projects = [\"nots\"]", "no such project"),
+        ("cadet_config = 3", "must be a string"),
+        ("cadet_config = \"notes/project.toml\"", "config.toml"),
+        ("cadet_config = \"elsewhere/config.toml\"", "could not read"),
+        ("projects = [", "server.toml"),
+    ] {
+        std::fs::write(config, contents).unwrap();
+        let error = machine.rejected(&["--config", config]);
+        assert!(error.contains(message), "{contents}: {error}");
+    }
+    assert!(
+        machine
+            .rejected(&["--config", "absent.toml"])
+            .contains("absent.toml")
+    );
+    let both = machine.rejected(&["--config", config, "--db", "x.db"]);
+    assert!(both.contains("set only one"), "{both}");
+}
+
+#[test]
+fn a_machine_without_projects_is_told_how_to_start() {
+    let machine = Machine::new();
+    let error = machine.rejected(&[]);
+    assert!(error.contains("cadet project add"), "{error}");
+    assert!(error.contains("--db"), "{error}");
+    std::fs::write(machine.path("home/config.toml"), "").unwrap();
+    let error = machine.rejected(&[]);
+    assert!(error.contains("no local project to serve"), "{error}");
+}
+
+#[test]
+fn the_default_server_config_is_read_from_the_cadet_home() {
+    let machine = Machine::with_project();
+    std::fs::write(machine.path("home/server.toml"), "projects = [\"absent\"]").unwrap();
+    assert!(machine.rejected(&[]).contains("cannot serve `absent`"));
+    std::fs::write(machine.path("home/server.toml"), "projects = [\"notes\"]").unwrap();
+    assert!(machine.started(&[], &[]).contains("projects=\"notes\""));
+}
+
+#[test]
+fn a_server_config_can_select_another_cadet_home() {
+    let machine = Machine::new();
+    std::fs::create_dir(machine.path("other")).unwrap();
+    machine.register("other");
+    let config = machine.path("server.toml");
+    for target in ["other/config.toml", "other"] {
+        std::fs::write(&config, format!("cadet_config = \"{target}\"")).unwrap();
+        let selection = Selection::load(Some(&config), machine.path("home")).unwrap();
+        assert_eq!(selection.home, machine.path("other"));
+        assert_eq!(selection.projects, None);
+    }
+    let log = machine.started(&["--config", config.to_str().unwrap()], &[]);
+    assert!(log.contains("projects=\"notes\""), "{log}");
+}
+
+#[test]
+fn an_explicit_choice_outranks_the_legacy_database() {
+    let db = || Some(PathBuf::from("named.db"));
+    let config = || Some(PathBuf::from("server.toml"));
+    let configured = |server_config| Source::Configured { server_config };
+    for legacy in [true, false] {
+        assert_eq!(
+            select_source(db(), None, || Ok(legacy)).unwrap(),
+            Source::Standalone {
+                db: "named.db".into()
+            }
+        );
+        assert_eq!(
+            select_source(None, config(), || Ok(legacy)).unwrap(),
+            configured(config())
+        );
+        assert!(select_source(db(), config(), || Ok(legacy)).is_err());
+    }
+    assert_eq!(
+        select_source(None, None, || Ok(true)).unwrap(),
+        Source::LegacyStandalone {
+            db: "cadet.db".into()
+        }
+    );
+    assert_eq!(
+        select_source(None, None, || Ok(false)).unwrap(),
+        configured(None)
+    );
+}
+
+#[test]
+fn a_port_alone_does_not_widen_the_default_address() {
+    let bind = |arg, port| resolve_bind(arg, port, "127.0.0.1").unwrap().to_string();
+    assert_eq!(bind(None, None), "127.0.0.1:8080");
+    assert_eq!(bind(None, Some("9000")), "127.0.0.1:9000");
+    assert_eq!(bind(Some("0.0.0.0:7000"), Some("9000")), "0.0.0.0:7000");
+}
+
+#[cfg(unix)]
+#[test]
+fn only_an_implicit_choice_looks_for_the_legacy_database() {
+    let machine = Machine::with_project();
+    std::os::unix::fs::symlink("cadet.db", machine.path("cwd/cadet.db")).unwrap();
+    for flag in ["--help", "--version"] {
+        let out = machine.command().arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag}: {out:?}");
+    }
+    let db = machine.path("named.db");
+    machine.started(&["--db", db.to_str().unwrap()], &[]);
+    let config = machine.path("server.toml");
+    std::fs::write(&config, "projects = [\"notes\"]\ncadet_config = \"home\"\n").unwrap();
+    machine.started(&["--config", config.to_str().unwrap()], &[]);
+    assert!(
+        machine
+            .rejected(&[])
+            .contains("could not check for cadet.db")
+    );
+}

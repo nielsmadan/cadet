@@ -36,14 +36,16 @@ the same thing as the disposable index.
 | `backend-remote` | Synchronous HTTP client (`ureq` + `rustls`/`ring`) talking to `cadet-server` | `core`, `remote-protocol`, `ureq`, `rustls` |
 | `store-sqlite` | The disposable read index shared by every project (`SqliteIndex`) | `core`, `rusqlite` |
 | `app` | `App`: reconciliation, the write path, deletion guards, offline cache reads, the git safety net | `core`, `store-sqlite`, `backend-markdown` |
-| `cli` | The `cadet` binary: registry, `credentials.toml`, project selection, argument parsing, output | all client crates |
-| `server` | The `cadet-server` HTTP server (`axum`, `tokio`), bearer auth middleware, async `Storage` trait and WAL SQLite implementation | `core`, `remote-protocol`, `rusqlite`, `axum`, `tokio` |
+| `registry` | `config.toml`, the project lock, and opening a local project as an `App`; shared by the CLI and the server | `app`, `backend-markdown`, `backend-local-db`, `store-sqlite` |
+| `cli` | The `cadet` binary: `credentials.toml`, project selection, argument parsing, output | all client crates |
+| `server` | The `cadet-server` HTTP server (`axum`, `tokio`), bearer auth middleware, async `Storage` trait, standalone WAL SQLite storage, and storage over the machine's configured projects | `core`, `remote-protocol`, `registry`, `app`, `rusqlite`, `axum`, `tokio` |
 
 `app` sees backends only through `Box<dyn Backend>`. The index has no trait: `app` holds the
 concrete `SqliteIndex`, and `core` defines only the `IndexView` and `IndexEntry` it reads
-(`crates/core/src/identity.rs`). The CLI decides which backend a project
-gets and builds the `App` in `open_app` (`crates/cli/src/main.rs:226`), and otherwise stays a
-thin caller of `App`.
+(`crates/core/src/identity.rs`). `Registry::open_local_app`
+(`crates/registry/src/open.rs`) picks a local project's backend and builds its `App` for both the
+CLI and the server; the CLI adds the remote backend, and otherwise stays a thin caller of `App`.
+The server applies client writes through `App::apply_client_write` (`crates/app/src/serve.rs`).
 
 ## Boundaries
 
@@ -53,12 +55,12 @@ thin caller of `App`.
   `core` dependencies and a scan of its source for `std` I/O.
 - **All task-file I/O goes through the backend.** `app` never touches a project folder.
   `Backend::adopt` and `Backend::location_of` exist so reconciliation and the git safety net
-  can name files without opening them (`crates/core/src/backend.rs:94`).
+  can name files without opening them (`crates/core/src/backend.rs:120`).
 - **The `Backend` trait takes every parameter by value**, so a future Swift implementation
   through UniFFI stays possible: UniFFI consumers cannot implement foreign trait methods that
   borrow Rust values.
 - **`app` never prints.** Non-fatal problems queue in `App::warn`; the CLI drains them with
-  `drain_warnings` after each command (`print_warnings`, `crates/cli/src/main.rs:330`). It
+  `drain_warnings` after each command (`print_warnings`, `crates/cli/src/main.rs:461`). It
   prints each warning once per project per invocation, and escapes control and bidirectional
   override characters in it, as it does in the titles, states, fields and bodies of its
   plain-text output, so a hand-written value cannot rewrite the terminal.

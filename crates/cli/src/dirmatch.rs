@@ -1,4 +1,4 @@
-use crate::config::{Project, Registry};
+use cadet_registry::{Project, Registry};
 use std::path::{Component, Path, PathBuf};
 
 /// Why a project was selected. The CLI prints a note only for `Dir`, so
@@ -147,7 +147,7 @@ pub fn resolve(
 ) -> Result<Selection, String> {
     let requested = match project_flag {
         Some(id) => Some((id.to_string(), "", Source::Flag)),
-        None => crate::config::env_project().map(|id| (id, " (from CADET_PROJECT)", Source::Env)),
+        None => cadet_registry::env_project().map(|id| (id, " (from CADET_PROJECT)", Source::Env)),
     };
     if let Some((id, note, source)) = requested {
         let project = reg.find(&id).cloned().ok_or_else(|| {

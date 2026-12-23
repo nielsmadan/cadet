@@ -23,6 +23,8 @@ pub struct ReconcileReport {
     /// "a large number of tasks disappeared" and "one file could not be read"
     /// call for completely different responses.
     pub scan_rejected: Option<RejectReason>,
+    // Set even when the scan was accepted.
+    pub incomplete_scan: bool,
 }
 
 pub const GRACE_MS: i64 = 60_000;
@@ -125,6 +127,10 @@ pub enum AppError {
     ClaimConflict,
     #[error("{0}")]
     Dependency(String),
+    #[error("{0}")]
+    Refused(String),
+    #[error("the project cannot be read completely: {0}")]
+    Incomplete(&'static str),
 }
 
 impl AppError {
@@ -146,6 +152,7 @@ pub struct App {
     /// caller (the CLI) drains this and decides how to show it.
     pub(crate) warnings: std::sync::Mutex<Vec<String>>,
     pub(crate) cache_complete: std::sync::atomic::AtomicBool,
+    pub(crate) snapshot_error: std::sync::Mutex<Option<String>>,
 }
 
 impl App {
@@ -162,6 +169,7 @@ impl App {
             project,
             warnings: std::sync::Mutex::new(Vec::new()),
             cache_complete: std::sync::atomic::AtomicBool::new(false),
+            snapshot_error: std::sync::Mutex::new(None),
         }
     }
 
@@ -182,6 +190,19 @@ impl App {
             .cached_project_config(&self.project)?
             .ok_or_else(|| AppError::NoCachedProject(self.project.clone()))?;
         Ok(ProjectConfig::parse(&toml)?)
+    }
+
+    // Values are coerced to their declared type on read, so a declaration change outdates them.
+    fn cached_values_are_outdated(&self) -> Result<bool, AppError> {
+        if self.backend.has_authoritative_snapshots() || self.index.cursor(&self.project)?.is_none()
+        {
+            return Ok(false);
+        }
+        let current = self.backend.load_project()?.render_toml();
+        Ok(self
+            .index
+            .cached_project_config(&self.project)?
+            .is_some_and(|cached| cached != current))
     }
 
     pub(crate) fn mint_next(&self, prefix: &str, from: u32) -> Result<u32, AppError> {
@@ -300,7 +321,23 @@ impl App {
     /// this pass — mid grace period for a reason unrelated to the undo —
     /// is left exactly as it was; see `ScanClock::immediate_deletion`.
     pub fn reconcile_after_undo(&self, now_ms: i64) -> Result<ReconcileReport, AppError> {
-        self.reconcile_with(now_ms, false, true)
+        let replaced = || self.git.as_ref().is_some_and(crate::GitNet::is_replaced);
+        let report = if replaced() {
+            Ok(ReconcileReport::default())
+        } else {
+            self.reconcile_with(now_ms, false, true)
+        };
+        if !replaced() {
+            return report;
+        }
+        // What was cached may describe either folder; the next command reads it all again.
+        self.clear_index()?;
+        self.warn(
+            "the project folder was moved or replaced while undo ran, so its cached tasks were \
+             cleared"
+                .into(),
+        );
+        Ok(ReconcileReport::default())
     }
 
     pub(crate) fn reconcile_with(
@@ -322,6 +359,8 @@ impl App {
         // `Snapshot`, so this changes nothing for it.
         let since = if self.index.needs_timestamp_backfill(&self.project)? {
             None
+        } else if self.cached_values_are_outdated()? {
+            Some(Cursor(b"0".to_vec()))
         } else {
             Some(
                 self.index
@@ -423,7 +462,10 @@ impl App {
             }
         }
 
-        let mut report = ReconcileReport::default();
+        let mut report = ReconcileReport {
+            incomplete_scan: !snap.complete,
+            ..Default::default()
+        };
         let mut adoption_held = false;
         if let Some(Outcome::ScanRejected { reason }) = outcomes
             .iter()

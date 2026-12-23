@@ -2,18 +2,23 @@ use crate::http::DEFAULT_MAX_BODY_BYTES;
 use clap::Parser;
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_TOMBSTONE_RETENTION_SECS: u64 = 2_592_000;
-pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:8080";
+pub const LEGACY_DB: &str = "cadet.db";
+const DEFAULT_PORT: &str = "8080";
 
 #[derive(Parser)]
 #[command(name = "cadet-server", version)]
 pub struct Cli {
     #[arg(long, env = "CADET_SERVER_BIND")]
     pub bind: Option<String>,
-    #[arg(long, env = "CADET_SERVER_DB", default_value = "cadet.db")]
-    pub db: PathBuf,
+    /// Serve a standalone database instead of this machine's projects
+    #[arg(long, env = "CADET_SERVER_DB")]
+    pub db: Option<PathBuf>,
+    /// Server config file selecting the Cadet home and projects to serve
+    #[arg(long, env = "CADET_SERVER_CONFIG")]
+    pub config: Option<PathBuf>,
     #[arg(long, env = "CADET_SERVER_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
     #[arg(
@@ -35,6 +40,7 @@ impl fmt::Debug for Cli {
         f.debug_struct("Cli")
             .field("bind", &self.bind)
             .field("db", &self.db)
+            .field("config", &self.config)
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("tombstone_retention_secs", &self.tombstone_retention_secs)
             .field("max_body_bytes", &self.max_body_bytes)
@@ -42,10 +48,111 @@ impl fmt::Debug for Cli {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    Standalone { db: PathBuf },
+    LegacyStandalone { db: PathBuf },
+    Configured { server_config: Option<PathBuf> },
+}
+
+pub fn select_source(
+    db: Option<PathBuf>,
+    server_config: Option<PathBuf>,
+    legacy_db_exists: impl FnOnce() -> Result<bool, String>,
+) -> Result<Source, String> {
+    match (db, server_config) {
+        (Some(_), Some(_)) => Err(
+            "--db (CADET_SERVER_DB) serves a standalone database and --config \
+             (CADET_SERVER_CONFIG) serves configured projects — set only one of them"
+                .into(),
+        ),
+        (Some(db), None) => Ok(Source::Standalone { db }),
+        (None, Some(path)) => Ok(Source::Configured {
+            server_config: Some(path),
+        }),
+        (None, None) if legacy_db_exists()? => Ok(Source::LegacyStandalone {
+            db: LEGACY_DB.into(),
+        }),
+        (None, None) => Ok(Source::Configured {
+            server_config: None,
+        }),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub home: PathBuf,
+    pub projects: Option<Vec<String>>,
+}
+
+impl Selection {
+    pub fn load(server_config: Option<&Path>, default_home: PathBuf) -> Result<Self, String> {
+        let default_file = default_home.join("server.toml");
+        let path = server_config.unwrap_or(&default_file);
+        match std::fs::read_to_string(path) {
+            Ok(src) => Self::parse(&src, path, default_home)
+                .map_err(|err| format!("{}: {err}", path.display())),
+            Err(err) if server_config.is_none() && err.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Self {
+                    home: default_home,
+                    projects: None,
+                })
+            }
+            Err(err) => Err(format!("could not read {}: {err}", path.display())),
+        }
+    }
+
+    fn parse(src: &str, path: &Path, default_home: PathBuf) -> Result<Self, String> {
+        let doc: toml_edit::DocumentMut = src.parse().map_err(|err| format!("{err}"))?;
+        if let Some((key, _)) = doc
+            .iter()
+            .find(|(key, _)| !matches!(*key, "cadet_config" | "projects"))
+        {
+            return Err(format!(
+                "unknown key `{key}` — expected `cadet_config` or `projects`"
+            ));
+        }
+        let home = match doc.get("cadet_config") {
+            None => default_home,
+            Some(item) => {
+                let raw = item.as_str().ok_or("`cadet_config` must be a string")?;
+                cadet_home_of(&path.parent().unwrap_or(Path::new("")).join(raw))?
+            }
+        };
+        let projects = doc
+            .get("projects")
+            .map(|item| {
+                item.as_array()
+                    .and_then(|ids| {
+                        ids.iter()
+                            .map(|id| id.as_str().map(str::to_string))
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .filter(|ids| !ids.is_empty())
+                    .ok_or("`projects` must be a non-empty list of project ids")
+            })
+            .transpose()?;
+        Ok(Self { home, projects })
+    }
+}
+
+fn cadet_home_of(path: &Path) -> Result<PathBuf, String> {
+    if path.is_dir() {
+        return Ok(path.to_path_buf());
+    }
+    match (path.file_name(), path.parent()) {
+        (Some(name), Some(home)) if name == "config.toml" => Ok(home.to_path_buf()),
+        _ => Err(format!(
+            "`cadet_config` must name a Cadet `config.toml` or the directory holding one, not `{}`",
+            path.display()
+        )),
+    }
+}
+
 #[derive(Clone)]
 pub struct ServerConfig {
     pub bind: SocketAddr,
-    pub db: PathBuf,
+    pub source: Source,
     pub token: String,
     pub tombstone_retention_secs: u64,
     pub max_body_bytes: usize,
@@ -55,7 +162,7 @@ impl fmt::Debug for ServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerConfig")
             .field("bind", &self.bind)
-            .field("db", &self.db)
+            .field("source", &self.source)
             .field("token", &"[REDACTED]")
             .field("tombstone_retention_secs", &self.tombstone_retention_secs)
             .field("max_body_bytes", &self.max_body_bytes)
@@ -64,15 +171,24 @@ impl fmt::Debug for ServerConfig {
 }
 
 impl Cli {
-    pub fn into_config(self, port_env: Option<&str>) -> Result<ServerConfig, String> {
+    pub fn into_config(
+        self,
+        port_env: Option<&str>,
+        legacy_db_exists: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<ServerConfig, String> {
         let token = resolve_token(self.token.as_deref())?;
-        let bind = resolve_bind(self.bind.as_deref(), port_env)?;
+        let source = select_source(self.db, self.config, legacy_db_exists)?;
+        let default_host = match source {
+            Source::Configured { .. } => "127.0.0.1",
+            Source::Standalone { .. } | Source::LegacyStandalone { .. } => "0.0.0.0",
+        };
+        let bind = resolve_bind(self.bind.as_deref(), port_env, default_host)?;
         if self.max_body_bytes == 0 {
             return Err("max-body-bytes must be greater than 0".into());
         }
         Ok(ServerConfig {
             bind,
-            db: self.db,
+            source,
             token,
             tombstone_retention_secs: self.tombstone_retention_secs,
             max_body_bytes: self.max_body_bytes,
@@ -93,13 +209,16 @@ pub fn resolve_token(raw: Option<&str>) -> Result<String, String> {
     }
 }
 
-pub fn resolve_bind(bind_arg: Option<&str>, port_env: Option<&str>) -> Result<SocketAddr, String> {
+pub fn resolve_bind(
+    bind_arg: Option<&str>,
+    port_env: Option<&str>,
+    default_host: &str,
+) -> Result<SocketAddr, String> {
     let raw = if let Some(b) = bind_arg.map(str::trim).filter(|s| !s.is_empty()) {
         b.to_string()
-    } else if let Some(p) = port_env.map(str::trim).filter(|s| !s.is_empty()) {
-        format!("0.0.0.0:{p}")
     } else {
-        DEFAULT_BIND_ADDR.to_string()
+        let port = port_env.map(str::trim).filter(|s| !s.is_empty());
+        format!("{default_host}:{}", port.unwrap_or(DEFAULT_PORT))
     };
     raw.parse::<SocketAddr>()
         .map_err(|e| format!("invalid bind address `{raw}`: {e}"))

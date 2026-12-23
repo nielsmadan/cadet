@@ -2336,16 +2336,7 @@ fn commit_count(h: &ProjectHarness) -> u32 {
 fn a_busy_markdown_project_times_out_then_accepts_a_retry() {
     let h = project_harness();
     h.cadet(&["ls"]).assert().success();
-    let lock = std::fs::read_dir(h.home.path().join("locks"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
-    let holder = std::fs::File::options()
-        .write(true)
-        .open(lock.path())
-        .unwrap();
-    holder.lock().unwrap();
+    let holder = cadet_registry::lock_project(h.home.path(), "proj", |_| {}).unwrap();
     h.cadet(&["add", "retry me"])
         .timeout(std::time::Duration::from_secs(15))
         .assert()

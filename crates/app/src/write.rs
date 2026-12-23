@@ -34,7 +34,7 @@ pub struct TaskChanges {
     pub fields: BTreeMap<String, Option<FieldValue>>,
 }
 
-fn validate_blocked_entry(
+pub(crate) fn validate_blocked_entry(
     cfg: &ProjectConfig,
     from: Option<&str>,
     to: &str,
@@ -56,7 +56,7 @@ fn validate_blocked_entry(
 /// `TaskFilter` compares `due` as a plain string, so every `due` Cadet writes
 /// must be its own canonical form. This is the only gate on that: `add_with`
 /// and `update` are the only places Cadet chooses a new `due`.
-fn validate_due(due: &Option<String>) -> Result<(), CoreError> {
+pub(crate) fn validate_due(due: &Option<String>) -> Result<(), CoreError> {
     if let Some(d) = due
         && !matches!(canonical_due_date(d), Ok(canonical) if canonical == *d)
     {
@@ -160,7 +160,7 @@ impl App {
     /// reasoning `commit_or_warn` applies to git, and exactly what `add`,
     /// `done` and `rm` lacked when they exited 1 after their write had
     /// already landed.
-    fn refresh_cache_or_warn(&self) {
+    pub(crate) fn refresh_cache_or_warn(&self) {
         if let Err(e) = self.refresh_cache() {
             self.warn(format!(
                 "change saved, but the task list could not be refreshed: {e}"
@@ -178,23 +178,60 @@ impl App {
     ///
     /// `paths` names exactly the files cadet wrote. A backend with no
     /// filesystem reports none, and then there is nothing to commit.
-    fn commit_or_warn(&self, message: &str, paths: &[String]) {
+    pub(crate) fn commit_or_warn(&self, message: &str, paths: &[String]) {
+        self.commit_for_command_or_warn(message, paths, None);
+    }
+
+    pub(crate) fn commit_for_command_or_warn(
+        &self,
+        message: &str,
+        paths: &[String],
+        command: Option<&TaskUid>,
+    ) {
         // No work tree, no safety net. Not a warning: a backend that stores
         // tasks in a database has nothing for git to hold, and saying so on
         // every write would be noise about a permanent property.
         let Some(git) = &self.git else { return };
-        if let Err(e) = git.commit(message, paths) {
+        // Committing a write whose earlier state was not recorded would make undo delete the file.
+        let unrecorded = self
+            .snapshot_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let committed = match unrecorded {
+            Some(e) => Err(e),
+            None => git
+                .commit_for_command(message, paths, command)
+                .map_err(|e| e.to_string()),
+        };
+        if let Err(e) = committed {
             self.warn(format!(
                 "change saved, but the safety net could not record it: {e}"
             ));
         }
     }
 
+    pub fn record_before_write(&self, paths: &[String]) {
+        let Some(git) = &self.git else { return };
+        *self
+            .snapshot_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            git.record_before_write(paths).err().map(|e| e.to_string());
+    }
+
+    pub(crate) fn locations(&self, tasks: &[Task]) -> Vec<String> {
+        if self.git.is_none() {
+            return vec![];
+        }
+        tasks.iter().flat_map(|t| self.location(&t.uid)).collect()
+    }
+
     /// The file the backend stores this task in, as a one-element pathspec for
     /// the safety net. Empty when the backend is not filesystem backed, or
     /// when the location can no longer be resolved — a safety-net gap is
     /// never worth failing a write that already succeeded.
-    fn location(&self, uid: &TaskUid) -> Vec<String> {
+    pub(crate) fn location(&self, uid: &TaskUid) -> Vec<String> {
         match self.backend.location_of(uid.clone()) {
             Ok(Some(p)) => vec![p],
             _ => vec![],
@@ -242,6 +279,7 @@ impl App {
             None,
             PutOptions {
                 normalize_due_spelling: true,
+                ..Default::default()
             },
         )?;
         self.index.bump_high_water(&self.project, next)?;
@@ -307,8 +345,8 @@ impl App {
                 "cannot change prerequisites from an incomplete project snapshot".into(),
             ));
         }
-        let graph = snapshot.graph(&cfg.workflow.terminal);
-        if !graph.contains(task.uid.as_str()) {
+        let terminal = &cfg.workflow.terminal;
+        if !snapshot.graph(terminal).contains(task.uid.as_str()) {
             return Err(AppError::Dependency(format!(
                 "{} has an ambiguous or missing UID",
                 task.key
@@ -322,43 +360,11 @@ impl App {
                     .is_some_and(|uid| TaskUid::parse(link).as_ref() == Some(uid))
         };
         if add {
-            let uid = target_uid
-                .as_ref()
-                .filter(|uid| graph.contains(uid.as_str()))
-                .ok_or_else(|| {
-                    AppError::Dependency(format!(
-                        "prerequisite {target} does not identify a unique task in this project"
-                    ))
-                })?;
-            if uid == &task.uid {
-                return Err(AppError::Dependency(format!(
-                    "{} cannot depend on itself",
-                    task.key
-                )));
-            }
+            let uid = snapshot.resolve_prerequisite(&task, target, terminal)?;
             if task.depends_on.iter().any(matches) {
                 return Ok(task);
             }
-            if let Some(reason) = graph.invalid_reason(task.uid.as_str()) {
-                return Err(AppError::Dependency(format!(
-                    "{} already has invalid prerequisites ({reason}); repair them before adding another",
-                    task.key
-                )));
-            }
-            let target_key = graph.direct(&[uid.as_str().to_string()])[0]
-                .key
-                .clone()
-                .unwrap_or_else(|| target.to_string());
-            task.depends_on.push(uid.as_str().to_string());
-            snapshot.tasks.retain(|t| t.uid != task.uid);
-            snapshot.tasks.push(task.clone());
-            let graph = snapshot.graph(&cfg.workflow.terminal);
-            if let Some(reason) = graph.invalid_reason(task.uid.as_str()) {
-                return Err(AppError::Dependency(format!(
-                    "{} cannot depend on {target_key}: {reason}",
-                    task.key
-                )));
-            }
+            snapshot.link_prerequisite(&mut task, &uid, terminal)?;
         } else {
             let previous = task.depends_on.len();
             task.depends_on.retain(|link| !matches(link));
@@ -367,6 +373,7 @@ impl App {
             }
         }
         task.updated = Self::now();
+        self.record_before_write(&self.location(&task.uid));
         self.backend
             .put(task.clone(), Some(expected), PutOptions::default())?;
         self.refresh_cache_or_warn();
@@ -417,6 +424,11 @@ impl App {
         if let Some((uid, _, _)) = expected {
             self.backend.check_ownership(uid.clone())?;
         }
+        let operation = match expected {
+            None => WriteOperation::Edit,
+            Some((_, _, None)) => WriteOperation::Claim,
+            Some((_, _, Some(_))) => WriteOperation::Release,
+        };
         let mut task = self.get_by_key(key)?;
         let previous_state = task.state.clone();
         if let Some((uid, state, owner)) = expected {
@@ -493,13 +505,25 @@ impl App {
 
         validate_task(&task, &cfg)?;
         validate_blocked_entry(&cfg, Some(&previous_state), &task.state, &task.fields)?;
+        self.record_before_write(&self.location(&task.uid));
         self.backend.put(
             task.clone(),
             Some(expected),
             PutOptions {
                 normalize_due_spelling,
+                operation,
             },
         )?;
+        if operation == WriteOperation::Claim
+            && !task.depends_on.is_empty()
+            && !self.backend.rechecks_claims()
+        {
+            self.warn(format!(
+                "this server does not recheck prerequisites when it applies a claim — {} was \
+                 checked against the last scan only",
+                task.key
+            ));
+        }
         self.refresh_cache_or_warn();
         let message = if state_changed {
             format!("{} -> {}", task.key, task.state)
@@ -543,18 +567,23 @@ impl App {
         for task in &tasks {
             validate_blocked_entry(&cfg, Some(&task.state), to_state, &task.fields)?;
         }
+        let tasks: Vec<Task> = tasks.into_iter().filter(|t| t.state != to_state).collect();
+        self.record_before_write(&self.locations(&tasks));
         let now = Self::now();
         let mut paths = Vec::new();
         let mut moved = 0;
         for mut task in tasks {
-            if task.state == to_state {
-                continue;
-            }
             let expected = revision(&task);
             task.state = to_state.to_string();
             task.updated = now;
-            self.backend
-                .put(task.clone(), Some(expected), PutOptions::default())?;
+            self.backend.put(
+                task.clone(),
+                Some(expected),
+                PutOptions {
+                    operation: WriteOperation::MoveUnchecked,
+                    ..Default::default()
+                },
+            )?;
             paths.extend(self.location(&task.uid));
             moved += 1;
         }
@@ -607,6 +636,7 @@ impl App {
         } else {
             None
         };
+        self.record_before_write(&self.locations(&tasks));
         let now = Self::now();
         let mut paths = Vec::new();
         let mut completed = Vec::new();
@@ -680,9 +710,19 @@ impl App {
     /// `cadet rm`, for any number of keys. Ten keys leave one commit.
     pub fn delete_many(&self, keys: &[TaskKey]) -> Result<Vec<TaskKey>, AppError> {
         let tasks = self.resolve_batch(keys)?;
-        self.check_deletion_dependencies(&tasks)?;
+        self.delete_tasks(&tasks, None)?;
+        Ok(tasks.into_iter().map(|t| t.key).collect())
+    }
+
+    pub(crate) fn delete_tasks(
+        &self,
+        tasks: &[Task],
+        command: Option<&TaskUid>,
+    ) -> Result<(), AppError> {
+        self.check_deletion_dependencies(tasks)?;
+        self.record_before_write(&self.locations(tasks));
         let mut paths = Vec::new();
-        for task in &tasks {
+        for task in tasks {
             let expected = revision(task);
             // Resolved before the delete: afterwards there is no file to
             // locate, and the safety net would never record the removal.
@@ -699,12 +739,14 @@ impl App {
             // it.
             self.index.forget(&self.project, &task.uid)?;
         }
-        match tasks.as_slice() {
-            [] => {}
-            [one] => self.finish_batch(&format!("remove {}", one.key), &paths),
-            many => self.finish_batch(&format!("remove {} task(s)", many.len()), &paths),
-        }
-        Ok(tasks.into_iter().map(|t| t.key).collect())
+        let message = match tasks {
+            [] => return Ok(()),
+            [one] => format!("remove {}", one.key),
+            many => format!("remove {} task(s)", many.len()),
+        };
+        self.refresh_cache_or_warn();
+        self.commit_for_command_or_warn(&message, &paths, command);
+        Ok(())
     }
 
     /// Every task whose state is not declared in the project's workflow —

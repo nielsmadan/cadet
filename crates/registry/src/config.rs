@@ -1,3 +1,4 @@
+use cadet_backend_local_db::Place;
 use std::fs::TryLockError;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -83,6 +84,17 @@ pub struct Registry {
     doc: Option<toml_edit::DocumentMut>,
 }
 
+pub fn validate_token_env(raw: &str) -> Result<String, String> {
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '=')
+    {
+        return Err(format!("invalid token environment variable name `{raw}`"));
+    }
+    Ok(raw.to_string())
+}
+
 fn write_project_entry(tbl: &mut toml_edit::Table, p: &Project) {
     tbl["backend"] = toml_edit::value(p.backend.as_str());
     match p.backend {
@@ -151,10 +163,30 @@ impl BackendKind {
     }
 }
 
+fn place_of(backend: BackendKind, path: &Path) -> Option<Place> {
+    match backend {
+        BackendKind::Markdown => {
+            let store = resolved(path);
+            let config = store.join("project.toml");
+            Some(Place::new(store, config))
+        }
+        // The config sits next to the configured name, not next to the file it may link to.
+        BackendKind::LocalDb => {
+            let path = std::path::absolute(path).ok()?;
+            let folder = resolved(path.parent()?);
+            Some(Place::select(&folder, path.file_name()?, resolved))
+        }
+        BackendKind::Remote => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Project {
     pub id: String,
     pub path: Option<PathBuf>,
+    // Where `path` led when the registry was read. One command uses this place throughout, even
+    // if a link in `path` moves meanwhile.
+    pub place: Option<Place>,
     pub backend: BackendKind,
     pub url: Option<String>,
     pub remote_project: Option<String>,
@@ -166,6 +198,27 @@ pub struct Project {
     pub dirs: Vec<PathBuf>,
 }
 
+// A link pointed at another store is another place, though the configured path stays the same.
+fn resolved(path: &Path) -> PathBuf {
+    // As many links in a row as Linux follows.
+    resolve(path, 40).unwrap_or_else(|| path.to_path_buf())
+}
+
+// Unlike `canonicalize`, also names the place of a store that does not exist yet.
+fn resolve(path: &Path, links: u8) -> Option<PathBuf> {
+    if let Ok(found) = path.canonicalize() {
+        return Some(found);
+    }
+    let folder = match path.parent()? {
+        here if here.as_os_str().is_empty() => Path::new("."),
+        folder => folder,
+    };
+    match path.read_link() {
+        Ok(target) => resolve(&folder.join(target), links.checked_sub(1)?),
+        Err(_) => Some(resolve(folder, links)?.join(path.file_name()?)),
+    }
+}
+
 impl Project {
     /// Where this project's hand-editable config lives: inside the folder
     /// for `markdown` (`path` names the folder), in the sibling `.toml` next
@@ -174,15 +227,38 @@ impl Project {
     /// this file, and `load_config` in `main.rs`, which reads it back, so
     /// the two halves of this rule can't drift apart.
     pub fn config_path(&self) -> Option<PathBuf> {
-        match self.backend {
-            BackendKind::Markdown => self.path.as_ref().map(|p| p.join("project.toml")),
-            BackendKind::LocalDb => self.path.as_ref().map(|p| p.with_extension("toml")),
-            BackendKind::Remote => None,
-        }
+        self.place().map(|place| place.config)
+    }
+
+    pub fn read_config(&self) -> io::Result<String> {
+        self.place()
+            .ok_or_else(|| io::Error::other(format!("project `{}` has no config path", self.id)))?
+            .read_config()
+    }
+
+    pub fn place(&self) -> Option<Place> {
+        self.place
+            .clone()
+            .or_else(|| place_of(self.backend, self.path.as_deref()?))
     }
 
     pub fn remote_id(&self) -> &str {
         self.remote_project.as_deref().unwrap_or(&self.id)
+    }
+
+    pub fn location(&self) -> String {
+        let place = match self.backend {
+            BackendKind::Remote => format!(
+                "{}/v1/projects/{}",
+                self.url.as_deref().unwrap_or_default(),
+                self.remote_id()
+            ),
+            BackendKind::Markdown | BackendKind::LocalDb => self
+                .place()
+                .map(|place| place.store.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        format!("{}:{place}", self.backend.as_str())
     }
 
     pub fn config_display(&self) -> String {
@@ -236,8 +312,23 @@ impl Registry {
     }
 
     pub fn load_from(root: PathBuf) -> std::io::Result<Self> {
+        // A link whose target is missing also reads as not found, but it is not an empty registry.
+        match Self::file(&root).symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::empty(root)),
+            _ => Self::load_existing(root),
+        }
+    }
+
+    pub fn load_existing(root: PathBuf) -> std::io::Result<Self> {
         let path = Self::file(&root);
-        let mut reg = Registry {
+        let src = std::fs::read_to_string(&path).map_err(|e| {
+            std::io::Error::new(e.kind(), format!("could not read {}: {e}", path.display()))
+        })?;
+        Self::parse(root, &src)
+    }
+
+    fn empty(root: PathBuf) -> Self {
+        Registry {
             root,
             projects: vec![],
             default: None,
@@ -245,10 +336,12 @@ impl Registry {
             workflow: None,
             defaults: Default::default(),
             doc: None,
-        };
-        let Ok(src) = std::fs::read_to_string(&path) else {
-            return Ok(reg);
-        };
+        }
+    }
+
+    fn parse(root: PathBuf, src: &str) -> std::io::Result<Self> {
+        let path = Self::file(&root);
+        let mut reg = Self::empty(root);
         // A malformed registry must never silently become an empty one — that
         // would make every project it lists invisible, including ones that
         // had nothing to do with whatever corrupted the file. Fail loudly
@@ -325,7 +418,7 @@ impl Registry {
                                 )
                             })?;
                         let url =
-                            cadet_backend_remote::normalize_base_url(raw_url).map_err(|e| {
+                            cadet_remote_protocol::normalize_base_url(raw_url).map_err(|e| {
                                 std::io::Error::new(
                                     std::io::ErrorKind::InvalidData,
                                     format!(
@@ -367,7 +460,7 @@ impl Registry {
                                         ),
                                     )
                                 })?;
-                                crate::credentials::validate_token_env(raw).map_err(|e| {
+                                validate_token_env(raw).map_err(|e| {
                                     std::io::Error::new(
                                         std::io::ErrorKind::InvalidData,
                                         format!("project `{id}` in {}: {e}", path.display()),
@@ -379,6 +472,7 @@ impl Registry {
                         reg.projects.push(Project {
                             id: id.to_string(),
                             path: None,
+                            place: None,
                             backend,
                             url: Some(url),
                             remote_project,
@@ -391,6 +485,7 @@ impl Registry {
                             reg.projects.push(Project {
                                 id: id.to_string(),
                                 path: Some(PathBuf::from(p)),
+                                place: place_of(backend, Path::new(p)),
                                 backend,
                                 url: None,
                                 remote_project: None,
@@ -591,53 +686,101 @@ impl Registry {
         self.find(self.default.as_deref()?)
     }
 
-    pub fn lock_tasks(&self, project: &Project) -> std::io::Result<std::fs::File> {
-        let dir = self.root.join("locks");
-        std::fs::create_dir_all(&dir)?;
-        let name = blake3::hash(project.id.as_bytes()).to_hex();
-        let file = std::fs::File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(name.as_str()))?;
-        const WAIT_LIMIT: Duration = Duration::from_secs(10);
-        let deadline = Instant::now() + WAIT_LIMIT;
-        let mut announced = false;
-        loop {
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(error)) => return Err(error),
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "project `{}` is still locked; retry when the other Cadet command finishes",
-                        project.id
-                    ),
-                ));
-            }
-            if !announced {
-                eprintln!(
-                    "waiting up to {}s for the lock on project `{}`",
-                    WAIT_LIMIT.as_secs(),
-                    project.id
-                );
-                announced = true;
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(50)));
-        }
-        Ok(file)
+    pub fn lock_tasks(
+        &self,
+        project: &Project,
+        on_wait: impl FnOnce(Duration),
+    ) -> std::io::Result<std::fs::File> {
+        let lock = lock_project(&self.root, &project.id, on_wait)?;
+        self.check_unmoved(&project.id, Some(project))?;
+        Ok(lock)
     }
 
-    pub fn repo_dir(&self, project: &str) -> PathBuf {
-        self.root.join("repos").join(format!("{project}.git"))
+    pub fn check_unmoved(&self, id: &str, seen: Option<&Project>) -> std::io::Result<()> {
+        let now = Self::load_from(self.root.clone())?;
+        let unmoved = match (now.find(id), seen) {
+            (Some(now), Some(seen)) => {
+                now.location() == seen.location()
+                    && match (now.place(), seen.place()) {
+                        (Some(now), Some(seen)) => now.is_same(&seen),
+                        _ => true,
+                    }
+            }
+            (now, seen) => now.is_none() && seen.is_none(),
+        };
+        if unmoved {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "project `{id}` was added, moved or removed by another command — check `cadet project \
+             ls` and run this again"
+        )))
+    }
+
+    // Every save goes through here: writing back a copy read earlier would undo what other
+    // commands have registered since.
+    pub fn update<T>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _lock = lock_file(&self.root, "registry", |_| {})
+            .map_err(|e| e.to_string())?
+            .ok_or("the project registry is still locked; run this again")?;
+        let mut current = Self::load_from(self.root.clone()).map_err(|e| e.to_string())?;
+        let result = change(&mut current)?;
+        current.save().map_err(|e| e.to_string())?;
+        *self = current;
+        Ok(result)
     }
 
     pub fn index_path(&self) -> PathBuf {
         self.root.join("index.db")
+    }
+}
+
+pub fn lock_project(
+    home: &Path,
+    id: &str,
+    on_wait: impl FnOnce(Duration),
+) -> std::io::Result<std::fs::File> {
+    let name = blake3::hash(id.as_bytes()).to_hex();
+    lock_file(home, name.as_str(), on_wait)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("project `{id}` is still locked; retry when the other Cadet command finishes"),
+        )
+    })
+}
+
+fn lock_file(
+    home: &Path,
+    name: &str,
+    on_wait: impl FnOnce(Duration),
+) -> std::io::Result<Option<std::fs::File>> {
+    const WAIT_LIMIT: Duration = Duration::from_secs(10);
+    let dir = home.join("locks");
+    std::fs::create_dir_all(&dir)?;
+    let file = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(name))?;
+    let deadline = Instant::now() + WAIT_LIMIT;
+    let mut on_wait = Some(on_wait);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        if let Some(on_wait) = on_wait.take() {
+            on_wait(WAIT_LIMIT);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
     }
 }
 
@@ -665,6 +808,7 @@ mod tests {
         Project {
             id: id.into(),
             path: Some(path.into()),
+            place: None,
             backend,
             url: None,
             remote_project: None,
@@ -955,6 +1099,7 @@ mod tests {
         reg.upsert_project(Project {
             id: "work".into(),
             path: None,
+            place: None,
             backend: BackendKind::Remote,
             url: Some("https://cadet.example.com".into()),
             remote_project: Some("team-work".into()),

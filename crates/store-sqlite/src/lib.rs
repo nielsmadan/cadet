@@ -4,7 +4,7 @@ use cadet_core::{
     Cursor, FieldValue, IndexEntry, IndexView, Priority, Revision, Task, TaskKey, TaskUid,
     fieldcodec::{decode_field, encode_field},
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::BTreeMap;
 
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +57,32 @@ pub struct TaskSummary {
     pub tags: Vec<String>,
     pub depends_on: Vec<String>,
     pub fields: BTreeMap<String, FieldValue>,
+}
+
+struct Source {
+    location: String,
+    store_id: Option<String>,
+}
+
+#[derive(PartialEq, Eq)]
+enum SourceChange {
+    None,
+    Record,
+    Replace,
+}
+
+fn source_change(recorded: Option<&Source>, current: &Source) -> SourceChange {
+    let Some(recorded) = recorded else {
+        return SourceChange::Record;
+    };
+    if recorded.location != current.location {
+        return SourceChange::Replace;
+    }
+    match (&recorded.store_id, &current.store_id) {
+        (Some(old), Some(new)) if old != new => SourceChange::Replace,
+        (None, Some(_)) => SourceChange::Record,
+        _ => SourceChange::None,
+    }
 }
 
 pub struct SqliteIndex {
@@ -457,6 +483,100 @@ impl SqliteIndex {
              ON CONFLICT(project) DO UPDATE SET value = excluded.value
              WHERE high_water.value < excluded.value",
             params![project, value as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn bind_source(
+        &self,
+        project: &str,
+        location: &str,
+        store_id: Option<&str>,
+    ) -> Result<(), IndexError> {
+        let current = Source {
+            location: location.to_string(),
+            store_id: store_id.map(str::to_string),
+        };
+        if source_change(Self::source_in(&self.conn, project)?.as_ref(), &current)
+            == SourceChange::None
+        {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        match source_change(Self::source_in(&tx, project)?.as_ref(), &current) {
+            SourceChange::None => return Ok(()),
+            SourceChange::Record => {}
+            SourceChange::Replace => Self::clear_in(&tx, project)?,
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO sources (project, location, store_id) VALUES (?1, ?2, ?3)",
+            params![project, current.location, current.store_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn source_in(conn: &Connection, project: &str) -> Result<Option<Source>, IndexError> {
+        Ok(conn
+            .query_row(
+                "SELECT location, store_id FROM sources WHERE project = ?1",
+                params![project],
+                |r| {
+                    Ok(Source {
+                        location: r.get(0)?,
+                        store_id: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn record_snapshot(&self, project: &str, hash: &str) -> Result<i64, IndexError> {
+        self.conn.execute(
+            "INSERT INTO snapshots (project, snapshot_hash, change_seq) VALUES (?1, ?2, 1)
+             ON CONFLICT(project) DO UPDATE
+             SET snapshot_hash = excluded.snapshot_hash, change_seq = change_seq + 1
+             WHERE snapshots.snapshot_hash != excluded.snapshot_hash",
+            params![project, hash],
+        )?;
+        self.change_seq(project)
+    }
+
+    pub fn change_seq(&self, project: &str) -> Result<i64, IndexError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT change_seq FROM snapshots WHERE project = ?1",
+                params![project],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    pub fn reserve_key(&self, project: &str, number: u32) -> Result<(), IndexError> {
+        let tx = self.conn.unchecked_transaction()?;
+        Self::bump_high_water_in(&tx, project, number)?;
+        tx.execute(
+            "INSERT INTO key_reservations (project, key_num) VALUES (?1, ?2)",
+            params![project, number as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn is_key_reserved(&self, project: &str, number: u32) -> Result<bool, IndexError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM key_reservations WHERE project = ?1 AND key_num = ?2)",
+            params![project, number as i64],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn release_key(&self, project: &str, number: u32) -> Result<(), IndexError> {
+        self.conn.execute(
+            "DELETE FROM key_reservations WHERE project = ?1 AND key_num = ?2",
+            params![project, number as i64],
         )?;
         Ok(())
     }
@@ -1161,6 +1281,10 @@ impl SqliteIndex {
     /// alongside `tasks` — they are as much a part of the derived view as the
     /// row they're keyed on. High-water marks deliberately survive.
     pub fn clear(&self, project: &str) -> Result<(), IndexError> {
+        Self::clear_in(&self.conn, project)
+    }
+
+    fn clear_in(conn: &Connection, project: &str) -> Result<(), IndexError> {
         for t in [
             "entries",
             "pending",
@@ -1171,8 +1295,9 @@ impl SqliteIndex {
             "task_fields",
             "task_dependencies",
             "cursors",
+            "key_reservations",
         ] {
-            self.conn.execute(
+            conn.execute(
                 &format!("DELETE FROM {t} WHERE project = ?1"),
                 params![project],
             )?;
@@ -1194,6 +1319,9 @@ impl SqliteIndex {
             "cursors",
             "high_water",
             "project_configs",
+            "sources",
+            "snapshots",
+            "key_reservations",
         ] {
             tx.execute(
                 &format!("DELETE FROM {t} WHERE project = ?1"),
@@ -1221,6 +1349,109 @@ mod tests {
             revision: Revision::from_raw("r1"),
             first_seen_ms: 0,
         }
+    }
+
+    fn warm(i: &SqliteIndex) {
+        i.apply("p", &[entry("a.md")]).unwrap();
+        i.set_cursor("p", &Cursor(b"7".to_vec())).unwrap();
+        i.mark_pending("p", "b.md", &Revision::from_raw("r"), 0)
+            .unwrap();
+        i.reserve_key("p", 7).unwrap();
+    }
+
+    fn is_warm(i: &SqliteIndex) -> bool {
+        let view = i.view("p").unwrap();
+        let kept = [
+            !view.entries.is_empty(),
+            !view.pending.is_empty(),
+            i.cursor("p").unwrap().is_some(),
+            i.is_key_reserved("p", 7).unwrap(),
+        ];
+        assert!(
+            kept.iter().all(|k| *k == kept[0]),
+            "kept only partly: {kept:?}"
+        );
+        kept[0]
+    }
+
+    #[test]
+    fn binding_a_source_clears_derived_rows_only_when_the_store_changed() {
+        let cases = [
+            (None, ("/a", None), true),
+            (None, ("/a", Some("x")), true),
+            (Some(("/a", None)), ("/a", Some("x")), true),
+            (Some(("/a", Some("x"))), ("/a", Some("x")), true),
+            (Some(("/a", Some("x"))), ("/a", None), true),
+            (Some(("/a", Some("x"))), ("/a", Some("y")), false),
+            (Some(("/a", Some("x"))), ("/b", Some("x")), false),
+            (Some(("/a", None)), ("/b", None), false),
+        ];
+        for (before, (location, id), keeps) in cases {
+            let i = idx();
+            if let Some((location, id)) = before {
+                i.bind_source("p", location, id).unwrap();
+            }
+            warm(&i);
+            i.bind_source("p", location, id).unwrap();
+            assert_eq!(is_warm(&i), keeps, "{before:?} -> {location} {id:?}");
+            assert_eq!(i.high_water("p").unwrap(), 7);
+        }
+    }
+
+    #[test]
+    fn binding_an_unchanged_source_needs_no_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let i = SqliteIndex::open(&path).unwrap();
+        i.bind_source("p", "/a", Some("x")).unwrap();
+        i.conn.execute_batch("PRAGMA busy_timeout = 0;").unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        i.bind_source("p", "/a", Some("x")).unwrap();
+        assert!(i.bind_source("p", "/b", Some("x")).is_err());
+        other.execute_batch("COMMIT").unwrap();
+        i.bind_source("p", "/b", Some("x")).unwrap();
+    }
+
+    #[test]
+    fn projects_rebound_at_the_same_time_wait_for_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        SqliteIndex::open(&path).unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    let project = format!("p{n}");
+                    start.wait();
+                    for round in 0..20 {
+                        let index = SqliteIndex::open(path).unwrap();
+                        index
+                            .bind_source(&project, &format!("/{round}"), None)
+                            .unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_missing_id_does_not_erase_the_one_on_record() {
+        let i = idx();
+        i.bind_source("p", "/a", Some("x")).unwrap();
+        i.bind_source("p", "/a", None).unwrap();
+        warm(&i);
+        i.bind_source("p", "/a", Some("y")).unwrap();
+        assert!(!is_warm(&i));
+    }
+
+    #[test]
+    fn the_change_sequence_moves_only_with_the_snapshot() {
+        let i = idx();
+        assert_eq!(i.change_seq("p").unwrap(), 0);
+        let seen = ["a", "a", "b", "a"].map(|hash| i.record_snapshot("p", hash).unwrap());
+        assert_eq!(seen, [1, 1, 2, 3]);
     }
 
     #[test]

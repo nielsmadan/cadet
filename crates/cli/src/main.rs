@@ -1,22 +1,19 @@
 mod add;
-mod config;
 mod credentials;
 mod dirmatch;
 mod json;
 mod project;
 mod prompt;
 
-use cadet_app::{App, AppError, GitNet, ReconcileReport, RejectReason, TaskChanges};
-use cadet_backend_local_db::LocalDbBackend;
-use cadet_backend_markdown::MarkdownBackend;
+use cadet_app::{App, AppError, ReconcileReport, RejectReason, TaskChanges};
 use cadet_backend_remote::RemoteBackend;
 use cadet_core::{
     Backend, BackendError, Dependency, DueBucket, FieldType, FieldValue, Priority, ProjectConfig,
     Task, TaskFilter, TaskKey, TaskUid,
 };
-use cadet_store_sqlite::{SqliteIndex, TaskSummary};
+use cadet_registry::{BackendKind, MissingStore, Project, Registry};
+use cadet_store_sqlite::TaskSummary;
 use clap::{Parser, Subcommand};
-use config::{BackendKind, Project, Registry};
 use std::collections::BTreeMap;
 
 #[derive(Parser)]
@@ -305,36 +302,37 @@ fn open_app(
 pub(crate) fn open_app_with_remote(
     reg: &Registry,
     p: &Project,
-    _lock: &std::fs::File,
+    lock: &std::fs::File,
     remote: Option<RemoteBackend>,
 ) -> Result<App, Box<dyn std::error::Error>> {
-    let index = SqliteIndex::open(&reg.index_path())?;
-    let (backend, git): (Box<dyn Backend>, Option<GitNet>) = match p.backend {
-        BackendKind::Markdown => {
-            let path = p
-                .path
-                .clone()
-                .ok_or_else(|| format!("markdown project `{}` is missing `path`", p.id))?;
-            let git = GitNet::new(reg.repo_dir(&p.id), path.clone());
-            (Box::new(MarkdownBackend::new(path)), Some(git))
-        }
-        // No work tree, so nothing for git to hold.
-        BackendKind::LocalDb => {
-            let path = p
-                .path
-                .as_deref()
-                .ok_or_else(|| format!("local-db project `{}` is missing `path`", p.id))?;
-            (Box::new(LocalDbBackend::open(path)?), None)
+    match p.backend {
+        BackendKind::Markdown | BackendKind::LocalDb => {
+            Ok(reg.open_local_app(p, lock, MissingStore::Create)?)
         }
         BackendKind::Remote => {
             let remote = match remote {
                 Some(r) => r,
                 None => open_remote(reg, p)?,
             };
-            (Box::new(remote), None)
+            let remote = remote.for_command(TaskUid::generate());
+            Ok(reg.open_app(p, lock, Box::new(remote), None)?)
         }
-    };
-    Ok(App::new(backend, index, git, p.id.clone()))
+    }
+}
+
+pub(crate) fn lock_project(reg: &Registry, project: &Project) -> std::io::Result<std::fs::File> {
+    reg.lock_tasks(project, |limit| announce_wait(&project.id, limit))
+}
+
+pub(crate) fn lock_project_id(reg: &Registry, id: &str) -> std::io::Result<std::fs::File> {
+    cadet_registry::lock_project(&reg.root, id, |limit| announce_wait(id, limit))
+}
+
+fn announce_wait(id: &str, limit: std::time::Duration) {
+    eprintln!(
+        "waiting up to {}s for the lock on project `{id}`",
+        limit.as_secs()
+    );
 }
 
 fn is_unavailable_err(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -524,10 +522,7 @@ fn load_config_for_app(
     project: &Project,
     app: &App,
 ) -> Result<(ProjectConfig, String), Box<dyn std::error::Error>> {
-    match project.backend {
-        BackendKind::Remote => Ok((app.load_project()?, project.config_display())),
-        BackendKind::Markdown | BackendKind::LocalDb => load_local_config(project),
-    }
+    Ok((app.load_project()?, project.config_display()))
 }
 
 fn load_local_config(
@@ -536,7 +531,7 @@ fn load_local_config(
     let config_path = project
         .config_path()
         .ok_or_else(|| format!("project `{}` has no config path", project.id))?;
-    let src = std::fs::read_to_string(&config_path)?;
+    let src = project.read_config()?;
     let cfg = parse_project_config(&src, &config_path)?;
     Ok((cfg, config_path.display().to_string()))
 }
@@ -964,7 +959,7 @@ fn list_all_projects(
     let today = today(now)?;
     let mut groups = Vec::new();
     for project in &reg.projects {
-        let lock = reg.lock_tasks(project)?;
+        let lock = lock_project(reg, project)?;
         let app = open_app(reg, project, &lock)?;
         groups.push((
             project.id.clone(),
@@ -1553,7 +1548,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let lock = reg.lock_tasks(&project)?;
+    let lock = lock_project(&reg, &project)?;
     let app = open_app_with_remote(&reg, &project, &lock, prepared_remote)?;
     let now = jiff_now_ms();
     match prepared {
@@ -1758,9 +1753,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Edit { key } => {
             let k = parse_key(&app, &key)?;
             let path = app.edit_path(&k)?;
+            app.record_before_write(std::slice::from_ref(&path));
             drop(lock);
             spawn_editor(&path)?;
-            let _lock = reg.lock_tasks(&project)?;
+            let _lock = lock_project(&reg, &project)
+                .map_err(|e| format!("{e}; your edit is saved in {path}"))?;
             // A fresh clock read: editing can take minutes, and the grace
             // periods reconcile applies are measured against it.
             report_reconcile(&app.reconcile(jiff_now_ms())?);
@@ -1883,17 +1880,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Undo => {
             app.undo()?;
-            // `undo` rewrites the work tree wholesale via `git reset --hard`,
-            // not the kind of transient absence the reconcile grace period
-            // exists to protect against. Reconcile immediately, treating any
+            // From here on the undo has happened. A failure would invite a retry, and that would
+            // undo the command before it as well.
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), b"reverted\n");
+            // `undo` removes the files its operation created, which is not the
+            // kind of transient absence the reconcile grace period exists to
+            // protect against. Reconcile immediately, treating any
             // uid observed absent for the first time as deleted at once
             // rather than pending — but ONLY a fresh absence: a task that
             // was already mid pending-deletion for an unrelated reason keeps
             // its own grace period untouched. `clear_index` would wipe that
             // unrelated task's tracking wholesale, dropping it from `list()`
             // without ever formally deleting it.
-            app.reconcile_after_undo(now)?;
-            println!("reverted");
+            match app.reconcile_after_undo(now) {
+                Ok(report) if report.scan_rejected.is_some() => report_reconcile(&report),
+                Ok(_) => {}
+                Err(e) => eprintln!(
+                    "⚠ the undo is done, but the task list could not be refreshed: {}",
+                    terminal_safe(&e.to_string())
+                ),
+            }
             print_warnings(&app);
         }
     }

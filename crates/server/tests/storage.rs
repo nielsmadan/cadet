@@ -1,6 +1,6 @@
 use cadet_core::{FieldValue, Priority, Task, TaskKey, TaskUid, revision};
 use cadet_server::storage::sqlite::SqliteStorage;
-use cadet_server::storage::{ScanResult, Storage, StorageError};
+use cadet_server::storage::{ScanResult, Storage, StorageError, WriteIntent};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -109,7 +109,9 @@ async fn assert_contract_projects_and_config_cas(s: &dyn Storage) {
     let mut t = sample_task(1, "active");
     t.state = "doing".into();
     t.fields.insert("count".into(), FieldValue::Int(42));
-    s.put_task("alpha", t.clone(), None).await.unwrap();
+    s.put_task("alpha", t.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
 
     let ScanResult::Snapshot {
         cursor: old_cursor, ..
@@ -216,7 +218,10 @@ async fn assert_contract_task_crud_and_undeclared_fields(s: &dyn Storage) {
         FieldValue::List(vec!["".into(), "x,y".into()]),
     );
 
-    let (rev, seq1) = s.put_task("crud", task.clone(), None).await.unwrap();
+    let (rev, seq1) = s
+        .put_task("crud", task.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
     assert_eq!(seq1, 1);
     assert_eq!(rev, revision(&task));
     assert_eq!(
@@ -228,9 +233,14 @@ async fn assert_contract_task_crud_and_undeclared_fields(s: &dyn Storage) {
     empty_list_task
         .fields
         .insert("items".into(), FieldValue::List(vec![]));
-    s.put_task("crud", empty_list_task.clone(), None)
-        .await
-        .unwrap();
+    s.put_task(
+        "crud",
+        empty_list_task.clone(),
+        None,
+        WriteIntent::default(),
+    )
+    .await
+    .unwrap();
     let got_empty = s
         .get_task("crud", empty_list_task.uid.clone())
         .await
@@ -256,7 +266,12 @@ async fn assert_contract_task_crud_and_undeclared_fields(s: &dyn Storage) {
     let expected_hidden_rev = revision(&hidden_view);
     hidden_view.title = "updated while count undeclared".into();
     let (rev2, _) = s
-        .put_task("crud", hidden_view.clone(), Some(expected_hidden_rev))
+        .put_task(
+            "crud",
+            hidden_view.clone(),
+            Some(expected_hidden_rev),
+            WriteIntent::default(),
+        )
         .await
         .unwrap();
     assert_eq!(rev2, revision(&hidden_view));
@@ -288,7 +303,7 @@ async fn assert_contract_task_crud_and_undeclared_fields(s: &dyn Storage) {
         fields: BTreeMap::new(),
         body: String::new(),
     };
-    s.put_task("crud", minimal_normal.clone(), None)
+    s.put_task("crud", minimal_normal.clone(), None, WriteIntent::default())
         .await
         .unwrap();
     assert_eq!(
@@ -301,7 +316,7 @@ async fn assert_contract_task_crud_and_undeclared_fields(s: &dyn Storage) {
     minimal_normal.uid = TaskUid::generate();
     minimal_normal.key = TaskKey::new("WRK", 3);
     minimal_normal.priority = Priority::Low;
-    s.put_task("crud", minimal_normal.clone(), None)
+    s.put_task("crud", minimal_normal.clone(), None, WriteIntent::default())
         .await
         .unwrap();
     assert_eq!(
@@ -315,7 +330,9 @@ async fn assert_contract_task_crud_and_undeclared_fields(s: &dyn Storage) {
     shrunk.fields.remove("label");
     shrunk.tags = vec!["only-tag".into()];
     shrunk.depends_on.clear();
-    s.put_task("crud", shrunk.clone(), None).await.unwrap();
+    s.put_task("crud", shrunk.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
     let got_shrunk = s
         .get_task("crud", shrunk.uid.clone())
         .await
@@ -332,7 +349,7 @@ async fn assert_contract_task_crud_and_undeclared_fields(s: &dyn Storage) {
     s.save_project_config("crud", hide_count_cfg, None)
         .await
         .unwrap();
-    s.delete_task("crud", shrunk.uid.clone(), None)
+    s.delete_task("crud", shrunk.uid.clone(), None, None)
         .await
         .unwrap();
 
@@ -352,7 +369,7 @@ async fn assert_contract_task_crud_and_undeclared_fields(s: &dyn Storage) {
         fields: BTreeMap::new(),
         body: String::new(),
     };
-    s.put_task("crud", revived_empty.clone(), None)
+    s.put_task("crud", revived_empty.clone(), None, WriteIntent::default())
         .await
         .unwrap();
     s.save_project_config("crud", base_config("crud"), None)
@@ -373,13 +390,13 @@ async fn assert_contract_conditional_writes_and_missing_targets(s: &dyn Storage)
         StorageError::ProjectNotFound(_)
     ));
     assert!(matches!(
-        s.put_task("nope", sample_task(1, "x"), None)
+        s.put_task("nope", sample_task(1, "x"), None, WriteIntent::default())
             .await
             .unwrap_err(),
         StorageError::ProjectNotFound(_)
     ));
     assert!(matches!(
-        s.delete_task("nope", missing_uid.clone(), None)
+        s.delete_task("nope", missing_uid.clone(), None, None)
             .await
             .unwrap_err(),
         StorageError::ProjectNotFound(_)
@@ -404,37 +421,50 @@ async fn assert_contract_conditional_writes_and_missing_targets(s: &dyn Storage)
     let mut task = sample_task(1, "v1");
     let bogus_rev = revision(&task);
     assert!(matches!(
-        s.put_task("cas", task.clone(), Some(bogus_rev))
+        s.put_task("cas", task.clone(), Some(bogus_rev), WriteIntent::default())
             .await
             .unwrap_err(),
         StorageError::RevisionMismatch
     ));
     assert!(matches!(
-        s.delete_task("cas", task.uid.clone(), None)
+        s.delete_task("cas", task.uid.clone(), None, None)
             .await
             .unwrap_err(),
         StorageError::NotFound(_)
     ));
 
-    let (rev1, _) = s.put_task("cas", task.clone(), None).await.unwrap();
+    let (rev1, _) = s
+        .put_task("cas", task.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
     task.title = "v2".into();
     let (rev2, _) = s
-        .put_task("cas", task.clone(), Some(rev1.clone()))
+        .put_task(
+            "cas",
+            task.clone(),
+            Some(rev1.clone()),
+            WriteIntent::default(),
+        )
         .await
         .unwrap();
     assert!(matches!(
-        s.put_task("cas", task.clone(), Some(rev1.clone()))
-            .await
-            .unwrap_err(),
+        s.put_task(
+            "cas",
+            task.clone(),
+            Some(rev1.clone()),
+            WriteIntent::default()
+        )
+        .await
+        .unwrap_err(),
         StorageError::RevisionMismatch
     ));
     assert!(matches!(
-        s.delete_task("cas", task.uid.clone(), Some(rev1))
+        s.delete_task("cas", task.uid.clone(), Some(rev1), None)
             .await
             .unwrap_err(),
         StorageError::RevisionMismatch
     ));
-    s.delete_task("cas", task.uid.clone(), Some(rev2))
+    s.delete_task("cas", task.uid.clone(), Some(rev2), None)
         .await
         .unwrap();
     assert!(s.get_task("cas", task.uid).await.unwrap().is_none());
@@ -490,8 +520,12 @@ async fn assert_contract_unowned_task_uids(s: &dyn Storage) {
         .fields
         .insert("owner".into(), FieldValue::Str("alice".into()));
     let unowned = sample_task(2, "unowned");
-    s.put_task("owned", owned, None).await.unwrap();
-    s.put_task("owned", unowned.clone(), None).await.unwrap();
+    s.put_task("owned", owned, None, WriteIntent::default())
+        .await
+        .unwrap();
+    s.put_task("owned", unowned.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
 
     let uids = s.unowned_task_uids("owned").await.unwrap();
     assert_eq!(uids, vec![unowned.uid]);
@@ -527,8 +561,12 @@ async fn assert_contract_cross_project_isolation(s: &dyn Storage) {
         .fields
         .insert("owner".into(), FieldValue::Str("bob".into()));
 
-    s.put_task("iso-a", task_a.clone(), None).await.unwrap();
-    s.put_task("iso-b", task_b.clone(), None).await.unwrap();
+    s.put_task("iso-a", task_a.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
+    s.put_task("iso-b", task_b.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
 
     assert_eq!(
         s.unowned_task_uids("iso-a").await.unwrap(),
@@ -551,7 +589,7 @@ async fn assert_contract_cross_project_isolation(s: &dyn Storage) {
         Some(task_b.clone())
     );
 
-    s.delete_task("iso-a", shared_uid.clone(), None)
+    s.delete_task("iso-a", shared_uid.clone(), None, None)
         .await
         .unwrap();
     assert!(
@@ -613,7 +651,7 @@ async fn allocate_key_number_is_monotonic_and_concurrent() {
 
     let jumped = sample_task(50, "jumped");
     storage
-        .put_task("keys", jumped.clone(), None)
+        .put_task("keys", jumped.clone(), None, WriteIntent::default())
         .await
         .unwrap();
     assert_eq!(
@@ -621,7 +659,10 @@ async fn allocate_key_number_is_monotonic_and_concurrent() {
         51
     );
 
-    storage.delete_task("keys", jumped.uid, None).await.unwrap();
+    storage
+        .delete_task("keys", jumped.uid, None, None)
+        .await
+        .unwrap();
     assert_eq!(
         storage.allocate_key_number("keys", "WRK").await.unwrap(),
         52
@@ -630,7 +671,7 @@ async fn allocate_key_number_is_monotonic_and_concurrent() {
     let mut foreign_prefix = sample_task(500, "foreign prefix");
     foreign_prefix.key = TaskKey::new("OTH", 500);
     storage
-        .put_task("keys", foreign_prefix, None)
+        .put_task("keys", foreign_prefix, None, WriteIntent::default())
         .await
         .unwrap();
     assert_eq!(
@@ -640,7 +681,10 @@ async fn allocate_key_number_is_monotonic_and_concurrent() {
 
     let mut max_task = sample_task(1, "max key");
     max_task.key = TaskKey::new("WRK", u32::MAX);
-    storage.put_task("keys", max_task, None).await.unwrap();
+    storage
+        .put_task("keys", max_task, None, WriteIntent::default())
+        .await
+        .unwrap();
     let exhausted = storage
         .allocate_key_number("keys", "WRK")
         .await
@@ -689,8 +733,14 @@ async fn multi_client_cursors_tombstone_retention_and_epoch_fallback() {
 
     let t1 = sample_task(1, "one");
     let t2 = sample_task(2, "two");
-    storage.put_task("sync", t1.clone(), None).await.unwrap();
-    storage.put_task("sync", t2.clone(), None).await.unwrap();
+    storage
+        .put_task("sync", t1.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
+    storage
+        .put_task("sync", t2.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
 
     let ScanResult::Delta {
         upserts: legacy_upserts,
@@ -718,7 +768,7 @@ async fn multi_client_cursors_tombstone_retention_and_epoch_fallback() {
     }
 
     storage
-        .delete_task("sync", t1.uid.clone(), None)
+        .delete_task("sync", t1.uid.clone(), None, None)
         .await
         .unwrap();
 
@@ -747,7 +797,10 @@ async fn multi_client_cursors_tombstone_retention_and_epoch_fallback() {
     };
     assert_eq!(client_b_deletes, vec![t1.uid.clone()]);
 
-    storage.put_task("sync", t1.clone(), None).await.unwrap();
+    storage
+        .put_task("sync", t1.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
     let ScanResult::Delta {
         upserts: revived,
         deletes: revived_deletes,
@@ -761,7 +814,7 @@ async fn multi_client_cursors_tombstone_retention_and_epoch_fallback() {
     assert!(revived_deletes.is_empty());
 
     storage
-        .delete_task("sync", t2.uid.clone(), None)
+        .delete_task("sync", t2.uid.clone(), None, None)
         .await
         .unwrap();
     let ScanResult::Delta {
@@ -828,12 +881,15 @@ async fn multi_client_cursors_tombstone_retention_and_epoch_fallback() {
         .await
         .unwrap();
     let tk = sample_task(1, "kept tombstone");
-    forever.put_task("keep", tk.clone(), None).await.unwrap();
+    forever
+        .put_task("keep", tk.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
     let ScanResult::Snapshot { cursor: c0, .. } = forever.scan("keep", None).await.unwrap() else {
         panic!("expected snapshot");
     };
     forever
-        .delete_task("keep", tk.uid.clone(), None)
+        .delete_task("keep", tk.uid.clone(), None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -854,7 +910,12 @@ async fn multi_client_cursors_tombstone_retention_and_epoch_fallback() {
         .unwrap();
     let other_task = sample_task(1, "other");
     storage
-        .put_task("sync-other", other_task.clone(), None)
+        .put_task(
+            "sync-other",
+            other_task.clone(),
+            None,
+            WriteIntent::default(),
+        )
         .await
         .unwrap();
     let ScanResult::Snapshot {
@@ -865,7 +926,7 @@ async fn multi_client_cursors_tombstone_retention_and_epoch_fallback() {
         panic!("expected snapshot");
     };
     storage
-        .delete_task("sync-other", other_task.uid.clone(), None)
+        .delete_task("sync-other", other_task.uid.clone(), None, None)
         .await
         .unwrap();
     let other_after_prune = storage
@@ -898,8 +959,14 @@ async fn delete_task_auto_prunes_expired_tombstones() {
 
     let t1 = sample_task(1, "first");
     let t2 = sample_task(2, "second");
-    storage.put_task("auto", t1.clone(), None).await.unwrap();
-    storage.put_task("auto", t2.clone(), None).await.unwrap();
+    storage
+        .put_task("auto", t1.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
+    storage
+        .put_task("auto", t2.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
 
     let ScanResult::Snapshot {
         cursor: before_deletes,
@@ -910,7 +977,7 @@ async fn delete_task_auto_prunes_expired_tombstones() {
     };
 
     storage
-        .delete_task("auto", t1.uid.clone(), None)
+        .delete_task("auto", t1.uid.clone(), None, None)
         .await
         .unwrap();
 
@@ -923,7 +990,7 @@ async fn delete_task_auto_prunes_expired_tombstones() {
     drop(raw);
 
     storage
-        .delete_task("auto", t2.uid.clone(), None)
+        .delete_task("auto", t2.uid.clone(), None, None)
         .await
         .unwrap();
 
@@ -1010,7 +1077,10 @@ async fn concurrent_wal_writers_and_readers_stay_consistent() {
                     "count".into(),
                     FieldValue::Int((w * 1000 + i * 10 + 1) as i64),
                 );
-                let (_, seq1) = s.put_task("wal", t.clone(), None).await.unwrap();
+                let (_, seq1) = s
+                    .put_task("wal", t.clone(), None, WriteIntent::default())
+                    .await
+                    .unwrap();
                 seqs.lock().await.push(seq1);
 
                 t.title = format!("w{w}-i{i}-v2");
@@ -1020,11 +1090,14 @@ async fn concurrent_wal_writers_and_readers_stay_consistent() {
                     "count".into(),
                     FieldValue::Int((w * 1000 + i * 10 + 2) as i64),
                 );
-                let (_, seq2) = s.put_task("wal", t.clone(), None).await.unwrap();
+                let (_, seq2) = s
+                    .put_task("wal", t.clone(), None, WriteIntent::default())
+                    .await
+                    .unwrap();
                 seqs.lock().await.push(seq2);
 
                 if i % 3 == 0 {
-                    let seq3 = s.delete_task("wal", t.uid, None).await.unwrap();
+                    let seq3 = s.delete_task("wal", t.uid, None, None).await.unwrap();
                     seqs.lock().await.push(seq3);
                 }
             }

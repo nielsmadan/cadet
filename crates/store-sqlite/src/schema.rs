@@ -91,6 +91,23 @@ CREATE TABLE IF NOT EXISTS cursors (
     project TEXT PRIMARY KEY,
     cursor  BLOB NOT NULL
 );
+-- The store each project's rows were built from.
+CREATE TABLE IF NOT EXISTS sources (
+    project  TEXT PRIMARY KEY,
+    location TEXT NOT NULL,
+    store_id TEXT
+);
+CREATE TABLE IF NOT EXISTS snapshots (
+    project       TEXT PRIMARY KEY,
+    snapshot_hash TEXT NOT NULL,
+    change_seq    INTEGER NOT NULL
+);
+-- Key numbers handed to a client that has not created its task yet.
+CREATE TABLE IF NOT EXISTS key_reservations (
+    project TEXT NOT NULL,
+    key_num INTEGER NOT NULL,
+    PRIMARY KEY (project, key_num)
+);
 "#;
 
 /// Created separately from `DDL` because it can legitimately fail on an index
