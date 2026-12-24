@@ -7,10 +7,6 @@ pub fn path(root: &Path) -> PathBuf {
     root.join("credentials.toml")
 }
 
-pub fn exists(root: &Path) -> bool {
-    path(root).exists()
-}
-
 pub struct Token {
     pub(crate) value: String,
     pub(crate) warnings: Vec<String>,
@@ -202,6 +198,7 @@ fn stored_url(doc: &toml_edit::DocumentMut, source: &str) -> Option<String> {
     normalize_base_url(raw).ok()
 }
 
+// Callers of these hold the registry lock (`Registry::update`), or two saves lose one token.
 pub fn save_source_token(root: &Path, source: &str, url: &str, token: &str) -> Result<(), String> {
     let token = validate_token(token)?;
     save_entry(root, "sources", source, &[("url", url), ("token", &token)])

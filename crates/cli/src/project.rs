@@ -731,14 +731,12 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
                 let index = SqliteIndex::open(&reg.index_path()).map_err(|e| e.to_string())?;
                 index.purge_project(&id).map_err(|e| e.to_string())?;
             }
-            if credentials::exists(&reg.root) {
-                credentials::remove_project_token(&reg.root, &id)?;
-            }
             let was_default = reg.update(|reg| {
                 let was_default = reg.default.as_deref() == Some(id.as_str());
                 if !reg.remove_project(&id) {
                     return Err(unknown_project(reg, &id));
                 }
+                credentials::remove_project_token(&reg.root, &id)?;
                 Ok(was_default)
             })?;
             let untouched = if removed_backend == Some(BackendKind::Remote) {
@@ -830,14 +828,16 @@ fn lock_registration(
 }
 
 fn register(reg: &mut Registry, project: Project) -> Result<(), String> {
-    reg.update(|reg| {
-        reg.check_new_id(&project.id)?;
-        if reg.default.is_none() {
-            reg.default = Some(project.id.clone());
-        }
-        reg.upsert_project(project);
-        Ok(())
-    })
+    reg.update(|reg| put_project(reg, project))
+}
+
+fn put_project(reg: &mut Registry, project: Project) -> Result<(), String> {
+    reg.check_new_id(&project.id)?;
+    if reg.default.is_none() {
+        reg.default = Some(project.id.clone());
+    }
+    reg.upsert_project(project);
+    Ok(())
 }
 
 /// Two new subcommands and a listing line, all reading the same `dirs`
@@ -1392,29 +1392,29 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
     }
 
     let _lock = lock_registration(reg, &id, existing_project.as_ref())?;
-    if let Some(ref tok) = explicit_token {
-        credentials::save_project_token(&reg.root, &id, tok)?;
-    } else if origin_changed && credentials::exists(&reg.root) {
-        credentials::remove_project_token(&reg.root, &id)?;
-    }
     if target_changed && reg.index_path().exists() {
         let index = SqliteIndex::open(&reg.index_path()).map_err(|e| e.to_string())?;
         index.purge_project(&id).map_err(|e| e.to_string())?;
     }
-    register(
-        reg,
-        Project {
-            id: id.clone(),
-            path: None,
-            place: None,
-            backend: BackendKind::Remote,
-            url: Some(url.clone()),
-            remote_project,
-            token_env,
-            source: None,
-            dirs,
-        },
-    )?;
+    let project = Project {
+        id: id.clone(),
+        path: None,
+        place: None,
+        backend: BackendKind::Remote,
+        url: Some(url.clone()),
+        remote_project,
+        token_env,
+        source: None,
+        dirs,
+    };
+    reg.update(|reg| {
+        put_project(reg, project)?;
+        match &explicit_token {
+            Some(token) => credentials::save_project_token(&reg.root, &id, token),
+            None if origin_changed => credentials::remove_project_token(&reg.root, &id),
+            None => Ok(()),
+        }
+    })?;
     let action = if existed { "attached" } else { "created" };
     if remote_id != id {
         println!("{action} remote project `{id}` ({remote_id}) at {url}");

@@ -758,3 +758,48 @@ fn control_characters_from_a_server_are_escaped() {
         }
     }
 }
+
+#[test]
+fn project_commands_wait_for_the_registry_lock_before_changing_a_token() {
+    const OTHER: &str = "[sources.other]\nurl = \"http://o\"\ntoken = \"o\"\n\n";
+    let m = Machines::new();
+    let url = m.url();
+    let attach = [
+        "project",
+        "add",
+        "mine",
+        "--backend",
+        "remote",
+        "--url",
+        &url,
+        "--remote-project",
+        "work",
+        "--token",
+        TOKEN,
+    ];
+    let path = m.mac().join("credentials.toml");
+    for args in [&attach[..], &["project", "rm", "mine"]] {
+        let before = std::fs::read_to_string(&path).unwrap();
+        let lock = std::fs::File::options()
+            .write(true)
+            .open(m.mac().join("locks/registry"))
+            .unwrap();
+        lock.lock().unwrap();
+        let mac = m.mac();
+        std::thread::scope(|scope| {
+            let command = scope.spawn(|| run(&mac, args));
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            assert!(!command.is_finished(), "{args:?}");
+            let during = std::fs::read_to_string(&path).unwrap();
+            assert!(during == before, "{args:?} changed the file under the lock");
+            std::fs::write(&path, format!("{OTHER}{before}")).unwrap();
+            lock.unlock().unwrap();
+            let ran = command.join().unwrap();
+            assert!(ran.ok, "{args:?}: {}", ran.err);
+        });
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("[sources.other]"), "{args:?} lost a token");
+        assert_eq!(after.contains("[projects.mine]"), args[1] == "add");
+        std::fs::write(&path, after.replace(OTHER, "")).unwrap();
+    }
+}
