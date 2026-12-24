@@ -93,8 +93,7 @@ fn connect_configured(
         name,
         &config.url,
         config.token_env.as_deref(),
-    )
-    .map_err(SourceError::Config)?;
+    )?;
     connect(config, token, warn)
 }
 

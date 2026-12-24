@@ -7,11 +7,12 @@ use gpui::{
 use gpui_component::input::{Input, InputState};
 use gpui_component::{h_flex, v_flex};
 
+use crate::remote::{ProblemKind, RemoteNotice, format_synced};
 use crate::service::{ProjectSnapshot, TaskRow, project_display_name};
 use crate::state::{AppModel, NavTarget, SmartView, TaskGroup};
 use crate::theme::CadetPalette;
 use crate::views::glyphs::{
-    backend_pill, due_color, format_due_label, kbd_hint, priority_icon, priority_label,
+    backend_pill, clickable, due_color, format_due_label, kbd_hint, priority_icon, priority_label,
     project_monogram, state_status_category, status_glyph, svg_icon, task_status_category,
 };
 use crate::window::CadetWindow;
@@ -62,7 +63,7 @@ pub fn render_list_view(props: ListViewProps<'_>) -> AnyElement {
 
     let header = render_header(model, total_visible, active_requests, palette, &weak);
     let filter_bar = render_filter_bar(model, search_input, palette, &weak);
-    let banners = render_banners(model, notices, palette, &weak);
+    let banners = render_banners(model, notices, today, palette, &weak);
 
     let body: AnyElement = if !model.workspace_loaded {
         render_loading_workspace(palette)
@@ -515,6 +516,7 @@ fn filter_pill(
 fn render_banners(
     model: &AppModel,
     notices: &[String],
+    today: jiff::civil::Date,
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
 ) -> Vec<AnyElement> {
@@ -529,9 +531,23 @@ fn render_banners(
         ));
     }
 
+    if let Some(err) = &model.snapshot.sources_error {
+        banners.push(banner_box(format!("Sources: {err}"), true, None, palette));
+    }
+
     for msg in notices {
         banners.push(banner_box(msg.clone(), false, None, palette));
     }
+
+    let remote = match &model.nav {
+        NavTarget::Project(id) => model.project_notice(id).into_iter().collect(),
+        NavTarget::Smart(_) => model.remote_notices(),
+    };
+    banners.extend(
+        remote
+            .into_iter()
+            .map(|notice| render_remote_notice(notice, today, palette, weak)),
+    );
 
     let projects: Vec<&ProjectSnapshot> = match &model.nav {
         NavTarget::Project(id) => model.project_snapshot(id).into_iter().collect(),
@@ -546,7 +562,9 @@ fn render_banners(
     for proj in projects {
         let name = project_display_name(&proj.project, proj.config.as_ref());
         let is_smart = matches!(model.nav, NavTarget::Smart(_));
-        if let Some(err) = &proj.error {
+        if let Some(err) = &proj.error
+            && model.remote_problem(&proj.project.id).is_none()
+        {
             let msg = if is_smart {
                 format!("{name}: {err}")
             } else {
@@ -607,7 +625,71 @@ fn render_banners(
     banners
 }
 
-fn banner_box(
+pub fn render_remote_notice(
+    notice: RemoteNotice,
+    today: jiff::civil::Date,
+    palette: &CadetPalette,
+    weak: &WeakEntity<CadetWindow>,
+) -> AnyElement {
+    let message = match notice.synced_ms {
+        Some(ms) => format!(
+            "{} Showing tasks as of {}.",
+            notice.message,
+            format_synced(ms, today, &jiff::tz::TimeZone::system())
+        ),
+        None => notice.message,
+    };
+    let is_error = notice.problem.needs_settings() || notice.problem.kind == ProblemKind::Failed;
+    let accent = if is_error {
+        palette.danger
+    } else {
+        palette.warning
+    };
+    let opens_settings = notice.source.is_some() && notice.problem.needs_settings();
+    let weak = weak.clone();
+    let source = notice.source;
+    let project_id = notice.project_id;
+    let button = div()
+        .id(format!(
+            "remote-notice-{}",
+            source.as_deref().or(project_id.as_deref()).unwrap_or("")
+        ))
+        .flex_shrink_0()
+        .h(px(22.))
+        .px(px(8.))
+        .rounded(px(4.))
+        .bg(accent.alpha(0.18))
+        .border_1()
+        .border_color(accent.alpha(0.5))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.text_primary)
+        .hover(|s| s.bg(accent.alpha(0.28)))
+        .on_click(move |_, _, cx| {
+            let _ = weak.update(cx, |this, cx| match (&source, &project_id) {
+                (Some(name), _) if opens_settings => {
+                    this.open_source_settings(Some(name.clone()), cx);
+                }
+                (Some(name), _) => this.request_refresh_source(name, cx),
+                (None, Some(id)) => {
+                    this.request_refresh_project(id, cx);
+                }
+                (None, None) => {}
+            });
+        })
+        .child(if opens_settings {
+            "Open Settings"
+        } else {
+            "Try Again"
+        })
+        .into_any_element();
+    banner_box(message, is_error, Some(button), palette)
+}
+
+pub fn banner_box(
     message: String,
     is_error: bool,
     action: Option<AnyElement>,
@@ -747,6 +829,8 @@ fn render_task_row(
     let ref_click = task_ref.clone();
     let weak_status = weak.clone();
     let ref_status = task_ref.clone();
+    let editable = model.edit_block(&row.project_id).is_none();
+    let status_id = format!("task-status-{}-{}", row.project_id, row.summary.uid);
     let is_terminal = row.is_terminal;
     let is_blocked = !row.waits.is_empty();
     let eligibility_unknown = row.eligibility_unknown;
@@ -803,27 +887,26 @@ fn render_task_row(
         })
         .child(
             div()
-                .id(format!(
-                    "task-status-{}-{}",
-                    row.project_id, row.summary.uid
-                ))
+                .id(status_id.clone())
+                .debug_selector(move || status_id)
                 .size(px(20.))
                 .flex_shrink_0()
                 .rounded(px(4.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .hover(|s| s.bg(palette.surface_elevated))
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    let _ = weak_status.update(cx, |this, cx| {
-                        if is_terminal {
-                            this.select_task_row(ref_status.clone(), false, window, cx);
-                            this.open_state_picker(window, cx);
-                        } else {
-                            this.request_complete_task(ref_status.clone(), cx);
-                        }
-                    });
+                .map(|el| {
+                    clickable(el, editable, palette.surface_elevated, move |window, cx| {
+                        cx.stop_propagation();
+                        let _ = weak_status.update(cx, |this, cx| {
+                            if is_terminal {
+                                this.select_task_row(ref_status.clone(), false, window, cx);
+                                this.open_state_picker(window, cx);
+                            } else {
+                                this.request_complete_task(ref_status.clone(), cx);
+                            }
+                        });
+                    })
                 })
                 .child(status_glyph(category, palette, 14.)),
         )

@@ -144,6 +144,33 @@ because the server also omits a project it cannot read at that moment.
 A registered project whose id contains `/` keeps working, and hides a source's project of the same
 id; `source ls` says so. Cadet refuses to create a new overlap.
 
+### Sources in the desktop app
+
+Preferences (`Cmd+,`) > Sources adds, edits and removes the same `[sources.<name>]` entries and
+tokens as `cadet source`. The app looks at both files every two seconds, so a change made by the
+CLI or by hand appears without a restart. A name cannot be changed in the form.
+
+When the address is plain HTTP to another machine, the form says so and sends the token only after
+you press "Send Token over HTTP". For a source that was added elsewhere the app connects and shows
+a standing warning in Preferences.
+
+The app draws each source's projects from the last known state and then asks the source: at start,
+when the window becomes active (at most every 10 seconds), on a manual refresh, and every 60
+seconds while the window is active. Each time it makes one request for the list and reads each
+listed project. A server that serves Markdown folders scans the whole folder for that.
+
+| Shown | Meaning | What to do |
+|---|---|---|
+| unreachable | The server does not answer, or not within 15 seconds | Start it or check the network. The app keeps asking |
+| token rejected | The server refuses the token | Enter a new one in Preferences |
+| no token | No token is stored for this address, or the `token_env` variable is not set in the app. An app opened from the Dock or Finder does not see variables set in your shell | Store a token, or start `cadet-desktop` from a terminal |
+| config error | The entry in `config.toml` cannot be used | Correct it there |
+| not available, not served | The source answers, but not for this one project | Look at the project on its server. The other projects are not affected |
+
+Editing is off in each of these cases and tasks show when they were last read. Text you have
+already typed stays in its field and can be saved once the source answers again. Undo, adopting
+notes and opening the file in an editor work only on local Markdown projects.
+
 ## Remote credentials: `credentials.toml`
 
 A single remote project registers with:

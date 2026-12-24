@@ -1,11 +1,12 @@
 use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
-use cadet_registry::{CadetSource, MissingStore, Registry};
+use cadet_registry::{CadetSource, MissingStore, Project, Registry};
 use cadet_server::http::{AppState, build_router};
 use cadet_server::storage::Storage;
 use cadet_server::storage::sqlite::SqliteStorage;
 use cadet_sources::{
-    SourceError, check_source, find_project, forget_project, known_sources, open_project,
-    refresh_source, refresh_sources, remove_source, replace_source_token, save_source,
+    SourceError, check_source, find_project, forget_project, known_sources, open_cached,
+    open_project, refresh_source, refresh_sources, remove_source, replace_source_token,
+    save_source,
 };
 use cadet_store_sqlite::SqliteIndex;
 use std::net::SocketAddr;
@@ -172,6 +173,43 @@ fn what_is_known_is_read_without_asking_the_source() {
 }
 
 #[test]
+fn cached_tasks_open_without_a_token_the_project_lock_or_the_source() {
+    let home = tempfile::tempdir().unwrap();
+    let mut reg = registry(home.path());
+    let server = Server::cadet(&["fleet"]);
+    add(&mut reg, "studio", &server.url(), 1_000);
+    let project = find_project(&reg, "studio/fleet", 0, QUIET)
+        .unwrap()
+        .unwrap();
+    assert!(open_cached(&reg, &project).unwrap().is_none());
+
+    let lock = reg.lock_tasks(&project, |_| {}).unwrap();
+    let opened = open_project(&reg, &project, &lock, MissingStore::Create, None).unwrap();
+    opened.app.reconcile(2_000).unwrap();
+    let added = opened.app.add("kept for later").unwrap();
+    drop(server);
+    std::fs::remove_file(home.path().join("credentials.toml")).unwrap();
+
+    let cached = open_cached(&reg, &project).unwrap().unwrap();
+    let list = cached.cached_list().unwrap();
+    assert_eq!(list.config.name, "fleet");
+    assert_eq!(list.synced_ms, Some(2_000));
+    assert_eq!(list.tasks[0].title, "kept for later");
+    assert!(list.eligibility[added.uid.as_str()].is_eligible);
+    assert_eq!(
+        cached.cached_detail(&added.uid).unwrap().task.key,
+        added.key
+    );
+
+    let moved = Project {
+        url: Some("http://127.0.0.1:1".into()),
+        ..project.clone()
+    };
+    assert!(open_cached(&reg, &moved).unwrap().is_none());
+    assert!(open_cached(&reg, &project).unwrap().is_some());
+}
+
+#[test]
 fn failures_are_told_apart() {
     let home = tempfile::tempdir().unwrap();
     let mut reg = registry(home.path());
@@ -218,7 +256,7 @@ fn failures_are_told_apart() {
     assert!(of("good").is_ok());
     assert!(matches!(of("rejects"), Err(SourceError::TokenRejected(_))));
     assert!(matches!(of("odd"), Err(SourceError::Config(_))));
-    assert!(matches!(of("untold"), Err(SourceError::Config(_))));
+    assert!(matches!(of("untold"), Err(SourceError::NoToken(_))));
     assert!(matches!(of("gone"), Err(SourceError::Unreachable(_))));
     assert!(matches!(of("web"), Err(SourceError::Failed(_))));
     assert!(matches!(of("broken"), Err(SourceError::Failed(_))));
@@ -322,7 +360,7 @@ fn a_stored_token_does_not_follow_a_source_to_another_address() {
     let err = check_source(&reg, "studio", source(&second.url()), None, true, QUIET)
         .err()
         .unwrap();
-    assert!(matches!(err, SourceError::Config(_)), "{err}");
+    assert!(matches!(err, SourceError::NoToken(_)), "{err}");
 
     let path = home.path().join("config.toml");
     let config = std::fs::read_to_string(&path).unwrap();

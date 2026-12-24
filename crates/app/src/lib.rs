@@ -1,3 +1,4 @@
+mod cached;
 mod dependency;
 mod folder;
 pub mod git;
@@ -5,6 +6,7 @@ pub mod reconcile;
 pub mod serve;
 pub mod shorthand;
 pub mod write;
+pub use cached::{CachedDetail, CachedList};
 pub use cadet_core::RejectReason;
 pub use dependency::TaskEligibility;
 pub use git::*;

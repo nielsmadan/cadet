@@ -40,8 +40,7 @@ pub fn check_source(
             name,
             &config.url,
             config.token_env.as_deref(),
-        )
-        .map_err(SourceError::Config)?,
+        )?,
     };
     let projects = ask(name, &connect(&config, token, warn)?)?;
     Ok(CheckedSource {

@@ -9,13 +9,16 @@ use cadet_core::{Priority, ProjectConfig};
 use cadet_registry::BackendKind;
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, EntityId,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Subscription, TitlebarOptions, WeakEntity,
     Window, WindowBounds, WindowId, WindowOptions, div, prelude::FluentBuilder as _, px, size,
 };
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dialog::DialogId;
 use gpui_component::tab::{Tab, TabBar};
-use gpui_component::{ActiveTheme as _, Root, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{
+    ActiveTheme as _, Root, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_shortcutkit::action::{ActionRef, BindingId, ShortcutAction};
 use gpui_shortcutkit::core::define_actions;
 use gpui_shortcutkit::core_registry::{RegistryError, ShortcutRegistry};
@@ -32,9 +35,12 @@ use gpui_shortcutkit::{
 };
 
 use crate::prefs::{DesktopPrefs, ThemeMode};
+use crate::remote::RemoteProblem;
 use crate::service::{TaskDetailData, TaskRef, TaskRow, project_display_name};
 use crate::state::{AppModel, Route, SmartView, allowed_transitions};
 use crate::theme::CadetPalette;
+use crate::views::sources::SourcesView;
+use crate::window::CadetWindow;
 
 pub const CTX_APP: &str = "cadet.app";
 pub const CTX_LIST: &str = "cadet.list";
@@ -307,6 +313,9 @@ pub enum WindowCommand {
     DeleteTask(TaskRef),
     OpenExternalEditor(TaskRef),
     SetThemeMode(ThemeMode),
+    AddSource,
+    RefreshSource(String),
+    EditSource(String),
 }
 
 pub type CommandHandler = Rc<dyn Fn(WindowCommand, Option<&mut Window>, &mut App)>;
@@ -347,6 +356,7 @@ pub struct CommandFocusTask {
 #[derive(Debug, Clone, Default)]
 pub struct CommandContext {
     pub projects: Vec<CommandProjectInfo>,
+    pub sources: Vec<String>,
     pub tasks: Vec<CommandTaskInfo>,
     pub focused_task: Option<CommandFocusTask>,
     pub undo_target_project: Option<String>,
@@ -446,6 +456,11 @@ impl CommandContext {
 
         Self {
             projects,
+            sources: model
+                .sources
+                .iter()
+                .map(|state| state.source.name.clone())
+                .collect(),
             tasks,
             focused_task,
             undo_target_project: model.undo_target_project(),
@@ -640,6 +655,34 @@ impl CommandProvider for CadetCommandProvider {
                     vec!["adopt".into(), "pending".into(), proj.id.clone()],
                     handler.clone(),
                     WindowCommand::AdoptPending(proj.id.clone()),
+                ));
+            }
+        }
+
+        commands.push(make_command(
+            "source-add".into(),
+            "Add Source…".into(),
+            Some("Projects of another machine".into()),
+            vec!["source".into(), "remote".into(), "server".into()],
+            handler.clone(),
+            WindowCommand::AddSource,
+        ));
+        for name in &ctx.sources {
+            for (action, label, command) in [
+                (
+                    "refresh",
+                    "Refresh",
+                    WindowCommand::RefreshSource(name.clone()),
+                ),
+                ("edit", "Settings…", WindowCommand::EditSource(name.clone())),
+            ] {
+                commands.push(make_command(
+                    format!("source:{name}:{action}"),
+                    format!("Source {name}: {label}"),
+                    None,
+                    vec!["source".into(), name.clone(), action.into()],
+                    handler.clone(),
+                    command,
                 ));
             }
         }
@@ -1238,6 +1281,14 @@ fn open_legend_sheet_with_view(
     (dialog_id, legend_view)
 }
 
+// Where Preferences opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsTarget {
+    Shortcuts,
+    NewSource,
+    Source(Option<String>),
+}
+
 #[derive(Clone, Copy, Default)]
 pub enum SecondaryWindowSlot {
     #[default]
@@ -1267,11 +1318,14 @@ pub struct SettingsCallbacks {
     pub set_hints_enabled: HintsToggleHandler,
     pub get_persistence_notice: NoticeGetter,
     pub get_global_activator_error: NoticeGetter,
+    pub cadet: WeakEntity<CadetWindow>,
 }
 
 pub struct SettingsWindow {
     registry: Entity<GpuiShortcutRegistry>,
     preferences_view: Entity<ShortcutPreferencesView>,
+    sources_view: Entity<SourcesView>,
+    shows_sources: bool,
     callbacks: SettingsCallbacks,
     last_hints_enabled: bool,
     _subscriptions: Vec<Subscription>,
@@ -1308,13 +1362,31 @@ impl SettingsWindow {
             }
             cx.notify();
         });
+        let sources_view = cx.new(|cx| SourcesView::new(callbacks.cadet.clone(), cx));
         Self {
             registry,
             preferences_view,
+            sources_view,
+            shows_sources: false,
             callbacks,
             last_hints_enabled,
             _subscriptions: vec![reg_sub],
         }
+    }
+
+    pub fn sources_view(&self) -> &Entity<SourcesView> {
+        &self.sources_view
+    }
+
+    pub fn show(&mut self, target: SettingsTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.shows_sources = target != SettingsTarget::Shortcuts;
+        self.sources_view.update(cx, |view, cx| match target {
+            SettingsTarget::NewSource => view.open_new(window, cx),
+            SettingsTarget::Source(Some(name)) => view.open_source(&name, window, cx),
+            SettingsTarget::Source(None) => view.focus_list(cx),
+            SettingsTarget::Shortcuts => {}
+        });
+        cx.notify();
     }
 
     pub fn preferences_view(&self) -> &Entity<ShortcutPreferencesView> {
@@ -1373,6 +1445,23 @@ impl Render for SettingsWindow {
         let secondary = cx.theme().secondary;
         let muted = cx.theme().muted_foreground;
         let weak_theme = cx.weak_entity();
+        let shows_sources = self.shows_sources;
+        let section = |label: &'static str, target: SettingsTarget| {
+            let is_shown = shows_sources == (target != SettingsTarget::Shortcuts);
+            Button::new(label)
+                .small()
+                .ghost()
+                .selected(is_shown)
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.show(target.clone(), window, cx);
+                }))
+        };
+        let body = if self.shows_sources {
+            self.sources_view.clone().into_any_element()
+        } else {
+            self.preferences_view.clone().into_any_element()
+        };
 
         let content = v_flex()
             .size_full()
@@ -1388,10 +1477,10 @@ impl Render for SettingsWindow {
                     .justify_between()
                     .gap_4()
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Preferences"),
+                        h_flex()
+                            .gap_1()
+                            .child(section("Shortcuts", SettingsTarget::Shortcuts))
+                            .child(section("Sources", SettingsTarget::Source(None))),
                     )
                     .child(
                         h_flex().gap_4().items_center().child(
@@ -1445,7 +1534,7 @@ impl Render for SettingsWindow {
                             .border_1()
                             .border_color(border)
                             .bg(secondary)
-                            .child(self.preferences_view.clone()),
+                            .child(body),
                     ),
             );
 
@@ -1487,18 +1576,30 @@ impl SettingsWindowController {
         self.active_view.borrow().as_ref().and_then(|w| w.upgrade())
     }
 
+    pub fn source_changed(&self, name: String, result: Result<(), RemoteProblem>, cx: &mut App) {
+        if let Some(view) = self.active_view() {
+            let sources = view.read(cx).sources_view.clone();
+            sources.update(cx, |view, cx| view.source_changed(&name, result, cx));
+        }
+    }
+
     pub fn open_or_focus(
         &self,
         registry: Entity<GpuiShortcutRegistry>,
         callbacks: SettingsCallbacks,
+        target: Option<SettingsTarget>,
         cx: &mut App,
     ) {
         match *self.slot.borrow() {
             SecondaryWindowSlot::Opening => return,
             SecondaryWindowSlot::Open(handle) => {
                 if cx.windows().contains(&handle) {
+                    let view = self.active_view();
                     cx.defer(move |cx| {
-                        let _ = handle.update(cx, |_, window, _| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            if let Some((view, target)) = view.zip(target) {
+                                view.update(cx, |view, cx| view.show(target, window, cx));
+                            }
                             window.activate_window();
                         });
                         cx.activate(true);
@@ -1527,6 +1628,9 @@ impl SettingsWindowController {
         let open_task = cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| SettingsWindow::new(registry, callbacks, window, cx));
             *active_view.borrow_mut() = Some(view.downgrade());
+            if let Some(target) = target {
+                view.update(cx, |view, cx| view.show(target, window, cx));
+            }
             window.activate_window();
             cx.new(|cx| Root::new(view, window, cx))
         });
@@ -1618,6 +1722,7 @@ mod tests {
             can_undo: true,
             reconciled_clean: true,
             known_paths: std::collections::HashSet::new(),
+            remote: None,
         }
     }
 
@@ -2076,19 +2181,20 @@ mod tests {
             set_hints_enabled: Rc::new(move |enabled, _| hints_cb.borrow_mut().push(enabled)),
             get_persistence_notice: Rc::new(|_| None),
             get_global_activator_error: Rc::new(|_| None),
+            cadet: WeakEntity::new_invalid(),
         };
 
         let controller = cx.update(SettingsWindowController::new);
         cx.update(|cx| {
-            controller.open_or_focus(runtime.registry.clone(), callbacks.clone(), cx);
-            controller.open_or_focus(runtime.registry.clone(), callbacks.clone(), cx);
+            controller.open_or_focus(runtime.registry.clone(), callbacks.clone(), None, cx);
+            controller.open_or_focus(runtime.registry.clone(), callbacks.clone(), None, cx);
         });
         cx.run_until_parked();
         assert_eq!(cx.read(|cx| cx.windows().len()), 1);
         let first_handle = controller.slot().handle().expect("settings window open");
 
         cx.update(|cx| {
-            controller.open_or_focus(runtime.registry.clone(), callbacks.clone(), cx);
+            controller.open_or_focus(runtime.registry.clone(), callbacks.clone(), None, cx);
         });
         cx.run_until_parked();
         assert_eq!(cx.read(|cx| cx.windows().len()), 1);
@@ -2167,6 +2273,7 @@ mod tests {
             set_hints_enabled: Rc::new(move |enabled, _| hints_cb.borrow_mut().push(enabled)),
             get_persistence_notice: Rc::new(|_| None),
             get_global_activator_error: Rc::new(|_| None),
+            cadet: WeakEntity::new_invalid(),
         };
         let mut settings_slot = None;
         let settings_handle = cx.add_window(|window, cx| {
@@ -2234,7 +2341,7 @@ mod tests {
                     vec![target.clone(), other.clone()],
                     cfg.clone(),
                 )],
-                registry_error: None,
+                ..Default::default()
             },
         );
         let proj = model.project_snapshot("p1").unwrap().project.clone();

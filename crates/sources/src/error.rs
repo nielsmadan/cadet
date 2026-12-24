@@ -1,3 +1,4 @@
+use crate::credentials::TokenError;
 use cadet_app::AppError;
 use cadet_core::BackendError;
 use cadet_registry::Project;
@@ -7,6 +8,9 @@ use cadet_store_sqlite::IndexError;
 pub enum SourceError {
     #[error("{0}")]
     Config(String),
+    // No token is stored or set, as opposed to one the server refuses.
+    #[error("{0}")]
+    NoToken(String),
     #[error("{0}")]
     TokenRejected(String),
     #[error("{0}")]
@@ -23,6 +27,15 @@ pub enum OpenError {
     Source(#[from] SourceError),
     #[error(transparent)]
     App(#[from] AppError),
+}
+
+impl From<TokenError> for SourceError {
+    fn from(err: TokenError) -> Self {
+        match err {
+            TokenError::Missing(message) => Self::NoToken(message),
+            TokenError::Invalid(message) => Self::Config(message),
+        }
+    }
 }
 
 impl From<IndexError> for SourceError {

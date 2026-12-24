@@ -1,11 +1,14 @@
 use crate::prefs::ThemeMode;
+use crate::remote::{ProblemContext, ProblemKind, RemoteNotice, RemoteProblem, SourceSnapshot};
 use crate::service::{
-    ProjectSnapshot, TaskDetailData, TaskRef, TaskRow, WorkspaceSnapshot, project_display_name,
+    ProjectSnapshot, SourceLoad, TaskDetailData, TaskRef, TaskRow, WorkspaceSnapshot,
+    project_display_name,
 };
 use cadet_app::render_field_value;
 use cadet_core::{Priority, ProjectConfig, canonical_due_date};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SmartView {
@@ -101,8 +104,65 @@ pub struct TaskGroup {
 }
 
 #[derive(Debug, Clone)]
+pub struct SourceState {
+    pub source: SourceSnapshot,
+    pub problem: Option<RemoteProblem>,
+    pub warnings: Vec<String>,
+    pub asking: bool,
+    pub asked_at: Option<Instant>,
+    // Its settings changed while a request was on its way.
+    pub ask_again: bool,
+}
+
+impl SourceState {
+    fn new(source: SourceSnapshot) -> Self {
+        let problem = source
+            .config
+            .as_ref()
+            .err()
+            .map(|err| RemoteProblem::new(ProblemKind::Config, err.clone()));
+        Self {
+            warnings: source.warnings.clone(),
+            source,
+            problem,
+            asking: false,
+            asked_at: None,
+            ask_again: false,
+        }
+    }
+
+    fn updated(self, source: SourceSnapshot) -> Self {
+        if source.config == self.source.config {
+            return Self { source, ..self };
+        }
+        Self {
+            asking: self.asking,
+            ask_again: self.asking,
+            ..Self::new(source)
+        }
+    }
+
+    pub fn token_env(&self) -> Option<&str> {
+        self.source.config.as_ref().ok()?.token_env.as_deref()
+    }
+
+    pub fn advice(&self) -> Option<String> {
+        self.problem.as_ref().map(|problem| {
+            problem.what_to_do(ProblemContext {
+                name: &self.source.name,
+                token_env: self.token_env(),
+            })
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AppModel {
     pub snapshot: WorkspaceSnapshot,
+    pub sources: Vec<SourceState>,
+    // Holds unsaved text, so it stays on screen even when it is no longer configured.
+    pub pinned_project: Option<String>,
+    pub removed_project: Option<String>,
     pub nav: NavTarget,
     pub route: Route,
     pub filter: ListFilter,
@@ -125,11 +185,11 @@ impl AppModel {
         Self {
             snapshot: WorkspaceSnapshot {
                 cadet_home,
-                default_project: None,
-                global_due_default: None,
-                projects: Vec::new(),
-                registry_error: None,
+                ..Default::default()
             },
+            sources: Vec::new(),
+            pinned_project: None,
+            removed_project: None,
             nav: NavTarget::default(),
             route: Route::List,
             filter: ListFilter::default(),
@@ -172,37 +232,242 @@ impl AppModel {
         self.detail_gen
     }
 
-    pub fn apply_workspace_snapshot(&mut self, generation: u64, snap: WorkspaceSnapshot) -> bool {
+    pub fn apply_workspace_snapshot(
+        &mut self,
+        generation: u64,
+        mut snap: WorkspaceSnapshot,
+    ) -> bool {
         if generation < self.workspace_gen {
             return false;
         }
         self.workspace_gen = generation;
         self.workspace_loaded = true;
-        let previous: HashMap<String, ProjectSnapshot> = self
+        if snap.registry_error.is_some() && !self.snapshot.projects.is_empty() {
+            self.snapshot.registry_error = snap.registry_error;
+            return true;
+        }
+        let WorkspaceSnapshot {
+            projects: incoming,
+            sources,
+            sources_error,
+            ..
+        } = &mut snap;
+        let mut incoming = std::mem::take(incoming);
+        let mut sources = std::mem::take(sources);
+        if let Some(err) = sources_error
+            && sources.is_empty()
+        {
+            sources = self
+                .sources
+                .iter()
+                .map(|state| SourceSnapshot {
+                    config: Err(err.clone()),
+                    ..state.source.clone()
+                })
+                .collect();
+        }
+        let previous = std::mem::take(&mut self.snapshot.projects);
+        // What it serves is unknown while its settings cannot be read, so what was known stays.
+        incoming.extend(
+            previous
+                .iter()
+                .filter(|project| {
+                    sources.iter().any(|source| {
+                        source.config.is_err()
+                            && Some(&source.name) == project.project.source.as_ref()
+                    })
+                })
+                .cloned(),
+        );
+        let mut states = std::mem::take(&mut self.sources);
+        self.sources = sources
+            .into_iter()
+            .map(|source| {
+                match states
+                    .iter()
+                    .position(|state| state.source.name == source.name)
+                {
+                    Some(at) => states.swap_remove(at).updated(source),
+                    None => SourceState::new(source),
+                }
+            })
+            .collect();
+        self.snapshot = snap;
+        self.set_projects(previous, incoming);
+        true
+    }
+
+    pub fn apply_source_load(&mut self, load: SourceLoad) {
+        let SourceLoad { source, projects } = load;
+        let Some(state) = self
+            .sources
+            .iter_mut()
+            .find(|state| state.source.name == source.name)
+        else {
+            return;
+        };
+        if state.source.config != source.config {
+            return;
+        }
+        state.problem = None;
+        let name = source.name.clone();
+        state.source = source;
+        let previous = std::mem::take(&mut self.snapshot.projects);
+        // It answered, so what kept its projects from being read is over.
+        let previous: Vec<ProjectSnapshot> = previous
+            .into_iter()
+            .map(|mut project| {
+                if project.project.source.as_ref() == Some(&name)
+                    && let Some(remote) = project.remote.as_mut()
+                {
+                    remote.problem = remote.problem.take().filter(|p| !p.concerns_source());
+                }
+                project
+            })
+            .collect();
+        let others = previous
+            .iter()
+            .filter(|project| project.project.source.as_ref() != Some(&name))
+            .cloned();
+        let incoming = others.chain(projects).collect();
+        self.set_projects(previous, incoming);
+    }
+
+    pub fn source_state(&self, name: &str) -> Option<&SourceState> {
+        self.sources.iter().find(|state| state.source.name == name)
+    }
+
+    pub fn source_state_mut(&mut self, name: &str) -> Option<&mut SourceState> {
+        self.sources
+            .iter_mut()
+            .find(|state| state.source.name == name)
+    }
+
+    fn project_source(&self, project: &ProjectSnapshot) -> Option<&SourceState> {
+        self.source_state(project.project.source.as_deref()?)
+    }
+
+    // What is wrong with the source of a project, or with the project alone.
+    pub fn remote_problem(&self, project_id: &str) -> Option<RemoteProblem> {
+        let project = self.project_snapshot(project_id)?;
+        let remote = project.remote.as_ref()?;
+        self.project_source(project)
+            .and_then(|state| state.problem.clone())
+            .or_else(|| remote.problem.clone())
+            .or_else(|| {
+                (!remote.listed).then(|| RemoteProblem::new(ProblemKind::NotServed, "not listed"))
+            })
+    }
+
+    pub fn remote_advice(&self, project_id: &str) -> Option<String> {
+        let problem = self.remote_problem(project_id)?;
+        let project = self.project_snapshot(project_id)?;
+        let own_name = project_display_name(&project.project, project.config.as_ref());
+        let advice = problem.what_to_do(ProblemContext {
+            name: project.project.source.as_deref().unwrap_or(&own_name),
+            token_env: project.project.token_env.as_deref(),
+        });
+        Some(match project.project.source {
+            None if problem.needs_settings() && problem.kind != ProblemKind::Config => {
+                format!("{advice} Its settings are in config.toml and credentials.toml.")
+            }
+            _ => advice,
+        })
+    }
+
+    pub fn project_notice(&self, project_id: &str) -> Option<RemoteNotice> {
+        let project = self.project_snapshot(project_id)?;
+        Some(RemoteNotice {
+            problem: self.remote_problem(project_id)?,
+            message: self.remote_advice(project_id)?,
+            synced_ms: project.remote.as_ref()?.synced_ms,
+            source: project.project.source.clone(),
+            project_id: Some(project_id.to_string()),
+        })
+    }
+
+    // A source that is gone is one notice, however many projects it has.
+    pub fn remote_notices(&self) -> Vec<RemoteNotice> {
+        let sources = self.sources.iter().filter_map(|state| {
+            Some(RemoteNotice {
+                problem: state.problem.clone()?,
+                message: state.advice()?,
+                synced_ms: state.source.synced_ms,
+                source: Some(state.source.name.clone()),
+                project_id: None,
+            })
+        });
+        let projects = self
             .snapshot
             .projects
-            .drain(..)
+            .iter()
+            .filter(|project| {
+                self.project_source(project)
+                    .is_none_or(|state| state.problem.is_none())
+            })
+            .filter_map(|project| {
+                let notice = self.project_notice(&project.project.id)?;
+                let name = project_display_name(&project.project, project.config.as_ref());
+                Some(match notice.source {
+                    Some(_) => RemoteNotice {
+                        message: format!("{name}: {}", notice.message),
+                        ..notice
+                    },
+                    None => notice,
+                })
+            });
+        sources.chain(projects).collect()
+    }
+
+    // Why this project cannot be changed right now.
+    pub fn edit_block(&self, project_id: &str) -> Option<String> {
+        if self.removed_project.as_deref() == Some(project_id) {
+            return Some(
+                "This project was removed from Cadet. Copy any text you want to keep before leaving."
+                    .into(),
+            );
+        }
+        self.remote_advice(project_id)
+    }
+
+    fn set_projects(&mut self, previous: Vec<ProjectSnapshot>, incoming: Vec<ProjectSnapshot>) {
+        let previous: HashMap<String, ProjectSnapshot> = previous
+            .into_iter()
             .map(|p| (p.project.id.clone(), p))
             .collect();
-
-        let projects = snap
-            .projects
+        let mut projects: Vec<ProjectSnapshot> = incoming
             .into_iter()
             .map(|incoming| match previous.get(&incoming.project.id) {
+                Some(prev) if incoming.remote.is_some() => merge_cached(prev, incoming),
                 Some(prev) if incoming.error.is_some() => {
                     merge_error_snapshot(prev.clone(), incoming)
                 }
                 _ => incoming,
             })
             .collect();
+        self.removed_project = self
+            .pinned_project
+            .clone()
+            .filter(|id| !projects.iter().any(|p| &p.project.id == id));
+        projects.extend(
+            self.removed_project
+                .as_ref()
+                .and_then(|id| previous.get(id).cloned()),
+        );
+        projects.sort_by_key(|project| {
+            project.project.source.as_ref().map(|name| {
+                self.sources
+                    .iter()
+                    .position(|state| &state.source.name == name)
+                    .unwrap_or(self.sources.len())
+            })
+        });
+        self.snapshot.projects = projects;
+        self.drop_missing_projects();
+        self.reconcile_selection();
+    }
 
-        self.snapshot = WorkspaceSnapshot {
-            cadet_home: snap.cadet_home,
-            default_project: snap.default_project,
-            global_due_default: snap.global_due_default,
-            projects,
-            registry_error: snap.registry_error,
-        };
+    fn drop_missing_projects(&mut self) {
         let has_project = |id: &str| self.snapshot.projects.iter().any(|p| p.project.id == id);
         if let NavTarget::Project(ref id) = self.nav
             && !has_project(id)
@@ -237,12 +502,17 @@ impl AppModel {
             self.last_mutated_project = None;
         }
         self.project_gens.retain(|id, _| has_project(id));
-        self.reconcile_selection();
-        true
     }
 
     pub fn apply_project_snapshot(&mut self, generation: u64, snap: ProjectSnapshot) -> bool {
         let id = snap.project.id.clone();
+        if snap.remote.is_some()
+            && self
+                .project_snapshot(&id)
+                .is_none_or(|current| current.project.location() != snap.project.location())
+        {
+            return false;
+        }
         let current = self.project_gens.get(&id).copied().unwrap_or(0);
         if generation < current {
             return false;
@@ -255,7 +525,15 @@ impl AppModel {
             .iter()
             .position(|p| p.project.id == id)
         {
-            if snap.error.is_some() {
+            if snap.remote.is_some() && snap.config.is_none() {
+                let prev = self.snapshot.projects[pos].clone();
+                self.snapshot.projects[pos] = ProjectSnapshot {
+                    remote: snap.remote,
+                    error: snap.error,
+                    warnings: snap.warnings,
+                    ..prev
+                };
+            } else if snap.error.is_some() {
                 let prev = self.snapshot.projects[pos].clone();
                 self.snapshot.projects[pos] = merge_error_snapshot(prev, snap);
             } else {
@@ -567,6 +845,34 @@ pub fn allowed_transitions(cfg: &ProjectConfig, current_state: &str) -> Vec<Stri
     }
 }
 
+// Rows read from the cache fill a gap. They never replace rows that are as new.
+fn merge_cached(prev: &ProjectSnapshot, incoming: ProjectSnapshot) -> ProjectSnapshot {
+    let (Some(shown), Some(cached)) = (&prev.remote, &incoming.remote) else {
+        return incoming;
+    };
+    if prev.project.location() != incoming.project.location() {
+        return incoming;
+    }
+    let remote = |synced_ms| {
+        Some(crate::remote::RemoteState {
+            synced_ms,
+            listed: cached.listed,
+            problem: shown.problem.clone(),
+        })
+    };
+    if prev.config.is_some() && shown.synced_ms >= cached.synced_ms {
+        return ProjectSnapshot {
+            project: incoming.project.clone(),
+            remote: remote(shown.synced_ms),
+            ..prev.clone()
+        };
+    }
+    ProjectSnapshot {
+        remote: remote(cached.synced_ms),
+        ..incoming
+    }
+}
+
 fn merge_error_snapshot(mut prev: ProjectSnapshot, incoming: ProjectSnapshot) -> ProjectSnapshot {
     prev.error = incoming.error;
     prev.warnings = incoming.warnings;
@@ -840,6 +1146,7 @@ mod tests {
             can_undo: false,
             reconciled_clean: true,
             known_paths: HashSet::new(),
+            remote: None,
         }
     }
 
@@ -892,7 +1199,7 @@ mod tests {
                 default_project: Some("a".into()),
                 global_due_default: None,
                 projects: vec![p1, p2],
-                registry_error: None,
+                ..Default::default()
             },
         );
         model
@@ -1079,7 +1386,7 @@ mod tests {
                 default_project: Some("a".into()),
                 global_due_default: None,
                 projects: vec![only_a],
-                registry_error: None,
+                ..Default::default()
             },
         ));
         assert_eq!(model.nav, NavTarget::Smart(SmartView::Active));

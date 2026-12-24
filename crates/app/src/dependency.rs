@@ -82,7 +82,7 @@ impl DependencySnapshot {
 }
 
 impl App {
-    fn cached_dependency_snapshot(&self) -> Result<DependencySnapshot, AppError> {
+    pub(crate) fn cached_dependency_snapshot(&self) -> Result<DependencySnapshot, AppError> {
         let tasks = self.index.list_cached_tasks(&self.project)?;
         let cached = self.index.list_tasks(&self.project, true, &[])?;
         Ok(DependencySnapshot {
@@ -179,8 +179,16 @@ impl App {
                 .collect());
         };
         let cfg = self.backend.load_project()?;
+        Ok(Self::eligibility_with(tasks, &snapshot, &cfg))
+    }
+
+    pub(crate) fn eligibility_with(
+        tasks: &[TaskSummary],
+        snapshot: &DependencySnapshot,
+        cfg: &ProjectConfig,
+    ) -> BTreeMap<String, TaskEligibility> {
         let graph = snapshot.graph(&cfg.workflow.terminal);
-        let statuses = tasks
+        tasks
             .iter()
             .map(|task| {
                 let links = graph.links(&task.uid).unwrap_or(&task.depends_on);
@@ -207,8 +215,7 @@ impl App {
                     },
                 )
             })
-            .collect();
-        Ok(statuses)
+            .collect()
     }
 
     pub fn load_detail_by_uid(

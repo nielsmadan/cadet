@@ -1,18 +1,24 @@
 use cadet_app::{
-    App, AppError, ReconcileReport, TaskChanges, TaskDraft, TaskEligibility, check_title,
-    parse_message, resolve_default_terminal_state,
+    App, AppError, CachedList, ReconcileReport, TaskChanges, TaskDraft, TaskEligibility,
+    check_title, parse_message, resolve_default_terminal_state,
 };
 use cadet_core::{
     BackendError, Dependency, FieldValue, Priority, ProjectConfig, RejectReason, Revision, Task,
     TaskKey, TaskUid, canonical_due_date, resolve_due, resolve_due_for_new_task, revision,
 };
-use cadet_registry::{BackendKind, MissingStore, Project, Registry, load_project_config};
+use cadet_registry::{
+    BackendKind, CadetSource, MissingStore, Project, Registry, load_project_config,
+};
+use cadet_sources::{SourceError, credentials, known_sources, open_cached, open_project};
 use cadet_store_sqlite::TaskSummary;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+
+pub use crate::worker::{CadetWorker, WorkerEnqueue};
+
+use crate::remote::{ProblemKind, RemoteProblem, RemoteState, SourceForm, SourceSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TaskRef {
@@ -48,15 +54,24 @@ pub struct ProjectSnapshot {
     pub can_undo: bool,
     pub reconciled_clean: bool,
     pub known_paths: HashSet<PathBuf>,
+    pub remote: Option<RemoteState>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct WorkspaceSnapshot {
     pub cadet_home: PathBuf,
     pub default_project: Option<String>,
     pub global_due_default: Option<String>,
     pub projects: Vec<ProjectSnapshot>,
+    pub sources: Vec<SourceSnapshot>,
+    pub sources_error: Option<String>,
     pub registry_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceLoad {
+    pub source: SourceSnapshot,
+    pub projects: Vec<ProjectSnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -72,8 +87,33 @@ pub struct TaskDetailData {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceError {
-    RevisionConflict { project_id: String, uid: String },
+    RevisionConflict {
+        project_id: String,
+        uid: String,
+    },
+    // `may_be_saved` when a change was sent and no answer came back.
+    Remote {
+        problem: RemoteProblem,
+        may_be_saved: bool,
+    },
+    TaskGone,
     Message(String),
+}
+
+impl ServiceError {
+    pub fn problem(&self) -> Option<&RemoteProblem> {
+        match self {
+            Self::Remote { problem, .. } => Some(problem),
+            _ => None,
+        }
+    }
+
+    fn remote(problem: RemoteProblem) -> Self {
+        Self::Remote {
+            problem,
+            may_be_saved: false,
+        }
+    }
 }
 
 impl fmt::Display for ServiceError {
@@ -85,6 +125,15 @@ impl fmt::Display for ServiceError {
                     "task was modified externally; reload or keep your changes"
                 )
             }
+            ServiceError::Remote {
+                may_be_saved: true, ..
+            } => f.write_str(
+                "The server did not answer in time, so this change may or may not have been saved. Check after the next refresh before trying again.",
+            ),
+            ServiceError::Remote { problem, .. } => {
+                write!(f, "Not saved, {}: {}", problem.label(), problem.detail)
+            }
+            ServiceError::TaskGone => f.write_str("this task no longer exists"),
             ServiceError::Message(msg) => f.write_str(msg),
         }
     }
@@ -172,16 +221,186 @@ pub fn today_local() -> jiff::civil::Date {
 }
 
 pub fn project_display_name(project: &Project, config: Option<&ProjectConfig>) -> String {
+    let name = project_short_name(project, config);
+    match &project.source {
+        Some(source) => format!("{name} · {source}"),
+        None => name,
+    }
+}
+
+// Without the source, for a place that already names it.
+pub fn project_short_name(project: &Project, config: Option<&ProjectConfig>) -> String {
     config
         .map(|cfg| cfg.name.as_str())
         .filter(|name| !name.trim().is_empty())
-        .unwrap_or(project.id.as_str())
+        .unwrap_or(match project.source {
+            Some(_) => project.remote_id(),
+            None => project.id.as_str(),
+        })
         .to_string()
 }
 
 #[derive(Debug, Clone)]
 pub struct CadetService {
     cadet_home: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Project,
+    Read,
+    Write,
+}
+
+struct Opened {
+    app: App,
+    project: Project,
+    reg: Registry,
+    local_config: Option<ProjectConfig>,
+    warnings: Vec<String>,
+    _lock: File,
+}
+
+impl Opened {
+    fn is_remote(&self) -> bool {
+        self.project.backend == BackendKind::Remote
+    }
+
+    fn error(&self, step: Step, err: AppError) -> ServiceError {
+        service_error(&self.project, step, err)
+    }
+
+    fn config(&self) -> Result<ProjectConfig, ServiceError> {
+        if let Some(config) = &self.local_config {
+            return Ok(config.clone());
+        }
+        self.app
+            .load_cached_project()
+            .or_else(|_| self.app.load_project())
+            .map_err(|err| self.error(Step::Project, err))
+    }
+
+    fn keep_warnings(&mut self) {
+        self.warnings.extend(self.app.drain_warnings());
+    }
+
+    fn reconcile(&mut self) -> Result<ReconcileReport, ServiceError> {
+        let report = self
+            .app
+            .reconcile(now_ms())
+            .map_err(|err| self.error(Step::Project, err))?;
+        self.keep_warnings();
+        Ok(report)
+    }
+
+    fn revision_of(&self, key: &TaskKey) -> Result<Revision, ServiceError> {
+        self.app
+            .get_by_key(key)
+            .map(|task| revision(&task))
+            .map_err(|err| self.error(Step::Read, err))
+    }
+
+    // A write that saved but could not refresh the cache would show the old task until the next
+    // refresh.
+    fn remember_written(&mut self, task: &Task) {
+        let cached = self.app.cached_detail(&task.uid);
+        if self.is_remote()
+            && !cached.is_ok_and(|cached| revision(&cached.task) == revision(task))
+            && let Err(err) = self.app.cache_written(task)
+        {
+            self.warnings
+                .push(format!("change saved, but it could not be cached: {err}"));
+        }
+    }
+
+    fn detail(&self, config: ProjectConfig, uid: &TaskUid) -> Result<TaskDetailData, ServiceError> {
+        if !self.is_remote() {
+            return build_detail(&self.project, config, &self.app, uid);
+        }
+        let task = self
+            .app
+            .get_by_uid(uid)
+            .map_err(|err| self.error(Step::Read, err))?
+            .ok_or(ServiceError::TaskGone)?;
+        Ok(self.detail_of(config, task))
+    }
+
+    fn detail_of(&self, config: ProjectConfig, task: Task) -> TaskDetailData {
+        let dependencies = if self.is_remote() {
+            self.app.cached_task_dependencies(&task)
+        } else {
+            self.app.task_dependencies(&task)
+        }
+        .unwrap_or_default();
+        detail_data(
+            &self.project,
+            config,
+            task,
+            dependencies,
+            self.app.can_undo(),
+        )
+    }
+
+    // For the task just written, whose content is already at hand for a remote project.
+    fn written_detail(
+        &self,
+        config: ProjectConfig,
+        uid: &TaskUid,
+        written: Option<Task>,
+    ) -> Result<TaskDetailData, ServiceError> {
+        match written {
+            Some(task) if self.is_remote() => Ok(self.detail_of(config, task)),
+            _ => self.detail(config, uid),
+        }
+    }
+
+    fn snapshot(
+        mut self,
+        config: ProjectConfig,
+        report: &ReconcileReport,
+        today: jiff::civil::Date,
+    ) -> ProjectSnapshot {
+        if !self.is_remote() {
+            return snapshot_from_app(
+                &self.project,
+                config,
+                &self.app,
+                report,
+                today,
+                self.warnings,
+            );
+        }
+        self.keep_warnings();
+        self.warnings.extend(reconcile_warnings(report));
+        let mut snapshot = match self.app.cached_list() {
+            Ok(list) => cached_rows(&self.project, list, today),
+            Err(err) => error_snapshot(&self.project, Some(config), err.to_string()),
+        };
+        snapshot.warnings = dedup_warnings(self.warnings);
+        snapshot.reconciled_clean = is_clean(report);
+        snapshot
+    }
+}
+
+fn is_clean(report: &ReconcileReport) -> bool {
+    report.scan_rejected.is_none() && report.held_from_list == 0
+}
+
+fn service_error(project: &Project, step: Step, err: AppError) -> ServiceError {
+    if project.backend == BackendKind::Remote
+        && let AppError::Backend(cause) = &err
+    {
+        if let Some(problem) = RemoteProblem::from_backend(project, cause, step == Step::Project) {
+            return ServiceError::Remote {
+                may_be_saved: step == Step::Write && problem.kind == ProblemKind::Unreachable,
+                problem,
+            };
+        }
+        if matches!(cause, BackendError::NotFound) {
+            return ServiceError::TaskGone;
+        }
+    }
+    err.into()
 }
 
 impl CadetService {
@@ -193,30 +412,44 @@ impl CadetService {
         &self.cadet_home
     }
 
+    // Asks no source: their projects come from the last known state.
     pub fn load_workspace(&self, today: jiff::civil::Date) -> WorkspaceSnapshot {
         let reg = match Registry::load_from(self.cadet_home.clone()) {
             Ok(reg) => reg,
             Err(err) => {
                 return WorkspaceSnapshot {
                     cadet_home: self.cadet_home.clone(),
-                    default_project: None,
-                    global_due_default: None,
-                    projects: Vec::new(),
                     registry_error: Some(format!("failed to load registry: {err}")),
+                    ..Default::default()
                 };
             }
         };
         let ts = now_ms();
-        let projects = reg
+        let mut projects: Vec<ProjectSnapshot> = reg
             .projects
             .iter()
-            .map(|project| self.load_project_with_reg(&reg, project, today, ts))
+            .map(|project| match project.backend {
+                BackendKind::Remote => cached_snapshot(&reg, project, true, today),
+                _ => self.load_project_with_reg(&reg, project, today, ts),
+            })
             .collect();
+        let (known, known_error) = match known_sources(&reg) {
+            Ok(known) => (known, None),
+            Err(err) => (Vec::new(), Some(err.to_string())),
+        };
+        let mut sources = Vec::new();
+        for known in known {
+            let load = source_load(&reg, known, today);
+            sources.push(load.source);
+            projects.extend(load.projects);
+        }
         WorkspaceSnapshot {
             cadet_home: self.cadet_home.clone(),
             default_project: reg.default.clone(),
             global_due_default: reg.defaults.due.clone(),
             projects,
+            sources,
+            sources_error: reg.sources_error.clone().or(known_error),
             registry_error: None,
         }
     }
@@ -227,7 +460,77 @@ impl CadetService {
         today: jiff::civil::Date,
     ) -> Result<ProjectSnapshot, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
-        Ok(self.load_project_with_reg(&reg, &project, today, now_ms()))
+        Ok(match project.backend {
+            BackendKind::Remote => self.refresh_remote(&reg, &project, today),
+            _ => self.load_project_with_reg(&reg, &project, today, now_ms()),
+        })
+    }
+
+    fn refresh_remote(
+        &self,
+        reg: &Registry,
+        project: &Project,
+        today: jiff::civil::Date,
+    ) -> ProjectSnapshot {
+        let refreshed = self.open_in(reg, project).and_then(|mut opened| {
+            let report = opened.reconcile()?;
+            let config = opened.config()?;
+            Ok(opened.snapshot(config, &report, today))
+        });
+        refreshed.unwrap_or_else(|err| {
+            let mut snapshot = cached_snapshot(reg, project, true, today);
+            match (err, snapshot.remote.as_mut()) {
+                (ServiceError::Remote { problem, .. }, Some(remote)) => {
+                    remote.problem = Some(problem);
+                }
+                (err, _) => snapshot.error = Some(err.to_string()),
+            }
+            snapshot
+        })
+    }
+
+    pub fn refresh_source(
+        &self,
+        name: &str,
+        today: jiff::civil::Date,
+        warn: &dyn Fn(&str),
+    ) -> Result<SourceLoad, RemoteProblem> {
+        let reg = self.registry()?;
+        cadet_sources::refresh_source(&reg, name, now_ms(), warn)?;
+        let known = known_sources(&reg)?
+            .into_iter()
+            .find(|known| known.name == name)
+            .ok_or_else(|| SourceError::Config(format!("unknown source `{name}`")))?;
+        Ok(source_load(&reg, known, today))
+    }
+
+    pub fn save_source(&self, form: SourceForm, warn: &dyn Fn(&str)) -> Result<(), RemoteProblem> {
+        let mut reg = self.registry()?;
+        let config = CadetSource {
+            url: form.url,
+            projects: form.projects,
+            token_env: form.token_env,
+        };
+        let checked = cadet_sources::check_source(
+            &reg,
+            &form.name,
+            config,
+            form.token.map(|token| token.reveal()),
+            form.replace,
+            warn,
+        )?;
+        cadet_sources::save_source(&mut reg, &checked, now_ms())?;
+        Ok(())
+    }
+
+    pub fn remove_source(&self, name: &str) -> Result<(), RemoteProblem> {
+        cadet_sources::remove_source(&mut self.registry()?, name, |_, _| {})?;
+        Ok(())
+    }
+
+    fn registry(&self) -> Result<Registry, RemoteProblem> {
+        Registry::load_from(self.cadet_home.clone())
+            .map_err(|err| RemoteProblem::new(ProblemKind::Config, err.to_string()))
     }
 
     pub fn load_task_detail(
@@ -236,14 +539,30 @@ impl CadetService {
         uid: &str,
     ) -> Result<TaskDetailData, ServiceError> {
         let task_uid = parse_uid(uid)?;
+        let opened = self.open(project_id)?;
+        opened.detail(opened.config()?, &task_uid)
+    }
+
+    pub fn load_cached_detail(
+        &self,
+        project_id: &str,
+        uid: &str,
+    ) -> Result<TaskDetailData, ServiceError> {
+        let task_uid = parse_uid(uid)?;
         let (reg, project) = self.find_project(project_id)?;
-        let lock = reg.lock_tasks(&project, |_| {})?;
-        let (cfg, _) = load_project_config(&project)?;
-        let app = reg.open_local_app(&project, &lock, MissingStore::Create)?;
-        let detail = build_detail(&project, cfg, &app, &task_uid)?;
-        drop(app);
-        drop(lock);
-        Ok(detail)
+        let app = open_cached(&reg, &project)
+            .map_err(|err| ServiceError::Message(err.to_string()))?
+            .ok_or(ServiceError::TaskGone)?;
+        let cached = app
+            .cached_detail(&task_uid)
+            .map_err(|err| service_error(&project, Step::Read, err))?;
+        Ok(detail_data(
+            &project,
+            cached.config,
+            cached.task,
+            cached.dependencies,
+            false,
+        ))
     }
 
     pub fn create_task(
@@ -252,12 +571,9 @@ impl CadetService {
         draft: CreateDraft,
         today: jiff::civil::Date,
     ) -> Result<CreateOutcome, ServiceError> {
-        let (reg, project) = self.find_project(project_id)?;
-        let lock = reg.lock_tasks(&project, |_| {})?;
-        let (cfg, _) = load_project_config(&project)?;
-        let app = reg.open_local_app(&project, &lock, MissingStore::Create)?;
-        let report = app.reconcile(now_ms())?;
-        let mut extra_warnings = app.drain_warnings();
+        let mut opened = self.open(project_id)?;
+        let report = opened.reconcile()?;
+        let cfg = opened.config()?;
 
         let (title, description, title_tags, desc_tags) =
             parse_message(&draft.title, draft.literal).map_err(ServiceError::Message)?;
@@ -282,7 +598,7 @@ impl CadetService {
             explicit_due,
             draft.no_due,
             cfg.defaults.due.as_deref(),
-            reg.defaults.due.as_deref(),
+            opened.reg.defaults.due.as_deref(),
             today,
         )?;
         let task_draft = TaskDraft {
@@ -294,21 +610,22 @@ impl CadetService {
             fields: draft.fields,
             body,
         };
-        let task = app.add_with(task_draft)?;
-        extra_warnings.extend(app.drain_warnings());
+        let task = opened
+            .app
+            .add_with(task_draft)
+            .map_err(|err| opened.error(Step::Write, err))?;
+        opened.keep_warnings();
+        opened.remember_written(&task);
         let created = TaskRef {
-            project_id: project.id.clone(),
+            project_id: opened.project.id.clone(),
             uid: task.uid.as_str().to_string(),
             key: task.key,
         };
-        let snapshot = snapshot_from_app(&project, cfg, &app, &report, today, extra_warnings);
-        let warnings = snapshot.warnings.clone();
-        drop(app);
-        drop(lock);
+        let snapshot = opened.snapshot(cfg, &report, today);
         Ok(CreateOutcome {
+            warnings: snapshot.warnings.clone(),
             snapshot,
             created,
-            warnings,
         })
     }
 
@@ -328,63 +645,61 @@ impl CadetService {
             changes.due = Some(Some(resolve_due(spec, today)?));
         }
 
-        let (reg, project) = self.find_project(project_id)?;
-        let lock = reg.lock_tasks(&project, |_| {})?;
-        let (cfg, _) = load_project_config(&project)?;
-        let app = reg.open_local_app(&project, &lock, MissingStore::Create)?;
-        let update_res = app.update_with_expected_revision(&task_uid, expected_revision, changes);
-        if let Err(AppError::Backend(BackendError::RevisionMismatch)) = update_res {
-            drop(app);
-            drop(lock);
-            return Err(ServiceError::RevisionConflict {
-                project_id: project_id.to_string(),
-                uid: uid.to_string(),
-            });
-        }
-        let updated_task = update_res?;
-        let mut extra_warnings = app.drain_warnings();
-        let (detail, snapshot) = match app.reconcile(now_ms()) {
-            Ok(report) => {
-                extra_warnings.extend(app.drain_warnings());
-                let detail = match build_detail(&project, cfg.clone(), &app, &task_uid) {
-                    Ok(detail) => detail,
-                    Err(err) => {
-                        extra_warnings
-                            .push(format!("saved changes, but could not reload detail: {err}"));
-                        fallback_detail(&project, cfg.clone(), &app, updated_task)
+        let mut opened = self.open(project_id)?;
+        let cfg = opened.config()?;
+        let updated_task = opened
+            .app
+            .update_with_expected_revision(&task_uid, expected_revision, changes)
+            .map_err(|err| match err {
+                AppError::Backend(BackendError::RevisionMismatch) => {
+                    ServiceError::RevisionConflict {
+                        project_id: project_id.to_string(),
+                        uid: uid.to_string(),
                     }
-                };
-                let snapshot =
-                    snapshot_from_app(&project, cfg, &app, &report, today, extra_warnings);
-                (detail, snapshot)
+                }
+                err => opened.error(Step::Write, err),
+            })?;
+        opened.keep_warnings();
+        opened.remember_written(&updated_task);
+        // A remote project was read again in full after the write.
+        let reconciled = if opened.is_remote() {
+            Ok(ReconcileReport::default())
+        } else {
+            opened.app.reconcile(now_ms())
+        };
+        opened.keep_warnings();
+        let (detail, snapshot) = match reconciled {
+            Ok(report) => {
+                let detail =
+                    match opened.written_detail(cfg.clone(), &task_uid, Some(updated_task.clone()))
+                    {
+                        Ok(detail) => detail,
+                        Err(err) => {
+                            opened
+                                .warnings
+                                .push(format!("saved changes, but could not reload detail: {err}"));
+                            opened.detail_of(cfg.clone(), updated_task)
+                        }
+                    };
+                (detail, opened.snapshot(cfg, &report, today))
             }
             Err(err) => {
-                extra_warnings.extend(app.drain_warnings());
-                let detail = build_detail(&project, cfg.clone(), &app, &task_uid)
-                    .unwrap_or_else(|_| fallback_detail(&project, cfg.clone(), &app, updated_task));
+                let detail = opened
+                    .detail(cfg.clone(), &task_uid)
+                    .unwrap_or_else(|_| opened.detail_of(cfg.clone(), updated_task));
                 let snapshot = ProjectSnapshot {
-                    project: project.clone(),
-                    config: Some(cfg),
-                    tasks: Vec::new(),
-                    warnings: dedup_warnings(extra_warnings),
-                    error: Some(err.to_string()),
-                    pending_adoption: 0,
-                    earliest_pending_since_ms: None,
-                    can_undo: app.can_undo(),
-                    reconciled_clean: false,
-                    known_paths: HashSet::new(),
+                    warnings: dedup_warnings(opened.warnings),
+                    can_undo: opened.app.can_undo(),
+                    ..error_snapshot(&opened.project, Some(cfg), err.to_string())
                 };
                 (detail, snapshot)
             }
         };
-        let warnings = snapshot.warnings.clone();
-        drop(app);
-        drop(lock);
         Ok(UpdateOutcome {
+            warnings: snapshot.warnings.clone(),
             snapshot,
             detail,
             pre_revision: expected_revision.clone(),
-            warnings,
         })
     }
 
@@ -395,36 +710,7 @@ impl CadetService {
         target_state: &str,
         today: jiff::civil::Date,
     ) -> Result<MoveOutcome, ServiceError> {
-        let task_uid = parse_uid(uid)?;
-        let (reg, project) = self.find_project(project_id)?;
-        let lock = reg.lock_tasks(&project, |_| {})?;
-        let (cfg, _) = load_project_config(&project)?;
-        let app = reg.open_local_app(&project, &lock, MissingStore::Create)?;
-        let report = app.reconcile(now_ms())?;
-        let mut extra_warnings = app.drain_warnings();
-        let reconciled_clean = report.scan_rejected.is_none() && report.held_from_list == 0;
-        let key = resolve_canonical_key(&app, &task_uid)?;
-        let pre_revision = revision(&app.get_by_key(&key)?);
-        let state_report = app.move_task(&key, target_state, reconciled_clean)?;
-        extra_warnings.extend(app.drain_warnings());
-        let unblocked = state_report
-            .unblocked
-            .unwrap_or_default()
-            .into_iter()
-            .map(|task| task.key)
-            .collect();
-        let detail = build_detail(&project, cfg.clone(), &app, &task_uid).ok();
-        let snapshot = snapshot_from_app(&project, cfg, &app, &report, today, extra_warnings);
-        let warnings = snapshot.warnings.clone();
-        drop(app);
-        drop(lock);
-        Ok(MoveOutcome {
-            snapshot,
-            detail,
-            pre_revision,
-            unblocked,
-            warnings,
-        })
+        self.change_state(project_id, uid, today, |_| Ok(target_state.to_string()))
     }
 
     pub fn complete_task(
@@ -433,42 +719,54 @@ impl CadetService {
         uid: &str,
         today: jiff::civil::Date,
     ) -> Result<MoveOutcome, ServiceError> {
+        self.change_state(project_id, uid, today, |cfg| {
+            resolve_default_terminal_state(cfg)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    ServiceError::Message(format!(
+                        "project `{project_id}` has no terminal state configured"
+                    ))
+                })
+        })
+    }
+
+    fn change_state(
+        &self,
+        project_id: &str,
+        uid: &str,
+        today: jiff::civil::Date,
+        target_state: impl FnOnce(&ProjectConfig) -> Result<String, ServiceError>,
+    ) -> Result<MoveOutcome, ServiceError> {
         let task_uid = parse_uid(uid)?;
-        let (reg, project) = self.find_project(project_id)?;
-        let lock = reg.lock_tasks(&project, |_| {})?;
-        let (cfg, _) = load_project_config(&project)?;
-        let target_state = resolve_default_terminal_state(&cfg)
-            .ok_or_else(|| {
-                ServiceError::Message(format!(
-                    "project `{project_id}` has no terminal state configured"
-                ))
-            })?
-            .to_string();
-        let app = reg.open_local_app(&project, &lock, MissingStore::Create)?;
-        let report = app.reconcile(now_ms())?;
-        let mut extra_warnings = app.drain_warnings();
-        let reconciled_clean = report.scan_rejected.is_none() && report.held_from_list == 0;
-        let key = resolve_canonical_key(&app, &task_uid)?;
-        let pre_revision = revision(&app.get_by_key(&key)?);
-        let state_report = app.move_task(&key, &target_state, reconciled_clean)?;
-        extra_warnings.extend(app.drain_warnings());
-        let unblocked = state_report
+        let mut opened = self.open(project_id)?;
+        let report = opened.reconcile()?;
+        let cfg = opened.config()?;
+        let target_state = target_state(&cfg)?;
+        let key = opened.canonical_key(&task_uid)?;
+        let pre_revision = opened.revision_of(&key)?;
+        let changed = opened
+            .app
+            .move_task(&key, &target_state, is_clean(&report))
+            .map_err(|err| opened.error(Step::Write, err))?;
+        opened.keep_warnings();
+        let written = changed.tasks.into_iter().next();
+        if let Some(task) = &written {
+            opened.remember_written(task);
+        }
+        let unblocked = changed
             .unblocked
             .unwrap_or_default()
             .into_iter()
             .map(|task| task.key)
             .collect();
-        let detail = build_detail(&project, cfg.clone(), &app, &task_uid).ok();
-        let snapshot = snapshot_from_app(&project, cfg, &app, &report, today, extra_warnings);
-        let warnings = snapshot.warnings.clone();
-        drop(app);
-        drop(lock);
+        let detail = opened.written_detail(cfg.clone(), &task_uid, written).ok();
+        let snapshot = opened.snapshot(cfg, &report, today);
         Ok(MoveOutcome {
+            warnings: snapshot.warnings.clone(),
             snapshot,
             detail,
             pre_revision,
             unblocked,
-            warnings,
         })
     }
 
@@ -479,26 +777,20 @@ impl CadetService {
         today: jiff::civil::Date,
     ) -> Result<ProjectSnapshot, ServiceError> {
         let task_uid = parse_uid(uid)?;
-        let (reg, project) = self.find_project(project_id)?;
-        let lock = reg.lock_tasks(&project, |_| {})?;
-        let (cfg, _) = load_project_config(&project)?;
-        let app = reg.open_local_app(&project, &lock, MissingStore::Create)?;
-        let report = app.reconcile(now_ms())?;
-        let mut extra_warnings = app.drain_warnings();
+        let mut opened = self.open(project_id)?;
+        let report = opened.reconcile()?;
         if report.scan_rejected.is_some() {
-            drop(app);
-            drop(lock);
             return Err(ServiceError::Message(
                 "cannot delete task while reconciliation scan is rejected".into(),
             ));
         }
-        let key = resolve_canonical_key(&app, &task_uid)?;
-        app.delete(&key)?;
-        extra_warnings.extend(app.drain_warnings());
-        let snapshot = snapshot_from_app(&project, cfg, &app, &report, today, extra_warnings);
-        drop(app);
-        drop(lock);
-        Ok(snapshot)
+        let cfg = opened.config()?;
+        let key = opened.canonical_key(&task_uid)?;
+        opened
+            .app
+            .delete(&key)
+            .map_err(|err| opened.error(Step::Write, err))?;
+        Ok(opened.snapshot(cfg, &report, today))
     }
 
     pub fn add_dependency(
@@ -530,48 +822,46 @@ impl CadetService {
         today: jiff::civil::Date,
     ) -> Result<UpdateOutcome, ServiceError> {
         let task_uid = parse_uid(uid)?;
-        let (reg, project) = self.find_project(project_id)?;
-        let lock = reg.lock_tasks(&project, |_| {})?;
-        let (cfg, _) = load_project_config(&project)?;
-        let app = reg.open_local_app(&project, &lock, MissingStore::Create)?;
-        let report = app.reconcile(now_ms())?;
-        let mut extra_warnings = app.drain_warnings();
-        let reconciled_clean = report.scan_rejected.is_none() && report.held_from_list == 0;
-        if !reconciled_clean {
-            drop(app);
-            drop(lock);
+        let mut opened = self.open(project_id)?;
+        let report = opened.reconcile()?;
+        if !is_clean(&report) {
             return Err(ServiceError::Message(
                 "cannot change prerequisites while reconciliation is incomplete".into(),
             ));
         }
-        let key = resolve_canonical_key(&app, &task_uid)?;
-        let pre_revision = revision(&app.get_by_key(&key)?);
+        let cfg = opened.config()?;
+        let key = opened.canonical_key(&task_uid)?;
+        let before = opened
+            .app
+            .get_by_key(&key)
+            .map_err(|err| opened.error(Step::Read, err))?;
         let resolved_target = if TaskUid::parse(target).is_some()
-            || (!add
-                && app
-                    .get_by_key(&key)?
-                    .depends_on
-                    .iter()
-                    .any(|link| link == target))
+            || (!add && before.depends_on.iter().any(|link| link == target))
         {
             target.to_string()
         } else if let Some(target_key) = TaskKey::parse(target) {
-            app.dependency_target(&target_key)?.as_str().to_string()
+            opened
+                .app
+                .dependency_target(&target_key)
+                .map_err(|err| opened.error(Step::Read, err))?
+                .as_str()
+                .to_string()
         } else {
             target.to_string()
         };
-        app.change_dependency(&key, &resolved_target, add)?;
-        extra_warnings.extend(app.drain_warnings());
-        let detail = build_detail(&project, cfg.clone(), &app, &task_uid)?;
-        let snapshot = snapshot_from_app(&project, cfg, &app, &report, today, extra_warnings);
-        let warnings = snapshot.warnings.clone();
-        drop(app);
-        drop(lock);
+        let written = opened
+            .app
+            .change_dependency(&key, &resolved_target, add)
+            .map_err(|err| opened.error(Step::Write, err))?;
+        opened.keep_warnings();
+        opened.remember_written(&written);
+        let detail = opened.written_detail(cfg.clone(), &task_uid, Some(written))?;
+        let snapshot = opened.snapshot(cfg, &report, today);
         Ok(UpdateOutcome {
+            warnings: snapshot.warnings.clone(),
             snapshot,
             detail,
-            pre_revision,
-            warnings,
+            pre_revision: revision(&before),
         })
     }
 
@@ -581,17 +871,17 @@ impl CadetService {
         today: jiff::civil::Date,
     ) -> Result<ProjectSnapshot, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
-        let lock = reg.lock_tasks(&project, |_| {})?;
-        let (cfg, _) = load_project_config(&project)?;
-        let app = reg.open_local_app(&project, &lock, MissingStore::Create)?;
-        app.undo()?;
-        let mut extra_warnings = app.drain_warnings();
-        let report = app.reconcile_after_undo(now_ms())?;
-        extra_warnings.extend(app.drain_warnings());
-        let snapshot = snapshot_from_app(&project, cfg, &app, &report, today, extra_warnings);
-        drop(app);
-        drop(lock);
-        Ok(snapshot)
+        if project.backend == BackendKind::Remote {
+            return Err(ServiceError::Message(
+                "Undo is only supported for Markdown projects.".into(),
+            ));
+        }
+        let mut opened = self.open_in(&reg, &project)?;
+        opened.app.undo()?;
+        opened.keep_warnings();
+        let report = opened.app.reconcile_after_undo(now_ms())?;
+        let cfg = opened.config()?;
+        Ok(opened.snapshot(cfg, &report, today))
     }
 
     pub fn adopt_pending(
@@ -606,16 +896,12 @@ impl CadetService {
                     .into(),
             ));
         }
-        let lock = reg.lock_tasks(&project, |_| {})?;
-        let (cfg, _) = load_project_config(&project)?;
-        let app = reg.open_local_app(&project, &lock, MissingStore::Create)?;
-        let report = app.adopt_pending(now_ms())?;
-        let extra_warnings = app.drain_warnings();
+        let mut opened = self.open_in(&reg, &project)?;
+        let report = opened.app.adopt_pending(now_ms())?;
+        opened.keep_warnings();
         let adopted = report.adopted + report.copies;
         if adopted == 0 && report.held_adoptions > 0 {
-            let detail = dedup_warnings(extra_warnings).join("; ");
-            drop(app);
-            drop(lock);
+            let detail = dedup_warnings(opened.warnings).join("; ");
             let msg = if detail.is_empty() {
                 format!(
                     "no note could be adopted — {} note(s) are held back due to key-space exhaustion",
@@ -629,26 +915,63 @@ impl CadetService {
             };
             return Err(ServiceError::Message(msg));
         }
-        let snapshot = snapshot_from_app(&project, cfg, &app, &report, today, extra_warnings);
-        let warnings = snapshot.warnings.clone();
-        drop(app);
-        drop(lock);
+        let cfg = opened.config()?;
+        let snapshot = opened.snapshot(cfg, &report, today);
         Ok(AdoptOutcome {
+            warnings: snapshot.warnings.clone(),
             snapshot,
             adopted,
             held: report.held_adoptions,
             message: format!("adopted {adopted} note(s)"),
-            warnings,
         })
     }
 
+    // Never asks a source, not even about a project it has not listed.
     fn find_project(&self, project_id: &str) -> Result<(Registry, Project), ServiceError> {
         let reg = Registry::load_from(self.cadet_home.clone())?;
         let project = reg
             .find(project_id)
             .cloned()
+            .or_else(|| {
+                let (source, id) = reg.split_source_id(project_id)?;
+                reg.source_project(source, id).ok()
+            })
             .ok_or_else(|| ServiceError::Message(format!("unknown project `{project_id}`")))?;
         Ok((reg, project))
+    }
+
+    fn open(&self, project_id: &str) -> Result<Opened, ServiceError> {
+        let (reg, project) = self.find_project(project_id)?;
+        self.open_in(&reg, &project)
+    }
+
+    fn open_in(&self, reg: &Registry, project: &Project) -> Result<Opened, ServiceError> {
+        let lock = reg.lock_tasks(project, |_| {})?;
+        let local_config = match project.backend {
+            BackendKind::Remote => None,
+            _ => Some(load_project_config(project)?.0),
+        };
+        let opened =
+            open_project(reg, project, &lock, MissingStore::Create, None).map_err(|err| {
+                match RemoteProblem::from_open(project, &err) {
+                    Some(problem) if project.backend == BackendKind::Remote => {
+                        ServiceError::remote(problem)
+                    }
+                    _ => ServiceError::Message(err.to_string()),
+                }
+            })?;
+        Ok(Opened {
+            app: opened.app,
+            project: project.clone(),
+            reg: reg.clone(),
+            local_config,
+            // The warnings of a source belong to it, not to each of its projects.
+            warnings: match project.source {
+                Some(_) => Vec::new(),
+                None => opened.warnings,
+            },
+            _lock: lock,
+        })
     }
 
     fn load_project_with_reg(
@@ -658,13 +981,6 @@ impl CadetService {
         today: jiff::civil::Date,
         ts_ms: i64,
     ) -> ProjectSnapshot {
-        if project.backend == BackendKind::Remote {
-            return error_snapshot(
-                project,
-                None,
-                "Remote projects are not yet supported in Cadet Desktop.".into(),
-            );
-        }
         let lock = match reg.lock_tasks(project, |_| {}) {
             Ok(lock) => lock,
             Err(err) => {
@@ -679,32 +995,134 @@ impl CadetService {
             Ok(app) => app,
             Err(err) => return error_snapshot(project, Some(cfg), err.to_string()),
         };
-        let report = match app.reconcile(ts_ms) {
-            Ok(report) => report,
-            Err(err) => {
-                let warnings = dedup_warnings(app.drain_warnings());
-                let can_undo = app.can_undo();
-                drop(app);
-                drop(lock);
-                return ProjectSnapshot {
-                    project: project.clone(),
-                    config: Some(cfg),
-                    tasks: Vec::new(),
-                    warnings,
-                    error: Some(err.to_string()),
-                    pending_adoption: 0,
-                    earliest_pending_since_ms: None,
-                    can_undo,
-                    reconciled_clean: false,
-                    known_paths: HashSet::new(),
-                };
-            }
-        };
-        let snapshot = snapshot_from_app(project, cfg, &app, &report, today, Vec::new());
-        drop(app);
-        drop(lock);
-        snapshot
+        match app.reconcile(ts_ms) {
+            Ok(report) => snapshot_from_app(project, cfg, &app, &report, today, Vec::new()),
+            Err(err) => ProjectSnapshot {
+                warnings: dedup_warnings(app.drain_warnings()),
+                can_undo: app.can_undo(),
+                ..error_snapshot(project, Some(cfg), err.to_string())
+            },
+        }
     }
+}
+
+impl Opened {
+    fn canonical_key(&self, uid: &TaskUid) -> Result<TaskKey, ServiceError> {
+        if !self.is_remote() {
+            return resolve_canonical_key(&self.app, uid);
+        }
+        self.app
+            .cached_detail(uid)
+            .map(|cached| cached.task.key)
+            .map_err(|err| self.error(Step::Read, err))
+    }
+}
+
+fn source_load(
+    reg: &Registry,
+    known: cadet_sources::KnownSource,
+    today: jiff::civil::Date,
+) -> SourceLoad {
+    let projects = known
+        .projects
+        .iter()
+        .map(|known| cached_snapshot(reg, &known.project, known.listed, today))
+        .collect();
+    let warnings = known
+        .config
+        .iter()
+        .filter_map(|config| credentials::insecure_url_warning(&config.url))
+        .collect();
+    SourceLoad {
+        source: SourceSnapshot {
+            name: known.name,
+            config: known.config,
+            synced_ms: known.synced_ms,
+            hidden: known.hidden,
+            warnings,
+        },
+        projects,
+    }
+}
+
+fn cached_snapshot(
+    reg: &Registry,
+    project: &Project,
+    listed: bool,
+    today: jiff::civil::Date,
+) -> ProjectSnapshot {
+    let cached = open_cached(reg, project)
+        .map_err(|err| err.to_string())
+        .and_then(|app| match app.map(|app| app.cached_list()) {
+            None | Some(Err(AppError::NoCachedProject(_))) => Ok(None),
+            Some(Ok(list)) => Ok(Some(list)),
+            Some(Err(err)) => Err(err.to_string()),
+        });
+    let mut snapshot = match cached {
+        Ok(Some(list)) => cached_rows(project, list, today),
+        Ok(None) => ProjectSnapshot {
+            error: None,
+            ..error_snapshot(project, None, String::new())
+        },
+        Err(err) => error_snapshot(project, None, err),
+    };
+    if let Some(remote) = snapshot.remote.as_mut() {
+        remote.listed = listed;
+    }
+    if project.source.is_none() {
+        snapshot.warnings.extend(
+            project
+                .url
+                .as_deref()
+                .and_then(credentials::insecure_url_warning),
+        );
+    }
+    snapshot
+}
+
+fn cached_rows(project: &Project, list: CachedList, today: jiff::civil::Date) -> ProjectSnapshot {
+    let CachedList {
+        config,
+        tasks,
+        eligibility,
+        synced_ms,
+    } = list;
+    let tasks = task_rows(project, &config, tasks, &eligibility, today);
+    ProjectSnapshot {
+        tasks,
+        error: None,
+        reconciled_clean: true,
+        remote: Some(RemoteState {
+            synced_ms,
+            listed: true,
+            problem: None,
+        }),
+        ..error_snapshot(project, Some(config), String::new())
+    }
+}
+
+fn task_rows(
+    project: &Project,
+    cfg: &ProjectConfig,
+    summaries: Vec<TaskSummary>,
+    eligibility: &BTreeMap<String, TaskEligibility>,
+    today: jiff::civil::Date,
+) -> Vec<TaskRow> {
+    let project_name = project_display_name(project, Some(cfg));
+    let today_str = today.to_string();
+    summaries
+        .into_iter()
+        .map(|summary| {
+            build_task_row(
+                project,
+                cfg,
+                &project_name,
+                summary,
+                eligibility,
+                &today_str,
+            )
+        })
+        .collect()
 }
 
 fn parse_uid(uid: &str) -> Result<TaskUid, ServiceError> {
@@ -726,22 +1144,20 @@ fn resolve_canonical_key(app: &App, uid: &TaskUid) -> Result<TaskKey, ServiceErr
     }
 }
 
-fn fallback_detail(
+fn detail_data(
     project: &Project,
     config: ProjectConfig,
-    app: &App,
     task: Task,
+    dependencies: Vec<Dependency>,
+    can_undo: bool,
 ) -> TaskDetailData {
-    let dependencies = app.task_dependencies(&task).unwrap_or_default();
-    let rev = revision(&task);
-    let can_undo = app.can_undo();
     TaskDetailData {
         project: project.clone(),
         config,
+        revision: revision(&task),
         task,
         dependencies,
         file_path: None,
-        revision: rev,
         can_undo,
     }
 }
@@ -753,16 +1169,9 @@ fn build_detail(
     task_uid: &TaskUid,
 ) -> Result<TaskDetailData, ServiceError> {
     let (task, dependencies, file_path) = app.load_detail_by_uid(task_uid)?;
-    let rev = revision(&task);
-    let can_undo = app.can_undo();
     Ok(TaskDetailData {
-        project: project.clone(),
-        config,
-        task,
-        dependencies,
         file_path,
-        revision: rev,
-        can_undo,
+        ..detail_data(project, config, task, dependencies, app.can_undo())
     })
 }
 
@@ -782,6 +1191,11 @@ fn error_snapshot(
         can_undo: false,
         reconciled_clean: false,
         known_paths: HashSet::new(),
+        remote: (project.backend == BackendKind::Remote).then_some(RemoteState {
+            synced_ms: None,
+            listed: true,
+            problem: None,
+        }),
     }
 }
 
@@ -836,6 +1250,7 @@ fn snapshot_from_app(
                 can_undo,
                 reconciled_clean: false,
                 known_paths,
+                remote: None,
             };
         }
     };
@@ -857,26 +1272,13 @@ fn snapshot_from_app(
                     can_undo,
                     reconciled_clean: false,
                     known_paths,
+                    remote: None,
                 };
             }
         }
     };
 
-    let project_name = project_display_name(project, Some(&cfg));
-    let today_str = today.to_string();
-    let tasks = summaries
-        .into_iter()
-        .map(|summary| {
-            build_task_row(
-                project,
-                &cfg,
-                &project_name,
-                summary,
-                &eligibility,
-                &today_str,
-            )
-        })
-        .collect();
+    let tasks = task_rows(project, &cfg, summaries, &eligibility, today);
 
     ProjectSnapshot {
         project: project.clone(),
@@ -889,6 +1291,7 @@ fn snapshot_from_app(
         can_undo,
         reconciled_clean,
         known_paths,
+        remote: None,
     }
 }
 
@@ -978,11 +1381,19 @@ pub enum WorkerCommand {
         generation: u64,
         today: jiff::civil::Date,
     },
+    // `cached` reads the last known state and never waits for a source.
     LoadDetail {
         project_id: String,
         uid: String,
         generation: u64,
+        cached: bool,
     },
+    RefreshSource {
+        name: String,
+        today: jiff::civil::Date,
+    },
+    SaveSource(SourceForm),
+    RemoveSource(String),
     LoadTriageDetail {
         project_id: String,
         uid: String,
@@ -1069,7 +1480,27 @@ pub enum WorkerEvent {
         project_id: String,
         uid: String,
         generation: u64,
+        cached: bool,
         result: Result<TaskDetailData, ServiceError>,
+    },
+    // Sent before the token is.
+    SourceWarning {
+        name: String,
+        message: String,
+    },
+    // `requested` is false when the worker asked by itself, to find out what a failure means.
+    SourceRefreshed {
+        name: String,
+        requested: bool,
+        result: Result<SourceLoad, RemoteProblem>,
+    },
+    SourceSaved {
+        name: String,
+        result: Result<(), RemoteProblem>,
+    },
+    SourceRemoved {
+        name: String,
+        result: Result<(), RemoteProblem>,
     },
     TriageDetailLoaded {
         project_id: String,
@@ -1125,162 +1556,28 @@ pub enum WorkerEvent {
     },
 }
 
-#[derive(Default)]
-struct WorkerQueue {
-    priority: VecDeque<WorkerCommand>,
-    refresh_projects: VecDeque<(String, u64, jiff::civil::Date)>,
-    refresh_workspace: Option<(u64, jiff::civil::Date)>,
-    shutdown: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkerEnqueue {
-    Enqueued,
-    Coalesced,
-    Shutdown,
-}
-
-impl WorkerQueue {
-    fn push(&mut self, cmd: WorkerCommand) -> WorkerEnqueue {
-        match cmd {
-            WorkerCommand::RefreshWorkspace { generation, today } => {
-                let status = if self.refresh_workspace.is_some() {
-                    WorkerEnqueue::Coalesced
-                } else {
-                    WorkerEnqueue::Enqueued
-                };
-                self.refresh_workspace = Some((generation, today));
-                status
-            }
-            WorkerCommand::RefreshProject {
-                project_id,
-                generation,
-                today,
-            } => {
-                if let Some(entry) = self
-                    .refresh_projects
-                    .iter_mut()
-                    .find(|(id, _, _)| id == &project_id)
-                {
-                    entry.1 = generation;
-                    entry.2 = today;
-                    WorkerEnqueue::Coalesced
-                } else {
-                    self.refresh_projects
-                        .push_back((project_id, generation, today));
-                    WorkerEnqueue::Enqueued
-                }
-            }
-            priority_cmd => {
-                self.priority.push_back(priority_cmd);
-                WorkerEnqueue::Enqueued
-            }
-        }
-    }
-
-    fn pop(&mut self) -> Option<WorkerCommand> {
-        if let Some(cmd) = self.priority.pop_front() {
-            return Some(cmd);
-        }
-        if let Some((project_id, generation, today)) = self.refresh_projects.pop_front() {
-            return Some(WorkerCommand::RefreshProject {
-                project_id,
-                generation,
-                today,
-            });
-        }
-        self.refresh_workspace
-            .take()
-            .map(|(generation, today)| WorkerCommand::RefreshWorkspace { generation, today })
-    }
-}
-
-pub struct CadetWorker {
-    queue: Arc<(Mutex<WorkerQueue>, Condvar)>,
-    events_rx: async_channel::Receiver<WorkerEvent>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl CadetWorker {
-    pub fn new(cadet_home: PathBuf) -> Self {
-        let queue = Arc::new((Mutex::new(WorkerQueue::default()), Condvar::new()));
-        let (events_tx, events_rx) = async_channel::unbounded();
-        let worker_queue = Arc::clone(&queue);
-        let service = CadetService::new(cadet_home);
-        let handle = std::thread::Builder::new()
-            .name("cadet-worker".into())
-            .spawn(move || run_worker(service, worker_queue, events_tx))
-            .expect("failed to spawn cadet-worker thread");
-        Self {
-            queue,
-            events_rx,
-            handle: Some(handle),
-        }
-    }
-
-    pub fn events(&self) -> async_channel::Receiver<WorkerEvent> {
-        self.events_rx.clone()
-    }
-
-    pub fn send(&self, cmd: WorkerCommand) -> bool {
-        self.send_command(cmd) != WorkerEnqueue::Shutdown
-    }
-
-    pub fn send_command(&self, cmd: WorkerCommand) -> WorkerEnqueue {
-        let (lock, condvar) = &*self.queue;
-        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if q.shutdown {
-            return WorkerEnqueue::Shutdown;
-        }
-        let status = q.push(cmd);
-        condvar.notify_one();
-        status
-    }
-}
-
-impl Drop for CadetWorker {
-    fn drop(&mut self) {
-        let (lock, condvar) = &*self.queue;
-        {
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            q.shutdown = true;
-            q.refresh_projects.clear();
-            q.refresh_workspace = None;
-            condvar.notify_all();
-        }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn run_worker(
-    service: CadetService,
-    queue: Arc<(Mutex<WorkerQueue>, Condvar)>,
-    tx: async_channel::Sender<WorkerEvent>,
-) {
-    let (lock, condvar) = &*queue;
-    loop {
-        let cmd = {
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if q.shutdown {
-                    break None;
-                }
-                if let Some(cmd) = q.pop() {
-                    break Some(cmd);
-                }
-                q = condvar.wait(q).unwrap_or_else(|e| e.into_inner());
-            }
-        };
-        let Some(cmd) = cmd else { break };
-        let event = execute_command(&service, cmd);
-        let _ = tx.send_blocking(event);
-    }
-}
-
-fn execute_command(service: &CadetService, cmd: WorkerCommand) -> WorkerEvent {
+pub(crate) fn execute_command(
+    service: &CadetService,
+    cmd: WorkerCommand,
+    warn: &dyn Fn(&str, &str),
+) -> WorkerEvent {
     match cmd {
+        WorkerCommand::RefreshSource { name, today } => WorkerEvent::SourceRefreshed {
+            result: service.refresh_source(&name, today, &|message| warn(&name, message)),
+            requested: true,
+            name,
+        },
+        WorkerCommand::SaveSource(form) => {
+            let name = form.name.clone();
+            WorkerEvent::SourceSaved {
+                result: service.save_source(form, &|message| warn(&name, message)),
+                name,
+            }
+        }
+        WorkerCommand::RemoveSource(name) => WorkerEvent::SourceRemoved {
+            result: service.remove_source(&name),
+            name,
+        },
         WorkerCommand::RefreshWorkspace { generation, today } => WorkerEvent::WorkspaceLoaded {
             generation,
             snapshot: service.load_workspace(today),
@@ -1298,11 +1595,17 @@ fn execute_command(service: &CadetService, cmd: WorkerCommand) -> WorkerEvent {
             project_id,
             uid,
             generation,
+            cached,
         } => WorkerEvent::DetailLoaded {
-            result: service.load_task_detail(&project_id, &uid),
+            result: if cached {
+                service.load_cached_detail(&project_id, &uid)
+            } else {
+                service.load_task_detail(&project_id, &uid)
+            },
             project_id,
             uid,
             generation,
+            cached,
         },
         WorkerCommand::LoadTriageDetail {
             project_id,
@@ -1808,50 +2111,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_prioritizes_mutations_and_coalesces_refreshes() {
-        let mut queue = WorkerQueue::default();
-        queue.push(WorkerCommand::RefreshWorkspace {
-            generation: 1,
-            today: today(),
-        });
-        queue.push(WorkerCommand::RefreshProject {
-            project_id: "md".into(),
-            generation: 1,
-            today: today(),
-        });
-        queue.push(WorkerCommand::RefreshProject {
-            project_id: "md".into(),
-            generation: 2,
-            today: today(),
-        });
-        queue.push(WorkerCommand::RefreshWorkspace {
-            generation: 3,
-            today: today(),
-        });
-        queue.push(WorkerCommand::CreateTask {
-            project_id: "md".into(),
-            draft: CreateDraft {
-                title: "First".into(),
-                ..Default::default()
-            },
-            today: today(),
-            generation: 4,
-        });
-
-        assert!(matches!(
-            queue.pop(),
-            Some(WorkerCommand::CreateTask { generation: 4, .. })
-        ));
-        assert!(matches!(
-            queue.pop(),
-            Some(WorkerCommand::RefreshProject { generation: 2, .. })
-        ));
-        assert!(matches!(
-            queue.pop(),
-            Some(WorkerCommand::RefreshWorkspace { generation: 3, .. })
-        ));
-        assert!(queue.pop().is_none());
-
+    fn worker_answers_and_stops_when_dropped() {
         let (_dir, home, _, _) = seed_workspace(std_workflow(), "", None);
         let worker = CadetWorker::new(home);
         let rx = worker.events();

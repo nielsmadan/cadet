@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub mod prefs;
+pub mod remote;
 pub mod service;
 pub mod shortcuts;
 pub mod state;
@@ -9,6 +10,7 @@ pub mod theme;
 pub mod views;
 pub mod watcher;
 pub mod window;
+pub mod worker;
 
 #[derive(Debug, Clone)]
 pub struct DesktopConfig {

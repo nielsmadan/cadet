@@ -12,4 +12,4 @@ pub use edit::{
     CheckedSource, check_source, forget_project, remove_source, replace_source_token, save_source,
 };
 pub use error::{OpenError, SourceError};
-pub use open::{OpenedProject, OpenedRemote, open_project, open_remote};
+pub use open::{OpenedProject, OpenedRemote, open_cached, open_project, open_remote};
