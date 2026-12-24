@@ -1881,7 +1881,10 @@ fn render_main_column(
                                     .readonly(blocked && !editor.title_dirty)
                                     .appearance(false)
                                     .bordered(false)
+                                    .h(px(36.))
+                                    .py(px(4.))
                                     .text_size(px(20.))
+                                    .line_height(px(28.))
                                     .font_weight(FontWeight::SEMIBOLD),
                             ),
                         )
