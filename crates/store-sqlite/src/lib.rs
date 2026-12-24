@@ -1326,6 +1326,7 @@ impl SqliteIndex {
             "task_fields",
             "task_dependencies",
             "cursors",
+            "project_configs",
             "key_reservations",
         ] {
             conn.execute(
@@ -2584,5 +2585,14 @@ mod tests {
             .unwrap();
         assert_eq!(mode.to_ascii_lowercase(), "wal");
         assert_eq!(timeout, 5_000);
+    }
+
+    #[test]
+    fn a_project_bound_to_another_place_loses_its_cached_config() {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        index.bind_source("p", "remote:http://a", None).unwrap();
+        index.cache_project_config("p", "old").unwrap();
+        index.bind_source("p", "remote:http://b", None).unwrap();
+        assert_eq!(index.cached_project_config("p").unwrap(), None);
     }
 }
