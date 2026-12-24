@@ -1,0 +1,705 @@
+use crate::remote::{ProblemKind, RemoteProblem};
+use crate::service::{
+    CadetService, ServiceError, WorkerCommand, WorkerEvent, WorkspaceSnapshot, execute_command,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const REMOVAL_WAIT: Duration = Duration::from_secs(45);
+const CLOSING_WAIT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerEnqueue {
+    Enqueued,
+    Coalesced,
+    Shutdown,
+}
+
+// Local projects share one thread. Every source has its own, so one that does not answer keeps
+// nothing else waiting. Settings are checked apart from the source they are meant to repair.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Lane {
+    Local,
+    Settings,
+    // Asks a source what it serves, while a request about one project may still hang.
+    Listing(String),
+    Source(String),
+    Project(String),
+}
+
+impl WorkerCommand {
+    fn project_id(&self) -> Option<&str> {
+        match self {
+            Self::RefreshProject { project_id, .. }
+            | Self::LoadDetail { project_id, .. }
+            | Self::LoadTriageDetail { project_id, .. }
+            | Self::CreateTask { project_id, .. }
+            | Self::UpdateTask { project_id, .. }
+            | Self::MoveTask { project_id, .. }
+            | Self::CompleteTask { project_id, .. }
+            | Self::DeleteTask { project_id, .. }
+            | Self::AddDependency { project_id, .. }
+            | Self::RemoveDependency { project_id, .. }
+            | Self::UndoProject { project_id, .. }
+            | Self::AdoptPending { project_id, .. }
+            | Self::ResolveEditorPath { project_id, .. } => Some(project_id),
+            Self::RefreshWorkspace { .. }
+            | Self::RefreshSource { .. }
+            | Self::SaveSource(_)
+            | Self::RemoveSource(_) => None,
+        }
+    }
+
+    fn is_write(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateTask { .. }
+                | Self::UpdateTask { .. }
+                | Self::MoveTask { .. }
+                | Self::CompleteTask { .. }
+                | Self::DeleteTask { .. }
+                | Self::AddDependency { .. }
+                | Self::RemoveDependency { .. }
+        )
+    }
+
+    // The answer to a command that is not going to be tried.
+    fn refused(self, problem: &RemoteProblem) -> Option<WorkerEvent> {
+        let err = || ServiceError::Remote {
+            problem: problem.clone(),
+            may_be_saved: false,
+        };
+        Some(match self {
+            Self::RefreshProject {
+                project_id,
+                generation,
+                ..
+            } => WorkerEvent::ProjectLoaded {
+                project_id,
+                generation,
+                result: Err(err()),
+            },
+            Self::LoadDetail {
+                project_id,
+                uid,
+                generation,
+                cached,
+            } => WorkerEvent::DetailLoaded {
+                project_id,
+                uid,
+                generation,
+                cached,
+                result: Err(err()),
+            },
+            Self::LoadTriageDetail {
+                project_id,
+                uid,
+                request_id,
+            } => WorkerEvent::TriageDetailLoaded {
+                project_id,
+                uid,
+                request_id,
+                result: Err(err()),
+            },
+            Self::CreateTask {
+                project_id,
+                generation,
+                ..
+            } => WorkerEvent::TaskCreated {
+                project_id,
+                generation,
+                result: Err(err()),
+            },
+            Self::UpdateTask {
+                project_id,
+                uid,
+                detail_generation,
+                project_generation,
+                ..
+            } => WorkerEvent::TaskUpdated {
+                project_id,
+                uid,
+                detail_generation,
+                project_generation,
+                result: Err(err()),
+            },
+            Self::MoveTask {
+                project_id,
+                uid,
+                generation,
+                ..
+            }
+            | Self::CompleteTask {
+                project_id,
+                uid,
+                generation,
+                ..
+            } => WorkerEvent::TaskMoved {
+                project_id,
+                uid,
+                generation,
+                result: Err(err()),
+            },
+            Self::DeleteTask {
+                project_id,
+                uid,
+                generation,
+                ..
+            } => WorkerEvent::TaskDeleted {
+                project_id,
+                uid,
+                generation,
+                result: Err(err()),
+            },
+            Self::AddDependency {
+                project_id,
+                uid,
+                detail_generation,
+                project_generation,
+                ..
+            }
+            | Self::RemoveDependency {
+                project_id,
+                uid,
+                detail_generation,
+                project_generation,
+                ..
+            } => WorkerEvent::DependencyChanged {
+                project_id,
+                uid,
+                detail_generation,
+                project_generation,
+                result: Err(err()),
+            },
+            Self::RefreshSource { name, .. } => WorkerEvent::SourceRefreshed {
+                name,
+                requested: true,
+                result: Err(problem.clone()),
+            },
+            Self::UndoProject {
+                project_id,
+                generation,
+                ..
+            } => WorkerEvent::ProjectUndone {
+                project_id,
+                generation,
+                result: Err(err()),
+            },
+            Self::AdoptPending {
+                project_id,
+                generation,
+                ..
+            } => WorkerEvent::PendingAdopted {
+                project_id,
+                generation,
+                result: Err(err()),
+            },
+            Self::ResolveEditorPath { project_id, uid } => WorkerEvent::EditorPathResolved {
+                project_id,
+                uid,
+                result: Err(err()),
+            },
+            Self::RefreshWorkspace { .. } | Self::SaveSource(_) | Self::RemoveSource(_) => {
+                return None;
+            }
+        })
+    }
+}
+
+impl WorkerEvent {
+    fn problem_mut(&mut self) -> Option<&mut RemoteProblem> {
+        let err = match self {
+            Self::ProjectLoaded { result, .. } => match result {
+                Ok(snapshot) => return snapshot.remote.as_mut()?.problem.as_mut(),
+                Err(err) => err,
+            },
+            Self::DetailLoaded { result, .. } | Self::TriageDetailLoaded { result, .. } => {
+                result.as_mut().err()?
+            }
+            Self::TaskCreated { result, .. } => result.as_mut().err()?,
+            Self::TaskUpdated { result, .. } | Self::DependencyChanged { result, .. } => {
+                result.as_mut().err()?
+            }
+            Self::TaskMoved { result, .. } => result.as_mut().err()?,
+            Self::TaskDeleted { result, .. } => result.as_mut().err()?,
+            _ => return None,
+        };
+        match err {
+            ServiceError::Remote { problem, .. } => Some(problem),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct WorkerQueue {
+    priority: VecDeque<WorkerCommand>,
+    refresh_projects: VecDeque<WorkerCommand>,
+    refresh_whole: Option<WorkerCommand>,
+    running: bool,
+    writing: bool,
+    closing: bool,
+}
+
+impl WorkerQueue {
+    fn push(&mut self, cmd: WorkerCommand) -> WorkerEnqueue {
+        let replaced = match &cmd {
+            WorkerCommand::RefreshWorkspace { .. } | WorkerCommand::RefreshSource { .. } => {
+                self.refresh_whole.replace(cmd).is_some()
+            }
+            WorkerCommand::RefreshProject { project_id, .. } => {
+                match self
+                    .refresh_projects
+                    .iter_mut()
+                    .find(|queued| queued.project_id() == Some(project_id.as_str()))
+                {
+                    Some(queued) => {
+                        *queued = cmd;
+                        true
+                    }
+                    None => {
+                        self.refresh_projects.push_back(cmd);
+                        false
+                    }
+                }
+            }
+            _ => {
+                self.priority.push_back(cmd);
+                false
+            }
+        };
+        if replaced {
+            WorkerEnqueue::Coalesced
+        } else {
+            WorkerEnqueue::Enqueued
+        }
+    }
+
+    fn pop(&mut self) -> Option<WorkerCommand> {
+        self.priority
+            .pop_front()
+            .or_else(|| self.refresh_projects.pop_front())
+            .or_else(|| self.refresh_whole.take())
+    }
+
+    fn take_all(&mut self) -> Vec<WorkerCommand> {
+        std::iter::from_fn(|| self.pop()).collect()
+    }
+
+    fn has_writes(&self) -> bool {
+        self.writing || self.priority.iter().any(WorkerCommand::is_write)
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    state: Mutex<WorkerQueue>,
+    changed: Condvar,
+}
+
+impl Queue {
+    fn lock(&self) -> MutexGuard<'_, WorkerQueue> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn next(&self) -> Option<WorkerCommand> {
+        let mut state = self.lock();
+        state.running = false;
+        state.writing = false;
+        self.changed.notify_all();
+        loop {
+            if let Some(cmd) = state.pop() {
+                state.running = true;
+                state.writing = cmd.is_write();
+                return Some(cmd);
+            }
+            if state.closing {
+                return None;
+            }
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    // Writes already asked for are still made. Everything else is dropped.
+    fn close(&self) -> Vec<WorkerCommand> {
+        let mut state = self.lock();
+        state.closing = true;
+        let (writes, dropped): (Vec<_>, Vec<_>) = state
+            .take_all()
+            .into_iter()
+            .partition(WorkerCommand::is_write);
+        state.priority = writes.into();
+        self.changed.notify_all();
+        dropped
+    }
+
+    fn take_all(&self) -> Vec<WorkerCommand> {
+        let waiting = self.lock().take_all();
+        self.changed.notify_all();
+        waiting
+    }
+
+    fn wait_while(&self, limit: Duration, mut busy: impl FnMut(&WorkerQueue) -> bool) {
+        let _ = self
+            .changed
+            .wait_timeout_while(self.lock(), limit, |state| busy(state))
+            .map(drop);
+    }
+}
+
+struct Shared {
+    service: CadetService,
+    events: async_channel::Sender<WorkerEvent>,
+    routes: Mutex<HashMap<String, Lane>>,
+    lanes: Mutex<HashMap<Lane, Arc<Queue>>>,
+}
+
+impl Shared {
+    fn send(&self, event: WorkerEvent) {
+        let _ = self.events.send_blocking(event);
+    }
+
+    fn route(&self, cmd: &WorkerCommand) -> Lane {
+        match cmd {
+            WorkerCommand::RefreshWorkspace { .. }
+            | WorkerCommand::LoadDetail { cached: true, .. } => Lane::Local,
+            WorkerCommand::SaveSource(_) | WorkerCommand::RemoveSource(_) => Lane::Settings,
+            WorkerCommand::RefreshSource { name, .. } => Lane::Listing(name.clone()),
+            cmd => cmd
+                .project_id()
+                .and_then(|id| {
+                    let routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+                    routes.get(id).cloned()
+                })
+                .unwrap_or(Lane::Local),
+        }
+    }
+
+    fn lanes(&self) -> MutexGuard<'_, HashMap<Lane, Arc<Queue>>> {
+        self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Before the window hears of these projects, so it cannot ask for one that has no route.
+    fn close_removed(&self, queue: &Queue) {
+        let removed = RemoteProblem::new(ProblemKind::Config, "it was removed");
+        self.refuse(queue.close(), &removed);
+    }
+
+    fn refuse(&self, cmds: Vec<WorkerCommand>, problem: &RemoteProblem) {
+        for event in cmds.into_iter().filter_map(|cmd| cmd.refused(problem)) {
+            self.send(event);
+        }
+    }
+
+    fn set_routes(&self, snapshot: &WorkspaceSnapshot) {
+        if snapshot.registry_error.is_some() {
+            return;
+        }
+        let routes: HashMap<String, Lane> = snapshot
+            .projects
+            .iter()
+            .filter(|project| project.remote.is_some())
+            .map(|project| lane_of(&project.project))
+            .collect();
+        let used: HashSet<Lane> = snapshot
+            .sources
+            .iter()
+            .flat_map(|source| lanes_of_source(&source.name))
+            .chain(routes.values().cloned())
+            .collect();
+        *self.routes.lock().unwrap_or_else(|e| e.into_inner()) = routes;
+        self.lanes().retain(|lane, queue| {
+            let keep = matches!(lane, Lane::Settings) || used.contains(lane);
+            if !keep {
+                self.close_removed(queue);
+            }
+            keep
+        });
+    }
+
+    fn add_routes(&self, projects: &[crate::service::ProjectSnapshot]) {
+        self.routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(projects.iter().map(|project| lane_of(&project.project)));
+    }
+
+    fn execute(&self, cmd: WorkerCommand) -> WorkerEvent {
+        execute_command(&self.service, cmd, &|name, message| {
+            self.send(WorkerEvent::SourceWarning {
+                name: name.to_string(),
+                message: message.to_string(),
+            });
+        })
+    }
+
+    fn run_local(&self, queue: &Queue) {
+        while let Some(cmd) = queue.next() {
+            let event = self.execute(cmd);
+            if let WorkerEvent::WorkspaceLoaded { snapshot, .. } = &event {
+                self.set_routes(snapshot);
+            }
+            self.send(event);
+        }
+    }
+
+    fn run_settings(&self, queue: &Queue) {
+        while let Some(cmd) = queue.next() {
+            if let WorkerCommand::RemoveSource(name) = &cmd {
+                self.finish_lanes(&lanes_of_source(name));
+            }
+            let event = self.execute(cmd);
+            self.send(event);
+        }
+    }
+
+    // A request on its way holds the lock of its project, which removing the source needs.
+    fn finish_lanes(&self, lanes: &[Lane]) {
+        let deadline = Instant::now() + REMOVAL_WAIT;
+        let queues: Vec<_> = {
+            let mut open = self.lanes();
+            lanes.iter().filter_map(|lane| open.remove(lane)).collect()
+        };
+        for queue in &queues {
+            self.close_removed(queue);
+        }
+        for queue in &queues {
+            let left = deadline.saturating_duration_since(Instant::now());
+            queue.wait_while(left, |state| state.running || state.has_writes());
+        }
+    }
+
+    fn run_remote(&self, lane: &Lane, queue: &Queue) {
+        while let Some(cmd) = queue.next() {
+            let mut event = self.execute(cmd);
+            let failed = match &mut event {
+                WorkerEvent::SourceRefreshed { result, .. } => match result {
+                    Ok(load) => {
+                        self.add_routes(&load.projects);
+                        None
+                    }
+                    Err(problem) => Some(problem.clone()),
+                },
+                event => match event.problem_mut() {
+                    Some(problem) if problem.concerns_source() => self.explain(lane, problem),
+                    _ => None,
+                },
+            };
+            self.send(event);
+            if let Some(problem) = failed {
+                self.refuse(queue.take_all(), &problem);
+                if let Lane::Listing(name) = lane {
+                    let source = self.lanes().get(&Lane::Source(name.clone())).cloned();
+                    if let Some(source) = source {
+                        self.refuse(source.take_all(), &problem);
+                    }
+                }
+            }
+        }
+    }
+
+    // One project that got no answer does not say whether its source is gone, so ask that.
+    fn explain(&self, lane: &Lane, problem: &mut RemoteProblem) -> Option<RemoteProblem> {
+        let Lane::Source(name) = lane else {
+            return Some(problem.clone());
+        };
+        let today = crate::service::today_local();
+        let result = self.service.refresh_source(name, today, &|_| {});
+        let failed = match &result {
+            Ok(_) => {
+                if problem.kind == ProblemKind::Unreachable {
+                    problem.kind = ProblemKind::ProjectUnavailable;
+                }
+                None
+            }
+            Err(source_problem) => {
+                *problem = source_problem.clone();
+                Some(source_problem.clone())
+            }
+        };
+        if failed.is_some() {
+            self.send(WorkerEvent::SourceRefreshed {
+                name: name.clone(),
+                requested: false,
+                result,
+            });
+        }
+        failed
+    }
+}
+
+fn lanes_of_source(name: &str) -> [Lane; 2] {
+    [Lane::Listing(name.into()), Lane::Source(name.into())]
+}
+
+fn lane_of(project: &cadet_registry::Project) -> (String, Lane) {
+    let lane = match &project.source {
+        Some(source) => Lane::Source(source.clone()),
+        None => Lane::Project(project.id.clone()),
+    };
+    (project.id.clone(), lane)
+}
+
+pub struct CadetWorker {
+    shared: Arc<Shared>,
+    local: Arc<Queue>,
+    events_rx: async_channel::Receiver<WorkerEvent>,
+    handle: Option<JoinHandle<()>>,
+}
+
+fn spawn(
+    name: &str,
+    run: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name(name.into()).spawn(run)
+}
+
+impl CadetWorker {
+    pub fn new(cadet_home: PathBuf) -> Self {
+        let (events, events_rx) = async_channel::unbounded();
+        let shared = Arc::new(Shared {
+            service: CadetService::new(cadet_home),
+            events,
+            routes: Mutex::default(),
+            lanes: Mutex::default(),
+        });
+        let local = Arc::new(Queue::default());
+        let handle = spawn("cadet-worker", {
+            let (shared, local) = (Arc::clone(&shared), Arc::clone(&local));
+            move || shared.run_local(&local)
+        })
+        .expect("failed to spawn cadet-worker thread");
+        Self {
+            shared,
+            local,
+            events_rx,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn events(&self) -> async_channel::Receiver<WorkerEvent> {
+        self.events_rx.clone()
+    }
+
+    pub fn send(&self, cmd: WorkerCommand) -> bool {
+        self.send_command(cmd) != WorkerEnqueue::Shutdown
+    }
+
+    pub fn send_command(&self, cmd: WorkerCommand) -> WorkerEnqueue {
+        let lane = self.shared.route(&cmd);
+        let queue = match lane {
+            Lane::Local => Arc::clone(&self.local),
+            lane => self.lane(lane),
+        };
+        let mut state = queue.lock();
+        if state.closing {
+            return WorkerEnqueue::Shutdown;
+        }
+        let status = state.push(cmd);
+        queue.changed.notify_all();
+        status
+    }
+
+    fn lane(&self, lane: Lane) -> Arc<Queue> {
+        let mut lanes = self.shared.lanes();
+        if let Some(queue) = lanes.get(&lane) {
+            return Arc::clone(queue);
+        }
+        let queue = Arc::new(Queue::default());
+        spawn("cadet-source", {
+            let (shared, queue, lane) =
+                (Arc::clone(&self.shared), Arc::clone(&queue), lane.clone());
+            move || match lane {
+                Lane::Settings => shared.run_settings(&queue),
+                lane => shared.run_remote(&lane, &queue),
+            }
+        })
+        .expect("failed to spawn cadet-source thread");
+        lanes.insert(lane, Arc::clone(&queue));
+        queue
+    }
+
+    // Gives changes on their way to a source a moment to arrive, and never waits longer.
+    pub fn finish_writes(&self) {
+        let deadline = Instant::now() + CLOSING_WAIT;
+        let queues: Vec<_> = self.shared.lanes().values().cloned().collect();
+        for queue in queues {
+            queue.wait_while(
+                deadline.saturating_duration_since(Instant::now()),
+                WorkerQueue::has_writes,
+            );
+        }
+    }
+}
+
+impl Drop for CadetWorker {
+    fn drop(&mut self) {
+        for queue in self.shared.lanes().values() {
+            queue.close();
+        }
+        self.local.close();
+        self.finish_writes();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::CreateDraft;
+
+    fn today() -> jiff::civil::Date {
+        jiff::civil::date(2026, 8, 10)
+    }
+
+    #[test]
+    fn queue_puts_changes_first_and_coalesces_refreshes() {
+        let mut queue = WorkerQueue::default();
+        queue.push(WorkerCommand::RefreshWorkspace {
+            generation: 1,
+            today: today(),
+        });
+        queue.push(WorkerCommand::RefreshProject {
+            project_id: "md".into(),
+            generation: 1,
+            today: today(),
+        });
+        queue.push(WorkerCommand::RefreshProject {
+            project_id: "md".into(),
+            generation: 2,
+            today: today(),
+        });
+        queue.push(WorkerCommand::RefreshWorkspace {
+            generation: 3,
+            today: today(),
+        });
+        queue.push(WorkerCommand::CreateTask {
+            project_id: "md".into(),
+            draft: CreateDraft {
+                title: "First".into(),
+                ..Default::default()
+            },
+            today: today(),
+            generation: 4,
+        });
+
+        assert!(matches!(
+            queue.pop(),
+            Some(WorkerCommand::CreateTask { generation: 4, .. })
+        ));
+        assert!(matches!(
+            queue.pop(),
+            Some(WorkerCommand::RefreshProject { generation: 2, .. })
+        ));
+        assert!(matches!(
+            queue.pop(),
+            Some(WorkerCommand::RefreshWorkspace { generation: 3, .. })
+        ));
+        assert!(queue.pop().is_none());
+    }
+}

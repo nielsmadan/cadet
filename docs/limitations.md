@@ -34,7 +34,8 @@ These items are current limitations, not implemented behavior.
 - Changing a project's `prefix` leaves every existing task on the old prefix, and `cadet set` and `cadet mv` then refuse each of them with a foreign-prefix error; nothing migrates the keys.
 
 - `dirs` patterns cannot select a source's project; use `--project`, `CADET_PROJECT` or `cadet project use`.
-- `cadet-desktop` does not show sources or remote projects.
+- `cadet-desktop` edits a source's name only by removing the source and adding it again, and has no form for a `[projects.<id>]` entry with `backend = "remote"`; change those with the CLI or in `config.toml`.
+- Nothing on a server announces changes, so `cadet-desktop` shows a change made there up to 60 seconds later.
 
 ## Backend parity
 

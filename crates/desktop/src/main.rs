@@ -104,7 +104,10 @@ fn wire_menus(controller: Rc<MainWindowController>, cx: &mut App) {
         }
     });
 
-    cx.on_action(|_: &Quit, cx| {
+    cx.on_action(move |_: &Quit, cx| {
+        if let Some(view) = controller.active_view() {
+            view.read(cx).finish_writes();
+        }
         cx.quit();
     });
 }

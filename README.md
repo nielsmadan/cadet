@@ -56,6 +56,11 @@ just run-app      # cargo run -q -p cadet-desktop
 Set `CADET_HOME` to a scratch directory before `just run-app` to try a dev build without
 touching real projects.
 
+To work on another machine's tasks, add it under Preferences (`Cmd+,`) > Sources with the address
+and token of its `cadet-server`. Its projects then appear in the sidebar under its name. While it
+cannot be reached, its tasks stay readable and editing them is off. See
+[Sources in the desktop app](docs/configuration.md#sources-in-the-desktop-app).
+
 | Shortcut | Action |
 |---|---|
 | `Cmd+K` | Command palette |

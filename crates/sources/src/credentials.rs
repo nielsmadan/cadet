@@ -7,6 +7,26 @@ pub fn path(root: &Path) -> PathBuf {
     root.join("credentials.toml")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TokenError {
+    #[error("{0}")]
+    Missing(String),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+impl From<String> for TokenError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+impl From<TokenError> for String {
+    fn from(err: TokenError) -> Self {
+        err.to_string()
+    }
+}
+
 pub struct Token {
     pub(crate) value: String,
     pub(crate) warnings: Vec<String>,
@@ -46,23 +66,26 @@ pub fn validate_token(raw: &str) -> Result<String, String> {
     Ok(raw.to_string())
 }
 
-pub fn resolve_token_env(var: &str) -> Result<String, String> {
+pub fn resolve_token_env(var: &str) -> Result<String, TokenError> {
     resolve_token_env_with(var, |k| std::env::var(k).ok())
 }
 
 fn resolve_token_env_with(
     var: &str,
     get_env: impl Fn(&str) -> Option<String>,
-) -> Result<String, String> {
-    let raw = get_env(var)
-        .ok_or_else(|| format!("remote token environment variable `{var}` is not set"))?;
+) -> Result<String, TokenError> {
+    let raw = get_env(var).ok_or_else(|| {
+        TokenError::Missing(format!(
+            "remote token environment variable `{var}` is not set"
+        ))
+    })?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(format!(
+        return Err(TokenError::Missing(format!(
             "remote token environment variable `{var}` is empty"
-        ));
+        )));
     }
-    validate_token(trimmed)
+    Ok(validate_token(trimmed)?)
 }
 
 pub fn resolve_token(
@@ -70,7 +93,7 @@ pub fn resolve_token(
     project_id: Option<&str>,
     url: &str,
     token_env: Option<&str>,
-) -> Result<Token, String> {
+) -> Result<Token, TokenError> {
     resolve_token_with_env(root, project_id, url, token_env, |k| std::env::var(k).ok())
 }
 
@@ -80,20 +103,20 @@ fn resolve_token_with_env(
     url: &str,
     token_env: Option<&str>,
     get_env: impl Fn(&str) -> Option<String>,
-) -> Result<Token, String> {
+) -> Result<Token, TokenError> {
     if let Some(var) = token_env {
         return resolve_token_env_with(var, get_env).map(Token::plain);
     }
     if let Some(raw) = get_env("CADET_REMOTE_TOKEN") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            return validate_token(trimmed).map(Token::plain);
+            return Ok(Token::plain(validate_token(trimmed)?));
         }
     }
     if let Some((doc, warning)) = load_doc(root)? {
         let stored = |token: &str| {
-            validate_token(token).map(|value| Token {
-                value,
+            Ok(Token {
+                value: validate_token(token)?,
                 warnings: warning.iter().cloned().collect(),
             })
         };
@@ -116,11 +139,11 @@ fn resolve_token_with_env(
             return stored(&token);
         }
     }
-    Err(format!(
+    Err(TokenError::Missing(format!(
         "no remote token found for `{}` — set CADET_REMOTE_TOKEN, configure `token_env`, or store a token in {}",
         project_id.unwrap_or(url),
         path(root).display()
-    ))
+    )))
 }
 
 fn server_token(
@@ -154,19 +177,19 @@ pub fn resolve_source_token(
     source: &str,
     url: &str,
     token_env: Option<&str>,
-) -> Result<Token, String> {
+) -> Result<Token, TokenError> {
     if let Some(var) = token_env {
         return resolve_token_env(var).map(Token::plain);
     }
     let missing = || {
-        format!(
+        TokenError::Missing(format!(
             "no token found for source `{source}` — give it one with `cadet source token {source}`"
-        )
+        ))
     };
     let (doc, warning) = load_doc(root)?.ok_or_else(missing)?;
     let stored = |token: &str| {
-        validate_token(token).map(|value| Token {
-            value,
+        Ok(Token {
+            value: validate_token(token)?,
             warnings: warning.iter().cloned().collect(),
         })
     };
@@ -185,10 +208,10 @@ pub fn resolve_source_token(
     })?;
     let given_for = stored_url(&doc, source);
     if given_for.as_deref() != Some(normalize_base_url(url)?.as_str()) {
-        return Err(format!(
+        return Err(TokenError::Missing(format!(
             "the token stored for source `{source}` was given for {}, not {url} — run `cadet source token {source}` to give one for this address",
             given_for.as_deref().unwrap_or("no recorded address")
-        ));
+        )));
     }
     stored(token)
 }
@@ -434,8 +457,8 @@ token = "server-token"
         )
         .err()
         .unwrap();
-        assert!(err.contains("MISSING_VAR"));
-        assert!(err.contains("not set"));
+        assert!(err.to_string().contains("MISSING_VAR"));
+        assert!(err.to_string().contains("not set"));
 
         let err = resolve_token_with_env(
             dir.path(),
@@ -446,8 +469,8 @@ token = "server-token"
         )
         .err()
         .unwrap();
-        assert!(err.contains("BLANK_VAR"));
-        assert!(err.contains("empty"));
+        assert!(err.to_string().contains("BLANK_VAR"));
+        assert!(err.to_string().contains("empty"));
     }
 
     #[test]
@@ -491,8 +514,8 @@ token = "server-token"
         )
         .err()
         .unwrap();
-        assert!(err.contains("projects.work.token"));
-        assert!(err.contains("must be a string"));
+        assert!(err.to_string().contains("projects.work.token"));
+        assert!(err.to_string().contains("must be a string"));
 
         std::fs::write(
             path(dir.path()),
@@ -512,7 +535,7 @@ token = 456
         )
         .err()
         .unwrap();
-        assert!(err.contains("must be a string"));
+        assert!(err.to_string().contains("must be a string"));
     }
 
     #[test]
@@ -552,13 +575,20 @@ token = 456
         )
         .unwrap();
         for err in [
-            resolve_token_with_env(dir.path(), None, "http://h", None, env_from(&[])).err(),
-            resolve_source_token(dir.path(), "studio", "http://h", None).err(),
+            resolve_token_with_env(dir.path(), None, "http://h", None, env_from(&[]))
+                .err()
+                .map(String::from),
+            resolve_source_token(dir.path(), "studio", "http://h", None)
+                .err()
+                .map(String::from),
             save_project_token(dir.path(), "work", "t").err(),
         ] {
             let err = err.unwrap();
-            assert!(err.contains("not valid TOML near line 2"), "{err}");
-            assert!(!err.contains("hush"), "{err}");
+            assert!(
+                err.to_string().contains("not valid TOML near line 2"),
+                "{err}"
+            );
+            assert!(!err.to_string().contains("hush"), "{err}");
         }
     }
 
@@ -570,6 +600,7 @@ token = 456
             resolve("http://h")
                 .err()
                 .unwrap()
+                .to_string()
                 .contains("no token found for source `studio`")
         );
 
@@ -577,13 +608,16 @@ token = 456
         assert_eq!(resolve("HTTPS://H/").unwrap().value, "tok-1");
         for moved in ["http://h", "https://h:8443", "https://other"] {
             let err = resolve(moved).err().unwrap();
-            assert!(err.contains("was given for https://h, not"), "{err}");
-            assert!(!err.contains("tok-1"), "{err}");
+            assert!(
+                err.to_string().contains("was given for https://h, not"),
+                "{err}"
+            );
+            assert!(!err.to_string().contains("tok-1"), "{err}");
         }
 
         std::fs::write(path(dir.path()), "[sources.studio]\ntoken = \"tok-2\"\n").unwrap();
         let err = resolve("https://h").err().unwrap();
-        assert!(err.contains("no recorded address"), "{err}");
+        assert!(err.to_string().contains("no recorded address"), "{err}");
 
         std::fs::write(
             path(dir.path()),

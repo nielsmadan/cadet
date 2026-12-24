@@ -1,8 +1,9 @@
 use crate::{OpenError, SourceError, credentials};
-use cadet_app::App;
+use cadet_app::{App, AppError};
 use cadet_backend_remote::RemoteBackend;
 use cadet_core::{BackendError, TaskUid};
 use cadet_registry::{BackendKind, MissingStore, Project, Registry};
+use cadet_store_sqlite::SqliteIndex;
 use std::fs::File;
 
 pub struct OpenedRemote {
@@ -29,13 +30,28 @@ pub fn open_remote(reg: &Registry, project: &Project) -> Result<OpenedRemote, So
             url,
             project.token_env.as_deref(),
         ),
-    }
-    .map_err(SourceError::Config)?;
+    }?;
     let mut warnings = token.warnings;
     warnings.extend(credentials::insecure_url_warning(url));
     let backend = RemoteBackend::new(url, project.remote_id(), token.value)
         .map_err(|err| SourceError::Config(err.to_string()))?;
     Ok(OpenedRemote { backend, warnings })
+}
+
+// Needs no token, project lock or network. `None` when nothing is cached for this address.
+pub fn open_cached(reg: &Registry, project: &Project) -> Result<Option<App>, OpenError> {
+    let path = reg.index_path();
+    if !path.exists() {
+        return Ok(None);
+    }
+    let index = SqliteIndex::open(&path).map_err(AppError::from)?;
+    if !index
+        .is_bound_to(&project.id, &project.location())
+        .map_err(AppError::from)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(App::only_cached(index, project.id.clone())))
 }
 
 pub fn open_project(

@@ -3,4 +3,5 @@ pub mod detail;
 pub mod glyphs;
 pub mod list;
 pub mod sidebar;
+pub mod sources;
 pub mod triage;

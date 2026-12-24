@@ -553,6 +553,22 @@ impl SqliteIndex {
         Ok(())
     }
 
+    pub fn is_bound_to(&self, project: &str, location: &str) -> Result<bool, IndexError> {
+        Ok(Self::source_in(&self.conn, project)?.is_some_and(|source| source.location == location))
+    }
+
+    // Reads made inside see one state of the index, whatever another process commits meanwhile.
+    pub fn read_together<T, E: From<IndexError>>(
+        &self,
+        read: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)
+            .map_err(IndexError::from)?;
+        let value = read()?;
+        tx.commit().map_err(IndexError::from)?;
+        Ok(value)
+    }
+
     fn source_in(conn: &Connection, project: &str) -> Result<Option<Source>, IndexError> {
         Ok(conn
             .query_row(

@@ -40,7 +40,7 @@ the same thing as the disposable index.
 | `sources` | Other machines' projects: asking a source what it serves, the saved listing, `credentials.toml`, adding and removing sources, and opening any project as an `App` | `app`, `registry`, `backend-remote`, `store-sqlite` |
 | `cli` | The `cadet` binary: project selection, argument parsing, output | all client crates |
 | `server` | The `cadet-server` HTTP server (`axum`, `tokio`), bearer auth middleware, async `Storage` trait, standalone WAL SQLite storage, and storage over the machine's configured projects | `core`, `remote-protocol`, `registry`, `app`, `rusqlite`, `axum`, `tokio` |
-| `desktop` | The `cadet-desktop` GPUI app: single-writer FIFO worker (`CadetWorker`), debounced Markdown watcher, list/detail/create views, `gpui-shortcutkit` bindings | `core`, `app`, `registry`, `store-sqlite`, GPUI |
+| `desktop` | The `cadet-desktop` GPUI app: a worker thread for local projects and one for each source (`CadetWorker`), debounced Markdown watcher, list/detail/create views, `gpui-shortcutkit` bindings | `core`, `app`, `registry`, `sources`, `store-sqlite`, GPUI |
 
 `App` sees backends only through `Box<dyn Backend>`. The index has no trait: `App` holds the
 concrete `SqliteIndex`, and `core` defines only the `IndexView` and `IndexEntry` it reads
@@ -84,10 +84,18 @@ otherwise stays a thin caller of `App`. The server applies client writes through
   fetches from the server with `ETag`/`If-None-Match` caching. Offline `ls` and `show` fall
   back to the cached `project_configs` row in `index.db` via `App::load_cached_project`
   (`list_project_offline` and `show_task_cached`).
-- **Desktop serializes Cadet I/O through one worker.** `CadetWorker` runs all registry,
-  SQLite, and backend calls on a dedicated single-writer FIFO thread (mutations prioritized ahead
-  of coalesced refreshes), acquiring `Registry::lock_tasks` per job and dropping it immediately
-  when idle so CLI commands never contend. Both `SqliteIndex` and `LocalDbBackend` enable
+- **Desktop runs no Cadet I/O on the UI thread.** `CadetWorker` (`crates/desktop/src/worker.rs`)
+  runs all local projects on one FIFO thread and each `backend = "remote"` entry on a thread of its
+  own. A source has two, one for its projects and one that asks what it serves, so a request that
+  hangs does not hold up finding out that the source is gone. Changes to sources run on another.
+  Task changes go ahead of coalesced refreshes. A source that does not answer delays only itself.
+  Reading its last known state (`App::cached_list`, `App::cached_detail`) needs neither the
+  source nor its project lock and runs on the local thread. When a request about a project gets no
+  answer, the thread asks the source for its list once, which tells one unavailable project from
+  a source that is gone. In that case the commands waiting for it are answered with the
+  error; none is sent again by itself. On quit, changes on their way get up to two seconds.
+  A job takes `Registry::lock_tasks` for its project and drops it when it is done, so CLI commands
+  wait for one job at most. Both `SqliteIndex` and `LocalDbBackend` enable
   `busy_timeout(5s)`, `PRAGMA journal_mode = WAL`, and `BEGIN IMMEDIATE` write transactions.
 
 ## How a command runs
