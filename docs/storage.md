@@ -67,13 +67,18 @@ The body is everything after the closing fence, kept verbatim.
 
 ### Writing files
 
-- `Backend::put` splices frontmatter lines (`splice`, `crates/backend-markdown/src/frontmatter.rs:368`).
-  It rewrites the lines of the keys Cadet owns and of declared fields, appends missing ones at
-  the end of the block, and removes keys whose value is now empty.
-- Writes go to a sibling `<name>.md.tmp` and are renamed into place.
+- `Backend::put` compares the task with what the file reads as and splices only the frontmatter
+  keys whose value differs (`edits` in `crates/backend-markdown/src/backend.rs`, `splice` in
+  `crates/backend-markdown/src/frontmatter.rs`). It appends a missing key at the end of the block
+  and removes one whose value is now empty. A changed key loses its whole old value, including
+  list items that stand unindented under it.
+- A change to an existing file goes to a sibling `<name>.md.tmp` and is renamed into place.
 - A new task is written at the top of the project folder as `<slug>.md`: the title lowercased,
   ASCII letters and digits only, words joined by `-`, at most 40 characters, `untitled` if
-  nothing is left. If that name is taken, the file is `<slug>-<KEY>.md`.
+  nothing is left. If that name is taken, the file is `<slug>-<KEY>.md`, then
+  `<slug>-<KEY>-2.md` and so on. The file system creates the file only if the name is free, so an
+  existing file is never replaced, whether it is a task or a note, differs only in case, or
+  appeared a moment before.
 - A file is never renamed after it is created, even when its title changes, so links to it keep
   working. Moving or renaming a file by hand is fine: the `uid` identifies the task.
 - Adoption adds only `uid`, `key`, `created` (an existing value is kept) and `updated`.
@@ -122,20 +127,21 @@ The body is everything after the closing fence, kept verbatim.
   `crates/core/src/backend.rs:73`).
 - A write that explicitly sets `due` writes the canonical form, even when the calendar date it
   names is the one already in the file.
-- A `due` scalar that does not parse is read through unchanged and written back as that same
-  text, so a quoted unparseable value loses its quotes on the next write.
+- A write changes only the fields it is about, and `updated`. Every other key keeps its exact
+  bytes: quoting, spacing, a comment on the line, a folded or literal block. That holds for a value
+  Cadet cannot read too, such as `priority: High`, `created: 2026-12-01` or a text field written as
+  a `|` block. Cadet shows its default for it (`normal`, the Unix epoch) until someone sets it.
+- `cadet set P-1 priority=normal` replaces an unreadable priority although it already reads as
+  `normal` (`PutOptions::set_priority`).
 - Cadet edits only the lines of the frontmatter keys it owns and of declared fields. It
   preserves comments, field ordering, unknown and nested fields, line endings and the Markdown
   body. It never parses a complete task into a generic YAML value and reserializes the file.
 - An undeclared frontmatter key is never read into the task, so Cadet can never delete it. A
   declared field whose on-disk shape does not match its type is preserved the same way.
-- Quoting survives on the fields Cadet never rewrites and on a `due` the write path takes from
-  the file rather than from the task model, though a value taken from the file comes back with
-  the whitespace around it normalized.
-- A value Cadet re-renders loses the author's quoting: `title` comes back in Cadet's own
-  quoting, an unparseable `due` is written bare, and `state` is quoted when its spelling
-  would otherwise be changed by reading it back.
-- The write path uses a temporary sibling file and rename.
+- A value that a write does change is written in Cadet's own spelling: `title` double-quoted, lists
+  inline, and `state` quoted when its spelling would otherwise be changed by reading it back.
+- Adoption and renumbering follow the same rules: they change the identity keys they are about and
+  leave every other value as it is.
 - Prerequisites are stored by UID. A relation edit splices the `depends_on` field, removing
   the key when its last entry is removed. Unrelated edits preserve the original prerequisite
   field, including malformed text. A malformed field remains visible as an invalid wait until
@@ -166,9 +172,16 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   gives up after ten seconds. Retry once the other command finishes. Concurrent adds each return the key
   of their own task. Interactive add prompts finish before locking, and `cadet edit` releases
   the lock while the editor runs.
+- `cadet edit` opens a copy of the task's file, `<cadet home>/edits/<uid>-<id>/<file name>`, readable
+  only by its owner. When the editor exits, Cadet takes the lock and merges the copy into the file as
+  it is by then: per frontmatter key, and per changed stretch of the body. A change made by another
+  command or program meanwhile is kept, whether to a field or to the text. If both changed the same
+  key or the same lines, or the task is gone, nothing is written, the command fails, and the copy
+  stays with its path in the error. The copy is removed once it is saved, and when nothing was
+  changed. A later edit of the task names copies that are still there.
 - `cadet project add` and `cadet project rm` take the same lock. After getting it, every command
   checks that the project still points at the same place, and stops without writing if another
-  command moved or removed it. An edit already saved by the editor stays in its file.
+  command moved or removed it. Text typed in `cadet edit` then stays in its copy.
 - Changes to `config.toml` are made one at a time, on a freshly read copy.
 - Each project gets a repository at `<cadet home>/repos/<project id>.git`: an external Git
   directory whose work tree is the project folder, so the folder itself never contains `.git`.
@@ -203,6 +216,12 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
 - After a command writes, Cadet commits exactly the files it wrote (author `cadet`), never
   `add --all`, so the user's other notes never enter the history. `cadet edit` commits the file
   after the editor exits.
+- A command on several tasks that fails partway commits what it did, so `cadet undo` reverts exactly
+  that. Its error names the tasks it changed and those it did not.
+- `cadet rm` deletes a file only while it holds the index for writing, and `cadet add` records the
+  key number before it creates the file. When the index stays locked, both fail with the files
+  unchanged. If the index fails after the file was deleted, the command warns and succeeds, and the
+  next one brings the index up to date.
 - Before a command changes or deletes a task, Cadet commits the file as it is, as `snapshot before
   write`, unless the repository already holds that content. So the first change to a note Cadet
   has never recorded can be undone. If that snapshot fails, the write is left out of the history,
@@ -297,8 +316,8 @@ for server configuration, deployment, HTTP API, and backup/restore.
 - In a standalone database, delete tombstones are retained for `CADET_TOMBSTONE_RETENTION_SECS`
   (default 30 days) rather than pruned on `scan`. Cursors are `<epoch>:<seq>`; a stale cursor or changed
   epoch triggers a complete snapshot resync.
-- `put` sends its operation and whether to rewrite the `due` spelling; a standalone server ignores
-  both. Undeclared custom fields survive writes on the server, and `adopt`, `edit` and `undo`
+- `put` sends its operation, whether to rewrite the `due` spelling and whether it sets the priority;
+  a standalone server ignores all three. Undeclared custom fields survive writes on the server, and `adopt`, `edit` and `undo`
   report that the backend does not support them.
 
 ## Index

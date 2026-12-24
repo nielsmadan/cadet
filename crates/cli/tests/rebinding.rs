@@ -130,6 +130,12 @@ impl Machine {
     }
 }
 
+// The text `cadet edit` kept, from the file its error names.
+fn draft_named_in(log: &str) -> String {
+    let (_, path) = log.split_once("your edit is saved in ").unwrap();
+    std::fs::read_to_string(path.lines().next().unwrap()).unwrap()
+}
+
 fn files(folder: &Path) -> Vec<(String, String)> {
     let mut files: Vec<_> = std::fs::read_dir(folder)
         .unwrap()
@@ -335,6 +341,7 @@ fn an_edit_is_not_recorded_when_the_folder_link_moved_meanwhile() {
     m.ok(&["project", "rm", "work"]);
     m.move_back_to("link");
     m.ok(&["add", "note"]);
+    let old = m.note("old");
     let editor = m.editor(&format!(
         "ln -sfn '{}' '{}'",
         m.folder("new"),
@@ -347,8 +354,8 @@ fn an_edit_is_not_recorded_when_the_folder_link_moved_meanwhile() {
         .output()
         .unwrap();
     let log = String::from_utf8(out.stderr).unwrap();
-    assert!(m.note("old").contains("typed"), "{log}");
-    assert_eq!(m.note("new"), new);
+    assert!(draft_named_in(&log).ends_with("typed\n"), "{log}");
+    assert_eq!((m.note("old"), m.note("new")), (old, new.clone()));
     m.refused(&["undo"], "nothing to undo");
     assert_eq!(m.note("new"), new);
 }
@@ -668,18 +675,20 @@ fn an_edit_stops_when_the_link_moved_and_another_command_ran_meanwhile() {
         m.folder("link"),
         env!("CARGO_BIN_EXE_cadet"),
     ));
-    m.cadet()
+    let before = files(&m.path("old"));
+    let out = m
+        .cadet()
         .args(["edit", "first"])
         .env("EDITOR", &editor)
         .env("VISUAL", &editor)
         .assert()
         .failure()
-        .stderr(
-            predicate::str::contains("moved or removed by another command")
-                .and(predicate::str::contains("your edit is saved in")),
-        );
-    let edited = std::fs::read_to_string(m.path("old/first.md")).unwrap();
-    assert!(edited.ends_with("typed\n"));
+        .stderr(predicate::str::contains(
+            "moved or removed by another command",
+        ));
+    let log = String::from_utf8_lossy(&out.get_output().stderr);
+    assert!(draft_named_in(&log).ends_with("typed\n"));
+    assert_eq!(files(&m.path("old")), before);
     assert_eq!(histories(&m), recorded);
     let titles: Vec<_> = listed(&m).into_iter().map(|(title, _)| title).collect();
     assert_eq!(titles, THEIRS);
@@ -965,17 +974,20 @@ fn an_edit_is_not_recorded_against_a_project_that_moved_meanwhile() {
         m.folder("new")
     ));
 
-    m.cadet()
+    let before = m.note("old");
+    let out = m
+        .cadet()
         .args(["edit", "1"])
         .env("EDITOR", &editor)
         .env("VISUAL", &editor)
         .assert()
         .failure()
-        .stderr(
-            predicate::str::contains("moved or removed by another command")
-                .and(predicate::str::contains("your edit is saved in")),
-        );
-    assert!(m.note("old").ends_with("typed\n"));
+        .stderr(predicate::str::contains(
+            "moved or removed by another command",
+        ));
+    let log = String::from_utf8_lossy(&out.get_output().stderr);
+    assert!(draft_named_in(&log).ends_with("typed\n"));
+    assert_eq!(m.note("old"), before);
     assert_eq!(m.history(&m.path("home/repos/work.git")), history);
     assert_eq!(files(&m.path("new")).len(), 1);
 }

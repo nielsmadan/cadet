@@ -11,6 +11,7 @@ pub struct ClientWrite {
     pub operation: Option<WriteOperation>,
     pub command: Option<TaskUid>,
     pub normalize_due_spelling: bool,
+    pub set_priority: bool,
 }
 
 fn has_link(links: &[String], wanted: &str) -> bool {
@@ -225,6 +226,7 @@ impl App {
             Some(revision(&current)),
             PutOptions {
                 normalize_due_spelling,
+                set_priority: write.set_priority,
                 operation,
             },
         )?;
@@ -315,6 +317,7 @@ impl App {
         if revision(&task) != expected {
             return Err(BackendError::RevisionMismatch.into());
         }
-        self.delete_tasks(&[task], command.as_ref())
+        let report = self.delete_tasks(&[task], command.as_ref())?;
+        report.error.map_or(Ok(()), Err)
     }
 }

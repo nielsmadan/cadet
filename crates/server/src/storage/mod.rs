@@ -34,6 +34,7 @@ pub struct WriteIntent {
     pub command: Option<TaskUid>,
     pub operation: Option<WriteOperation>,
     pub normalize_due_spelling: bool,
+    pub set_priority: bool,
 }
 
 #[derive(Debug, thiserror::Error)]

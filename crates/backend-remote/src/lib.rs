@@ -562,6 +562,7 @@ impl Backend for RemoteBackend {
             expected_revision: expected.map(|r| r.as_str().to_string()),
             operation: Some(WriteOperationDto::from(options.operation)),
             normalize_due_spelling: options.normalize_due_spelling,
+            set_priority: options.set_priority,
         };
         let mut req = self
             .server

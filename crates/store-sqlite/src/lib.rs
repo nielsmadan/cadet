@@ -1420,6 +1420,19 @@ impl SqliteIndex {
         Ok(())
     }
 
+    // The outer error means nothing was deleted; the inner one, that only the index missed it.
+    pub fn forget_with<E: From<IndexError>>(
+        &self,
+        project: &str,
+        uid: &TaskUid,
+        delete: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Result<(), IndexError>, E> {
+        let tx = begin_immediate(&self.conn).map_err(IndexError::from)?;
+        Self::forget_in(&tx, project, uid)?;
+        delete()?;
+        Ok(tx.commit().map_err(IndexError::from))
+    }
+
     fn forget_in(conn: &Connection, project: &str, uid: &TaskUid) -> Result<(), IndexError> {
         let path: Option<String> = conn
             .query_row(

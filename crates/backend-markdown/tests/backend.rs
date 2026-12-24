@@ -519,7 +519,7 @@ fn write_preserves_unquoted_non_padded_due_on_state_change() {
 }
 
 #[test]
-fn write_keeps_an_aligned_due_value_and_normalizes_its_padding() {
+fn write_keeps_an_aligned_due_line() {
     let (d, b) = setup();
     let uid = TaskUid::generate();
     let path = d.path().join("aligned.md");
@@ -533,10 +533,8 @@ fn write_keeps_an_aligned_due_value_and_normalizes_its_padding() {
     got.state = "done".into();
     b.put(got, None, PutOptions::default()).unwrap();
 
-    // Frontmatter-wide: `splice` re-emits every value it carries forward as
-    // `key: value`, so column alignment is lost on any write (bead ca-7lho).
     let after = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(frontmatter_line(&after, "due"), "due: 2026-8-10");
+    assert_eq!(frontmatter_line(&after, "due"), "due:   2026-8-10");
     assert_eq!(
         b.get(uid).unwrap().unwrap().due.as_deref(),
         Some("2026-08-10")
@@ -648,7 +646,7 @@ fn write_unquoted_unparseable_due_keeps_current_bytes_on_state_change() {
 }
 
 #[test]
-fn write_quoted_unparseable_due_loses_quotes_on_state_change() {
+fn write_keeps_a_quoted_unparseable_due_on_state_change() {
     let (d, b) = setup();
     let uid = TaskUid::generate();
     let path = d.path().join("quoted-banana.md");
@@ -659,11 +657,7 @@ fn write_quoted_unparseable_due_loses_quotes_on_state_change() {
     b.put(got, None, PutOptions::default()).unwrap();
 
     let after = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(
-        frontmatter_line(&after, "due"),
-        "due: banana",
-        "quoted malformed due values keep the pre-existing write behavior"
-    );
+    assert_eq!(frontmatter_line(&after, "due"), "due: \"banana\"");
 }
 
 #[test]
@@ -732,7 +726,7 @@ fn yaml_sensitive_strings_are_escaped_and_round_trip() {
 }
 
 #[test]
-fn an_existing_unquoted_colon_title_is_normalized_on_write() {
+fn a_write_leaves_a_title_it_does_not_change_as_written() {
     let (d, b) = setup();
     let t = task("bug: broken frontmatter");
     b.put(t.clone(), None, PutOptions::default()).unwrap();
@@ -747,12 +741,256 @@ fn an_existing_unquoted_colon_title_is_normalized_on_write() {
 
     let loaded = b.get(t.uid.clone()).unwrap().unwrap();
     assert_eq!(loaded.title, t.title);
-    b.put(loaded, None, PutOptions::default()).unwrap();
-    let normalized = std::fs::read_to_string(path).unwrap();
-    assert!(
-        normalized.contains("title: \"bug: broken frontmatter\""),
-        "{normalized}"
+    let mut moved = loaded;
+    moved.state = "done".into();
+    b.put(moved.clone(), None, PutOptions::default()).unwrap();
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        frontmatter_line(&after, "title"),
+        "title: bug: broken frontmatter"
     );
+
+    moved.title = "bug: fixed".into();
+    b.put(moved, None, PutOptions::default()).unwrap();
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(frontmatter_line(&after, "title"), "title: \"bug: fixed\"");
+}
+
+const HAND_WRITTEN: &str = "\
+title: >-
+  A long title
+  over two lines
+created: 2026-12-01
+updated: yesterday
+priority: high  # the client asked
+due: |
+  soon
+tags:
+- home
+# areas
+- \"work\"
+renumbered_from: unknown
+possible_duplicate_of: some other note
+estimate: 007
+notes: |
+  one
+
+  # not a comment
+  two
+links:
+- url: https://example.org
+  name: Example
+";
+
+fn hand_written(d: &std::path::Path, uid: &TaskUid) -> std::path::PathBuf {
+    std::fs::write(
+        d.join("project.toml"),
+        "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n\
+         [[fields]]\nname = \"estimate\"\ntype = \"int\"\n\
+         [[fields]]\nname = \"notes\"\ntype = \"text\"\n\
+         [[fields]]\nname = \"links\"\ntype = \"list<string>\"\n",
+    )
+    .unwrap();
+    let path = d.join("hand.md");
+    std::fs::write(
+        &path,
+        format!(
+            "---\nuid: {}\nkey: P-1\nstate: todo\n{HAND_WRITTEN}---\nbody\n",
+            uid.as_str()
+        ),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn a_write_changes_only_the_keys_it_is_about() {
+    let d = tempfile::tempdir().unwrap();
+    let uid = TaskUid::generate();
+    let path = hand_written(d.path(), &uid);
+    let b = MarkdownBackend::new(d.path().to_path_buf());
+
+    let mut got = b.get(uid.clone()).unwrap().unwrap();
+    let read = revision(&got);
+    got.state = "done".into();
+    got.key = TaskKey::new("P", 9);
+    b.put(got, Some(read), PutOptions::default()).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!(
+            "---\nuid: {}\nkey: P-9\nstate: done\n{HAND_WRITTEN}---\nbody\n",
+            uid.as_str()
+        )
+    );
+}
+
+#[test]
+fn a_changed_key_loses_all_of_its_old_value() {
+    for (change, old, new) in [
+        (
+            (|t: &mut Task| t.tags = vec!["one".into()]) as fn(&mut Task),
+            "tags:\n- home\n# areas\n- \"work\"\n",
+            "tags: [\"one\"]\n",
+        ),
+        (
+            |t| t.tags.clear(),
+            "tags:\n- home\n# areas\n- \"work\"\n",
+            "",
+        ),
+        (
+            |t| t.title = "Short".into(),
+            "title: >-\n  A long title\n  over two lines\n",
+            "title: \"Short\"\n",
+        ),
+        (
+            |t| {
+                t.fields
+                    .insert("notes".into(), FieldValue::Str("three".into()));
+            },
+            "notes: |\n  one\n\n  # not a comment\n  two\n",
+            "notes: \"three\"\n",
+        ),
+        (
+            |t| {
+                t.fields
+                    .insert("links".into(), FieldValue::List(vec!["x".into()]));
+            },
+            "links:\n- url: https://example.org\n  name: Example\n",
+            "links: [\"x\"]\n",
+        ),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let uid = TaskUid::generate();
+        let path = hand_written(d.path(), &uid);
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(before.contains(old), "{old}");
+        let b = MarkdownBackend::new(d.path().to_path_buf());
+
+        let mut got = b.get(uid).unwrap().unwrap();
+        change(&mut got);
+        b.put(got, None, PutOptions::default()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before.replace(old, new)
+        );
+    }
+}
+
+#[test]
+fn a_priority_set_to_the_value_an_unreadable_one_reads_as_is_written() {
+    let d = tempfile::tempdir().unwrap();
+    let uid = TaskUid::generate();
+    let path = hand_written(d.path(), &uid);
+    let b = MarkdownBackend::new(d.path().to_path_buf());
+
+    let got = b.get(uid).unwrap().unwrap();
+    assert_eq!(got.priority, Priority::Normal);
+    b.put(
+        got,
+        None,
+        PutOptions {
+            set_priority: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(frontmatter_line(&after, "priority"), "priority: normal");
+}
+
+#[test]
+fn block_lists_are_read_with_unindented_quoted_and_commented_items() {
+    let d = tempfile::tempdir().unwrap();
+    let uid = TaskUid::generate();
+    let path = hand_written(d.path(), &uid);
+    let b = MarkdownBackend::new(d.path().to_path_buf());
+    assert_eq!(b.get(uid.clone()).unwrap().unwrap().tags, ["home", "work"]);
+
+    let raw = std::fs::read_to_string(&path).unwrap().replace(
+        "tags:\n- home\n# areas\n- \"work\"\n",
+        "tags: [home, \"work\"] # areas\n",
+    );
+    std::fs::write(&path, raw).unwrap();
+    assert_eq!(b.get(uid).unwrap().unwrap().tags, ["home", "work"]);
+}
+
+#[test]
+fn adoption_keeps_a_created_value_cadet_cannot_read() {
+    let (d, b) = setup();
+    for created in ["2026-12-01", "\"2026-12-01T10:00:00Z\"", "\n  - odd"] {
+        let text = format!("---\ntitle: Note\nstate: todo\ncreated: {created}\n---\nbody\n");
+        std::fs::write(d.path().join("note.md"), &text).unwrap();
+        let uid = TaskUid::generate();
+        b.adopt(
+            "note.md".into(),
+            uid.clone(),
+            TaskKey::new("P", 1),
+            "2026-12-25T00:00:00Z".parse().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("note.md")).unwrap(),
+            text.replace(
+                "---\nbody",
+                &format!(
+                    "uid: {}\nkey: P-1\nupdated: 2026-12-25T00:00:00Z\n---\nbody",
+                    uid.as_str()
+                )
+            )
+        );
+    }
+}
+
+#[test]
+fn a_new_task_takes_the_next_free_file_name() {
+    let (d, b) = setup();
+    let taken = ["Buy-Milk.md", "buy-milk-p-1.md", "buy-milk-P-1-2.md"];
+    for name in taken {
+        std::fs::write(d.path().join(name), name).unwrap();
+    }
+    let ignores_case = d.path().join("BUY-MILK.md").exists();
+    let mut t = task("Buy milk");
+    t.key = TaskKey::new("P", 1);
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
+
+    for name in taken {
+        assert_eq!(std::fs::read_to_string(d.path().join(name)).unwrap(), name);
+    }
+    let path = b.location_of(t.uid).unwrap().unwrap();
+    let expected = if ignores_case {
+        "buy-milk-P-1-3.md"
+    } else {
+        "buy-milk.md"
+    };
+    assert!(path.ends_with(expected), "{path}");
+}
+
+#[test]
+fn tasks_created_at_the_same_moment_do_not_replace_each_other() {
+    let (d, _) = setup();
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let b = MarkdownBackend::new(d.path().to_path_buf());
+                for _ in 0..20 {
+                    let mut t = task("Same title");
+                    t.key = TaskKey::new("P", 1);
+                    start.wait();
+                    b.put(t, None, PutOptions::default()).unwrap();
+                }
+            });
+        }
+    });
+    let b = MarkdownBackend::new(d.path().to_path_buf());
+    let ChangeSet::Snapshot { tasks, .. } = b.scan(None).unwrap() else {
+        panic!("expected a snapshot");
+    };
+    assert_eq!(tasks.len(), 160);
 }
 
 #[test]

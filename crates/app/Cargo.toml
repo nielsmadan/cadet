@@ -18,3 +18,4 @@ rustix.workspace = true
 tempfile = "3"
 proptest = "1"
 cadet-backend-local-db = { path = "../backend-local-db" }
+rusqlite.workspace = true

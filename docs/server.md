@@ -96,6 +96,8 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 |---|---|---|
 | Before operations were added | Configured projects | Reads, adds and deletes work; edits, moves and claims are refused with a request to upgrade |
 | Current | Standalone or older | Works as before. A claim on a task with prerequisites warns that the server did not recheck them |
+| Before `set_priority` was added | Configured projects | Works. A priority the server cannot read, such as `High`, stays in the file when the client sets it to `normal`, which it already reads as; any other priority replaces it |
+| Current | Before `set_priority` was added | Works. The server still replaces values it cannot read on every write, as it did |
 
 ## Architecture
 

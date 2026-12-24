@@ -1,5 +1,6 @@
 mod add;
 mod dirmatch;
+mod draft;
 mod json;
 mod project;
 mod prompt;
@@ -18,6 +19,7 @@ use cadet_registry::{BackendKind, MissingStore, Project, Registry};
 use cadet_sources::{KnownSource, SourceError};
 use cadet_store_sqlite::TaskSummary;
 use clap::{Parser, Subcommand};
+use draft::Draft;
 use std::collections::BTreeMap;
 
 #[derive(Parser)]
@@ -181,7 +183,10 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Open a task in $EDITOR
+    /// Edit a copy of a task's file in $EDITOR and save it when the editor exits
+    ///
+    /// Changes others make to the task meanwhile are kept. If they touch the same field or lines
+    /// as your edit, nothing is saved and the error names the file that holds your text.
     Edit { key: String },
     /// Mark one or more tasks done
     Done {
@@ -471,7 +476,7 @@ fn report_reconcile(report: &cadet_app::ReconcileReport) {
 
 /// `$EDITOR`, split on whitespace so `EDITOR="code --wait"` works. Falls back
 /// to `vi`, the same fallback the Justfile's `conf` recipe uses.
-fn spawn_editor(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn spawn_editor(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     let editor = match std::env::var("EDITOR") {
         Ok(e) if !e.trim().is_empty() => e,
         _ => "vi".to_string(),
@@ -1768,17 +1773,44 @@ fn run_in_project(
         Cmd::Ls { .. } => unreachable!("handled above"),
         Cmd::Edit { key } => {
             let k = parse_key(&app, &key)?;
-            let path = app.edit_path(&k)?;
-            app.record_before_write(std::slice::from_ref(&path));
+            let original = app.edit_text(&k)?;
+            for path in Draft::others(&reg.root, &original.uid) {
+                eprintln!(
+                    "note: another edit of {k} is still open or was not saved; its text is in {}",
+                    path.display()
+                );
+            }
+            let draft = Draft::create(&reg.root, &original)?;
             drop(lock);
-            spawn_editor(&path)?;
-            let _lock = lock_project(reg, &project)
-                .map_err(|e| format!("{e}; your edit is saved in {path}"))?;
+            if let Err(e) = spawn_editor(draft.path()) {
+                draft.discard();
+                return Err(e);
+            }
+            let kept = |e: &dyn std::fmt::Display| {
+                format!("{e}; your edit is saved in {}", draft.path().display())
+            };
+            let edited = draft.read().map_err(|e| kept(&e))?;
+            if edited == original.text {
+                eprintln!(
+                    "note: {k} was not changed. If your editor opens a window and returns at once, set $EDITOR to make it wait, such as `code --wait`"
+                );
+                draft.discard();
+                return Ok(());
+            }
+            let _lock = lock_project(reg, &project).map_err(|e| kept(&e))?;
+            let path = app.save_edit(&k, original, edited).map_err(|e| match e {
+                AppError::Backend(BackendError::NotFound) => {
+                    kept(&format_args!("{k} is no longer there"))
+                }
+                e => kept(&e),
+            })?;
+            draft.discard();
             // A fresh clock read: editing can take minutes, and the grace
             // periods reconcile applies are measured against it.
-            report_reconcile(&app.reconcile(jiff_now_ms())?);
+            let reconciled = app.reconcile(jiff_now_ms());
             app.record_edit(&k, &path);
             print_warnings(&app);
+            report_reconcile(&reconciled?);
         }
         Cmd::Show { .. } => unreachable!("handled above"),
         Cmd::Done { keys, json } => {
@@ -1791,10 +1823,14 @@ fn run_in_project(
             print_state_change(&app, report, json, false)?;
         }
         Cmd::Rm { keys } => {
-            for k in app.delete_many(&resolve_keys(&app, &keys)?)? {
+            let report = app.delete_many(&resolve_keys(&app, &keys)?)?;
+            for k in report.keys {
                 println!("{k} removed");
             }
             print_warnings(&app);
+            if let Some(error) = report.error {
+                return Err(error.into());
+            }
         }
         Cmd::Adopt => {
             // `LocalDbBackend::adopt` is never actually reached: reconcile

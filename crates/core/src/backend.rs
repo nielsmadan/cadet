@@ -58,6 +58,19 @@ pub enum BackendError {
     Refused(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskText {
+    pub uid: TaskUid,
+    pub path: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextMerge {
+    Saved { path: String },
+    Conflict(Vec<String>),
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WriteOperation {
     #[default]
@@ -75,6 +88,8 @@ pub struct PutOptions {
     /// the default, means the caller is not setting `due`: a backend storing
     /// author-written text keeps that text whenever it denotes the same day.
     pub normalize_due_spelling: bool,
+    // Also true when the new priority is what an unreadable one already reads as.
+    pub set_priority: bool,
     pub operation: WriteOperation,
 }
 
@@ -139,6 +154,16 @@ pub trait Backend {
     /// default returns `None`, and such a backend gets no safety net at all.
     fn location_of(&self, _uid: TaskUid) -> Result<Option<String>, BackendError> {
         Ok(None)
+    }
+
+    fn read_text(&self, _uid: TaskUid) -> Result<Option<TaskText>, BackendError> {
+        Ok(None)
+    }
+
+    fn merge_text(&self, _original: TaskText, _edited: String) -> Result<TextMerge, BackendError> {
+        Err(BackendError::Unsupported {
+            capability: "edit".into(),
+        })
     }
 
     fn allocate_key_number(&self, _prefix: String) -> Result<Option<u32>, BackendError> {

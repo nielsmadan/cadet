@@ -131,6 +131,20 @@ pub enum AppError {
     Refused(String),
     #[error("the project cannot be read completely: {0}")]
     Incomplete(&'static str),
+    #[error("{cause} — {did}: {}; not {did}: {}", keys(.done), keys(.left))]
+    Partial {
+        did: &'static str,
+        done: Vec<TaskKey>,
+        left: Vec<TaskKey>,
+        cause: Box<AppError>,
+    },
+    #[error("{key} was changed while you were editing it, and your edit also changed {}", .both.join(", "))]
+    EditConflict { key: TaskKey, both: Vec<String> },
+}
+
+fn keys(keys: &[TaskKey]) -> String {
+    let keys: Vec<String> = keys.iter().map(TaskKey::to_string).collect();
+    keys.join(", ")
 }
 
 impl AppError {

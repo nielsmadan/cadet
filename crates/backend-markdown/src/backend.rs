@@ -2,14 +2,16 @@ use crate::frontmatter::{
     Frontmatter, has_ambiguous_keys, parse_frontmatter, render_list, render_string, replace_body,
     splice,
 };
+use crate::merge::merge;
 use crate::probe::{Probe, probe};
 use crate::slug::slugify;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldType, FieldValue, Observed, Priority,
-    ProjectConfig, PutOptions, Revision, Snapshot, Task, TaskKey, TaskUid, canonical_due_date,
-    revision,
+    ProjectConfig, PutOptions, Revision, Snapshot, Task, TaskKey, TaskText, TaskUid, TextMerge,
+    canonical_due_date, revision,
 };
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -98,6 +100,72 @@ fn coerce_field(ty: &FieldType, raw: &str) -> FieldValue {
     }
 }
 
+fn render_state(state: &str) -> String {
+    if state.trim() != state || state.contains(['\n', '\r']) || state.starts_with(['\'', '"']) {
+        render_string(state)
+    } else {
+        state.to_string()
+    }
+}
+
+// Compares with what the file reads as, so a value Cadet cannot read is not an edit.
+fn edits(
+    current: Option<&Task>,
+    next: &Task,
+    options: PutOptions,
+) -> Vec<(String, Option<String>)> {
+    let owned = |t: &Task| {
+        let list = |items: &[String]| (!items.is_empty()).then(|| render_list(items));
+        [
+            ("uid", Some(t.uid.as_str().to_string())),
+            ("key", Some(t.key.to_string())),
+            ("title", Some(render_string(&t.title))),
+            ("state", Some(render_state(&t.state))),
+            ("created", Some(t.created.to_string())),
+            ("updated", Some(t.updated.to_string())),
+            ("due", t.due.clone()),
+            ("depends_on", list(&t.depends_on)),
+            ("priority", Some(t.priority.as_str().to_string())),
+            ("tags", list(&t.tags)),
+            (
+                "renumbered_from",
+                t.renumbered_from.as_ref().map(TaskKey::to_string),
+            ),
+            (
+                "possible_duplicate_of",
+                t.possible_duplicate_of
+                    .as_ref()
+                    .map(|u| u.as_str().to_string()),
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .chain(
+            t.fields
+                .iter()
+                .map(|(k, v)| (k.clone(), Some(render_field_value(v)))),
+        )
+        .collect::<Vec<_>>()
+    };
+    let asked = |k: &str| match k {
+        "due" => options.normalize_due_spelling,
+        "priority" => options.set_priority,
+        _ => false,
+    };
+    let before = current.map(owned).unwrap_or_default();
+    let after = owned(next);
+    let removed: Vec<_> = before
+        .iter()
+        .filter(|(k, _)| !after.iter().any(|(kept, _)| kept == k))
+        .map(|(k, _)| (k.clone(), None))
+        .collect();
+    after
+        .into_iter()
+        .filter(|edit| asked(&edit.0) || !before.contains(edit))
+        .chain(removed)
+        .collect()
+}
+
 /// The `due` text `read_task` can read off `fm`, and `None` when there is no
 /// scalar date there. Both paths go through here so a write carrying `due`
 /// forward agrees with what the read produced. A blank `due:` is `None`, not
@@ -174,7 +242,11 @@ impl MarkdownBackend {
             return Ok(None);
         }
         let raw = std::fs::read_to_string(path).map_err(Self::io)?;
-        let Some(fm) = parse_frontmatter(&raw) else {
+        self.parse_task(path, &raw)
+    }
+
+    fn parse_task(&self, path: &Path, raw: &str) -> Result<Option<(Task, bool)>, BackendError> {
+        let Some(fm) = parse_frontmatter(raw) else {
             return Ok(None);
         };
         let ts = |k: &str| {
@@ -208,7 +280,7 @@ impl MarkdownBackend {
                 fields.insert(k.to_string(), coerce_field(&def.ty, v));
             }
         }
-        let unsafe_dependency_target = has_ambiguous_keys(&raw, &["uid", "key", "state"])
+        let unsafe_dependency_target = has_ambiguous_keys(raw, &["uid", "key", "state"])
             || fm.get("state").is_none_or(str::is_empty);
         Ok(Some((
             Task {
@@ -265,6 +337,30 @@ impl MarkdownBackend {
             }
         }
         Ok(None)
+    }
+
+    fn create(&self, task: &Task, contents: &str) -> Result<(), BackendError> {
+        let base = slugify(&task.title);
+        let names = [format!("{base}.md"), format!("{base}-{}.md", task.key)]
+            .into_iter()
+            .chain((2u32..).map(|n| format!("{base}-{}-{n}.md", task.key)));
+        for name in names {
+            let path = self.root.join(name);
+            let created = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path);
+            let mut file = match created {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Self::io(e)),
+            };
+            return file.write_all(contents.as_bytes()).map_err(|e| {
+                let _ = std::fs::remove_file(&path);
+                Self::io(e)
+            });
+        }
+        Err(Self::io("no file name is left for this task"))
     }
 
     /// Atomic: write to a temp file in the same directory, then rename.
@@ -361,27 +457,44 @@ impl Backend for MarkdownBackend {
         options: PutOptions,
     ) -> Result<Revision, BackendError> {
         let existing = self.path_for(&task.uid)?;
+        let base = match &existing {
+            Some(path) => std::fs::read_to_string(path).map_err(Self::io)?,
+            None => String::new(),
+        };
+        let current = match &existing {
+            Some(path) => Some(
+                self.parse_task(path, &base)?
+                    .ok_or(BackendError::NotFound)?,
+            ),
+            None => None,
+        };
         // A caller holding `expected` believes the task already exists at
         // some known revision. If it is not on disk at all (e.g. it was
         // concurrently deleted), that belief is stale — resurrecting the
         // task instead of reporting the mismatch would silently discard the
         // deletion. `delete` already treats "not found" this strictly;
         // `put` must match it rather than falling through to a create.
-        match (&expected, &existing) {
-            (Some(want), Some(path)) => {
-                let (current, unsafe_target) = self
-                    .read_task_with_status(path)?
-                    .ok_or(BackendError::NotFound)?;
-                if &revision(&current) != want {
-                    return Err(BackendError::RevisionMismatch);
-                }
-                if current.state != task.state && unsafe_target {
-                    return Err(BackendError::Malformed { path: path.display().to_string(), reason: "ambiguous task UID, key or state; repair it with cadet edit before moving the task".into() });
-                }
+        if let Some(want) = &expected {
+            let (Some((current, unsafe_target)), Some(path)) = (&current, &existing) else {
+                return Err(BackendError::RevisionMismatch);
+            };
+            if &revision(current) != want {
+                return Err(BackendError::RevisionMismatch);
             }
-            (Some(_), None) => return Err(BackendError::RevisionMismatch),
-            (None, _) => {}
+            if current.state != task.state && *unsafe_target {
+                return Err(BackendError::Malformed { path: path.display().to_string(), reason: "ambiguous task UID, key or state; repair it with cadet edit before moving the task".into() });
+            }
         }
+        let edits = edits(current.as_ref().map(|(task, _)| task), &task, options);
+        let edit_refs: Vec<(&str, Option<String>)> =
+            edits.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let spliced = splice(&base, &edit_refs);
+        let out = replace_body(&spliced, &task.body).ok_or_else(|| BackendError::Malformed {
+            path: existing
+                .as_ref()
+                .map_or_else(|| task.key.to_string(), |path| path.display().to_string()),
+            reason: "could not locate rendered frontmatter".into(),
+        })?;
         // Once a task has a file, `put` never re-slugifies it even if the
         // title changes: an Obsidian vault (or any other note) may already
         // link to this exact filename, and Cadet has no way to find and
@@ -389,146 +502,10 @@ impl Backend for MarkdownBackend {
         // filename choice at creation (spec §4); renaming later would rot
         // links Cadet never touched in the first place, so `put` always
         // writes back to `existing` when a path is already known.
-        let path = match existing {
-            Some(p) => p,
-            None => {
-                // Slugs are NOT unique. An entirely non-Latin title slugifies to
-                // `untitled`, so two Japanese-titled tasks would land on the same
-                // filename and the second `put` would overwrite the first — silent
-                // data loss. Two ordinary titles can collide the same way.
-                let base = slugify(&task.title);
-                let mut candidate = self.root.join(format!("{base}.md"));
-                if candidate.exists() {
-                    candidate = self.root.join(format!("{base}-{}.md", task.key));
-                }
-                candidate
-            }
-        };
-        let base = std::fs::read_to_string(&path).unwrap_or_default();
-        let fm = parse_frontmatter(&base);
-        // The outer `Option` is whether `due` is edited at all; the inner one
-        // is `splice`'s "write this" / "remove the key". Emitting `("due",
-        // None)` makes `splice` delete the header line and every indented
-        // continuation under it, so omit the entry rather than clear a `due`
-        // that only failed to parse.
-        let due_edit = if options.normalize_due_spelling {
-            Some(task.due.clone())
-        } else {
-            match fm.as_ref() {
-                Some(fm) if fm.keys().any(|k| k == "due") && readable_due(fm).is_none() => None,
-                // Decide equivalence from decoded text, but write raw text to preserve quoted dates.
-                Some(fm) => Some(match (&task.due, readable_due(fm), fm.raw("due")) {
-                    (Some(due), Some(decoded), Some(raw))
-                        if canonical_due_date(decoded).ok().as_deref() == Some(due.as_str()) =>
-                    {
-                        Some(raw.to_string())
-                    }
-                    _ => task.due.clone(),
-                }),
-                None => Some(task.due.clone()),
-            }
-        };
-        let mut edits: Vec<(String, Option<String>)> = vec![
-            ("uid".to_string(), Some(task.uid.as_str().to_string())),
-            ("key".to_string(), Some(task.key.to_string())),
-            ("title".to_string(), Some(render_string(&task.title))),
-            (
-                "state".to_string(),
-                Some(
-                    if task.state.trim() != task.state
-                        || task.state.contains(['\n', '\r'])
-                        || task.state.starts_with(['\'', '"'])
-                    {
-                        render_string(&task.state)
-                    } else {
-                        task.state.clone()
-                    },
-                ),
-            ),
-            ("created".to_string(), Some(task.created.to_string())),
-            ("updated".to_string(), Some(task.updated.to_string())),
-        ];
-        edits.extend(due_edit.map(|v| ("due".to_string(), v)));
-        if fm.as_ref().map(|fm| fm.dependencies()).unwrap_or_default() != task.depends_on {
-            edits.push((
-                "depends_on".to_string(),
-                (!task.depends_on.is_empty()).then(|| render_list(&task.depends_on)),
-            ));
+        match existing {
+            Some(path) => Self::write_atomic(&path, &out)?,
+            None => self.create(&task, &out)?,
         }
-        edits.extend([
-            (
-                "priority".to_string(),
-                Some(
-                    match task.priority {
-                        Priority::High => "high",
-                        Priority::Normal => "normal",
-                        Priority::Low => "low",
-                    }
-                    .to_string(),
-                ),
-            ),
-            (
-                "tags".to_string(),
-                if task.tags.is_empty() {
-                    None
-                } else {
-                    Some(render_list(&task.tags))
-                },
-            ),
-            (
-                "renumbered_from".to_string(),
-                task.renumbered_from.as_ref().map(TaskKey::to_string),
-            ),
-            (
-                "possible_duplicate_of".to_string(),
-                task.possible_duplicate_of
-                    .as_ref()
-                    .map(|u| u.as_str().to_string()),
-            ),
-        ]);
-        // A *declared* custom-field key that is on disk but absent from
-        // `task.fields` must be removed, or deleting a field in memory
-        // would never delete it on disk (`splice` only touches keys it is
-        // told about). An undeclared key is never Cadet's to delete,
-        // whatever its shape — `read_task` never reads it into
-        // `task.fields` in the first place (see the comment there), so it
-        // must never be a candidate for removal here either.
-        let cfg = self.config()?;
-        if let Some(fm) = fm.as_ref() {
-            for def in &cfg.fields {
-                let k = def.name.as_str();
-                if task.fields.contains_key(k) {
-                    continue;
-                }
-                // Only a value `read_task` could actually have read is a
-                // candidate for removal. A declared field whose on-disk shape
-                // does not match its declared type (a scalar written as a
-                // block list, say) never reaches `task.fields`, so it is
-                // indistinguishable here from one the caller deleted — and
-                // deleting it would be silent data loss on an ordinary state
-                // change. Preserve it untouched, exactly like an undeclared
-                // key.
-                let readable = if matches!(def.ty, FieldType::ListStr) {
-                    fm.keys().any(|fk| fk == k)
-                } else {
-                    fm.get(k).is_some()
-                };
-                if readable {
-                    edits.push((k.to_string(), None));
-                }
-            }
-        }
-        for (name, value) in &task.fields {
-            edits.push((name.clone(), Some(render_field_value(value))));
-        }
-        let edit_refs: Vec<(&str, Option<String>)> =
-            edits.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-        let spliced = splice(&base, &edit_refs);
-        let out = replace_body(&spliced, &task.body).ok_or_else(|| BackendError::Malformed {
-            path: path.display().to_string(),
-            reason: "could not locate rendered frontmatter".into(),
-        })?;
-        Self::write_atomic(&path, &out)?;
         Ok(revision(&task))
     }
 
@@ -552,18 +529,15 @@ impl Backend for MarkdownBackend {
     ) -> Result<Task, BackendError> {
         let full = self.root.join(&path);
         let raw = std::fs::read_to_string(&full).map_err(Self::io)?;
-        let created = parse_frontmatter(&raw)
-            .and_then(|fm| fm.get("created").map(str::to_string))
-            .unwrap_or_else(|| now.to_string());
-        let spliced = splice(
-            &raw,
-            &[
-                ("uid", Some(uid.as_str().to_string())),
-                ("key", Some(key.to_string())),
-                ("created", Some(created)),
-                ("updated", Some(now.to_string())),
-            ],
-        );
+        let mut edits = vec![
+            ("uid", Some(uid.as_str().to_string())),
+            ("key", Some(key.to_string())),
+        ];
+        if !parse_frontmatter(&raw).is_some_and(|fm| fm.keys().any(|k| k == "created")) {
+            edits.push(("created", Some(now.to_string())));
+        }
+        edits.push(("updated", Some(now.to_string())));
+        let spliced = splice(&raw, &edits);
         Self::write_atomic(&full, &spliced)?;
         self.read_task(&full)?.ok_or(BackendError::NotFound)
     }
@@ -572,6 +546,39 @@ impl Backend for MarkdownBackend {
         Ok(self
             .path_for(&uid)?
             .map(|p| p.to_string_lossy().into_owned()))
+    }
+
+    fn read_text(&self, uid: TaskUid) -> Result<Option<TaskText>, BackendError> {
+        let Some(path) = self.path_for(&uid)? else {
+            return Ok(None);
+        };
+        Ok(Some(TaskText {
+            uid,
+            text: std::fs::read_to_string(&path).map_err(Self::io)?,
+            path: path.to_string_lossy().into_owned(),
+        }))
+    }
+
+    fn merge_text(&self, original: TaskText, edited: String) -> Result<TextMerge, BackendError> {
+        let TaskText { uid, path, text } = original;
+        // A copy can share the uid, so the file that was opened comes first.
+        let opened = PathBuf::from(path);
+        let path = match self.read_task(&opened) {
+            Ok(Some(task)) if task.uid == uid => opened,
+            _ => self.path_for(&uid)?.ok_or(BackendError::NotFound)?,
+        };
+        let current = std::fs::read_to_string(&path).map_err(Self::io)?;
+        match merge(&text, &current, &edited) {
+            Ok(merged) => {
+                if merged != current {
+                    Self::write_atomic(&path, &merged)?;
+                }
+                Ok(TextMerge::Saved {
+                    path: path.to_string_lossy().into_owned(),
+                })
+            }
+            Err(conflicts) => Ok(TextMerge::Conflict(conflicts)),
+        }
     }
 
     fn scan(&self, _since: Option<Cursor>) -> Result<ChangeSet, BackendError> {

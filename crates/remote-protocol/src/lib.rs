@@ -282,6 +282,8 @@ pub struct PutTaskRequest {
     pub operation: Option<WriteOperationDto>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub normalize_due_spelling: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub set_priority: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

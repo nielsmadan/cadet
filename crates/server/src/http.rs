@@ -397,6 +397,7 @@ async fn put_task(
         command: command_of(&headers),
         operation: body.operation.map(WriteOperation::from),
         normalize_due_spelling: body.normalize_due_spelling,
+        set_priority: body.set_priority,
     };
     let (rev, seq) = state
         .storage
