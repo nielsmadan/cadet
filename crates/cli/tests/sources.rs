@@ -697,3 +697,64 @@ fn a_token_is_asked_for_and_never_taken_from_the_general_variable() {
     assert!(from_env.ok, "{}", from_env.err);
     refused(&m.mac(), &["--project", "again/work", "ls"], "STUDIO_TOKEN");
 }
+
+#[test]
+fn control_characters_from_a_server_are_escaped() {
+    let mut m = Machines::new();
+    ok(
+        &m.mac(),
+        &[
+            "project",
+            "add",
+            "mine",
+            "--backend",
+            "remote",
+            "--url",
+            &m.url(),
+            "--remote-project",
+            "work",
+            "--token",
+            TOKEN,
+        ],
+    );
+    ok(&m.mac(), &["--project", "studio/work", "add", "x"]);
+    ok(&m.mac(), &["--project", "mine", "ls"]);
+    m.stop();
+    let listener = std::net::TcpListener::bind(&m.addr).unwrap();
+    let status = Arc::new(std::sync::atomic::AtomicU16::new(500));
+    let answered = status.clone();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let body = r#"{"code":"internal","message":"bad\u001b[2K\nerror: forged"}"#;
+            let status = answered.load(std::sync::atomic::Ordering::Relaxed);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let commands: [&[&str]; 6] = [
+        &["--project", "studio/work", "ls"],
+        &["--project", "studio/work", "done", "WOR-1"],
+        &["--project", "studio/unseen", "ls"],
+        &["--project", "mine", "ls"],
+        &["ls", "--all-projects"],
+        &["source", "ls"],
+    ];
+    for code in [500, 503] {
+        status.store(code, std::sync::atomic::Ordering::Relaxed);
+        for args in commands {
+            let ran = run(&m.mac(), args);
+            let text = format!("{}{}", ran.out, ran.err);
+            assert!(
+                text.contains("bad\\u{001B}[2K error: forged"),
+                "{code} {args:?}: {text}"
+            );
+            assert!(!text.contains('\u{1b}'), "{code} {args:?}: {text}");
+        }
+    }
+}

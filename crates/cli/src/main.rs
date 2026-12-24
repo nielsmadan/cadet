@@ -283,7 +283,7 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", escaped(&e.to_string(), "\n\t"));
             std::process::ExitCode::FAILURE
         }
     }
@@ -429,10 +429,10 @@ fn nothing_cached(
 }
 
 fn warn_offline(project: &Project, app: &App, all_projects: bool, err: &str) {
+    let err = terminal_safe(err);
     match (&project.source, all_projects) {
         (Some(source), _) => eprintln!(
-            "⚠ source `{source}` is unreachable ({}); showing `{}` {}",
-            terminal_safe(err),
+            "⚠ source `{source}` is unreachable ({err}); showing `{}` {}",
             project.id,
             cached_as_of(app)
         ),

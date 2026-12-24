@@ -187,13 +187,16 @@ impl RemoteServer {
 
     fn format_fallback_message(&self, status: u16, body: &[u8]) -> String {
         let text = String::from_utf8_lossy(body);
-        let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let redacted = self.redact(&compact);
+        let redacted = self.one_line(&text);
         if redacted.is_empty() {
             return format!("HTTP {status}");
         }
         let truncated: String = redacted.chars().take(MAX_ERROR_SNIPPET_CHARS).collect();
         format!("HTTP {status}: {truncated}")
+    }
+
+    fn one_line(&self, msg: &str) -> String {
+        self.redact(&msg.split_whitespace().collect::<Vec<_>>().join(" "))
     }
 
     fn redact(&self, msg: &str) -> String {
@@ -207,7 +210,7 @@ impl RemoteServer {
     fn error_for_status(&self, status: u16, body: &[u8]) -> BackendError {
         let parsed = serde_json::from_slice::<ErrorResponse>(body).ok();
         let message = match &parsed {
-            Some(err) => self.redact(&err.message),
+            Some(err) => self.one_line(&err.message),
             None => self.format_fallback_message(status, body),
         };
         let code = parsed.map(|err| err.code);
@@ -461,7 +464,7 @@ impl RemoteBackend {
                 path: self.config_endpoint(),
                 reason: parsed.map_or_else(
                     || self.server.format_fallback_message(status, body),
-                    |err| self.server.redact(&err.message),
+                    |err| self.server.one_line(&err.message),
                 ),
             };
         }
