@@ -943,23 +943,31 @@ fn list_source_projects(reg: &Registry) -> Result<(), String> {
     if let Some(error) = &reg.sources_error {
         eprintln!("⚠ {error}");
     }
-    let answers = cadet_sources::refresh_sources(reg, crate::jiff_now_ms());
-    for (_, answer) in answers {
-        match answer {
-            Ok(notes) => crate::print_notes(&notes),
-            Err(err) => eprintln!("⚠ {}", crate::terminal_safe(&err.to_string())),
-        }
-    }
-    for source in cadet_sources::known_sources(reg).map_err(|e| e.to_string())? {
-        for known in source.projects {
+    let sources = cadet_sources::known_sources(reg).map_err(|e| e.to_string())?;
+    for source in &sources {
+        for known in &source.projects {
             let url = known.project.url.as_deref().unwrap_or_default();
             let note = if known.listed {
                 ""
             } else {
-                "  (not listed now)"
+                "  (no longer listed)"
             };
             print_project(reg, &known.project, &format!("{url}{note}"));
         }
+    }
+    for source in &sources {
+        match (&source.config, source.synced_ms) {
+            (Err(error), _) => eprintln!("⚠ {}", crate::terminal_safe(error)),
+            (Ok(_), Some(ms)) => println!(
+                "source `{}`: projects as of {}",
+                source.name,
+                crate::local_time(ms)
+            ),
+            (Ok(_), None) => println!("source `{}`: has not listed its projects yet", source.name),
+        }
+    }
+    if !sources.is_empty() {
+        println!("`cadet source ls` asks again");
     }
     Ok(())
 }

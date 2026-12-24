@@ -17,18 +17,20 @@ such as Todoist, are expected later and will also bring many projects at once.
 - A source's projects are never written to the registry. They are kept apart from the local ones,
   so `cadet-server` cannot serve them onward.
 - A source is asked for its projects only by `cadet source add`, `cadet source ls`,
-  `cadet project ls`, `cadet ls --all-projects`, and by a command that names a project the source
-  has not listed before. Every other command uses the list saved in `index.db`.
+  `cadet source token`, `cadet ls --all-projects`, and by a command that names a project the
+  source has not listed before. Every other command, `cadet project ls` included, uses the list
+  saved in `index.db`.
 - A source that is unreachable, rejects its token, or has a `type` this version does not know
   is reported by name and leaves local projects and other sources working.
 - A project missing from a listing keeps its cached tasks, because a server also leaves out a
   project it cannot read for a moment. `cadet project rm <name>/<project>` forgets it.
-- A stored token is tied to the address it was given for and is refused for any other. The general
+- A stored token is tied to the address it was given for and is refused for any other. A token
+  from `token_env` follows the configured address, as the user manages both. The general
   `CADET_REMOTE_TOKEN` variable is not used for sources, since it names no server.
 - An id containing `/` that is already in the registry keeps working and wins over a source's
   project. Creating a new overlap is refused.
-- Opening, discovery, tokens and edits live in `crates/sources`, which returns warnings and typed
-  errors and prints nothing, so the desktop app can use it.
+- Opening, discovery, tokens and edits live in `crates/sources`, which reports warnings and typed
+  errors to its caller and prints nothing, so the desktop app can use it.
 
 ## Consequences
 

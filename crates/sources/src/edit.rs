@@ -1,5 +1,5 @@
 use crate::credentials::{self, Token};
-use crate::discover::{ask, save_answer};
+use crate::discover::{ask, connect, save_answer};
 use crate::{SourceError, known_sources};
 use cadet_registry::{CadetSource, Registry};
 use cadet_store_sqlite::SqliteIndex;
@@ -12,7 +12,6 @@ pub struct CheckedSource {
     replace: bool,
     new_token: Option<String>,
     pub projects: Vec<String>,
-    pub warnings: Vec<String>,
 }
 
 // Asks the source and changes nothing. Pass the result to `save_source` to keep it.
@@ -22,6 +21,7 @@ pub fn check_source(
     config: CadetSource,
     new_token: Option<String>,
     replace: bool,
+    warn: &dyn Fn(&str),
 ) -> Result<CheckedSource, SourceError> {
     let mut preview = reg.clone();
     preview
@@ -43,14 +43,13 @@ pub fn check_source(
         )
         .map_err(SourceError::Config)?,
     };
-    let answer = ask(name, &config, token)?;
+    let projects = ask(name, &connect(&config, token, warn)?)?;
     Ok(CheckedSource {
         name: name.to_string(),
         config,
         replace,
         new_token,
-        projects: answer.ids,
-        warnings: answer.warnings,
+        projects,
     })
 }
 
@@ -88,11 +87,11 @@ pub fn replace_source_token(
     name: &str,
     token: String,
     now_ms: i64,
-) -> Result<Vec<String>, SourceError> {
+    warn: &dyn Fn(&str),
+) -> Result<(), SourceError> {
     let config = reg.source(name).map_err(SourceError::Config)?.clone();
-    let checked = check_source(reg, name, config, Some(token), true)?;
-    save_source(reg, &checked, now_ms)?;
-    Ok(checked.warnings)
+    let checked = check_source(reg, name, config, Some(token), true, warn)?;
+    save_source(reg, &checked, now_ms)
 }
 
 fn lock_ids(
@@ -136,18 +135,18 @@ pub fn remove_source(
         None => Vec::new(),
     };
     let _locks = lock_ids(reg, &ids, on_wait)?;
-    reg.update(|reg| {
-        reg.remove_source(name);
-        credentials::remove_source_token(&reg.root, name)
-    })
-    .map_err(SourceError::Config)?;
+    // The config entry goes last: while it is there, a removal that failed can be run again.
     if let Some(index) = index {
         for id in &ids {
             index.purge_project(id)?;
         }
         index.forget_listing(name)?;
     }
-    Ok(())
+    reg.update(|reg| {
+        reg.remove_source(name);
+        credentials::remove_source_token(&reg.root, name)
+    })
+    .map_err(SourceError::Config)
 }
 
 pub fn forget_project(

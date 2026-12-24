@@ -66,12 +66,13 @@ otherwise stays a thin caller of `App`. The server applies client writes through
   through UniFFI stays possible: UniFFI consumers cannot implement foreign trait methods that
   borrow Rust values.
 - **`app` never prints.** Non-fatal problems queue in `App::warn`; the CLI drains them with
-  `drain_warnings` after each command (`print_warnings`, `crates/cli/src/main.rs:552`) and the
+  `drain_warnings` after each command (`print_warnings`, `crates/cli/src/main.rs:553`) and the
   desktop worker drains them into snapshot notices. The CLI prints each warning once per project
   per invocation, and escapes control and bidirectional override characters in it, as it does in
-  the titles, states, fields and bodies of its plain-text output, so a hand-written value cannot
-  rewrite the terminal.
-- **`sources` never prints.** Warnings come back as values, and `SourceError` tells a bad config, a
+  the titles, states, fields and bodies of its plain-text output and in errors, so a hand-written
+  value or a server's reply cannot rewrite the terminal.
+- **`sources` never prints.** A function that sends a token first passes any warning about the
+  connection to the caller's `warn` callback, and `SourceError` tells a bad config, a
   rejected token, an unreachable source and a project that is not served apart. `known_sources`
   and `find_project` for a project seen before read only `config.toml` and `index.db`;
   `refresh_source`, `refresh_sources` and `check_source` make requests. `Registry::find` and

@@ -171,9 +171,10 @@ cadet --project studio/work add "Written from here"
 cadet ls --all-projects
 ```
 
-`cadet source ls` shows whether each source answers. `cadet source rm studio` forgets it here and
-changes nothing on the server. To attach a single project under an id of your own, use
-`cadet project add <id> --backend remote --url <url>`. See
+`cadet project ls` shows the projects each source listed last, without contacting it.
+`cadet source ls` asks every source again and shows whether it answers. `cadet source rm studio`
+forgets it here and changes nothing on the server. To attach a single project under an id of your
+own, use `cadet project add <id> --backend remote --url <url>`. See
 [docs/configuration.md](docs/configuration.md#sources).
 
 It listens on loopback unless you pass `--bind`. With `--db <file>` it serves a standalone

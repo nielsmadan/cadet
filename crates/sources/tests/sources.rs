@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use tokio::sync::oneshot;
 
 const TOKEN: &str = "sources-test-token";
+const QUIET: &dyn Fn(&str) = &|_| {};
 
 struct Server {
     addr: SocketAddr,
@@ -106,7 +107,7 @@ fn registry(home: &Path) -> Registry {
 }
 
 fn add(reg: &mut Registry, name: &str, url: &str, now_ms: i64) {
-    let checked = check_source(reg, name, source(url), Some(TOKEN.into()), false).unwrap();
+    let checked = check_source(reg, name, source(url), Some(TOKEN.into()), false, QUIET).unwrap();
     save_source(reg, &checked, now_ms).unwrap();
 }
 
@@ -132,9 +133,8 @@ fn what_is_known_is_read_without_asking_the_source() {
     let server = Server::cadet(&["fleet", "notes"]);
     add(&mut reg, "studio", &server.url(), 1_000);
 
-    let project = find_project(&reg, "studio/fleet", 0)
+    let project = find_project(&reg, "studio/fleet", 0, QUIET)
         .unwrap()
-        .project
         .unwrap();
     let lock = reg.lock_tasks(&project, |_| {}).unwrap();
     let opened = open_project(&reg, &project, &lock, MissingStore::Create, None).unwrap();
@@ -161,9 +161,8 @@ fn what_is_known_is_read_without_asking_the_source() {
         [("studio/fleet", Some(2_000)), ("studio/notes", None)]
     );
     assert!(
-        find_project(&reg, "studio/notes", 0)
+        find_project(&reg, "studio/notes", 0, QUIET)
             .unwrap()
-            .project
             .is_some()
     );
     assert_eq!(
@@ -208,7 +207,7 @@ fn failures_are_told_apart() {
     std::fs::write(home.path().join("credentials.toml"), credentials).unwrap();
 
     let reg = registry(home.path());
-    let answers = refresh_sources(&reg, 2);
+    let answers = refresh_sources(&reg, 2, QUIET);
     let of = |name: &str| {
         answers
             .iter()
@@ -245,7 +244,7 @@ fn a_project_the_source_stops_listing_is_kept_until_forgotten() {
     assert!(refused.to_string().contains("serves `notes`"), "{refused}");
 
     *served.lock().unwrap() = vec!["fleet"];
-    refresh_source(&reg, "studio", 2).unwrap();
+    refresh_source(&reg, "studio", 2, QUIET).unwrap();
     assert_eq!(
         known(&reg),
         ids(&[("studio/fleet", true), ("studio/notes", false)])
@@ -269,17 +268,16 @@ fn an_unseen_project_is_looked_for_once_the_source_may_have_it() {
     let server = Server::listing(&served);
     add(&mut reg, "studio", &server.url(), 1);
 
-    let err = find_project(&reg, "studio/new", 2).err().unwrap();
+    let err = find_project(&reg, "studio/new", 2, QUIET).unwrap_err();
     assert!(matches!(err, SourceError::NotServed(_)));
     assert!(err.to_string().contains("it serves: studio/fleet"), "{err}");
 
     served.lock().unwrap().push("new");
-    let found = find_project(&reg, "studio/new", 3).unwrap();
-    assert_eq!(found.project.unwrap().id, "studio/new");
+    let found = find_project(&reg, "studio/new", 3, QUIET).unwrap();
+    assert_eq!(found.unwrap().id, "studio/new");
     assert!(
-        find_project(&reg, "nowhere/new", 3)
+        find_project(&reg, "nowhere/new", 3, QUIET)
             .unwrap()
-            .project
             .is_none()
     );
 }
@@ -290,9 +288,16 @@ fn a_source_that_fails_its_check_is_not_saved() {
     let reg = registry(home.path());
     let server = Server::cadet(&["fleet"]);
     let check = |url: &str, token: &str| {
-        check_source(&reg, "studio", source(url), Some(token.into()), false)
-            .err()
-            .unwrap()
+        check_source(
+            &reg,
+            "studio",
+            source(url),
+            Some(token.into()),
+            false,
+            QUIET,
+        )
+        .err()
+        .unwrap()
     };
     assert!(matches!(
         check(&server.url(), "wrong"),
@@ -314,7 +319,7 @@ fn a_stored_token_does_not_follow_a_source_to_another_address() {
     let second = Server::cadet(&["other"]);
     add(&mut reg, "studio", &first.url(), 1);
 
-    let err = check_source(&reg, "studio", source(&second.url()), None, true)
+    let err = check_source(&reg, "studio", source(&second.url()), None, true, QUIET)
         .err()
         .unwrap();
     assert!(matches!(err, SourceError::Config(_)), "{err}");
@@ -323,14 +328,14 @@ fn a_stored_token_does_not_follow_a_source_to_another_address() {
     let config = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, config.replace(&first.url(), &second.url())).unwrap();
     let mut reg = registry(home.path());
-    let err = refresh_source(&reg, "studio", 2).unwrap_err();
+    let err = refresh_source(&reg, "studio", 2, QUIET).unwrap_err();
     assert!(
         err.to_string().contains("cadet source token studio"),
         "{err}"
     );
     assert_eq!(known(&reg), ids(&[]));
 
-    replace_source_token(&mut reg, "studio", TOKEN.into(), 3).unwrap();
+    replace_source_token(&mut reg, "studio", TOKEN.into(), 3, QUIET).unwrap();
     assert_eq!(known(&reg), ids(&[("studio/other", true)]));
 }
 
@@ -377,9 +382,132 @@ fn a_local_project_hides_the_source_project_of_the_same_id() {
     let reg = registry(home.path());
     assert_eq!(known(&reg), ids(&[("studio/notes", true)]));
     assert_eq!(known_sources(&reg).unwrap()[0].hidden, ["studio/fleet"]);
-    let found = find_project(&reg, "studio/fleet", 1)
+    let found = find_project(&reg, "studio/fleet", 1, QUIET)
         .unwrap()
-        .project
         .unwrap();
     assert_eq!(found.source, None);
+}
+
+#[test]
+fn a_warning_about_the_connection_comes_before_the_token_is_sent() {
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let asked = events.clone();
+    let server = Server::start(Router::new().route(
+        "/v1/projects",
+        get(move || {
+            asked.lock().unwrap().push("asked".into());
+            async { Json(serde_json::json!([])) }
+        }),
+    ));
+    let url = format!("http://0.0.0.0:{}", server.addr.port());
+    let warn = |warning: &str| {
+        assert!(warning.contains("plain HTTP"), "{warning}");
+        events.lock().unwrap().push("warned".into());
+    };
+    let home = tempfile::tempdir().unwrap();
+    let mut reg = registry(home.path());
+    let in_order = |what: &str| {
+        let seen = std::mem::take(&mut *events.lock().unwrap());
+        assert_eq!(seen, ["warned", "asked"], "{what}");
+    };
+
+    let checked = check_source(
+        &reg,
+        "studio",
+        source(&url),
+        Some(TOKEN.into()),
+        false,
+        &warn,
+    )
+    .unwrap();
+    in_order("check_source");
+    save_source(&mut reg, &checked, 1).unwrap();
+    refresh_source(&reg, "studio", 2, &warn).unwrap();
+    in_order("refresh_source");
+    assert!(refresh_sources(&reg, 2, &warn)[0].1.is_ok());
+    in_order("refresh_sources");
+    assert!(find_project(&reg, "studio/new", 2, &warn).is_err());
+    in_order("find_project");
+    replace_source_token(&mut reg, "studio", TOKEN.into(), 3, &warn).unwrap();
+    in_order("replace_source_token");
+}
+
+fn config_tmp(home: &Path) -> std::path::PathBuf {
+    home.join(format!("config.toml.tmp.{}", std::process::id()))
+}
+
+#[test]
+fn a_removal_that_fails_at_any_step_can_be_run_again() {
+    type Break = fn(&Path);
+    type Repair = fn(&Path);
+    let steps: [(&str, Break, Repair); 3] = [
+        (
+            "cached tasks",
+            |home| {
+                let db = rusqlite::Connection::open(home.join("index.db")).unwrap();
+                db.execute_batch(
+                    "CREATE TRIGGER stuck BEFORE DELETE ON project_configs
+                     WHEN OLD.project = 'studio/notes'
+                     BEGIN SELECT RAISE(ABORT, 'stuck'); END;",
+                )
+                .unwrap();
+            },
+            |home| {
+                let db = rusqlite::Connection::open(home.join("index.db")).unwrap();
+                db.execute_batch("DROP TRIGGER stuck;").unwrap();
+            },
+        ),
+        (
+            "token",
+            |home| {
+                let path = home.join("credentials.toml");
+                std::fs::rename(&path, home.join("aside")).unwrap();
+                std::fs::write(path, "not toml").unwrap();
+            },
+            |home| {
+                std::fs::rename(home.join("aside"), home.join("credentials.toml")).unwrap();
+            },
+        ),
+        (
+            "config",
+            |home| std::fs::create_dir(config_tmp(home)).unwrap(),
+            |home| std::fs::remove_dir(config_tmp(home)).unwrap(),
+        ),
+    ];
+    for (step, break_it, repair) in steps {
+        let home = tempfile::tempdir().unwrap();
+        let mut reg = registry(home.path());
+        let server = Server::cadet(&["fleet", "notes"]);
+        add(&mut reg, "studio", &server.url(), 1);
+        for id in ["studio/fleet", "studio/notes"] {
+            let index = SqliteIndex::open(&reg.index_path()).unwrap();
+            index.bind_source(id, "remote:x", None).unwrap();
+            index.cache_project_config(id, "cached").unwrap();
+        }
+
+        break_it(home.path());
+        assert!(
+            remove_source(&mut reg, "studio", |_, _| {}).is_err(),
+            "{step}"
+        );
+        assert!(registry(home.path()).has_source("studio"), "{step}");
+
+        repair(home.path());
+        let mut reg = registry(home.path());
+        remove_source(&mut reg, "studio", |_, _| {}).unwrap();
+        assert!(!registry(home.path()).has_source("studio"), "{step}");
+        let index = SqliteIndex::open(&reg.index_path()).unwrap();
+        assert_eq!(
+            index.source_project_ids("studio").unwrap(),
+            Vec::<String>::new(),
+            "{step}"
+        );
+        assert_eq!(
+            index.cached_project_config("studio/notes").unwrap(),
+            None,
+            "{step}"
+        );
+        let credentials = std::fs::read_to_string(home.path().join("credentials.toml")).unwrap();
+        assert_eq!(credentials, "", "{step}");
+    }
 }

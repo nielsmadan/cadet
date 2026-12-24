@@ -289,23 +289,24 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-// A command may reach one server twice; each note is worth saying once.
 pub(crate) fn print_notes(notes: &[String]) {
+    for note in notes {
+        print_note(note);
+    }
+}
+
+// A command may reach one server twice; each note is worth saying once.
+pub(crate) fn print_note(note: &str) {
     static SHOWN: std::sync::Mutex<std::collections::BTreeSet<String>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-    for note in notes {
-        if shown.insert(note.clone()) {
-            eprintln!("{}", terminal_safe(note));
-        }
+    if shown.insert(note.to_string()) {
+        eprintln!("{}", terminal_safe(note));
     }
 }
 
 pub(crate) fn find_project(reg: &Registry, id: &str) -> Result<Option<Project>, String> {
-    let found =
-        cadet_sources::find_project(reg, id, jiff_now_ms()).map_err(|err| err.to_string())?;
-    print_notes(&found.warnings);
-    Ok(found.project)
+    cadet_sources::find_project(reg, id, jiff_now_ms(), &print_note).map_err(|err| err.to_string())
 }
 
 pub(crate) fn known_projects(reg: &Registry) -> String {
@@ -1044,14 +1045,13 @@ fn list_sources(
         return Ok(Vec::new());
     }
     list_filter_with_config(options, today, None)?;
-    let mut answers: BTreeMap<_, _> = cadet_sources::refresh_sources(reg, now)
+    let mut answers: BTreeMap<_, _> = cadet_sources::refresh_sources(reg, now, &print_note)
         .into_iter()
         .collect();
     let mut groups = Vec::new();
     for source in cadet_sources::known_sources(reg)? {
-        match answers.remove(&source.name).unwrap_or(Ok(Vec::new())) {
-            Ok(notes) => {
-                print_notes(&notes);
+        match answers.remove(&source.name).unwrap_or(Ok(())) {
+            Ok(()) => {
                 for known in &source.projects {
                     let project = &known.project;
                     match list_source_project(reg, project, options, today, now) {

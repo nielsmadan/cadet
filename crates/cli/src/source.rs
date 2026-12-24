@@ -1,4 +1,4 @@
-use crate::{jiff_now_ms, local_time, print_notes, prompt, terminal_safe};
+use crate::{jiff_now_ms, local_time, print_note, prompt, terminal_safe};
 use cadet_registry::{CadetSource, Registry};
 use cadet_sources::{SourceError, credentials};
 use clap::Subcommand;
@@ -80,9 +80,8 @@ pub fn run(cmd: SourceCmd, mut reg: Registry) -> Result<(), String> {
             }
             let token = read_token(token_stdin, &name)?
                 .ok_or("a token is required — run this in a terminal, or pass --token-stdin")?;
-            let notes = cadet_sources::replace_source_token(&mut reg, &name, token, jiff_now_ms())
+            cadet_sources::replace_source_token(&mut reg, &name, token, jiff_now_ms(), &print_note)
                 .map_err(|e| rejected_new_token(&name, e))?;
-            print_notes(&notes);
             println!("source `{name}` accepted the new token");
             Ok(())
         }
@@ -137,9 +136,9 @@ fn add(
         }
     };
     let existed = reg.has_source(name);
-    let checked = cadet_sources::check_source(reg, name, config.clone(), new_token, force)
-        .map_err(|e| rejected_new_token(name, e))?;
-    print_notes(&checked.warnings);
+    let checked =
+        cadet_sources::check_source(reg, name, config.clone(), new_token, force, &print_note)
+            .map_err(|e| rejected_new_token(name, e))?;
     cadet_sources::save_source(reg, &checked, jiff_now_ms()).map_err(|e| e.to_string())?;
     let ids: Vec<String> = checked
         .projects
@@ -166,14 +165,13 @@ fn list(reg: &Registry) -> Result<(), String> {
         println!("no sources — run `cadet source add <name> --url <url>`");
         return Ok(());
     }
-    let answers: BTreeMap<_, _> = cadet_sources::refresh_sources(reg, jiff_now_ms())
+    let answers: BTreeMap<_, _> = cadet_sources::refresh_sources(reg, jiff_now_ms(), &print_note)
         .into_iter()
         .collect();
     for source in cadet_sources::known_sources(reg).map_err(|e| e.to_string())? {
         let url = source.config.as_ref().map_or("", |c| c.url.as_str());
         let answered = match answers.get(&source.name) {
-            Some(Ok(notes)) => {
-                print_notes(notes);
+            Some(Ok(())) => {
                 println!("{:<12} {url}", source.name);
                 true
             }

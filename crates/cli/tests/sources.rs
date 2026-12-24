@@ -424,12 +424,6 @@ fn a_stopped_source_answers_from_the_cache_and_refuses_writes() {
         eligible.err
     );
 
-    let projects = run(&m.mac(), &["project", "ls"]);
-    assert!(
-        projects.ok && projects.out.contains("studio/work"),
-        "{}",
-        projects.err
-    );
     assert!(ok(&m.mac(), &["source", "ls"]).contains("last answered 2"));
 }
 
@@ -699,6 +693,80 @@ fn a_token_is_asked_for_and_never_taken_from_the_general_variable() {
 }
 
 #[test]
+fn listing_projects_shows_what_is_known_without_asking_a_source() {
+    let mut m = Machines::new();
+    m.stop();
+    let silent = std::net::TcpListener::bind(&m.addr).unwrap();
+    silent.set_nonblocking(true).unwrap();
+    m.append_config(&format!(
+        "[sources.fresh]\ntype = \"cadet\"\nurl = \"{}\"\n\n[sources.later]\ntype = \"todoist\"\n",
+        m.url()
+    ));
+    let ran = run(&m.mac(), &["project", "ls"]);
+    assert!(ran.ok, "{}", ran.err);
+    for expected in [
+        "* own",
+        "studio/base",
+        "studio/work",
+        "source `studio`: projects as of 2",
+        "source `fresh`: has not listed its projects yet",
+        "`cadet source ls` asks again",
+    ] {
+        assert!(ran.out.contains(expected), "{expected}: {}", ran.out);
+    }
+    assert!(ran.err.contains("unknown type `todoist`"), "{}", ran.err);
+    assert_eq!(
+        silent.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn project_commands_wait_for_the_registry_lock_before_changing_a_token() {
+    const OTHER: &str = "[sources.other]\nurl = \"http://o\"\ntoken = \"o\"\n\n";
+    let m = Machines::new();
+    let url = m.url();
+    let attach = [
+        "project",
+        "add",
+        "mine",
+        "--backend",
+        "remote",
+        "--url",
+        &url,
+        "--remote-project",
+        "work",
+        "--token",
+        TOKEN,
+    ];
+    let path = m.mac().join("credentials.toml");
+    for args in [&attach[..], &["project", "rm", "mine"]] {
+        let before = std::fs::read_to_string(&path).unwrap();
+        let lock = std::fs::File::options()
+            .write(true)
+            .open(m.mac().join("locks/registry"))
+            .unwrap();
+        lock.lock().unwrap();
+        let mac = m.mac();
+        std::thread::scope(|scope| {
+            let command = scope.spawn(|| run(&mac, args));
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            assert!(!command.is_finished(), "{args:?}");
+            let during = std::fs::read_to_string(&path).unwrap();
+            assert!(during == before, "{args:?} changed the file under the lock");
+            std::fs::write(&path, format!("{OTHER}{before}")).unwrap();
+            lock.unlock().unwrap();
+            let ran = command.join().unwrap();
+            assert!(ran.ok, "{args:?}: {}", ran.err);
+        });
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("[sources.other]"), "{args:?} lost a token");
+        assert_eq!(after.contains("[projects.mine]"), args[1] == "add");
+        std::fs::write(&path, after.replace(OTHER, "")).unwrap();
+    }
+}
+
+#[test]
 fn control_characters_from_a_server_are_escaped() {
     let mut m = Machines::new();
     ok(
@@ -759,47 +827,46 @@ fn control_characters_from_a_server_are_escaped() {
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn project_commands_wait_for_the_registry_lock_before_changing_a_token() {
-    const OTHER: &str = "[sources.other]\nurl = \"http://o\"\ntoken = \"o\"\n\n";
+fn giving_up_at_the_token_prompt_turns_echo_on_again() {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use rustix::termios::{LocalModes, tcgetattr};
+    use std::io::{Read, Write};
+    use std::os::unix::process::ExitStatusExt;
+
     let m = Machines::new();
-    let url = m.url();
-    let attach = [
-        "project",
-        "add",
-        "mine",
-        "--backend",
-        "remote",
-        "--url",
-        &url,
-        "--remote-project",
-        "work",
-        "--token",
-        TOKEN,
-    ];
-    let path = m.mac().join("credentials.toml");
-    for args in [&attach[..], &["project", "rm", "mine"]] {
-        let before = std::fs::read_to_string(&path).unwrap();
-        let lock = std::fs::File::options()
-            .write(true)
-            .open(m.mac().join("locks/registry"))
-            .unwrap();
-        lock.lock().unwrap();
-        let mac = m.mac();
-        std::thread::scope(|scope| {
-            let command = scope.spawn(|| run(&mac, args));
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            assert!(!command.is_finished(), "{args:?}");
-            let during = std::fs::read_to_string(&path).unwrap();
-            assert!(during == before, "{args:?} changed the file under the lock");
-            std::fs::write(&path, format!("{OTHER}{before}")).unwrap();
-            lock.unlock().unwrap();
-            let ran = command.join().unwrap();
-            assert!(ran.ok, "{args:?}: {}", ran.err);
-        });
-        let after = std::fs::read_to_string(&path).unwrap();
-        assert!(after.contains("[sources.other]"), "{args:?} lost a token");
-        assert_eq!(after.contains("[projects.mine]"), args[1] == "add");
-        std::fs::write(&path, after.replace(OTHER, "")).unwrap();
+    let main = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&main).unwrap();
+    unlockpt(&main).unwrap();
+    let name = ptsname(&main, Vec::new()).unwrap();
+    let terminal = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(name.to_str().unwrap())
+        .unwrap();
+    let modes = || tcgetattr(&terminal).unwrap().local_modes;
+    let usual = LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG;
+    assert!(modes().contains(usual));
+
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("cadet"))
+        .args(["source", "add", "again", "--url", &m.url()])
+        .env("CADET_HOME", m.mac())
+        .stdin(terminal.try_clone().unwrap())
+        .stderr(terminal.try_clone().unwrap())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut main = std::fs::File::from(main);
+    let mut shown = Vec::new();
+    while !String::from_utf8_lossy(&shown).contains("not shown") {
+        let mut chunk = [0; 256];
+        let n = main.read(&mut chunk).unwrap();
+        shown.extend_from_slice(&chunk[..n]);
     }
+    assert!(!modes().contains(LocalModes::ECHO));
+    main.write_all(b"half\x03").unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(2));
+    assert!(modes().contains(usual));
+    assert!(!ok(&m.mac(), &["source", "ls"]).contains("again"));
 }

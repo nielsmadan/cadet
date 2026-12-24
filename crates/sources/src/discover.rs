@@ -21,16 +21,6 @@ pub struct KnownSource {
     pub hidden: Vec<String>,
 }
 
-pub struct Found {
-    pub project: Option<Project>,
-    pub warnings: Vec<String>,
-}
-
-pub(crate) struct Answer {
-    pub ids: Vec<String>,
-    pub warnings: Vec<String>,
-}
-
 // Reads only local state, so it never waits for a source.
 pub fn known_sources(reg: &Registry) -> Result<Vec<KnownSource>, SourceError> {
     if reg.sources.is_empty() {
@@ -73,20 +63,30 @@ pub fn known_sources(reg: &Registry) -> Result<Vec<KnownSource>, SourceError> {
         .collect()
 }
 
-pub(crate) fn ask(
-    name: &str,
+// Warns before anything is sent, so a warning about the connection comes in time.
+pub(crate) fn connect(
     config: &CadetSource,
     token: credentials::Token,
-) -> Result<Answer, SourceError> {
-    let mut warnings = token.warnings;
-    warnings.extend(credentials::insecure_url_warning(&config.url));
-    let ids = RemoteServer::new(&config.url, token.value)
-        .and_then(|server| server.project_ids())
-        .map_err(|err| SourceError::from_backend(name, &err))?;
-    Ok(Answer { ids, warnings })
+    warn: &dyn Fn(&str),
+) -> Result<RemoteServer, SourceError> {
+    let insecure = credentials::insecure_url_warning(&config.url);
+    for warning in token.warnings.iter().chain(&insecure) {
+        warn(warning);
+    }
+    RemoteServer::new(&config.url, token.value).map_err(|err| SourceError::Config(err.to_string()))
 }
 
-fn ask_configured(reg: &Registry, name: &str) -> Result<Answer, SourceError> {
+pub(crate) fn ask(name: &str, server: &RemoteServer) -> Result<Vec<String>, SourceError> {
+    server
+        .project_ids()
+        .map_err(|err| SourceError::from_backend(name, &err))
+}
+
+fn connect_configured(
+    reg: &Registry,
+    name: &str,
+    warn: &dyn Fn(&str),
+) -> Result<RemoteServer, SourceError> {
     let config = reg.source(name).map_err(SourceError::Config)?;
     let token = credentials::resolve_source_token(
         &reg.root,
@@ -95,7 +95,7 @@ fn ask_configured(reg: &Registry, name: &str) -> Result<Answer, SourceError> {
         config.token_env.as_deref(),
     )
     .map_err(SourceError::Config)?;
-    ask(name, config, token)
+    connect(config, token, warn)
 }
 
 pub(crate) fn save_answer(
@@ -109,25 +109,34 @@ pub(crate) fn save_answer(
     Ok(())
 }
 
-pub fn refresh_source(reg: &Registry, name: &str, now_ms: i64) -> Result<Vec<String>, SourceError> {
-    let answer = ask_configured(reg, name)?;
-    save_answer(reg, name, &answer.ids, now_ms)?;
-    Ok(answer.warnings)
+pub fn refresh_source(
+    reg: &Registry,
+    name: &str,
+    now_ms: i64,
+    warn: &dyn Fn(&str),
+) -> Result<(), SourceError> {
+    let ids = ask(name, &connect_configured(reg, name, warn)?)?;
+    save_answer(reg, name, &ids, now_ms)
 }
 
 // Asks every source at once, so several that do not answer cost no more than one.
 pub fn refresh_sources(
     reg: &Registry,
     now_ms: i64,
-) -> Vec<(String, Result<Vec<String>, SourceError>)> {
+    warn: &dyn Fn(&str),
+) -> Vec<(String, Result<(), SourceError>)> {
+    let servers: Vec<_> = reg
+        .sources
+        .iter()
+        .map(|source| {
+            let name = source.name.as_str();
+            (name, connect_configured(reg, name, warn))
+        })
+        .collect();
     let answers: Vec<_> = std::thread::scope(|scope| {
-        let asked: Vec<_> = reg
-            .sources
-            .iter()
-            .map(|source| {
-                let name = source.name.as_str();
-                (name, scope.spawn(move || ask_configured(reg, name)))
-            })
+        let asked: Vec<_> = servers
+            .into_iter()
+            .map(|(name, server)| (name, scope.spawn(move || ask(name, &server?))))
             .collect();
         asked
             .into_iter()
@@ -144,23 +153,24 @@ pub fn refresh_sources(
     answers
         .into_iter()
         .map(|(name, answer)| {
-            let saved = answer.and_then(|answer| {
-                save_answer(reg, name, &answer.ids, now_ms)?;
-                Ok(answer.warnings)
-            });
+            let saved = answer.and_then(|ids| save_answer(reg, name, &ids, now_ms));
             (name.to_string(), saved)
         })
         .collect()
 }
 
 // Asks the source only for a project it has not listed before.
-pub fn find_project(reg: &Registry, id: &str, now_ms: i64) -> Result<Found, SourceError> {
-    let found = |project, warnings| Ok(Found { project, warnings });
+pub fn find_project(
+    reg: &Registry,
+    id: &str,
+    now_ms: i64,
+    warn: &dyn Fn(&str),
+) -> Result<Option<Project>, SourceError> {
     if let Some(project) = reg.find(id) {
-        return found(Some(project.clone()), Vec::new());
+        return Ok(Some(project.clone()));
     }
     let Some((source, wanted)) = reg.split_source_id(id) else {
-        return found(None, Vec::new());
+        return Ok(None);
     };
     let project = reg
         .source_project(source, wanted)
@@ -168,15 +178,14 @@ pub fn find_project(reg: &Registry, id: &str, now_ms: i64) -> Result<Found, Sour
     let config = reg.source(source).map_err(SourceError::Config)?;
     let saved = SqliteIndex::open(&reg.index_path())?.listing(source, &config.url)?;
     if saved.is_some_and(|saved| saved.projects.iter().any(|p| p.id == wanted)) {
-        return found(Some(project), Vec::new());
+        return Ok(Some(project));
     }
-    let answer = ask_configured(reg, source)?;
-    save_answer(reg, source, &answer.ids, now_ms)?;
-    if answer.ids.iter().any(|served| served == wanted) {
-        return found(Some(project), answer.warnings);
+    let ids = ask(source, &connect_configured(reg, source, warn)?)?;
+    save_answer(reg, source, &ids, now_ms)?;
+    if ids.iter().any(|served| served == wanted) {
+        return Ok(Some(project));
     }
-    let served: Vec<String> = answer
-        .ids
+    let served: Vec<String> = ids
         .iter()
         .filter(|served| config.offers(served))
         .map(|served| format!("{source}/{served}"))

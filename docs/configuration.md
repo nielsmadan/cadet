@@ -129,9 +129,10 @@ commands on local projects or other sources.
 | `cadet source add <name> --force …` | Replaces the source's settings |
 | `cadet source rm <name>` | Forgets the source, its token, its project list and its cached tasks. Changes nothing on the server |
 
-Cadet asks a source for its projects only in `source add`, `source ls`, `project ls`,
+Cadet asks a source for its projects only in `source add`, `source ls`, `source token`,
 `ls --all-projects`, and when a command names a project the source has not listed before. Commands
-on local projects never contact a source. `ls --all-projects` asks all sources at the same time,
+on local projects never contact a source, and neither does `project ls`: it shows the projects each
+source listed last and when that was. `ls --all-projects` asks all sources at the same time,
 shows cached tasks for one that is unreachable, names each one it leaves out, and still succeeds.
 A source that accepts the connection but does not answer counts as unreachable after 15 seconds.
 With `--unowned` or `--eligible` an unreachable source is left out.
@@ -186,7 +187,8 @@ For a source:
 1. `token_env` of the source (fails loudly when unset or empty)
 2. `credentials.toml` `[sources.<name>]`, only while its `url` matches the source's. After the
    address in `config.toml` changes, or when `url` is missing here, the token is refused until
-   you run `cadet source token <name>`
+   you run `cadet source token <name>`. This holds only for a stored token: one from `token_env`
+   is sent to whatever address `url` names, so check the variable when you edit `url` by hand
 3. `credentials.toml` `[servers."<normalized_url>"]`
 
 `CADET_REMOTE_TOKEN` is not used for sources: it names no server, so it would be sent to all of
