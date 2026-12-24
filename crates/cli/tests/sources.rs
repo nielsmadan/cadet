@@ -3,7 +3,7 @@ use cadet_server::http::{AppState, build_router};
 use cadet_server::storage::configured::ConfiguredStorage;
 use cadet_store_sqlite::SqliteIndex;
 use serde_json::Value;
-use std::net::SocketAddr;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use tokio::sync::oneshot;
@@ -11,15 +11,16 @@ use tokio::sync::oneshot;
 const TOKEN: &str = "cli-sources-test-token";
 
 struct Server {
-    addr: SocketAddr,
+    listener: TcpListener,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Server {
-    fn start(home: PathBuf, addr: &str) -> Self {
+    fn start(home: PathBuf, listener: TcpListener) -> Self {
         let storage = Arc::new(ConfiguredStorage::open(home, None).unwrap());
-        let addr: SocketAddr = addr.parse().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let served = listener.try_clone().unwrap();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (shutdown, stopped) = oneshot::channel();
         let thread = std::thread::spawn(move || {
@@ -30,8 +31,8 @@ impl Server {
                 .unwrap();
             rt.block_on(async move {
                 let router = build_router(AppState::new(storage, TOKEN.into(), 2 * 1024 * 1024));
-                let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-                ready_tx.send(listener.local_addr().unwrap()).unwrap();
+                let listener = tokio::net::TcpListener::from_std(served).unwrap();
+                ready_tx.send(()).unwrap();
                 let _ = axum::serve(listener, router)
                     .with_graceful_shutdown(async move {
                         let _ = stopped.await;
@@ -39,8 +40,9 @@ impl Server {
                     .await;
             });
         });
+        ready_rx.recv().unwrap();
         Self {
-            addr: ready_rx.recv().unwrap(),
+            listener,
             shutdown: Some(shutdown),
             thread: Some(thread),
         }
@@ -142,7 +144,7 @@ impl Machines {
         let machines = Self {
             dir: tempfile::tempdir().unwrap(),
             server: None,
-            addr: "127.0.0.1:0".into(),
+            addr: String::new(),
         };
         machines.add_project(&machines.studio(), "work", "markdown");
         machines.add_project(&machines.studio(), "base", "local-db");
@@ -152,13 +154,23 @@ impl Machines {
     }
 
     fn start(&mut self) {
-        let server = Server::start(self.studio(), &self.addr);
-        self.addr = server.addr.to_string();
-        self.server = Some(server);
+        self.start_on(TcpListener::bind("127.0.0.1:0").unwrap());
+    }
+
+    fn start_on(&mut self, listener: TcpListener) {
+        self.addr = listener.local_addr().unwrap().to_string();
+        self.server = Some(Server::start(self.studio(), listener));
     }
 
     fn stop(&mut self) {
         self.server = None;
+    }
+
+    // A `cadet` that another test is starting holds a copy of every open socket until it execs, so
+    // a port that was closed cannot be bound again at once. This one stays open.
+    fn stop_keeping_port(&mut self) -> TcpListener {
+        let server = self.server.take().unwrap();
+        server.listener.try_clone().unwrap()
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -352,9 +364,9 @@ fn a_qualified_id_works_wherever_a_project_is_named() {
 #[test]
 fn a_project_added_on_the_other_side_appears_after_a_restart() {
     let mut m = Machines::new();
-    m.stop();
+    let listener = m.stop_keeping_port();
     m.add_project(&m.studio(), "late", "markdown");
-    m.start();
+    m.start_on(listener);
     ok(
         &m.mac(),
         &["--project", "studio/late", "add", "no setup here"],
@@ -695,9 +707,7 @@ fn a_token_is_asked_for_and_never_taken_from_the_general_variable() {
 #[test]
 fn listing_projects_shows_what_is_known_without_asking_a_source() {
     let mut m = Machines::new();
-    m.stop();
-    let silent = std::net::TcpListener::bind(&m.addr).unwrap();
-    silent.set_nonblocking(true).unwrap();
+    let silent = m.stop_keeping_port();
     m.append_config(&format!(
         "[sources.fresh]\ntype = \"cadet\"\nurl = \"{}\"\n\n[sources.later]\ntype = \"todoist\"\n",
         m.url()
@@ -787,8 +797,8 @@ fn control_characters_from_a_server_are_escaped() {
     );
     ok(&m.mac(), &["--project", "studio/work", "add", "x"]);
     ok(&m.mac(), &["--project", "mine", "ls"]);
-    m.stop();
-    let listener = std::net::TcpListener::bind(&m.addr).unwrap();
+    let listener = m.stop_keeping_port();
+    listener.set_nonblocking(false).unwrap();
     let status = Arc::new(std::sync::atomic::AtomicU16::new(500));
     let answered = status.clone();
     std::thread::spawn(move || {
@@ -834,6 +844,8 @@ fn giving_up_at_the_token_prompt_turns_echo_on_again() {
     use rustix::termios::{LocalModes, tcgetattr};
     use std::io::{Read, Write};
     use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    use std::time::{Duration, Instant};
 
     let m = Machines::new();
     let main = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
@@ -858,15 +870,45 @@ fn giving_up_at_the_token_prompt_turns_echo_on_again() {
         .spawn()
         .unwrap();
     let mut main = std::fs::File::from(main);
-    let mut shown = Vec::new();
-    while !String::from_utf8_lossy(&shown).contains("not shown") {
+    let mut output = main.try_clone().unwrap();
+    let (shown_tx, shown_rx) = mpsc::channel();
+    std::thread::spawn(move || {
         let mut chunk = [0; 256];
-        let n = main.read(&mut chunk).unwrap();
-        shown.extend_from_slice(&chunk[..n]);
-    }
-    assert!(!modes().contains(LocalModes::ECHO));
-    main.write_all(b"half\x03").unwrap();
-    assert_eq!(child.wait().unwrap().signal(), Some(2));
+        while let Ok(n @ 1..) = output.read(&mut chunk) {
+            if shown_tx.send(chunk[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut give_up = || -> Result<ExitStatus, String> {
+        let mut shown = Vec::new();
+        while !String::from_utf8_lossy(&shown).contains("not shown") {
+            let left = deadline.saturating_duration_since(Instant::now());
+            shown.extend(
+                shown_rx
+                    .recv_timeout(left)
+                    .map_err(|_| "no prompt appeared")?,
+            );
+        }
+        if modes().contains(LocalModes::ECHO) {
+            return Err("echo is on at the prompt".into());
+        }
+        main.write_all(b"half\x03").map_err(|e| e.to_string())?;
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                return Ok(status);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err("Ctrl-C did not end the command".into())
+    };
+    let status = give_up().unwrap_or_else(|problem| {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("{problem}");
+    });
+    assert_eq!(status.signal(), Some(2));
     assert!(modes().contains(usual));
     assert!(!ok(&m.mac(), &["source", "ls"]).contains("again"));
 }
