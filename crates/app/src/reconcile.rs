@@ -346,7 +346,15 @@ impl App {
     }
 
     pub fn reconcile(&self, now_ms: i64) -> Result<ReconcileReport, AppError> {
-        self.reconcile_with(now_ms, false, false)
+        let report = self.reconcile_with(now_ms, false, false)?;
+        if self.backend.has_authoritative_snapshots() && report.scan_rejected.is_none() {
+            self.index.record_sync(&self.project, now_ms)?;
+        }
+        Ok(report)
+    }
+
+    pub fn last_sync_ms(&self) -> Result<Option<i64>, AppError> {
+        Ok(self.index.last_sync(&self.project)?)
     }
 
     /// Adopts every currently pending hand-written note immediately,

@@ -37,7 +37,8 @@ the same thing as the disposable index.
 | `store-sqlite` | The disposable read index shared by every project (`SqliteIndex`) | `core`, `rusqlite` |
 | `app` | `App`: reconciliation, the write path, deletion guards, offline cache reads, shorthand parsing, the git safety net | `core`, `store-sqlite`, `backend-markdown` |
 | `registry` | `config.toml`, the project lock, and opening a local project as an `App`; shared by the CLI, server, and desktop app | `app`, `backend-markdown`, `backend-local-db`, `store-sqlite` |
-| `cli` | The `cadet` binary: `credentials.toml`, project selection, argument parsing, output | all client crates |
+| `sources` | Other machines' projects: asking a source what it serves, the saved listing, `credentials.toml`, adding and removing sources, and opening any project as an `App` | `app`, `registry`, `backend-remote`, `store-sqlite` |
+| `cli` | The `cadet` binary: project selection, argument parsing, output | all client crates |
 | `server` | The `cadet-server` HTTP server (`axum`, `tokio`), bearer auth middleware, async `Storage` trait, standalone WAL SQLite storage, and storage over the machine's configured projects | `core`, `remote-protocol`, `registry`, `app`, `rusqlite`, `axum`, `tokio` |
 | `desktop` | The `cadet-desktop` GPUI app: single-writer FIFO worker (`CadetWorker`), debounced Markdown watcher, list/detail/create views, `gpui-shortcutkit` bindings | `core`, `app`, `registry`, `store-sqlite`, GPUI |
 
@@ -45,8 +46,9 @@ the same thing as the disposable index.
 concrete `SqliteIndex`, and `core` defines only the `IndexView` and `IndexEntry` it reads
 (`crates/core/src/identity.rs`). `Registry::open_local_app`
 (`crates/registry/src/open.rs`) picks a local project's backend and builds its `App` for the
-CLI, server, and desktop app; the CLI adds the remote backend, and otherwise stays a thin
-caller of `App`. The server applies client writes through `App::apply_client_write`
+CLI, server, and desktop app. `cadet_sources::open_project` (`crates/sources/src/open.rs`) adds
+the remote backend for clients, which keeps the HTTP client out of `cadet-server`. The CLI
+otherwise stays a thin caller of `App`. The server applies client writes through `App::apply_client_write`
 (`crates/app/src/serve.rs`).
 
 ## Boundaries
@@ -57,18 +59,24 @@ caller of `App`. The server applies client writes through `App::apply_client_wri
   `core` dependencies and a scan of its source for `std` I/O.
 - **All task-file I/O goes through the backend.** `App` never touches a project folder.
   `Backend::adopt` and `Backend::location_of` exist so reconciliation and the git safety net
-  can name files without opening them (`crates/core/src/backend.rs:120`). `crates/registry`
+  can name files without opening them (`crates/core/src/backend.rs:122`). `crates/registry`
   instantiates concrete local backends in `Registry::open_local_app`
   (`crates/registry/src/open.rs`) and reads `project.toml` in `load_project_config`.
 - **The `Backend` trait takes every parameter by value**, so a future Swift implementation
   through UniFFI stays possible: UniFFI consumers cannot implement foreign trait methods that
   borrow Rust values.
 - **`app` never prints.** Non-fatal problems queue in `App::warn`; the CLI drains them with
-  `drain_warnings` after each command (`print_warnings`, `crates/cli/src/main.rs:461`) and the
+  `drain_warnings` after each command (`print_warnings`, `crates/cli/src/main.rs:553`) and the
   desktop worker drains them into snapshot notices. The CLI prints each warning once per project
   per invocation, and escapes control and bidirectional override characters in it, as it does in
-  the titles, states, fields and bodies of its plain-text output, so a hand-written value cannot
-  rewrite the terminal.
+  the titles, states, fields and bodies of its plain-text output and in errors, so a hand-written
+  value or a server's reply cannot rewrite the terminal.
+- **`sources` never prints.** A function that sends a token first passes any warning about the
+  connection to the caller's `warn` callback, and `SourceError` tells a bad config, a
+  rejected token, an unreachable source and a project that is not served apart. `known_sources`
+  and `find_project` for a project seen before read only `config.toml` and `index.db`;
+  `refresh_source`, `refresh_sources` and `check_source` make requests. `Registry::find` and
+  `Registry::projects` never contain a source's project, so `cadet-server` cannot serve one.
 - **The CLI loads project config** for argument checks (field names, states) through
   `load_config_for_app` and `load_config_with_remote` (`crates/cli/src/main.rs`). For local
   backends they read `project.toml` directly; for remote projects they call
@@ -88,9 +96,11 @@ caller of `App`. The server applies client writes through `App::apply_client_wri
    ([configuration.md](configuration.md)).
 2. `cadet project …` runs against the registry alone and never opens a backend, apart from
    the state commands, which open the project to move its tasks.
-   `cadet ls --all-projects` repeats steps 5-7 for every registered project.
+   `cadet ls --all-projects` repeats steps 5-7 for every registered project and every project
+   of a source.
 3. `dirmatch::resolve` picks the project: `--project`, then `CADET_PROJECT`, then a matching
-   `dirs` pattern, then the registry default.
+   `dirs` pattern, then the registry default. An id `<source>/<project>` is resolved by
+   `cadet_sources::find_project`.
 4. `cadet add` turns its title shorthand, flags, defaults and any interactive wizard answers
    into a `TaskDraft` before the backend is opened; the task itself is written after step 6.
 5. `open_app` opens `index.db`, the project's backend, and for Markdown projects a `GitNet`.

@@ -1,0 +1,274 @@
+use crate::{BackendKind, Project, Registry, validate_token_env};
+use cadet_remote_protocol::{normalize_base_url, validate_project_id};
+use std::path::Path;
+use toml_edit::{Item, TableLike};
+
+pub const CADET_SOURCE: &str = "cadet";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CadetSource {
+    pub url: String,
+    pub projects: Option<Vec<String>>,
+    pub token_env: Option<String>,
+}
+
+impl CadetSource {
+    pub fn offers(&self, project: &str) -> bool {
+        self.projects
+            .as_ref()
+            .is_none_or(|ids| ids.iter().any(|id| id == project))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub name: String,
+    pub config: Result<CadetSource, String>,
+}
+
+pub fn validate_source_name(name: &str) -> Result<(), String> {
+    validate_project_id(name).map_err(|_| {
+        format!(
+            "invalid source name `{name}` — use up to 64 ASCII letters, digits, `-`, `_` or `.`"
+        )
+    })
+}
+
+pub(crate) fn parse_sources(
+    doc: &toml_edit::DocumentMut,
+    path: &Path,
+) -> (Vec<Source>, Option<String>) {
+    let Some(item) = doc.get("sources") else {
+        return (Vec::new(), None);
+    };
+    let Some(table) = item.as_table_like() else {
+        return (
+            Vec::new(),
+            Some(format!(
+                "`sources` in {} must hold one `[sources.<name>]` table per source",
+                path.display()
+            )),
+        );
+    };
+    let sources = table
+        .iter()
+        .map(|(name, item)| Source {
+            name: name.to_string(),
+            config: parse_source(name, item)
+                .map_err(|e| format!("source `{name}` in {}: {e}", path.display())),
+        })
+        .collect();
+    (sources, None)
+}
+
+fn parse_source(name: &str, item: &Item) -> Result<CadetSource, String> {
+    validate_source_name(name)?;
+    let table = item.as_table_like().ok_or("must be a table")?;
+    let text = |key: &str| {
+        table
+            .get(key)
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| format!("`{key}` must be a string"))
+            })
+            .transpose()
+    };
+    match text("type")? {
+        Some(CADET_SOURCE) => {}
+        Some(other) => {
+            return Err(format!(
+                "unknown type `{other}` — this version of Cadet knows only `{CADET_SOURCE}`"
+            ));
+        }
+        None => return Err(format!("missing `type` — expected `{CADET_SOURCE}`")),
+    }
+    if table.contains_key("token") {
+        return Err(format!(
+            "tokens do not belong in config.toml — remove `token` and run `cadet source token {name}`"
+        ));
+    }
+    let url = normalize_base_url(text("url")?.ok_or("missing `url`")?)
+        .map_err(|e| format!("invalid `url`: {e}"))?;
+    let token_env = text("token_env")?.map(validate_token_env).transpose()?;
+    let projects = table
+        .get("projects")
+        .map(|item| {
+            item.as_array()
+                .and_then(|ids| {
+                    ids.iter()
+                        .map(|id| id.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .filter(|ids| !ids.is_empty())
+                .ok_or("`projects` must be a non-empty list of project ids")
+        })
+        .transpose()?;
+    for id in projects.iter().flatten() {
+        validate_project_id(id)?;
+    }
+    Ok(CadetSource {
+        url,
+        projects,
+        token_env,
+    })
+}
+
+fn set(table: &mut dyn TableLike, key: &str, value: Option<toml_edit::Value>) {
+    let Some(mut value) = value else {
+        table.remove(key);
+        return;
+    };
+    if let Some(now) = table.get(key).and_then(Item::as_value) {
+        *value.decor_mut() = now.decor().clone();
+    }
+    table.insert(key, Item::Value(value));
+}
+
+impl Registry {
+    pub fn source(&self, name: &str) -> Result<&CadetSource, String> {
+        match self.sources.iter().find(|source| source.name == name) {
+            Some(source) => source.config.as_ref().map_err(Clone::clone),
+            None => Err(self.sources_error.clone().unwrap_or_else(|| {
+                let names: Vec<&str> = self.sources.iter().map(|s| s.name.as_str()).collect();
+                let known = if names.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    names.join(", ")
+                };
+                format!("unknown source `{name}` — configured source(s): {known}")
+            })),
+        }
+    }
+
+    pub fn has_source(&self, name: &str) -> bool {
+        self.sources.iter().any(|source| source.name == name)
+    }
+
+    // A local project may have an id with a slash; it wins over a source's project of that id.
+    pub fn split_source_id<'a>(&self, id: &'a str) -> Option<(&'a str, &'a str)> {
+        id.split_once('/')
+            .filter(|(source, _)| self.has_source(source) && self.find(id).is_none())
+    }
+
+    pub fn source_project(&self, source: &str, project: &str) -> Result<Project, String> {
+        let config = self.source(source)?;
+        validate_project_id(project)?;
+        if !config.offers(project) {
+            return Err(format!(
+                "source `{source}` is limited to {} by `projects` in config.toml",
+                config.projects.as_deref().unwrap_or_default().join(", ")
+            ));
+        }
+        Ok(Project {
+            id: format!("{source}/{project}"),
+            path: None,
+            place: None,
+            backend: BackendKind::Remote,
+            url: Some(config.url.clone()),
+            remote_project: Some(project.to_string()),
+            token_env: config.token_env.clone(),
+            source: Some(source.to_string()),
+            dirs: Vec::new(),
+        })
+    }
+
+    pub fn local_ids_under(&self, source: &str) -> Vec<&str> {
+        self.projects
+            .iter()
+            .map(|project| project.id.as_str())
+            .filter(|id| id.split_once('/').is_some_and(|(name, _)| name == source))
+            .collect()
+    }
+
+    pub fn check_new_id(&self, id: &str) -> Result<(), String> {
+        match self.split_source_id(id) {
+            Some((source, _)) => Err(format!(
+                "`{id}` would hide a project of source `{source}` — choose an id that does not start with `{source}/`"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    pub fn put_source(
+        &mut self,
+        name: &str,
+        source: &CadetSource,
+        replace: bool,
+    ) -> Result<(), String> {
+        validate_source_name(name)?;
+        if self.has_source(name) && !replace {
+            return Err(format!(
+                "source `{name}` already exists — pass --force to replace it"
+            ));
+        }
+        let hidden = self.local_ids_under(name);
+        if !hidden.is_empty() && !self.has_source(name) {
+            return Err(format!(
+                "local project(s) {} already use ids starting with `{name}/` — choose another source name",
+                hidden.join(", ")
+            ));
+        }
+        let path = Self::file(&self.root);
+        let doc = self.doc.get_or_insert_with(Default::default);
+        if doc.get("sources").is_none() {
+            let mut table = toml_edit::Table::new();
+            table.set_implicit(true);
+            doc["sources"] = Item::Table(table);
+        }
+        let sources = doc["sources"].as_table_like_mut().ok_or_else(|| {
+            format!(
+                "`sources` in {} must hold one `[sources.<name>]` table per source",
+                path.display()
+            )
+        })?;
+        if !sources.get(name).is_some_and(Item::is_table_like) {
+            sources.insert(name, Item::Table(toml_edit::Table::new()));
+        }
+        let table = sources
+            .get_mut(name)
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| format!("could not write source `{name}`"))?;
+        set(table, "type", Some(CADET_SOURCE.into()));
+        set(table, "url", Some(source.url.as_str().into()));
+        set(
+            table,
+            "projects",
+            source
+                .projects
+                .as_ref()
+                .map(|ids| ids.iter().collect::<toml_edit::Array>().into()),
+        );
+        set(
+            table,
+            "token_env",
+            source.token_env.as_deref().map(Into::into),
+        );
+        set(table, "token", None);
+        (self.sources, self.sources_error) = parse_sources(doc, &path);
+        self.source(name).map(|_| ())
+    }
+
+    pub fn remove_source(&mut self, name: &str) -> bool {
+        if !self.has_source(name) {
+            return false;
+        }
+        if self
+            .default
+            .as_deref()
+            .and_then(|id| self.split_source_id(id))
+            .is_some_and(|(source, _)| source == name)
+        {
+            self.default = self.projects.first().map(|p| p.id.clone());
+        }
+        self.sources.retain(|source| source.name != name);
+        if let Some(sources) = self
+            .doc
+            .as_mut()
+            .and_then(|doc| doc.get_mut("sources"))
+            .and_then(Item::as_table_like_mut)
+        {
+            sources.remove(name);
+        }
+        true
+    }
+}

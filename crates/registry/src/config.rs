@@ -1,3 +1,5 @@
+use crate::Source;
+use crate::sources::parse_sources;
 use cadet_backend_local_db::Place;
 use std::fs::TryLockError;
 use std::io;
@@ -65,6 +67,8 @@ fn resolve_home(
 pub struct Registry {
     pub root: PathBuf,
     pub projects: Vec<Project>,
+    pub sources: Vec<Source>,
+    pub sources_error: Option<String>,
     pub default: Option<String>,
     pub project_root: Option<PathBuf>,
     /// The workflow new projects are created with. `None` — the state of
@@ -81,7 +85,7 @@ pub struct Registry {
     // lets unknown top-level keys, and unknown keys inside a `[projects.x]`
     // table, survive a load/save round trip instead of being silently
     // dropped. `None` when there was nothing to load (fresh registry).
-    doc: Option<toml_edit::DocumentMut>,
+    pub(crate) doc: Option<toml_edit::DocumentMut>,
 }
 
 pub fn validate_token_env(raw: &str) -> Result<String, String> {
@@ -191,6 +195,7 @@ pub struct Project {
     pub url: Option<String>,
     pub remote_project: Option<String>,
     pub token_env: Option<String>,
+    pub source: Option<String>,
     /// Directories whose contents belong to this project, as glob patterns.
     /// A command run from a matching directory selects this project without
     /// `--project`. Empty for every project that has never configured one,
@@ -292,7 +297,7 @@ impl Registry {
         )
     }
 
-    fn file(root: &Path) -> PathBuf {
+    pub(crate) fn file(root: &Path) -> PathBuf {
         root.join("config.toml")
     }
 
@@ -331,6 +336,8 @@ impl Registry {
         Registry {
             root,
             projects: vec![],
+            sources: vec![],
+            sources_error: None,
             default: None,
             project_root: None,
             workflow: None,
@@ -477,6 +484,7 @@ impl Registry {
                             url: Some(url),
                             remote_project,
                             token_env,
+                            source: None,
                             dirs,
                         });
                     }
@@ -490,6 +498,7 @@ impl Registry {
                                 url: None,
                                 remote_project: None,
                                 token_env: None,
+                                source: None,
                                 dirs,
                             });
                         }
@@ -497,6 +506,7 @@ impl Registry {
                 }
             }
         }
+        (reg.sources, reg.sources_error) = parse_sources(&doc, &path);
         reg.doc = Some(doc);
         Ok(reg)
     }
@@ -633,7 +643,7 @@ impl Registry {
     }
 
     pub fn set_default(&mut self, id: &str) -> Result<(), String> {
-        if !self.projects.iter().any(|p| p.id == id) {
+        if self.find(id).is_none() && self.split_source_id(id).is_none() {
             return Err(format!(
                 "unknown project `{id}` — configured project(s): {}",
                 self.known_projects()
@@ -698,7 +708,13 @@ impl Registry {
 
     pub fn check_unmoved(&self, id: &str, seen: Option<&Project>) -> std::io::Result<()> {
         let now = Self::load_from(self.root.clone())?;
-        let unmoved = match (now.find(id), seen) {
+        let current = match seen.and_then(|project| project.source.as_deref()) {
+            Some(source) if now.find(id).is_none() => id
+                .split_once('/')
+                .and_then(|(_, project)| now.source_project(source, project).ok()),
+            _ => now.find(id).cloned(),
+        };
+        let unmoved = match (&current, seen) {
             (Some(now), Some(seen)) => {
                 now.location() == seen.location()
                     && match (now.place(), seen.place()) {
@@ -792,6 +808,8 @@ mod tests {
         Registry {
             root: root.to_path_buf(),
             projects,
+            sources: vec![],
+            sources_error: None,
             default: default.map(str::to_string),
             project_root: None,
             workflow: None,
@@ -813,6 +831,7 @@ mod tests {
             url: None,
             remote_project: None,
             token_env: None,
+            source: None,
             dirs: vec![],
         }
     }
@@ -1104,6 +1123,7 @@ mod tests {
             url: Some("https://cadet.example.com".into()),
             remote_project: Some("team-work".into()),
             token_env: Some("WORK_TOKEN".into()),
+            source: None,
             dirs: vec![PathBuf::from("/tmp/repo")],
         });
         reg.save().unwrap();

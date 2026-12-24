@@ -1487,6 +1487,7 @@ mod tests {
             url: None,
             remote_project: None,
             token_env: None,
+            source: None,
             dirs: vec![],
         });
         reg.upsert_project(Project {
@@ -1497,6 +1498,7 @@ mod tests {
             url: None,
             remote_project: None,
             token_env: None,
+            source: None,
             dirs: vec![],
         });
         reg.set_default("md").unwrap();

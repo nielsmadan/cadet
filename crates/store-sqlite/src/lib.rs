@@ -89,6 +89,18 @@ pub struct SqliteIndex {
     conn: Connection,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedListing {
+    pub synced_ms: i64,
+    pub projects: Vec<SavedProject>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedProject {
+    pub id: String,
+    pub listed: bool,
+}
+
 fn begin_immediate(conn: &Connection) -> Result<Transaction<'_>, rusqlite::Error> {
     Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
 }
@@ -554,6 +566,129 @@ impl SqliteIndex {
                 },
             )
             .optional()?)
+    }
+
+    pub fn record_sync(&self, project: &str, now_ms: i64) -> Result<(), IndexError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO syncs (project, synced_ms) VALUES (?1, ?2)",
+            params![project, now_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn last_sync(&self, project: &str) -> Result<Option<i64>, IndexError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT synced_ms FROM syncs WHERE project = ?1",
+                params![project],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn record_listing(
+        &self,
+        source: &str,
+        url: &str,
+        projects: &[String],
+        now_ms: i64,
+    ) -> Result<(), IndexError> {
+        let tx = begin_immediate(&self.conn)?;
+        let same_server: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM source_listings WHERE source = ?1 AND url = ?2)",
+            params![source, url],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            if same_server {
+                "UPDATE source_projects SET listed = 0 WHERE source = ?1"
+            } else {
+                "DELETE FROM source_projects WHERE source = ?1"
+            },
+            params![source],
+        )?;
+        if !same_server {
+            tx.execute(
+                "DELETE FROM syncs WHERE substr(project, 1, length(?1)) = ?1",
+                params![format!("{source}/")],
+            )?;
+        }
+        for project in projects {
+            tx.execute(
+                "INSERT OR REPLACE INTO source_projects (source, project, listed) VALUES (?1, ?2, 1)",
+                params![source, project],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO source_listings (source, url, synced_ms) VALUES (?1, ?2, ?3)",
+            params![source, url, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn listing(&self, source: &str, url: &str) -> Result<Option<SavedListing>, IndexError> {
+        let Some(synced_ms) = self
+            .conn
+            .query_row(
+                "SELECT synced_ms FROM source_listings WHERE source = ?1 AND url = ?2",
+                params![source, url],
+                |r| r.get(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let mut st = self.conn.prepare(
+            "SELECT project, listed FROM source_projects WHERE source = ?1 ORDER BY project",
+        )?;
+        let projects = st
+            .query_map(params![source], |r| {
+                Ok(SavedProject {
+                    id: r.get(0)?,
+                    listed: r.get(1)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(Some(SavedListing {
+            synced_ms,
+            projects,
+        }))
+    }
+
+    // Every id with rows here under `<source>/`, also those from an address it had before.
+    pub fn source_project_ids(&self, source: &str) -> Result<Vec<String>, IndexError> {
+        let prefix = format!("{source}/");
+        let mut st = self.conn.prepare(
+            "SELECT project FROM sources WHERE substr(project, 1, length(?1)) = ?1
+             UNION SELECT ?1 || project FROM source_projects WHERE source = ?2
+             ORDER BY 1",
+        )?;
+        let ids = st
+            .query_map(params![prefix, source], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(ids)
+    }
+
+    pub fn forget_listed(&self, source: &str, project: &str) -> Result<(), IndexError> {
+        self.conn.execute(
+            "DELETE FROM source_projects WHERE source = ?1 AND project = ?2",
+            params![source, project],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_listing(&self, source: &str) -> Result<(), IndexError> {
+        let tx = begin_immediate(&self.conn)?;
+        for t in ["source_listings", "source_projects"] {
+            tx.execute(
+                &format!("DELETE FROM {t} WHERE source = ?1"),
+                params![source],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn record_snapshot(&self, project: &str, hash: &str) -> Result<i64, IndexError> {
@@ -1326,6 +1461,8 @@ impl SqliteIndex {
             "task_fields",
             "task_dependencies",
             "cursors",
+            "project_configs",
+            "syncs",
             "key_reservations",
         ] {
             conn.execute(
@@ -1351,6 +1488,7 @@ impl SqliteIndex {
             "high_water",
             "project_configs",
             "sources",
+            "syncs",
             "snapshots",
             "key_reservations",
         ] {
@@ -2584,5 +2722,68 @@ mod tests {
             .unwrap();
         assert_eq!(mode.to_ascii_lowercase(), "wal");
         assert_eq!(timeout, 5_000);
+    }
+
+    #[test]
+    fn a_listing_remembers_projects_the_source_stopped_listing() {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let saved = |id: &str, listed| SavedProject {
+            id: id.into(),
+            listed,
+        };
+        assert_eq!(index.listing("studio", "http://a").unwrap(), None);
+
+        index
+            .record_listing("studio", "http://a", &ids(&["fleet", "notes"]), 1)
+            .unwrap();
+        index
+            .record_listing("studio", "http://a", &ids(&["fleet"]), 2)
+            .unwrap();
+        index
+            .record_listing("other", "http://b", &ids(&["fleet"]), 3)
+            .unwrap();
+        assert_eq!(
+            index.listing("studio", "http://a").unwrap(),
+            Some(SavedListing {
+                synced_ms: 2,
+                projects: vec![saved("fleet", true), saved("notes", false)],
+            })
+        );
+
+        assert_eq!(index.listing("studio", "http://c").unwrap(), None);
+        index.record_sync("studio/work", 3).unwrap();
+        index.record_sync("other/fleet", 3).unwrap();
+        index
+            .record_listing("studio", "http://c", &ids(&["work"]), 4)
+            .unwrap();
+        assert_eq!(index.last_sync("studio/work").unwrap(), None);
+        assert_eq!(index.last_sync("other/fleet").unwrap(), Some(3));
+        index.bind_source("studio/fleet", "remote:x", None).unwrap();
+        index
+            .bind_source("studio2/fleet", "remote:x", None)
+            .unwrap();
+        assert_eq!(
+            index.source_project_ids("studio").unwrap(),
+            ["studio/fleet", "studio/work"]
+        );
+
+        index.forget_listing("studio").unwrap();
+        assert_eq!(index.listing("studio", "http://c").unwrap(), None);
+        assert_eq!(index.source_project_ids("other").unwrap(), ["other/fleet"]);
+    }
+
+    #[test]
+    fn a_project_bound_to_another_place_loses_its_cached_config_and_sync_time() {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        index.bind_source("p", "remote:http://a", None).unwrap();
+        index.cache_project_config("p", "old").unwrap();
+        index.record_sync("p", 7).unwrap();
+        index.bind_source("p", "remote:http://a", None).unwrap();
+        assert_eq!(index.last_sync("p").unwrap(), Some(7));
+
+        index.bind_source("p", "remote:http://b", None).unwrap();
+        assert_eq!(index.last_sync("p").unwrap(), None);
+        assert_eq!(index.cached_project_config("p").unwrap(), None);
     }
 }

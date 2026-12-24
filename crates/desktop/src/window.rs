@@ -3633,6 +3633,7 @@ mod tests {
             url: None,
             remote_project: None,
             token_env: None,
+            source: None,
             dirs: vec![],
         });
         reg.upsert_project(Project {
@@ -3643,6 +3644,7 @@ mod tests {
             url: None,
             remote_project: None,
             token_env: None,
+            source: None,
             dirs: vec![],
         });
         reg.set_default("md").unwrap();
@@ -4055,6 +4057,7 @@ mod tests {
                 url: None,
                 remote_project: None,
                 token_env: None,
+                source: None,
                 dirs: vec![],
             });
         }
@@ -4657,6 +4660,7 @@ type = "list<string>"
             url: None,
             remote_project: None,
             token_env: None,
+            source: None,
             dirs: vec![],
         });
         reg.set_default("rich").unwrap();
@@ -5931,6 +5935,7 @@ type = "list<string>"
             url: None,
             remote_project: None,
             token_env: None,
+            source: None,
             dirs: vec![],
         });
         reg.set_default("md").unwrap();
@@ -6055,6 +6060,7 @@ type = "list<string>"
             url: None,
             remote_project: None,
             token_env: None,
+            source: None,
             dirs: vec![],
         });
         reg.set_default("req").unwrap();
@@ -6290,6 +6296,7 @@ type = "list<string>"
             url: None,
             remote_project: None,
             token_env: None,
+            source: None,
             dirs: vec![],
         });
         reg.save().unwrap();

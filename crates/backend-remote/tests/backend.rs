@@ -1,4 +1,4 @@
-use cadet_backend_remote::RemoteBackend;
+use cadet_backend_remote::{RemoteBackend, RemoteServer};
 use cadet_core::conformance;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldValue, Priority, ProjectConfig, PutOptions,
@@ -351,12 +351,10 @@ fn failure_classification_covers_offline_auth_proxy_redirects_and_bad_delta() {
 
     let bad_token = "wrong-secret-never-leak";
     let wrong_auth = server.backend_with_token("auth-check", bad_token);
-    match wrong_auth.load_project() {
-        Err(BackendError::Io(msg)) => {
-            assert!(!msg.contains(bad_token));
-        }
-        other => panic!("expected BackendError::Io for 401, got {other:?}"),
-    }
+    assert!(matches!(
+        wrong_auth.load_project(),
+        Err(BackendError::TokenRejected)
+    ));
 
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let closed_port = listener.local_addr().unwrap().port();
@@ -392,7 +390,7 @@ fn failure_classification_covers_offline_auth_proxy_redirects_and_bad_delta() {
     let proxy_401 = RemoteBackend::new(url_401, "p", TEST_TOKEN).unwrap();
     assert!(matches!(
         proxy_401.scan(None),
-        Err(BackendError::Io(msg)) if msg.contains("authentication failed")
+        Err(BackendError::TokenRejected)
     ));
     h_401.join().unwrap();
 
@@ -453,7 +451,7 @@ fn failure_classification_covers_offline_auth_proxy_redirects_and_bad_delta() {
     let proxy_403 = RemoteBackend::new(url_403, "p", TEST_TOKEN).unwrap();
     assert!(matches!(
         proxy_403.scan(None),
-        Err(BackendError::Io(msg)) if msg.contains("authentication failed")
+        Err(BackendError::TokenRejected)
     ));
     h_403.join().unwrap();
 
@@ -615,5 +613,44 @@ fn next_key_exhaustion_maps_to_key_space_exhausted() {
     let backend = RemoteBackend::new(url, "p", TEST_TOKEN).unwrap();
     let err = backend.allocate_key_number("WRK".into()).unwrap_err();
     assert!(matches!(err, BackendError::KeySpaceExhausted), "{err:?}");
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_server_lists_its_projects_and_opens_them() {
+    let server = LiveServer::start();
+    let _ = setup_project(&server, "alpha", "");
+    let _ = setup_project(&server, "beta", "");
+
+    let remote = RemoteServer::new(&server.base_url, TEST_TOKEN).unwrap();
+    assert_eq!(remote.project_ids().unwrap(), ["alpha", "beta"]);
+    assert_eq!(
+        remote.project("beta").unwrap().load_project().unwrap().id,
+        "beta"
+    );
+    assert!(remote.project("../beta").is_err());
+
+    let rejected = RemoteServer::new(&server.base_url, "wrong-secret").unwrap();
+    assert!(matches!(
+        rejected.project_ids(),
+        Err(BackendError::TokenRejected)
+    ));
+}
+
+#[test]
+fn a_listing_with_an_unusable_project_id_is_refused() {
+    let (url, handle) = spawn_one_shot_http(
+        "200 OK",
+        &[("Content-Type", "application/json")],
+        r#"[{"id":"../../etc","config_toml":"","config_version":1,"change_seq":0}]"#,
+    );
+    let err = RemoteServer::new(url, TEST_TOKEN)
+        .unwrap()
+        .project_ids()
+        .unwrap_err();
+    assert!(
+        matches!(&err, BackendError::Io(msg) if msg.contains("invalid id")),
+        "{err:?}"
+    );
     handle.join().unwrap();
 }

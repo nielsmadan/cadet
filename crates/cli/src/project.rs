@@ -1,5 +1,4 @@
 use crate::TEMPLATE;
-use crate::credentials;
 use crate::prompt;
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::markdown_files_under;
@@ -7,6 +6,7 @@ use cadet_backend_remote::{RemoteBackend, normalize_base_url};
 use cadet_core::{BackendError, ProjectConfig, TaskFilter, TaskKey, Workflow};
 use cadet_registry::{BackendKind, Place, Project, Registry};
 use cadet_remote_protocol::validate_project_id;
+use cadet_sources::credentials;
 use cadet_store_sqlite::SqliteIndex;
 use clap::Subcommand;
 use std::path::{Path, PathBuf};
@@ -315,7 +315,9 @@ fn read_workflow(reg: &Registry, id: Option<&str>) -> Result<WorkflowFile, Strin
     let (src, source) = match project.backend {
         BackendKind::Remote => {
             let backend = crate::open_remote(reg, &project).map_err(|e| e.to_string())?;
-            let (src, version) = backend.load_project_toml().map_err(|e| e.to_string())?;
+            let (src, version) = backend
+                .load_project_toml()
+                .map_err(|e| crate::project_error(&project, e).to_string())?;
             let display = project.config_display();
             (
                 src,
@@ -702,8 +704,17 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
             }
         },
         ProjectCmd::Use { id } => {
+            if crate::find_project(&reg, &id)?.is_none() {
+                return Err(unknown_project(&reg, &id));
+            }
             reg.update(|reg| reg.set_default(&id))?;
             println!("default project is now `{id}`");
+            Ok(())
+        }
+        ProjectCmd::Rm { id } if reg.split_source_id(&id).is_some() => {
+            cadet_sources::forget_project(&mut reg, &id, crate::announce_wait)
+                .map_err(|e| e.to_string())?;
+            println!("forgot project `{id}` — its remote data was not touched");
             Ok(())
         }
         ProjectCmd::Rm { id } => {
@@ -720,14 +731,12 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
                 let index = SqliteIndex::open(&reg.index_path()).map_err(|e| e.to_string())?;
                 index.purge_project(&id).map_err(|e| e.to_string())?;
             }
-            if credentials::exists(&reg.root) {
-                credentials::remove_project_token(&reg.root, &id)?;
-            }
             let was_default = reg.update(|reg| {
                 let was_default = reg.default.as_deref() == Some(id.as_str());
                 if !reg.remove_project(&id) {
                     return Err(unknown_project(reg, &id));
                 }
+                credentials::remove_project_token(&reg.root, &id)?;
                 Ok(was_default)
             })?;
             let untouched = if removed_backend == Some(BackendKind::Remote) {
@@ -803,7 +812,7 @@ struct NewProject {
 fn unknown_project(reg: &Registry, id: &str) -> String {
     format!(
         "unknown project `{id}` — configured project(s): {}",
-        reg.known_projects()
+        crate::known_projects(reg)
     )
 }
 
@@ -819,19 +828,27 @@ fn lock_registration(
 }
 
 fn register(reg: &mut Registry, project: Project) -> Result<(), String> {
-    reg.update(|reg| {
-        if reg.default.is_none() {
-            reg.default = Some(project.id.clone());
-        }
-        reg.upsert_project(project);
-        Ok(())
-    })
+    reg.update(|reg| put_project(reg, project))
+}
+
+fn put_project(reg: &mut Registry, project: Project) -> Result<(), String> {
+    reg.check_new_id(&project.id)?;
+    if reg.default.is_none() {
+        reg.default = Some(project.id.clone());
+    }
+    reg.upsert_project(project);
+    Ok(())
 }
 
 /// Two new subcommands and a listing line, all reading the same `dirs`
 /// field — `which` deliberately calls `dirmatch::resolve` rather than
 /// re-deriving precedence, so what it reports is what actually happens.
 fn dirs_cmd(reg: &mut Registry, id: &str, add: &[String], rm: &[String]) -> Result<(), String> {
+    if reg.split_source_id(id).is_some() {
+        return Err(format!(
+            "a directory cannot select `{id}`, a project of a source — use --project, CADET_PROJECT or `cadet project use {id}`"
+        ));
+    }
     if add.is_empty() && rm.is_empty() {
         let project = reg.find(id).ok_or_else(|| unknown_project(reg, id))?;
         if project.dirs.is_empty() {
@@ -886,16 +903,11 @@ fn which(reg: &Registry) -> Result<(), String> {
 }
 
 fn list(reg: &Registry) -> Result<(), String> {
-    if reg.projects.is_empty() {
+    if reg.projects.is_empty() && reg.sources.is_empty() && reg.sources_error.is_none() {
         println!("no projects — run `cadet project add <id>`");
         return Ok(());
     }
     for p in &reg.projects {
-        let marker = if reg.default.as_deref() == Some(p.id.as_str()) {
-            "*"
-        } else {
-            " "
-        };
         let location = match p.backend {
             BackendKind::Remote => {
                 let url = p.url.as_deref().unwrap_or("");
@@ -910,10 +922,52 @@ fn list(reg: &Registry) -> Result<(), String> {
                 .map(|path| path.display().to_string())
                 .unwrap_or_default(),
         };
-        println!("{marker} {:<12} {:<9} {location}", p.id, p.backend.as_str());
+        print_project(reg, p, &location);
         for d in &p.dirs {
             println!("{:<24}dir: {}", "", d.display());
         }
+    }
+    list_source_projects(reg)
+}
+
+fn print_project(reg: &Registry, p: &Project, location: &str) {
+    let marker = if reg.default.as_deref() == Some(p.id.as_str()) {
+        "*"
+    } else {
+        " "
+    };
+    println!("{marker} {:<12} {:<9} {location}", p.id, p.backend.as_str());
+}
+
+fn list_source_projects(reg: &Registry) -> Result<(), String> {
+    if let Some(error) = &reg.sources_error {
+        eprintln!("⚠ {error}");
+    }
+    let sources = cadet_sources::known_sources(reg).map_err(|e| e.to_string())?;
+    for source in &sources {
+        for known in &source.projects {
+            let url = known.project.url.as_deref().unwrap_or_default();
+            let note = if known.listed {
+                ""
+            } else {
+                "  (no longer listed)"
+            };
+            print_project(reg, &known.project, &format!("{url}{note}"));
+        }
+    }
+    for source in &sources {
+        match (&source.config, source.synced_ms) {
+            (Err(error), _) => eprintln!("⚠ {}", crate::terminal_safe(error)),
+            (Ok(_), Some(ms)) => println!(
+                "source `{}`: projects as of {}",
+                source.name,
+                crate::local_time(ms)
+            ),
+            (Ok(_), None) => println!("source `{}`: has not listed its projects yet", source.name),
+        }
+    }
+    if !sources.is_empty() {
+        println!("`cadet source ls` asks again");
     }
     Ok(())
 }
@@ -940,6 +994,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         yes,
         dirs,
     } = new;
+    reg.check_new_id(&id)?;
     // Stored absolute and tilde-expanded, exactly like `path` — one
     // expansion rule, applied once at write time rather than on every match.
     let resolved_dirs: Vec<std::path::PathBuf> = dirs
@@ -1041,6 +1096,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         url: None,
         remote_project: None,
         token_env: None,
+        source: None,
         dirs: vec![],
     };
     let place = project
@@ -1294,9 +1350,12 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
         tok.clone()
     } else {
         let lookup_id = (!origin_changed).then_some(id.as_str());
-        credentials::resolve_token(&reg.root, lookup_id, &url, None)?
+        let (token, notes) =
+            credentials::resolve_token(&reg.root, lookup_id, &url, None)?.into_parts();
+        crate::print_notes(&notes);
+        token
     };
-    credentials::warn_if_insecure_url(&url);
+    crate::print_notes(&Vec::from_iter(credentials::insecure_url_warning(&url)));
 
     let remote =
         RemoteBackend::new(&url, &remote_id, &resolved_token).map_err(|e| e.to_string())?;
@@ -1341,28 +1400,29 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
     }
 
     let _lock = lock_registration(reg, &id, existing_project.as_ref())?;
-    if let Some(ref tok) = explicit_token {
-        credentials::save_project_token(&reg.root, &id, tok)?;
-    } else if origin_changed && credentials::exists(&reg.root) {
-        credentials::remove_project_token(&reg.root, &id)?;
-    }
     if target_changed && reg.index_path().exists() {
         let index = SqliteIndex::open(&reg.index_path()).map_err(|e| e.to_string())?;
         index.purge_project(&id).map_err(|e| e.to_string())?;
     }
-    register(
-        reg,
-        Project {
-            id: id.clone(),
-            path: None,
-            place: None,
-            backend: BackendKind::Remote,
-            url: Some(url.clone()),
-            remote_project,
-            token_env,
-            dirs,
-        },
-    )?;
+    let project = Project {
+        id: id.clone(),
+        path: None,
+        place: None,
+        backend: BackendKind::Remote,
+        url: Some(url.clone()),
+        remote_project,
+        token_env,
+        source: None,
+        dirs,
+    };
+    reg.update(|reg| {
+        put_project(reg, project)?;
+        match &explicit_token {
+            Some(token) => credentials::save_project_token(&reg.root, &id, token),
+            None if origin_changed => credentials::remove_project_token(&reg.root, &id),
+            None => Ok(()),
+        }
+    })?;
     let action = if existed { "attached" } else { "created" };
     if remote_id != id {
         println!("{action} remote project `{id}` ({remote_id}) at {url}");

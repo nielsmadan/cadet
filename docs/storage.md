@@ -119,7 +119,7 @@ The body is everything after the closing fence, kept verbatim.
 
 - A later write that does not itself set `due` keeps the author's original value text,
   including quotes, while that text still names the task's date (`PutOptions` in
-  `crates/core/src/backend.rs:71`).
+  `crates/core/src/backend.rs:73`).
 - A write that explicitly sets `due` writes the canonical form, even when the calendar date it
   names is the one already in the file.
 - A `due` scalar that does not parse is read through unchanged and written back as that same
@@ -319,10 +319,12 @@ fully recovered for local backends ([reconcile.md](reconcile.md#gotchas)).
 | `sources` | Location and database id the project's rows came from |
 | `key_reservations` | Key numbers `cadet-server` handed out that no task uses yet |
 | `snapshots` | Hash and sequence number of the last snapshot `cadet-server` sent |
+| `source_listings`, `source_projects` | When each configured source last answered, from which URL, and the projects it has listed. A listing from another URL is ignored |
+| `syncs` | When a remote project's rows last matched its server |
 
 When a project's registry entry points at another backend, path or URL, or a local-db file is
 replaced by a different database, the next command clears the project's rows, including cursors,
-pending changes and key reservations, and reads the new store afresh. The high-water mark stays.
+the cached config, pending changes and key reservations, and reads the new store afresh. The high-water mark stays.
 An edit to the same store, or a store that is briefly unavailable, goes through the normal grace
 periods, and an index from before `sources` existed is kept.
 

@@ -33,6 +33,9 @@ These items are current limitations, not implemented behavior.
 - `cadet done` always moves to a state literally named `done` (`complete_tasks` in `crates/app/src/write.rs`), whatever the workflow's `terminal` states are, so it fails in a workflow without one.
 - Changing a project's `prefix` leaves every existing task on the old prefix, and `cadet set` and `cadet mv` then refuse each of them with a foreign-prefix error; nothing migrates the keys.
 
+- `dirs` patterns cannot select a source's project; use `--project`, `CADET_PROJECT` or `cadet project use`.
+- `cadet-desktop` does not show sources or remote projects.
+
 ## Backend parity
 
 - The backends round-trip a padded title, an empty tag and a blank `due` differently: Markdown trims every frontmatter scalar, drops an empty list item and reads a blank `due` as none, while `local-db` and `remote` keep all three. The CLI's own trimming hides this, and the conformance suite asserts neither way (`assert_round_trip` in `crates/core/src/conformance.rs`).
@@ -40,7 +43,7 @@ These items are current limitations, not implemented behavior.
 - On `remote` with a standalone server, `claim` and dependency-aware writes verify prerequisite state against a snapshot before issuing a conditional `put` on the target task. A narrow cross-task TOCTOU window remains if another client reopens a prerequisite between the snapshot check and the `put`, because the server's revision check guards only the target task.
 - With configured projects, each remote command makes several requests and a Markdown project is scanned for each, so large folders are slower remotely. With 1,000 notes on one machine, a debug build took about 0.75 s for a remote write and 0.3 s for a local one.
 - A create whose number was reserved before the project moved to another store is refused; run `cadet add` again.
-- `cadet ls` and `cadet show` say "remote server unreachable" for any `503`, including when the server answered that one project cannot be read completely. The reason follows in the same warning.
+- `cadet ls` and `cadet show` say "remote server unreachable", or that a source is unreachable, for any `503`, including when the server answered that one project cannot be read completely. The reason follows in the same warning.
 - `RemoteBackend` validates TLS certificates against `ureq`'s bundled WebPKI root certificates (`RootCerts::WebPki`) rather than the operating system's trust store, so private or custom OS-installed CA certificates are not trusted by default.
 
 ## Structural cleanup

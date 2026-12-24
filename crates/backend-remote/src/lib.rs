@@ -22,6 +22,8 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const GLOBAL_TIMEOUT: Duration = Duration::from_secs(30);
+// Longer than the 10 s a server may wait for one busy project before leaving it out.
+const LISTING_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
 const MAX_ERROR_SNIPPET_CHARS: usize = 200;
@@ -33,35 +35,43 @@ struct CachedConfig {
 }
 
 #[derive(Clone)]
-pub struct RemoteBackend {
+pub struct RemoteServer {
     agent: Agent,
     base_url: String,
-    project_id: String,
     token: String,
+}
+
+#[derive(Clone)]
+pub struct RemoteBackend {
+    server: RemoteServer,
+    project_id: String,
     config_cache: Arc<RwLock<Option<CachedConfig>>>,
     checks_operations: Arc<AtomicBool>,
     command: Option<TaskUid>,
 }
 
+impl fmt::Debug for RemoteServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteServer")
+            .field("base_url", &self.base_url)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
 impl fmt::Debug for RemoteBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteBackend")
-            .field("base_url", &self.base_url)
+            .field("base_url", &self.server.base_url)
             .field("project_id", &self.project_id)
             .field("token", &"[REDACTED]")
             .finish()
     }
 }
 
-impl RemoteBackend {
-    pub fn new(
-        base_url: impl AsRef<str>,
-        project_id: impl Into<String>,
-        token: impl Into<String>,
-    ) -> Result<Self, BackendError> {
+impl RemoteServer {
+    pub fn new(base_url: impl AsRef<str>, token: impl Into<String>) -> Result<Self, BackendError> {
         let base_url = normalize_base_url(base_url.as_ref()).map_err(BackendError::Io)?;
-        let project_id = project_id.into();
-        validate_project_id(&project_id).map_err(BackendError::Io)?;
         let token = token.into();
         if token.is_empty() || token.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(BackendError::Io("invalid remote token".into()));
@@ -87,217 +97,52 @@ impl RemoteBackend {
         Ok(Self {
             agent,
             base_url,
-            project_id,
             token,
+        })
+    }
+
+    pub fn project(&self, project_id: impl Into<String>) -> Result<RemoteBackend, BackendError> {
+        let project_id = project_id.into();
+        validate_project_id(&project_id).map_err(BackendError::Io)?;
+        Ok(RemoteBackend {
+            server: self.clone(),
+            project_id,
             config_cache: Arc::new(RwLock::new(None)),
             checks_operations: Arc::new(AtomicBool::new(false)),
             command: None,
         })
     }
 
-    // For one user command: the server undoes adjacent writes that share this id together.
-    pub fn for_command(self, id: TaskUid) -> Self {
-        Self {
-            command: Some(id),
-            ..self
-        }
-    }
-
-    pub fn project_exists(&self) -> Result<bool, BackendError> {
-        let url = self.config_endpoint();
+    pub fn project_ids(&self) -> Result<Vec<String>, BackendError> {
         let mut resp = self
             .agent
-            .get(&url)
+            .get(format!("{}/v1/projects", self.base_url))
             .header("Authorization", self.bearer_header())
+            .config()
+            .timeout_global(Some(LISTING_TIMEOUT))
+            .build()
             .call()
             .map_err(|err| self.map_transport_error(err))?;
-
-        let status = resp.status().as_u16();
-        match status {
-            200..=299 => {
-                let payload: ProjectConfigResponse = self.read_json(resp)?;
-                self.checks_operations
-                    .store(payload.checks_operations, Ordering::Relaxed);
-                let cfg = self.parse_config(&payload.config_toml)?;
-                self.store_cached_config(payload.version, payload.config_toml, cfg);
-                Ok(true)
-            }
-            404 => {
-                let bytes = read_error_body(&mut resp);
-                if let Ok(err) = serde_json::from_slice::<ErrorResponse>(&bytes)
-                    && err.code == ErrorCode::ProjectNotFound
-                {
-                    self.clear_cached_config();
-                    return Ok(false);
-                }
-                Err(self.classify_error_status(status, &bytes, false))
-            }
-            _ => {
-                let bytes = read_error_body(&mut resp);
-                Err(self.classify_error_status(status, &bytes, false))
-            }
-        }
-    }
-
-    pub fn create_project(&self, config_toml: &str) -> Result<(), BackendError> {
-        let url = format!("{}/v1/projects", self.base_url);
-        let body = CreateProjectRequest {
-            id: self.project_id.clone(),
-            config_toml: config_toml.to_string(),
-        };
-        let mut resp = self
-            .agent
-            .post(&url)
-            .header("Authorization", self.bearer_header())
-            .send_json(&body)
-            .map_err(|err| self.map_transport_error(err))?;
-
         let status = resp.status().as_u16();
         if !(200..=299).contains(&status) {
             let bytes = read_error_body(&mut resp);
-            return Err(self.classify_error_status(status, &bytes, true));
+            return Err(self.error_for_status(status, &bytes));
         }
-
-        let summary: ProjectSummaryDto = self.read_json(resp)?;
-        let cfg = self.parse_config(&summary.config_toml)?;
-        self.store_cached_config(summary.config_version, summary.config_toml, cfg);
-        Ok(())
-    }
-
-    pub fn load_project_toml(&self) -> Result<(String, i64), BackendError> {
-        let (toml, version, _) = self.fetch_project_config()?;
-        Ok((toml, version))
-    }
-
-    pub fn save_project_toml(
-        &self,
-        config_toml: &str,
-        expected_version: Option<i64>,
-    ) -> Result<i64, BackendError> {
-        let url = self.config_endpoint();
-        let body = UpdateProjectConfigRequest {
-            config_toml: config_toml.to_string(),
-            expected_version,
-        };
-        let mut resp = self
-            .agent
-            .put(&url)
-            .header("Authorization", self.bearer_header())
-            .send_json(&body)
-            .map_err(|err| self.map_transport_error(err))?;
-
-        let status = resp.status().as_u16();
-        if !(200..=299).contains(&status) {
-            let bytes = read_error_body(&mut resp);
-            return Err(self.classify_error_status(status, &bytes, true));
-        }
-
-        let payload: ProjectConfigResponse = self.read_json(resp)?;
-        self.checks_operations
-            .store(payload.checks_operations, Ordering::Relaxed);
-        let cfg = self.parse_config(&payload.config_toml)?;
-        self.store_cached_config(payload.version, payload.config_toml, cfg);
-        Ok(payload.version)
-    }
-
-    fn fetch_project_config(&self) -> Result<(String, i64, ProjectConfig), BackendError> {
-        let cached_version = self
-            .config_cache
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|c| c.version);
-        self.fetch_project_config_with(cached_version, true)
-    }
-
-    fn fetch_project_config_with(
-        &self,
-        if_none_match_version: Option<i64>,
-        allow_retry: bool,
-    ) -> Result<(String, i64, ProjectConfig), BackendError> {
-        let url = self.config_endpoint();
-        let mut req = self
-            .agent
-            .get(&url)
-            .header("Authorization", self.bearer_header());
-        if let Some(version) = if_none_match_version {
-            req = req.header("If-None-Match", format!("\"{version}\""));
-        }
-
-        let mut resp = req.call().map_err(|err| self.map_transport_error(err))?;
-        let status = resp.status().as_u16();
-        match status {
-            304 => {
-                if let Some(expected) = if_none_match_version {
-                    let cache = self.config_cache.read().unwrap_or_else(|e| e.into_inner());
-                    if let Some(cached) = cache.as_ref()
-                        && cached.version == expected
-                    {
-                        return Ok((cached.toml.clone(), cached.version, cached.config.clone()));
-                    }
-                }
-                if allow_retry {
-                    return self.fetch_project_config_with(None, false);
-                }
-                Err(BackendError::Io(
-                    "remote server returned 304 without a matching cached config".into(),
-                ))
-            }
-            200..=299 => {
-                let payload: ProjectConfigResponse = self.read_json(resp)?;
-                self.checks_operations
-                    .store(payload.checks_operations, Ordering::Relaxed);
-                let cfg = self.parse_config(&payload.config_toml)?;
-                self.store_cached_config(payload.version, payload.config_toml.clone(), cfg.clone());
-                Ok((payload.config_toml, payload.version, cfg))
-            }
-            _ => {
-                let bytes = read_error_body(&mut resp);
-                Err(self.classify_error_status(status, &bytes, true))
-            }
-        }
+        let listed: Vec<ProjectSummaryDto> = self.read_json(resp)?;
+        listed
+            .into_iter()
+            .map(|project| {
+                validate_project_id(&project.id)
+                    .map(|()| project.id)
+                    .map_err(|_| {
+                        BackendError::Io("the server listed a project with an invalid id".into())
+                    })
+            })
+            .collect()
     }
 
     fn bearer_header(&self) -> String {
         format!("Bearer {}", self.token)
-    }
-
-    fn project_url(&self) -> String {
-        format!("{}/v1/projects/{}", self.base_url, self.project_id)
-    }
-
-    fn config_endpoint(&self) -> String {
-        format!("{}/config", self.project_url())
-    }
-
-    fn task_url(&self, uid: &TaskUid) -> String {
-        format!("{}/tasks/{}", self.project_url(), uid.as_str())
-    }
-
-    fn store_cached_config(&self, version: i64, toml: String, config: ProjectConfig) {
-        let mut cache = self.config_cache.write().unwrap_or_else(|e| e.into_inner());
-        if cache
-            .as_ref()
-            .is_some_and(|existing| version < existing.version)
-        {
-            return;
-        }
-        *cache = Some(CachedConfig {
-            version,
-            toml,
-            config,
-        });
-    }
-
-    fn clear_cached_config(&self) {
-        *self.config_cache.write().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    fn parse_config(&self, toml: &str) -> Result<ProjectConfig, BackendError> {
-        ProjectConfig::parse(toml).map_err(|err| BackendError::MalformedProjectConfig {
-            path: self.config_endpoint(),
-            reason: self.redact(&err.to_string()),
-        })
     }
 
     fn read_json<T: serde::de::DeserializeOwned>(
@@ -340,28 +185,41 @@ impl RemoteBackend {
         }
     }
 
-    fn classify_error_status(&self, status: u16, body: &[u8], is_config: bool) -> BackendError {
+    fn format_fallback_message(&self, status: u16, body: &[u8]) -> String {
+        let text = String::from_utf8_lossy(body);
+        let redacted = self.one_line(&text);
+        if redacted.is_empty() {
+            return format!("HTTP {status}");
+        }
+        let truncated: String = redacted.chars().take(MAX_ERROR_SNIPPET_CHARS).collect();
+        format!("HTTP {status}: {truncated}")
+    }
+
+    fn one_line(&self, msg: &str) -> String {
+        self.redact(&msg.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+
+    fn redact(&self, msg: &str) -> String {
+        if self.token.is_empty() {
+            msg.to_string()
+        } else {
+            msg.replace(&self.token, "[REDACTED]")
+        }
+    }
+
+    fn error_for_status(&self, status: u16, body: &[u8]) -> BackendError {
         let parsed = serde_json::from_slice::<ErrorResponse>(body).ok();
         let message = match &parsed {
-            Some(err) => self.redact(&err.message),
+            Some(err) => self.one_line(&err.message),
             None => self.format_fallback_message(status, body),
         };
         let code = parsed.map(|err| err.code);
-
-        if status == 404 && code == Some(ErrorCode::ProjectNotFound) {
-            self.clear_cached_config();
-        }
-
         match status {
             304 => BackendError::Io("unexpected HTTP 304 Not Modified from remote server".into()),
             300..=399 => BackendError::Io(format!(
                 "unexpected redirect from remote server (HTTP {status})"
             )),
-            400 if is_config => BackendError::MalformedProjectConfig {
-                path: self.config_endpoint(),
-                reason: message,
-            },
-            401 | 403 => BackendError::Io("authentication failed — check your remote token".into()),
+            401 | 403 => BackendError::TokenRejected,
             404 => BackendError::NotFound,
             409 if code == Some(ErrorCode::RevisionMismatch) => BackendError::RevisionMismatch,
             409 if code == Some(ErrorCode::KeySpaceExhausted) => BackendError::KeySpaceExhausted,
@@ -374,24 +232,243 @@ impl RemoteBackend {
             _ => BackendError::Io(message),
         }
     }
+}
 
-    fn format_fallback_message(&self, status: u16, body: &[u8]) -> String {
-        let text = String::from_utf8_lossy(body);
-        let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let redacted = self.redact(&compact);
-        if redacted.is_empty() {
-            return format!("HTTP {status}");
-        }
-        let truncated: String = redacted.chars().take(MAX_ERROR_SNIPPET_CHARS).collect();
-        format!("HTTP {status}: {truncated}")
+impl RemoteBackend {
+    pub fn new(
+        base_url: impl AsRef<str>,
+        project_id: impl Into<String>,
+        token: impl Into<String>,
+    ) -> Result<Self, BackendError> {
+        RemoteServer::new(base_url, token)?.project(project_id)
     }
 
-    fn redact(&self, msg: &str) -> String {
-        if self.token.is_empty() {
-            msg.to_string()
-        } else {
-            msg.replace(&self.token, "[REDACTED]")
+    // For one user command: the server undoes adjacent writes that share this id together.
+    pub fn for_command(self, id: TaskUid) -> Self {
+        Self {
+            command: Some(id),
+            ..self
         }
+    }
+
+    pub fn project_exists(&self) -> Result<bool, BackendError> {
+        let url = self.config_endpoint();
+        let mut resp = self
+            .server
+            .agent
+            .get(&url)
+            .header("Authorization", self.server.bearer_header())
+            .call()
+            .map_err(|err| self.server.map_transport_error(err))?;
+
+        let status = resp.status().as_u16();
+        match status {
+            200..=299 => {
+                let payload: ProjectConfigResponse = self.server.read_json(resp)?;
+                self.checks_operations
+                    .store(payload.checks_operations, Ordering::Relaxed);
+                let cfg = self.parse_config(&payload.config_toml)?;
+                self.store_cached_config(payload.version, payload.config_toml, cfg);
+                Ok(true)
+            }
+            404 => {
+                let bytes = read_error_body(&mut resp);
+                if let Ok(err) = serde_json::from_slice::<ErrorResponse>(&bytes)
+                    && err.code == ErrorCode::ProjectNotFound
+                {
+                    self.clear_cached_config();
+                    return Ok(false);
+                }
+                Err(self.classify_error_status(status, &bytes, false))
+            }
+            _ => {
+                let bytes = read_error_body(&mut resp);
+                Err(self.classify_error_status(status, &bytes, false))
+            }
+        }
+    }
+
+    pub fn create_project(&self, config_toml: &str) -> Result<(), BackendError> {
+        let url = format!("{}/v1/projects", self.server.base_url);
+        let body = CreateProjectRequest {
+            id: self.project_id.clone(),
+            config_toml: config_toml.to_string(),
+        };
+        let mut resp = self
+            .server
+            .agent
+            .post(&url)
+            .header("Authorization", self.server.bearer_header())
+            .send_json(&body)
+            .map_err(|err| self.server.map_transport_error(err))?;
+
+        let status = resp.status().as_u16();
+        if !(200..=299).contains(&status) {
+            let bytes = read_error_body(&mut resp);
+            return Err(self.classify_error_status(status, &bytes, true));
+        }
+
+        let summary: ProjectSummaryDto = self.server.read_json(resp)?;
+        let cfg = self.parse_config(&summary.config_toml)?;
+        self.store_cached_config(summary.config_version, summary.config_toml, cfg);
+        Ok(())
+    }
+
+    pub fn load_project_toml(&self) -> Result<(String, i64), BackendError> {
+        let (toml, version, _) = self.fetch_project_config()?;
+        Ok((toml, version))
+    }
+
+    pub fn save_project_toml(
+        &self,
+        config_toml: &str,
+        expected_version: Option<i64>,
+    ) -> Result<i64, BackendError> {
+        let url = self.config_endpoint();
+        let body = UpdateProjectConfigRequest {
+            config_toml: config_toml.to_string(),
+            expected_version,
+        };
+        let mut resp = self
+            .server
+            .agent
+            .put(&url)
+            .header("Authorization", self.server.bearer_header())
+            .send_json(&body)
+            .map_err(|err| self.server.map_transport_error(err))?;
+
+        let status = resp.status().as_u16();
+        if !(200..=299).contains(&status) {
+            let bytes = read_error_body(&mut resp);
+            return Err(self.classify_error_status(status, &bytes, true));
+        }
+
+        let payload: ProjectConfigResponse = self.server.read_json(resp)?;
+        self.checks_operations
+            .store(payload.checks_operations, Ordering::Relaxed);
+        let cfg = self.parse_config(&payload.config_toml)?;
+        self.store_cached_config(payload.version, payload.config_toml, cfg);
+        Ok(payload.version)
+    }
+
+    fn fetch_project_config(&self) -> Result<(String, i64, ProjectConfig), BackendError> {
+        let cached_version = self
+            .config_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|c| c.version);
+        self.fetch_project_config_with(cached_version, true)
+    }
+
+    fn fetch_project_config_with(
+        &self,
+        if_none_match_version: Option<i64>,
+        allow_retry: bool,
+    ) -> Result<(String, i64, ProjectConfig), BackendError> {
+        let url = self.config_endpoint();
+        let mut req = self
+            .server
+            .agent
+            .get(&url)
+            .header("Authorization", self.server.bearer_header());
+        if let Some(version) = if_none_match_version {
+            req = req.header("If-None-Match", format!("\"{version}\""));
+        }
+
+        let mut resp = req
+            .call()
+            .map_err(|err| self.server.map_transport_error(err))?;
+        let status = resp.status().as_u16();
+        match status {
+            304 => {
+                if let Some(expected) = if_none_match_version {
+                    let cache = self.config_cache.read().unwrap_or_else(|e| e.into_inner());
+                    if let Some(cached) = cache.as_ref()
+                        && cached.version == expected
+                    {
+                        return Ok((cached.toml.clone(), cached.version, cached.config.clone()));
+                    }
+                }
+                if allow_retry {
+                    return self.fetch_project_config_with(None, false);
+                }
+                Err(BackendError::Io(
+                    "remote server returned 304 without a matching cached config".into(),
+                ))
+            }
+            200..=299 => {
+                let payload: ProjectConfigResponse = self.server.read_json(resp)?;
+                self.checks_operations
+                    .store(payload.checks_operations, Ordering::Relaxed);
+                let cfg = self.parse_config(&payload.config_toml)?;
+                self.store_cached_config(payload.version, payload.config_toml.clone(), cfg.clone());
+                Ok((payload.config_toml, payload.version, cfg))
+            }
+            _ => {
+                let bytes = read_error_body(&mut resp);
+                Err(self.classify_error_status(status, &bytes, true))
+            }
+        }
+    }
+
+    fn project_url(&self) -> String {
+        format!("{}/v1/projects/{}", self.server.base_url, self.project_id)
+    }
+
+    fn config_endpoint(&self) -> String {
+        format!("{}/config", self.project_url())
+    }
+
+    fn task_url(&self, uid: &TaskUid) -> String {
+        format!("{}/tasks/{}", self.project_url(), uid.as_str())
+    }
+
+    fn store_cached_config(&self, version: i64, toml: String, config: ProjectConfig) {
+        let mut cache = self.config_cache.write().unwrap_or_else(|e| e.into_inner());
+        if cache
+            .as_ref()
+            .is_some_and(|existing| version < existing.version)
+        {
+            return;
+        }
+        *cache = Some(CachedConfig {
+            version,
+            toml,
+            config,
+        });
+    }
+
+    fn clear_cached_config(&self) {
+        *self.config_cache.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn parse_config(&self, toml: &str) -> Result<ProjectConfig, BackendError> {
+        ProjectConfig::parse(toml).map_err(|err| BackendError::MalformedProjectConfig {
+            path: self.config_endpoint(),
+            reason: self.server.redact(&err.to_string()),
+        })
+    }
+
+    fn classify_error_status(&self, status: u16, body: &[u8], is_config: bool) -> BackendError {
+        let parsed = serde_json::from_slice::<ErrorResponse>(body).ok();
+        if status == 404
+            && parsed
+                .as_ref()
+                .is_some_and(|err| err.code == ErrorCode::ProjectNotFound)
+        {
+            self.clear_cached_config();
+        }
+        if status == 400 && is_config {
+            return BackendError::MalformedProjectConfig {
+                path: self.config_endpoint(),
+                reason: parsed.map_or_else(
+                    || self.server.format_fallback_message(status, body),
+                    |err| self.server.one_line(&err.message),
+                ),
+            };
+        }
+        self.server.error_for_status(status, body)
     }
 }
 
@@ -409,11 +486,12 @@ impl Backend for RemoteBackend {
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
         let url = self.task_url(&uid);
         let mut resp = self
+            .server
             .agent
             .get(&url)
-            .header("Authorization", self.bearer_header())
+            .header("Authorization", self.server.bearer_header())
             .call()
-            .map_err(|err| self.map_transport_error(err))?;
+            .map_err(|err| self.server.map_transport_error(err))?;
 
         let status = resp.status().as_u16();
         if status == 404 {
@@ -430,11 +508,11 @@ impl Backend for RemoteBackend {
             return Err(self.classify_error_status(status, &bytes, false));
         }
 
-        let payload: GetTaskResponse = self.read_json(resp)?;
+        let payload: GetTaskResponse = self.server.read_json(resp)?;
         let path = payload.task.uid.clone();
         let task = Task::try_from(payload.task).map_err(|reason| BackendError::Malformed {
             path,
-            reason: self.redact(&reason),
+            reason: self.server.redact(&reason),
         })?;
         Ok(Some(task))
     }
@@ -446,11 +524,12 @@ impl Backend for RemoteBackend {
     fn unowned_task_uids(&self) -> Result<Vec<TaskUid>, BackendError> {
         let url = format!("{}/unowned", self.project_url());
         let mut resp = self
+            .server
             .agent
             .get(&url)
-            .header("Authorization", self.bearer_header())
+            .header("Authorization", self.server.bearer_header())
             .call()
-            .map_err(|err| self.map_transport_error(err))?;
+            .map_err(|err| self.server.map_transport_error(err))?;
 
         let status = resp.status().as_u16();
         if !(200..=299).contains(&status) {
@@ -458,7 +537,7 @@ impl Backend for RemoteBackend {
             return Err(self.classify_error_status(status, &bytes, false));
         }
 
-        let payload: UnownedResponse = self.read_json(resp)?;
+        let payload: UnownedResponse = self.server.read_json(resp)?;
         payload
             .uids
             .into_iter()
@@ -485,15 +564,16 @@ impl Backend for RemoteBackend {
             normalize_due_spelling: options.normalize_due_spelling,
         };
         let mut req = self
+            .server
             .agent
             .put(&url)
-            .header("Authorization", self.bearer_header());
+            .header("Authorization", self.server.bearer_header());
         if let Some(id) = &self.command {
             req = req.header(COMMAND_HEADER, id.as_str());
         }
         let mut resp = req
             .send_json(&body)
-            .map_err(|err| self.map_transport_error(err))?;
+            .map_err(|err| self.server.map_transport_error(err))?;
 
         let status = resp.status().as_u16();
         if !(200..=299).contains(&status) {
@@ -501,16 +581,17 @@ impl Backend for RemoteBackend {
             return Err(self.classify_error_status(status, &bytes, false));
         }
 
-        let payload: PutTaskResponse = self.read_json(resp)?;
+        let payload: PutTaskResponse = self.server.read_json(resp)?;
         Ok(Revision::from_raw(payload.revision))
     }
 
     fn delete(&self, uid: TaskUid, expected: Option<Revision>) -> Result<(), BackendError> {
         let url = self.task_url(&uid);
         let mut req = self
+            .server
             .agent
             .delete(&url)
-            .header("Authorization", self.bearer_header());
+            .header("Authorization", self.server.bearer_header());
         if let Some(id) = &self.command {
             req = req.header(COMMAND_HEADER, id.as_str());
         }
@@ -518,7 +599,9 @@ impl Backend for RemoteBackend {
             req = req.query("expected_revision", rev.as_str());
         }
 
-        let mut resp = req.call().map_err(|err| self.map_transport_error(err))?;
+        let mut resp = req
+            .call()
+            .map_err(|err| self.server.map_transport_error(err))?;
         let status = resp.status().as_u16();
         if !(200..=299).contains(&status) {
             let bytes = read_error_body(&mut resp);
@@ -542,9 +625,10 @@ impl Backend for RemoteBackend {
     fn scan(&self, since: Option<Cursor>) -> Result<ChangeSet, BackendError> {
         let url = format!("{}/scan", self.project_url());
         let mut req = self
+            .server
             .agent
             .get(&url)
-            .header("Authorization", self.bearer_header());
+            .header("Authorization", self.server.bearer_header());
         if let Some(cursor) = since
             && let Ok(s) = std::str::from_utf8(&cursor.0)
             && !s.is_empty()
@@ -553,14 +637,16 @@ impl Backend for RemoteBackend {
             req = req.query("since", s);
         }
 
-        let mut resp = req.call().map_err(|err| self.map_transport_error(err))?;
+        let mut resp = req
+            .call()
+            .map_err(|err| self.server.map_transport_error(err))?;
         let status = resp.status().as_u16();
         if !(200..=299).contains(&status) {
             let bytes = read_error_body(&mut resp);
             return Err(self.classify_error_status(status, &bytes, false));
         }
 
-        let payload: ScanResponse = self.read_json(resp)?;
+        let payload: ScanResponse = self.server.read_json(resp)?;
         match payload {
             ScanResponse::Snapshot {
                 complete,
@@ -573,7 +659,7 @@ impl Backend for RemoteBackend {
                     let path = dto.uid.clone();
                     let task = Task::try_from(dto).map_err(|reason| BackendError::Malformed {
                         path,
-                        reason: self.redact(&reason),
+                        reason: self.server.redact(&reason),
                     })?;
                     let uid_str = task.uid.as_str().to_string();
                     observed.push(Observed {
@@ -601,7 +687,7 @@ impl Backend for RemoteBackend {
                     let path = dto.uid.clone();
                     let task = Task::try_from(dto).map_err(|reason| BackendError::Malformed {
                         path,
-                        reason: self.redact(&reason),
+                        reason: self.server.redact(&reason),
                     })?;
                     parsed_upserts.push(task);
                 }
@@ -630,11 +716,12 @@ impl Backend for RemoteBackend {
         let url = format!("{}/next-key", self.project_url());
         let body = NextKeyRequest { prefix };
         let mut resp = self
+            .server
             .agent
             .post(&url)
-            .header("Authorization", self.bearer_header())
+            .header("Authorization", self.server.bearer_header())
             .send_json(&body)
-            .map_err(|err| self.map_transport_error(err))?;
+            .map_err(|err| self.server.map_transport_error(err))?;
 
         let status = resp.status().as_u16();
         if !(200..=299).contains(&status) {
@@ -642,7 +729,7 @@ impl Backend for RemoteBackend {
             return Err(self.classify_error_status(status, &bytes, false));
         }
 
-        let payload: NextKeyResponse = self.read_json(resp)?;
+        let payload: NextKeyResponse = self.server.read_json(resp)?;
         Ok(Some(payload.number))
     }
 
@@ -688,26 +775,26 @@ mod tests {
 
     #[test]
     fn transport_errors_classify_tls_separately_from_unavailable() {
-        let backend = RemoteBackend::new("http://127.0.0.1:8080", "work", "secret-tok").unwrap();
+        let server = RemoteServer::new("http://127.0.0.1:8080", "secret-tok").unwrap();
 
         let rustls_err = rustls::Error::InappropriateMessage {
             expect_types: Vec::new(),
             got_type: rustls::ContentType::Alert,
         };
         assert!(matches!(
-            backend.map_transport_error(ureq::Error::Rustls(rustls_err.clone())),
+            server.map_transport_error(ureq::Error::Rustls(rustls_err.clone())),
             BackendError::Io(msg) if msg.contains("TLS error")
         ));
 
         let wrapped_io = std::io::Error::new(std::io::ErrorKind::InvalidData, rustls_err);
         assert!(matches!(
-            backend.map_transport_error(ureq::Error::Io(wrapped_io)),
+            server.map_transport_error(ureq::Error::Io(wrapped_io)),
             BackendError::Io(msg) if msg.contains("TLS error")
         ));
 
         let plain_io = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
         assert!(matches!(
-            backend.map_transport_error(ureq::Error::Io(plain_io)),
+            server.map_transport_error(ureq::Error::Io(plain_io)),
             BackendError::Unavailable(_)
         ));
     }
@@ -720,6 +807,8 @@ mod tests {
         assert!(dbg.contains("work"));
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("super-secret"));
+        let dbg = format!("{:?}", backend.server);
+        assert!(dbg.contains("[REDACTED]") && !dbg.contains("super-secret"));
     }
 
     #[test]
