@@ -54,6 +54,7 @@ fn seed_md_and_db() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
         url: None,
         remote_project: None,
         token_env: None,
+        source: None,
         dirs: vec![],
     });
     reg.upsert_project(Project {
@@ -64,6 +65,7 @@ fn seed_md_and_db() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
         url: None,
         remote_project: None,
         token_env: None,
+        source: None,
         dirs: vec![],
     });
     reg.set_default("md").unwrap();
@@ -492,6 +494,7 @@ fn external_markdown_edit_triggers_watcher_refresh_and_preserves_selection(
         url: None,
         remote_project: None,
         token_env: None,
+        source: None,
         dirs: vec![],
     });
     reg.set_default("md").unwrap();

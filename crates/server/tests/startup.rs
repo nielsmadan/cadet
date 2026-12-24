@@ -259,3 +259,28 @@ fn only_an_implicit_choice_looks_for_the_legacy_database() {
             .contains("could not check for cadet.db")
     );
 }
+
+#[test]
+fn projects_of_a_source_are_not_served_onward() {
+    let machine = Machine::with_project();
+    let config = machine.path("home/config.toml");
+    let local = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "default = \"studio/fleet\"\n{local}\n[sources.studio]\ntype = \"cadet\"\nurl = \"http://127.0.0.1:1\"\nprojects = [\"fleet\"]\n\n[sources.later]\ntype = \"todoist\"\n"
+        ),
+    )
+    .unwrap();
+    let log = machine.started(&[], &[]);
+    assert!(log.contains("projects=\"notes\""), "{log}");
+
+    let server = machine.path("server.toml");
+    std::fs::write(
+        &server,
+        "cadet_config = \"home/config.toml\"\nprojects = [\"studio/fleet\"]\n",
+    )
+    .unwrap();
+    let refused = machine.rejected(&["--config", server.to_str().unwrap()]);
+    assert!(refused.contains("studio/fleet"), "{refused}");
+}

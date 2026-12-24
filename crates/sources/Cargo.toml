@@ -1,0 +1,20 @@
+[package]
+name = "cadet-sources"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+cadet-app = { path = "../app" }
+cadet-backend-remote = { path = "../backend-remote" }
+cadet-core = { path = "../core" }
+cadet-registry = { path = "../registry" }
+cadet-store-sqlite = { path = "../store-sqlite" }
+thiserror.workspace = true
+toml_edit.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+cadet-server = { path = "../server" }
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true

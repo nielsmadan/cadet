@@ -1606,6 +1606,7 @@ mod tests {
                 url: None,
                 remote_project: None,
                 token_env: None,
+                source: None,
                 dirs: Vec::new(),
             },
             config: Some(cfg),

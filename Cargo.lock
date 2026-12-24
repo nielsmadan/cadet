@@ -976,12 +976,14 @@ dependencies = [
  "cadet-registry",
  "cadet-remote-protocol",
  "cadet-server",
+ "cadet-sources",
  "cadet-store-sqlite",
  "clap",
  "jiff 0.2.35",
  "miette",
  "predicates",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -1073,6 +1075,24 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid",
+]
+
+[[package]]
+name = "cadet-sources"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "cadet-app",
+ "cadet-backend-remote",
+ "cadet-core",
+ "cadet-registry",
+ "cadet-server",
+ "cadet-store-sqlite",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.19",
+ "tokio",
+ "toml_edit 0.25.13+spec-1.1.0",
 ]
 
 [[package]]

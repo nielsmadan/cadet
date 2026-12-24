@@ -18,6 +18,48 @@ pub fn ask(label: &str, default: Option<&str>) -> std::io::Result<String> {
     ask_with(&mut r, &mut w, label, default)
 }
 
+pub fn ask_hidden(label: &str) -> std::io::Result<String> {
+    let _echo = EchoOff::new()?;
+    let typed = ask(label, None);
+    eprintln!();
+    typed
+}
+
+#[cfg(unix)]
+struct EchoOff(rustix::termios::Termios);
+
+#[cfg(unix)]
+impl EchoOff {
+    fn new() -> std::io::Result<Self> {
+        use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+        let shown = tcgetattr(std::io::stdin())?;
+        let mut hidden = shown.clone();
+        hidden.local_modes.remove(LocalModes::ECHO);
+        tcsetattr(std::io::stdin(), OptionalActions::Flush, &hidden)?;
+        Ok(Self(shown))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        use rustix::termios::{OptionalActions, tcsetattr};
+        let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &self.0);
+    }
+}
+
+#[cfg(not(unix))]
+struct EchoOff;
+
+#[cfg(not(unix))]
+impl EchoOff {
+    fn new() -> std::io::Result<Self> {
+        Err(std::io::Error::other(
+            "cannot hide typing here — pass --token-stdin",
+        ))
+    }
+}
+
 // Prompts go to stderr: stdout is the command's output, and a prompt in a
 // pipe would corrupt it.
 pub fn ask_with<R: BufRead, W: Write>(

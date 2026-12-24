@@ -7,6 +7,7 @@ declares.
 
 - [Cadet home](#cadet-home)
 - [Registry: `config.toml`](#registry-configtoml)
+- [Sources](#sources)
 - [Remote credentials: `credentials.toml`](#remote-credentials-credentialstoml)
 - [Desktop preferences and shortcuts](#desktop-preferences-and-shortcuts)
 - [Project selection](#project-selection)
@@ -16,7 +17,7 @@ declares.
 
 ## Cadet home
 
-Resolved by `Registry::home` (`crates/registry/src/config.rs:238`), first match wins:
+Resolved by `Registry::home` (`crates/registry/src/config.rs:292`), first match wins:
 
 1. `$CADET_HOME`
 2. `$XDG_CONFIG_HOME/cadet`
@@ -67,6 +68,10 @@ url = "https://cadet.example.com"
 remote_project = "team"
 token_env = "CADET_TEAM_TOKEN"
 dirs = ["/home/me/code/team-app"]
+
+[sources.studio]
+type = "cadet"
+url = "https://studio.example.com"
 ```
 
 | Key | Meaning |
@@ -81,6 +86,7 @@ dirs = ["/home/me/code/team-app"]
 | `[projects.<id>] remote_project` | Optional project id on the remote server when it differs from the local `<id>` |
 | `[projects.<id>] token_env` | Optional environment variable name holding the bearer token for this remote project |
 | `[projects.<id>] dirs` | Directory patterns that select this project |
+| `[sources.<name>]` | Another machine whose projects are used as `<name>/<project>` ([Sources](#sources)) |
 
 Cadet edits this file with `toml_edit`: keys and comments it does not know survive a save, and
 the save goes through a temp file and a rename. A registry that does not parse, or an invalid
@@ -92,9 +98,54 @@ absolute. `cadet project rm` forgets a project, purges its local index entries, 
 its `[projects.<id>]` entry from `credentials.toml` if present; it never deletes task files or
 remote server data.
 
+## Sources
+
+A source is another machine's `cadet-server`. Add it once:
+
+```bash
+cadet source add studio --url https://studio.example.com     # asks for the token, not shown
+cadet source add studio --url https://studio.example.com --token-stdin < token-file
+cadet source add studio --url https://studio.example.com --token-env STUDIO_TOKEN
+```
+
+`source add` asks the server for its projects first, and saves nothing if that fails. Each
+project is then named `<source>/<project>` in `--project`, `CADET_PROJECT`, `cadet project use`
+and JSON output, without an entry of its own in `config.toml`.
+
+| Key | Meaning |
+|---|---|
+| `[sources.<name>] type` | `cadet`. A source of another type is reported and left out |
+| `[sources.<name>] url` | Base URL of the server |
+| `[sources.<name>] projects` | Optional list of the only project ids to show (`source add --only <id>`) |
+| `[sources.<name>] token_env` | Optional environment variable name holding the token |
+
+A name has up to 64 ASCII letters, digits, `-`, `_` or `.`. A mistake in one source never stops
+commands on local projects or other sources.
+
+| Command | Effect |
+|---|---|
+| `cadet source ls` | Asks every source for its projects; shows errors, when it last answered, and when each project's tasks were last read |
+| `cadet source token <name>` | Replaces the stored token after checking it |
+| `cadet source add <name> --force …` | Replaces the source's settings |
+| `cadet source rm <name>` | Forgets the source, its token, its project list and its cached tasks. Changes nothing on the server |
+
+Cadet asks a source for its projects only in `source add`, `source ls`, `project ls`,
+`ls --all-projects`, and when a command names a project the source has not listed before. Commands
+on local projects never contact a source. `ls --all-projects` asks all sources at the same time,
+shows cached tasks for one that is unreachable, names each one it leaves out, and still succeeds.
+A source that accepts the connection but does not answer counts as unreachable after 15 seconds.
+With `--unowned` or `--eligible` an unreachable source is left out.
+
+A project that a source stops listing keeps its cached tasks and is marked in `project ls`,
+because the server also omits a project it cannot read at that moment.
+`cadet project rm <source>/<project>` forgets such a project.
+
+A registered project whose id contains `/` keeps working, and hides a source's project of the same
+id; `source ls` says so. Cadet refuses to create a new overlap.
+
 ## Remote credentials: `credentials.toml`
 
-Remote projects register with:
+A single remote project registers with:
 
 ```bash
 cadet project add work --backend remote --url https://cadet.example.com --token "$TOKEN"
@@ -116,6 +167,10 @@ token = "..."
 
 [servers."https://cadet.example.com"]
 token = "..."
+
+[sources.studio]
+url = "https://studio.example.com"
+token = "..."
 ```
 
 Token resolution order for a remote project:
@@ -125,6 +180,17 @@ Token resolution order for a remote project:
 2. `CADET_REMOTE_TOKEN` (if set and non-empty)
 3. `credentials.toml` `[projects.<id>]`
 4. `credentials.toml` `[servers."<normalized_url>"]`
+
+For a source:
+
+1. `token_env` of the source (fails loudly when unset or empty)
+2. `credentials.toml` `[sources.<name>]`, only while its `url` matches the source's. After the
+   address in `config.toml` changes, or when `url` is missing here, the token is refused until
+   you run `cadet source token <name>`
+3. `credentials.toml` `[servers."<normalized_url>"]`
+
+`CADET_REMOTE_TOKEN` is not used for sources: it names no server, so it would be sent to all of
+them.
 
 Cadet warns on stderr if an existing `credentials.toml` exposes group or other permissions
 (`mode & 0o077 != 0`) or if a token is sent over non-loopback `http://`.
@@ -230,7 +296,7 @@ does not declare one; `cadet mv <key> <state>` works with any workflow
 ([limitations.md](limitations.md#configuration-and-commands)).
 
 A new project starts from the registry `[workflow]` if one is set, otherwise from the built-in
-template (`TEMPLATE` in `crates/cli/src/main.rs:246`: `todo`, `doing`, `blocked`, `done`).
+template (`TEMPLATE` in `crates/cli/src/main.rs:254`: `todo`, `doing`, `blocked`, `done`).
 `cadet project add --force` on an existing config rewrites only `id`, `name` and `prefix` and
 keeps everything else in the file (`render_project_toml`, `crates/cli/src/project.rs:252`).
 A Markdown folder already holding more than 50 `.md` files needs `--yes` or a confirmation at

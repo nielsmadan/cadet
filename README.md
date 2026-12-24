@@ -7,7 +7,8 @@ its tasks in a backend chosen when the project is created:
   hand-editable and can sit inside an Obsidian vault or a synced folder.
 - **local-db**: a single SQLite file that only Cadet writes.
 - **remote**: projects served by `cadet-server` on another machine, with a local read cache
-  in `index.db` for offline `ls` and `show`.
+  in `index.db` for offline `ls` and `show`. Add the machine once as a source to work on all of
+  its projects.
 
 The backend holds the real data, so it stays recoverable and portable. A local SQLite index
 keeps commands fast and can be deleted at any time: the next command rebuilds it from the
@@ -158,8 +159,22 @@ remote commands edit the same tasks:
 
 ```bash
 CADET_SERVER_TOKEN=dev-secret cadet-server
-cadet project add work --backend remote --url http://127.0.0.1:8080 --token dev-secret   # on the other machine
 ```
+
+On the other machine, add it as a source. Cadet asks for the token without showing it, and every
+project the server serves is then available as `<source>/<project>`:
+
+```bash
+cadet source add studio --url http://127.0.0.1:8080
+cadet project ls                       # local projects, then studio/work, studio/notes, …
+cadet --project studio/work add "Written from here"
+cadet ls --all-projects
+```
+
+`cadet source ls` shows whether each source answers. `cadet source rm studio` forgets it here and
+changes nothing on the server. To attach a single project under an id of your own, use
+`cadet project add <id> --backend remote --url <url>`. See
+[docs/configuration.md](docs/configuration.md#sources).
 
 It listens on loopback unless you pass `--bind`. With `--db <file>` it serves a standalone
 database instead, which is what `Dockerfile`, `railway.toml` and `render.yaml` deploy.
@@ -177,7 +192,7 @@ limitations, and the decision records.
 ## Development
 
 The workspace holds a pure domain crate, application orchestration, three backends, the HTTP
-protocol and server, the read index, the registry, the CLI, and the desktop app:
+protocol and server, the read index, the registry, sources, the CLI, and the desktop app:
 
 - `crates/core`: tasks, workflows, validation, identity, the `Backend` trait, and the index view identity resolution reads.
 - `crates/remote-protocol`: HTTP wire DTOs shared by `cadet-server` and `cadet-backend-remote`.
@@ -187,6 +202,7 @@ protocol and server, the read index, the registry, the CLI, and the desktop app:
 - `crates/backend-remote`: synchronous HTTP client (`ureq` + `rustls`/`ring`) for `cadet-server`.
 - `crates/store-sqlite`: the disposable local read index.
 - `crates/registry`: `config.toml`, the project lock, and opening local projects for the CLI, server, and desktop app.
+- `crates/sources`: other machines' projects: discovery, stored tokens, and opening any project.
 - `crates/cli`: the `cadet` command.
 - `crates/server`: the `cadet-server` HTTP server, serving configured projects or a standalone SQLite database.
 - `crates/desktop`: the `cadet-desktop` GPUI application.

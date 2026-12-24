@@ -1,0 +1,62 @@
+use cadet_app::AppError;
+use cadet_core::BackendError;
+use cadet_registry::Project;
+use cadet_store_sqlite::IndexError;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SourceError {
+    #[error("{0}")]
+    Config(String),
+    #[error("{0}")]
+    TokenRejected(String),
+    #[error("{0}")]
+    Unreachable(String),
+    #[error("{0}")]
+    NotServed(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error(transparent)]
+    Source(#[from] SourceError),
+    #[error(transparent)]
+    App(#[from] AppError),
+}
+
+impl From<IndexError> for SourceError {
+    fn from(err: IndexError) -> Self {
+        Self::Failed(format!("could not use the local index: {err}"))
+    }
+}
+
+impl SourceError {
+    pub fn from_backend(source: &str, err: &BackendError) -> Self {
+        match err {
+            BackendError::Unavailable(reason) => {
+                Self::Unreachable(format!("source `{source}` is unreachable: {reason}"))
+            }
+            BackendError::TokenRejected => Self::TokenRejected(format!(
+                "source `{source}` rejected its token — run `cadet source token {source}`"
+            )),
+            BackendError::NotFound => Self::Failed(format!(
+                "source `{source}`: no Cadet server answers at its `url`"
+            )),
+            other => Self::Failed(format!("source `{source}`: {other}")),
+        }
+    }
+
+    // For a request about the project itself, where "not found" means the project.
+    pub fn from_project(project: &Project, err: &BackendError) -> Option<Self> {
+        let source = project.source.as_deref()?;
+        Some(match err {
+            BackendError::NotFound => Self::NotServed(format!(
+                "source `{source}` does not serve `{}` — cached tasks are kept until `cadet project rm {}`",
+                project.remote_id(),
+                project.id
+            )),
+            err => Self::from_backend(source, err),
+        })
+    }
+}

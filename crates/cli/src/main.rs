@@ -1,9 +1,9 @@
 mod add;
-mod credentials;
 mod dirmatch;
 mod json;
 mod project;
 mod prompt;
+mod source;
 
 use cadet_app::{
     App, AppError, ReconcileReport, RejectReason, TaskChanges, check_title, parse_priority,
@@ -15,6 +15,7 @@ use cadet_core::{
     Task, TaskFilter, TaskKey, TaskUid,
 };
 use cadet_registry::{BackendKind, MissingStore, Project, Registry};
+use cadet_sources::{KnownSource, SourceError};
 use cadet_store_sqlite::TaskSummary;
 use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
@@ -82,6 +83,13 @@ enum Cmd {
         project: Option<String>,
         #[command(subcommand)]
         cmd: Option<project::ProjectCmd>,
+    },
+    /// Manage other machines whose projects appear here as `<source>/<project>`
+    Source {
+        #[arg(long, hide = true)]
+        project: Option<String>,
+        #[command(subcommand)]
+        cmd: Option<source::SourceCmd>,
     },
     /// Add a task
     Add {
@@ -281,17 +289,71 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-pub(crate) fn open_remote(
-    reg: &Registry,
-    p: &Project,
-) -> Result<RemoteBackend, Box<dyn std::error::Error>> {
-    let url = p
-        .url
-        .as_deref()
-        .ok_or_else(|| format!("remote project `{}` is missing `url`", p.id))?;
-    let token = credentials::resolve_token(&reg.root, Some(&p.id), url, p.token_env.as_deref())?;
-    credentials::warn_if_insecure_url(url);
-    Ok(RemoteBackend::new(url, p.remote_id(), token)?)
+// A command may reach one server twice; each note is worth saying once.
+pub(crate) fn print_notes(notes: &[String]) {
+    static SHOWN: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    for note in notes {
+        if shown.insert(note.clone()) {
+            eprintln!("{}", terminal_safe(note));
+        }
+    }
+}
+
+pub(crate) fn find_project(reg: &Registry, id: &str) -> Result<Option<Project>, String> {
+    let found =
+        cadet_sources::find_project(reg, id, jiff_now_ms()).map_err(|err| err.to_string())?;
+    print_notes(&found.warnings);
+    Ok(found.project)
+}
+
+pub(crate) fn known_projects(reg: &Registry) -> String {
+    let local = reg.projects.iter().map(|project| project.id.clone());
+    let remote = cadet_sources::known_sources(reg)
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|source| source.projects)
+        .map(|known| known.project.id);
+    let ids: Vec<String> = local.chain(remote).collect();
+    if ids.is_empty() {
+        return "(none)".to_string();
+    }
+    ids.join(", ")
+}
+
+pub(crate) fn open_remote(reg: &Registry, p: &Project) -> Result<RemoteBackend, SourceError> {
+    let opened = cadet_sources::open_remote(reg, p)?;
+    print_notes(&opened.warnings);
+    Ok(opened.backend)
+}
+
+pub(crate) fn project_error(project: &Project, err: BackendError) -> Box<dyn std::error::Error> {
+    match SourceError::from_project(project, &err) {
+        Some(err) => err.into(),
+        None => err.into(),
+    }
+}
+
+fn reconcile_error(project: &Project, err: AppError) -> Box<dyn std::error::Error> {
+    match err {
+        AppError::Backend(err) => project_error(project, err),
+        err => err.into(),
+    }
+}
+
+fn explain(project: &Project, err: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    let backend = match err.downcast_ref::<AppError>() {
+        Some(AppError::Backend(err)) => Some(err),
+        _ => err.downcast_ref::<BackendError>(),
+    };
+    match (backend, project.source.as_deref()) {
+        (
+            Some(cause @ (BackendError::Unavailable(_) | BackendError::TokenRejected)),
+            Some(source),
+        ) => SourceError::from_backend(source, cause).into(),
+        _ => err,
+    }
 }
 
 fn open_app(
@@ -308,19 +370,9 @@ pub(crate) fn open_app_with_remote(
     lock: &std::fs::File,
     remote: Option<RemoteBackend>,
 ) -> Result<App, Box<dyn std::error::Error>> {
-    match p.backend {
-        BackendKind::Markdown | BackendKind::LocalDb => {
-            Ok(reg.open_local_app(p, lock, MissingStore::Create)?)
-        }
-        BackendKind::Remote => {
-            let remote = match remote {
-                Some(r) => r,
-                None => open_remote(reg, p)?,
-            };
-            let remote = remote.for_command(TaskUid::generate());
-            Ok(reg.open_app(p, lock, Box::new(remote), None)?)
-        }
-    }
+    let opened = cadet_sources::open_project(reg, p, lock, MissingStore::Create, remote)?;
+    print_notes(&opened.warnings);
+    Ok(opened.app)
 }
 
 pub(crate) fn lock_project(reg: &Registry, project: &Project) -> std::io::Result<std::fs::File> {
@@ -331,7 +383,7 @@ pub(crate) fn lock_project_id(reg: &Registry, id: &str) -> std::io::Result<std::
     cadet_registry::lock_project(&reg.root, id, |limit| announce_wait(id, limit))
 }
 
-fn announce_wait(id: &str, limit: std::time::Duration) {
+pub(crate) fn announce_wait(id: &str, limit: std::time::Duration) {
     eprintln!(
         "waiting up to {}s for the lock on project `{id}`",
         limit.as_secs()
@@ -346,12 +398,51 @@ fn is_unavailable_err(err: &(dyn std::error::Error + 'static)) -> bool {
             .is_some_and(|e| matches!(e, BackendError::Unavailable(_)))
 }
 
-fn warn_offline(project_id: Option<&str>, err: &str) {
-    match project_id {
-        Some(id) => {
-            eprintln!("⚠ project `{id}`: remote server unreachable ({err}); showing cached data")
+pub(crate) fn local_time(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms)
+        .map(|at| {
+            at.to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|_| "an unknown time".into())
+}
+
+fn cached_as_of(app: &App) -> String {
+    match app.last_sync_ms() {
+        Ok(Some(ms)) => format!("as of {}", local_time(ms)),
+        _ => "from an earlier sync".into(),
+    }
+}
+
+fn nothing_cached(
+    project: &Project,
+    reason: &str,
+    err: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    match (&project.source, err.downcast_ref::<AppError>()) {
+        (Some(source), Some(AppError::NoCachedProject { .. })) => {
+            format!("source `{source}` is unreachable ({reason}), and {err}").into()
         }
-        None => eprintln!("⚠ remote server unreachable ({err}); showing cached data"),
+        _ => err,
+    }
+}
+
+fn warn_offline(project: &Project, app: &App, all_projects: bool, err: &str) {
+    match (&project.source, all_projects) {
+        (Some(source), _) => eprintln!(
+            "⚠ source `{source}` is unreachable ({}); showing `{}` {}",
+            terminal_safe(err),
+            project.id,
+            cached_as_of(app)
+        ),
+        (None, true) => eprintln!(
+            "⚠ project `{}`: remote server unreachable ({err}); showing cached data",
+            project.id
+        ),
+        (None, false) => {
+            eprintln!("⚠ remote server unreachable ({err}); showing cached data")
+        }
     }
 }
 
@@ -478,7 +569,7 @@ pub(crate) fn print_warnings(app: &App) {
 /// A warning is the only notice some rows get, and a title or path is
 /// whatever the user typed — a carriage return or an ANSI escape carried
 /// through would erase the lines naming the other held rows.
-fn terminal_safe(s: &str) -> String {
+pub(crate) fn terminal_safe(s: &str) -> String {
     escaped(s, "")
 }
 
@@ -512,9 +603,10 @@ fn load_config_with_remote(
     match project.backend {
         BackendKind::Remote => {
             let cfg = match remote {
-                Some(r) => r.load_project()?,
-                None => open_remote(reg, project)?.load_project()?,
-            };
+                Some(r) => r.load_project(),
+                None => open_remote(reg, project)?.load_project(),
+            }
+            .map_err(|err| project_error(project, err))?;
             Ok((cfg, project.config_display()))
         }
         BackendKind::Markdown | BackendKind::LocalDb => load_local_config(project),
@@ -692,7 +784,6 @@ fn list_project(
 ) -> Result<ListedTasks, Box<dyn std::error::Error>> {
     let allow_offline =
         project.backend == BackendKind::Remote && !options.unowned && !options.eligible;
-    let offline_label = all_projects.then_some(project.id.as_str());
     let report = match app.reconcile(now) {
         Ok(r) => r,
         Err(e) if allow_offline && e.is_unavailable() => {
@@ -701,11 +792,11 @@ fn list_project(
                 app,
                 options,
                 today,
-                offline_label,
+                all_projects,
                 &e.to_string(),
             );
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(reconcile_error(project, e)),
     };
     report_reconcile(&report);
     if options.unowned || options.eligible {
@@ -725,7 +816,7 @@ fn list_project(
                 app,
                 options,
                 today,
-                offline_label,
+                all_projects,
                 &e.to_string(),
             );
         }
@@ -735,7 +826,7 @@ fn list_project(
     match filtered_tasks(app, options, &filter) {
         Ok(tasks) => Ok(tasks),
         Err(e) if allow_offline && e.is_unavailable() => {
-            list_project_offline(project, app, options, today, offline_label, &e.to_string())
+            list_project_offline(project, app, options, today, all_projects, &e.to_string())
         }
         Err(e) => Err(e.into()),
     }
@@ -746,15 +837,26 @@ fn list_project_offline(
     app: &App,
     options: &ListOptions,
     today: jiff::civil::Date,
-    offline_label: Option<&str>,
+    all_projects: bool,
     reason: &str,
+) -> Result<ListedTasks, Box<dyn std::error::Error>> {
+    let tasks = list_cached(project, app, options, today)
+        .map_err(|err| nothing_cached(project, reason, err))?;
+    warn_offline(project, app, all_projects, reason);
+    Ok(tasks)
+}
+
+fn list_cached(
+    project: &Project,
+    app: &App,
+    options: &ListOptions,
+    today: jiff::civil::Date,
 ) -> Result<ListedTasks, Box<dyn std::error::Error>> {
     let cfg = app.load_cached_project()?;
     let config_display = project.config_display();
     let filter = list_filter_with_config(options, today, Some((&cfg, &config_display)))?;
     let mut rows = app.list_cached_filtered(options.all, &filter)?;
     let dependencies = app.cached_list_dependencies(&mut rows)?;
-    warn_offline(offline_label, reason);
     Ok(ListedTasks { rows, dependencies })
 }
 
@@ -771,7 +873,7 @@ fn show_task(
         Err(e) if allow_offline && e.is_unavailable() => {
             return show_task_cached(project, app, raw_key, json, &e.to_string());
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(reconcile_error(project, e)),
     };
     report_reconcile(&report);
     print_warnings(app);
@@ -798,11 +900,12 @@ fn show_task_cached(
     reason: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Check cached config first so a never-synced project reports NoCachedProject instead of NoSuchKey.
-    let _ = app.load_cached_project()?;
+    app.load_cached_project()
+        .map_err(|err| nothing_cached(project, reason, err.into()))?;
     let k = parse_key_cached(app, raw_key)?;
     let t = app.get_cached_by_key(&k)?;
     let dependencies = app.cached_task_dependencies(&t)?;
-    warn_offline(None, reason);
+    warn_offline(project, app, false, reason);
     print_show(&project.id, &t, &dependencies, json)
 }
 
@@ -927,6 +1030,96 @@ fn print_task_rows(tasks: &ListedTasks) {
     }
 }
 
+fn list_sources(
+    reg: &Registry,
+    options: &ListOptions,
+    today: jiff::civil::Date,
+    now: i64,
+) -> Result<Vec<(String, ListedTasks)>, Box<dyn std::error::Error>> {
+    let warn = |message: String| eprintln!("⚠ {}", terminal_safe(&message));
+    if let Some(error) = &reg.sources_error {
+        warn(format!("{error}; tasks of every source are left out"));
+    }
+    if reg.sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    list_filter_with_config(options, today, None)?;
+    let mut answers: BTreeMap<_, _> = cadet_sources::refresh_sources(reg, now)
+        .into_iter()
+        .collect();
+    let mut groups = Vec::new();
+    for source in cadet_sources::known_sources(reg)? {
+        match answers.remove(&source.name).unwrap_or(Ok(Vec::new())) {
+            Ok(notes) => {
+                print_notes(&notes);
+                for known in &source.projects {
+                    let project = &known.project;
+                    match list_source_project(reg, project, options, today, now) {
+                        Ok(tasks) => groups.push((project.id.clone(), tasks)),
+                        Err(err) => warn(format!(
+                            "source `{}`: tasks of `{}` are left out: {err}",
+                            source.name, project.id
+                        )),
+                    }
+                }
+            }
+            Err(err @ SourceError::Unreachable(_)) if !options.unowned && !options.eligible => {
+                warn(format!("{err}; showing its cached tasks"));
+                groups.extend(cached_source_tasks(reg, &source, options, today));
+            }
+            Err(err) => warn(format!("{err}; its tasks are left out")),
+        }
+    }
+    Ok(groups)
+}
+
+fn list_source_project(
+    reg: &Registry,
+    project: &Project,
+    options: &ListOptions,
+    today: jiff::civil::Date,
+    now: i64,
+) -> Result<ListedTasks, Box<dyn std::error::Error>> {
+    let lock = lock_project(reg, project)?;
+    let app = open_app(reg, project, &lock)?;
+    list_project(project, &app, options, today, now, true).map_err(|err| explain(project, err))
+}
+
+// The source has just failed to answer, so asking it again for each project would only add waiting.
+fn cached_source_tasks(
+    reg: &Registry,
+    source: &KnownSource,
+    options: &ListOptions,
+    today: jiff::civil::Date,
+) -> Vec<(String, ListedTasks)> {
+    if source.projects.is_empty() {
+        eprintln!("  no project of `{}` has been seen yet", source.name);
+    }
+    let cached = |project: &Project| -> Result<_, Box<dyn std::error::Error>> {
+        let lock = lock_project(reg, project)?;
+        let app = open_app(reg, project, &lock)?;
+        let tasks = list_cached(project, &app, options, today)?;
+        Ok((tasks, cached_as_of(&app)))
+    };
+    source
+        .projects
+        .iter()
+        .filter_map(|known| {
+            let id = &known.project.id;
+            match cached(&known.project) {
+                Ok((tasks, as_of)) => {
+                    eprintln!("  `{id}` {as_of}");
+                    Some((id.clone(), tasks))
+                }
+                Err(err) => {
+                    eprintln!("  `{id}` is left out: {}", terminal_safe(&err.to_string()));
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
 fn list_all_projects(
     reg: &Registry,
     options: &ListOptions,
@@ -943,6 +1136,7 @@ fn list_all_projects(
             list_project(project, &app, options, today, now, true)?,
         ));
     }
+    groups.extend(list_sources(reg, options, today, now)?);
     if json {
         let tasks = groups
             .iter()
@@ -1221,6 +1415,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return project::run(cmd, reg).map_err(Into::into);
     }
 
+    if let Some(Cmd::Source { cmd, project }) = &mut cli.cmd {
+        if project.is_some() {
+            eprintln!("note: --project does not apply to `cadet source`; ignoring");
+        }
+        let cmd = cmd.take().unwrap_or(source::SourceCmd::Ls);
+        return source::run(cmd, reg).map_err(Into::into);
+    }
+
     let command = cli.cmd.unwrap_or(Cmd::Ls {
         all_projects: false,
         all: false,
@@ -1279,6 +1481,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let selection = dirmatch::resolve(&reg, cli.project.as_deref(), &cwd)?;
     let project = selection.project;
+    run_in_project(&reg, project.clone(), command).map_err(|err| explain(&project, err))
+}
+
+fn run_in_project(
+    reg: &Registry,
+    project: Project,
+    command: Cmd,
+) -> Result<(), Box<dyn std::error::Error>> {
     let started_at = jiff_now_ms();
     enum Prepared {
         Add(cadet_app::TaskDraft),
@@ -1310,11 +1520,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 set,
             };
             if project.backend == BackendKind::Remote {
-                prepared_remote = Some(open_remote(&reg, &project)?);
+                prepared_remote = Some(open_remote(reg, &project)?);
             }
             match add::prepare(
                 options,
-                &reg,
+                reg,
                 &project,
                 prepared_remote.as_ref(),
                 today(started_at)?,
@@ -1352,8 +1562,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let lock = lock_project(&reg, &project)?;
-    let app = open_app_with_remote(&reg, &project, &lock, prepared_remote)?;
+    let lock = lock_project(reg, &project)?;
+    let app = open_app_with_remote(reg, &project, &lock, prepared_remote)?;
     let now = jiff_now_ms();
     match prepared {
         Prepared::Other(Cmd::Ls {
@@ -1414,7 +1624,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
-    let report = app.reconcile(now)?;
+    let report = app
+        .reconcile(now)
+        .map_err(|err| reconcile_error(&project, err))?;
     report_reconcile(&report);
     if matches!(&prepared, Prepared::Other(Cmd::Claim(_) | Cmd::Release(_))) {
         require_complete_ownership_scan(&report)?;
@@ -1533,7 +1745,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}  {}", task.key, terminal_safe(&task.title));
             print_warnings(&app);
         }
-        Cmd::Project { .. } => unreachable!("handled above"),
+        Cmd::Project { .. } | Cmd::Source { .. } => unreachable!("handled above"),
         Cmd::Add { .. } => unreachable!("prepared before opening the app"),
         Cmd::Set { key, assignments } => {
             let k = parse_key(&app, &key)?;
@@ -1560,7 +1772,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.record_before_write(std::slice::from_ref(&path));
             drop(lock);
             spawn_editor(&path)?;
-            let _lock = lock_project(&reg, &project)
+            let _lock = lock_project(reg, &project)
                 .map_err(|e| format!("{e}; your edit is saved in {path}"))?;
             // A fresh clock read: editing can take minutes, and the grace
             // periods reconcile applies are measured against it.

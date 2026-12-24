@@ -1,0 +1,385 @@
+use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
+use cadet_registry::{CadetSource, MissingStore, Registry};
+use cadet_server::http::{AppState, build_router};
+use cadet_server::storage::Storage;
+use cadet_server::storage::sqlite::SqliteStorage;
+use cadet_sources::{
+    SourceError, check_source, find_project, forget_project, known_sources, open_project,
+    refresh_source, refresh_sources, remove_source, replace_source_token, save_source,
+};
+use cadet_store_sqlite::SqliteIndex;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex, mpsc};
+use tokio::sync::oneshot;
+
+const TOKEN: &str = "sources-test-token";
+
+struct Server {
+    addr: SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Server {
+    fn start(router: Router) -> Self {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (shutdown, stopped) = oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                ready_tx.send(listener.local_addr().unwrap()).unwrap();
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = stopped.await;
+                    })
+                    .await;
+            });
+        });
+        Self {
+            addr: ready_rx.recv().unwrap(),
+            shutdown: Some(shutdown),
+            thread: Some(thread),
+        }
+    }
+
+    fn listing(ids: &Arc<Mutex<Vec<&'static str>>>) -> Self {
+        let ids = ids.clone();
+        Self::start(Router::new().route(
+            "/v1/projects",
+            get(move || {
+                let ids = ids.lock().unwrap().clone();
+                let listed: Vec<_> = ids
+                    .iter()
+                    .map(|id| serde_json::json!({ "id": id, "config_toml": "", "config_version": 1, "change_seq": 1 }))
+                    .collect();
+                async move { Json(listed) }
+            }),
+        ))
+    }
+
+    fn cadet(ids: &[&str]) -> Self {
+        let storage = SqliteStorage::open_in_memory(3600).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for id in ids {
+            let config = format!(
+                "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"ABC\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+            );
+            rt.block_on(storage.create_project(id.to_string(), config))
+                .unwrap();
+        }
+        Self::start(build_router(AppState::new(
+            Arc::new(storage),
+            TOKEN.into(),
+            1 << 20,
+        )))
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.shutdown.take().unwrap().send(());
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
+fn source(url: &str) -> CadetSource {
+    CadetSource {
+        url: url.into(),
+        projects: None,
+        token_env: None,
+    }
+}
+
+fn registry(home: &Path) -> Registry {
+    Registry::load_from(home.to_path_buf()).unwrap()
+}
+
+fn add(reg: &mut Registry, name: &str, url: &str, now_ms: i64) {
+    let checked = check_source(reg, name, source(url), Some(TOKEN.into()), false).unwrap();
+    save_source(reg, &checked, now_ms).unwrap();
+}
+
+fn known(reg: &Registry) -> Vec<(String, bool)> {
+    known_sources(reg)
+        .unwrap()
+        .into_iter()
+        .flat_map(|source| source.projects)
+        .map(|known| (known.project.id, known.listed))
+        .collect()
+}
+
+fn ids(ids: &[(&str, bool)]) -> Vec<(String, bool)> {
+    ids.iter()
+        .map(|(id, listed)| (id.to_string(), *listed))
+        .collect()
+}
+
+#[test]
+fn what_is_known_is_read_without_asking_the_source() {
+    let home = tempfile::tempdir().unwrap();
+    let mut reg = registry(home.path());
+    let server = Server::cadet(&["fleet", "notes"]);
+    add(&mut reg, "studio", &server.url(), 1_000);
+
+    let project = find_project(&reg, "studio/fleet", 0)
+        .unwrap()
+        .project
+        .unwrap();
+    let lock = reg.lock_tasks(&project, |_| {}).unwrap();
+    let opened = open_project(&reg, &project, &lock, MissingStore::Create, None).unwrap();
+    opened.app.reconcile(2_000).unwrap();
+    drop((opened, lock));
+
+    // A listener that never accepts would hang any request made from here on.
+    let addr = server.addr;
+    drop(server);
+    let silent = std::net::TcpListener::bind(addr).unwrap();
+    silent.set_nonblocking(true).unwrap();
+
+    let reg = registry(home.path());
+    let sources = known_sources(&reg).unwrap();
+    assert_eq!(sources[0].name, "studio");
+    assert_eq!(sources[0].synced_ms, Some(1_000));
+    let projects: Vec<_> = sources[0]
+        .projects
+        .iter()
+        .map(|p| (p.project.id.as_str(), p.synced_ms))
+        .collect();
+    assert_eq!(
+        projects,
+        [("studio/fleet", Some(2_000)), ("studio/notes", None)]
+    );
+    assert!(
+        find_project(&reg, "studio/notes", 0)
+            .unwrap()
+            .project
+            .is_some()
+    );
+    assert_eq!(
+        silent.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn failures_are_told_apart() {
+    let home = tempfile::tempdir().unwrap();
+    let mut reg = registry(home.path());
+    let good = Server::cadet(&["fleet"]);
+    let web = Server::start(Router::new());
+    let broken = Server::start(Router::new().route(
+        "/v1/projects",
+        get(|| async { StatusCode::INTERNAL_SERVER_ERROR.into_response() }),
+    ));
+    let gone = Server::start(Router::new());
+    let gone_url = gone.url();
+    drop(gone);
+    for name in ["good", "rejects"] {
+        add(&mut reg, name, &good.url(), 1);
+    }
+    let config = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "{config}\n[sources.odd]\ntype = \"todoist\"\n\n[sources.web]\ntype = \"cadet\"\nurl = \"{}\"\n\n[sources.broken]\ntype = \"cadet\"\nurl = \"{}\"\n\n[sources.gone]\ntype = \"cadet\"\nurl = \"{gone_url}\"\n\n[sources.untold]\ntype = \"cadet\"\nurl = \"http://127.0.0.1:1\"\n",
+            web.url(),
+            broken.url()
+        ),
+    )
+    .unwrap();
+    let mut credentials = format!(
+        "[sources.good]\nurl = \"{0}\"\ntoken = \"{TOKEN}\"\n\n[sources.rejects]\nurl = \"{0}\"\ntoken = \"wrong-token\"\n",
+        good.url()
+    );
+    for url in [&web.url(), &broken.url(), &gone_url] {
+        credentials.push_str(&format!("\n[servers.\"{url}\"]\ntoken = \"{TOKEN}\"\n"));
+    }
+    std::fs::write(home.path().join("credentials.toml"), credentials).unwrap();
+
+    let reg = registry(home.path());
+    let answers = refresh_sources(&reg, 2);
+    let of = |name: &str| {
+        answers
+            .iter()
+            .find(|(source, _)| source == name)
+            .map(|(_, answer)| answer.clone())
+            .unwrap()
+    };
+    assert!(of("good").is_ok());
+    assert!(matches!(of("rejects"), Err(SourceError::TokenRejected(_))));
+    assert!(matches!(of("odd"), Err(SourceError::Config(_))));
+    assert!(matches!(of("untold"), Err(SourceError::Config(_))));
+    assert!(matches!(of("gone"), Err(SourceError::Unreachable(_))));
+    assert!(matches!(of("web"), Err(SourceError::Failed(_))));
+    assert!(matches!(of("broken"), Err(SourceError::Failed(_))));
+    for (_, answer) in &answers {
+        if let Err(err) = answer {
+            let err = err.to_string();
+            assert!(
+                !err.contains("wrong-token") && !err.contains(TOKEN),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_project_the_source_stops_listing_is_kept_until_forgotten() {
+    let home = tempfile::tempdir().unwrap();
+    let mut reg = registry(home.path());
+    let served = Arc::new(Mutex::new(vec!["fleet", "notes"]));
+    let server = Server::listing(&served);
+    add(&mut reg, "studio", &server.url(), 1);
+    let refused = forget_project(&mut reg, "studio/notes", |_, _| {}).unwrap_err();
+    assert!(refused.to_string().contains("serves `notes`"), "{refused}");
+
+    *served.lock().unwrap() = vec!["fleet"];
+    refresh_source(&reg, "studio", 2).unwrap();
+    assert_eq!(
+        known(&reg),
+        ids(&[("studio/fleet", true), ("studio/notes", false)])
+    );
+
+    reg.update(|reg| {
+        reg.default = Some("studio/notes".into());
+        Ok(())
+    })
+    .unwrap();
+    forget_project(&mut reg, "studio/notes", |_, _| {}).unwrap();
+    assert_eq!(known(&reg), ids(&[("studio/fleet", true)]));
+    assert_eq!(registry(home.path()).default, None);
+}
+
+#[test]
+fn an_unseen_project_is_looked_for_once_the_source_may_have_it() {
+    let home = tempfile::tempdir().unwrap();
+    let mut reg = registry(home.path());
+    let served = Arc::new(Mutex::new(vec!["fleet"]));
+    let server = Server::listing(&served);
+    add(&mut reg, "studio", &server.url(), 1);
+
+    let err = find_project(&reg, "studio/new", 2).err().unwrap();
+    assert!(matches!(err, SourceError::NotServed(_)));
+    assert!(err.to_string().contains("it serves: studio/fleet"), "{err}");
+
+    served.lock().unwrap().push("new");
+    let found = find_project(&reg, "studio/new", 3).unwrap();
+    assert_eq!(found.project.unwrap().id, "studio/new");
+    assert!(
+        find_project(&reg, "nowhere/new", 3)
+            .unwrap()
+            .project
+            .is_none()
+    );
+}
+
+#[test]
+fn a_source_that_fails_its_check_is_not_saved() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = registry(home.path());
+    let server = Server::cadet(&["fleet"]);
+    let check = |url: &str, token: &str| {
+        check_source(&reg, "studio", source(url), Some(token.into()), false)
+            .err()
+            .unwrap()
+    };
+    assert!(matches!(
+        check(&server.url(), "wrong"),
+        SourceError::TokenRejected(_)
+    ));
+    assert!(matches!(check("nonsense", TOKEN), SourceError::Config(_)));
+    assert!(matches!(
+        check("http://127.0.0.1:1", TOKEN),
+        SourceError::Unreachable(_)
+    ));
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_stored_token_does_not_follow_a_source_to_another_address() {
+    let home = tempfile::tempdir().unwrap();
+    let mut reg = registry(home.path());
+    let first = Server::cadet(&["fleet"]);
+    let second = Server::cadet(&["other"]);
+    add(&mut reg, "studio", &first.url(), 1);
+
+    let err = check_source(&reg, "studio", source(&second.url()), None, true)
+        .err()
+        .unwrap();
+    assert!(matches!(err, SourceError::Config(_)), "{err}");
+
+    let path = home.path().join("config.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, config.replace(&first.url(), &second.url())).unwrap();
+    let mut reg = registry(home.path());
+    let err = refresh_source(&reg, "studio", 2).unwrap_err();
+    assert!(
+        err.to_string().contains("cadet source token studio"),
+        "{err}"
+    );
+    assert_eq!(known(&reg), ids(&[]));
+
+    replace_source_token(&mut reg, "studio", TOKEN.into(), 3).unwrap();
+    assert_eq!(known(&reg), ids(&[("studio/other", true)]));
+}
+
+#[test]
+fn removing_a_source_clears_everything_kept_for_it_and_nothing_else() {
+    let home = tempfile::tempdir().unwrap();
+    let mut reg = registry(home.path());
+    let server = Server::cadet(&["fleet"]);
+    add(&mut reg, "studio", &server.url(), 1);
+    add(&mut reg, "other", &server.url(), 1);
+    let index = SqliteIndex::open(&reg.index_path()).unwrap();
+    for id in ["studio/fleet", "studio/earlier", "other/fleet", "local"] {
+        index.bind_source(id, "remote:x", None).unwrap();
+        index.cache_project_config(id, "cached").unwrap();
+    }
+    remove_source(&mut reg, "studio", |_, _| {}).unwrap();
+
+    let config = |id: &str| index.cached_project_config(id).unwrap().is_some();
+    assert!(!config("studio/fleet") && !config("studio/earlier"));
+    assert!(config("other/fleet") && config("local"));
+    assert_eq!(known(&registry(home.path())), ids(&[("other/fleet", true)]));
+    let credentials = std::fs::read_to_string(home.path().join("credentials.toml")).unwrap();
+    assert!(
+        credentials.trim_start().starts_with("[sources.other]"),
+        "{}",
+        credentials.lines().next().unwrap_or_default()
+    );
+    assert!(remove_source(&mut reg, "studio", |_, _| {}).is_err());
+}
+
+#[test]
+fn a_local_project_hides_the_source_project_of_the_same_id() {
+    let home = tempfile::tempdir().unwrap();
+    let mut reg = registry(home.path());
+    let server = Server::cadet(&["fleet", "notes"]);
+    add(&mut reg, "studio", &server.url(), 1);
+    let path = home.path().join("config.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!("{config}\n[projects.\"studio/fleet\"]\npath = \"/tmp/x\"\n"),
+    )
+    .unwrap();
+    let reg = registry(home.path());
+    assert_eq!(known(&reg), ids(&[("studio/notes", true)]));
+    assert_eq!(known_sources(&reg).unwrap()[0].hidden, ["studio/fleet"]);
+    let found = find_project(&reg, "studio/fleet", 1)
+        .unwrap()
+        .project
+        .unwrap();
+    assert_eq!(found.source, None);
+}

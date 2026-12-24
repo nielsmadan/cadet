@@ -828,6 +828,7 @@ mod tests {
                 url: None,
                 remote_project: None,
                 token_env: None,
+                source: None,
                 dirs: vec![],
             },
             config: Some(cfg("")),

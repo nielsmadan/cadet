@@ -54,13 +54,16 @@ projects = ["work"]
 | `projects` | Every local project | Project ids to serve. Any other project answers as if it did not exist |
 
 An unknown key, an empty list, or an id that is missing or belongs to a remote project stops the
-server at startup. Without `projects`, remote projects are skipped with a warning. The set is
+server at startup. Without `projects`, remote projects are skipped with a warning. Projects of a
+source are never served. The set is
 fixed at startup: restart the server to serve a project added later. A project removed from the
 registry stops being served at once.
 
-On the other machine, attach to the existing project by its id:
+On the other machine, add this one as a [source](configuration.md#sources) to use every project it
+serves, or attach to one existing project by its id:
 
 ```bash
+cadet source add studio --url https://cadet.example.com
 cadet project add work --backend remote --url https://cadet.example.com --token "$TOKEN"
 ```
 

@@ -150,10 +150,10 @@ pub fn resolve(
         None => cadet_registry::env_project().map(|id| (id, " (from CADET_PROJECT)", Source::Env)),
     };
     if let Some((id, note, source)) = requested {
-        let project = reg.find(&id).cloned().ok_or_else(|| {
+        let project = crate::find_project(reg, &id)?.ok_or_else(|| {
             format!(
                 "unknown project `{id}`{note} — configured project(s): {}",
-                reg.known_projects()
+                crate::known_projects(reg)
             )
         })?;
         return Ok(Selection { project, source });
@@ -189,13 +189,17 @@ pub fn resolve(
         });
     }
 
-    let project = reg.default_project().cloned().ok_or_else(|| {
-        if reg.projects.is_empty() {
+    let default = match &reg.default {
+        Some(id) => crate::find_project(reg, id)?,
+        None => None,
+    };
+    let project = default.ok_or_else(|| {
+        if reg.projects.is_empty() && reg.sources.is_empty() {
             "no project configured — run `cadet project add <id>`".to_string()
         } else {
             format!(
                 "no default project set — pass --project or set one, configured project(s): {}",
-                reg.known_projects()
+                crate::known_projects(reg)
             )
         }
     })?;

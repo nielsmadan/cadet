@@ -11,13 +11,29 @@ pub fn exists(root: &Path) -> bool {
     path(root).exists()
 }
 
-pub fn warn_if_insecure_url(url: &str) {
-    if let Some(msg) = insecure_url_warning(url) {
-        eprintln!("{msg}");
+pub struct Token {
+    pub(crate) value: String,
+    pub(crate) warnings: Vec<String>,
+}
+
+impl Token {
+    pub fn given(raw: &str) -> Result<Self, String> {
+        validate_token(raw).map(Self::plain)
+    }
+
+    fn plain(value: String) -> Self {
+        Self {
+            value,
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn into_parts(self) -> (String, Vec<String>) {
+        (self.value, self.warnings)
     }
 }
 
-fn insecure_url_warning(url: &str) -> Option<String> {
+pub fn insecure_url_warning(url: &str) -> Option<String> {
     is_non_loopback_http(url).then(|| {
         format!(
             "⚠ sending remote token over plain HTTP to {url} — use HTTPS for non-loopback servers"
@@ -58,7 +74,7 @@ pub fn resolve_token(
     project_id: Option<&str>,
     url: &str,
     token_env: Option<&str>,
-) -> Result<String, String> {
+) -> Result<Token, String> {
     resolve_token_with_env(root, project_id, url, token_env, |k| std::env::var(k).ok())
 }
 
@@ -68,17 +84,23 @@ fn resolve_token_with_env(
     url: &str,
     token_env: Option<&str>,
     get_env: impl Fn(&str) -> Option<String>,
-) -> Result<String, String> {
+) -> Result<Token, String> {
     if let Some(var) = token_env {
-        return resolve_token_env_with(var, get_env);
+        return resolve_token_env_with(var, get_env).map(Token::plain);
     }
     if let Some(raw) = get_env("CADET_REMOTE_TOKEN") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            return validate_token(trimmed);
+            return validate_token(trimmed).map(Token::plain);
         }
     }
-    if let Some(doc) = load_doc(root)? {
+    if let Some((doc, warning)) = load_doc(root)? {
+        let stored = |token: &str| {
+            validate_token(token).map(|value| Token {
+                value,
+                warnings: warning.iter().cloned().collect(),
+            })
+        };
         if let Some(id) = project_id
             && let Some(item) = doc
                 .get("projects")
@@ -92,23 +114,10 @@ fn resolve_token_with_env(
                     path(root).display()
                 )
             })?;
-            return validate_token(token);
+            return stored(token);
         }
-        let normalized = normalize_base_url(url)?;
-        if let Some(servers) = doc.get("servers").and_then(|s| s.as_table_like()) {
-            for (server_url, item) in servers.iter() {
-                if normalize_base_url(server_url).ok().as_deref() == Some(normalized.as_str())
-                    && let Some(val) = item.get("token")
-                {
-                    let token = val.as_str().ok_or_else(|| {
-                        format!(
-                            "malformed credentials at {}: `servers.\"{server_url}\".token` must be a string",
-                            path(root).display()
-                        )
-                    })?;
-                    return validate_token(token);
-                }
-            }
+        if let Some(token) = server_token(root, &doc, url)? {
+            return stored(&token);
         }
     }
     Err(format!(
@@ -118,53 +127,161 @@ fn resolve_token_with_env(
     ))
 }
 
+fn server_token(
+    root: &Path,
+    doc: &toml_edit::DocumentMut,
+    url: &str,
+) -> Result<Option<String>, String> {
+    let normalized = normalize_base_url(url)?;
+    let Some(servers) = doc.get("servers").and_then(|s| s.as_table_like()) else {
+        return Ok(None);
+    };
+    for (server_url, item) in servers.iter() {
+        if normalize_base_url(server_url).ok().as_deref() == Some(normalized.as_str())
+            && let Some(val) = item.get("token")
+        {
+            let token = val.as_str().ok_or_else(|| {
+                format!(
+                    "malformed credentials at {}: `servers.\"{server_url}\".token` must be a string",
+                    path(root).display()
+                )
+            })?;
+            return Ok(Some(token.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+// CADET_REMOTE_TOKEN names no server, so using it here would send one token to every source.
+pub fn resolve_source_token(
+    root: &Path,
+    source: &str,
+    url: &str,
+    token_env: Option<&str>,
+) -> Result<Token, String> {
+    if let Some(var) = token_env {
+        return resolve_token_env(var).map(Token::plain);
+    }
+    let missing = || {
+        format!(
+            "no token found for source `{source}` — give it one with `cadet source token {source}`"
+        )
+    };
+    let (doc, warning) = load_doc(root)?.ok_or_else(missing)?;
+    let stored = |token: &str| {
+        validate_token(token).map(|value| Token {
+            value,
+            warnings: warning.iter().cloned().collect(),
+        })
+    };
+    let entry = doc
+        .get("sources")
+        .and_then(|s| s.as_table_like())
+        .and_then(|s| s.get(source));
+    let Some(item) = entry.and_then(|entry| entry.get("token")) else {
+        return stored(&server_token(root, &doc, url)?.ok_or_else(missing)?);
+    };
+    let token = item.as_str().ok_or_else(|| {
+        format!(
+            "malformed credentials at {}: `sources.{source}.token` must be a string",
+            path(root).display()
+        )
+    })?;
+    let given_for = stored_url(&doc, source);
+    if given_for.as_deref() != Some(normalize_base_url(url)?.as_str()) {
+        return Err(format!(
+            "the token stored for source `{source}` was given for {}, not {url} — run `cadet source token {source}` to give one for this address",
+            given_for.as_deref().unwrap_or("no recorded address")
+        ));
+    }
+    stored(token)
+}
+
+fn stored_url(doc: &toml_edit::DocumentMut, source: &str) -> Option<String> {
+    let raw = doc.get("sources")?.get(source)?.get("url")?.as_str()?;
+    normalize_base_url(raw).ok()
+}
+
+pub fn save_source_token(root: &Path, source: &str, url: &str, token: &str) -> Result<(), String> {
+    let token = validate_token(token)?;
+    save_entry(root, "sources", source, &[("url", url), ("token", &token)])
+}
+
+pub fn remove_source_token(root: &Path, source: &str) -> Result<(), String> {
+    remove_entry(root, "sources", source)
+}
+
+pub(crate) fn drop_unused_source_token(
+    root: &Path,
+    source: &str,
+    url: &str,
+    token_env: Option<&str>,
+) -> Result<(), String> {
+    let Some((doc, _)) = load_doc(root)? else {
+        return Ok(());
+    };
+    if token_env.is_none() && stored_url(&doc, source).as_deref() == Some(url) {
+        return Ok(());
+    }
+    remove_source_token(root, source)
+}
+
 pub fn save_project_token(root: &Path, project_id: &str, token: &str) -> Result<(), String> {
     let token = validate_token(token)?;
-    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    let mut doc = load_doc(root)?.unwrap_or_default();
-    if !matches!(doc.get("projects"), Some(item) if item.is_table()) {
-        let mut t = toml_edit::Table::new();
-        t.set_implicit(true);
-        doc["projects"] = toml_edit::Item::Table(t);
-    }
-    let projects = doc["projects"]
-        .as_table_mut()
-        .expect("just ensured this is a table");
-    if !matches!(projects.get(project_id), Some(item) if item.is_table()) {
-        projects.insert(project_id, toml_edit::Item::Table(toml_edit::Table::new()));
-    }
-    projects[project_id]["token"] = toml_edit::value(token);
-    write_atomic(root, &doc.to_string())
+    save_entry(root, "projects", project_id, &[("token", &token)])
 }
 
 pub fn remove_project_token(root: &Path, project_id: &str) -> Result<(), String> {
-    let Some(mut doc) = load_doc(root)? else {
-        return Ok(());
-    };
-    let removed = if let Some(projects) = doc.get_mut("projects").and_then(|p| p.as_table_mut()) {
-        let existed = projects.remove(project_id).is_some();
-        let empty = projects.is_empty();
-        if empty {
-            doc.remove("projects");
-        }
-        existed
-    } else {
-        false
-    };
-    if !removed {
-        return Ok(());
+    remove_entry(root, "projects", project_id)
+}
+
+fn save_entry(root: &Path, group: &str, id: &str, values: &[(&str, &str)]) -> Result<(), String> {
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let mut doc = load_doc(root)?.map(|(doc, _)| doc).unwrap_or_default();
+    if !doc.get(group).is_some_and(|item| item.is_table_like()) {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        doc[group] = toml_edit::Item::Table(t);
+    }
+    let entries = doc[group]
+        .as_table_like_mut()
+        .expect("just ensured this is a table");
+    if !entries.get(id).is_some_and(|item| item.is_table_like()) {
+        entries.insert(id, toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    let entry = entries
+        .get_mut(id)
+        .and_then(|entry| entry.as_table_like_mut())
+        .expect("just ensured this is a table");
+    for (key, value) in values {
+        entry.insert(key, toml_edit::value(*value));
     }
     write_atomic(root, &doc.to_string())
 }
 
-fn load_doc(root: &Path) -> Result<Option<toml_edit::DocumentMut>, String> {
+fn remove_entry(root: &Path, group: &str, id: &str) -> Result<(), String> {
+    let Some((mut doc, _)) = load_doc(root)? else {
+        return Ok(());
+    };
+    let Some(entries) = doc.get_mut(group).and_then(|g| g.as_table_like_mut()) else {
+        return Ok(());
+    };
+    if entries.remove(id).is_none() {
+        return Ok(());
+    }
+    if entries.is_empty() {
+        doc.remove(group);
+    }
+    write_atomic(root, &doc.to_string())
+}
+
+fn load_doc(root: &Path) -> Result<Option<(toml_edit::DocumentMut, Option<String>)>, String> {
     let file = path(root);
     let meta = match std::fs::metadata(&file) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("could not read {}: {e}", file.display())),
     };
-    warn_if_loose_mode(&file, &meta);
     let src = std::fs::read_to_string(&file)
         .map_err(|e| format!("could not read {}: {e}", file.display()))?;
     // The parser's own message quotes the line, which can hold a token.
@@ -179,14 +296,7 @@ fn load_doc(root: &Path) -> Result<Option<toml_edit::DocumentMut>, String> {
             file.display()
         )
     })?;
-    Ok(Some(doc))
-}
-
-#[cfg(unix)]
-fn warn_if_loose_mode(file: &Path, meta: &std::fs::Metadata) {
-    if let Some(msg) = loose_mode_warning(file, meta) {
-        eprintln!("{msg}");
-    }
+    Ok(Some((doc, loose_mode_warning(&file, &meta))))
 }
 
 #[cfg(unix)]
@@ -205,7 +315,9 @@ fn loose_mode_warning(file: &Path, meta: &std::fs::Metadata) -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn warn_if_loose_mode(_file: &Path, _meta: &std::fs::Metadata) {}
+fn loose_mode_warning(_file: &Path, _meta: &std::fs::Metadata) -> Option<String> {
+    None
+}
 
 fn tmp_file(root: &Path) -> PathBuf {
     path(root).with_extension(format!("toml.tmp.{}", std::process::id()))
@@ -273,7 +385,8 @@ token = "server-token"
                 ("CADET_REMOTE_TOKEN", "global-token"),
             ]),
         )
-        .unwrap();
+        .unwrap()
+        .value;
         assert_eq!(got, "env-token");
 
         let got = resolve_token_with_env(
@@ -283,7 +396,8 @@ token = "server-token"
             None,
             env_from(&[("CADET_REMOTE_TOKEN", "global-token")]),
         )
-        .unwrap();
+        .unwrap()
+        .value;
         assert_eq!(got, "global-token");
 
         let got = resolve_token_with_env(
@@ -293,7 +407,8 @@ token = "server-token"
             None,
             env_from(&[]),
         )
-        .unwrap();
+        .unwrap()
+        .value;
         assert_eq!(got, "proj-token");
 
         let got = resolve_token_with_env(
@@ -303,7 +418,8 @@ token = "server-token"
             None,
             env_from(&[]),
         )
-        .unwrap();
+        .unwrap()
+        .value;
         assert_eq!(got, "server-token");
     }
 
@@ -319,7 +435,8 @@ token = "server-token"
             Some("MISSING_VAR"),
             env_from(&[("CADET_REMOTE_TOKEN", "global-token")]),
         )
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert!(err.contains("MISSING_VAR"));
         assert!(err.contains("not set"));
 
@@ -330,7 +447,8 @@ token = "server-token"
             Some("BLANK_VAR"),
             env_from(&[("BLANK_VAR", "   "), ("CADET_REMOTE_TOKEN", "global-token")]),
         )
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert!(err.contains("BLANK_VAR"));
         assert!(err.contains("empty"));
     }
@@ -347,7 +465,8 @@ token = "server-token"
             None,
             env_from(&[("CADET_REMOTE_TOKEN", "   ")]),
         )
-        .unwrap();
+        .unwrap()
+        .value;
         assert_eq!(got, "proj-token");
     }
 
@@ -373,7 +492,8 @@ token = "server-token"
             None,
             env_from(&[]),
         )
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert!(err.contains("projects.work.token"));
         assert!(err.contains("must be a string"));
 
@@ -393,7 +513,8 @@ token = 456
             None,
             env_from(&[]),
         )
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert!(err.contains("must be a string"));
     }
 
@@ -433,8 +554,81 @@ token = 456
             "[projects.work]\ntoken = hush-hush-token\n",
         )
         .unwrap();
-        let err = save_project_token(dir.path(), "work", "t").unwrap_err();
-        assert!(err.contains("not valid TOML near line 2"), "{err}");
-        assert!(!err.contains("hush"), "{err}");
+        for err in [
+            resolve_token_with_env(dir.path(), None, "http://h", None, env_from(&[])).err(),
+            resolve_source_token(dir.path(), "studio", "http://h", None).err(),
+            save_project_token(dir.path(), "work", "t").err(),
+        ] {
+            let err = err.unwrap();
+            assert!(err.contains("not valid TOML near line 2"), "{err}");
+            assert!(!err.contains("hush"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_source_token_is_used_only_for_the_address_it_was_given_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolve = |url: &str| resolve_source_token(dir.path(), "studio", url, None);
+        assert!(
+            resolve("http://h")
+                .err()
+                .unwrap()
+                .contains("no token found for source `studio`")
+        );
+
+        save_source_token(dir.path(), "studio", "https://h", "tok-1").unwrap();
+        assert_eq!(resolve("HTTPS://H/").unwrap().value, "tok-1");
+        for moved in ["http://h", "https://h:8443", "https://other"] {
+            let err = resolve(moved).err().unwrap();
+            assert!(err.contains("was given for https://h, not"), "{err}");
+            assert!(!err.contains("tok-1"), "{err}");
+        }
+
+        std::fs::write(path(dir.path()), "[sources.studio]\ntoken = \"tok-2\"\n").unwrap();
+        let err = resolve("https://h").err().unwrap();
+        assert!(err.contains("no recorded address"), "{err}");
+
+        std::fs::write(
+            path(dir.path()),
+            "[servers.\"https://h\"]\ntoken = \"tok-3\"\n",
+        )
+        .unwrap();
+        assert_eq!(resolve("https://h").unwrap().value, "tok-3");
+        assert!(resolve("https://other").is_err());
+    }
+
+    #[test]
+    fn saving_a_token_keeps_others_written_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            path(dir.path()),
+            "sources = { a = { url = \"http://a\", token = \"tok-a\" } }\nprojects = { p = { token = \"tok-p\" } }\n",
+        )
+        .unwrap();
+        save_source_token(dir.path(), "b", "http://b", "tok-b").unwrap();
+        save_project_token(dir.path(), "q", "tok-q").unwrap();
+        for (source, token) in [("a", "tok-a"), ("b", "tok-b")] {
+            let url = format!("http://{source}");
+            let got = resolve_source_token(dir.path(), source, &url, None).unwrap();
+            assert_eq!(got.value, token);
+        }
+        for (project, token) in [("p", "tok-p"), ("q", "tok-q")] {
+            let got =
+                resolve_token_with_env(dir.path(), Some(project), "http://h", None, env_from(&[]))
+                    .unwrap();
+            assert_eq!(got.value, token);
+        }
+    }
+
+    #[test]
+    fn removing_a_source_token_keeps_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        save_project_token(dir.path(), "work", "tok-p").unwrap();
+        save_source_token(dir.path(), "a", "http://a", "tok-a").unwrap();
+        save_source_token(dir.path(), "b", "http://b", "tok-b").unwrap();
+        remove_source_token(dir.path(), "a").unwrap();
+        let text = std::fs::read_to_string(path(dir.path())).unwrap();
+        assert!(!text.contains("tok-a"), "{text}");
+        assert!(text.contains("tok-b") && text.contains("tok-p"), "{text}");
     }
 }

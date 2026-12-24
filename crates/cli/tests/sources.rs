@@ -1,0 +1,699 @@
+use assert_cmd::Command;
+use cadet_server::http::{AppState, build_router};
+use cadet_server::storage::configured::ConfiguredStorage;
+use cadet_store_sqlite::SqliteIndex;
+use serde_json::Value;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use tokio::sync::oneshot;
+
+const TOKEN: &str = "cli-sources-test-token";
+
+struct Server {
+    addr: SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Server {
+    fn start(home: PathBuf, addr: &str) -> Self {
+        let storage = Arc::new(ConfiguredStorage::open(home, None).unwrap());
+        let addr: SocketAddr = addr.parse().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (shutdown, stopped) = oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let router = build_router(AppState::new(storage, TOKEN.into(), 2 * 1024 * 1024));
+                let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+                ready_tx.send(listener.local_addr().unwrap()).unwrap();
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = stopped.await;
+                    })
+                    .await;
+            });
+        });
+        Self {
+            addr: ready_rx.recv().unwrap(),
+            shutdown: Some(shutdown),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.shutdown.take().unwrap().send(());
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
+struct Ran {
+    ok: bool,
+    out: String,
+    err: String,
+}
+
+fn cadet(home: &Path) -> Command {
+    let mut cmd = Command::cargo_bin("cadet").unwrap();
+    cmd.env("CADET_HOME", home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env_remove("CADET_REMOTE_TOKEN")
+        .env_remove("CADET_PROJECT")
+        .current_dir(home.parent().unwrap());
+    cmd
+}
+
+fn finish(cmd: &mut Command) -> Ran {
+    let out = cmd.output().unwrap();
+    let ran = Ran {
+        ok: out.status.success(),
+        out: String::from_utf8(out.stdout).unwrap(),
+        err: String::from_utf8(out.stderr).unwrap(),
+    };
+    for text in [&ran.out, &ran.err] {
+        assert!(!text.contains(TOKEN), "{text}");
+    }
+    ran
+}
+
+fn run(home: &Path, args: &[&str]) -> Ran {
+    finish(cadet(home).args(args))
+}
+
+fn claim(home: &Path, project: &str, key: &str) {
+    let shown: Value =
+        serde_json::from_str(&ok(home, &["--project", project, "show", key, "--json"])).unwrap();
+    let uid = shown["task"]["uid"].as_str().unwrap();
+    ok(
+        home,
+        &[
+            "--project",
+            project,
+            "claim",
+            key,
+            "--uid",
+            uid,
+            "--owner",
+            "mac",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ],
+    );
+}
+
+fn ok(home: &Path, args: &[&str]) -> String {
+    let ran = run(home, args);
+    assert!(ran.ok, "{args:?}: {}{}", ran.out, ran.err);
+    ran.out
+}
+
+fn refused(home: &Path, args: &[&str], message: &str) {
+    let ran = run(home, args);
+    assert!(!ran.ok, "{args:?}: {}", ran.out);
+    assert!(ran.err.contains(message), "{args:?}: {}", ran.err);
+}
+
+struct Machines {
+    dir: tempfile::TempDir,
+    server: Option<Server>,
+    addr: String,
+}
+
+impl Machines {
+    // The studio serves `work` (Markdown) and `base` (local-db); the mac has a project of its own.
+    fn new() -> Self {
+        let mut machines = Self::studio_only();
+        machines.start();
+        machines.add_source("studio", &[]);
+        machines
+    }
+
+    fn studio_only() -> Self {
+        let machines = Self {
+            dir: tempfile::tempdir().unwrap(),
+            server: None,
+            addr: "127.0.0.1:0".into(),
+        };
+        machines.add_project(&machines.studio(), "work", "markdown");
+        machines.add_project(&machines.studio(), "base", "local-db");
+        machines.add_project(&machines.mac(), "own", "markdown");
+        ok(&machines.mac(), &["add", "a local task"]);
+        machines
+    }
+
+    fn start(&mut self) {
+        let server = Server::start(self.studio(), &self.addr);
+        self.addr = server.addr.to_string();
+        self.server = Some(server);
+    }
+
+    fn stop(&mut self) {
+        self.server = None;
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn studio(&self) -> PathBuf {
+        self.path("studio-home")
+    }
+
+    fn mac(&self) -> PathBuf {
+        self.path("mac-home")
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn add_project(&self, home: &Path, id: &str, backend: &str) {
+        let path = self.path(id);
+        let prefix = id[..3].to_uppercase();
+        ok(
+            home,
+            &[
+                "project",
+                "add",
+                id,
+                "--backend",
+                backend,
+                "--path",
+                path.to_str().unwrap(),
+                "--prefix",
+                &prefix,
+            ],
+        );
+        let config = match backend {
+            "markdown" => path.join("project.toml"),
+            _ => path.with_extension("toml"),
+        };
+        let toml = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            format!("{toml}\n[[fields]]\nname = \"owner\"\ntype = \"str\"\n"),
+        )
+        .unwrap();
+    }
+
+    fn add_source(&self, name: &str, extra: &[&str]) -> String {
+        let ran = finish(
+            cadet(&self.mac())
+                .args(["source", "add", name, "--url", &self.url(), "--token-stdin"])
+                .args(extra)
+                .write_stdin(format!("{TOKEN}\n")),
+        );
+        assert!(ran.ok, "{}", ran.err);
+        ran.out
+    }
+
+    fn append_config(&self, text: &str) {
+        let path = self.mac().join("config.toml");
+        let config = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, format!("{config}\n{text}")).unwrap();
+    }
+
+    fn work_files(&self) -> Vec<String> {
+        std::fs::read_dir(self.path("work"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect()
+    }
+
+    fn work_file(&self) -> String {
+        let files = self.work_files();
+        assert_eq!(files.len(), 1, "{files:?}");
+        files[0].clone()
+    }
+}
+
+#[test]
+fn a_source_is_added_once_and_its_projects_are_worked_on() {
+    let mut m = Machines::studio_only();
+    m.start();
+    let added = m.add_source("studio", &[]);
+    assert!(
+        added.contains("studio/base") && added.contains("studio/work"),
+        "{added}"
+    );
+    let config = std::fs::read_to_string(m.mac().join("config.toml")).unwrap();
+    assert!(config.contains("[sources.studio]"), "{config}");
+    assert!(
+        !config.contains(TOKEN) && !config.contains("studio/work"),
+        "{config}"
+    );
+    let listed = ok(&m.mac(), &["project", "ls"]);
+    assert!(
+        listed.contains("studio/base") && listed.contains("studio/work"),
+        "{listed}"
+    );
+
+    let work = |args: &[&str]| ok(&m.mac(), &[&["--project", "studio/work"], args].concat());
+    work(&["add", "from the mac"]);
+    assert!(m.work_file().contains("from the mac"));
+    assert!(work(&["ls"]).contains("WOR-1"));
+    assert!(work(&["show", "WOR-1"]).contains("from the mac"));
+    work(&["set", "WOR-1", "title=renamed", "body=some words"]);
+    let file = m.work_file();
+    assert!(
+        file.contains("renamed") && file.contains("some words"),
+        "{file}"
+    );
+    work(&["mv", "WOR-1", "doing"]);
+    assert!(m.work_file().contains("doing"));
+    work(&["mv", "WOR-1", "todo"]);
+    claim(&m.mac(), "studio/work", "WOR-1");
+    assert!(
+        m.work_file().contains("owner: \"mac\""),
+        "{}",
+        m.work_file()
+    );
+    work(&["done", "WOR-1"]);
+    assert!(m.work_file().contains("done"));
+    work(&["rm", "WOR-1"]);
+    assert_eq!(m.work_files(), Vec::<String>::new());
+
+    let base = |args: &[&str]| ok(&m.mac(), &[&["--project", "studio/base"], args].concat());
+    base(&["add", "in the database"]);
+    base(&["set", "BAS-1", "title=changed there"]);
+    base(&["mv", "BAS-1", "doing"]);
+    base(&["mv", "BAS-1", "todo"]);
+    claim(&m.mac(), "studio/base", "BAS-1");
+    let seen = ok(&m.studio(), &["--project", "base", "show", "BAS-1"]);
+    assert!(
+        seen.contains("changed there") && seen.contains("mac"),
+        "{seen}"
+    );
+    base(&["done", "BAS-1"]);
+    base(&["rm", "BAS-1"]);
+    refused(
+        &m.studio(),
+        &["--project", "base", "show", "BAS-1"],
+        "no task with key",
+    );
+}
+
+#[test]
+fn a_qualified_id_works_wherever_a_project_is_named() {
+    let m = Machines::new();
+    ok(&m.mac(), &["--project", "studio/work", "add", "over there"]);
+    let env = finish(
+        cadet(&m.mac())
+            .env("CADET_PROJECT", "studio/work")
+            .args(["ls", "--json"]),
+    );
+    let rows: Value = serde_json::from_str(&env.out).unwrap();
+    assert_eq!(rows["tasks"][0]["project"], "studio/work", "{}", env.out);
+
+    let all: Value =
+        serde_json::from_str(&ok(&m.mac(), &["ls", "--all-projects", "--json"])).unwrap();
+    let projects: Vec<_> = all["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["project"].as_str().unwrap())
+        .collect();
+    assert_eq!(projects, ["own", "studio/work"]);
+
+    ok(&m.mac(), &["project", "use", "studio/work"]);
+    assert!(ok(&m.mac(), &["ls"]).contains("over there"));
+    assert!(ok(&m.mac(), &["project", "which"]).contains("studio/work"));
+    assert!(ok(&m.mac(), &["project", "ls"]).contains("* studio/work"));
+    assert!(ok(&m.mac(), &["project", "state", "ls"]).contains("todo"));
+    refused(
+        &m.mac(),
+        &["project", "use", "studio/nothing"],
+        "it serves: studio/base, studio/work",
+    );
+    refused(
+        &m.mac(),
+        &["project", "dirs", "studio/work", "--add", "."],
+        "a directory cannot select `studio/work`",
+    );
+    refused(
+        &m.mac(),
+        &["--project", "nowhere/x", "ls"],
+        "own, studio/base, studio/work",
+    );
+}
+
+#[test]
+fn a_project_added_on_the_other_side_appears_after_a_restart() {
+    let mut m = Machines::new();
+    m.stop();
+    m.add_project(&m.studio(), "late", "markdown");
+    m.start();
+    ok(
+        &m.mac(),
+        &["--project", "studio/late", "add", "no setup here"],
+    );
+    assert!(ok(&m.mac(), &["project", "ls"]).contains("studio/late"));
+}
+
+#[test]
+fn a_stopped_source_answers_from_the_cache_and_refuses_writes() {
+    let mut m = Machines::new();
+    ok(
+        &m.mac(),
+        &["--project", "studio/work", "add", "remember me"],
+    );
+    m.stop();
+
+    for args in [&["ls"][..], &["show", "WOR-1"][..]] {
+        let ran = run(&m.mac(), &[&["--project", "studio/work"], args].concat());
+        assert!(ran.ok && ran.out.contains("remember me"), "{}", ran.err);
+        assert!(
+            ran.err.contains("source `studio` is unreachable"),
+            "{}",
+            ran.err
+        );
+        assert!(ran.err.contains("`studio/work` as of 2"), "{}", ran.err);
+    }
+    for args in [
+        &["add", "x"][..],
+        &["set", "WOR-1", "title=x"],
+        &["done", "WOR-1"],
+        &["rm", "WOR-1"],
+    ] {
+        refused(
+            &m.mac(),
+            &[&["--project", "studio/work"], args].concat(),
+            "source `studio` is unreachable",
+        );
+    }
+    for args in [&["ls"][..], &["show", "BAS-1"]] {
+        let args = [&["--project", "studio/base"], args].concat();
+        refused(&m.mac(), &args, "source `studio` is unreachable");
+        refused(&m.mac(), &args, "no cached project data for `studio/base`");
+    }
+
+    let local = run(&m.mac(), &["ls"]);
+    assert!(
+        local.ok && local.out.contains("a local task"),
+        "{}",
+        local.err
+    );
+    assert_eq!(local.err, "");
+
+    let all = run(&m.mac(), &["ls", "--all-projects"]);
+    assert!(all.ok, "{}", all.err);
+    assert!(
+        all.out.contains("a local task") && all.out.contains("remember me"),
+        "{}",
+        all.out
+    );
+    assert!(all.err.contains("showing its cached tasks"), "{}", all.err);
+    let eligible = run(&m.mac(), &["ls", "--all-projects", "--eligible"]);
+    assert!(eligible.ok, "{}", eligible.err);
+    assert!(!eligible.out.contains("remember me"), "{}", eligible.out);
+    assert!(
+        eligible.err.contains("source `studio`") && eligible.err.contains("left out"),
+        "{}",
+        eligible.err
+    );
+
+    let projects = run(&m.mac(), &["project", "ls"]);
+    assert!(
+        projects.ok && projects.out.contains("studio/work"),
+        "{}",
+        projects.err
+    );
+    assert!(ok(&m.mac(), &["source", "ls"]).contains("last answered 2"));
+}
+
+#[test]
+fn a_rejected_token_and_an_unknown_type_leave_the_rest_working() {
+    let m = Machines::new();
+    ok(&m.mac(), &["--project", "studio/work", "add", "still here"]);
+    m.append_config(&format!(
+        "[sources.locked]\ntype = \"cadet\"\nurl = \"{}\"\ntoken_env = \"LOCKED_TOKEN\"\n\n[sources.later]\ntype = \"todoist\"\n",
+        m.url()
+    ));
+    let mac = |args: &[&str]| {
+        finish(
+            cadet(&m.mac())
+                .env("LOCKED_TOKEN", "not-the-token")
+                .args(args),
+        )
+    };
+
+    let all = mac(&["ls", "--all-projects"]);
+    assert!(all.ok, "{}", all.err);
+    assert!(
+        all.out.contains("a local task") && all.out.contains("still here"),
+        "{}",
+        all.out
+    );
+    assert!(
+        all.err.contains("source `locked` rejected its token"),
+        "{}",
+        all.err
+    );
+    assert!(all.err.contains("unknown type `todoist`"), "{}", all.err);
+    assert!(!all.err.contains("not-the-token"), "{}", all.err);
+    for args in [
+        &["ls"][..],
+        &["--project", "studio/work", "ls"],
+        &["source", "ls"],
+        &["project", "ls"],
+    ] {
+        let ran = mac(args);
+        assert!(ran.ok, "{args:?}: {}", ran.err);
+    }
+    assert!(!mac(&["--project", "locked/work", "ls"]).ok);
+    let later = mac(&["--project", "later/work", "ls"]);
+    assert!(
+        !later.ok && later.err.contains("unknown type `todoist`"),
+        "{}",
+        later.err
+    );
+}
+
+#[test]
+fn a_token_that_stops_working_is_never_answered_from_the_cache() {
+    let m = Machines::new();
+    ok(
+        &m.mac(),
+        &["--project", "studio/work", "add", "private now"],
+    );
+    let path = m.mac().join("credentials.toml");
+    let credentials = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, credentials.replace(TOKEN, "revoked-token")).unwrap();
+    for args in [&["ls"][..], &["show", "WOR-1"], &["add", "x"]] {
+        let ran = run(&m.mac(), &[&["--project", "studio/work"], args].concat());
+        assert!(!ran.ok && !ran.out.contains("private now"), "{}", ran.out);
+        assert!(
+            ran.err.contains("run `cadet source token studio`"),
+            "{}",
+            ran.err
+        );
+        assert!(!ran.err.contains("revoked-token"), "{}", ran.err);
+    }
+    let bad = finish(
+        cadet(&m.mac())
+            .args(["source", "token", "studio", "--token-stdin"])
+            .write_stdin("another-wrong-one"),
+    );
+    assert!(
+        !bad.ok && bad.err.contains("nothing was saved"),
+        "{}",
+        bad.err
+    );
+    let good = finish(
+        cadet(&m.mac())
+            .args(["source", "token", "studio", "--token-stdin"])
+            .write_stdin(TOKEN),
+    );
+    assert!(good.ok, "{}", good.err);
+    assert!(ok(&m.mac(), &["--project", "studio/work", "ls"]).contains("private now"));
+}
+
+#[test]
+fn a_limited_source_and_two_sources_with_the_same_project_stay_apart() {
+    let m = Machines::new();
+    let mut second = Machines::studio_only();
+    second.start();
+    let added = finish(
+        cadet(&m.mac())
+            .args([
+                "source",
+                "add",
+                "attic",
+                "--url",
+                &second.url(),
+                "--only",
+                "work",
+                "--token-stdin",
+            ])
+            .write_stdin(TOKEN),
+    );
+    assert!(added.ok, "{}", added.err);
+    assert!(
+        added.out.contains("attic/work") && !added.out.contains("attic/base"),
+        "{}",
+        added.out
+    );
+    refused(
+        &m.mac(),
+        &["--project", "attic/base", "ls"],
+        "limited to work",
+    );
+
+    ok(
+        &m.mac(),
+        &["--project", "studio/work", "add", "in the studio"],
+    );
+    ok(
+        &m.mac(),
+        &["--project", "attic/work", "add", "in the attic"],
+    );
+    let studio = ok(&m.mac(), &["--project", "studio/work", "ls"]);
+    let attic = ok(&m.mac(), &["--project", "attic/work", "ls"]);
+    assert!(
+        studio.contains("in the studio") && !studio.contains("in the attic"),
+        "{studio}"
+    );
+    assert!(
+        attic.contains("in the attic") && !attic.contains("in the studio"),
+        "{attic}"
+    );
+}
+
+#[test]
+fn removing_a_source_forgets_it_here_and_touches_nothing_there() {
+    let m = Machines::new();
+    ok(
+        &m.mac(),
+        &["--project", "studio/work", "add", "stays there"],
+    );
+    ok(&m.mac(), &["project", "use", "studio/work"]);
+    let removed = ok(&m.mac(), &["source", "rm", "studio"]);
+    assert!(
+        removed.contains("nothing on the server was touched"),
+        "{removed}"
+    );
+    assert!(
+        removed.contains("default project is now `own`"),
+        "{removed}"
+    );
+
+    assert!(m.work_file().contains("stays there"));
+    let credentials = std::fs::read_to_string(m.mac().join("credentials.toml")).unwrap();
+    assert_eq!(credentials, "");
+    let index = SqliteIndex::open(&m.mac().join("index.db")).unwrap();
+    assert_eq!(
+        index.source_project_ids("studio").unwrap(),
+        Vec::<String>::new()
+    );
+    refused(
+        &m.mac(),
+        &["--project", "studio/work", "ls"],
+        "unknown project `studio/work`",
+    );
+    assert!(ok(&m.mac(), &["ls"]).contains("a local task"));
+    refused(&m.mac(), &["source", "rm", "studio"], "unknown source");
+}
+
+#[test]
+fn a_source_and_local_ids_do_not_shadow_each_other() {
+    let m = Machines::new();
+    let path = m.path("clash");
+    let add = |id: &str| {
+        let path = path.to_str().unwrap();
+        run(
+            &m.mac(),
+            &["project", "add", id, "--path", path, "--prefix", "CLA"],
+        )
+    };
+    let clash = add("studio/mine");
+    assert!(
+        !clash.ok && clash.err.contains("source `studio`"),
+        "{}",
+        clash.err
+    );
+    assert!(!path.exists());
+    let slashed = add("else/mine");
+    assert!(slashed.ok, "{}", slashed.err);
+    assert!(run(&m.mac(), &["--project", "else/mine", "ls"]).ok);
+    let source = finish(
+        cadet(&m.mac())
+            .args(["source", "add", "else", "--url", &m.url(), "--token-stdin"])
+            .write_stdin(TOKEN),
+    );
+    assert!(
+        !source.ok && source.err.contains("else/mine"),
+        "{}",
+        source.err
+    );
+}
+
+#[test]
+fn an_attached_remote_project_works_beside_a_source_on_the_same_server() {
+    let mut m = Machines::new();
+    let attached = finish(cadet(&m.mac()).args([
+        "project",
+        "add",
+        "mine",
+        "--backend",
+        "remote",
+        "--url",
+        &m.url(),
+        "--remote-project",
+        "work",
+        "--token",
+        TOKEN,
+    ]));
+    assert!(attached.ok, "{}", attached.err);
+    ok(&m.mac(), &["--project", "mine", "add", "by hand"]);
+    assert!(ok(&m.mac(), &["--project", "studio/work", "ls"]).contains("by hand"));
+    ok(&m.mac(), &["source", "rm", "studio"]);
+    assert!(ok(&m.mac(), &["--project", "mine", "ls"]).contains("by hand"));
+    m.stop();
+    let cached = run(&m.mac(), &["--project", "mine", "ls"]);
+    assert!(
+        cached.ok && cached.out.contains("by hand"),
+        "{}",
+        cached.err
+    );
+    assert!(
+        cached.err.contains("⚠ remote server unreachable"),
+        "{}",
+        cached.err
+    );
+}
+
+#[test]
+fn a_token_is_asked_for_and_never_taken_from_the_general_variable() {
+    let m = Machines::new();
+    let ran = finish(cadet(&m.mac()).env("CADET_REMOTE_TOKEN", TOKEN).args([
+        "source",
+        "add",
+        "again",
+        "--url",
+        &m.url(),
+    ]));
+    assert!(!ran.ok && ran.err.contains("--token-stdin"), "{}", ran.err);
+    let from_env = finish(cadet(&m.mac()).env("STUDIO_TOKEN", TOKEN).args([
+        "source",
+        "add",
+        "again",
+        "--url",
+        &m.url(),
+        "--token-env",
+        "STUDIO_TOKEN",
+    ]));
+    assert!(from_env.ok, "{}", from_env.err);
+    refused(&m.mac(), &["--project", "again/work", "ls"], "STUDIO_TOKEN");
+}

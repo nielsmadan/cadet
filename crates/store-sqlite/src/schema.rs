@@ -102,6 +102,24 @@ CREATE TABLE IF NOT EXISTS snapshots (
     snapshot_hash TEXT NOT NULL,
     change_seq    INTEGER NOT NULL
 );
+-- What each configured source served when it last answered. A project it has
+-- stopped listing keeps its row with `listed` 0.
+CREATE TABLE IF NOT EXISTS source_listings (
+    source    TEXT PRIMARY KEY,
+    url       TEXT NOT NULL,
+    synced_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_projects (
+    source  TEXT NOT NULL,
+    project TEXT NOT NULL,
+    listed  INTEGER NOT NULL,
+    PRIMARY KEY (source, project)
+);
+-- When a remote project's rows last matched its server.
+CREATE TABLE IF NOT EXISTS syncs (
+    project   TEXT PRIMARY KEY,
+    synced_ms INTEGER NOT NULL
+);
 -- Key numbers handed to a client that has not created its task yet.
 CREATE TABLE IF NOT EXISTS key_reservations (
     project TEXT NOT NULL,

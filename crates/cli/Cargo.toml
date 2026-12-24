@@ -14,12 +14,14 @@ cadet-backend-markdown = { path = "../backend-markdown" }
 cadet-backend-local-db = { path = "../backend-local-db" }
 cadet-backend-remote = { path = "../backend-remote" }
 cadet-registry = { path = "../registry" }
+cadet-sources = { path = "../sources" }
 cadet-remote-protocol = { path = "../remote-protocol" }
 cadet-store-sqlite = { path = "../store-sqlite" }
 clap.workspace = true
 miette.workspace = true
 toml_edit.workspace = true
 jiff.workspace = true
+rustix = { workspace = true, features = ["termios"] }
 serde.workspace = true
 serde_json.workspace = true
 
