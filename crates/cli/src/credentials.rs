@@ -167,9 +167,18 @@ fn load_doc(root: &Path) -> Result<Option<toml_edit::DocumentMut>, String> {
     warn_if_loose_mode(&file, &meta);
     let src = std::fs::read_to_string(&file)
         .map_err(|e| format!("could not read {}: {e}", file.display()))?;
-    let doc: toml_edit::DocumentMut = src
-        .parse()
-        .map_err(|e| format!("malformed credentials at {}: {e}", file.display()))?;
+    // The parser's own message quotes the line, which can hold a token.
+    let doc: toml_edit::DocumentMut = src.parse().map_err(|e: toml_edit::TomlError| {
+        let at = e
+            .span()
+            .and_then(|span| src.get(..span.start))
+            .map(|before| format!(" near line {}", before.matches('\n').count() + 1))
+            .unwrap_or_default();
+        format!(
+            "malformed credentials at {}: not valid TOML{at}",
+            file.display()
+        )
+    })?;
     Ok(Some(doc))
 }
 
@@ -414,5 +423,18 @@ token = 456
         let warn = loose_mode_warning(&file, &meta).unwrap();
         assert!(warn.contains("644"));
         assert!(warn.contains("chmod 600"));
+    }
+
+    #[test]
+    fn a_malformed_file_is_reported_without_quoting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            path(dir.path()),
+            "[projects.work]\ntoken = hush-hush-token\n",
+        )
+        .unwrap();
+        let err = save_project_token(dir.path(), "work", "t").unwrap_err();
+        assert!(err.contains("not valid TOML near line 2"), "{err}");
+        assert!(!err.contains("hush"), "{err}");
     }
 }
