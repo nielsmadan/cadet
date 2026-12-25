@@ -650,6 +650,12 @@ impl Backend for MarkdownBackend {
     ) -> Result<Task, BackendError> {
         let full = self.root.join(&path);
         let raw = std::fs::read_to_string(&full).map_err(|e| Self::io_path(&full, e))?;
+        if has_ambiguous_keys(&raw, &["uid"]) {
+            return Err(BackendError::Malformed {
+                path: full.display().to_string(),
+                reason: "file has more than one `uid:` line — keep one".into(),
+            });
+        }
         let mut edits = vec![
             ("uid", Some(uid.as_str().to_string())),
             ("key", Some(key.to_string())),

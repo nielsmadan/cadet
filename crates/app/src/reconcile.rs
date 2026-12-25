@@ -255,6 +255,7 @@ pub struct App {
     pub(crate) scan_incomplete: std::sync::atomic::AtomicBool,
     pub(crate) incomplete_paths: std::sync::Mutex<(Vec<String>, Vec<String>)>,
     pub(crate) last_incomplete_paths: std::sync::Mutex<(Vec<String>, Vec<String>)>,
+    pub(crate) held_writes: std::sync::Mutex<Vec<HeldWrite>>,
 }
 
 impl App {
@@ -277,6 +278,7 @@ impl App {
             scan_incomplete: std::sync::atomic::AtomicBool::new(false),
             incomplete_paths: std::sync::Mutex::default(),
             last_incomplete_paths: std::sync::Mutex::default(),
+            held_writes: std::sync::Mutex::default(),
         }
     }
 
@@ -286,6 +288,10 @@ impl App {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)
+    }
+
+    pub fn drain_held_writes(&self) -> Vec<HeldWrite> {
+        std::mem::take(&mut *self.held_writes.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn scan_incomplete(&self) -> bool {
@@ -583,6 +589,16 @@ impl App {
         now_ms: i64,
         force_adopt: bool,
         immediate_deletion: bool,
+    ) -> Result<ReconcileReport, AppError> {
+        self.reconcile_with_options(now_ms, force_adopt, immediate_deletion, true)
+    }
+
+    pub(crate) fn reconcile_with_options(
+        &self,
+        now_ms: i64,
+        force_adopt: bool,
+        immediate_deletion: bool,
+        warn_held_writes: bool,
     ) -> Result<ReconcileReport, AppError> {
         self.clear_cached_dependency_snapshot();
         self.cache_complete
@@ -931,7 +947,8 @@ impl App {
         self.keep_shown_keys(&resolved, &renumbered, snap.complete)?;
         rewritten.extend(renumbered);
         self.record_rewritten(&rewritten);
-        if let Some(warning) = format_held_writes_warning(&report.held_writes) {
+        *self.held_writes.lock().unwrap_or_else(|e| e.into_inner()) = report.held_writes.clone();
+        if warn_held_writes && let Some(warning) = format_held_writes_warning(&report.held_writes) {
             self.warn(warning);
         }
 
@@ -1771,10 +1788,21 @@ fn format_held_writes_warning(held: &[HeldWrite]) -> Option<String> {
                     format_path_list(&paths),
                 ))
             } else {
+                let mut per_reason: Vec<(&str, &str)> = Vec::new();
+                for h in many {
+                    if !per_reason.iter().any(|(r, _)| *r == h.reason) {
+                        per_reason.push((&h.reason, &h.path));
+                    }
+                }
+                let summary: Vec<String> = per_reason
+                    .into_iter()
+                    .map(|(r, p)| format!("{r} (`{p}`)"))
+                    .collect();
                 Some(format!(
-                    "could not write {} file(s): {}",
+                    "could not write {} file(s): {} ({})",
                     many.len(),
                     format_path_list(&paths),
+                    summary.join("; ")
                 ))
             }
         }
@@ -1791,9 +1819,20 @@ fn is_held_write_error(err: &BackendError) -> bool {
     )
 }
 
+fn strip_io_path_prefix(msg: &str) -> &str {
+    for marker in ["` could not be written: ", "` could not be read: "] {
+        if msg.starts_with('`')
+            && let Some((_, rest)) = msg.split_once(marker)
+        {
+            return rest;
+        }
+    }
+    msg
+}
+
 fn held_write_reason(err: &BackendError) -> String {
     match err {
-        BackendError::Io(msg) | BackendError::Refused(msg) => msg.clone(),
+        BackendError::Io(msg) | BackendError::Refused(msg) => strip_io_path_prefix(msg).to_string(),
         BackendError::Malformed { reason, .. } => reason.clone(),
         BackendError::RevisionMismatch => "file changed on disk during write".into(),
         other => other.to_string(),

@@ -693,4 +693,59 @@ mod unix_tests {
             "direct write error must name task.md: {set_err}"
         );
     }
+
+    #[test]
+    fn remote_unwritable_note_keeps_serving_healthy_tasks_and_adds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server_home = tmp.path().join("server-home");
+        let client_home = tmp.path().join("client-home");
+        let folder = tmp.path().join("vault");
+        init_local_project(&server_home, &folder);
+
+        let ro = folder.join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::write(
+            ro.join("n.md"),
+            "---\ntitle: RO note\nstate: todo\n---\nx\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(run(&server_home, &["ls"]).status.success());
+
+        let conn = rusqlite::Connection::open(server_home.join("index.db")).unwrap();
+        conn.execute("UPDATE pending SET since_ms = since_ms - 120000", [])
+            .unwrap();
+        drop(conn);
+
+        let storage = ConfiguredStorage::open(server_home.clone(), None).unwrap();
+        let server = Server::start(Arc::new(storage));
+
+        assert!(
+            run(
+                &client_home,
+                &[
+                    "project",
+                    "add",
+                    "p",
+                    "--backend",
+                    "remote",
+                    "--url",
+                    &server.url,
+                    "--token",
+                    TOKEN,
+                ],
+            )
+            .status
+            .success()
+        );
+
+        let ls = run(&client_home, &["ls"]);
+        assert!(ls.status.success(), "remote ls must succeed");
+        let ls_out = String::from_utf8_lossy(&ls.stdout);
+        assert!(ls_out.contains("healthy one"), "{ls_out}");
+
+        let add = run(&client_home, &["add", "from client"]);
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(add.status.success(), "remote add must succeed");
+    }
 }

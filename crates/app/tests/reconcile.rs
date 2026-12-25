@@ -4791,7 +4791,7 @@ fn duplicate_uid_note_is_held_without_mutating_disk() {
     assert!(
         warnings
             .iter()
-            .any(|w| w.contains("dup.md") && w.contains("missing or invalid uid")),
+            .any(|w| w.contains("dup.md") && w.contains("more than one `uid:` line")),
         "expected warning naming dup.md and reason: {warnings:?}"
     );
     assert_eq!(std::fs::read_to_string(&dup).unwrap(), raw);
@@ -4875,7 +4875,9 @@ fn many_unwritable_notes_emit_one_summary_warning() {
         "expected one summary warning: {warnings:?}"
     );
     assert!(
-        warnings[0].contains("could not write 8 file(s):") && warnings[0].contains("and 3 more"),
+        warnings[0].contains("could not write 8 file(s):")
+            && warnings[0].contains("and 3 more")
+            && warnings[0].contains("Permission denied"),
         "unexpected warning format: {}",
         warnings[0]
     );
