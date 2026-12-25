@@ -2940,7 +2940,8 @@ fn registering_again_keeps_the_dirs_unless_new_ones_are_given() {
         assert!(selected().starts_with("alpha "), "{change:?}");
     }
     h.cadet(&["project", "add", "alpha", "--force"])
-        .args(["--path", &path, "--dir", &h.vault("new-code")])
+        .args(["--backend", "markdown", "--path", &path])
+        .args(["--dir", &h.vault("new-code")])
         .assert()
         .success();
     assert!(selected().starts_with("other "), "{}", selected());
@@ -2986,9 +2987,88 @@ fn an_id_in_use_is_pointed_at_another_place_only_with_force() {
             )));
         assert!(std::path::Path::new(&old).join("stays-here.md").exists());
         h.cadet(&["project", "add", "alpha", "--path", &old, "--force"])
+            .args(["--backend", "markdown"])
             .assert()
             .success();
         h.cadet(&["show", "1"]).assert().success();
+    }
+}
+
+#[test]
+fn registering_again_stays_at_the_place_unless_another_is_named() {
+    for (backend, name) in [("markdown", "mine"), ("local-db", "mine.db")] {
+        let h = harness();
+        let place = h.vault(name);
+        h.cadet(&["project", "root", &h.vault("root")])
+            .assert()
+            .success();
+        h.cadet(&["project", "add", "alpha", "--backend", backend])
+            .args(["--path", &place])
+            .assert()
+            .success();
+        h.cadet(&["add", "stays here"]).assert().success();
+        h.cadet(&["project", "add", "alpha", "--force", "--name", "New"])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains(format!(
+                "updated project `alpha` at {place}"
+            )));
+        h.cadet(&["project", "ls"])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains(backend))
+            .stdout(predicates::str::contains(&place));
+        h.cadet(&["show", "1"]).assert().success();
+    }
+}
+
+#[test]
+fn a_config_that_does_not_change_is_not_rewritten() {
+    let h = harness();
+    let place = h.vault("mine");
+    h.cadet(&["project", "add", "alpha", "--path", &place])
+        .assert()
+        .success();
+    let config = std::path::Path::new(&place).join("project.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    for spelled in [
+        text.replace('\n', "\r\n"),
+        format!("\u{feff}{text}"),
+        format!("{text}# last line without an end"),
+    ] {
+        std::fs::write(&config, &spelled).unwrap();
+        h.cadet(&["project", "add", "alpha", "--force", "--path", &place])
+            .assert()
+            .success();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), spelled);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_config_that_cannot_be_written_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = harness();
+    let place = h.vault("mine");
+    h.cadet(&["project", "add", "alpha", "--path", &place])
+        .assert()
+        .success();
+    let config = std::path::Path::new(&place).join("project.toml");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o444)).unwrap();
+    for command in [
+        &[
+            "project", "add", "alpha", "--force", "--path", &place, "--name", "New",
+        ][..],
+        &["project", "state", "add", "waiting"],
+    ] {
+        h.cadet(command)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(format!(
+                "could not write {}",
+                config.canonicalize().unwrap().display()
+            )));
     }
 }
 

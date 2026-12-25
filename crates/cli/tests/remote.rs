@@ -340,6 +340,31 @@ fn registering_a_remote_project_again_keeps_its_settings() {
 }
 
 #[test]
+fn registering_a_remote_project_again_needs_only_its_id() {
+    let server = LiveServer::start();
+    let home = tempfile::tempdir().unwrap();
+    cadet(home.path())
+        .args(["project", "add", "mine", "--backend", "remote", "--url"])
+        .args([&server.base_url, "--token", TEST_TOKEN])
+        .args(["--remote-project", "work"])
+        .assert()
+        .success();
+    let before = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    cadet(home.path())
+        .args(["project", "add", "mine", "--force", "--name", "New"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "attached remote project `mine` (work) at {}",
+            server.base_url
+        )));
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("config.toml")).unwrap(),
+        before
+    );
+}
+
+#[test]
 fn a_remote_id_in_use_is_pointed_elsewhere_only_with_force() {
     let [first, second] = [LiveServer::start(), LiveServer::start()];
     let home = tempfile::tempdir().unwrap();

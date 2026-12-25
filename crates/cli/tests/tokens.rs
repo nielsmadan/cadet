@@ -453,11 +453,16 @@ fn a_token_leaves_with_the_address_it_belonged_to() {
     };
 
     let local = attach();
-    let ran = finish(
-        local
-            .cadet()
-            .args(["project", "add", "work", "--path", "work", "--force"]),
-    );
+    let ran = finish(local.cadet().args([
+        "project",
+        "add",
+        "work",
+        "--path",
+        "work",
+        "--backend",
+        "markdown",
+        "--force",
+    ]));
     assert!(ran.ok && !tokens(&local), "{}", ran.err);
 
     let elsewhere = attach();
