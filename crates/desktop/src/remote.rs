@@ -66,6 +66,7 @@ impl RemoteProblem {
     ) -> Option<Self> {
         let kind = match err {
             BackendError::Unavailable(_) => ProblemKind::Unreachable,
+            BackendError::ProjectUnavailable(_) => ProblemKind::ProjectUnavailable,
             BackendError::TokenRejected => ProblemKind::TokenRejected,
             BackendError::NotFound if about_project => ProblemKind::NotServed,
             _ if about_project => ProblemKind::Failed,
@@ -74,7 +75,9 @@ impl RemoteProblem {
         Some(Self::new(
             kind,
             match err {
-                BackendError::Unavailable(reason) => reason.clone(),
+                BackendError::Unavailable(reason) | BackendError::ProjectUnavailable(reason) => {
+                    reason.clone()
+                }
                 BackendError::NotFound => {
                     format!("the server has no project `{}`", project.remote_id())
                 }
@@ -99,6 +102,7 @@ impl From<SourceError> for RemoteProblem {
             SourceError::NoToken(_) => ProblemKind::NoToken,
             SourceError::TokenRejected(_) => ProblemKind::TokenRejected,
             SourceError::Unreachable(_) => ProblemKind::Unreachable,
+            SourceError::ProjectUnavailable(_) => ProblemKind::ProjectUnavailable,
             SourceError::NotServed(_) => ProblemKind::NotServed,
             SourceError::Failed(_) => ProblemKind::Failed,
         };

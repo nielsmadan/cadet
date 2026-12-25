@@ -431,7 +431,11 @@ fn explain(project: &Project, err: Box<dyn std::error::Error>) -> Box<dyn std::e
     };
     match (backend, project.source.as_deref()) {
         (
-            Some(cause @ (BackendError::Unavailable(_) | BackendError::TokenRejected)),
+            Some(
+                cause @ (BackendError::Unavailable(_)
+                | BackendError::ProjectUnavailable(_)
+                | BackendError::TokenRejected),
+            ),
             Some(source),
         ) => SourceError::from_backend(source, cause).into(),
         _ => err,
@@ -468,9 +472,12 @@ pub(crate) fn announce_wait(id: &str, limit: std::time::Duration) {
 fn is_unavailable_err(err: &(dyn std::error::Error + 'static)) -> bool {
     err.downcast_ref::<AppError>()
         .is_some_and(AppError::is_unavailable)
-        || err
-            .downcast_ref::<BackendError>()
-            .is_some_and(|e| matches!(e, BackendError::Unavailable(_)))
+        || err.downcast_ref::<BackendError>().is_some_and(|e| {
+            matches!(
+                e,
+                BackendError::Unavailable(_) | BackendError::ProjectUnavailable(_)
+            )
+        })
 }
 
 pub(crate) fn local_time(ms: i64) -> String {
@@ -547,16 +554,37 @@ fn format_as_of(ms: Option<i64>) -> String {
     }
 }
 
-enum OfflineReason<'a> {
-    Unreachable(&'a str),
+enum OfflineReason {
+    Unreachable(String),
+    ProjectUnavailable(String),
     BusyLock,
+}
+
+impl OfflineReason {
+    fn from_app(err: &AppError) -> Self {
+        if err.is_project_unavailable() {
+            Self::ProjectUnavailable(err.to_string())
+        } else {
+            Self::Unreachable(err.to_string())
+        }
+    }
+
+    fn from_err(err: &(dyn std::error::Error + 'static)) -> Self {
+        if let Some(app_err) = err.downcast_ref::<AppError>() {
+            return Self::from_app(app_err);
+        }
+        if let Some(BackendError::ProjectUnavailable(msg)) = err.downcast_ref::<BackendError>() {
+            return Self::ProjectUnavailable(msg.clone());
+        }
+        Self::Unreachable(err.to_string())
+    }
 }
 
 fn collect_offline_warning(
     project: &Project,
     as_of_ms: Option<i64>,
     all_projects: bool,
-    reason: OfflineReason<'_>,
+    reason: OfflineReason,
     stderr: &mut Vec<String>,
 ) {
     let as_of = format_as_of(as_of_ms);
@@ -569,42 +597,33 @@ fn collect_offline_warning(
             "⚠ project `{}` is in use by another Cadet command; showing cached data ({as_of})",
             project.id,
         ),
-        (OfflineReason::Unreachable(err), Some(source), _) => {
-            let err = terminal_safe(err);
-            if err.contains("accept-missing") || err.contains("task files are missing") {
-                format!(
-                    "⚠ source `{source}`, project `{}`: {err}; showing cached data ({as_of})",
-                    project.id
-                )
-            } else {
-                format!(
-                    "⚠ source `{source}` is unreachable ({err}); showing `{}` {as_of}",
-                    project.id,
-                )
-            }
+        (OfflineReason::ProjectUnavailable(err), Some(source), _) => format!(
+            "⚠ source `{source}`, project `{}`: {}; showing cached data ({as_of})",
+            project.id,
+            terminal_safe(&err),
+        ),
+        (OfflineReason::ProjectUnavailable(err), None, true) => format!(
+            "⚠ project `{}`: {}; showing cached data ({as_of})",
+            project.id,
+            terminal_safe(&err),
+        ),
+        (OfflineReason::ProjectUnavailable(err), None, false) => {
+            format!("⚠ {}; showing cached data ({as_of})", terminal_safe(&err),)
         }
-        (OfflineReason::Unreachable(err), None, true) => {
-            let err = terminal_safe(err);
-            if err.contains("accept-missing") || err.contains("task files are missing") {
-                format!(
-                    "⚠ project `{}`: {err}; showing cached data ({as_of})",
-                    project.id
-                )
-            } else {
-                format!(
-                    "⚠ project `{}`: remote server unreachable ({err}); showing cached data ({as_of})",
-                    project.id
-                )
-            }
-        }
-        (OfflineReason::Unreachable(err), None, false) => {
-            let err = terminal_safe(err);
-            if err.contains("accept-missing") || err.contains("task files are missing") {
-                format!("⚠ {err}; showing cached data ({as_of})")
-            } else {
-                format!("⚠ remote server unreachable ({err}); showing cached data ({as_of})")
-            }
-        }
+        (OfflineReason::Unreachable(err), Some(source), _) => format!(
+            "⚠ source `{source}` is unreachable ({}); showing `{}` {as_of}",
+            terminal_safe(&err),
+            project.id,
+        ),
+        (OfflineReason::Unreachable(err), None, true) => format!(
+            "⚠ project `{}`: remote server unreachable ({}); showing cached data ({as_of})",
+            project.id,
+            terminal_safe(&err),
+        ),
+        (OfflineReason::Unreachable(err), None, false) => format!(
+            "⚠ remote server unreachable ({}); showing cached data ({as_of})",
+            terminal_safe(&err),
+        ),
     };
     stderr.push(line);
 }
@@ -962,7 +981,7 @@ fn list_project(
                 options,
                 today,
                 all_projects,
-                OfflineReason::Unreachable(&e.to_string()),
+                OfflineReason::from_app(&e),
                 stderr,
             );
         }
@@ -987,7 +1006,7 @@ fn list_project(
                 options,
                 today,
                 all_projects,
-                OfflineReason::Unreachable(&e.to_string()),
+                OfflineReason::from_err(&*e),
                 stderr,
             );
         }
@@ -1003,7 +1022,7 @@ fn list_project(
             options,
             today,
             all_projects,
-            OfflineReason::Unreachable(&e.to_string()),
+            OfflineReason::from_err(&*e),
             stderr,
         ),
         Err(e) => Err(e),
@@ -1016,11 +1035,11 @@ fn list_project_offline(
     options: &ListOptions,
     today: jiff::civil::Date,
     all_projects: bool,
-    reason: OfflineReason<'_>,
+    reason: OfflineReason,
     stderr: &mut Vec<String>,
 ) -> Result<ListedTasks, Box<dyn std::error::Error>> {
-    let reason_text = match reason {
-        OfflineReason::Unreachable(s) => s,
+    let reason_text = match &reason {
+        OfflineReason::Unreachable(s) | OfflineReason::ProjectUnavailable(s) => s.as_str(),
         OfflineReason::BusyLock => "project is in use by another Cadet command",
     };
     let mut tasks = list_cached(project, app, options, today)
@@ -1070,7 +1089,7 @@ fn show_task(
                 app,
                 raw_key,
                 json,
-                OfflineReason::Unreachable(&e.to_string()),
+                OfflineReason::from_app(&e),
                 stderr,
             );
         }
@@ -1096,7 +1115,7 @@ fn show_task(
             app,
             raw_key,
             json,
-            OfflineReason::Unreachable(&e.to_string()),
+            OfflineReason::from_err(&*e),
             stderr,
         ),
         Err(e) => Err(e),
@@ -1108,11 +1127,11 @@ fn show_task_cached(
     app: &App,
     raw_key: &str,
     json: bool,
-    reason: OfflineReason<'_>,
+    reason: OfflineReason,
     stderr: &mut Vec<String>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let reason_text = match reason {
-        OfflineReason::Unreachable(s) => s,
+    let reason_text = match &reason {
+        OfflineReason::Unreachable(s) | OfflineReason::ProjectUnavailable(s) => s.as_str(),
         OfflineReason::BusyLock => "project is in use by another Cadet command",
     };
     let (t, dependencies, as_of_ms) = app.read_together(|| {
@@ -1375,7 +1394,9 @@ fn list_sources(
                     }
                 }
             }
-            Err(err @ SourceError::Unreachable(_)) if !options.unowned && !options.eligible => {
+            Err(err @ (SourceError::Unreachable(_) | SourceError::ProjectUnavailable(_)))
+                if !options.unowned && !options.eligible =>
+            {
                 push_source_warning(warnings, format!("{err}; showing its cached tasks"));
                 groups.extend(cached_source_tasks(
                     reg,
@@ -1979,6 +2000,15 @@ fn run_accept_missing(
                 ),
             );
         }
+        if inspection.notes_without_uid > 0 {
+            output::push_line(
+                &mut list_out,
+                format_args!(
+                    "{} note(s) in the folder have no uid; they may be some of these tasks",
+                    inspection.notes_without_uid
+                ),
+            );
+        }
         output::push_line(
             &mut list_out,
             format_args!("cadet undo cannot take back this removal"),
@@ -1992,6 +2022,7 @@ fn run_accept_missing(
                 let payload = serde_json::json!({
                     "missing": missing_tasks_json(&inspection.missing),
                     "count": inspection.missing.len(),
+                    "notes_without_uid": inspection.notes_without_uid,
                     "undoable": false,
                 });
                 output::write_stdout(&format!("{payload}\n"))
@@ -2031,6 +2062,7 @@ fn run_accept_missing(
         let payload = serde_json::json!({
             "accepted": missing_tasks_json(&removed),
             "count": removed.len(),
+            "notes_without_uid": inspection.notes_without_uid,
             "undoable": false,
         });
         return output::write_stdout(&format!("{payload}\n"))

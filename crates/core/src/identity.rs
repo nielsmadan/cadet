@@ -1008,5 +1008,32 @@ mod tests {
                 reason: RejectReason::SuspectedIncompleteScan,
             }]
         );
+
+        let one_extra_missing_snap = Snapshot {
+            complete: true,
+            observed: (8..=20)
+                .map(|i| Observed {
+                    uid: Some(uid(i)),
+                    path: format!("t{i}.md"),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let one_extra_out =
+            resolve_identity_accepting(&one_extra_missing_snap, &idx, clock(0), &accepted);
+        assert_eq!(
+            one_extra_out
+                .iter()
+                .filter(|o| matches!(o, Outcome::Delete { .. }))
+                .count(),
+            6
+        );
+        assert!(
+            one_extra_out.contains(&Outcome::PendingDeletion { uid: uid(7) }),
+            "unaccepted missing task 7 must wait out grace period: {one_extra_out:?}"
+        );
     }
 }

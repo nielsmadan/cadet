@@ -675,11 +675,11 @@ fn a_stand_in_database_is_not_served_as_the_missing_one() {
 
     assert!(matches!(
         f.remote().scan(None),
-        Err(BackendError::Unavailable(_))
+        Err(BackendError::Unavailable(_) | BackendError::ProjectUnavailable(_))
     ));
     assert!(matches!(
         f.remote().get(uid.clone()),
-        Err(BackendError::Unavailable(_))
+        Err(BackendError::Unavailable(_) | BackendError::ProjectUnavailable(_))
     ));
     std::fs::rename(&aside, f.store()).unwrap();
     assert_eq!(listed(&f.remote()).len(), 1);
@@ -1287,7 +1287,7 @@ fn a_busy_project_answers_unavailable_without_blocking_others() {
     let _held = cadet_registry::lock_project(&f.studio(), "work", |_| {}).unwrap();
     assert!(matches!(
         f.remote().scan(None),
-        Err(BackendError::Unavailable(message)) if message.contains("busy")
+        Err(BackendError::Unavailable(message) | BackendError::ProjectUnavailable(message)) if message.contains("busy")
     ));
 }
 

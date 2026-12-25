@@ -254,6 +254,7 @@ impl RemoteServer {
             }
             400 if code == Some(ErrorCode::BadRequest) => BackendError::Refused(message),
             409 if code == Some(ErrorCode::Conflict) => BackendError::Refused(message),
+            503 if code.is_some() => BackendError::ProjectUnavailable(message),
             502..=504 => BackendError::Unavailable(message),
             _ => BackendError::Io(message),
         }
