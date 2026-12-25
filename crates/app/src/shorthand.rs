@@ -104,6 +104,7 @@ fn extract_tags_with_mode(
             _ => {}
         }
     }
+    let groups = filter_tag_runs(s, groups);
     if groups.is_empty() {
         return Ok((unescape_tag_brackets(s), Vec::new()));
     }
@@ -145,6 +146,31 @@ fn extract_tags_with_mode(
     }
     out.push_str(&s[cursor..]);
     Ok((unescape_tag_brackets(out.trim()), tags))
+}
+
+fn filter_tag_runs(s: &str, groups: Vec<(usize, usize, String)>) -> Vec<(usize, usize, String)> {
+    let mut kept = Vec::with_capacity(groups.len());
+    let mut i = 0;
+    while i < groups.len() {
+        let mut end_idx = i;
+        while end_idx + 1 < groups.len() && groups[end_idx].1 == groups[end_idx + 1].0 {
+            end_idx += 1;
+        }
+        let start = groups[i].0;
+        let end = groups[end_idx].1;
+        let valid_before = start == 0
+            || s[..start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        let valid_after =
+            end == s.len() || s[end..].chars().next().is_some_and(char::is_whitespace);
+        if valid_before && valid_after {
+            kept.extend(groups[i..=end_idx].iter().cloned());
+        }
+        i = end_idx + 1;
+    }
+    kept
 }
 
 fn escaped_at(s: &str, index: usize) -> bool {
@@ -379,6 +405,23 @@ mod tests {
                 vec!["bug".to_string()]
             )
         );
+    }
+
+    #[test]
+    fn glued_brackets_and_empty_or_comma_groups_glued_to_words_stay_plain_text() {
+        for input in [
+            "Fix arr[i] overflow",
+            "Regex ^[a-z]+$ fails",
+            "foo[] bar",
+            "[]foo",
+            "foo[a,b]",
+            "arr[i][j]",
+        ] {
+            assert_eq!(
+                extract_tags(input).unwrap(),
+                (input.to_string(), Vec::new())
+            );
+        }
     }
 
     #[test]

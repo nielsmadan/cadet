@@ -7060,6 +7060,34 @@ type = "list<string>"
             .find(|r| r.summary.key == TaskKey::new("MD", 3))
             .unwrap();
         assert_eq!(no_due_row.summary.due, None);
+
+        vcx.simulate_keystrokes("c");
+        vcx.run_until_parked();
+        let modal3 = view.read_with(&vcx, |w, _| w.quick_create_view()).unwrap();
+        vcx.update(|window, cx| {
+            modal3.update(cx, |m, cx| m.focus_title(window, cx));
+        });
+        vcx.simulate_input("Fix arr[i] overflow");
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-enter").unwrap());
+
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.quick_create_view().is_none()
+                    && w.model().transient_toast.as_deref() == Some("Created MD-4")
+            })
+        });
+        let snap3 = svc.load_project("md", test_today()).unwrap();
+        let brackets_row = snap3
+            .tasks
+            .iter()
+            .find(|r| r.summary.key == TaskKey::new("MD", 4))
+            .unwrap();
+        assert_eq!(brackets_row.summary.title, "Fix arr[i] overflow");
+        let brackets_detail = svc
+            .load_task_detail("md", &brackets_row.summary.uid)
+            .unwrap();
+        assert!(brackets_detail.task.tags.is_empty());
     }
 
     #[gpui::test]
