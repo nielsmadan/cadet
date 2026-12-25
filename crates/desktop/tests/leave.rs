@@ -156,6 +156,19 @@ impl App {
         workspace.sources.iter().any(|s| s.name == "studio")
     }
 
+    fn cancel_a_source_while_it_connects(&mut self) {
+        self.machines.set_mode(Mode::Held);
+        let form = form(&self.machines);
+        let connecting = Rc::new(RefCell::new(None));
+        let sent = Rc::clone(&connecting);
+        self.desk
+            .act(move |w, _, cx| *sent.borrow_mut() = Some(w.request_save_source(form, cx)));
+        let requests = Arc::clone(&self.machines.requests);
+        self.desk
+            .wait("the request", |_| requests.load(Ordering::SeqCst) > 0);
+        assert!(connecting.borrow().as_ref().unwrap().cancel());
+    }
+
     fn request_tag(&mut self, task: &TaskRef, tag: &str) {
         let tags = TagChange {
             add: vec![tag.into()],
@@ -586,19 +599,28 @@ fn the_app_quits_after_a_source_was_connected(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_source_that_was_cancelled_does_not_hold_up_quitting(cx: &mut TestAppContext) {
     let mut app = App::open(cx);
-    app.machines.set_mode(Mode::Held);
-    let form = form(&app.machines);
-    let connecting = Rc::new(RefCell::new(None));
-    let sent = Rc::clone(&connecting);
-    app.desk
-        .act(move |w, _, cx| *sent.borrow_mut() = Some(w.request_save_source(form, cx)));
-    let requests = Arc::clone(&app.machines.requests);
-    app.desk
-        .wait("the request", |_| requests.load(Ordering::SeqCst) > 0);
-    assert!(connecting.borrow().as_ref().unwrap().cancel());
+    app.cancel_a_source_while_it_connects();
 
     app.desk.keys(QUIT);
     assert!(!app.has_window());
+}
+
+#[gpui::test]
+fn a_change_after_a_cancelled_source_is_still_waited_for(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    let task = app.open_own_task();
+    app.cancel_a_source_while_it_connects();
+    app.machines.set_mode(Mode::Serve);
+    app.desk.wait("the answer", |w| w.active_requests() == 0);
+    let lock = cadet_registry::lock_project(&app.machines.mac(), OWN, |_| {}).unwrap();
+    app.desk.act(|w, _, cx| w.request_complete_task(task, cx));
+
+    app.desk.keys(QUIT);
+    app.wait_step("the wait", |step| matches!(step, LeaveStep::Waiting { .. }));
+    drop(lock);
+    app.wait_closed();
+
+    assert_eq!(app.stored("as it was").unwrap().state, "done");
 }
 
 #[gpui::test]
