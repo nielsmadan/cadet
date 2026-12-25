@@ -629,4 +629,123 @@ mod unix_tests {
             }
         }
     }
+
+    #[test]
+    fn doctor_lists_unwritable_file_and_direct_write_names_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let folder = tmp.path().join("vault");
+        init_local_project(&home, &folder);
+
+        let ro = folder.join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::write(
+            ro.join("n.md"),
+            "---\ntitle: RO note\nstate: todo\n---\nx\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let adopt = run(&home, &["adopt"]);
+        assert!(
+            !adopt.status.success(),
+            "adopt with only held write must fail"
+        );
+        let adopt_err = String::from_utf8_lossy(&adopt.stderr);
+        assert!(
+            adopt_err.contains("ro/n.md"),
+            "adopt stderr must name ro/n.md: {adopt_err}"
+        );
+
+        let conn = rusqlite::Connection::open(home.join("index.db")).unwrap();
+        conn.execute("UPDATE pending SET since_ms = since_ms - 120000", [])
+            .unwrap();
+        drop(conn);
+
+        let doctor = run(&home, &["doctor"]);
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(doctor.status.success(), "doctor must succeed");
+        let doctor_out = String::from_utf8_lossy(&doctor.stdout);
+        assert!(
+            doctor_out.contains("unwritable file: ro/n.md"),
+            "doctor must list ro/n.md: {doctor_out}"
+        );
+
+        let ro_task_dir = folder.join("locked");
+        std::fs::create_dir_all(&ro_task_dir).unwrap();
+        std::fs::write(
+            ro_task_dir.join("task.md"),
+            "---\nuid: 01ARZ3NDEKTSV4RRFFQ69G5FAV\nkey: P-9\ntitle: Locked\nstate: todo\n---\n",
+        )
+        .unwrap();
+        assert!(run(&home, &["ls"]).status.success());
+        std::fs::set_permissions(&ro_task_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let set = run(&home, &["set", "P-9", "title=new"]);
+        std::fs::set_permissions(&ro_task_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !set.status.success(),
+            "direct write to read-only file must fail"
+        );
+        let set_err = String::from_utf8_lossy(&set.stderr);
+        assert!(
+            set_err.contains("task.md"),
+            "direct write error must name task.md: {set_err}"
+        );
+    }
+
+    #[test]
+    fn remote_unwritable_note_keeps_serving_healthy_tasks_and_adds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server_home = tmp.path().join("server-home");
+        let client_home = tmp.path().join("client-home");
+        let folder = tmp.path().join("vault");
+        init_local_project(&server_home, &folder);
+
+        let ro = folder.join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::write(
+            ro.join("n.md"),
+            "---\ntitle: RO note\nstate: todo\n---\nx\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(run(&server_home, &["ls"]).status.success());
+
+        let conn = rusqlite::Connection::open(server_home.join("index.db")).unwrap();
+        conn.execute("UPDATE pending SET since_ms = since_ms - 120000", [])
+            .unwrap();
+        drop(conn);
+
+        let storage = ConfiguredStorage::open(server_home.clone(), None).unwrap();
+        let server = Server::start(Arc::new(storage));
+
+        assert!(
+            run(
+                &client_home,
+                &[
+                    "project",
+                    "add",
+                    "p",
+                    "--backend",
+                    "remote",
+                    "--url",
+                    &server.url,
+                    "--token",
+                    TOKEN,
+                ],
+            )
+            .status
+            .success()
+        );
+
+        let ls = run(&client_home, &["ls"]);
+        assert!(ls.status.success(), "remote ls must succeed");
+        let ls_out = String::from_utf8_lossy(&ls.stdout);
+        assert!(ls_out.contains("healthy one"), "{ls_out}");
+
+        let add = run(&client_home, &["add", "from client"]);
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(add.status.success(), "remote add must succeed");
+    }
 }

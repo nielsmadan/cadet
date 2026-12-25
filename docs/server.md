@@ -103,6 +103,9 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
   `ScanResponse::Snapshot` whenever any unreadable or unmaterialised file is present.
   On a client, `rm` and prerequisite changes refuse on an incomplete snapshot (`complete: false`)
   and point to the server's log; on the server's own machine they name the paths.
+- A file that cannot be written during reconciliation (read-only folder, locked file, or multiple
+  `uid:` lines) is held back with its path and reason logged once per distinct set, while the
+  server keeps serving healthy tasks and `add`.
 - Deletion, adoption and renumbering wait out the usual grace period
   ([reconcile.md](reconcile.md)).
 - An update or delete needs the current revision, and a claim or release also the current key. Workflow, fields, prerequisites, ownership and

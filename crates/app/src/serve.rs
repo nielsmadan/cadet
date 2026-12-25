@@ -60,7 +60,7 @@ fn check_owner_change(
 impl App {
     // Mass disappearances and held-back rows stay errors; unreadable files are logged and kept.
     pub fn reconcile_completely(&self, now_ms: i64) -> Result<(), AppError> {
-        let report = self.reconcile(now_ms)?;
+        let report = self.reconcile_with_options(now_ms, false, false, false)?;
         if report.held_from_list > 0 {
             return Err(AppError::Incomplete(
                 "tasks with conflicting keys or identities are held back",

@@ -97,8 +97,12 @@ from the existing index, and the CLI prints why. A task waiting out its deletion
 stays in the list until the deletion is confirmed.
 
 `cadet adopt` turns every pending adoption and pending copy into an immediate one. It does not
-shorten deletion grace periods. `cadet doctor` reports pending adoptions, pending deletions,
-recorded and pending renumbers, and tasks stranded in states the workflow no longer declares.
+shorten deletion grace periods. When an adoption, copy, or renumber cannot write its file
+(read-only folder, locked file, or multiple `uid:` lines), reconcile holds that file back with a
+warning naming its path and reason, keeps its pending row without bumping `high_water` on a failed
+adoption, and continues with the other tasks; `cadet doctor` lists those unwritable files. `cadet
+doctor` also reports pending adoptions, pending deletions, recorded and pending renumbers, and
+tasks stranded in states the workflow no longer declares.
 
 ## Key collisions and renumbering
 

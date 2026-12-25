@@ -2,6 +2,12 @@ use crate::git::GitNet;
 use cadet_core::*;
 use cadet_store_sqlite::{CachedTask, DeltaCommit, SnapshotCommit, SqliteIndex};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldWrite {
+    pub path: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct ReconcileReport {
     pub adopted: usize,
@@ -19,6 +25,7 @@ pub struct ReconcileReport {
     /// Notes this pass could not turn into tasks because key numbers ran out.
     /// Not a task yet, so not a row missing from any listing.
     pub held_adoptions: usize,
+    pub held_write_adoptions: usize,
     /// `None` when the scan was trusted. The reason matters to the user:
     /// "a large number of tasks disappeared" and "one file could not be read"
     /// call for completely different responses.
@@ -27,6 +34,7 @@ pub struct ReconcileReport {
     pub incomplete_scan: bool,
     pub unreadable_paths: Vec<String>,
     pub unmaterialised_paths: Vec<String>,
+    pub held_writes: Vec<HeldWrite>,
 }
 
 pub fn format_path_list(paths: &[String]) -> String {
@@ -247,6 +255,7 @@ pub struct App {
     pub(crate) scan_incomplete: std::sync::atomic::AtomicBool,
     pub(crate) incomplete_paths: std::sync::Mutex<(Vec<String>, Vec<String>)>,
     pub(crate) last_incomplete_paths: std::sync::Mutex<(Vec<String>, Vec<String>)>,
+    pub(crate) held_writes: std::sync::Mutex<Vec<HeldWrite>>,
 }
 
 impl App {
@@ -269,6 +278,7 @@ impl App {
             scan_incomplete: std::sync::atomic::AtomicBool::new(false),
             incomplete_paths: std::sync::Mutex::default(),
             last_incomplete_paths: std::sync::Mutex::default(),
+            held_writes: std::sync::Mutex::default(),
         }
     }
 
@@ -278,6 +288,10 @@ impl App {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)
+    }
+
+    pub fn drain_held_writes(&self) -> Vec<HeldWrite> {
+        std::mem::take(&mut *self.held_writes.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn scan_incomplete(&self) -> bool {
@@ -576,6 +590,16 @@ impl App {
         force_adopt: bool,
         immediate_deletion: bool,
     ) -> Result<ReconcileReport, AppError> {
+        self.reconcile_with_options(now_ms, force_adopt, immediate_deletion, true)
+    }
+
+    pub(crate) fn reconcile_with_options(
+        &self,
+        now_ms: i64,
+        force_adopt: bool,
+        immediate_deletion: bool,
+        warn_held_writes: bool,
+    ) -> Result<ReconcileReport, AppError> {
         self.clear_cached_dependency_snapshot();
         self.cache_complete
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -779,7 +803,14 @@ impl App {
                             true
                         }
                         None => {
-                            let ok = self.adopt(path, now_ms, &mut entries, &mut parsed, None)?;
+                            let ok = self.adopt(
+                                path,
+                                now_ms,
+                                &mut entries,
+                                &mut parsed,
+                                None,
+                                &mut report,
+                            )?;
                             rewritten.extend(ok.then(|| path.clone()));
                             ok
                         }
@@ -863,8 +894,14 @@ impl App {
                     // not have before, and it is not the renumber path, so
                     // `renumbered_from` never gets written here — without
                     // this the copy carries no breadcrumb at all.
-                    let adopted =
-                        self.adopt(path, now_ms, &mut entries, &mut parsed, Some(source))?;
+                    let adopted = self.adopt(
+                        path,
+                        now_ms,
+                        &mut entries,
+                        &mut parsed,
+                        Some(source),
+                        &mut report,
+                    )?;
                     rewritten.extend(adopted.then(|| path.clone()));
                     if !adopted {
                         adoption_held = true;
@@ -910,6 +947,10 @@ impl App {
         self.keep_shown_keys(&resolved, &renumbered, snap.complete)?;
         rewritten.extend(renumbered);
         self.record_rewritten(&rewritten);
+        *self.held_writes.lock().unwrap_or_else(|e| e.into_inner()) = report.held_writes.clone();
+        if warn_held_writes && let Some(warning) = format_held_writes_warning(&report.held_writes) {
+            self.warn(warning);
+        }
 
         let entries_changed = !entries_match(&view.entries, &entries);
         // `apply` replaces `entries` wholesale, so any uid it just dropped
@@ -1566,11 +1607,22 @@ impl App {
                 )?;
                 continue;
             }
-            let written = self.backend.put(
+            let written = match self.backend.put(
                 task.clone(),
                 Some(change.on_disk.clone()),
                 PutOptions::default(),
-            )?;
+            ) {
+                Ok(written) => written,
+                Err(e) if is_held_write_error(&e) => {
+                    let reason = held_write_reason(&e);
+                    report.held_writes.push(HeldWrite {
+                        path: change.path.clone(),
+                        reason,
+                    });
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             rewritten.push(change.path.clone());
             self.index
                 .bump_high_water(&self.project, change.to.number)?;
@@ -1656,6 +1708,7 @@ impl App {
         entries: &mut Vec<IndexEntry>,
         parsed: &mut std::collections::BTreeMap<String, Task>,
         duplicate_of: Option<&TaskUid>,
+        report: &mut ReconcileReport,
     ) -> Result<bool, AppError> {
         let cfg = self.backend.load_project()?;
         // Ahead of `Backend::adopt`: §5 lets Cadet write this file only in order
@@ -1675,9 +1728,20 @@ impl App {
         let key = TaskKey::new(cfg.prefix.clone(), next);
         let now = jiff::Timestamp::from_millisecond(now_ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
 
-        let mut task = self
-            .backend
-            .adopt(path.to_string(), uid.clone(), key, now)?;
+        let mut task = match self.backend.adopt(path.to_string(), uid.clone(), key, now) {
+            Ok(task) => task,
+            Err(e) if is_held_write_error(&e) => {
+                let reason = held_write_reason(&e);
+                report.held_write_adoptions += 1;
+                report.held_writes.push(HeldWrite {
+                    path: path.to_string(),
+                    reason,
+                });
+                return Ok(false);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        self.index.bump_high_water(&self.project, next)?;
         // `Backend::adopt` stamps uid, key and timestamps and nothing else,
         // so the breadcrumb needs its own write. Second `put` rather than a
         // wider `adopt` signature: `adopt` is a foreign-language trait
@@ -1685,11 +1749,20 @@ impl App {
         // record.
         if let Some(source) = duplicate_of {
             task.possible_duplicate_of = Some(source.clone());
-            self.backend
-                .put(task.clone(), None, PutOptions::default())?;
+            if let Err(e) = self.backend.put(task.clone(), None, PutOptions::default()) {
+                if is_held_write_error(&e) {
+                    let reason = held_write_reason(&e);
+                    report.held_write_adoptions += 1;
+                    report.held_writes.push(HeldWrite {
+                        path: path.to_string(),
+                        reason,
+                    });
+                    return Ok(false);
+                }
+                return Err(e.into());
+            }
         }
 
-        self.index.bump_high_water(&self.project, next)?;
         entries.push(IndexEntry {
             uid,
             path: path.to_string(),
@@ -1698,6 +1771,71 @@ impl App {
         });
         parsed.insert(path.to_string(), task);
         Ok(true)
+    }
+}
+
+fn format_held_writes_warning(held: &[HeldWrite]) -> Option<String> {
+    match held {
+        [] => None,
+        [one] => Some(format!("could not write `{}`: {}", one.path, one.reason)),
+        many => {
+            let paths: Vec<String> = many.iter().map(|h| h.path.clone()).collect();
+            let first = &many[0].reason;
+            if many.iter().all(|h| &h.reason == first) {
+                Some(format!(
+                    "could not write {} file(s): {} ({first})",
+                    many.len(),
+                    format_path_list(&paths),
+                ))
+            } else {
+                let mut per_reason: Vec<(&str, &str)> = Vec::new();
+                for h in many {
+                    if !per_reason.iter().any(|(r, _)| *r == h.reason) {
+                        per_reason.push((&h.reason, &h.path));
+                    }
+                }
+                let summary: Vec<String> = per_reason
+                    .into_iter()
+                    .map(|(r, p)| format!("{r} (`{p}`)"))
+                    .collect();
+                Some(format!(
+                    "could not write {} file(s): {} ({})",
+                    many.len(),
+                    format_path_list(&paths),
+                    summary.join("; ")
+                ))
+            }
+        }
+    }
+}
+
+fn is_held_write_error(err: &BackendError) -> bool {
+    matches!(
+        err,
+        BackendError::Io(_)
+            | BackendError::Malformed { .. }
+            | BackendError::Refused(_)
+            | BackendError::RevisionMismatch
+    )
+}
+
+fn strip_io_path_prefix(msg: &str) -> &str {
+    for marker in ["` could not be written: ", "` could not be read: "] {
+        if msg.starts_with('`')
+            && let Some((_, rest)) = msg.split_once(marker)
+        {
+            return rest;
+        }
+    }
+    msg
+}
+
+fn held_write_reason(err: &BackendError) -> String {
+    match err {
+        BackendError::Io(msg) | BackendError::Refused(msg) => strip_io_path_prefix(msg).to_string(),
+        BackendError::Malformed { reason, .. } => reason.clone(),
+        BackendError::RevisionMismatch => "file changed on disk during write".into(),
+        other => other.to_string(),
     }
 }
 

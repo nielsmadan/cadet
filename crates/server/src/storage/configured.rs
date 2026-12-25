@@ -173,6 +173,13 @@ impl Served<'_> {
                 .to_string();
             incomplete_warnings.push(format!("incomplete scan: not downloaded yet: {full}"));
         }
+        for held in app.drain_held_writes() {
+            let full = Path::new(&self.project.location())
+                .join(held.path)
+                .display()
+                .to_string();
+            incomplete_warnings.push(format!("could not write {full}: {}", held.reason));
+        }
         for warning in app.drain_warnings() {
             tracing::warn!(project = %self.project.id, "{warning}");
         }
@@ -839,5 +846,111 @@ mod tests {
         };
         assert!(complete);
         assert!(storage.logged_incomplete.lock().unwrap().get("p").is_none());
+    }
+
+    #[tokio::test]
+    async fn held_write_logs_once_per_distinct_set_and_keeps_serving() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("proj");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            folder.join("project.toml"),
+            "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+             [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!(
+                "[projects.p]\nbackend = \"markdown\"\npath = '{}'\n",
+                folder.display()
+            ),
+        )
+        .unwrap();
+        let registry = Registry::load_existing(dir.path().to_path_buf()).unwrap();
+        let project = registry.find("p").unwrap();
+        let lock = registry.lock_tasks(project, |_| {}).unwrap();
+        let app = registry
+            .open_local_app(project, &lock, MissingStore::Create)
+            .unwrap();
+        app.add("first").unwrap();
+        let ro = folder.join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        let ro_note = ro.join("n.md");
+        std::fs::write(&ro_note, "---\ntitle: RO\nstate: todo\n---\n").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        app.reconcile(1_000).unwrap();
+        drop(lock);
+        drop(app);
+
+        let age_pending = || {
+            let conn = rusqlite::Connection::open(dir.path().join("index.db")).unwrap();
+            conn.execute("UPDATE pending SET since_ms = since_ms - 120000", [])
+                .unwrap();
+        };
+        age_pending();
+
+        let storage = ConfiguredStorage::open(dir.path().to_path_buf(), None).unwrap();
+        storage.scan("p", None).await.unwrap();
+        let logged_first = storage
+            .logged_incomplete
+            .lock()
+            .unwrap()
+            .get("p")
+            .cloned()
+            .unwrap();
+        assert_eq!(logged_first.len(), 1);
+        assert!(logged_first[0].contains("could not write"));
+        assert!(logged_first[0].contains("Permission denied"));
+
+        storage.scan("p", None).await.unwrap();
+        assert_eq!(
+            storage.logged_incomplete.lock().unwrap().get("p").unwrap(),
+            &logged_first
+        );
+
+        let dup = folder.join("dup.md");
+        std::fs::write(
+            &dup,
+            "---\nuid: bad\nuid: worse\ntitle: Dup\nstate: todo\n---\n",
+        )
+        .unwrap();
+        storage.scan("p", None).await.unwrap();
+        age_pending();
+        storage.scan("p", None).await.unwrap();
+        let logged_second = storage
+            .logged_incomplete
+            .lock()
+            .unwrap()
+            .get("p")
+            .cloned()
+            .unwrap();
+        assert_eq!(logged_second.len(), 2);
+        assert_ne!(logged_second, logged_first);
+
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_file(&dup).unwrap();
+        storage.scan("p", None).await.unwrap();
+        assert!(storage.logged_incomplete.lock().unwrap().get("p").is_none());
+
+        std::fs::write(
+            &dup,
+            "---\nuid: bad\nuid: worse\ntitle: Dup\nstate: todo\n---\n",
+        )
+        .unwrap();
+        storage.scan("p", None).await.unwrap();
+        age_pending();
+        storage.scan("p", None).await.unwrap();
+        let logged_third = storage
+            .logged_incomplete
+            .lock()
+            .unwrap()
+            .get("p")
+            .cloned()
+            .unwrap();
+        assert_eq!(logged_third.len(), 1);
+        assert!(logged_third[0].contains("dup.md"));
     }
 }
