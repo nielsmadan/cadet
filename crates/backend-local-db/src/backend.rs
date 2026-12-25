@@ -1017,6 +1017,8 @@ impl Backend for LocalDbBackend {
                     value,
                     reason: "undeclared field stored in source database".to_string(),
                     frontmatter_key: None,
+                    non_droppable: false,
+                    blocks_markdown_target: false,
                 });
             }
         }

@@ -1418,6 +1418,402 @@ fn cli_markdown_extras_leave_copy_quoted_state_and_roundtrip_already_moved() {
 }
 
 #[test]
+fn markdown_to_local_db_frontmatter_shape_table_and_duplicate_builtin_keys() {
+    let h = Home::new();
+    let extra_fields = "\n[[fields]]\nname = \"notes\"\ntype = \"str\"\n\n[[fields]]\nname = \"links\"\ntype = \"list<string>\"\n";
+    let md_dir = h.add_markdown("src", "SRC");
+    let dst_md_dir = h.add_markdown("dst-md", "DMD");
+    let db_path = h.add_local_db("db", "DB");
+
+    // Add `notes` and `links` to all three project configs.
+    for cfg_path in [
+        md_dir.join("project.toml"),
+        dst_md_dir.join("project.toml"),
+        db_path.with_extension("toml"),
+    ] {
+        let cur = std::fs::read_to_string(&cfg_path).unwrap();
+        std::fs::write(&cfg_path, format!("{cur}{extra_fields}")).unwrap();
+    }
+    // Add an extra state `review` only in `src` so we can test duplicate `state:` with `--state`.
+    let src_cfg_path = md_dir.join("project.toml");
+    let src_cfg = std::fs::read_to_string(&src_cfg_path).unwrap();
+    std::fs::write(
+        &src_cfg_path,
+        src_cfg.replace(
+            "states = [\"todo\", \"doing\", \"done\"]",
+            "states = [\"todo\", \"doing\", \"review\", \"done\"]",
+        ),
+    )
+    .unwrap();
+
+    // Table of lossy Markdown shapes -> local-db: EVERY one must be refused, name the key,
+    // and leave the source file untouched.
+    struct BadCase {
+        label: &'static str,
+        key_name: &'static str,
+        droppable: bool,
+        patch: fn(&str) -> String,
+    }
+    let bad_cases = [
+        BadCase {
+            label: "block_literal_notes",
+            key_name: "notes",
+            droppable: true,
+            patch: |s| {
+                s.replace(
+                    "priority: normal\n",
+                    "priority: normal\nnotes: |\n  line one\n  line two\n",
+                )
+            },
+        },
+        BadCase {
+            label: "multiline_quoted_notes",
+            key_name: "notes",
+            droppable: true,
+            patch: |s| {
+                s.replace(
+                    "priority: normal\n",
+                    "priority: normal\nnotes: \"first\n  second\"\n",
+                )
+            },
+        },
+        BadCase {
+            label: "multiline_plain_notes",
+            key_name: "notes",
+            droppable: true,
+            patch: |s| {
+                s.replace(
+                    "priority: normal\n",
+                    "priority: normal\nnotes: first\n  second\n",
+                )
+            },
+        },
+        BadCase {
+            label: "links_map_items",
+            key_name: "links",
+            droppable: true,
+            patch: |s| {
+                s.replace(
+                    "priority: normal\n",
+                    "priority: normal\nlinks:\n  - name: doc\n    url: https://example.com\n",
+                )
+            },
+        },
+        BadCase {
+            label: "links_multiline_item",
+            key_name: "links",
+            droppable: true,
+            patch: |s| {
+                s.replace(
+                    "priority: normal\n",
+                    "priority: normal\nlinks:\n  - first line\n    second line\n",
+                )
+            },
+        },
+        BadCase {
+            label: "duplicate_notes",
+            key_name: "notes",
+            droppable: true,
+            patch: |s| {
+                s.replace(
+                    "priority: normal\n",
+                    "priority: normal\nnotes: one\nnotes: two\n",
+                )
+            },
+        },
+        BadCase {
+            label: "folded_title",
+            key_name: "title",
+            droppable: false,
+            patch: |s| {
+                s.replace(
+                    "title: \"Bad folded_title\"\n",
+                    "title: >\n  wrapped\n  title\n",
+                )
+            },
+        },
+        BadCase {
+            label: "multiline_quoted_title",
+            key_name: "title",
+            droppable: false,
+            patch: |s| {
+                s.replace(
+                    "title: \"Bad multiline_quoted_title\"\n",
+                    "title: \"long title\n  goes on\"\n",
+                )
+            },
+        },
+        BadCase {
+            label: "multiline_inline_tags",
+            key_name: "tags",
+            droppable: false,
+            patch: |s| s.replace("priority: normal\n", "priority: normal\ntags: [a,\n  b]\n"),
+        },
+        BadCase {
+            label: "date_only_created",
+            key_name: "created",
+            droppable: false,
+            patch: |s| {
+                s.lines()
+                    .map(|l| {
+                        if l.starts_with("created: ") {
+                            "created: 2025-03-01"
+                        } else {
+                            l
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n"
+            },
+        },
+        BadCase {
+            label: "malformed_depends_on",
+            key_name: "depends_on",
+            droppable: false,
+            patch: |s| {
+                s.replace(
+                    "priority: normal\n",
+                    "priority: normal\ndepends_on: nonsense\n",
+                )
+            },
+        },
+    ];
+
+    for (idx, case) in bad_cases.iter().enumerate() {
+        let title = format!("Bad {}", case.label);
+        h.ok(Some("src"), &["add", &title]);
+        let key = format!("SRC-{}", idx + 1);
+        let slug = title.to_lowercase().replace([' ', '_'], "-");
+        let file = md_dir.join(format!("{slug}.md"));
+        let before = std::fs::read_to_string(&file).unwrap();
+        let patched = (case.patch)(&before);
+        assert_ne!(patched, before, "patch failed for {}", case.label);
+        std::fs::write(&file, &patched).unwrap();
+
+        // Without --drop-fields: MUST fail, name the key, leave source untouched!
+        let out = h.run(Some("src"), &["transfer", &key, "--to", "db"]);
+        assert!(
+            !out.status.success(),
+            "case {} unexpectedly succeeded",
+            case.label
+        );
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains(case.key_name),
+            "case {} must name `{}`: {combined}",
+            case.label,
+            case.key_name
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            patched,
+            "case {} must leave source untouched",
+            case.label
+        );
+
+        if !case.droppable {
+            // Non-droppable built-in keys MUST refuse even with --drop-fields!
+            let out_drop = h.run(
+                Some("src"),
+                &["transfer", &key, "--to", "db", "--drop-fields"],
+            );
+            assert!(
+                !out_drop.status.success(),
+                "non-droppable case {} succeeded with --drop-fields!",
+                case.label
+            );
+            let combined_drop = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out_drop.stdout),
+                String::from_utf8_lossy(&out_drop.stderr)
+            );
+            assert!(
+                combined_drop.contains(case.key_name),
+                "non-droppable case {} must name `{}`: {combined_drop}",
+                case.label,
+                case.key_name
+            );
+            if case.key_name == "created" {
+                assert!(combined_drop.contains("date with time"), "{combined_drop}");
+            } else {
+                assert!(combined_drop.contains("one line"), "{combined_drop}");
+            }
+            assert!(
+                file.exists(),
+                "source must remain after refused --drop-fields"
+            );
+        } else if case.label == "block_literal_notes" {
+            // Markdown -> Markdown keeps multi-line notes verbatim, and --drop-fields to db drops it cleanly (not storing "|").
+            let dry_md = h.ok(
+                Some("src"),
+                &["transfer", &key, "--to", "dst-md", "--dry-run"],
+            );
+            assert!(dry_md.contains(&key), "{dry_md}");
+
+            let drop_ok = h.ok(
+                Some("src"),
+                &["transfer", &key, "--to", "db", "--drop-fields", "--json"],
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&drop_ok).unwrap();
+            let to_key = parsed["moved"][0]["to_key"].as_str().unwrap();
+            let shown: serde_json::Value =
+                serde_json::from_str(&h.ok(Some("db"), &["show", to_key, "--json"])).unwrap();
+            assert!(
+                shown["task"]["fields"].get("notes").is_none(),
+                "dropped notes must not be stored as `|`: {shown}"
+            );
+        }
+    }
+
+    // Good shapes next to them: every one arrives complete in local-db without --drop-fields!
+    h.ok(Some("src"), &["add", "Prereq good"]);
+    let prereq_key = format!("SRC-{}", bad_cases.len() + 1);
+    let prereq_json: serde_json::Value =
+        serde_json::from_str(&h.ok(Some("src"), &["show", &prereq_key, "--json"])).unwrap();
+    let prereq_uid = prereq_json["task"]["uid"].as_str().unwrap().to_string();
+
+    h.ok(Some("src"), &["add", "Good inline"]);
+    let good_inline_key = format!("SRC-{}", bad_cases.len() + 2);
+    let good_inline_file = md_dir.join("good-inline.md");
+    let raw_inline = std::fs::read_to_string(&good_inline_file).unwrap();
+    std::fs::write(
+        &good_inline_file,
+        raw_inline.replace(
+            "priority: normal\n",
+            &format!(
+                "priority: normal\nnotes: \"one line: ok\"\ntags: [alpha, beta]\nlinks: [\"https://example.com\", \"https://rust-lang.org\"]\ndepends_on: [\"{prereq_uid}\"]\n"
+            ),
+        ),
+    )
+    .unwrap();
+
+    h.ok(Some("src"), &["add", "Good block"]);
+    let good_block_key = format!("SRC-{}", bad_cases.len() + 3);
+    let good_block_file = md_dir.join("good-block.md");
+    let raw_block = std::fs::read_to_string(&good_block_file).unwrap();
+    std::fs::write(
+        &good_block_file,
+        raw_block.replace(
+            "priority: normal\n",
+            &format!(
+                "priority: normal\nnotes: plain one line\ntags:\n  - gamma\n  - delta\nlinks:\n  - https://example.com/a\n  - \"https://example.com/b c\"\ndepends_on:\n  - {prereq_uid}\n"
+            ),
+        ),
+    )
+    .unwrap();
+
+    let moved_good: serde_json::Value = serde_json::from_str(&h.ok(
+        Some("src"),
+        &[
+            "transfer",
+            &prereq_key,
+            &good_inline_key,
+            &good_block_key,
+            "--to",
+            "db",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    let moved_arr = moved_good["moved"].as_array().unwrap();
+    assert_eq!(moved_arr.len(), 3);
+
+    let inline_to = moved_arr
+        .iter()
+        .find(|m| m["from_key"] == good_inline_key)
+        .unwrap()["to_key"]
+        .as_str()
+        .unwrap();
+    let shown_inline: serde_json::Value =
+        serde_json::from_str(&h.ok(Some("db"), &["show", inline_to, "--json"])).unwrap();
+    assert_eq!(shown_inline["task"]["fields"]["notes"], "one line: ok");
+    assert_eq!(
+        shown_inline["task"]["tags"],
+        serde_json::json!(["alpha", "beta"])
+    );
+    assert_eq!(
+        shown_inline["task"]["fields"]["links"],
+        serde_json::json!(["https://example.com", "https://rust-lang.org"])
+    );
+    assert_eq!(shown_inline["task"]["depends_on"][0]["uid"], prereq_uid);
+
+    let block_to = moved_arr
+        .iter()
+        .find(|m| m["from_key"] == good_block_key)
+        .unwrap()["to_key"]
+        .as_str()
+        .unwrap();
+    let shown_block: serde_json::Value =
+        serde_json::from_str(&h.ok(Some("db"), &["show", block_to, "--json"])).unwrap();
+    assert_eq!(shown_block["task"]["fields"]["notes"], "plain one line");
+    assert_eq!(
+        shown_block["task"]["tags"],
+        serde_json::json!(["gamma", "delta"])
+    );
+    assert_eq!(
+        shown_block["task"]["fields"]["links"],
+        serde_json::json!(["https://example.com/a", "https://example.com/b c"])
+    );
+    assert_eq!(shown_block["task"]["depends_on"][0]["uid"], prereq_uid);
+
+    // Item 2: Duplicate built-in keys (`key:` and `state:` with `--state`) refused in BOTH directions
+    // (md -> md and md -> local-db) before writing any intent or target copy!
+    h.ok(Some("src"), &["add", "Dup key task"]);
+    let dup_key_id = format!("SRC-{}", bad_cases.len() + 4);
+    let dup_key_file = md_dir.join("dup-key-task.md");
+    let rk = std::fs::read_to_string(&dup_key_file).unwrap();
+    std::fs::write(
+        &dup_key_file,
+        rk.replace(
+            &format!("key: {dup_key_id}\n"),
+            &format!("key: {dup_key_id}\nkey: {dup_key_id}\n"),
+        ),
+    )
+    .unwrap();
+    for target in ["dst-md", "db"] {
+        let out = h.run(Some("src"), &["transfer", &dup_key_id, "--to", target]);
+        assert!(!out.status.success(), "duplicate key must fail to {target}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("frontmatter `key`"), "{stdout}");
+    }
+
+    h.ok(Some("src"), &["add", "Dup state task"]);
+    let dup_state_id = format!("SRC-{}", bad_cases.len() + 5);
+    let dup_state_file = md_dir.join("dup-state-task.md");
+    let rs = std::fs::read_to_string(&dup_state_file).unwrap();
+    std::fs::write(
+        &dup_state_file,
+        rs.replace("state: todo\n", "state: review\nstate: review\n"),
+    )
+    .unwrap();
+    for target in ["dst-md", "db"] {
+        let out = h.run(
+            Some("src"),
+            &["transfer", &dup_state_id, "--to", target, "--state", "todo"],
+        );
+        assert!(
+            !out.status.success(),
+            "duplicate state must fail to {target}"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("frontmatter `state`"), "{stdout}");
+    }
+    assert!(
+        !h.dir.path().join("transfers").exists()
+            || std::fs::read_dir(h.dir.path().join("transfers"))
+                .unwrap()
+                .next()
+                .is_none(),
+        "no open transfer intent may remain after duplicate built-in key refusal"
+    );
+}
+
+#[test]
 #[ignore = "requires CADET_COMPAT_BIN pointing to an older cadet binary"]
 fn older_cadet_continues_working_in_source_markdown_and_local_db_projects() {
     let bin_env = std::env::var("CADET_COMPAT_BIN")

@@ -285,6 +285,7 @@ impl TestRig {
                     compatible_fields: target_task.fields.clone(),
                     dropped_fields: Vec::new(),
                     field_errors: Vec::new(),
+                    frontmatter_errors: Vec::new(),
                     missing_required_fields: Vec::new(),
                     due_error: None,
                     validation_error: None,
@@ -522,6 +523,22 @@ impl Backend for CountingBackend {
         uid: TaskUid,
     ) -> Result<Vec<cadet_core::TransferExtra>, cadet_core::BackendError> {
         self.inner.transfer_extras(uid)
+    }
+    fn preview_transferred_markdown(
+        &self,
+        task: &cadet_core::Task,
+        source_text: &str,
+        dropped_fields: &[String],
+        state_mapped: bool,
+    ) -> Result<Option<cadet_core::Task>, cadet_core::BackendError> {
+        self.inner
+            .preview_transferred_markdown(task, source_text, dropped_fields, state_mapped)
+    }
+    fn inspect_task_uid_at_path(
+        &self,
+        path: &Path,
+    ) -> Result<Option<Option<TaskUid>>, cadet_core::BackendError> {
+        self.inner.inspect_task_uid_at_path(path)
     }
     fn write_transferred_markdown(
         &self,
@@ -2120,6 +2137,7 @@ fn unreadable_target_or_source_file_refuses_cancel_and_source_removal_without_lo
             compatible_fields: target_task2.fields.clone(),
             dropped_fields: Vec::new(),
             field_errors: Vec::new(),
+            frontmatter_errors: Vec::new(),
             missing_required_fields: Vec::new(),
             due_error: None,
             validation_error: None,
@@ -2879,4 +2897,129 @@ fn unmanaged_markdown_edits_while_open_are_never_lost_across_all_four_cases_and_
         "{:?}",
         done6.moved[0].dropped_fields
     );
+}
+
+#[test]
+fn splice_preview_mismatch_refuses_before_writing_intent_or_target() {
+    let mut rig = TestRig::new();
+    let src_dir = rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig.add_markdown("dst", "DST", "");
+    let task = rig
+        .open_app("src")
+        .add("Duplicate key splice check")
+        .unwrap();
+    let src_file = find_md_by_uid(&src_dir, &task.uid);
+    let raw = std::fs::read_to_string(&src_file).unwrap();
+    // Two `key:` lines: `splice` edits the first while `parse_frontmatter` reads the last!
+    let dup_key_raw = raw.replace("key: SRC-1\n", "key: SRC-1\nkey: SRC-1\n");
+    assert_ne!(dup_key_raw, raw);
+    std::fs::write(&src_file, &dup_key_raw).unwrap();
+
+    // Even if a caller bypasses `transfer_extras` and passes a `TaskPlan` with no blockers,
+    // `verify_markdown_transfer_plan` catches the mismatch BEFORE writing any intent or target file.
+    let src_app = rig.open_app("src");
+    src_app.reconcile(now_ms()).unwrap();
+    let dst_app = rig.open_app("dst");
+    dst_app.reconcile(now_ms()).unwrap();
+    let live = src_app.get_by_key(&task.key).unwrap();
+    let mut item = check_task_compatibility_with_extras(
+        &live,
+        &src_app.load_project().unwrap(),
+        &dst_app.load_project().unwrap(),
+        None,
+        false,
+        &[],
+        true,
+        Some(dup_key_raw),
+    );
+    item.source_path = src_app.task_location_path(&live.uid).unwrap();
+    assert!(!item.has_blockers());
+
+    let plan = TransferPlan {
+        from_project: "src".into(),
+        to_project: "dst".into(),
+        target_is_remote: false,
+        items: vec![item],
+    };
+    let runner = rig.runner("src", "dst");
+    let res = execute_transfer_plan(&runner, &plan, &options("dst", None), |_| {});
+    let err = res
+        .failed
+        .expect("in-memory splice mismatch must refuse before writing intent")
+        .error;
+    assert!(err.contains("spliced Markdown"), "{err}");
+    assert!(
+        load_open_transfer(&rig.transfers_dir, &task.uid)
+            .unwrap()
+            .is_none(),
+        "no open transfer intent may be written on splice mismatch"
+    );
+    assert!(
+        dst_app.list(true).unwrap().is_empty(),
+        "no target copy may exist on splice mismatch"
+    );
+    let _ = dst_dir;
+}
+
+#[test]
+fn replaced_source_path_with_different_task_allows_finish_and_clean_cancel_refusal() {
+    let mut rig = TestRig::new();
+    let src_dir = rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig.add_markdown("dst", "DST", "");
+    let t1 = rig.open_app("src").add("Same title").unwrap();
+    let runner = rig.runner("src", "dst");
+
+    let plan = rig.plan_for("src", "dst", std::slice::from_ref(&t1.key));
+    assert!(
+        execute_transfer_plan(
+            &runner,
+            &plan,
+            &options("dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    let old_path = find_md_by_uid(&src_dir, &t1.uid);
+    assert_eq!(old_path, src_dir.join("same-title.md"));
+
+    // Simulate crash right after source file was deleted, followed by `add "Same title"`
+    // creating a BRAND NEW task SRC-2 at the exact same path `same-title.md`.
+    std::fs::remove_file(&old_path).unwrap();
+    let t2 = rig.open_app("src").add("Same title").unwrap();
+    assert_ne!(t2.uid, t1.uid);
+    let new_path = find_md_by_uid(&src_dir, &t2.uid);
+    assert_eq!(new_path, old_path);
+
+    // 1. Cancel must refuse because t1 is gone (pointing to finish), NOT complain about
+    //    `same-title.md` or tell the user to remove `t2`'s file.
+    let intent = load_open_transfer(&rig.transfers_dir, &t1.uid)
+        .unwrap()
+        .unwrap();
+    let cancel_err = cancel_open_transfer(&runner, &intent)
+        .expect_err("cancel must refuse when original task is already gone")
+        .to_string();
+    assert!(cancel_err.contains("no longer in `src`"), "{cancel_err}");
+    assert!(
+        !cancel_err.contains("same-title.md"),
+        "cancel error must not tell user to remove different task's file: {cancel_err}"
+    );
+    assert!(new_path.exists());
+
+    // 2. Finish must succeed (AlreadyRemoved), close intent, record forwarding, and leave t2 intact!
+    let resume = rig.plan_for("src", "dst", std::slice::from_ref(&t1.key));
+    let done = execute_transfer_plan(&runner, &resume, &options("dst", None), |_| {});
+    assert_eq!(done.failed, None);
+    assert!(
+        load_open_transfer(&rig.transfers_dir, &t1.uid)
+            .unwrap()
+            .is_none()
+    );
+    assert!(find_md_by_uid(&dst_dir, &t1.uid).exists());
+    // t2 at `same-title.md` is completely untouched!
+    let src_app = rig.open_app("src");
+    src_app.reconcile(now_ms()).unwrap();
+    let still_t2 = src_app.get_by_key(&t2.key).unwrap();
+    assert_eq!(still_t2.uid, t2.uid);
+    assert_eq!(find_md_by_uid(&src_dir, &t2.uid), old_path);
 }

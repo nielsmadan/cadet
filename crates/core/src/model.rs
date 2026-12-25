@@ -114,6 +114,8 @@ pub struct TransferExtra {
     pub value: String,
     pub reason: String,
     pub frontmatter_key: Option<String>,
+    pub non_droppable: bool,
+    pub blocks_markdown_target: bool,
 }
 
 pub fn has_unsafe_transfer_chars(s: &str) -> bool {

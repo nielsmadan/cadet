@@ -242,6 +242,23 @@ pub trait Backend {
         Ok(Vec::new())
     }
 
+    fn preview_transferred_markdown(
+        &self,
+        _task: &Task,
+        _source_text: &str,
+        _dropped_fields: &[String],
+        _state_mapped: bool,
+    ) -> Result<Option<Task>, BackendError> {
+        Ok(None)
+    }
+
+    fn inspect_task_uid_at_path(
+        &self,
+        _path: &Path,
+    ) -> Result<Option<Option<TaskUid>>, BackendError> {
+        Ok(None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn write_transferred_markdown(
         &self,

@@ -1,6 +1,7 @@
 use crate::frontmatter::{
-    Frontmatter, find_fences, has_ambiguous_keys, has_duplicate_uid, parse_frontmatter,
-    render_list, render_string, replace_body, splice, split_lines,
+    Frontmatter, find_fences, has_ambiguous_keys, has_duplicate_uid, is_readable_list_entry,
+    is_readable_one_line_scalar, is_trivia_line, parse_entries, parse_frontmatter, render_list,
+    render_string, replace_body, splice, split_lines, unquote_key,
 };
 use crate::merge::merge;
 use crate::probe::{Probe, probe};
@@ -1158,6 +1159,13 @@ impl Backend for MarkdownBackend {
         let Some(fm) = parse_frontmatter(&text.text) else {
             return Ok(Vec::new());
         };
+        let all_lines = split_lines(&text.text);
+        let Some((open_idx, close_idx)) = find_fences(&all_lines) else {
+            return Ok(Vec::new());
+        };
+        let block = &all_lines[open_idx + 1..close_idx];
+        let entries = parse_entries(block);
+
         const BUILTIN_KEYS: [&str; 12] = [
             "uid",
             "key",
@@ -1172,26 +1180,213 @@ impl Backend for MarkdownBackend {
             "possible_duplicate_of",
             "depends_on",
         ];
+
+        let mut key_counts: HashMap<String, usize> = HashMap::new();
+        let mut covered = vec![false; block.len()];
+        for entry in &entries {
+            let canonical = unquote_key(&entry.key);
+            *key_counts.entry(canonical).or_insert(0) += 1;
+            for slot in &mut covered[entry.header_idx..entry.end_idx] {
+                *slot = true;
+            }
+        }
+
         let mut extras = Vec::new();
-        for key in fm.keys() {
-            if BUILTIN_KEYS.contains(&key) {
+        let mut reported: BTreeSet<String> = BTreeSet::new();
+
+        for (idx, (line, _)) in block.iter().enumerate() {
+            if !covered[idx] && !is_trivia_line(line) {
+                extras.push(TransferExtra {
+                    name: "frontmatter".to_string(),
+                    value: line.trim().to_string(),
+                    reason: "unparsed frontmatter line must be rewritten before moving to a non-Markdown target"
+                        .to_string(),
+                    frontmatter_key: None,
+                    non_droppable: true,
+                    blocks_markdown_target: false,
+                });
+                break;
+            }
+        }
+
+        for entry in &entries {
+            let canonical = unquote_key(&entry.key);
+            let count = key_counts.get(&canonical).copied().unwrap_or(0);
+            let is_quoted_key = entry.key != canonical;
+            let continuation = &block[entry.header_idx + 1..entry.end_idx];
+            let has_non_trivia_cont = continuation.iter().any(|(l, _)| !is_trivia_line(l));
+
+            if BUILTIN_KEYS.contains(&canonical.as_str()) {
+                if count > 1 || is_quoted_key {
+                    if reported.insert(canonical.clone()) {
+                        extras.push(TransferExtra {
+                            name: canonical.clone(),
+                            value: if count > 1 {
+                                "<duplicate>".to_string()
+                            } else {
+                                entry.key.clone()
+                            },
+                            reason: "duplicate or quoted built-in key in frontmatter — keep a single plain entry first"
+                                .to_string(),
+                            frontmatter_key: Some(canonical),
+                            non_droppable: true,
+                            blocks_markdown_target: true,
+                        });
+                    }
+                    continue;
+                }
+                match canonical.as_str() {
+                    "uid" | "key" | "title" | "state" | "due" => {
+                        if has_non_trivia_cont || !is_readable_one_line_scalar(&entry.header_value)
+                        {
+                            extras.push(TransferExtra {
+                                name: canonical,
+                                value: entry.header_value.clone(),
+                                reason: "must be rewritten on one line before moving to a non-Markdown target"
+                                    .to_string(),
+                                frontmatter_key: None,
+                                non_droppable: true,
+                                blocks_markdown_target: false,
+                            });
+                        }
+                    }
+                    "created" | "updated" => {
+                        let valid_ts = !has_non_trivia_cont
+                            && is_readable_one_line_scalar(&entry.header_value)
+                            && fm
+                                .get(&canonical)
+                                .is_some_and(|s| s.parse::<jiff::Timestamp>().is_ok());
+                        if !valid_ts {
+                            extras.push(TransferExtra {
+                                name: canonical,
+                                value: entry.header_value.clone(),
+                                reason: "must be rewritten as a date with time (RFC 3339 timestamp) before moving to a non-Markdown target"
+                                    .to_string(),
+                                frontmatter_key: None,
+                                non_droppable: true,
+                                blocks_markdown_target: false,
+                            });
+                        }
+                    }
+                    "tags" => {
+                        if !is_readable_list_entry(&entry.header_value, continuation, false) {
+                            extras.push(TransferExtra {
+                                name: canonical,
+                                value: entry.header_value.clone(),
+                                reason: "must be rewritten on one line or as a block list of one-line items before moving to a non-Markdown target"
+                                    .to_string(),
+                                frontmatter_key: None,
+                                non_droppable: true,
+                                blocks_markdown_target: false,
+                            });
+                        }
+                    }
+                    "depends_on" => {
+                        let deps = fm.dependencies();
+                        let valid_deps =
+                            is_readable_list_entry(&entry.header_value, continuation, true)
+                                && deps.iter().all(|d| {
+                                    d != "<malformed depends_on>" && TaskUid::parse(d).is_some()
+                                });
+                        if !valid_deps {
+                            extras.push(TransferExtra {
+                                name: canonical,
+                                value: entry.header_value.clone(),
+                                reason: "must be rewritten on one line or as a block list of task UIDs before moving to a non-Markdown target"
+                                    .to_string(),
+                                frontmatter_key: None,
+                                non_droppable: true,
+                                blocks_markdown_target: false,
+                            });
+                        }
+                    }
+                    "priority" => {
+                        let valid_prio = !has_non_trivia_cont
+                            && is_readable_one_line_scalar(&entry.header_value)
+                            && matches!(fm.get("priority"), Some("high" | "normal" | "low"));
+                        if !valid_prio {
+                            extras.push(TransferExtra {
+                                name: "priority".to_string(),
+                                value: fm
+                                    .get("priority")
+                                    .unwrap_or(&entry.header_value)
+                                    .to_string(),
+                                reason: "non-standard or multi-line priority is normalized to normal in target"
+                                    .to_string(),
+                                frontmatter_key: None,
+                                non_droppable: false,
+                                blocks_markdown_target: false,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
                 continue;
             }
-            if let Some(def) = cfg.fields.iter().find(|d| d.name == key) {
-                if !matches!(def.ty, FieldType::ListStr) && fm.get(key).is_none() {
+
+            if !reported.insert(canonical.clone()) {
+                continue;
+            }
+
+            if let Some(def) = cfg.fields.iter().find(|d| d.name == canonical) {
+                if count > 1 || is_quoted_key {
                     extras.push(TransferExtra {
-                        name: key.to_string(),
-                        value: "<nested>".to_string(),
-                        reason: "nested or non-scalar value cannot be stored in target".to_string(),
-                        frontmatter_key: Some(key.to_string()),
+                        name: canonical.clone(),
+                        value: "<duplicate>".to_string(),
+                        reason:
+                            "duplicate or quoted frontmatter key cannot be stored cleanly in target"
+                                .to_string(),
+                        frontmatter_key: None,
+                        non_droppable: false,
+                        blocks_markdown_target: false,
+                    });
+                    continue;
+                }
+                if matches!(def.ty, FieldType::ListStr) {
+                    if !is_readable_list_entry(&entry.header_value, continuation, false) {
+                        extras.push(TransferExtra {
+                            name: canonical.clone(),
+                            value: if entry.header_value.is_empty() {
+                                "<block>".to_string()
+                            } else {
+                                entry.header_value.clone()
+                            },
+                            reason: "multi-line or nested list value cannot be read completely for non-Markdown target"
+                                .to_string(),
+                            frontmatter_key: None,
+                            non_droppable: false,
+                            blocks_markdown_target: false,
+                        });
+                    }
+                } else if has_non_trivia_cont
+                    || !is_readable_one_line_scalar(&entry.header_value)
+                    || fm.get(&canonical).is_none()
+                {
+                    extras.push(TransferExtra {
+                        name: canonical.clone(),
+                        value: if entry.header_value.is_empty() {
+                            "<nested>".to_string()
+                        } else {
+                            entry.header_value.clone()
+                        },
+                        reason: "multi-line or non-scalar value cannot be read completely for non-Markdown target"
+                            .to_string(),
+                        frontmatter_key: None,
+                        non_droppable: false,
+                        blocks_markdown_target: false,
                     });
                 }
                 continue;
             }
-            let value = if let Some(raw) = fm.raw(key) {
+
+            let value = if count > 1 {
+                "<duplicate>".to_string()
+            } else if !has_non_trivia_cont && !entry.header_value.is_empty() {
+                entry.header_value.clone()
+            } else if let Some(raw) = fm.raw(&canonical) {
                 raw.to_string()
             } else {
-                let list = fm.list(key);
+                let list = fm.list(&canonical);
                 if !list.is_empty() {
                     list.join(", ")
                 } else {
@@ -1199,31 +1394,53 @@ impl Backend for MarkdownBackend {
                 }
             };
             extras.push(TransferExtra {
-                name: key.to_string(),
+                name: canonical.clone(),
                 value,
                 reason: "undeclared frontmatter key cannot be stored in target".to_string(),
-                frontmatter_key: Some(key.to_string()),
+                frontmatter_key: Some(canonical),
+                non_droppable: false,
+                blocks_markdown_target: false,
             });
         }
-        if let Some(raw_prio) = fm.get("priority")
-            && !matches!(raw_prio, "high" | "normal" | "low")
-        {
-            extras.push(TransferExtra {
-                name: "priority".to_string(),
-                value: raw_prio.to_string(),
-                reason: "non-standard priority is normalized to normal in target".to_string(),
-                frontmatter_key: None,
-            });
-        }
+
         if frontmatter_has_comments(&text.text) {
             extras.push(TransferExtra {
                 name: "frontmatter comments".to_string(),
                 value: "# ...".to_string(),
                 reason: "YAML frontmatter comments cannot be stored in target".to_string(),
                 frontmatter_key: None,
+                non_droppable: false,
+                blocks_markdown_target: false,
             });
         }
         Ok(extras)
+    }
+
+    fn preview_transferred_markdown(
+        &self,
+        task: &Task,
+        source_text: &str,
+        dropped_fields: &[String],
+        state_mapped: bool,
+    ) -> Result<Option<Task>, BackendError> {
+        let out = render_transferred_markdown(task, source_text, dropped_fields, state_mapped);
+        let parsed = self.parse_task(&self.root.join("preview.md"), &out)?;
+        Ok(parsed.map(|(t, _)| t))
+    }
+
+    fn inspect_task_uid_at_path(
+        &self,
+        path: &Path,
+    ) -> Result<Option<Option<TaskUid>>, BackendError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => match self.read_task(path) {
+                Ok(Some(task)) => Ok(Some(Some(task.uid))),
+                Ok(None) | Err(_) => Ok(Some(None)),
+            },
+            Ok(_) => Ok(Some(None)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Ok(Some(None)),
+        }
     }
 
     fn write_transferred_markdown(
@@ -1251,29 +1468,7 @@ impl Backend for MarkdownBackend {
                 None => return Err(BackendError::RevisionMismatch),
             }
         }
-        let mut owned_edits: Vec<(String, Option<String>)> = vec![
-            ("key".to_string(), Some(task.key.to_string())),
-            ("updated".to_string(), Some(task.updated.to_string())),
-        ];
-        if state_mapped {
-            owned_edits.push(("state".to_string(), Some(render_state(&task.state))));
-        }
-        for name in dropped_fields {
-            owned_edits.push((name, None));
-        }
-        if let Some(fm) = parse_frontmatter(&source_text) {
-            if fm.keys().any(|k| k == "renumbered_from") {
-                owned_edits.push(("renumbered_from".to_string(), None));
-            }
-            if fm.keys().any(|k| k == "possible_duplicate_of") {
-                owned_edits.push(("possible_duplicate_of".to_string(), None));
-            }
-        }
-        let edit_refs: Vec<(&str, Option<String>)> = owned_edits
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.clone()))
-            .collect();
-        let out = splice(&source_text, &edit_refs);
+        let out = render_transferred_markdown(&task, &source_text, &dropped_fields, state_mapped);
         match existing {
             Some(path) => Self::write_atomic(&path, &out)?,
             None => {
@@ -1286,6 +1481,37 @@ impl Backend for MarkdownBackend {
         }
         Ok(revision(&task))
     }
+}
+
+fn render_transferred_markdown(
+    task: &Task,
+    source_text: &str,
+    dropped_fields: &[String],
+    state_mapped: bool,
+) -> String {
+    let mut owned_edits: Vec<(String, Option<String>)> = vec![
+        ("key".to_string(), Some(task.key.to_string())),
+        ("updated".to_string(), Some(task.updated.to_string())),
+    ];
+    if state_mapped {
+        owned_edits.push(("state".to_string(), Some(render_state(&task.state))));
+    }
+    for name in dropped_fields {
+        owned_edits.push((name.clone(), None));
+    }
+    if let Some(fm) = parse_frontmatter(source_text) {
+        if fm.keys().any(|k| k == "renumbered_from") {
+            owned_edits.push(("renumbered_from".to_string(), None));
+        }
+        if fm.keys().any(|k| k == "possible_duplicate_of") {
+            owned_edits.push(("possible_duplicate_of".to_string(), None));
+        }
+    }
+    let edit_refs: Vec<(&str, Option<String>)> = owned_edits
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    splice(source_text, &edit_refs)
 }
 
 fn hard_link_unsupported(e: &std::io::Error) -> bool {

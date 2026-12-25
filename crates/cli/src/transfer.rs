@@ -105,6 +105,8 @@ struct PreviewTaskOutput {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     incompatible_fields: Vec<FieldMismatchOutput>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    frontmatter_errors: Vec<FieldMismatchOutput>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     missing_required_fields: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     state_error: Option<String>,
@@ -427,6 +429,7 @@ pub(crate) fn run(
                     compatible_fields: target_task.fields.clone(),
                     dropped_fields: Vec::new(),
                     field_errors: Vec::new(),
+                    frontmatter_errors: Vec::new(),
                     missing_required_fields: Vec::new(),
                     due_error: None,
                     validation_error: None,
@@ -470,6 +473,7 @@ pub(crate) fn run(
                     compatible_fields: BTreeMap::new(),
                     dropped_fields: Vec::new(),
                     field_errors: Vec::new(),
+                    frontmatter_errors: Vec::new(),
                     missing_required_fields: Vec::new(),
                     due_error: None,
                     validation_error: None,
@@ -481,6 +485,33 @@ pub(crate) fn run(
                 });
             }
         }
+    }
+
+    if target_supports_raw
+        && items.iter().any(|item| {
+            !item.has_blockers()
+                && item.source_text.is_some()
+                && item.resuming.is_none()
+                && item.already_moved.is_none()
+        })
+    {
+        run_locked(reg, &target, |target_app| {
+            for item in &mut items {
+                if !item.has_blockers()
+                    && item.source_text.is_some()
+                    && item.resuming.is_none()
+                    && item.already_moved.is_none()
+                    && let Err(reason) = target_app.verify_markdown_transfer_plan(item, &dst_cfg)
+                {
+                    item.frontmatter_errors.push(cadet_app::FieldMismatch {
+                        name: "frontmatter".to_string(),
+                        value: String::new(),
+                        reason,
+                    });
+                }
+            }
+            Ok(())
+        })?;
     }
 
     let order = topological_order(&items);
@@ -1039,6 +1070,15 @@ fn print_preview(
                             reason: m.reason.clone(),
                         })
                         .collect(),
+                    frontmatter_errors: item
+                        .frontmatter_errors
+                        .iter()
+                        .map(|m| FieldMismatchOutput {
+                            name: m.name.clone(),
+                            value: m.value.clone(),
+                            reason: m.reason.clone(),
+                        })
+                        .collect(),
                     missing_required_fields: item.missing_required_fields.clone(),
                     state_error: item.state_error.clone(),
                     due_error: item.due_error.clone(),
@@ -1122,6 +1162,16 @@ fn print_preview(
                     "  field `{}` = `{}`: {} (pass `--drop-fields` to drop)",
                     terminal_safe(&m.name),
                     terminal_safe(&m.value),
+                    terminal_safe(&m.reason),
+                ),
+            );
+        }
+        for m in &item.frontmatter_errors {
+            output::push_line(
+                &mut out,
+                format_args!(
+                    "  frontmatter `{}`: {}",
+                    terminal_safe(&m.name),
                     terminal_safe(&m.reason),
                 ),
             );

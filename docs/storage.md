@@ -97,7 +97,13 @@ When a task is transferred out of a Markdown project, Cadet writes a forwarding 
 renamed into place). Markdown-to-Markdown transfers preserve the source file's raw frontmatter
 (including unmanaged keys, nested maps, comments, and non-standard priorities) by splicing only the
 fields the move changes (`key`, `updated`, a mapped `state`, and any dropped declared fields) into
-a temporary file before linking it into place without overwriting existing files. Because
+a temporary file before linking it into place without overwriting existing files (falling back to
+`create_new` + write + `sync_all` when the filesystem does not support hard links). Before any
+intent is written, Cadet refuses duplicate or quoted built-in keys and verifies the spliced
+Markdown in memory against the planned task; moving from Markdown to `local-db` additionally
+requires every frontmatter entry to use a single-line scalar, one-line list, or single-line-item
+block list with each key once and parseable timestamps/dependencies (non-built-in fields may be
+dropped with `--drop-fields`; unreadable built-in keys are refused until rewritten). Because
 `transferred/` is a non-hidden directory and holds one `.toml` file
 per key, sync tools replicate it cleanly, concurrent moves on two machines merge without conflict,
 and older Cadet versions ignore `.toml` files during Markdown scans. Each file stores `key`,

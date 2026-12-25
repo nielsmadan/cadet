@@ -585,6 +585,7 @@ pub struct TaskPlan {
     pub compatible_fields: BTreeMap<String, FieldValue>,
     pub dropped_fields: Vec<FieldMismatch>,
     pub field_errors: Vec<FieldMismatch>,
+    pub frontmatter_errors: Vec<FieldMismatch>,
     pub missing_required_fields: Vec<String>,
     pub due_error: Option<String>,
     pub validation_error: Option<String>,
@@ -596,6 +597,7 @@ impl TaskPlan {
     pub fn has_blockers(&self) -> bool {
         self.state_error.is_some()
             || !self.field_errors.is_empty()
+            || !self.frontmatter_errors.is_empty()
             || !self.missing_required_fields.is_empty()
             || self.due_error.is_some()
             || self.validation_error.is_some()
@@ -813,6 +815,7 @@ pub fn check_task_compatibility_with_extras(
     let mut compatible_fields = BTreeMap::new();
     let mut dropped_fields = Vec::new();
     let mut field_errors = Vec::new();
+    let mut frontmatter_errors = Vec::new();
     let mut dropped_frontmatter_keys = Vec::new();
 
     for (name, value) in &task.fields {
@@ -848,6 +851,16 @@ pub fn check_task_compatibility_with_extras(
     let source_text_hash = source_text.as_deref().map(text_hash);
     let preserve_raw_markdown = target_supports_raw_markdown && source_text.is_some();
     for extra in source_extras {
+        if extra.non_droppable {
+            if extra.blocks_markdown_target || !preserve_raw_markdown {
+                frontmatter_errors.push(FieldMismatch {
+                    name: extra.name.clone(),
+                    value: extra.value.clone(),
+                    reason: extra.reason.clone(),
+                });
+            }
+            continue;
+        }
         if preserve_raw_markdown {
             if let Some(fm_key) = &extra.frontmatter_key
                 && dst_cfg.fields.iter().any(|d| d.name == *fm_key)
@@ -870,14 +883,17 @@ pub fn check_task_compatibility_with_extras(
             }
             continue;
         }
+        compatible_fields.remove(&extra.name);
         let mismatch = FieldMismatch {
             name: extra.name.clone(),
             value: extra.value.clone(),
             reason: extra.reason.clone(),
         };
         if drop_fields {
-            dropped_fields.push(mismatch);
-        } else {
+            if !dropped_fields.iter().any(|m| m.name == mismatch.name) {
+                dropped_fields.push(mismatch);
+            }
+        } else if !field_errors.iter().any(|m| m.name == mismatch.name) {
             field_errors.push(mismatch);
         }
     }
@@ -982,6 +998,7 @@ pub fn check_task_compatibility_with_extras(
         compatible_fields,
         dropped_fields,
         field_errors,
+        frontmatter_errors,
         missing_required_fields,
         due_error,
         validation_error,
@@ -1529,6 +1546,14 @@ fn execute_one_local_locked(
                     item.from_key, plan.from_project
                 )));
             }
+            if item.source_text.is_some() {
+                runner.with_target(|target_app| {
+                    let dst_cfg = target_app.load_project()?;
+                    target_app
+                        .verify_markdown_transfer_plan(item, &dst_cfg)
+                        .map_err(AppError::Refused)
+                })?;
+            }
             let fresh = OpenTransfer {
                 version: INTENT_VERSION,
                 uid: item.uid.as_str().to_string(),
@@ -1767,6 +1792,9 @@ fn execute_one_local_locked(
                     for m in &recomputed.field_errors {
                         reasons.push(format!("`{}` ({})", m.name, m.reason));
                     }
+                    for m in &recomputed.frontmatter_errors {
+                        reasons.push(format!("`{}` ({})", m.name, m.reason));
+                    }
                     for req in &recomputed.missing_required_fields {
                         reasons.push(format!("missing required field `{req}`"));
                     }
@@ -1951,9 +1979,8 @@ pub fn cancel_open_transfer_with_options(
             }
             None => {}
         }
-        if let Some(ref p) = intent.source_path
-            && std::fs::symlink_metadata(p).is_ok()
-        {
+        if source_app.source_path_still_holds_or_unreadable(intent.source_path.as_deref(), &uid) {
+            let p = intent.source_path.as_deref().unwrap_or("");
             return Err(AppError::Refused(format!(
                 "cannot cancel {}: source file `{p}` still exists on disk (it may have conflict markers or unreadable metadata) — repair it before cancelling",
                 intent.source_key
@@ -2053,6 +2080,66 @@ impl App {
 
     pub fn task_location_path(&self, uid: &TaskUid) -> Result<Option<String>, AppError> {
         Ok(self.backend.location_of(uid.clone())?)
+    }
+
+    pub fn verify_markdown_transfer_plan(
+        &self,
+        plan: &TaskPlan,
+        dst_cfg: &ProjectConfig,
+    ) -> Result<(), String> {
+        if !self.backend.supports_raw_markdown() {
+            return Ok(());
+        }
+        let Some(raw) = plan.source_text.as_deref() else {
+            return Ok(());
+        };
+        let preview_task = build_target_task(
+            &plan.source_task,
+            TaskKey::new(dst_cfg.prefix.clone(), 1),
+            plan.target_state.clone(),
+            plan.compatible_fields.clone(),
+            plan.source_task.updated,
+        );
+        let parsed = self
+            .backend
+            .preview_transferred_markdown(
+                &preview_task,
+                raw,
+                &plan.dropped_frontmatter_keys,
+                plan.state_mapped,
+            )
+            .map_err(|e| format!("cannot splice Markdown for {}: {e}", plan.from_key))?;
+        let Some(parsed) = parsed else {
+            return Err(format!(
+                "spliced Markdown for {} could not be parsed back as a task",
+                plan.from_key
+            ));
+        };
+        if parsed.key != preview_task.key
+            || parsed.state != preview_task.state
+            || revision(&parsed) != revision(&preview_task)
+        {
+            return Err(format!(
+                "spliced Markdown for {} would not match the planned task (check for duplicate or malformed frontmatter keys)",
+                plan.from_key
+            ));
+        }
+        Ok(())
+    }
+
+    fn source_path_still_holds_or_unreadable(
+        &self,
+        source_path: Option<&str>,
+        uid: &TaskUid,
+    ) -> bool {
+        let Some(p) = source_path else {
+            return false;
+        };
+        match self.backend.inspect_task_uid_at_path(Path::new(p)) {
+            Ok(None) => false,
+            Ok(Some(Some(found_uid))) => found_uid == *uid,
+            Ok(Some(None)) | Err(_) => true,
+        }
     }
 
     fn ensure_target_key_fits(
@@ -2497,9 +2584,10 @@ impl App {
         self.seed_path_hint(&record.uid);
         let current = self.backend.get(record.uid.clone())?;
         let Some(current) = current else {
-            if let Some(ref p) = intent.source_path
-                && std::fs::symlink_metadata(p).is_ok()
+            if self
+                .source_path_still_holds_or_unreadable(intent.source_path.as_deref(), &record.uid)
             {
+                let p = intent.source_path.as_deref().unwrap_or("");
                 return Err(AppError::Refused(format!(
                     "cannot finish removing {}: source file `{p}` still exists on disk (it may have conflict markers or unreadable metadata) — repair or remove it before finishing",
                     record.from_key
@@ -2648,6 +2736,16 @@ impl App {
                                 "unfinished transfer for {} was finished or cancelled by another command — run again to check its current state",
                                 item.from_key
                             ),
+                        });
+                        break;
+                    }
+                    if item.source_text.is_some()
+                        && let Err(reason) = self.verify_markdown_transfer_plan(item, &cfg)
+                    {
+                        batch_failed = Some(TransferFailure {
+                            from_key: item.from_key.clone(),
+                            uid: item.uid.clone(),
+                            error: reason,
                         });
                         break;
                     }
@@ -3029,9 +3127,11 @@ impl App {
             self.seed_path_hint(&record.uid);
             match self.backend.get(record.uid.clone())? {
                 None => {
-                    if let Some(ref p) = intent.source_path
-                        && std::fs::symlink_metadata(p).is_ok()
-                    {
+                    if self.source_path_still_holds_or_unreadable(
+                        intent.source_path.as_deref(),
+                        &record.uid,
+                    ) {
+                        let p = intent.source_path.as_deref().unwrap_or("");
                         source_failed = Some(TransferFailure {
                             from_key: record.from_key.clone(),
                             uid: record.uid,
