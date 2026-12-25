@@ -713,8 +713,10 @@ mod tests {
     #[test]
     fn worker_drop_skips_queued_background_refreshes() {
         let home = tempfile::tempdir().unwrap();
-        let worker = CadetWorker::with_local_thread(home.path().into(), |shared, queue| {
+        let (holding, held) = std::sync::mpsc::channel();
+        let worker = CadetWorker::with_local_thread(home.path().into(), move |shared, queue| {
             let first = queue.next().expect("a refresh to hold");
+            holding.send(()).unwrap();
             queue.wait_while(Duration::MAX, |state| !state.closing);
             shared.send(shared.execute(first));
             shared.run_local(queue);
@@ -727,9 +729,7 @@ mod tests {
                 today: today(),
             }));
         }
-        worker
-            .local
-            .wait_while(Duration::MAX, |state| !state.running);
+        held.recv().unwrap();
 
         drop(worker);
 
