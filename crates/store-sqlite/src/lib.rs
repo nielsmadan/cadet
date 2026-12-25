@@ -1469,6 +1469,24 @@ impl SqliteIndex {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    pub fn other_project_uids(
+        &self,
+        exclude_project: &str,
+    ) -> Result<BTreeMap<String, Vec<String>>, IndexError> {
+        let mut st = self
+            .conn
+            .prepare("SELECT uid, project FROM tasks WHERE project != ?1 ORDER BY uid, project")?;
+        let rows = st.query_map(params![exclude_project], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for row in rows {
+            let (uid, proj) = row?;
+            map.entry(uid).or_default().push(proj);
+        }
+        Ok(map)
+    }
+
     /// Removes a single uid from every table that names it — the narrow, uid-scoped
     /// counterpart to `clear` (which is project-wide). For when the caller
     /// already knows, with certainty, that this exact task is gone (an

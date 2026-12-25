@@ -155,7 +155,10 @@ otherwise stays a thin caller of `App`. The server applies client writes through
      the reconciled `index.db` full-task cache on authoritative cursor backends). For links
      pointing outside the current project, Cadet uses `index.db` as a hint and reads only the
      target local project(s) fresh without acquiring a second project lock (and without
-     migrating, creating files, or writing to the other project). Cadet computes direct waits
+     migrating, creating files, or writing to the other project; for `local-db`, the database
+     content is never changed, though SQLite may still put `.db-wal` and `.db-shm` side files
+     beside it, so in a read-only folder the project counts as unreadable and the task waits).
+     Cadet computes direct waits
      and invalid graph paths from UID edges and each owning project's configured terminal
      states; `--eligible` filters waits out of the list. The scan is shared across the list,
      and claim rechecks prerequisites under the project's own lock. A dependency edit and

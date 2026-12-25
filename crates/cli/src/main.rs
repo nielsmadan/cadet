@@ -2732,7 +2732,7 @@ fn run_in_project(
                             || app.get_by_key(&key)?.depends_on.contains(&prerequisite))
                     {
                         prerequisite
-                    } else if let Some((proj_id, key_str)) = prerequisite.trim().split_once('/') {
+                    } else if let Some((proj_id, key_str)) = prerequisite.trim().rsplit_once('/') {
                         let target_key = TaskKey::parse(key_str.trim()).ok_or_else(|| {
                             format!("`{}` is not a task key", prerequisite.trim())
                         })?;

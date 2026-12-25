@@ -1133,6 +1133,31 @@ mod tests {
             .put_task(
                 "served",
                 linked,
+                Some(rev.clone()),
+                WriteIntent {
+                    command: None,
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    normalize_due_spelling: false,
+                    set: std::collections::BTreeSet::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("unserved"), "{err}");
+        assert!(!err.contains("UNS-1"), "{err}");
+        assert!(!err.contains("Secret unserved title"), "{err}");
+        assert!(!err.contains("todo"), "{err}");
+
+        let unknown_uid = cadet_core::TaskUid::generate();
+        let mut linked_unknown = current.clone();
+        linked_unknown
+            .depends_on
+            .push(unknown_uid.as_str().to_string());
+        let unknown_err = storage
+            .put_task(
+                "served",
+                linked_unknown,
                 Some(rev),
                 WriteIntent {
                     command: None,
@@ -1144,10 +1169,9 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("missing prerequisite"), "{err}");
-        assert!(!err.contains("unserved"), "{err}");
-        assert!(!err.contains("UNS-1"), "{err}");
-        assert!(!err.contains("Secret unserved title"), "{err}");
-        assert!(!err.contains("todo"), "{err}");
+        assert_eq!(
+            err.replace(uns_uid.as_str(), "<UID>"),
+            unknown_err.replace(unknown_uid.as_str(), "<UID>")
+        );
     }
 }

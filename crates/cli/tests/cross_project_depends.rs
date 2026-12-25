@@ -668,3 +668,101 @@ fn duplicate_uid_reached_through_foreign_task_blocks_consistently() {
         "invalid_dependency",
     );
 }
+
+#[test]
+fn unreadable_hinted_project_blocks_even_when_other_project_has_uid() {
+    let h = Home::new();
+    let alf_dir = h.add_markdown("alf", "ALF");
+    let bet_dir = h.add_markdown("bet", "BET");
+    let gam_dir = h.add_markdown("gam", "GAM");
+    add_owner_and_shipped(&alf_dir.join("project.toml"), false);
+
+    h.ok(Some("alf"), &["add", "Alpha local"]);
+    h.ok(Some("alf"), &["add", "Alpha waits foreign"]);
+    h.ok(Some("alf"), &["add", "Alpha waits local"]);
+    h.ok(Some("bet"), &["add", "Beta target"]);
+    h.ok(Some("gam"), &["add", "Gamma dup"]);
+
+    h.ok(Some("alf"), &["depends", "add", "ALF-2", "BET-1"]);
+    h.ok(Some("alf"), &["depends", "add", "ALF-3", "ALF-1"]);
+    h.ok(Some("bet"), &["done", "BET-1"]);
+    h.ok(Some("alf"), &["done", "ALF-1"]);
+
+    let bet_uid = h.show("bet", "BET-1")["uid"].as_str().unwrap().to_string();
+    let alf1_uid = h.show("alf", "ALF-1")["uid"].as_str().unwrap().to_string();
+
+    let gam_file = std::fs::read_dir(&gam_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "md"))
+        .unwrap();
+    let gam_src = std::fs::read_to_string(&gam_file).unwrap();
+    let gam_uid = h.show("gam", "GAM-1")["uid"].as_str().unwrap().to_string();
+    std::fs::write(&gam_file, gam_src.replace(&gam_uid, &bet_uid)).unwrap();
+    h.ok(Some("gam"), &["ls"]);
+    std::fs::remove_dir_all(&gam_dir).unwrap();
+
+    let shown2 = h.show("alf", "ALF-2");
+    assert_eq!(shown2["waits"][0]["reason"], "unreadable_project");
+    assert!(!h.eligible_keys("alf").contains(&"ALF-2".to_string()));
+    let uid2 = shown2["uid"].as_str().unwrap().to_string();
+    h.fail(
+        Some("alf"),
+        &[
+            "claim", "ALF-2", "--uid", &uid2, "--owner", "bob", "--from", "todo", "--to", "doing",
+        ],
+        "unreadable_project",
+    );
+
+    let bet_file = std::fs::read_dir(&bet_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "md"))
+        .unwrap();
+    let bet_src = std::fs::read_to_string(&bet_file).unwrap();
+    std::fs::write(&bet_file, bet_src.replace(&bet_uid, &alf1_uid)).unwrap();
+    h.ok(Some("bet"), &["ls"]);
+    std::fs::remove_dir_all(&bet_dir).unwrap();
+
+    let shown3 = h.show("alf", "ALF-3");
+    assert_eq!(shown3["waits"][0]["reason"], "unreadable_project");
+    assert!(!h.eligible_keys("alf").contains(&"ALF-3".to_string()));
+    let uid3 = shown3["uid"].as_str().unwrap().to_string();
+    h.fail(
+        Some("alf"),
+        &[
+            "claim", "ALF-3", "--uid", &uid3, "--owner", "bob", "--from", "todo", "--to", "doing",
+        ],
+        "unreadable_project",
+    );
+}
+
+#[test]
+fn project_id_with_slash_resolves_by_last_slash() {
+    let h = Home::new();
+    h.add_markdown("alf", "ALF");
+    h.add_markdown("team/core", "COR");
+    h.ok(Some("alf"), &["add", "Alpha task"]);
+    h.ok(Some("team/core"), &["add", "Core task"]);
+    h.ok(Some("alf"), &["depends", "add", "ALF-1", "team/core/COR-1"]);
+    let shown = h.show("alf", "ALF-1");
+    assert_eq!(shown["waits"][0]["project"], "team/core");
+    assert_eq!(shown["waits"][0]["key"], "COR-1");
+}
+
+#[test]
+fn local_db_without_task_dependencies_table_is_readable_for_delete_and_links() {
+    let h = Home::new();
+    h.add_markdown("alf", "ALF");
+    let beta_db = h.add_local_db("beta", "BET");
+    h.ok(Some("alf"), &["add", "Alpha task"]);
+    h.ok(Some("beta"), &["add", "Beta task"]);
+
+    let conn = rusqlite::Connection::open(&beta_db).unwrap();
+    conn.execute_batch("DROP TABLE task_dependencies").unwrap();
+    drop(conn);
+
+    h.ok(Some("alf"), &["rm", "ALF-1"]);
+}

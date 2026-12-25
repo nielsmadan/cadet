@@ -43,6 +43,7 @@ These items are current limitations, not implemented behavior.
 - Changing a project's `prefix` leaves every existing task on the old prefix, and `cadet set` and `cadet mv` then refuse each of them with a foreign-prefix error; nothing migrates the keys.
 - Homes that already share a prefix across two projects keep working, and attaching an existing remote project or registering a folder with an existing `project.toml` can bring a shared prefix along (`cadet doctor` reports shared prefixes; use `--project <id>` to disambiguate).
 - On a remote client, `ls --eligible` cannot see prerequisites in projects the server does not serve and keeps those tasks out of the eligible list, while `claim` sends the request to the server so the server decides against all projects there.
+- A second copy of a task UID in another local project is noticed only once Cadet has opened the project that holds it (Cadet does not scan every other project on every claim).
 - Offline or cached `show` and `ls` (`--cached` or an unreachable remote) read only the project's own cache and report prerequisites in other projects as `missing`.
 
 - `dirs` patterns cannot select a source's project; use `--project`, `CADET_PROJECT` or `cadet project use`.

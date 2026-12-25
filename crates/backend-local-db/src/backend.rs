@@ -317,6 +317,17 @@ impl LocalDbBackend {
     }
 
     fn load_dependencies(&self, uid: &TaskUid) -> Result<Vec<String>, BackendError> {
+        let has_table: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_dependencies')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Self::io)?;
+        if !has_table {
+            return Ok(Vec::new());
+        }
         let mut st = self
             .conn
             .prepare("SELECT prerequisite FROM task_dependencies WHERE uid = ?1 ORDER BY ord")

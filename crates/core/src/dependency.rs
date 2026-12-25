@@ -181,14 +181,24 @@ impl<'a> DependencyGraph<'a> {
 
     pub fn invalid_only_due_to_missing(&self, uid: &str) -> bool {
         let mut visiting = BTreeSet::new();
-        self.check_only_missing(uid, &mut visiting)
+        let mut memo = BTreeMap::new();
+        self.check_only_missing(uid, &mut visiting, &mut memo)
     }
 
-    fn check_only_missing(&self, uid: &str, visiting: &mut BTreeSet<String>) -> bool {
+    fn check_only_missing(
+        &self,
+        uid: &str,
+        visiting: &mut BTreeSet<String>,
+        memo: &mut BTreeMap<String, bool>,
+    ) -> bool {
+        if let Some(&cached) = memo.get(uid) {
+            return cached;
+        }
         let Some(node) = self.tasks.get(uid) else {
             return !self.foreign_errors.contains_key(uid) && self.missing_reason == "missing";
         };
         if self.ambiguous.contains(uid) || self.unsafe_uids.contains(uid) {
+            memo.insert(uid.to_string(), false);
             return false;
         }
         if !visiting.insert(uid.to_string()) {
@@ -203,10 +213,11 @@ impl<'a> DependencyGraph<'a> {
             }
             match self.tasks.get(&target) {
                 None => self.missing_reason == "missing",
-                Some(_) => self.check_only_missing(&target, visiting),
+                Some(_) => self.check_only_missing(&target, visiting, memo),
             }
         });
         visiting.remove(uid);
+        memo.insert(uid.to_string(), ok);
         ok
     }
 
@@ -246,5 +257,61 @@ impl<'a> DependencyGraph<'a> {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{TaskKey, TaskUid};
+
+    fn make_task(uid: &TaskUid, num: u32, deps: Vec<String>) -> Task {
+        Task {
+            uid: uid.clone(),
+            key: TaskKey {
+                prefix: "T".into(),
+                number: num,
+            },
+            title: format!("Task {num}"),
+            state: "done".into(),
+            priority: crate::Priority::Normal,
+            tags: Vec::new(),
+            due: None,
+            created: jiff::Timestamp::UNIX_EPOCH,
+            updated: jiff::Timestamp::UNIX_EPOCH,
+            depends_on: deps,
+            fields: BTreeMap::new(),
+            body: String::new(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+        }
+    }
+
+    #[test]
+    fn invalid_only_due_to_missing_handles_30_layer_diamond() {
+        let missing = TaskUid::generate();
+        let mut tasks = Vec::new();
+        let mut prev_pair: Vec<TaskUid> = vec![missing.clone()];
+        let mut num = 1u32;
+        for _ in 0..30 {
+            let a = TaskUid::generate();
+            let b = TaskUid::generate();
+            let deps: Vec<String> = prev_pair.iter().map(|u| u.as_str().to_string()).collect();
+            tasks.push(make_task(&a, num, deps.clone()));
+            num += 1;
+            tasks.push(make_task(&b, num, deps));
+            num += 1;
+            prev_pair = vec![a, b];
+        }
+        let top = TaskUid::generate();
+        tasks.push(make_task(
+            &top,
+            num,
+            prev_pair.iter().map(|u| u.as_str().to_string()).collect(),
+        ));
+        let terminal = vec!["done".to_string()];
+        let unsafe_uids = BTreeSet::new();
+        let graph = DependencyGraph::new(tasks.iter(), &terminal, &unsafe_uids);
+        assert!(graph.invalid_only_due_to_missing(top.as_str()));
     }
 }

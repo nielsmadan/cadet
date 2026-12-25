@@ -288,12 +288,19 @@ impl App {
         let mut walk = ForeignWalk::new(&snapshot.tasks);
         walk.expand(root_links);
 
+        if walk.queue.is_empty() && walk.pending_local_dups.is_empty() {
+            return;
+        }
+        let other_uids = self
+            .index
+            .other_project_uids(&self.project)
+            .unwrap_or_default();
         let mut initial_dups: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for uid in walk.pending_local_dups.drain(..) {
-            if let Ok(hints) = self.index.projects_holding_uid(&uid, &self.project)
+            if let Some(hints) = other_uids.get(&uid)
                 && !hints.is_empty()
             {
-                initial_dups.insert(uid, hints);
+                initial_dups.insert(uid, hints.clone());
             }
         }
         if walk.queue.is_empty() && initial_dups.is_empty() {
@@ -337,37 +344,70 @@ impl App {
             }
         };
 
-        let record_local_dups =
-            |dups: BTreeMap<String, Vec<String>>,
-             loaded: &mut BTreeMap<String, Result<ForeignProjectSnapshot, String>>,
-             foreign_tasks: &mut Vec<(String, Task, Vec<String>)>| {
-                for (uid, hints) in dups {
-                    for hint_id in hints {
-                        if !served_map.contains_key(hint_id.as_str()) {
-                            continue;
+        let record_local_dups = |dups: BTreeMap<String, Vec<String>>,
+                                 loaded: &mut BTreeMap<
+            String,
+            Result<ForeignProjectSnapshot, String>,
+        >,
+                                 foreign: &mut ForeignResolution| {
+            for (uid, hints) in dups {
+                let mut recorded = false;
+                for hint_id in hints {
+                    if !served_map.contains_key(hint_id.as_str()) {
+                        continue;
+                    }
+                    load_one(loaded, &hint_id);
+                    let is_served = served_map.get(hint_id.as_str()).copied().unwrap_or(true);
+                    match loaded.get(&hint_id) {
+                        Some(Ok(snap)) if !snap.complete => {
+                            let proj = is_served.then(|| hint_id.clone());
+                            foreign
+                                .errors
+                                .insert(uid.clone(), (proj, "incomplete_snapshot"));
+                            if is_served {
+                                let detail = format!(
+                                    "project `{hint_id}` has incomplete files ({})",
+                                    crate::format_path_list(&snap.incomplete_paths)
+                                );
+                                if !foreign.unreadable_details.contains(&detail) {
+                                    foreign.unreadable_details.push(detail);
+                                }
+                            }
                         }
-                        load_one(loaded, &hint_id);
-                        if let Some(Ok(snap)) = loaded.get(&hint_id)
-                            && let Some(task) = snap.tasks.iter().find(|t| t.uid.as_str() == uid)
-                        {
-                            foreign_tasks.push((hint_id, task.clone(), snap.terminal.clone()));
-                            break;
+                        Some(Err(err)) => {
+                            let proj = is_served.then(|| hint_id.clone());
+                            foreign
+                                .errors
+                                .insert(uid.clone(), (proj, "unreadable_project"));
+                            if is_served {
+                                let detail = format!("project `{hint_id}`: {err}");
+                                if !foreign.unreadable_details.contains(&detail) {
+                                    foreign.unreadable_details.push(detail);
+                                }
+                            }
                         }
+                        Some(Ok(snap)) if !recorded => {
+                            if let Some(task) = snap.tasks.iter().find(|t| t.uid.as_str() == uid) {
+                                foreign
+                                    .tasks
+                                    .push((hint_id, task.clone(), snap.terminal.clone()));
+                                recorded = true;
+                            }
+                        }
+                        _ => {}
                     }
                 }
-            };
+            }
+        };
 
-        record_local_dups(initial_dups, &mut loaded, &mut snapshot.foreign.tasks);
+        record_local_dups(initial_dups, &mut loaded, &mut snapshot.foreign);
 
         while let Some(uid) = walk.queue.pop_front() {
             let mut found_in: Vec<String> = Vec::new();
             let mut hinted_errors: Vec<(Option<String>, &'static str, Option<String>)> = Vec::new();
 
-            let hints = self
-                .index
-                .projects_holding_uid(&uid, &self.project)
-                .unwrap_or_default();
-            for hint_id in &hints {
+            let hints = other_uids.get(&uid).map(Vec::as_slice).unwrap_or(&[]);
+            for hint_id in hints {
                 if !served_map.contains_key(hint_id.as_str()) {
                     continue;
                 }
@@ -444,6 +484,18 @@ impl App {
                 snapshot.foreign.errors.insert(uid, (None, "ambiguous_uid"));
                 continue;
             }
+            if !hinted_errors.is_empty() {
+                let (proj, reason, _) = hinted_errors[0].clone();
+                snapshot.foreign.errors.insert(uid, (proj, reason));
+                for (_, _, detail) in hinted_errors {
+                    if let Some(detail) = detail
+                        && !snapshot.foreign.unreadable_details.contains(&detail)
+                    {
+                        snapshot.foreign.unreadable_details.push(detail);
+                    }
+                }
+                continue;
+            }
             if let Some(proj_id) = found_in.into_iter().next() {
                 let is_served = served_map.get(proj_id.as_str()).copied().unwrap_or(true);
                 if let Some(Ok(snap)) = loaded.get(&proj_id) {
@@ -485,28 +537,14 @@ impl App {
                             walk.expand(&task.depends_on);
                             let mut more_dups: BTreeMap<String, Vec<String>> = BTreeMap::new();
                             for local_uid in walk.pending_local_dups.drain(..) {
-                                if let Ok(hints) =
-                                    self.index.projects_holding_uid(&local_uid, &self.project)
+                                if let Some(hints) = other_uids.get(&local_uid)
                                     && !hints.is_empty()
                                 {
-                                    more_dups.insert(local_uid, hints);
+                                    more_dups.insert(local_uid, hints.clone());
                                 }
                             }
-                            record_local_dups(more_dups, &mut loaded, &mut snapshot.foreign.tasks);
+                            record_local_dups(more_dups, &mut loaded, &mut snapshot.foreign);
                         }
-                    }
-                }
-                continue;
-            }
-
-            if !hinted_errors.is_empty() {
-                let (proj, reason, _) = hinted_errors[0].clone();
-                snapshot.foreign.errors.insert(uid, (proj, reason));
-                for (_, _, detail) in hinted_errors {
-                    if let Some(detail) = detail
-                        && !snapshot.foreign.unreadable_details.contains(&detail)
-                    {
-                        snapshot.foreign.unreadable_details.push(detail);
                     }
                 }
                 continue;

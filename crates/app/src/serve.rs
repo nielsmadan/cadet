@@ -297,7 +297,7 @@ impl App {
             });
             if is_unserved_target {
                 return Err(AppError::Dependency(format!(
-                    "missing prerequisite {target}"
+                    "prerequisite {target} does not identify a unique task in this project"
                 )));
             }
             let uid = snapshot.resolve_prerequisite(&linked, target, terminal)?;
