@@ -82,9 +82,13 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
   lock is not free within 10 seconds the answer is `503`.
 - A project that cannot be read completely because of a sudden mass disappearance, held-back
   duplicate keys, a missing folder or database, or a database that a local command created in
-  place of a missing one answers `503`. Other projects are unaffected. On `503`, or when the
-  server is down, `cadet ls` and `cadet show` print a warning and the cached tasks, and writes
-  fail.
+  place of a missing one answers `503`. Other projects are unaffected. On `503`, when the
+  server is down, or when the local project lock is busy for more than 2 s while a cache
+  exists (or the server does not answer within 15 s), `cadet ls` and `cadet show` warn on
+  stderr (with the cache age when known), exit 0, and serve the cached tasks without holding the
+  lock (`open_cached` in a single SQLite read transaction); JSON output adds `cached: true` and
+  `as_of` (RFC 3339, omitted if unknown). Writes and uncached reads still wait up to 10 s for
+  the lock and 30 s for the server.
 - A single unreadable file or cloud placeholder does not stop a served project: the server keeps
   last-known tasks in its index (so clients keep them too), serves healthy tasks and `add`,
   logs the full paths once per distinct set of incomplete files, and sends `complete: false` in

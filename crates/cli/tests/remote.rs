@@ -555,10 +555,32 @@ fn offline_reads_fall_back_and_writes_fail_fast() {
         .assert()
         .success();
 
-    cadet(home.path())
-        .args(["--project", "remote", "ls"])
+    let online_ls_json = cadet(home.path())
+        .args(["--project", "remote", "ls", "--json"])
         .assert()
-        .success();
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let online_ls_val: Value = serde_json::from_slice(&online_ls_json).unwrap();
+    assert!(online_ls_val.get("cached").is_none(), "{online_ls_val}");
+    assert!(online_ls_val.get("as_of").is_none(), "{online_ls_val}");
+    assert!(online_ls_val.get("warnings").is_none(), "{online_ls_val}");
+
+    let online_show_json = cadet(home.path())
+        .args(["--project", "remote", "show", "REM-1", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let online_show_val: Value = serde_json::from_slice(&online_show_json).unwrap();
+    assert!(online_show_val.get("cached").is_none(), "{online_show_val}");
+    assert!(online_show_val.get("as_of").is_none(), "{online_show_val}");
+    assert!(
+        online_show_val.get("warnings").is_none(),
+        "{online_show_val}"
+    );
 
     server.stop();
 
@@ -605,11 +627,33 @@ fn offline_reads_fall_back_and_writes_fail_fast() {
         .assert()
         .success()
         .stderr(predicate::str::contains("showing cached data"))
+        .stderr(predicate::str::contains("as of "))
         .get_output()
         .stdout
         .clone();
     let ls_val: Value = serde_json::from_slice(&ls_json).unwrap();
     assert_eq!(ls_val["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(ls_val["cached"], true);
+    let as_of = ls_val["as_of"].as_str().expect("as_of should be present");
+    assert!(as_of.parse::<jiff::Timestamp>().is_ok(), "{as_of}");
+
+    let show_json = cadet(home.path())
+        .args(["--project", "remote", "show", "REM-1", "--json"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("showing cached data"))
+        .stderr(predicate::str::contains("as of "))
+        .get_output()
+        .stdout
+        .clone();
+    let show_val: Value = serde_json::from_slice(&show_json).unwrap();
+    assert_eq!(show_val["task"]["key"], "REM-1");
+    assert_eq!(show_val["cached"], true);
+    let show_as_of = show_val["as_of"].as_str().expect("as_of should be present");
+    assert!(
+        show_as_of.parse::<jiff::Timestamp>().is_ok(),
+        "{show_as_of}"
+    );
 
     cadet(home.path())
         .args(["ls", "--all-projects"])
@@ -1386,4 +1430,297 @@ fn a_remote_task_is_removed_only_by_its_exact_key_or_number() {
             .stdout(predicate::str::contains("WRK-1"));
     }
     run(&["rm", "1"]).success().stdout("WRK-1 removed\n");
+}
+
+#[test]
+fn six_concurrent_ls_and_show_on_hanging_server_serve_cache() {
+    let mut server = LiveServer::start();
+    let port: u16 = server.base_url.rsplit(':').next().unwrap().parse().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--prefix",
+            "WRK",
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["add", "Cached across hang"])
+        .assert()
+        .success();
+    cadet(home.path()).args(["ls"]).assert().success();
+    server.stop();
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_accept = stop.clone();
+    let accept_thread = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stop_accept.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => held.push(stream),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let commands: Vec<Vec<&str>> = (0..6)
+        .map(|_| vec!["ls", "--json"])
+        .chain((0..6).map(|_| vec!["show", "WRK-1", "--json"]))
+        .collect();
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = commands
+            .iter()
+            .map(|args| {
+                let home_path = home.path();
+                scope.spawn(move || (args.clone(), cadet(home_path).args(args).output().unwrap()))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (args, output) in results {
+        assert!(
+            output.status.success(),
+            "expected exit 0 for {:?}, got {:?}: {}",
+            args,
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("showing cached data"), "{stderr}");
+        assert!(stderr.contains("as of "), "{stderr}");
+        let val: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(val["cached"], true, "{val}");
+        let as_of = val["as_of"].as_str().expect("as_of should be present");
+        assert!(as_of.parse::<jiff::Timestamp>().is_ok(), "{as_of}");
+        if args[0] == "ls" {
+            assert_eq!(val["tasks"][0]["key"], "WRK-1", "{val}");
+        } else {
+            assert_eq!(val["task"]["key"], "WRK-1", "{val}");
+        }
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = accept_thread.join();
+}
+
+#[test]
+fn several_concurrent_ls_on_slow_healthy_server_all_return_fresh_list() {
+    let server = LiveServer::start();
+    let home = tempfile::tempdir().unwrap();
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--prefix",
+            "WRK",
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["add", "First task"])
+        .assert()
+        .success();
+    cadet(home.path()).args(["ls"]).assert().success();
+
+    // Populate cache at the proxy URL, then add a second task directly on the server.
+    let admin = tempfile::tempdir().unwrap();
+    cadet(admin.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    let upstream = server.base_url.strip_prefix("http://").unwrap().to_string();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_proxy = stop.clone();
+    let proxy_thread = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let mut workers = Vec::new();
+        while !stop_proxy.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut client, _)) => {
+                    let upstream = upstream.clone();
+                    let stop_worker = stop_proxy.clone();
+                    workers.push(std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        let Ok(mut server_stream) = std::net::TcpStream::connect(&upstream) else {
+                            return;
+                        };
+                        let _ = client.set_nonblocking(false);
+                        let timeout = Some(std::time::Duration::from_secs(1));
+                        let _ = client.set_read_timeout(timeout);
+                        let _ = server_stream.set_read_timeout(timeout);
+                        let mut c2s = client.try_clone().unwrap();
+                        let mut s2c = server_stream.try_clone().unwrap();
+                        let server_shut = server_stream.try_clone().unwrap();
+                        let client_shut = client.try_clone().unwrap();
+                        let stop_c2s = stop_worker.clone();
+                        let t1 = std::thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            while !stop_c2s.load(std::sync::atomic::Ordering::Relaxed) {
+                                match c2s.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if server_stream.write_all(&buf[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(err)
+                                        if matches!(
+                                            err.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) => {}
+                                    Err(_) => break,
+                                }
+                            }
+                            let _ = server_shut.shutdown(std::net::Shutdown::Both);
+                        });
+                        let mut buf = [0u8; 4096];
+                        while !stop_worker.load(std::sync::atomic::Ordering::Relaxed) {
+                            match s2c.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    if client.write_all(&buf[..n]).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(err)
+                                    if matches!(
+                                        err.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = client_shut.shutdown(std::net::Shutdown::Both);
+                        let _ = t1.join();
+                    }));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let proxy_url = format!("http://{proxy_addr}");
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--force",
+            "--backend",
+            "remote",
+            "--url",
+            &proxy_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+    // Populate cache at the proxy URL before adding the second task on the server.
+    cadet(home.path()).args(["ls"]).assert().success();
+    cadet(admin.path())
+        .args(["add", "Fresh after cache"])
+        .assert()
+        .success();
+
+    let outputs: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let home_path = home.path();
+                scope.spawn(move || cadet(home_path).args(["ls", "--json"]).output().unwrap())
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for output in outputs {
+        assert!(
+            output.status.success(),
+            "expected exit 0, got {:?}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let val: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(val.get("cached").is_none(), "{val}");
+        assert_eq!(val["tasks"].as_array().unwrap().len(), 2, "{val}");
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = proxy_thread.join();
+}
+
+#[test]
+fn never_read_remote_project_waits_past_2s_for_busy_lock() {
+    let server = LiveServer::start();
+    let home = tempfile::tempdir().unwrap();
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--prefix",
+            "WRK",
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    let lock = cadet_registry::lock_project(home.path(), "work", |_| {}).unwrap();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        drop(lock);
+    });
+
+    cadet(home.path())
+        .args(["ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("no tasks"));
+    holder.join().unwrap();
 }

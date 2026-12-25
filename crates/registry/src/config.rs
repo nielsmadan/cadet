@@ -682,7 +682,16 @@ impl Registry {
         project: &Project,
         on_wait: impl FnOnce(Duration),
     ) -> std::io::Result<std::fs::File> {
-        let lock = lock_project(&self.root, &project.id, on_wait)?;
+        self.lock_tasks_for(project, LOCK_WAIT_LIMIT, on_wait)
+    }
+
+    pub fn lock_tasks_for(
+        &self,
+        project: &Project,
+        limit: Duration,
+        on_wait: impl FnOnce(Duration),
+    ) -> std::io::Result<std::fs::File> {
+        let lock = lock_project_for(&self.root, &project.id, limit, on_wait)?;
         self.check_unmoved(&project.id, Some(project))?;
         Ok(lock)
     }
@@ -743,13 +752,24 @@ impl Registry {
     }
 }
 
+const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(10);
+
 pub fn lock_project(
     home: &Path,
     id: &str,
     on_wait: impl FnOnce(Duration),
 ) -> std::io::Result<std::fs::File> {
+    lock_project_for(home, id, LOCK_WAIT_LIMIT, on_wait)
+}
+
+pub fn lock_project_for(
+    home: &Path,
+    id: &str,
+    limit: Duration,
+    on_wait: impl FnOnce(Duration),
+) -> std::io::Result<std::fs::File> {
     let name = blake3::hash(id.as_bytes()).to_hex();
-    lock_file(home, name.as_str(), on_wait)?.ok_or_else(|| {
+    lock_file_for(home, name.as_str(), limit, on_wait)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::TimedOut,
             format!("project `{id}` is still locked; retry when the other Cadet command finishes"),
@@ -762,7 +782,15 @@ fn lock_file(
     name: &str,
     on_wait: impl FnOnce(Duration),
 ) -> std::io::Result<Option<std::fs::File>> {
-    const WAIT_LIMIT: Duration = Duration::from_secs(10);
+    lock_file_for(home, name, LOCK_WAIT_LIMIT, on_wait)
+}
+
+fn lock_file_for(
+    home: &Path,
+    name: &str,
+    wait_limit: Duration,
+    on_wait: impl FnOnce(Duration),
+) -> std::io::Result<Option<std::fs::File>> {
     let dir = home.join("locks");
     std::fs::create_dir_all(&dir)?;
     let file = std::fs::File::options()
@@ -770,7 +798,7 @@ fn lock_file(
         .create(true)
         .truncate(false)
         .open(dir.join(name))?;
-    let deadline = Instant::now() + WAIT_LIMIT;
+    let deadline = Instant::now() + wait_limit;
     let mut on_wait = Some(on_wait);
     loop {
         match file.try_lock() {
@@ -783,7 +811,7 @@ fn lock_file(
             return Ok(None);
         }
         if let Some(on_wait) = on_wait.take() {
-            on_wait(WAIT_LIMIT);
+            on_wait(wait_limit);
         }
         std::thread::sleep(remaining.min(Duration::from_millis(50)));
     }

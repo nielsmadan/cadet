@@ -147,3 +147,64 @@ fn a_cached_list_read_during_a_refresh_is_never_half_updated() {
         "the reads must overlap the refreshes: {seen:?}"
     );
 }
+
+#[test]
+fn a_read_together_cache_query_during_a_refresh_is_never_half_updated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.db");
+    let round = Arc::new(AtomicU64::new(1));
+    let refreshing = App::new(
+        Box::new(Rounds(round.clone())),
+        SqliteIndex::open(&path).unwrap(),
+        None,
+        "p".into(),
+    );
+    refreshing.reconcile(1).unwrap();
+
+    let done = AtomicBool::new(false);
+    let seen = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let reading = App::only_cached(SqliteIndex::open(&path).unwrap(), "p".into());
+            let mut seen = std::collections::BTreeSet::new();
+            let filter = TaskFilter::default();
+            while !done.load(Ordering::SeqCst) {
+                let (name, sync_ms, detail_title) = reading
+                    .read_together(|| {
+                        let cfg = reading.load_cached_project()?;
+                        let mut rows = reading.list_cached_filtered(true, &filter)?;
+                        let _deps = reading.cached_list_dependencies(&mut rows)?;
+                        assert_eq!(rows.len(), TASKS);
+                        for task in &rows {
+                            assert_eq!(
+                                (&task.title, &task.tags),
+                                (&cfg.name, &vec![cfg.name.clone()])
+                            );
+                        }
+                        let detail = reading.get_cached_by_key(&rows[0].key)?;
+                        let _detail_deps = reading.cached_task_dependencies(&detail)?;
+                        let sync_ms = reading.last_sync_ms()?;
+                        Ok::<_, cadet_app::AppError>((cfg.name, sync_ms, detail.title))
+                    })
+                    .unwrap();
+                assert_eq!(detail_title, name);
+                let round_num: i64 = name.strip_prefix("round ").unwrap().parse().unwrap();
+                assert!(
+                    sync_ms.is_some_and(|ms| (1..=round_num).contains(&ms)),
+                    "sync_ms={sync_ms:?}, round={round_num}"
+                );
+                seen.insert(name);
+            }
+            seen
+        });
+        for next in 2..=150 {
+            round.store(next, Ordering::SeqCst);
+            refreshing.reconcile(next as i64).unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        reader.join().unwrap()
+    });
+    assert!(
+        seen.len() > 5,
+        "the reads must overlap the refreshes: {seen:?}"
+    );
+}

@@ -5076,3 +5076,70 @@ fn a_mutating_command_still_names_the_hidden_duplicate_while_the_scan_is_rejecte
         .success()
         .stderr(predicates::str::contains(THEIRS_HIDDEN));
 }
+
+#[test]
+fn ls_and_show_json_omit_metadata_when_fresh_and_report_incomplete_warnings() {
+    let h = harness();
+    let vault = h.vault("notes");
+    h.cadet(&["project", "add", "notes", "--path", &vault, "--prefix", "N"])
+        .assert()
+        .success();
+    h.cadet(&["add", "Fresh task"]).assert().success();
+    h.cadet(&["add", "Unreadable task"]).assert().success();
+
+    let ls_out = h
+        .cadet(&["ls", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let ls_val: serde_json::Value = serde_json::from_slice(&ls_out).unwrap();
+    assert!(ls_val.get("cached").is_none(), "{ls_val}");
+    assert!(ls_val.get("as_of").is_none(), "{ls_val}");
+    assert!(ls_val.get("warnings").is_none(), "{ls_val}");
+
+    let show_out = h
+        .cadet(&["show", "N-1", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let show_val: serde_json::Value = serde_json::from_slice(&show_out).unwrap();
+    assert!(show_val.get("cached").is_none(), "{show_val}");
+    assert!(show_val.get("as_of").is_none(), "{show_val}");
+    assert!(show_val.get("warnings").is_none(), "{show_val}");
+
+    let unreadable = std::fs::read_dir(&vault)
+        .unwrap()
+        .map(|d| d.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("unreadable"))
+        })
+        .unwrap();
+    let Some(_locked) = LockedFile::new(&unreadable) else {
+        return;
+    };
+    let partial_out = h
+        .cadet(&["ls", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let partial_val: serde_json::Value = serde_json::from_slice(&partial_out).unwrap();
+    assert!(partial_val.get("cached").is_none(), "{partial_val}");
+    assert!(partial_val.get("as_of").is_none(), "{partial_val}");
+    let warnings = partial_val["warnings"]
+        .as_array()
+        .expect("warnings should be present");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("unreadable"))),
+        "{partial_val}"
+    );
+}
