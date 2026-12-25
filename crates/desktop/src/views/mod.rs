@@ -6,3 +6,4 @@ pub mod list;
 pub mod sidebar;
 pub mod sources;
 pub mod triage;
+pub mod undo;

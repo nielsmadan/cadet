@@ -717,6 +717,36 @@ impl ListDesk {
             .collect()
     }
 
+    fn finish_here(&mut self, titles: &[&str]) {
+        for title in titles {
+            self.select(title);
+            self.press("x");
+        }
+    }
+
+    fn question(&self) -> Option<(String, String)> {
+        self.vcx.read(|cx| {
+            let question = self.view.read(cx).undo_dialog()?.read(cx).question();
+            Some((question.headline(), question.details().join("\n")))
+        })
+    }
+
+    // Presses the undo keys and expects a question, with every task left as it was.
+    fn asked_by_undo(&mut self) -> (String, String) {
+        let before = self.tasks();
+        self.press("cmd-z");
+        assert_eq!(self.tasks(), before);
+        self.question().expect("a question")
+    }
+
+    fn states(&self) -> Vec<String> {
+        self.tasks().into_values().map(|task| task.state).collect()
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self._dir.path().join(name)
+    }
+
     // As another program would, with the app told by a refresh.
     fn finish_elsewhere(&mut self, title: &str) {
         self.move_elsewhere(title, "done");
@@ -1000,18 +1030,20 @@ fn opening_the_row_that_took_the_place_allows_changing_it(cx: &mut TestAppContex
 #[gpui::test]
 fn a_held_undo_takes_back_one_change(cx: &mut TestAppContext) {
     let mut desk = ListDesk::open("md", 3, cx);
+    desk.finish_here(&["task 1", "task 2", "task 3"]);
 
     desk.press("cmd-z");
     for _ in 0..3 {
         desk.hold("cmd-z");
     }
 
-    assert_eq!(desk.titles(), ["task 1", "task 2"]);
+    assert_eq!(desk.done(), ["task 1", "task 2"]);
 }
 
 #[gpui::test]
 fn an_undo_waits_for_the_one_before_it(cx: &mut TestAppContext) {
     let mut desk = ListDesk::open("md", 3, cx);
+    desk.finish_here(&["task 1", "task 2", "task 3"]);
 
     desk.act(|w, _, cx| {
         w.request_undo_current(cx);
@@ -1023,11 +1055,11 @@ fn an_undo_waits_for_the_one_before_it(cx: &mut TestAppContext) {
     });
     desk.settle();
 
-    assert_eq!(desk.titles(), ["task 1", "task 2"]);
+    assert_eq!(desk.done(), ["task 1", "task 2"]);
 
     desk.act(|w, _, cx| w.request_undo_current(cx));
     desk.settle();
-    assert_eq!(desk.titles(), ["task 1"]);
+    assert_eq!(desk.done(), ["task 1"]);
 }
 
 #[gpui::test]
@@ -1082,6 +1114,7 @@ fn a_task_taken_back_here_passes_its_key_on(cx: &mut TestAppContext) {
     desk.select("task 3");
 
     desk.press("cmd-z");
+    desk.press("cmd-enter");
     assert_eq!(desk.selected(), "task 2");
     desk.press("x");
 
@@ -1249,6 +1282,7 @@ fn an_undo_does_not_hide_that_another_program_finished_the_task(cx: &mut TestApp
     desk.finish_unseen("task 4");
 
     desk.press("cmd-z");
+    desk.press("cmd-enter");
     assert_eq!(desk.selected(), "task 3");
     desk.press("x");
 
@@ -1306,4 +1340,251 @@ fn a_page_that_closes_before_its_task_is_loaded_gives_the_list_its_keys(cx: &mut
 
     desk.press("j");
     assert_eq!(desk.selected(), "task 2");
+}
+
+#[gpui::test]
+fn undo_asks_before_it_takes_back_a_change_that_was_not_made_here(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 2, cx);
+    desk.finish_here(&["task 1"]);
+    desk.move_elsewhere("task 2", "doing");
+
+    let (headline, details) = desk.asked_by_undo();
+    assert_eq!(headline, "Take back the last change in Markdown?");
+    assert!(details.contains("“MD-2 -> doing”, 20"), "{details}");
+    let after = "Afterwards: MD-2 “task 2” has state “todo” again.";
+    assert!(details.contains(after), "{details}");
+
+    desk.press("cmd-enter");
+    assert_eq!(desk.states(), ["done", "todo"]);
+    assert_eq!(
+        desk.toast(),
+        "Took back “MD-2 -> doing”. MD-2 “task 2” has state “todo” again."
+    );
+    desk.press("cmd-z");
+    assert_eq!(desk.states(), ["todo", "todo"]);
+}
+
+#[gpui::test]
+fn undo_asks_when_nothing_was_changed_here_and_enter_cancels(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 2, cx);
+    for cancel in ["enter", "escape"] {
+        let (_, details) = desk.asked_by_undo();
+        let after = "Afterwards: MD-2 “task 2” is removed again.";
+        assert!(details.contains(after), "{details}");
+        desk.press(cancel);
+        assert_eq!(desk.question(), None);
+        assert_eq!(desk.titles(), ["task 1", "task 2"]);
+    }
+}
+
+#[gpui::test]
+fn a_change_that_lands_while_undo_asks_is_asked_about_as_well(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 2, cx);
+    desk.move_elsewhere("task 1", "doing");
+    desk.asked_by_undo();
+    desk.move_unseen("task 2", "doing");
+
+    desk.press("cmd-enter");
+    assert_eq!(desk.states(), ["doing", "doing"]);
+    let (_, details) = desk.question().expect("another question");
+    assert!(details.contains("“MD-2 -> doing”"), "{details}");
+    desk.press("cmd-enter");
+    assert_eq!(desk.states(), ["doing", "todo"]);
+}
+
+#[gpui::test]
+fn undo_takes_back_the_last_change_when_a_refresh_overtakes_its_answer(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 1, cx);
+    let folder = desk.path("second");
+    std::fs::create_dir(&folder).unwrap();
+    let workflow = "states = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]";
+    write_project_toml(
+        &folder.join("project.toml"),
+        "second",
+        "Second",
+        "SE",
+        workflow,
+    );
+    let mut registry = Registry::load_from(desk.path("cadet")).unwrap();
+    registry.upsert_project(Project {
+        id: "second".into(),
+        path: Some(folder),
+        place: None,
+        backend: BackendKind::Markdown,
+        url: None,
+        remote_project: None,
+        token_env: None,
+        source: None,
+        dirs: vec![],
+    });
+    registry.save().unwrap();
+    let draft = CreateDraft {
+        title: "other".into(),
+        ..Default::default()
+    };
+    desk.service
+        .create_task("second", draft, test_today())
+        .unwrap();
+    desk.refresh();
+    let state_in_second = |desk: &ListDesk| {
+        let second = desk.service.load_project("second", test_today()).unwrap();
+        second.tasks[0].summary.state.clone()
+    };
+
+    desk.finish_here(&["task 1"]);
+    desk.act(|w, window, cx| {
+        let rows = &w.model().project_snapshot("second").unwrap().tasks;
+        let task = AppModel::task_ref(&rows[0]);
+        w.request_move_task(task, "done".into(), cx);
+        w.request_refresh_project("second", cx);
+        w.select_nav(NavTarget::Smart(SmartView::All), window, cx);
+    });
+    desk.settle();
+    assert_eq!(state_in_second(&desk), "done");
+
+    desk.act(|w, _, cx| {
+        w.request_undo_current(cx);
+        w.request_refresh_project("second", cx);
+    });
+    desk.settle();
+    assert_eq!(state_in_second(&desk), "todo");
+    assert_eq!(desk.done(), ["task 1"]);
+    assert_eq!(
+        desk.toast(),
+        "Took back “SE-1 -> done”. SE-1 “other” has state “todo” again."
+    );
+
+    desk.service
+        .create_task(
+            "md",
+            CreateDraft {
+                title: "elsewhere".into(),
+                ..Default::default()
+            },
+            test_today(),
+        )
+        .unwrap();
+    let (headline, _) = desk.asked_by_undo();
+    assert_eq!(headline, "Take back the last change in Markdown?");
+}
+
+#[gpui::test]
+fn undo_waits_for_a_change_that_is_still_being_saved(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 2, cx);
+    desk.finish_here(&["task 1"]);
+    desk.select("task 2");
+    for view in [
+        NavTarget::Project("md".into()),
+        NavTarget::Smart(SmartView::All),
+    ] {
+        desk.act(|w, window, cx| {
+            let rows = &w.model().project_snapshot("md").unwrap().tasks;
+            let task = AppModel::task_ref(&rows[0]);
+            w.select_nav(view, window, cx);
+            w.request_move_task(task, "no such state".into(), cx);
+            w.request_undo_current(cx);
+            assert_eq!(
+                w.model().transient_toast.as_deref(),
+                Some("Your last change is still being saved. Undo it once that is done.")
+            );
+        });
+        desk.settle();
+        assert_eq!(desk.done(), ["task 1"]);
+    }
+}
+
+#[gpui::test]
+fn undo_says_what_a_hand_edit_would_lose(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 1, cx);
+    desk.finish_here(&["task 1"]);
+    let file = desk.path("md/task-1.md");
+    let by_hand = std::fs::read_to_string(&file).unwrap() + "by hand\n";
+    std::fs::write(&file, &by_hand).unwrap();
+
+    let (headline, details) = desk.asked_by_undo();
+    assert_eq!(headline, "Undo in Markdown would not be clean");
+    let lost = "What anyone changed in task-1.md since then is lost.";
+    assert!(details.contains(lost), "{details}");
+    assert!(
+        details.starts_with("Reason: task-1.md was changed"),
+        "{details}"
+    );
+    desk.press("escape");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), by_hand);
+
+    desk.asked_by_undo();
+    desk.press("cmd-enter");
+    assert_eq!(desk.states(), ["todo"]);
+    assert!(
+        desk.toast().ends_with("and its earlier text again."),
+        "{}",
+        desk.toast()
+    );
+}
+
+#[gpui::test]
+fn undo_never_passes_a_change_of_its_own_that_was_not_recorded_without_asking(
+    cx: &mut TestAppContext,
+) {
+    let mut desk = ListDesk::open("md", 2, cx);
+    desk.finish_here(&["task 1"]);
+    let lock = desk.path("cadet/repos/md.git/refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    desk.finish_here(&["task 2"]);
+    std::fs::remove_file(&lock).unwrap();
+
+    let (_, details) = desk.asked_by_undo();
+    assert!(
+        details.starts_with("Reason: the last change (MD-2 -> done, "),
+        "{details}"
+    );
+    assert!(details.contains("“MD-1 -> done”"), "{details}");
+    assert!(details.contains("No other text is lost."), "{details}");
+    desk.press("cmd-enter");
+    assert_eq!(desk.done(), ["task 2"]);
+}
+
+#[gpui::test]
+fn an_adoption_after_the_last_change_here_does_not_make_undo_ask(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 1, cx);
+    desk.finish_here(&["task 1"]);
+    let loose = "---\ntitle: loose\nstate: todo\n---\n";
+    std::fs::write(desk.path("md/loose.md"), loose).unwrap();
+    desk.act(|w, _, cx| w.request_adopt_pending("md".into(), cx));
+    desk.settle();
+    assert_eq!(desk.titles(), ["loose", "task 1"]);
+
+    desk.press("cmd-z");
+    assert_eq!(desk.question(), None);
+    assert_eq!(desk.states(), ["todo", "todo"]);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn an_undo_whose_list_cannot_be_read_afterwards_is_still_reported_as_done(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut desk = ListDesk::open("md", 2, cx);
+    desk.finish_here(&["task 1", "task 2"]);
+    let folder = desk.path("md");
+    let hook = desk.path("cadet/repos/md.git/hooks/reference-transaction");
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" != committed ] || chmod 000 '{}'\n",
+        folder.display()
+    );
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, script).unwrap();
+    let allow = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    allow(&hook, 0o755);
+    desk.press("cmd-z");
+    allow(&folder, 0o755);
+    std::fs::remove_file(&hook).unwrap();
+
+    let told = desk.toast();
+    let done = "Took back “MD-2 -> done”. MD-2 “task 2” has state “todo” again. The list could not";
+    assert!(told.starts_with(done), "{told}");
+    assert_eq!(desk.done(), ["task 1"]);
+    desk.press("cmd-z");
+    assert_eq!(desk.states(), ["todo", "todo"]);
 }

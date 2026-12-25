@@ -1,6 +1,7 @@
 use crate::remote::{ProblemKind, RemoteProblem};
 use crate::service::{
-    CadetService, ServiceError, WorkerCommand, WorkerEvent, WorkspaceSnapshot, execute_command,
+    CadetService, ServiceError, UndoAnswer, WorkerCommand, WorkerEvent, WorkspaceSnapshot,
+    execute_command,
 };
 use crate::state::OwnChange;
 use cadet_core::State;
@@ -42,7 +43,7 @@ enum Lane {
 }
 
 impl WorkerCommand {
-    fn project_id(&self) -> Option<&str> {
+    pub(crate) fn project_id(&self) -> Option<&str> {
         match self {
             Self::RefreshProject { project_id, .. }
             | Self::LoadDetail { project_id, .. }
@@ -288,7 +289,7 @@ impl WorkerEvent {
             } => vec![own(project_id, uid, None)],
             Self::ProjectUndone {
                 project_id,
-                result: Ok(outcome),
+                result: Ok(UndoAnswer::Done(outcome)),
                 ..
             } => {
                 let changed = outcome.changed.iter();
@@ -338,6 +339,20 @@ impl WorkerEvent {
             _ => return None,
         };
         Some(result.map_err(ToString::to_string))
+    }
+
+    // The project of a change: `None` for a change to a source.
+    pub(crate) fn written_project(&self) -> Option<&str> {
+        match self {
+            Self::TaskCreated { project_id, .. }
+            | Self::TaskUpdated { project_id, .. }
+            | Self::DependencyChanged { project_id, .. }
+            | Self::TaskMoved { project_id, .. }
+            | Self::TaskDeleted { project_id, .. }
+            | Self::ProjectUndone { project_id, .. }
+            | Self::PendingAdopted { project_id, .. } => Some(project_id),
+            _ => None,
+        }
     }
 
     // The answer to a command with the same `changed_task`.
@@ -759,6 +774,10 @@ impl CadetWorker {
         }
     }
 
+    pub fn last_changed_project(&self) -> Option<String> {
+        self.shared.service.last_changed_project()
+    }
+
     pub fn events(&self) -> async_channel::Receiver<WorkerEvent> {
         self.events_rx.clone()
     }
@@ -883,6 +902,7 @@ mod tests {
         };
         assert!(worker.send(WorkerCommand::UndoProject {
             project_id: "own".into(),
+            agreed: None,
             today: today(),
             generation: 1,
         }));

@@ -105,6 +105,13 @@ otherwise stays a thin caller of `App`. The server applies client writes through
   was faster. A body keeps the revision it was typed on, so an older one never replaces a newer one. Its
   save waits until the window's own earlier changes to the task are answered, so the app does not
   conflict with itself (`CadetWindow::continue_detail_save`).
+- **`Cmd+Z` in the desktop takes back only what the app wrote itself.** `CadetService` notes the
+  project and the operation id of each write (`App::last_write`) before the window hears of it, so an
+  answer that a refresh overtakes still counts. Undo names that id. If something else was recorded
+  since, or undo refuses, the worker changes nothing and answers with a question
+  (`crates/desktop/src/views/undo.rs`), and the reply names the change that was shown. The window
+  refuses to undo while a change has no answer yet, because behind a change that fails the undo
+  would take back the one before it.
 - **A desktop job holds a project lock only while it runs.** It takes `Registry::lock_tasks` for
   its project and drops it when it is done, so CLI commands wait for one job at most. Both `SqliteIndex` and `LocalDbBackend` enable
   `busy_timeout(5s)`, `PRAGMA journal_mode = WAL`, and `BEGIN IMMEDIATE` write transactions.

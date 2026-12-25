@@ -181,6 +181,7 @@ pub struct App {
     pub(crate) warnings: std::sync::Mutex<Vec<String>>,
     pub(crate) cache_complete: std::sync::atomic::AtomicBool,
     pub(crate) unrecorded: std::sync::atomic::AtomicBool,
+    pub(crate) last_write: std::sync::Mutex<Option<crate::LastWrite>>,
     pub(crate) cached_dependency_snapshot:
         std::sync::Mutex<Option<(Snapshot, std::collections::BTreeMap<String, Task>)>>,
 }
@@ -200,6 +201,7 @@ impl App {
             warnings: std::sync::Mutex::new(Vec::new()),
             cache_complete: std::sync::atomic::AtomicBool::new(false),
             unrecorded: std::sync::atomic::AtomicBool::new(false),
+            last_write: std::sync::Mutex::default(),
             cached_dependency_snapshot: std::sync::Mutex::new(None),
         }
     }

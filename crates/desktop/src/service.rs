@@ -1,6 +1,6 @@
 use cadet_app::{
-    App, AppError, CachedList, ReconcileReport, TaskChanges, TaskDraft, TaskEligibility,
-    check_title, parse_message, resolve_default_terminal_state,
+    App, AppError, CachedList, GitError, LastWrite, ReconcileReport, TaskChanges, TaskDraft,
+    TaskEligibility, UndoneChange, check_title, parse_message, resolve_default_terminal_state,
 };
 use cadet_core::{
     BackendError, Dependency, FieldValue, Priority, ProjectConfig, RejectReason, Revision, Task,
@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use crate::worker::{CadetWorker, WorkerEnqueue};
 
@@ -201,9 +202,95 @@ pub struct UpdateOutcome {
 
 #[derive(Debug, Clone)]
 pub struct UndoOutcome {
+    pub change: UndoneChange,
+    // Why `snapshot` holds no tasks: the undo is done, but what it left could not be read.
+    pub not_refreshed: Option<String>,
     pub snapshot: ProjectSnapshot,
     // The tasks from before the undo that it changed or removed, by UID.
     pub changed: Vec<String>,
+}
+
+// Nothing was changed. `change` is what undo would take back, past `refusal` if there is one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoQuestion {
+    pub project_name: String,
+    pub change: UndoneChange,
+    pub made_here: bool,
+    pub refusal: Option<String>,
+}
+
+impl UndoQuestion {
+    pub fn agreed(&self) -> AgreedUndo {
+        AgreedUndo {
+            id: self.change.id.clone(),
+            force: self.refusal.is_some(),
+        }
+    }
+}
+
+// The change a person was shown and agreed to take back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgreedUndo {
+    pub id: String,
+    pub force: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum UndoAnswer {
+    Done(Box<UndoOutcome>),
+    Ask(Box<UndoQuestion>),
+}
+
+#[derive(Debug)]
+struct OwnWrite {
+    project_id: String,
+    // `None` for a change that is not in the history.
+    id: Option<String>,
+}
+
+// The changes made through one service and its clones, oldest first.
+#[derive(Debug, Clone, Default)]
+struct OwnWrites(Arc<Mutex<Vec<OwnWrite>>>);
+
+impl OwnWrites {
+    fn lock(&self) -> MutexGuard<'_, Vec<OwnWrite>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn add(&self, project_id: &str, write: LastWrite) {
+        let id = match write {
+            LastWrite::Recorded(id) => Some(id),
+            LastWrite::Unrecorded | LastWrite::NoHistory => None,
+        };
+        self.lock().push(OwnWrite {
+            project_id: project_id.to_string(),
+            id,
+        });
+    }
+
+    fn contains(&self, project_id: &str, id: &str) -> bool {
+        let is_it = |own: &OwnWrite| own.project_id == project_id && own.id.as_deref() == Some(id);
+        self.lock().iter().any(is_it)
+    }
+
+    fn last_id(&self, project_id: &str) -> Option<String> {
+        let writes = self.lock();
+        let last = writes.iter().rfind(|own| own.project_id == project_id)?;
+        last.id.clone()
+    }
+
+    // Undo has passed every change that was not recorded, and the one with this id.
+    fn remove_undone(&self, project_id: &str, id: &str) {
+        let mut writes = self.lock();
+        while let Some(at) = writes.iter().rposition(|own| own.project_id == project_id)
+            && writes[at].id.as_deref().is_none_or(|own| own == id)
+        {
+            let was_undone = writes.remove(at).id.is_some();
+            if was_undone {
+                break;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -293,6 +380,7 @@ pub fn project_short_name(project: &Project, config: Option<&ProjectConfig>) -> 
 #[derive(Debug, Clone)]
 pub struct CadetService {
     cadet_home: PathBuf,
+    own_writes: OwnWrites,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,7 +396,17 @@ struct Opened {
     reg: Registry,
     local_config: Option<ProjectConfig>,
     warnings: Vec<String>,
+    own_writes: OwnWrites,
     _lock: File,
+}
+
+// Here and not in each command, so that one that fails after its write is noted too.
+impl Drop for Opened {
+    fn drop(&mut self) {
+        if let Some(write) = self.app.last_write() {
+            self.own_writes.add(&self.project.id, write);
+        }
+    }
 }
 
 impl Opened {
@@ -417,7 +515,7 @@ impl Opened {
                 &self.app,
                 report,
                 today,
-                self.warnings,
+                std::mem::take(&mut self.warnings),
             );
         }
         self.keep_warnings();
@@ -426,7 +524,7 @@ impl Opened {
             Ok(list) => cached_rows(&self.project, list, today),
             Err(err) => error_snapshot(&self.project, Some(config), err.to_string()),
         };
-        snapshot.warnings = dedup_warnings(self.warnings);
+        snapshot.warnings = dedup_warnings(std::mem::take(&mut self.warnings));
         snapshot.reconciled_clean = is_clean(report);
         snapshot
     }
@@ -455,7 +553,10 @@ fn service_error(project: &Project, step: Step, err: AppError) -> ServiceError {
 
 impl CadetService {
     pub fn new(cadet_home: PathBuf) -> Self {
-        Self { cadet_home }
+        Self {
+            cadet_home,
+            own_writes: OwnWrites::default(),
+        }
     }
 
     pub fn cadet_home(&self) -> &Path {
@@ -901,11 +1002,19 @@ impl CadetService {
         })
     }
 
+    // The project that this service changed last, if it changed any.
+    pub fn last_changed_project(&self) -> Option<String> {
+        let writes = self.own_writes.lock();
+        writes.last().map(|own| own.project_id.clone())
+    }
+
+    // Without `agreed`, takes back only what this service wrote itself. Asks about anything else.
     pub fn undo_project(
         &self,
         project_id: &str,
+        agreed: Option<AgreedUndo>,
         today: jiff::civil::Date,
-    ) -> Result<UndoOutcome, ServiceError> {
+    ) -> Result<UndoAnswer, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
         if project.backend == BackendKind::Remote {
             return Err(ServiceError::Message(
@@ -913,12 +1022,39 @@ impl CadetService {
             ));
         }
         let mut opened = self.open_in(&reg, &project)?;
-        let before = opened.app.list(true)?;
-        opened.app.undo()?;
-        opened.keep_warnings();
-        let report = opened.app.reconcile_after_undo(now_ms())?;
         let cfg = opened.config()?;
-        let snapshot = opened.snapshot(cfg, &report, today);
+        let before = opened.app.list(true)?;
+        let own = || {
+            let id = self.own_writes.last_id(project_id)?;
+            Some(AgreedUndo { id, force: false })
+        };
+        let Some(AgreedUndo { id, force }) = agreed.or_else(own) else {
+            return self.ask_about_undo(&opened, &cfg);
+        };
+        let change = match opened.app.undo_change(Some(&id), force) {
+            Ok(change) => change,
+            Err(err)
+                if err.yields_to_force()
+                    || matches!(err, AppError::Git(GitError::NotLast { .. })) =>
+            {
+                return self.ask_about_undo(&opened, &cfg);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        self.own_writes.remove_undone(project_id, &change.id);
+        let reconciled = opened.app.reconcile_after_undo(now_ms());
+        opened.keep_warnings();
+        let (snapshot, not_refreshed) = match reconciled {
+            Ok(report) => (opened.snapshot(cfg, &report, today), None),
+            Err(err) => {
+                let snapshot = ProjectSnapshot {
+                    warnings: dedup_warnings(std::mem::take(&mut opened.warnings)),
+                    can_undo: opened.app.can_undo(),
+                    ..error_snapshot(&project, Some(cfg), err.to_string())
+                };
+                (snapshot, Some(err.to_string()))
+            }
+        };
         let after: HashMap<_, _> = snapshot
             .tasks
             .iter()
@@ -926,10 +1062,43 @@ impl CadetService {
             .collect();
         let changed = before
             .into_iter()
-            .filter(|task| after.get(&task.uid) != Some(&task))
+            .filter(|task| match not_refreshed {
+                Some(_) => change.keys.contains(&task.key),
+                None => after.get(&task.uid) != Some(&task),
+            })
             .map(|task| task.uid)
             .collect();
-        Ok(UndoOutcome { snapshot, changed })
+        Ok(UndoAnswer::Done(Box::new(UndoOutcome {
+            change,
+            not_refreshed,
+            snapshot,
+            changed,
+        })))
+    }
+
+    fn ask_about_undo(
+        &self,
+        opened: &Opened,
+        cfg: &ProjectConfig,
+    ) -> Result<UndoAnswer, ServiceError> {
+        let (change, refusal) = match opened.app.next_undo(false) {
+            Ok(change) => (change, None),
+            Err(refusal) if refusal.yields_to_force() => match opened.app.next_undo(true) {
+                Ok(change) => (change, Some(refusal.to_string())),
+                Err(err) => {
+                    return Err(ServiceError::Message(format!(
+                        "{refusal}. No earlier change can be taken back either: {err}"
+                    )));
+                }
+            },
+            Err(err) => return Err(err.into()),
+        };
+        Ok(UndoAnswer::Ask(Box::new(UndoQuestion {
+            project_name: project_display_name(&opened.project, Some(cfg)),
+            made_here: self.own_writes.contains(&opened.project.id, &change.id),
+            change,
+            refusal,
+        })))
     }
 
     pub fn adopt_pending(
@@ -949,7 +1118,7 @@ impl CadetService {
         opened.keep_warnings();
         let adopted = report.adopted + report.copies;
         if adopted == 0 && report.held_adoptions > 0 {
-            let detail = dedup_warnings(opened.warnings).join("; ");
+            let detail = dedup_warnings(std::mem::take(&mut opened.warnings)).join("; ");
             let msg = if detail.is_empty() {
                 format!(
                     "no note could be adopted — {} note(s) are held back due to key-space exhaustion",
@@ -1018,6 +1187,7 @@ impl CadetService {
                 Some(_) => Vec::new(),
                 None => opened.warnings,
             },
+            own_writes: self.own_writes.clone(),
             _lock: lock,
         })
     }
@@ -1109,7 +1279,7 @@ impl Opened {
                     .detail(cfg.clone(), &uid)
                     .unwrap_or_else(|_| self.detail_of(cfg.clone(), written.clone()));
                 let snapshot = ProjectSnapshot {
-                    warnings: dedup_warnings(self.warnings),
+                    warnings: dedup_warnings(std::mem::take(&mut self.warnings)),
                     can_undo: self.app.can_undo(),
                     ..error_snapshot(&self.project, Some(cfg), err.to_string())
                 };
@@ -1589,6 +1759,7 @@ pub enum WorkerCommand {
     },
     UndoProject {
         project_id: String,
+        agreed: Option<AgreedUndo>,
         generation: u64,
         today: jiff::civil::Date,
     },
@@ -1677,7 +1848,7 @@ pub enum WorkerEvent {
     ProjectUndone {
         project_id: String,
         generation: u64,
-        result: Result<UndoOutcome, ServiceError>,
+        result: Result<UndoAnswer, ServiceError>,
     },
     PendingAdopted {
         project_id: String,
@@ -1854,10 +2025,11 @@ pub(crate) fn execute_command(
         },
         WorkerCommand::UndoProject {
             project_id,
+            agreed,
             generation,
             today,
         } => WorkerEvent::ProjectUndone {
-            result: service.undo_project(&project_id, today),
+            result: service.undo_project(&project_id, agreed, today),
             project_id,
             generation,
         },
@@ -1883,6 +2055,13 @@ pub(crate) fn execute_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn undone(answer: Result<UndoAnswer, ServiceError>) -> UndoOutcome {
+        match answer.unwrap() {
+            UndoAnswer::Done(outcome) => *outcome,
+            UndoAnswer::Ask(question) => panic!("asked: {question:?}"),
+        }
+    }
 
     fn today() -> jiff::civil::Date {
         jiff::civil::date(2026, 8, 10)
@@ -2133,7 +2312,7 @@ mod tests {
             .unwrap();
         assert_eq!(after_del.tasks.len(), 1);
 
-        let undone = svc.undo_project("md", today()).unwrap().snapshot;
+        let undone = undone(svc.undo_project("md", None, today())).snapshot;
         assert_eq!(undone.tasks.len(), 2);
         assert!(
             undone
@@ -2165,7 +2344,7 @@ mod tests {
                 .as_deref(),
             Some("2026-08-17")
         );
-        let db_undo_err = svc.undo_project("db", today()).unwrap_err();
+        let db_undo_err = svc.undo_project("db", None, today()).unwrap_err();
         assert!(db_undo_err.to_string().contains("undo"));
         assert!(md_dir.exists());
     }
@@ -2198,7 +2377,7 @@ mod tests {
         assert_eq!(second.snapshot.tasks.len(), 2);
         assert!(second.snapshot.can_undo);
 
-        let after_undo = svc.undo_project("md", today()).unwrap().snapshot;
+        let after_undo = undone(svc.undo_project("md", None, today())).snapshot;
         assert_eq!(after_undo.tasks.len(), 1);
         assert_eq!(after_undo.tasks[0].summary.uid, first.created.uid);
         assert_eq!(after_undo.earliest_pending_since_ms, None);

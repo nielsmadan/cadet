@@ -70,7 +70,7 @@ cannot be reached, its tasks stay readable and editing them is off. See
 | `j` / `k`, `Enter` / `o`, `Esc` | Navigate list, open detail, return to list |
 | `s` / `p` / `d` / `t` / `x` | Set state, priority, due date, tags, or mark done. If the selected task left the list without your doing, select one first |
 | `e`, `Cmd+Shift+E` | Toggle Markdown body editor, open task file in external editor |
-| `Cmd+Z` | Undo last Markdown project change, one for each press |
+| `Cmd+Z` | Undo your last change in a Markdown project, one for each press; asks before it undoes any other change |
 | `Cmd+Shift+L` | Cycle theme (`System` / `Dark` / `Light`) |
 | `?` (`Shift+/`) | Keyboard shortcuts legend |
 | `Cmd+W` / `Cmd+Q` | Close the window, quit. Asks first when text or a change is not saved yet |

@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{h_flex, v_flex};
@@ -200,44 +200,51 @@ impl LeaveDialog {
         is_primary: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let palette = self.palette;
-        let (background, text, hover) = if is_primary {
-            (
-                palette.accent,
-                palette.accent_foreground,
-                palette.accent_hover,
-            )
-        } else {
-            (
-                palette.surface_elevated,
-                palette.text_secondary,
-                palette.surface_hover,
-            )
-        };
-        h_flex()
-            .id(id)
-            .debug_selector(move || id.into())
-            .h(px(28.))
-            .px(px(10.))
-            .gap(px(6.))
-            .items_center()
-            .rounded(px(5.))
-            .border_1()
-            .border_color(if is_primary {
-                palette.accent
-            } else {
-                palette.border
-            })
-            .bg(background)
-            .hover(move |s| s.bg(hover))
-            .cursor_pointer()
-            .text_size(px(12.))
-            .text_color(text)
-            .when(is_primary, |el| el.font_weight(FontWeight::MEDIUM))
+        dialog_button(id, label, keys, is_primary, &self.palette)
             .on_click(cx.listener(move |this, _, window, cx| this.answer(answer, window, cx)))
-            .child(label)
-            .child(kbd_hint(keys, &palette))
     }
+}
+
+pub(crate) fn dialog_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    keys: &str,
+    is_primary: bool,
+    palette: &CadetPalette,
+) -> Stateful<Div> {
+    let (background, border, text, hover) = if is_primary {
+        (
+            palette.accent,
+            palette.accent,
+            palette.accent_foreground,
+            palette.accent_hover,
+        )
+    } else {
+        (
+            palette.surface_elevated,
+            palette.border,
+            palette.text_secondary,
+            palette.surface_hover,
+        )
+    };
+    h_flex()
+        .id(id)
+        .debug_selector(move || id.into())
+        .h(px(28.))
+        .px(px(10.))
+        .gap(px(6.))
+        .items_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(border)
+        .bg(background)
+        .hover(move |s| s.bg(hover))
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(text)
+        .when(is_primary, |el| el.font_weight(FontWeight::MEDIUM))
+        .child(label.into())
+        .child(kbd_hint(keys, palette))
 }
 
 impl Focusable for LeaveDialog {

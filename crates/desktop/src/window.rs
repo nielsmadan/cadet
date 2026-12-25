@@ -27,8 +27,9 @@ use crate::prefs::{
 };
 use crate::remote::{RemoteProblem, SaveClaim, SourceForm};
 use crate::service::{
-    CadetWorker, CreateDraft, ProjectSnapshot, ServiceError, SourceLoad, TagChange, TaskRef,
-    WorkerCommand, WorkerEnqueue, WorkerEvent, now_ms, project_display_name, today_local,
+    AgreedUndo, CadetWorker, CreateDraft, ProjectSnapshot, ServiceError, SourceLoad, TagChange,
+    TaskRef, UndoAnswer, UndoOutcome, UndoQuestion, WorkerCommand, WorkerEnqueue, WorkerEvent,
+    now_ms, project_display_name, today_local,
 };
 use crate::shortcuts::{
     AppAction, CTX_APP, CTX_DETAIL, CTX_LIST, CommandContext, DetailAction, GlobalAction,
@@ -55,6 +56,7 @@ use crate::views::triage::{
     CloseDialogFn, DeleteConfirmView, TriageContext, open_delete_confirm, open_due_picker,
     open_priority_picker, open_state_picker, open_tag_picker,
 };
+use crate::views::undo::{UndoDialog, open_undo_dialog, undone_message};
 use crate::watcher::ProjectWatcher;
 
 const TOAST_DURATION: Duration = Duration::from_secs(4);
@@ -504,10 +506,12 @@ pub struct CadetWindow {
     toast_task: Option<Task<()>>,
     active_requests: usize,
     pending_undos: HashSet<String>,
-    unanswered_writes: usize,
+    // The project of each, none for a change to a source.
+    unanswered_writes: Vec<Option<String>>,
     // Changes to single tasks among them, apart from the saves of the open page.
     unanswered_changes: Vec<(String, String)>,
     source_saves: VecDeque<SaveClaim>,
+    undo_question: Option<(Entity<UndoDialog>, CloseDialogFn)>,
     leaving: Option<Leaving>,
     was_active: bool,
     sidebar_drag: Option<(f32, f32)>,
@@ -754,9 +758,10 @@ impl CadetWindow {
             toast_task: None,
             active_requests: 0,
             pending_undos: HashSet::new(),
-            unanswered_writes: 0,
+            unanswered_writes: Vec::new(),
             unanswered_changes: Vec::new(),
             source_saves: VecDeque::new(),
+            undo_question: None,
             leaving: None,
             was_active,
             sidebar_drag: None,
@@ -2393,7 +2398,10 @@ impl CadetWindow {
 
     fn changes_on_their_way(&self) -> usize {
         let cancelled = self.source_saves.iter().filter(|c| c.is_cancelled());
-        let unanswered = self.unanswered_writes.saturating_sub(cancelled.count());
+        let unanswered = self
+            .unanswered_writes
+            .len()
+            .saturating_sub(cancelled.count());
         unanswered + self.unsent_changes()
     }
 
@@ -2674,6 +2682,9 @@ impl CadetWindow {
     }
 
     pub fn request_undo_current(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_undo_for_now(None, cx) {
+            return;
+        }
         let Some(project_id) = self.model.undo_target_project() else {
             self.show_toast("No recently mutated project to undo.", false, cx);
             return;
@@ -2682,6 +2693,35 @@ impl CadetWindow {
     }
 
     pub fn request_undo_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        self.send_undo(project_id, None, cx);
+    }
+
+    // Behind a change that then fails, the undo would take back the one before it. In a smart
+    // view the last change may be in any project.
+    fn refuse_undo_for_now(&mut self, project_id: Option<&str>, cx: &mut Context<Self>) -> bool {
+        let in_smart_view =
+            self.model.route == Route::List && matches!(self.model.nav, NavTarget::Smart(_));
+        let concerns = |id: &String| in_smart_view || Some(id.as_str()) == project_id;
+        let message = if self.pending_undos.iter().any(concerns) {
+            "The last undo is still running."
+        } else if self.unanswered_writes.iter().flatten().any(concerns) {
+            "Your last change is still being saved. Undo it once that is done."
+        } else {
+            return false;
+        };
+        self.show_toast(message, false, cx);
+        true
+    }
+
+    fn send_undo(
+        &mut self,
+        project_id: String,
+        agreed: Option<AgreedUndo>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.undo_question.is_some() {
+            return;
+        }
         if matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
             && self.detail_has_unsaved_edits()
         {
@@ -2694,14 +2734,14 @@ impl CadetWindow {
             self.show_toast("Undo is only supported for Markdown projects.", false, cx);
             return;
         }
-        if self.pending_undos.contains(&project_id) {
-            self.show_toast("The last undo is still running.", false, cx);
+        if self.refuse_undo_for_now(Some(&project_id), cx) {
             return;
         }
         let generation = self.model.next_project_gen(&project_id);
         let today = self.today();
         let status = self.send_worker(WorkerCommand::UndoProject {
             project_id: project_id.clone(),
+            agreed,
             generation,
             today,
         });
@@ -2709,6 +2749,88 @@ impl CadetWindow {
             self.pending_undos.insert(project_id);
         }
         cx.notify();
+    }
+
+    pub fn undo_dialog(&self) -> Option<&Entity<UndoDialog>> {
+        self.undo_question.as_ref().map(|(view, _)| view)
+    }
+
+    fn ask_about_undo(
+        &mut self,
+        project_id: String,
+        question: UndoQuestion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The request made older answers about this project worthless.
+        self.request_refresh_project(&project_id, cx);
+        if self.leaving.is_some() || self.undo_question.is_some() {
+            return;
+        }
+        let agreed = question.agreed();
+        let (weak_answer, weak_dismiss) = (cx.weak_entity(), cx.weak_entity());
+        let dialog = open_undo_dialog(
+            self.shortcuts.registry.clone(),
+            self.palette,
+            question,
+            move |take_back, window, app| {
+                let _ = weak_answer.update(app, |this, cx| {
+                    if let Some((_, close)) = this.undo_question.take() {
+                        close(window, cx);
+                        if take_back {
+                            this.send_undo(project_id.clone(), Some(agreed.clone()), cx);
+                        }
+                    }
+                });
+            },
+            Rc::new(move |app| {
+                let weak = weak_dismiss.clone();
+                app.defer(move |app| {
+                    let _ = weak.update(app, |this, _| this.undo_question = None);
+                });
+            }),
+            window,
+            cx,
+        );
+        self.undo_question = Some(dialog);
+    }
+
+    fn show_undone(
+        &mut self,
+        project_id: &str,
+        generation: u64,
+        outcome: UndoOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let message = undone_message(&outcome);
+        let is_warning = outcome.not_refreshed.is_some();
+        let open_task = match &self.model.route {
+            Route::Detail(task_ref) if task_ref.project_id == project_id => Some(&task_ref.uid),
+            _ => None,
+        };
+        let open_task_is_gone = open_task.map(|uid| {
+            let tasks = &outcome.snapshot.tasks;
+            !is_warning && !tasks.iter().any(|row| row.summary.uid == *uid)
+        });
+        if self
+            .model
+            .apply_project_snapshot(generation, outcome.snapshot)
+        {
+            self.sync_watcher_project(project_id);
+            self.schedule_grace_timer(window, cx);
+            self.sync_detail_can_undo_from_snapshot(project_id);
+        }
+        match open_task_is_gone {
+            Some(false) => self.refresh_active_detail(true, cx),
+            Some(true) => {
+                self.pop_detail_internal(window, cx);
+                self.scroll_selection_into_view();
+                self.focus_handle.focus(window, cx);
+            }
+            None => {}
+        }
+        self.show_toast(message, is_warning, cx);
     }
 
     pub fn request_adopt_pending(&mut self, project_id: String, cx: &mut Context<Self>) {
@@ -3221,10 +3343,19 @@ impl CadetWindow {
             self.pending_undos.remove(project_id);
         }
         self.model.note_own_changes(event.own_changes());
+        // From the worker, because an answer that a newer request overtook is not shown.
+        self.model.last_mutated_project = self
+            .worker
+            .last_changed_project()
+            .filter(|id| self.model.project_snapshot(id).is_some());
         let selected = self.model.selected_task().cloned();
         let failure = match event.write_result() {
             Some(result) => {
-                self.unanswered_writes = self.unanswered_writes.saturating_sub(1);
+                let project_id = event.written_project();
+                let mut unanswered = self.unanswered_writes.iter();
+                if let Some(at) = unanswered.position(|id| id.as_deref() == project_id) {
+                    self.unanswered_writes.remove(at);
+                }
                 result.err()
             }
             None => None,
@@ -3412,7 +3543,6 @@ impl CadetWindow {
                         .model
                         .apply_project_snapshot(generation, outcome.snapshot)
                     {
-                        self.model.last_mutated_project = Some(project_id.clone());
                         if self.model.route == Route::List
                             && self.model.flat_visible_tasks().iter().any(|r| {
                                 r.project_id == outcome.created.project_id
@@ -3688,31 +3818,11 @@ impl CadetWindow {
                 generation,
                 result,
             } => match result {
-                Ok(outcome) => {
-                    if self
-                        .model
-                        .apply_project_snapshot(generation, outcome.snapshot)
-                    {
-                        self.sync_watcher_project(&project_id);
-                        self.schedule_grace_timer(window, cx);
-                        self.sync_detail_can_undo_from_snapshot(&project_id);
-                        if let Route::Detail(task_ref) = self.model.route.clone()
-                            && task_ref.project_id == project_id
-                        {
-                            let still_exists =
-                                self.model.project_snapshot(&project_id).is_some_and(|p| {
-                                    p.tasks.iter().any(|r| r.summary.uid == task_ref.uid)
-                                });
-                            if still_exists {
-                                self.refresh_active_detail(true, cx);
-                            } else {
-                                self.pop_detail_internal(window, cx);
-                                self.scroll_selection_into_view();
-                                self.focus_handle.focus(window, cx);
-                            }
-                        }
-                        self.show_toast(format!("Reverted last change in {project_id}"), false, cx);
-                    }
+                Ok(UndoAnswer::Done(outcome)) => {
+                    self.show_undone(&project_id, generation, *outcome, window, cx);
+                }
+                Ok(UndoAnswer::Ask(question)) => {
+                    self.ask_about_undo(project_id, *question, window, cx);
                 }
                 Err(err) => self.show_toast(err.to_string(), true, cx),
             },
@@ -3726,7 +3836,6 @@ impl CadetWindow {
                         .model
                         .apply_project_snapshot(generation, outcome.snapshot)
                     {
-                        self.model.last_mutated_project = Some(project_id.clone());
                         self.sync_watcher_project(&project_id);
                         self.schedule_grace_timer(window, cx);
                         self.sync_detail_can_undo_from_snapshot(&project_id);
@@ -3781,7 +3890,6 @@ impl CadetWindow {
         if !self.model.apply_project_snapshot(generation, snapshot) {
             return;
         }
-        self.model.last_mutated_project = Some(project_id.clone());
         self.sync_watcher_project(&project_id);
         self.schedule_grace_timer(window, cx);
     }
@@ -3835,12 +3943,12 @@ impl CadetWindow {
     }
 
     fn send_worker(&mut self, cmd: WorkerCommand) -> WorkerEnqueue {
-        let is_write = cmd.is_write();
+        let written = cmd.is_write().then(|| cmd.project_id().map(String::from));
         let changed_task = cmd.changed_task();
         let status = self.worker.send_command(cmd);
         if status == WorkerEnqueue::Enqueued {
             self.active_requests += 1;
-            self.unanswered_writes += usize::from(is_write);
+            self.unanswered_writes.extend(written);
             self.unanswered_changes.extend(changed_task);
         }
         status
@@ -7734,15 +7842,25 @@ type = "list<string>"
                     WorkerEvent::ProjectUndone {
                         project_id: "md".into(),
                         generation: 0,
-                        result: Ok(crate::service::UndoOutcome {
+                        result: Ok(UndoAnswer::Done(Box::new(UndoOutcome {
+                            change: cadet_app::UndoneChange {
+                                id: "1234567".into(),
+                                at: jiff::Timestamp::UNIX_EPOCH,
+                                changes: vec!["update MD-9".into()],
+                                keys: Vec::new(),
+                                tasks: Vec::new(),
+                                overwrites: Vec::new(),
+                            },
+                            not_refreshed: None,
                             snapshot: stale_snap.clone(),
                             changed: Vec::new(),
-                        }),
+                        }))),
                     },
                     window,
                     cx,
                 );
-                assert!(w.model().transient_toast.is_none());
+                let told = w.model().transient_toast.clone().unwrap();
+                assert!(told.contains("update MD-9"), "{told}");
 
                 let delete_gen = w.model.next_project_gen("md");
                 w.handle_worker_event(
