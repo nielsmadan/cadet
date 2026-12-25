@@ -2,6 +2,7 @@ use crate::folder::{Content, Folder, Found, Kind};
 use crate::pending::{Mark, Pending, PendingFile};
 use cadet_core::TaskUid;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -230,6 +231,15 @@ pub struct Undo {
 impl Undo {
     pub fn is(&self, id: &str) -> bool {
         id.len() >= SHORTEST_ID && self.id.starts_with(id)
+    }
+
+    // Differs once a file in `overwrites` has been edited again.
+    pub(crate) fn newer_version(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for path in &self.overwrites {
+            (path, bytes_of(self.current.get(path))).hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     /// Every file it restores or removes: its text after the undo and its text now.

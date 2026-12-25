@@ -279,6 +279,7 @@ mod tests {
                 task(5, UndoEffect::Removed),
             ],
             overwrites: Vec::new(),
+            newer_version: 0,
         };
         assert_eq!(
             effects(&change),
