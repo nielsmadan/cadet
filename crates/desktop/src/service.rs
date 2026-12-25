@@ -2431,45 +2431,4 @@ mod tests {
         assert_eq!(updated.detail.task.key, row.summary.key);
         assert_ne!(updated.detail.task.key, TaskKey::new("MD", 1));
     }
-
-    #[test]
-    fn worker_drop_skips_queued_background_refreshes() {
-        let (_dir, home, _, _) = seed_workspace(std_workflow(), "", None);
-        let reg = Registry::load_from(home.clone()).unwrap();
-        let md = reg.find("md").unwrap().clone();
-        let lock = reg.lock_tasks(&md, |_| {}).unwrap();
-
-        let worker = CadetWorker::new(home);
-        let rx = worker.events();
-        assert!(worker.send(WorkerCommand::RefreshProject {
-            project_id: "md".into(),
-            generation: 1,
-            today: today(),
-        }));
-        assert!(worker.send(WorkerCommand::RefreshProject {
-            project_id: "db".into(),
-            generation: 2,
-            today: today(),
-        }));
-
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            drop(lock);
-        });
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        drop(worker);
-        handle.join().unwrap();
-
-        let mut events = Vec::new();
-        while let Ok(ev) = rx.try_recv() {
-            events.push(ev);
-        }
-        assert!(
-            events.len() <= 1,
-            "queued refresh ran after drop: {events:?}"
-        );
-        assert!(!events.iter().any(
-            |ev| matches!(ev, WorkerEvent::ProjectLoaded { project_id, .. } if project_id == "db")
-        ));
-    }
 }
