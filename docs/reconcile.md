@@ -112,7 +112,9 @@ parsed task, whatever its prefix, so input order cannot decide the winner:
 
 The index shows the new key immediately. On the snapshot path the file is rewritten only after
 the grace period and only from a complete snapshot; until then the task counts as a pending
-renumber. Commands take the new key and report it; `depends`, `claim` and `release` refuse until
+renumber. If the file is copied in that time, the rewrite waits until the task is in one file again,
+and the key in the list stays the same. Commands take the new key and report it, and `cadet undo`
+names the change by it; `depends`, `claim` and `release` refuse until
 the file has it. On the delta path the loser is rewritten at once, and an upsert whose key collides
 with a different uid already in the display cache is renumbered too. A task the resolver could
 not place in the display cache (a duplicate `uid` or key carried over from the previous cache)

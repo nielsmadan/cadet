@@ -507,7 +507,8 @@ impl App {
                 "cannot check references from an incomplete project snapshot".into(),
             ));
         }
-        let deleting: BTreeMap<_, _> = tasks.iter().map(|task| (&task.uid, &task.key)).collect();
+        let keys = self.listed_keys(tasks)?;
+        let deleting: BTreeMap<_, _> = tasks.iter().map(|task| &task.uid).zip(&keys).collect();
         let live_uids: BTreeSet<_> = snapshot
             .tasks
             .iter()
