@@ -3142,12 +3142,7 @@ impl CadetWindow {
             let tasks = &outcome.snapshot.tasks;
             !is_warning && !tasks.iter().any(|row| row.summary.uid == *uid)
         });
-        if self
-            .model
-            .apply_project_snapshot(generation, outcome.snapshot)
-        {
-            self.sync_watcher_project(project_id);
-            self.schedule_grace_timer(window, cx);
+        if self.apply_snapshot_and_refresh_dependents(generation, outcome.snapshot, window, cx) {
             self.sync_detail_can_undo_from_snapshot(project_id);
         }
         match open_task_is_gone {
@@ -3789,17 +3784,14 @@ impl CadetWindow {
                 result,
             } => match result {
                 Ok(snapshot) => {
-                    let prev_states = self.project_task_states(&project_id);
-                    if self.model.apply_project_snapshot(generation, snapshot) {
-                        self.sync_watcher_project(&project_id);
-                        self.schedule_grace_timer(window, cx);
+                    if self.apply_snapshot_and_refresh_dependents(generation, snapshot, window, cx)
+                    {
                         self.sync_detail_can_undo_from_snapshot(&project_id);
                         if self.detail_editor.is_some()
                             && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
                         {
                             self.redraw_active_detail(cx);
                         }
-                        self.refresh_dependents_if_changed(&project_id, &prev_states, cx);
                     }
                 }
                 Err(err) => {
@@ -4188,12 +4180,12 @@ impl CadetWindow {
                 result,
             } => match result {
                 Ok(outcome) => {
-                    if self
-                        .model
-                        .apply_project_snapshot(generation, outcome.snapshot)
-                    {
-                        self.sync_watcher_project(&project_id);
-                        self.schedule_grace_timer(window, cx);
+                    if self.apply_snapshot_and_refresh_dependents(
+                        generation,
+                        outcome.snapshot,
+                        window,
+                        cx,
+                    ) {
                         self.sync_detail_can_undo_from_snapshot(&project_id);
                     }
                     self.show_toast(outcome.message, false, cx);
@@ -4476,6 +4468,24 @@ impl CadetWindow {
         cx.notify();
     }
 
+    fn apply_snapshot_and_refresh_dependents(
+        &mut self,
+        generation: u64,
+        snapshot: ProjectSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let project_id = snapshot.project.id.clone();
+        let prev_states = self.project_task_states(&project_id);
+        if !self.model.apply_project_snapshot(generation, snapshot) {
+            return false;
+        }
+        self.sync_watcher_project(&project_id);
+        self.schedule_grace_timer(window, cx);
+        self.refresh_dependents_if_changed(&project_id, &prev_states, cx);
+        true
+    }
+
     fn show_own_change(
         &mut self,
         generation: u64,
@@ -4483,14 +4493,7 @@ impl CadetWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let project_id = snapshot.project.id.clone();
-        let prev_states = self.project_task_states(&project_id);
-        if !self.model.apply_project_snapshot(generation, snapshot) {
-            return;
-        }
-        self.sync_watcher_project(&project_id);
-        self.schedule_grace_timer(window, cx);
-        self.refresh_dependents_if_changed(&project_id, &prev_states, cx);
+        self.apply_snapshot_and_refresh_dependents(generation, snapshot, window, cx);
     }
 
     fn ask_new_sources(&mut self, cx: &mut Context<Self>) {
@@ -10026,11 +10029,8 @@ type = "list<string>"
         );
 
         let (view, _handle, mut vcx) = open_test_window(home, cx);
-        vcx.run_until_parked();
-        vcx.read(|cx| {
-            view.read_with(cx, |w, _| {
-                assert_eq!(w.model.snapshot.projects.len(), 2);
-            })
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| w.model.snapshot.projects.len() == 2)
         });
 
         let mut alf_row = make_remote_row(
@@ -10183,6 +10183,71 @@ type = "list<string>"
                 let snap = w.model.project_snapshot("md").unwrap();
                 assert!(snap.tasks[0].is_eligible);
                 assert!(snap.tasks[0].waits.is_empty());
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn undo_refreshes_dependent_project_waits(cx: &mut TestAppContext) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let today = jiff::civil::date(2026, 12, 25);
+        let md1 = svc
+            .create_task(
+                "md",
+                crate::service::CreateDraft {
+                    title: "MD 1".into(),
+                    ..Default::default()
+                },
+                today,
+            )
+            .unwrap();
+        let db1 = svc
+            .create_task(
+                "db",
+                crate::service::CreateDraft {
+                    title: "DB 1".into(),
+                    ..Default::default()
+                },
+                today,
+            )
+            .unwrap();
+        svc.add_dependency("db", &db1.created.uid, "MD-1", today)
+            .unwrap();
+        svc.complete_task("md", &md1.created.uid, today).unwrap();
+
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| {
+                w.model
+                    .project_snapshot("db")
+                    .is_some_and(|s| s.tasks.len() == 1 && s.tasks[0].is_eligible)
+            })
+        });
+
+        let UndoAnswer::Done(outcome) = svc.undo_project("md", None, today).unwrap() else {
+            panic!("expected undo outcome");
+        };
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let gm = w.model.next_project_gen("md");
+                w.handle_worker_event(
+                    WorkerEvent::ProjectUndone {
+                        project_id: "md".into(),
+                        generation: gm,
+                        result: Ok(UndoAnswer::Done(outcome)),
+                    },
+                    window,
+                    cx,
+                );
+            })
+        });
+
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| {
+                let snap = w.model.project_snapshot("db").unwrap();
+                !snap.tasks[0].is_eligible && snap.tasks[0].waits.len() == 1
             })
         });
     }

@@ -1515,3 +1515,135 @@ fn source_against_standalone_server_keeps_working() {
     let ls_out = ok(&home, &["--project", "old/default", "ls", "--eligible"]);
     assert!(ls_out.contains("Standalone server task"), "{ls_out}");
 }
+
+#[test]
+fn source_standalone_server_refuses_delete_until_link_removed() {
+    let db = tempfile::NamedTempFile::new().unwrap();
+    let storage =
+        Arc::new(cadet_server::storage::sqlite::SqliteStorage::open(db.path(), 3600).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let _server = Server::start_with(storage, listener);
+
+    let remote = cadet_backend_remote::RemoteServer::new(&url, TOKEN).unwrap();
+    remote
+        .project("alf")
+        .unwrap()
+        .create_project("[project]\nid = \"alf\"\nname = \"Alf\"\nprefix = \"ALF\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n")
+        .unwrap();
+    remote
+        .project("bet")
+        .unwrap()
+        .create_project("[project]\nid = \"bet\"\nname = \"Bet\"\nprefix = \"BET\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n")
+        .unwrap();
+
+    let m = Machines::studio_only();
+    let home = m.mac();
+    cadet(&home)
+        .args(["source", "add", "std", "--url", &url, "--token-stdin"])
+        .write_stdin(TOKEN)
+        .assert()
+        .success();
+    ok(&home, &["--project", "std/alf", "add", "Alpha 1"]);
+    ok(&home, &["--project", "std/bet", "add", "Beta 1"]);
+    ok(
+        &home,
+        &["--project", "std/alf", "depends", "add", "ALF-1", "BET-1"],
+    );
+
+    let rm_refused = cadet(&home)
+        .args(["--project", "std/bet", "rm", "BET-1", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!rm_refused.status.success());
+    let err = String::from_utf8_lossy(&rm_refused.stderr);
+    assert!(err.contains("ALF-1") && err.contains("std/alf"), "{err}");
+
+    ok(
+        &home,
+        &["--project", "std/alf", "depends", "rm", "ALF-1", "BET-1"],
+    );
+    ok(&home, &["--project", "std/bet", "rm", "BET-1", "--yes"]);
+}
+
+#[test]
+fn source_broken_file_in_neighbour_marks_incomplete_snapshot_and_blocks_claim() {
+    let mut m = Machines::new();
+    m.add_project(&m.studio(), "alf", "markdown");
+    m.add_project(&m.studio(), "bet", "markdown");
+    m.start();
+    m.add_source("std", &[]);
+    ok(&m.mac(), &["--project", "std/alf", "add", "Alpha 1"]);
+    ok(&m.mac(), &["--project", "std/bet", "add", "Beta 1"]);
+    ok(&m.mac(), &["--project", "std/bet", "done", "BET-1"]);
+    ok(
+        &m.mac(),
+        &["--project", "std/alf", "depends", "add", "ALF-1", "BET-1"],
+    );
+
+    // Corrupt a task file in neighbour `bet` on the server.
+    std::fs::write(m.path("bet").join("broken.md"), "not frontmatter").unwrap();
+
+    let ls_out = ok(
+        &m.mac(),
+        &["--project", "std/alf", "ls", "--eligible", "--json"],
+    );
+    let ls_val: Value = serde_json::from_str(&ls_out).unwrap();
+    assert!(ls_val["tasks"].as_array().unwrap().is_empty(), "{ls_out}");
+
+    let show_out = ok(
+        &m.mac(),
+        &["--project", "std/alf", "show", "ALF-1", "--json"],
+    );
+    let show_val: Value = serde_json::from_str(&show_out).unwrap();
+    assert_eq!(
+        show_val["task"]["depends_on"][0]["reason"],
+        "incomplete_snapshot"
+    );
+}
+
+#[test]
+fn source_renamed_project_on_server_resolves_links_without_stale_index_blocking() {
+    let mut m = Machines::new();
+    m.add_project(&m.studio(), "alf", "markdown");
+    m.add_project(&m.studio(), "bet", "markdown");
+    m.start();
+    m.add_source("std", &[]);
+    ok(&m.mac(), &["--project", "std/alf", "add", "Alpha 1"]);
+    ok(&m.mac(), &["--project", "std/alf", "add", "Alpha 2"]);
+    ok(&m.mac(), &["--project", "std/bet", "add", "Beta 1"]);
+    ok(&m.mac(), &["--project", "std/bet", "done", "BET-1"]);
+    ok(&m.mac(), &["--project", "std/alf", "done", "ALF-1"]);
+    ok(
+        &m.mac(),
+        &["--project", "std/alf", "depends", "add", "ALF-2", "ALF-1"],
+    );
+    ok(
+        &m.mac(),
+        &["--project", "std/alf", "depends", "add", "ALF-2", "BET-1"],
+    );
+    // Warm up index.db with `std/bet` tasks.
+    ok(&m.mac(), &["--project", "std/bet", "ls"]);
+
+    // Rename `bet` -> `bet2` on the server config while `std/bet` rows remain in client's index.db.
+    let listener = m.stop_keeping_port();
+    let cfg_path = m.studio().join("config.toml");
+    let cfg = std::fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace("[projects.bet]", "[projects.bet2]");
+    std::fs::write(&cfg_path, cfg).unwrap();
+    m.start_on(listener);
+
+    let ls_out = ok(
+        &m.mac(),
+        &["--project", "std/alf", "ls", "--eligible", "--json"],
+    );
+    let ls_val: Value = serde_json::from_str(&ls_out).unwrap();
+    let keys: Vec<&str> = ls_val["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["key"].as_str())
+        .collect();
+    assert!(keys.contains(&"ALF-2"), "{ls_out}");
+}

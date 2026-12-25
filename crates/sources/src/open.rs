@@ -325,7 +325,9 @@ impl ForeignProjectReader for SourceForeignReader {
             .filter(|o| o.unsafe_dependency_target)
             .filter_map(|o| o.uid.as_ref().map(|uid| uid.as_str().to_string()))
             .collect();
-        let complete = snapshot.unreadable.is_empty() && snapshot.unmaterialised.is_empty();
+        let complete = snapshot.complete
+            && snapshot.unreadable.is_empty()
+            && snapshot.unmaterialised.is_empty();
         let incomplete_paths = snapshot
             .unreadable
             .into_iter()
