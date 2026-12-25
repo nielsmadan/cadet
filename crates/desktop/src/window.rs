@@ -5814,6 +5814,24 @@ type = "list<string>"
         assert!(scroll.offset().y < before + px(100.));
     }
 
+    #[gpui::test]
+    fn a_page_that_is_gone_leaves_the_selection_of_the_list_alone(cx: &mut TestAppContext) {
+        let (view, mut vcx, _dir) = long_list(cx);
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let rows = w.model.flat_visible_tasks();
+                let opened = AppModel::task_ref(rows.last().unwrap());
+                let selected = w.model.selected_task().cloned().unwrap();
+                w.push_detail(opened.clone(), window, cx);
+
+                w.model.pop_gone_detail();
+
+                assert_eq!(w.model.selected_task(), Some(&selected));
+                assert_eq!(w.model.unconfirmed_since(), Some(&opened.key));
+            });
+        });
+    }
+
     // 80 tasks with the first one selected.
     fn long_list(
         cx: &mut TestAppContext,
