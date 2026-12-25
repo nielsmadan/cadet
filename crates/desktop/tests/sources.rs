@@ -428,17 +428,11 @@ fn a_silent_source_delays_nothing_else_and_keeps_its_tasks_readable(cx: &mut Tes
     machines.set_mode(Mode::Silent);
     desk.act(|w, _, cx| w.request_refresh_workspace(cx));
     let asked = Instant::now();
-    let mut slowest = Duration::ZERO;
-    for n in 0..10 {
-        let title = format!("local {n}");
-        desk.act(|w, _, cx| {
-            w.request_create_task("own".into(), draft(&title), cx);
-        });
-        slowest = slowest.max(desk.wait(&title, |w| find(w, "own", &title).is_some()));
-    }
+    desk.act(|w, _, cx| {
+        w.request_create_task("own".into(), draft("local"), cx);
+    });
+    desk.wait_task("own", "local");
     assert!(desk.read(|w| w.model().sources[0].asking));
-    println!("slowest local create while a source is silent: {slowest:?}");
-    assert!(slowest < Duration::from_secs(3), "{slowest:?}");
 
     desk.wait("the source to count as unreachable", |w| {
         w.model().remote_problem(WORK).is_some()

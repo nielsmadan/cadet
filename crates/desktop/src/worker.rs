@@ -494,7 +494,12 @@ impl Shared {
             .flat_map(|source| lanes_of_source(&source.name))
             .chain(routes.values().cloned())
             .collect();
-        *self.routes.lock().unwrap_or_else(|e| e.into_inner()) = routes;
+        {
+            let mut current = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+            // The snapshot may be older than the last listing of a source.
+            current.retain(|_, lane| matches!(lane, Lane::Source(_)) && used.contains(lane));
+            current.extend(routes);
+        }
         self.lanes().retain(|lane, queue| {
             let keep = matches!(lane, Lane::Settings) || used.contains(lane);
             if !keep {
@@ -782,10 +787,65 @@ impl Drop for CadetWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::CreateDraft;
+    use crate::remote::SourceSnapshot;
+    use crate::service::{CreateDraft, ProjectSnapshot};
 
     fn today() -> jiff::civil::Date {
         jiff::civil::date(2026, 8, 10)
+    }
+
+    #[test]
+    fn an_older_workspace_keeps_the_route_of_a_project_listed_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = CadetWorker::new(dir.path().into());
+        let source = |name: &str| SourceSnapshot {
+            name: name.into(),
+            config: Err(String::new()),
+            synced_ms: None,
+            hidden: vec![],
+            warnings: vec![],
+        };
+        let project = ProjectSnapshot {
+            project: cadet_registry::Project {
+                id: "studio/new".into(),
+                path: None,
+                place: None,
+                backend: cadet_registry::BackendKind::Remote,
+                url: None,
+                remote_project: Some("new".into()),
+                token_env: None,
+                source: Some("studio".into()),
+                dirs: vec![],
+            },
+            config: None,
+            tasks: vec![],
+            warnings: vec![],
+            error: None,
+            pending_adoption: 0,
+            earliest_pending_since_ms: None,
+            can_undo: false,
+            reconciled_clean: true,
+            known_paths: HashSet::new(),
+            remote: None,
+        };
+        let route = || {
+            worker.shared.route(&WorkerCommand::RefreshProject {
+                project_id: "studio/new".into(),
+                generation: 1,
+                today: today(),
+            })
+        };
+        let workspace = |sources| WorkspaceSnapshot {
+            sources,
+            ..Default::default()
+        };
+
+        worker.shared.add_routes(&[project]);
+        worker.shared.set_routes(&workspace(vec![source("studio")]));
+        assert!(matches!(route(), Lane::Source(name) if name == "studio"));
+
+        worker.shared.set_routes(&workspace(vec![source("other")]));
+        assert!(matches!(route(), Lane::Local));
     }
 
     #[test]
