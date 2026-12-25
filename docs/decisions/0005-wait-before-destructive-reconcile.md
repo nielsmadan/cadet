@@ -21,7 +21,7 @@ scan partial. Any of these can look like mass deletion or a duplicated task.
   reconcile after `cadet undo` skip the wait for what they act on.
 - A backend that reports changes authoritatively (a delta, or a complete snapshot from `local-db`
   or remote) skips all of this. For `local-db`, a missing or empty database file is refused with an
-  error instead of creating a blank project.
+  error.
 
 ## Consequences
 

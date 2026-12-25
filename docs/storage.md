@@ -357,8 +357,10 @@ path to `<cadet home>/projects/<id>.db`.
   - Back up with SQLite's own backup (`sqlite3 <path> ".backup <backup>"` or
     `sqlite3 <path> "VACUUM INTO '<backup>'"`). Copying the `.db` file alone misses writes still in
     `<path>-wal`.
-  - Before copying a backup into `<path>`, remove any leftover `<path>-wal` and `<path>-shm` files;
-    otherwise SQLite replays the old WAL onto the restored database and damages it.
+  - Make sure no Cadet command, desktop app, or server is running on `<path>` while it is replaced.
+    Remove any leftover `<path>-wal` and `<path>-shm` files first, then copy the backup to
+    `<path>` as the last step; otherwise SQLite replays the old WAL onto the restored database and
+    damages it.
   - When the restored file was written by another Cadet home in between, delete `index.db` (and its
     `-wal` and `-shm`) after putting the file in place so a cursor from the old history does not
     skip changes.

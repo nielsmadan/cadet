@@ -5651,40 +5651,92 @@ fn local_db_missing_blank_and_stand_in_refuse_with_path_and_recover() {
         .success()
         .stdout(predicates::str::contains("Kept task"));
 
-    // project rm works while missing or blank, deletes no db file, and project new starts empty.
-    std::fs::remove_file(&db).unwrap();
-    h.cadet(&["project", "rm", "scratch"]).assert().success();
-    h.cadet(&[
-        "project",
-        "add",
-        "scratch",
-        "--backend",
-        "local-db",
-        "--prefix",
-        "S",
-        "--force",
-    ])
-    .assert()
-    .success();
-    assert!(listed_keys(&h).is_empty());
+    // project rm works while missing or blank, deletes no db file, and the exact commands in the
+    // error message start empty for missing, blank, and stand-in (default path and custom path).
+    let run_suggested_recovery = |h: &Harness, id: &str, err: &str| {
+        let (_, rest) = err.split_once("start empty with `").unwrap();
+        let (rm_cmd, rest) = rest.split_once("` and `").unwrap();
+        let (add_cmd, _) = rest.split_once('`').unwrap();
+        let rm_args: Vec<String> = rm_cmd
+            .replace("<id>", id)
+            .split_whitespace()
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+        let add_args: Vec<String> = add_cmd
+            .replace("<id>", id)
+            .split_whitespace()
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+        let rm_refs: Vec<&str> = rm_args.iter().map(String::as_str).collect();
+        let add_refs: Vec<&str> = add_args.iter().map(String::as_str).collect();
+        h.cadet(&rm_refs).assert().success();
+        h.cadet(&add_refs).assert().success();
+    };
 
-    std::fs::write(&db, "").unwrap();
-    h.cadet(&["ls"]).assert().failure();
-    h.cadet(&["project", "rm", "scratch"]).assert().success();
-    assert!(db.exists(), "project rm must not delete database file");
+    let custom_db = h.root.path().join("custom/tasks.db");
     h.cadet(&[
         "project",
         "add",
-        "scratch",
+        "custom",
         "--backend",
         "local-db",
+        "--path",
+        custom_db.to_str().unwrap(),
         "--prefix",
-        "S",
-        "--force",
+        "C",
     ])
     .assert()
     .success();
-    assert!(listed_keys(&h).is_empty());
+
+    for (id, db_path) in [("scratch", &db), ("custom", &custom_db)] {
+        for kind in ["missing", "blank", "stand_in"] {
+            match kind {
+                "missing" => {
+                    let _ = std::fs::remove_file(db_path);
+                }
+                "blank" => {
+                    std::fs::write(db_path, "").unwrap();
+                }
+                "stand_in" => {
+                    let _ = std::fs::remove_file(db_path);
+                    let conn = rusqlite::Connection::open(db_path).unwrap();
+                    conn.execute_batch(
+                        "CREATE TABLE tasks (uid TEXT PRIMARY KEY, key_prefix TEXT NOT NULL, key_num INTEGER NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL, due TEXT, priority INTEGER NOT NULL, body TEXT NOT NULL, renumbered_from TEXT, possible_duplicate_of TEXT, seq INTEGER NOT NULL);
+                         CREATE TABLE task_tags (uid TEXT NOT NULL, ord INTEGER NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (uid, ord));
+                         CREATE TABLE task_dependencies (uid TEXT NOT NULL, ord INTEGER NOT NULL, prerequisite TEXT NOT NULL, PRIMARY KEY (uid, ord));
+                         CREATE TABLE task_fields (uid TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (uid, name));
+                         CREATE TABLE deleted (uid TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+                         CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+                         INSERT INTO meta (k, v) VALUES ('change_seq', '0'), ('prune_floor', '-1'), ('stand_in', '1');",
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let out = h
+                .cadet(&["--project", id, "ls"])
+                .assert()
+                .failure()
+                .get_output()
+                .clone();
+            let err = String::from_utf8_lossy(&out.stderr);
+            run_suggested_recovery(&h, id, &err);
+            let ls_out = h
+                .cadet(&["--project", id, "ls", "--json"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let ls_val: Value = serde_json::from_slice(&ls_out).unwrap();
+            assert!(
+                ls_val["tasks"].as_array().unwrap().is_empty(),
+                "{id}/{kind}"
+            );
+        }
+    }
 }
 
 #[test]

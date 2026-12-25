@@ -133,16 +133,16 @@ impl LocalDbBackend {
     }
 
     fn missing_store(path: &Path) -> BackendError {
+        let display = path.display();
         BackendError::Io(format!(
-            "database file {} is missing: put it back, or start empty with `cadet project rm <id>` and `cadet project add …`",
-            path.display()
+            "database file {display} is missing: put it back, or start empty with `cadet project rm <id>` and `cadet project add <id> --backend local-db --path {display} --force`"
         ))
     }
 
     fn empty_store(path: &Path) -> BackendError {
+        let display = path.display();
         BackendError::Io(format!(
-            "database file {} is empty: put it back, or start empty with `cadet project rm <id>` and `cadet project add …`",
-            path.display()
+            "database file {display} is empty: put it back, or start empty with `cadet project rm <id>` and `cadet project add <id> --backend local-db --path {display} --force`"
         ))
     }
 

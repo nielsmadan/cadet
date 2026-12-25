@@ -34,9 +34,10 @@ fn write_project_toml(path: &Path, id: &str, name: &str, prefix: &str, workflow:
 
 fn seed_md_and_db() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("cadet");
-    let md_dir = dir.path().join("md");
-    let db_path = dir.path().join("local.db");
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("cadet");
+    let md_dir = root.join("md");
+    let db_path = root.join("local.db");
     std::fs::create_dir_all(&md_dir).unwrap();
     let std_wf =
         "states = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]";
@@ -48,6 +49,11 @@ fn seed_md_and_db() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
         "DB",
         std_wf,
     );
+    cadet_backend_local_db::LocalDbBackend::initialize(&cadet_backend_local_db::Place::new(
+        db_path.clone(),
+        db_path.with_extension("toml"),
+    ))
+    .unwrap();
     let mut reg = Registry::load_from(home.clone()).unwrap();
     reg.upsert_project(Project {
         id: "md".into(),
