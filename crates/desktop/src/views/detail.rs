@@ -1068,8 +1068,11 @@ impl DetailEditorState {
                 editor.set_error(Some(err.to_string()));
             }
         }
-        for (field_name, (sent_items, _, sent_cleared)) in &failed.list_commits {
-            let disk_val = self.detail.task.fields.get(field_name);
+        for (field_name, (_, _, sent_cleared)) in &failed.list_commits {
+            let stored = match self.detail.task.fields.get(field_name) {
+                Some(FieldValue::List(list)) => list.clone(),
+                _ => Vec::new(),
+            };
             if let Some(CustomFieldEditor::List {
                 items,
                 input,
@@ -1079,15 +1082,12 @@ impl DetailEditorState {
                 error,
                 ..
             }) = self.custom_fields.get_mut(field_name)
-                && items == sent_items
-                && cleared == sent_cleared
             {
-                *items = match disk_val {
-                    Some(FieldValue::List(list)) => list.clone(),
-                    _ => Vec::new(),
-                };
-                *items_dirty = false;
-                *cleared = false;
+                if *sent_cleared && *cleared {
+                    items.clone_from(&stored);
+                    *cleared = false;
+                }
+                *items_dirty = *items != stored;
                 *input_dirty = !input.read(cx).value().trim().is_empty();
                 *error = Some(err.to_string());
             }
