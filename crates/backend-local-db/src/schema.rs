@@ -43,4 +43,13 @@ CREATE TABLE IF NOT EXISTS meta (
     k TEXT PRIMARY KEY,
     v TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS transfers (
+    key_prefix     TEXT NOT NULL,
+    key_num        INTEGER NOT NULL,
+    uid            TEXT NOT NULL,
+    to_project     TEXT NOT NULL,
+    to_key         TEXT NOT NULL,
+    transferred_at TEXT NOT NULL,
+    PRIMARY KEY (key_prefix, key_num)
+);
 "#;

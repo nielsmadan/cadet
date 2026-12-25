@@ -145,10 +145,11 @@ with a different uid already in the display cache is renumbered too. A task the 
 not place in the display cache (a duplicate `uid` or key carried over from the previous cache)
 is dropped from the list with a warning instead of failing the command.
 
-The high-water mark is stored per project in the index and only ever rises. Each snapshot
-raises it to the highest live key with the project's prefix, so an index rebuild never mints a
-key that is on disk. A retired key is not reused while the index survives; see
-[Gotchas](#gotchas) for what deleting the index does.
+The high-water mark is stored per project in the index and only ever rises. Each snapshot raises it
+to the highest live key with the project's prefix **and** the highest key recorded in the project's
+transfer log (`transferred/<KEY>.toml` or local-db `transfers`), so an index rebuild never mints a
+key that is live or was transferred out. A plain deleted key is not reused while the index survives;
+see [Gotchas](#gotchas) for what deleting the index does.
 
 ## Running out of key numbers
 
@@ -191,10 +192,18 @@ processes.
 
 - `cadet rm` deletes through the backend's write path and removes the task from the index at
   once. It never masquerades as inferred absence and never enters the deletion grace period.
+- `cadet transfer` writes the target task (keeping its `uid` and `created`), records the old key in
+  the source project's transfer log, and deletes the source task through the write path while
+  updating both indexes directly. A transfer therefore never enters the 60-second deletion grace
+  period, never triggers the large-drop guard (even for hundreds of tasks), and never stamps
+  `possible_duplicate_of`. While an interrupted move is open (both projects briefly hold the same
+  `uid`), cross-project links see `ambiguous_uid` and block claiming dependents until the move is
+  finished or cancelled.
 - `cadet undo` (Markdown projects only) shows the last recorded operation and, once confirmed,
-  restores the files it changed ([storage.md](storage.md#git-safety-net)). It then runs
-  `App::reconcile_after_undo`: a uid seen absent for the first time is deleted immediately,
-  while a uid already counting down keeps its own grace period.
+  restores the files it changed ([storage.md](storage.md#git-safety-net)). It refuses to undo a
+  `cadet transfer` commit (even with `--force`) and names the reverse `cadet transfer` command
+  instead. After an ordinary undo it runs `App::reconcile_after_undo`: a uid seen absent for the
+  first time is deleted immediately, while a uid already counting down keeps its own grace period.
 
 ## Recovery
 
@@ -209,8 +218,9 @@ SQLite transactions and its change log.
 - Because every task command reconciles first, a read such as `cadet ls` can write to the
   project folder (adoption, renumbering) once a grace period has passed.
 - The high-water mark lives in `index.db`. `App::clear_index` keeps it, but deleting the file
-  loses it, and the next snapshot recovers it only from the highest live key. After that, the
-  number of a deleted task above every live key can be handed out again.
+  loses it, and the next snapshot recovers it only from the highest live or transferred key. After
+  that, the number of a plain deleted task above every live and transferred key can be handed out
+  again.
 - A hand edit that breaks a task's `uid` line turns the file into an adoption candidate: after
   the grace period its old uid is deleted from the index and the file is adopted under a new uid
   and key.

@@ -346,6 +346,7 @@ impl ForeignProjectReader for SourceForeignReader {
             tasks: tasks.into_values().collect(),
             unsafe_uids,
             unidentified,
+            transfers: Vec::new(),
         };
         self.snapshot_cache
             .lock()

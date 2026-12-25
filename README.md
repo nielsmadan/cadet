@@ -121,6 +121,38 @@ of several outstanding prerequisites produces no newly unblocked tasks. An unava
 snapshot produces `unblocked: null` and a warning. A partial batch failure reports the tasks
 that were written and exits nonzero.
 
+## Transferring tasks
+
+Move one or more tasks to another local project while preserving each task's `uid`, `created`
+timestamp, and cross-project prerequisites (`cadet mv` changes a task's workflow state; `cadet
+transfer` moves tasks between projects):
+
+```bash
+cadet transfer DEMO-1 DEMO-2 --to work --dry-run
+cadet transfer DEMO-1 DEMO-2 --to work
+cadet transfer DEMO-3 --to work --state todo --drop-fields
+```
+
+Every named task is checked before the first is moved. If a task's state or custom fields do not
+fit the target project, the command lists the mismatches by task and refuses until you pass
+`--state <state>` and/or `--drop-fields`. Claimed tasks keep their `owner`, and the preview says
+so.
+
+The moved task gets the next key in the target project. Its old key stays recorded in the source
+project's own data (`transferred/<KEY>.toml` in Markdown projects, or the `transfers` table in
+`local-db`) and is never handed out to a new task, even after deleting `index.db`. `cadet show
+<old key>` follows single or multi-hop transfers, prints `<OLD> is now <project>/<NEW>`, and
+shows the live task (and `depends add`/`remove` follows old keys too); mutating commands on an
+old key refuse and name its new location.
+
+Each transfer writes a crash-safe intent under `<cadet home>/transfers/` before modifying the
+target or source. If interrupted at any point, re-running the same `cadet transfer` command
+finishes it; while open, the source task cannot be changed or claimed, `cadet doctor` reports the
+open transfer, and `cadet transfer --cancel <KEY>` rolls back an unfinished move whose source is
+still intact and whose target copy has not been edited or depended on. `cadet undo` refuses to
+revert a transfer (which would otherwise leave a second copy) and prints the reverse `cadet
+transfer` command instead.
+
 ## Claiming work
 
 For automated pickup, declare an optional string field named `owner` in the project config:

@@ -8,16 +8,17 @@ use crate::slug::slugify;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldDef, FieldType, FieldValue, Observed, Priority,
     ProjectConfig, PutOptions, Revision, Snapshot, StoredTask, Task, TaskKey, TaskText, TaskUid,
-    TextMerge, canonical_due_date, revision,
+    TextMerge, TransferRecord, TransferRecords, canonical_due_date, revision,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub struct MarkdownBackend {
     root: PathBuf,
     config: OnceLock<ProjectConfig>,
+    path_cache: Mutex<HashMap<TaskUid, PathBuf>>,
 }
 
 /// Every `.md` under `root`, dot entries skipped, in unspecified order —
@@ -253,6 +254,7 @@ impl MarkdownBackend {
         Self {
             root,
             config: OnceLock::new(),
+            path_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -393,11 +395,34 @@ impl MarkdownBackend {
     /// their own project.
     /// Project config errors use a different variant and abort before this
     /// loop instead of being skipped as task-file errors.
-    fn path_for(&self, uid: &TaskUid) -> Result<Option<PathBuf>, BackendError> {
+    fn locate_task(&self, uid: &TaskUid) -> Result<Option<(PathBuf, Task)>, BackendError> {
         self.config()?;
+        let cached = self
+            .path_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uid)
+            .cloned();
+        if let Some(path) = cached {
+            if let Ok(Some(t)) = self.read_task(&path)
+                && &t.uid == uid
+            {
+                return Ok(Some((path, t)));
+            }
+            self.path_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uid);
+        }
         for p in self.markdown_files()? {
             match self.read_task(&p) {
-                Ok(Some(t)) if &t.uid == uid => return Ok(Some(p)),
+                Ok(Some(t)) if &t.uid == uid => {
+                    self.path_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(uid.clone(), p.clone());
+                    return Ok(Some((p, t)));
+                }
                 Ok(_) => {}
                 Err(BackendError::Malformed { .. }) | Err(BackendError::Io(_)) => {}
                 Err(e) => return Err(e),
@@ -406,7 +431,11 @@ impl MarkdownBackend {
         Ok(None)
     }
 
-    fn create(&self, task: &Task, contents: &str) -> Result<(), BackendError> {
+    fn path_for(&self, uid: &TaskUid) -> Result<Option<PathBuf>, BackendError> {
+        Ok(self.locate_task(uid)?.map(|(path, _)| path))
+    }
+
+    fn create(&self, task: &Task, contents: &str) -> Result<PathBuf, BackendError> {
         let base = slugify(&task.title);
         let names = [format!("{base}.md"), format!("{base}-{}.md", task.key)]
             .into_iter()
@@ -422,10 +451,15 @@ impl MarkdownBackend {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(Self::io_write_path(&path, e)),
             };
-            return file.write_all(contents.as_bytes()).map_err(|e| {
+            file.write_all(contents.as_bytes()).map_err(|e| {
                 let _ = std::fs::remove_file(&path);
                 Self::io_write_path(&path, e)
-            });
+            })?;
+            file.sync_all().map_err(|e| {
+                let _ = std::fs::remove_file(&path);
+                Self::io_write_path(&path, e)
+            })?;
+            return Ok(path);
         }
         Err(Self::io("no file name is left for this task"))
     }
@@ -543,19 +577,17 @@ impl Backend for MarkdownBackend {
     }
 
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
-        match self.path_for(&uid)? {
-            Some(p) => self.read_task(&p),
-            None => Ok(None),
-        }
+        Ok(self.locate_task(&uid)?.map(|(_, task)| task))
     }
 
     // Skips what it cannot read, for the reason `path_for` gives.
     fn find_all(&self, uids: Vec<TaskUid>) -> Result<Vec<StoredTask>, BackendError> {
         self.config()?;
+        let wanted: std::collections::HashSet<TaskUid> = uids.into_iter().collect();
         let mut found = Vec::new();
         for path in self.markdown_files()? {
             match self.read_task(&path) {
-                Ok(Some(task)) if uids.contains(&task.uid) => found.push(StoredTask {
+                Ok(Some(task)) if wanted.contains(&task.uid) => found.push(StoredTask {
                     path: self.relative(&path),
                     task,
                 }),
@@ -572,7 +604,11 @@ impl Backend for MarkdownBackend {
         expected: Option<Revision>,
         options: PutOptions,
     ) -> Result<Revision, BackendError> {
-        let existing = self.path_for(&task.uid)?;
+        let existing = if options.create_new && expected.is_none() {
+            None
+        } else {
+            self.path_for(&task.uid)?
+        };
         let base = match &existing {
             Some(path) => std::fs::read_to_string(path).map_err(|e| Self::io_path(path, e))?,
             None => String::new(),
@@ -625,20 +661,30 @@ impl Backend for MarkdownBackend {
         // writes back to `existing` when a path is already known.
         match existing {
             Some(path) => Self::write_atomic(&path, &out)?,
-            None => self.create(&task, &out)?,
+            None => {
+                let created = self.create(&task, &out)?;
+                self.path_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(task.uid.clone(), created);
+            }
         }
         Ok(revision(&task))
     }
 
     fn delete(&self, uid: TaskUid, expected: Option<Revision>) -> Result<(), BackendError> {
-        let path = self.path_for(&uid)?.ok_or(BackendError::NotFound)?;
-        if let Some(want) = expected {
-            let current = self.read_task(&path)?.ok_or(BackendError::NotFound)?;
-            if revision(&current) != want {
-                return Err(BackendError::RevisionMismatch);
-            }
+        let (path, current) = self.locate_task(&uid)?.ok_or(BackendError::NotFound)?;
+        if let Some(want) = expected
+            && revision(&current) != want
+        {
+            return Err(BackendError::RevisionMismatch);
         }
-        std::fs::remove_file(&path).map_err(|e| Self::io_write_path(&path, e))
+        std::fs::remove_file(&path).map_err(|e| Self::io_write_path(&path, e))?;
+        self.path_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&uid);
+        Ok(())
     }
 
     fn adopt(
@@ -676,13 +722,22 @@ impl Backend for MarkdownBackend {
             None => return Err(BackendError::NotFound),
         }
         Self::write_atomic(&full, &spliced)?;
-        self.read_task(&full)?.ok_or(BackendError::NotFound)
+        let task = self.read_task(&full)?.ok_or(BackendError::NotFound)?;
+        self.path_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task.uid.clone(), full);
+        Ok(task)
     }
 
     fn location_of(&self, uid: TaskUid) -> Result<Option<String>, BackendError> {
         Ok(self
             .path_for(&uid)?
             .map(|p| p.to_string_lossy().into_owned()))
+    }
+
+    fn relative_location_of(&self, uid: TaskUid) -> Result<Option<String>, BackendError> {
+        Ok(self.path_for(&uid)?.map(|p| self.relative(&p)))
     }
 
     fn read_text(&self, uid: TaskUid) -> Result<Option<TaskText>, BackendError> {
@@ -846,6 +901,24 @@ impl Backend for MarkdownBackend {
                 Err(e) => return Err(e),
             }
         }
+        let mut fresh_cache: HashMap<TaskUid, Option<PathBuf>> = HashMap::new();
+        for o in &observed {
+            if let Some(uid) = &o.uid {
+                fresh_cache
+                    .entry(uid.clone())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert_with(|| Some(self.root.join(&o.path)));
+            }
+        }
+        {
+            let mut cache = self.path_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.clear();
+            for (uid, path) in fresh_cache {
+                if let Some(path) = path {
+                    cache.insert(uid, path);
+                }
+            }
+        }
         Ok(ChangeSet::Snapshot {
             snapshot: Snapshot {
                 complete,
@@ -860,6 +933,197 @@ impl Backend for MarkdownBackend {
             // full scan.
             cursor: None,
         })
+    }
+
+    fn record_transfer(&self, record: TransferRecord) -> Result<(), BackendError> {
+        let dir = self.root.join("transferred");
+        ensure_safe_transferred_dir(&dir, true)?;
+        let filename = transfer_filename(&record.from_key);
+        let target = dir.join(&filename);
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && !meta.file_type().is_file()
+        {
+            return Err(BackendError::Io(format!(
+                "{}: transfer record path is not a regular file",
+                target.display()
+            )));
+        }
+        let tmp = dir.join(format!(
+            ".{filename}.{}.{}.tmp",
+            std::process::id(),
+            TaskUid::generate().as_str()
+        ));
+        let content = record.render_toml();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| Self::io_write_path(&tmp, e))?;
+        file.write_all(content.as_bytes()).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            Self::io_write_path(&tmp, e)
+        })?;
+        file.sync_all().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            Self::io_write_path(&tmp, e)
+        })?;
+        drop(file);
+        std::fs::rename(&tmp, &target).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            Self::io_write_path(&target, e)
+        })
+    }
+
+    fn remove_transfer(&self, from_key: TaskKey, uid: TaskUid) -> Result<(), BackendError> {
+        let dir = self.root.join("transferred");
+        if !ensure_safe_transferred_dir(&dir, false)? {
+            return Ok(());
+        }
+        let target = dir.join(transfer_filename(&from_key));
+        let meta = match std::fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Self::io_path(&target, e)),
+        };
+        if !meta.file_type().is_file() {
+            return Err(BackendError::Io(format!(
+                "{}: transfer record path is not a regular file",
+                target.display()
+            )));
+        }
+        let raw = match std::fs::read_to_string(&target) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Self::io_path(&target, e)),
+        };
+        if let Ok(parsed) = TransferRecord::parse_toml(&raw)
+            && parsed.uid == uid
+        {
+            match std::fs::remove_file(&target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Self::io_write_path(&target, e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn list_transfers(&self) -> Result<TransferRecords, BackendError> {
+        let dir = self.root.join("transferred");
+        if !ensure_safe_transferred_dir(&dir, false)? {
+            return Ok(TransferRecords::default());
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(TransferRecords::default());
+            }
+            Err(e) => return Err(Self::io_path(&dir, e)),
+        };
+        let mut records = Vec::new();
+        let mut malformed = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| Self::io_path(&dir, e))?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "toml") {
+                continue;
+            }
+            let rel = self.relative(&path);
+            let ft = entry.file_type().map_err(|e| Self::io_path(&path, e))?;
+            if !ft.is_file() {
+                malformed.push((rel, "not a regular file".to_string()));
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).map_err(|e| Self::io_path(&path, e))?;
+            match TransferRecord::parse_toml(&raw) {
+                Ok(record) => {
+                    let expected_name = transfer_filename(&record.from_key);
+                    if name_str != expected_name {
+                        malformed.push((
+                            rel,
+                            format!("filename does not match key `{}`", record.from_key),
+                        ));
+                    } else {
+                        records.push(record);
+                    }
+                }
+                Err(reason) => malformed.push((rel, reason)),
+            }
+        }
+        records.sort_by(|a, b| a.from_key.cmp(&b.from_key).then_with(|| a.uid.cmp(&b.uid)));
+        malformed.sort();
+        Ok(TransferRecords { records, malformed })
+    }
+
+    fn hint_path(&self, uid: TaskUid, rel_path: String) {
+        let rel = Path::new(&rel_path);
+        if rel.is_absolute()
+            || rel.extension().is_none_or(|ext| ext != "md")
+            || rel.components().any(|c| match c {
+                std::path::Component::Normal(seg) => seg.to_string_lossy().starts_with('.'),
+                _ => true,
+            })
+        {
+            return;
+        }
+        self.path_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(uid, self.root.join(rel));
+    }
+}
+
+fn ensure_safe_transferred_dir(dir: &Path, create: bool) -> Result<bool, BackendError> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(BackendError::Io(format!(
+                    "{}: `transferred` must be a regular directory, not a link or file",
+                    dir.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if create {
+                std::fs::create_dir(dir).map_err(|e| {
+                    BackendError::Io(format!("cannot write {}: {e}", dir.display()))
+                })?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        Err(e) => Err(BackendError::Io(format!(
+            "cannot read {}: {e}",
+            dir.display()
+        ))),
+    }
+}
+
+fn transfer_filename(key: &TaskKey) -> String {
+    let safe = !key.prefix.is_empty()
+        && key.prefix != "."
+        && key.prefix != ".."
+        && key
+            .prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if safe {
+        format!("{}-{}.toml", key.prefix, key.number)
+    } else {
+        let hex: String = key
+            .prefix
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("hex-{hex}-{}.toml", key.number)
     }
 }
 

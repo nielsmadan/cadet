@@ -90,6 +90,17 @@ The body is everything after the closing fence, kept verbatim.
   working. Moving or renaming a file by hand is fine: the `uid` identifies the task.
 - Adoption adds only `uid`, `key`, `created` (an existing value is kept) and `updated`.
 
+### Transferred keys
+
+When a task is transferred out of a Markdown project, Cadet writes a forwarding record to
+`transferred/<KEY>.toml` beside `project.toml` (written atomically via a hidden `.tmp` file and
+renamed into place). Because `transferred/` is a non-hidden directory and holds one `.toml` file
+per key, sync tools replicate it cleanly, concurrent moves on two machines merge without conflict,
+and older Cadet versions ignore `.toml` files during Markdown scans. Each file stores `key`,
+`uid`, `to_project`, `to_key`, and `transferred_at`. Reconcile floors the project's `high_water`
+mark at the highest transferred key number, so transferred keys are never reused even if `index.db`
+is deleted.
+
 ### Reading quirks
 
 - A missing `created` reads as the Unix epoch, and an unparseable `key` as `?-0`.
@@ -277,8 +288,15 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   repository do not reach the safety net.
 - Each commit is staged separately from the repository's own index, so a commit that fails leaves
   nothing behind for the next one, and anything staged there by hand stays as it was, even for a
-  file Cadet changes. Snapshots and command IDs are marked in commit headers, never in the
-  message, which can hold task titles.
+  file Cadet changes. Snapshots, command IDs, and transfer markers (`cadet-transfer`) are marked
+  in commit headers, never in the message, which can hold task titles.
+- A `cadet-transfer` commit records a cross-project transfer (either tasks written into the target
+  or removed from the source, naming the tasks of the group in the commit message). `cadet undo`
+  refuses to revert a transfer commit — even with `--force` — and prints the reverse `cadet
+  transfer` command instead, so undoing one side can never recreate a duplicate task. In
+  `cadet-desktop`, `Cmd+Z` is disabled while a transfer commit is the latest change (and refuses
+  with the same message if invoked from stale state). Later normal edits made after the transfer
+  remain undoable.
 - `cadet undo` first shows the last commit that is not a snapshot: its id, time, message and task
   keys. At a terminal it asks before it acts, without holding the project lock. Without a terminal
   it changes nothing, names the id and exits with 1. `cadet undo --op <id>` acts without asking,
@@ -352,7 +370,10 @@ path to `<cadet home>/projects/<id>.db`.
   uses the new settings. This check needs a Unix system.
 - A different database file put at the same path in the same directory is not noticed.
 - Tables (`crates/backend-local-db/src/schema.rs`): `tasks`, `task_tags`, `task_fields`, `task_dependencies`,
-  `deleted` (tombstones) and `meta` (`change_seq`, `prune_floor`, `store_id`, `stand_in`).
+  `transfers` (forwarded keys keyed by `(key_prefix, key_num)`), `deleted` (tombstones) and `meta`
+  (`change_seq`, `prune_floor`, `store_id`, `stand_in`). Existing databases gain an empty
+  `transfers` table on write open; read-only opens of older databases without it treat the table as
+  empty, and older Cadet builds ignore the extra table.
 - `store_id` identifies the database, so a different one at the same path is noticed even when it
   is empty. A missing or empty database file (no `meta` table, or a `stand_in` without a `store_id`)
   is refused by every command and by the desktop app with an error naming its path; only creating or

@@ -1,0 +1,3184 @@
+use crate::reconcile::{App, AppError};
+use crate::write::{validate_blocked_entry, validate_due};
+use cadet_core::*;
+use cadet_store_sqlite::TaskSummary;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+const INTENT_VERSION: u8 = 1;
+const MAX_TRANSFER_HOPS: usize = 32;
+const LOCAL_TRANSFER_CHUNK_SIZE: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferStage {
+    Started,
+    Reserved,
+    Written,
+    SourceRemoved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferStopPoint {
+    AfterStarted,
+    AfterReserved,
+    AfterTargetWrite,
+    AfterWritten,
+    AfterForwardingRecord,
+    AfterSourceDelete,
+    AfterSourceRemoved,
+    MidChunkTarget(usize),
+    MidChunkSource(usize),
+    FailAtTargetIndex(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum SerializedFieldValue {
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Date(String),
+    List(Vec<String>),
+}
+
+impl From<&FieldValue> for SerializedFieldValue {
+    fn from(v: &FieldValue) -> Self {
+        match v {
+            FieldValue::Str(s) => Self::Str(s.clone()),
+            FieldValue::Int(i) => Self::Int(*i),
+            FieldValue::Float(f) => Self::Float(*f),
+            FieldValue::Bool(b) => Self::Bool(*b),
+            FieldValue::Date(s) => Self::Date(s.clone()),
+            FieldValue::List(items) => Self::List(items.clone()),
+        }
+    }
+}
+
+impl From<&SerializedFieldValue> for FieldValue {
+    fn from(v: &SerializedFieldValue) -> Self {
+        match v {
+            SerializedFieldValue::Str(s) => Self::Str(s.clone()),
+            SerializedFieldValue::Int(i) => Self::Int(*i),
+            SerializedFieldValue::Float(f) => Self::Float(*f),
+            SerializedFieldValue::Bool(b) => Self::Bool(*b),
+            SerializedFieldValue::Date(s) => Self::Date(s.clone()),
+            SerializedFieldValue::List(items) => Self::List(items.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SerializedTask {
+    pub uid: String,
+    pub key: String,
+    pub title: String,
+    pub state: String,
+    pub created: String,
+    pub updated: String,
+    pub due: Option<String>,
+    pub priority: String,
+    pub tags: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub fields: BTreeMap<String, SerializedFieldValue>,
+    pub body: String,
+}
+
+impl SerializedTask {
+    pub fn from_task(task: &Task) -> Self {
+        Self {
+            uid: task.uid.as_str().to_string(),
+            key: task.key.to_string(),
+            title: task.title.clone(),
+            state: task.state.clone(),
+            created: task.created.to_string(),
+            updated: task.updated.to_string(),
+            due: task.due.clone(),
+            priority: task.priority.as_str().to_string(),
+            tags: task.tags.clone(),
+            depends_on: task.depends_on.clone(),
+            fields: task
+                .fields
+                .iter()
+                .map(|(k, v)| (k.clone(), SerializedFieldValue::from(v)))
+                .collect(),
+            body: task.body.clone(),
+        }
+    }
+
+    pub fn to_task(&self) -> Result<Task, AppError> {
+        let uid = TaskUid::parse(&self.uid).ok_or_else(|| {
+            AppError::Refused(format!("invalid uid in transfer intent: {}", self.uid))
+        })?;
+        let key = TaskKey::parse(&self.key).ok_or_else(|| {
+            AppError::Refused(format!("invalid key in transfer intent: {}", self.key))
+        })?;
+        let created = self.created.parse().map_err(|e| {
+            AppError::Refused(format!("invalid created timestamp in transfer intent: {e}"))
+        })?;
+        let updated = self.updated.parse().map_err(|e| {
+            AppError::Refused(format!("invalid updated timestamp in transfer intent: {e}"))
+        })?;
+        let priority = match self.priority.as_str() {
+            "high" => Priority::High,
+            "normal" => Priority::Normal,
+            "low" => Priority::Low,
+            other => {
+                return Err(AppError::Refused(format!(
+                    "invalid priority in transfer intent: `{other}`"
+                )));
+            }
+        };
+        let fields = self
+            .fields
+            .iter()
+            .map(|(k, v)| (k.clone(), FieldValue::from(v)))
+            .collect();
+        Ok(Task {
+            uid,
+            key,
+            title: self.title.clone(),
+            state: self.state.clone(),
+            created,
+            updated,
+            due: self.due.clone(),
+            priority,
+            tags: self.tags.clone(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: self.depends_on.clone(),
+            fields,
+            body: self.body.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenTransfer {
+    pub version: u8,
+    pub uid: String,
+    pub source_project: String,
+    pub source_key: String,
+    pub source_revision: String,
+    pub target_project: String,
+    pub target_is_remote: bool,
+    pub target_key: Option<String>,
+    pub target_written_revision: Option<String>,
+    #[serde(default)]
+    pub target_committed: bool,
+    #[serde(default)]
+    pub source_path: Option<String>,
+    pub stage: TransferStage,
+    pub state_override: Option<String>,
+    pub drop_fields: bool,
+    pub dropped_fields: Vec<String>,
+    pub state_mapped_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch_uids: Vec<String>,
+    pub target_task: Option<SerializedTask>,
+    pub created_at: String,
+}
+
+impl OpenTransfer {
+    pub fn resume_command(&self) -> String {
+        let mut cmd = format!(
+            "cadet --project {} transfer {} --to {}",
+            self.source_project, self.source_key, self.target_project
+        );
+        if let Some(state) = &self.state_override {
+            cmd.push_str(&format!(" --state {state}"));
+        }
+        if self.drop_fields {
+            cmd.push_str(" --drop-fields");
+        }
+        cmd
+    }
+
+    pub fn cancel_command(&self) -> String {
+        format!(
+            "cadet --project {} transfer --cancel {}",
+            self.source_project, self.source_key
+        )
+    }
+}
+
+pub fn intent_path(transfers_dir: &Path, uid: &TaskUid) -> PathBuf {
+    transfers_dir.join(format!("{}.json", uid.as_str()))
+}
+
+fn ensure_safe_transfers_dir(transfers_dir: &Path, create: bool) -> Result<bool, AppError> {
+    match std::fs::symlink_metadata(transfers_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(BackendError::Io(format!(
+                    "`{}` must be a regular directory, not a link or file",
+                    transfers_dir.display()
+                ))
+                .into());
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !create {
+                return Ok(false);
+            }
+            std::fs::create_dir_all(transfers_dir).map_err(|e| {
+                BackendError::Io(format!(
+                    "cannot create transfer directory `{}`: {e}",
+                    transfers_dir.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(transfers_dir, std::fs::Permissions::from_mode(0o700));
+            }
+            Ok(true)
+        }
+        Err(e) => Err(BackendError::Io(format!(
+            "cannot inspect transfer directory `{}`: {e}",
+            transfers_dir.display()
+        ))
+        .into()),
+    }
+}
+
+struct TransferLockGuard {
+    _files: Vec<std::fs::File>,
+}
+
+fn lock_transfer_uids(
+    transfers_dir: &Path,
+    uids: &[TaskUid],
+) -> Result<TransferLockGuard, AppError> {
+    ensure_safe_transfers_dir(transfers_dir, true)?;
+    let mut sorted: Vec<TaskUid> = uids.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let mut files = Vec::with_capacity(sorted.len());
+    for uid in sorted {
+        let lock_path = transfers_dir.join(format!(".{}.lock", uid.as_str()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        }
+        let file = opts.open(&lock_path).map_err(|e| {
+            BackendError::Io(format!(
+                "cannot open transfer lock `{}`: {e}",
+                lock_path.display()
+            ))
+        })?;
+        let meta = file.metadata().map_err(|e| {
+            BackendError::Io(format!(
+                "cannot stat transfer lock `{}`: {e}",
+                lock_path.display()
+            ))
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(BackendError::Io(format!(
+                "transfer lock `{}` must be a regular file",
+                lock_path.display()
+            ))
+            .into());
+        }
+        file.lock().map_err(|e| {
+            BackendError::Io(format!(
+                "cannot lock transfer `{}`: {e}",
+                lock_path.display()
+            ))
+        })?;
+        files.push(file);
+    }
+    Ok(TransferLockGuard { _files: files })
+}
+
+fn validate_loaded_intent(intent: &OpenTransfer, expected_uid: Option<&str>) -> Result<(), String> {
+    if intent.version != INTENT_VERSION {
+        return Err(format!(
+            "unsupported transfer intent version {} (expected {INTENT_VERSION})",
+            intent.version
+        ));
+    }
+    let parsed_uid =
+        TaskUid::parse(&intent.uid).ok_or_else(|| format!("invalid uid `{}`", intent.uid))?;
+    if let Some(stem) = expected_uid
+        && parsed_uid.as_str() != stem
+    {
+        return Err(format!(
+            "uid `{}` does not match filename `{stem}.json`",
+            intent.uid
+        ));
+    }
+    if let Some(target_task) = &intent.target_task {
+        if target_task.uid != intent.uid {
+            return Err(format!(
+                "target_task.uid `{}` does not match intent uid `{}`",
+                target_task.uid, intent.uid
+            ));
+        }
+        if let Some(target_key) = &intent.target_key
+            && target_task.key != *target_key
+        {
+            return Err(format!(
+                "target_task.key `{}` does not match intent target_key `{target_key}`",
+                target_task.key
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn load_open_transfer(
+    transfers_dir: &Path,
+    uid: &TaskUid,
+) -> Result<Option<OpenTransfer>, AppError> {
+    if !ensure_safe_transfers_dir(transfers_dir, false)? {
+        return Ok(None);
+    }
+    let path = intent_path(transfers_dir, uid);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(BackendError::Io(format!(
+                "cannot read transfer intent `{}`: {e}",
+                path.display()
+            ))
+            .into());
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Err(BackendError::Io(format!(
+            "malformed transfer intent `{}`: not a regular file",
+            path.display()
+        ))
+        .into());
+    }
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(BackendError::Io(format!(
+                "cannot read transfer intent `{}`: {e}",
+                path.display()
+            ))
+            .into());
+        }
+    };
+    let parsed: OpenTransfer = serde_json::from_str(&raw).map_err(|e| {
+        BackendError::Io(format!(
+            "malformed transfer intent `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    if let Err(reason) = validate_loaded_intent(&parsed, Some(uid.as_str())) {
+        return Err(BackendError::Io(format!(
+            "malformed transfer intent `{}`: {reason}",
+            path.display()
+        ))
+        .into());
+    }
+    Ok(Some(parsed))
+}
+
+pub type LoadedOpenTransfers = (Vec<OpenTransfer>, Vec<(String, String)>);
+
+pub fn load_all_open_transfers(transfers_dir: &Path) -> Result<LoadedOpenTransfers, AppError> {
+    if !ensure_safe_transfers_dir(transfers_dir, false)? {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let entries = match std::fs::read_dir(transfers_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(e) => {
+            return Err(BackendError::Io(format!(
+                "cannot read transfer directory `{}`: {e}",
+                transfers_dir.display()
+            ))
+            .into());
+        }
+    };
+    let mut intents = Vec::new();
+    let mut malformed = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            BackendError::Io(format!(
+                "cannot read transfer directory `{}`: {e}",
+                transfers_dir.display()
+            ))
+        })?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let ft = entry.file_type().map_err(|e| {
+            BackendError::Io(format!(
+                "cannot inspect transfer intent `{}`: {e}",
+                path.display()
+            ))
+        })?;
+        if !ft.is_file() {
+            malformed.push((path.display().to_string(), "not a regular file".to_string()));
+            continue;
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|e| {
+            BackendError::Io(format!(
+                "cannot read transfer intent `{}`: {e}",
+                path.display()
+            ))
+        })?;
+        let stem = path.file_stem().and_then(|s| s.to_str());
+        match serde_json::from_str::<OpenTransfer>(&raw) {
+            Ok(intent) => match validate_loaded_intent(&intent, stem) {
+                Ok(()) => intents.push(intent),
+                Err(reason) => malformed.push((path.display().to_string(), reason)),
+            },
+            Err(e) => malformed.push((path.display().to_string(), e.to_string())),
+        }
+    }
+    intents.sort_by(|a, b| {
+        a.source_project
+            .cmp(&b.source_project)
+            .then_with(|| a.source_key.cmp(&b.source_key))
+            .then_with(|| a.uid.cmp(&b.uid))
+    });
+    malformed.sort();
+    Ok((intents, malformed))
+}
+
+pub fn save_open_transfer(transfers_dir: &Path, intent: &OpenTransfer) -> Result<(), AppError> {
+    use std::io::Write;
+    ensure_safe_transfers_dir(transfers_dir, true)?;
+    let uid = TaskUid::parse(&intent.uid)
+        .ok_or_else(|| AppError::Refused(format!("invalid uid `{}`", intent.uid)))?;
+    let target = intent_path(transfers_dir, &uid);
+    let tmp = transfers_dir.join(format!(
+        ".{}.{}.{}.json.tmp",
+        uid.as_str(),
+        std::process::id(),
+        TaskUid::generate().as_str()
+    ));
+    let bytes = serde_json::to_vec_pretty(intent)
+        .map_err(|e| BackendError::Io(format!("cannot encode transfer intent: {e}")))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp).map_err(|e| {
+        BackendError::Io(format!(
+            "cannot write transfer intent `{}`: {e}",
+            tmp.display()
+        ))
+    })?;
+    file.write_all(&bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        BackendError::Io(format!(
+            "cannot write transfer intent `{}`: {e}",
+            tmp.display()
+        ))
+    })?;
+    file.sync_all().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        BackendError::Io(format!(
+            "cannot flush transfer intent `{}`: {e}",
+            tmp.display()
+        ))
+    })?;
+    drop(file);
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        BackendError::Io(format!(
+            "cannot commit transfer intent `{}`: {e}",
+            target.display()
+        ))
+    })?;
+    Ok(())
+}
+
+pub fn remove_open_transfer(transfers_dir: &Path, uid: &TaskUid) -> Result<(), AppError> {
+    let path = intent_path(transfers_dir, uid);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(BackendError::Io(format!(
+            "cannot remove transfer intent `{}`: {e}",
+            path.display()
+        ))
+        .into()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldMismatch {
+    pub name: String,
+    pub value: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AlreadyMoved {
+    pub to_project: String,
+    pub to_key: TaskKey,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskPlan {
+    pub uid: TaskUid,
+    pub from_key: TaskKey,
+    pub source_revision: Revision,
+    pub source_task: Task,
+    pub title: String,
+    pub source_state: String,
+    pub target_state: String,
+    pub state_mapped: bool,
+    pub state_error: Option<String>,
+    pub owner: Option<String>,
+    pub compatible_fields: BTreeMap<String, FieldValue>,
+    pub dropped_fields: Vec<FieldMismatch>,
+    pub field_errors: Vec<FieldMismatch>,
+    pub missing_required_fields: Vec<String>,
+    pub due_error: Option<String>,
+    pub resuming: Option<OpenTransfer>,
+    pub already_moved: Option<AlreadyMoved>,
+}
+
+impl TaskPlan {
+    pub fn has_blockers(&self) -> bool {
+        self.state_error.is_some()
+            || !self.field_errors.is_empty()
+            || !self.missing_required_fields.is_empty()
+            || self.due_error.is_some()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferPlan {
+    pub from_project: String,
+    pub to_project: String,
+    pub target_is_remote: bool,
+    pub items: Vec<TaskPlan>,
+}
+
+impl TransferPlan {
+    pub fn has_blockers(&self) -> bool {
+        self.items.iter().any(TaskPlan::has_blockers)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TransferOptions {
+    pub state_override: Option<String>,
+    pub drop_fields: bool,
+    pub stop_after: Option<TransferStopPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferredItem {
+    pub uid: TaskUid,
+    pub from_key: TaskKey,
+    pub to_key: TaskKey,
+    pub title: String,
+    pub state: String,
+    pub state_from: Option<String>,
+    pub owner: Option<String>,
+    pub dropped_fields: Vec<String>,
+    pub already_moved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferFailure {
+    pub from_key: TaskKey,
+    pub uid: TaskUid,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferExecutionReport {
+    pub from_project: String,
+    pub to_project: String,
+    pub moved: Vec<TransferredItem>,
+    pub failed: Option<TransferFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferHop {
+    pub project: String,
+    pub key: TaskKey,
+}
+
+#[derive(Debug, Clone)]
+pub enum TransferDestination {
+    Live {
+        project: String,
+        key: TaskKey,
+        task: Box<Task>,
+    },
+    Remote {
+        project: String,
+        key: TaskKey,
+    },
+    DeletedAt {
+        project: String,
+        key: TaskKey,
+    },
+    Unreadable {
+        project: String,
+        key: TaskKey,
+        reason: String,
+    },
+    RecordedOnly {
+        project: String,
+        key: TaskKey,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedTransfer {
+    pub from_project: String,
+    pub from_key: TaskKey,
+    pub uid: TaskUid,
+    pub hops: Vec<TransferHop>,
+    pub destination: TransferDestination,
+}
+
+impl ResolvedTransfer {
+    pub fn last_known(&self) -> (&str, &TaskKey) {
+        match &self.destination {
+            TransferDestination::Live { project, key, .. }
+            | TransferDestination::Remote { project, key }
+            | TransferDestination::DeletedAt { project, key }
+            | TransferDestination::Unreadable { project, key, .. }
+            | TransferDestination::RecordedOnly { project, key } => (project.as_str(), key),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelResult {
+    pub uid: TaskUid,
+    pub source_key: TaskKey,
+    pub target_project: String,
+    pub target_key: Option<TaskKey>,
+    pub removed_target_copy: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum SourceRemovalOutcome {
+    Removed,
+    AlreadyRemoved,
+    SourceChanged(Box<Task>),
+}
+
+#[derive(Debug)]
+pub struct TargetBatchResult {
+    pub intents: Vec<OpenTransfer>,
+    pub failed: Option<TransferFailure>,
+}
+
+#[derive(Debug)]
+pub struct SourceBatchResult {
+    pub outcomes: Vec<Option<SourceRemovalOutcome>>,
+    pub failed: Option<TransferFailure>,
+}
+
+fn same_field_type(src: &FieldType, dst: &FieldType) -> bool {
+    std::mem::discriminant(src) == std::mem::discriminant(dst)
+}
+
+fn validate_single_field(def: &FieldDef, value: &FieldValue) -> Result<(), String> {
+    match (&def.ty, value) {
+        (FieldType::Str | FieldType::Text, FieldValue::Str(_)) => Ok(()),
+        (FieldType::Int, FieldValue::Int(_)) => Ok(()),
+        (FieldType::Float, FieldValue::Float(_) | FieldValue::Int(_)) => Ok(()),
+        (FieldType::Bool, FieldValue::Bool(_)) => Ok(()),
+        (FieldType::Date, FieldValue::Date(s)) => s
+            .parse::<jiff::civil::Date>()
+            .map(|_| ())
+            .map_err(|_| format!("`{s}` is not a valid date")),
+        (FieldType::DateTime, FieldValue::Date(s)) => s
+            .parse::<jiff::Timestamp>()
+            .map(|_| ())
+            .map_err(|_| format!("`{s}` is not a valid datetime")),
+        (FieldType::ListStr, FieldValue::List(_)) => Ok(()),
+        (FieldType::Enum(allowed), FieldValue::Str(s)) => {
+            if allowed.contains(s) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "value `{s}` is not allowed in target (allowed: {})",
+                    allowed.join(", ")
+                ))
+            }
+        }
+        _ => Err(format!("type does not match target field `{}`", def.name)),
+    }
+}
+
+fn field_type_label(ty: &FieldType) -> &'static str {
+    match ty {
+        FieldType::Str => "str",
+        FieldType::Text => "text",
+        FieldType::Int => "int",
+        FieldType::Float => "float",
+        FieldType::Bool => "bool",
+        FieldType::Date => "date",
+        FieldType::DateTime => "datetime",
+        FieldType::Enum(_) => "enum",
+        FieldType::ListStr => "list<string>",
+    }
+}
+
+pub fn check_task_compatibility(
+    task: &Task,
+    src_cfg: &ProjectConfig,
+    dst_cfg: &ProjectConfig,
+    state_override: Option<&str>,
+    drop_fields: bool,
+) -> TaskPlan {
+    let mut compatible_fields = BTreeMap::new();
+    let mut dropped_fields = Vec::new();
+    let mut field_errors = Vec::new();
+
+    for (name, value) in &task.fields {
+        let rendered = crate::render_field_value(value);
+        let src_def = src_cfg.fields.iter().find(|d| &d.name == name);
+        let dst_def = dst_cfg.fields.iter().find(|d| &d.name == name);
+        let mismatch_reason = match (src_def, dst_def) {
+            (_, None) => Some("not declared in target project".to_string()),
+            (Some(s), Some(d)) if !same_field_type(&s.ty, &d.ty) => Some(format!(
+                "type `{}` in source differs from `{}` in target",
+                field_type_label(&s.ty),
+                field_type_label(&d.ty)
+            )),
+            (_, Some(d)) => validate_single_field(d, value).err(),
+        };
+        if let Some(reason) = mismatch_reason {
+            let mismatch = FieldMismatch {
+                name: name.clone(),
+                value: rendered,
+                reason,
+            };
+            if drop_fields {
+                dropped_fields.push(mismatch);
+            } else {
+                field_errors.push(mismatch);
+            }
+        } else {
+            compatible_fields.insert(name.clone(), value.clone());
+        }
+    }
+
+    let missing_required_fields: Vec<String> = dst_cfg
+        .fields
+        .iter()
+        .filter(|def| def.required && !compatible_fields.contains_key(&def.name))
+        .map(|def| def.name.clone())
+        .collect();
+
+    let due_error = validate_due(&task.due).err().map(|e| e.to_string());
+
+    let source_state_declared = dst_cfg.workflow.states.contains(&task.state);
+    let source_state_blocked_ok =
+        validate_blocked_entry(dst_cfg, None, &task.state, &compatible_fields).is_ok();
+
+    let (target_state, state_mapped, state_error) = if source_state_declared
+        && source_state_blocked_ok
+    {
+        (task.state.clone(), false, None)
+    } else if let Some(override_state) = state_override {
+        if !dst_cfg.workflow.states.iter().any(|s| s == override_state) {
+            (
+                override_state.to_string(),
+                true,
+                Some(format!(
+                    "state `{override_state}` is not declared in target project"
+                )),
+            )
+        } else if let Err(e) =
+            validate_blocked_entry(dst_cfg, None, override_state, &compatible_fields)
+        {
+            (override_state.to_string(), true, Some(e.to_string()))
+        } else {
+            (override_state.to_string(), true, None)
+        }
+    } else if !source_state_declared {
+        (
+            task.state.clone(),
+            false,
+            Some(format!(
+                "state `{}` is not declared in target project (pass `--state <state>`)",
+                task.state
+            )),
+        )
+    } else {
+        (
+                task.state.clone(),
+                false,
+                Some(
+                    "state `blocked` requires a nonblank `hold_reason` in target project (pass `--state <state>`)"
+                        .to_string(),
+                ),
+            )
+    };
+
+    let owner = match task.fields.get("owner") {
+        Some(FieldValue::Str(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ => None,
+    };
+
+    TaskPlan {
+        uid: task.uid.clone(),
+        from_key: task.key.clone(),
+        source_revision: revision(task),
+        source_task: task.clone(),
+        title: task.title.clone(),
+        source_state: task.state.clone(),
+        target_state,
+        state_mapped,
+        state_error,
+        owner,
+        compatible_fields,
+        dropped_fields,
+        field_errors,
+        missing_required_fields,
+        due_error,
+        resuming: None,
+        already_moved: None,
+    }
+}
+
+pub fn build_target_task(
+    source_task: &Task,
+    target_key: TaskKey,
+    target_state: String,
+    compatible_fields: BTreeMap<String, FieldValue>,
+    now: jiff::Timestamp,
+) -> Task {
+    Task {
+        uid: source_task.uid.clone(),
+        key: target_key,
+        title: source_task.title.clone(),
+        state: target_state,
+        created: source_task.created,
+        updated: now,
+        due: source_task.due.clone(),
+        priority: source_task.priority,
+        tags: source_task.tags.clone(),
+        renumbered_from: None,
+        possible_duplicate_of: None,
+        depends_on: source_task.depends_on.clone(),
+        fields: compatible_fields,
+        body: source_task.body.clone(),
+    }
+}
+
+// Prerequisites come before dependents so writing one-by-one never references an unwritten task.
+pub fn topological_order(plans: &[TaskPlan]) -> Vec<usize> {
+    let uid_to_idx: BTreeMap<&str, usize> = plans
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.uid.as_str(), i))
+        .collect();
+    let n = plans.len();
+    let mut in_degree = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, plan) in plans.iter().enumerate() {
+        let mut seen = BTreeSet::new();
+        for dep in &plan.source_task.depends_on {
+            if let Some(uid) = TaskUid::parse(dep)
+                && let Some(&prereq_idx) = uid_to_idx.get(uid.as_str())
+                && prereq_idx != i
+                && seen.insert(prereq_idx)
+            {
+                dependents[prereq_idx].push(i);
+                in_degree[i] += 1;
+            }
+        }
+    }
+    let mut ready: BTreeSet<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(idx) = ready.pop_first() {
+        order.push(idx);
+        for &dep in &dependents[idx] {
+            in_degree[dep] -= 1;
+            if in_degree[dep] == 0 {
+                ready.insert(dep);
+            }
+        }
+    }
+    if order.len() < n {
+        let placed: BTreeSet<usize> = order.iter().copied().collect();
+        for i in 0..n {
+            if !placed.contains(&i) {
+                order.push(i);
+            }
+        }
+    }
+    order
+}
+
+fn format_key_list(keys: &[TaskKey]) -> String {
+    keys.iter()
+        .map(TaskKey::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn reverse_transfer_notice(
+    side: &str,
+    from_project: &str,
+    to_project: &str,
+    to_keys: &[TaskKey],
+) -> String {
+    let keys_arg: String = to_keys
+        .iter()
+        .map(TaskKey::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    match side {
+        "source" => format!(
+            "the last change transferred task(s) to `{to_project}` and cannot be undone here — run `cadet --project {to_project} transfer {keys_arg} --to {from_project}` to move them back"
+        ),
+        _ => format!(
+            "the last change received task(s) transferred from `{from_project}` and cannot be undone here — run `cadet --project {to_project} transfer {keys_arg} --to {from_project}` to move them back"
+        ),
+    }
+}
+
+pub trait TransferRunner {
+    fn transfers_dir(&self) -> &Path;
+    fn with_source<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError>;
+    fn with_target<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError>;
+}
+
+pub fn execute_transfer_plan(
+    runner: &impl TransferRunner,
+    plan: &TransferPlan,
+    options: &TransferOptions,
+    mut on_done: impl FnMut(&TransferredItem),
+) -> TransferExecutionReport {
+    let transfers_dir = runner.transfers_dir();
+    let batch_uids: Vec<String> = if plan.target_is_remote {
+        plan.items
+            .iter()
+            .map(|item| item.uid.as_str().to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut moved = Vec::new();
+    let mut failed = None;
+
+    let single_task_stop = matches!(
+        options.stop_after,
+        Some(
+            TransferStopPoint::AfterStarted
+                | TransferStopPoint::AfterReserved
+                | TransferStopPoint::AfterTargetWrite
+                | TransferStopPoint::AfterWritten
+                | TransferStopPoint::AfterForwardingRecord
+                | TransferStopPoint::AfterSourceDelete
+                | TransferStopPoint::AfterSourceRemoved
+        )
+    );
+    let chunk_size = if single_task_stop || plan.target_is_remote {
+        1
+    } else {
+        LOCAL_TRANSFER_CHUNK_SIZE
+    };
+
+    let mut pending_chunk: Vec<&TaskPlan> = Vec::new();
+    for item in &plan.items {
+        if let Some(done) = &item.already_moved {
+            if !pending_chunk.is_empty() {
+                if !run_local_chunk(
+                    runner,
+                    transfers_dir,
+                    plan,
+                    &pending_chunk,
+                    &batch_uids,
+                    options,
+                    &mut on_done,
+                    &mut moved,
+                    &mut failed,
+                ) {
+                    return TransferExecutionReport {
+                        from_project: plan.from_project.clone(),
+                        to_project: plan.to_project.clone(),
+                        moved,
+                        failed,
+                    };
+                }
+                pending_chunk.clear();
+            }
+            let entry = TransferredItem {
+                uid: item.uid.clone(),
+                from_key: item.from_key.clone(),
+                to_key: done.to_key.clone(),
+                title: item.title.clone(),
+                state: item.target_state.clone(),
+                state_from: None,
+                owner: item.owner.clone(),
+                dropped_fields: Vec::new(),
+                already_moved: true,
+            };
+            on_done(&entry);
+            moved.push(entry);
+            continue;
+        }
+
+        pending_chunk.push(item);
+        if pending_chunk.len() >= chunk_size {
+            if !run_local_chunk(
+                runner,
+                transfers_dir,
+                plan,
+                &pending_chunk,
+                &batch_uids,
+                options,
+                &mut on_done,
+                &mut moved,
+                &mut failed,
+            ) {
+                return TransferExecutionReport {
+                    from_project: plan.from_project.clone(),
+                    to_project: plan.to_project.clone(),
+                    moved,
+                    failed,
+                };
+            }
+            pending_chunk.clear();
+        }
+    }
+
+    if !pending_chunk.is_empty() {
+        let _ = run_local_chunk(
+            runner,
+            transfers_dir,
+            plan,
+            &pending_chunk,
+            &batch_uids,
+            options,
+            &mut on_done,
+            &mut moved,
+            &mut failed,
+        );
+    }
+
+    TransferExecutionReport {
+        from_project: plan.from_project.clone(),
+        to_project: plan.to_project.clone(),
+        moved,
+        failed,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_local_chunk(
+    runner: &impl TransferRunner,
+    transfers_dir: &Path,
+    plan: &TransferPlan,
+    chunk: &[&TaskPlan],
+    batch_uids: &[String],
+    options: &TransferOptions,
+    on_done: &mut impl FnMut(&TransferredItem),
+    moved: &mut Vec<TransferredItem>,
+    failed: &mut Option<TransferFailure>,
+) -> bool {
+    if chunk.len() == 1 {
+        let item = chunk[0];
+        return match execute_one_local(runner, transfers_dir, plan, item, batch_uids, options) {
+            Ok(done) => {
+                on_done(&done);
+                moved.push(done);
+                true
+            }
+            Err(err) => {
+                *failed = Some(TransferFailure {
+                    from_key: item.from_key.clone(),
+                    uid: item.uid.clone(),
+                    error: err.to_string(),
+                });
+                false
+            }
+        };
+    }
+
+    let chunk_uids: Vec<TaskUid> = chunk.iter().map(|i| i.uid.clone()).collect();
+    let _transfer_lock = match lock_transfer_uids(transfers_dir, &chunk_uids) {
+        Ok(guard) => guard,
+        Err(err) => {
+            *failed = Some(TransferFailure {
+                from_key: chunk[0].from_key.clone(),
+                uid: chunk[0].uid.clone(),
+                error: err.to_string(),
+            });
+            return false;
+        }
+    };
+
+    let fresh_items: Vec<&TaskPlan> = chunk
+        .iter()
+        .copied()
+        .filter(|item| match load_open_transfer(transfers_dir, &item.uid) {
+            Ok(None) => item.resuming.is_none(),
+            _ => false,
+        })
+        .collect();
+    if !fresh_items.is_empty() {
+        let missing = runner.with_source(|source_app| {
+            for item in &fresh_items {
+                source_app.seed_path_hint(&item.uid);
+                if source_app.backend.get(item.uid.clone())?.is_none() {
+                    return Ok(Some((*item).clone()));
+                }
+            }
+            Ok(None)
+        });
+        match missing {
+            Ok(Some(item)) => {
+                *failed = Some(TransferFailure {
+                    from_key: item.from_key.clone(),
+                    uid: item.uid.clone(),
+                    error: format!(
+                        "{} is no longer in `{}` — run again to check its current state",
+                        item.from_key, plan.from_project
+                    ),
+                });
+                return false;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                *failed = Some(TransferFailure {
+                    from_key: chunk[0].from_key.clone(),
+                    uid: chunk[0].uid.clone(),
+                    error: err.to_string(),
+                });
+                return false;
+            }
+        }
+    }
+
+    let now = jiff::Timestamp::now();
+    let target_res = runner.with_target(|target_app| {
+        target_app.write_transfer_target_batch(transfers_dir, plan, chunk, batch_uids, options, now)
+    });
+    let mut target_batch = match target_res {
+        Ok(res) => res,
+        Err(err) => {
+            *failed = Some(TransferFailure {
+                from_key: chunk[0].from_key.clone(),
+                uid: chunk[0].uid.clone(),
+                error: err.to_string(),
+            });
+            return false;
+        }
+    };
+
+    let done_count = target_batch.intents.len();
+    let done_chunk = &chunk[..done_count];
+    let mut source_failed: Option<TransferFailure> = None;
+
+    if !done_chunk.is_empty() {
+        let source_res = runner.with_source(|source_app| {
+            source_app.remove_transfer_source_batch(
+                transfers_dir,
+                &plan.from_project,
+                &plan.to_project,
+                done_chunk,
+                &mut target_batch.intents,
+                options,
+                now,
+            )
+        });
+        let source_batch = match source_res {
+            Ok(batch) => batch,
+            Err(err) => {
+                *failed = Some(TransferFailure {
+                    from_key: done_chunk[0].from_key.clone(),
+                    uid: done_chunk[0].uid.clone(),
+                    error: err.to_string(),
+                });
+                return false;
+            }
+        };
+        source_failed = source_batch.failed;
+
+        let mut source_changed_items: Vec<&TaskPlan> = Vec::new();
+        let mut finalize_failed: Option<TransferFailure> = None;
+
+        // Finalize every already-removed item before retrying SourceChanged items so a retry
+        // failure can never leave completed siblings with stale intents or unreported output.
+        for ((item, intent), outcome) in done_chunk
+            .iter()
+            .zip(target_batch.intents)
+            .zip(source_batch.outcomes)
+        {
+            let Some(outcome) = outcome else {
+                continue;
+            };
+            match outcome {
+                SourceRemovalOutcome::Removed | SourceRemovalOutcome::AlreadyRemoved => {
+                    if let Err(err) = remove_open_transfer(transfers_dir, &item.uid) {
+                        if finalize_failed.is_none() {
+                            finalize_failed = Some(TransferFailure {
+                                from_key: item.from_key.clone(),
+                                uid: item.uid.clone(),
+                                error: err.to_string(),
+                            });
+                        }
+                        continue;
+                    }
+                    let target_task = match intent.target_task.as_ref().map(SerializedTask::to_task)
+                    {
+                        Some(Ok(t)) => t,
+                        Some(Err(err)) => {
+                            if finalize_failed.is_none() {
+                                finalize_failed = Some(TransferFailure {
+                                    from_key: item.from_key.clone(),
+                                    uid: item.uid.clone(),
+                                    error: err.to_string(),
+                                });
+                            }
+                            continue;
+                        }
+                        None => {
+                            if finalize_failed.is_none() {
+                                finalize_failed = Some(TransferFailure {
+                                    from_key: item.from_key.clone(),
+                                    uid: item.uid.clone(),
+                                    error: "transfer intent is missing target_task".into(),
+                                });
+                            }
+                            continue;
+                        }
+                    };
+                    let owner = match target_task.fields.get("owner") {
+                        Some(FieldValue::Str(s)) if !s.trim().is_empty() => Some(s.clone()),
+                        _ => None,
+                    };
+                    let done = TransferredItem {
+                        uid: item.uid.clone(),
+                        from_key: item.from_key.clone(),
+                        to_key: target_task.key,
+                        title: target_task.title,
+                        state: target_task.state,
+                        state_from: intent.state_mapped_from,
+                        owner,
+                        dropped_fields: intent.dropped_fields,
+                        already_moved: false,
+                    };
+                    on_done(&done);
+                    moved.push(done);
+                }
+                SourceRemovalOutcome::SourceChanged(_) => {
+                    source_changed_items.push(item);
+                }
+            }
+        }
+
+        if let Some(err) = finalize_failed {
+            *failed = Some(err);
+            return false;
+        }
+
+        for item in source_changed_items {
+            match execute_one_local_locked(runner, transfers_dir, plan, item, batch_uids, options) {
+                Ok(done) => {
+                    on_done(&done);
+                    moved.push(done);
+                }
+                Err(err) => {
+                    *failed = Some(TransferFailure {
+                        from_key: item.from_key.clone(),
+                        uid: item.uid.clone(),
+                        error: err.to_string(),
+                    });
+                    return false;
+                }
+            }
+        }
+    }
+
+    if let Some(err) = source_failed.or(target_batch.failed) {
+        *failed = Some(err);
+        return false;
+    }
+    true
+}
+
+fn check_stop(options: &TransferOptions, point: TransferStopPoint) -> Result<(), AppError> {
+    if options.stop_after == Some(point) {
+        return Err(AppError::Refused(format!(
+            "transfer stopped at test checkpoint `{point:?}`"
+        )));
+    }
+    Ok(())
+}
+
+fn execute_one_local(
+    runner: &impl TransferRunner,
+    transfers_dir: &Path,
+    plan: &TransferPlan,
+    item: &TaskPlan,
+    batch_uids: &[String],
+    options: &TransferOptions,
+) -> Result<TransferredItem, AppError> {
+    let _transfer_lock = lock_transfer_uids(transfers_dir, std::slice::from_ref(&item.uid))?;
+    execute_one_local_locked(runner, transfers_dir, plan, item, batch_uids, options)
+}
+
+fn execute_one_local_locked(
+    runner: &impl TransferRunner,
+    transfers_dir: &Path,
+    plan: &TransferPlan,
+    item: &TaskPlan,
+    batch_uids: &[String],
+    options: &TransferOptions,
+) -> Result<TransferredItem, AppError> {
+    let now = jiff::Timestamp::now();
+    let (mut intent, is_resume) = match load_open_transfer(transfers_dir, &item.uid)? {
+        Some(existing) => {
+            if existing.source_project != plan.from_project
+                || existing.target_project != plan.to_project
+            {
+                return Err(AppError::Refused(format!(
+                    "{} has an unfinished transfer to `{}` — finish it with `{}`",
+                    existing.source_key,
+                    existing.target_project,
+                    existing.resume_command()
+                )));
+            }
+            (existing, true)
+        }
+        None => {
+            if item.resuming.is_some() {
+                return Err(AppError::Refused(format!(
+                    "unfinished transfer for {} was finished or cancelled by another command — run again to check its current state",
+                    item.from_key
+                )));
+            }
+            let still_in_source = runner.with_source(|source_app| {
+                source_app.seed_path_hint(&item.uid);
+                Ok(source_app.backend.get(item.uid.clone())?.is_some())
+            })?;
+            if !still_in_source {
+                return Err(AppError::Refused(format!(
+                    "{} is no longer in `{}` — run again to check its current state",
+                    item.from_key, plan.from_project
+                )));
+            }
+            let fresh = OpenTransfer {
+                version: INTENT_VERSION,
+                uid: item.uid.as_str().to_string(),
+                source_project: plan.from_project.clone(),
+                source_key: item.from_key.to_string(),
+                source_revision: item.source_revision.as_str().to_string(),
+                target_project: plan.to_project.clone(),
+                target_is_remote: plan.target_is_remote,
+                target_key: None,
+                target_written_revision: None,
+                target_committed: false,
+                source_path: None,
+                stage: TransferStage::Started,
+                state_override: options.state_override.clone(),
+                drop_fields: options.drop_fields,
+                dropped_fields: item.dropped_fields.iter().map(|m| m.name.clone()).collect(),
+                state_mapped_from: item.state_mapped.then(|| item.source_state.clone()),
+                batch_uids: batch_uids.to_vec(),
+                target_task: None,
+                created_at: now.to_string(),
+            };
+            save_open_transfer(transfers_dir, &fresh)?;
+            check_stop(options, TransferStopPoint::AfterStarted)?;
+            (fresh, false)
+        }
+    };
+
+    if intent.stage == TransferStage::Started {
+        let target_key = runner.with_target(|target_app| target_app.reserve_transfer_key())?;
+        let target_task = build_target_task(
+            &item.source_task,
+            target_key.clone(),
+            item.target_state.clone(),
+            item.compatible_fields.clone(),
+            now,
+        );
+        intent.target_key = Some(target_key.to_string());
+        intent.target_task = Some(SerializedTask::from_task(&target_task));
+        intent.stage = TransferStage::Reserved;
+        save_open_transfer(transfers_dir, &intent)?;
+        check_stop(options, TransferStopPoint::AfterReserved)?;
+    }
+
+    let target_key_str = intent
+        .target_key
+        .clone()
+        .ok_or_else(|| AppError::Refused("transfer intent is missing target_key".into()))?;
+    let mut target_key = TaskKey::parse(&target_key_str).ok_or_else(|| {
+        AppError::Refused(format!("invalid target_key in intent: {target_key_str}"))
+    })?;
+    let mut target_task = intent
+        .target_task
+        .as_ref()
+        .ok_or_else(|| AppError::Refused("transfer intent is missing target_task".into()))?
+        .to_task()?;
+
+    if intent.stage == TransferStage::Reserved {
+        let planned_rev = revision(&target_task);
+        let target_notice = reverse_transfer_notice(
+            "target",
+            &plan.from_project,
+            &plan.to_project,
+            std::slice::from_ref(&target_key),
+        );
+        let (stored, written_rev) = runner.with_target(|target_app| {
+            target_app.write_transfer_target(&target_task, is_resume, &target_notice)
+        })?;
+        check_stop(options, TransferStopPoint::AfterTargetWrite)?;
+        target_key = stored.key.clone();
+        intent.target_key = Some(target_key.to_string());
+        if let Some(rev) = written_rev {
+            target_task = stored.clone();
+            intent.target_task = Some(SerializedTask::from_task(&stored));
+            intent.target_written_revision = Some(rev.as_str().to_string());
+        } else {
+            target_task.key = stored.key.clone();
+            if let Some(saved) = &mut intent.target_task {
+                saved.key = stored.key.to_string();
+            }
+            if intent.target_written_revision.is_none() {
+                // Keep the originally planned revision so external target edits made after a crash
+                // before Written are still detected instead of silently overwritten.
+                intent.target_written_revision = Some(planned_rev.as_str().to_string());
+            }
+        }
+        intent.stage = TransferStage::Written;
+        intent.target_committed = true;
+        save_open_transfer(transfers_dir, &intent)?;
+        check_stop(options, TransferStopPoint::AfterWritten)?;
+    } else if intent.stage == TransferStage::Written {
+        let target_notice = reverse_transfer_notice(
+            "target",
+            &plan.from_project,
+            &plan.to_project,
+            std::slice::from_ref(&target_key),
+        );
+        let cancel_cmd = intent.cancel_command();
+        runner.with_target(|target_app| {
+            target_app.ensure_transfer_target_committed(
+                &target_task,
+                &plan.from_project,
+                &item.from_key,
+                &cancel_cmd,
+                &target_notice,
+            )
+        })?;
+        if !intent.target_committed {
+            intent.target_committed = true;
+            save_open_transfer(transfers_dir, &intent)?;
+        }
+    }
+
+    if intent.stage == TransferStage::Written {
+        let mut expected_source_rev = Revision::from_raw(intent.source_revision.clone());
+        let source_notice = reverse_transfer_notice(
+            "source",
+            &plan.from_project,
+            &plan.to_project,
+            std::slice::from_ref(&target_key),
+        );
+        let mut record = TransferRecord {
+            from_key: item.from_key.clone(),
+            uid: item.uid.clone(),
+            to_project: plan.to_project.clone(),
+            to_key: target_key.clone(),
+            transferred_at: now,
+        };
+
+        let stop_after_fwd = options.stop_after == Some(TransferStopPoint::AfterForwardingRecord);
+        let outcome = runner.with_source(|source_app| {
+            source_app.remove_transfer_source(
+                transfers_dir,
+                &mut intent,
+                &record,
+                &expected_source_rev,
+                &source_notice,
+                stop_after_fwd,
+            )
+        })?;
+
+        match outcome {
+            SourceRemovalOutcome::Removed | SourceRemovalOutcome::AlreadyRemoved => {}
+            SourceRemovalOutcome::SourceChanged(changed_source) => {
+                // Only carry source edits over while the target copy is untouched; otherwise keep both.
+                let expected_target_rev = intent
+                    .target_written_revision
+                    .as_deref()
+                    .map(|s| Revision::from_raw(s.to_string()))
+                    .unwrap_or_else(|| revision(&target_task));
+                let src_cfg = runner.with_source(|source_app| source_app.load_project())?;
+                let dst_cfg = runner.with_target(|target_app| target_app.load_project())?;
+                let current_target = runner.with_target(|target_app| {
+                    target_app.seed_path_hint(&item.uid);
+                    Ok(target_app.backend.get(item.uid.clone())?)
+                })?;
+                let Some(current_target) = current_target else {
+                    return Err(AppError::Refused(format!(
+                        "{} changed in `{}` and its copy in `{}` is missing — source was not deleted",
+                        item.from_key, plan.from_project, plan.to_project
+                    )));
+                };
+                if revision(&current_target) != expected_target_rev {
+                    return Err(AppError::Refused(format!(
+                        "both `{}/{}` and `{}/{}` changed while transfer was open — nothing was deleted; resolve the difference manually and remove one copy",
+                        plan.from_project, item.from_key, plan.to_project, current_target.key
+                    )));
+                }
+                let recomputed = check_task_compatibility(
+                    &changed_source,
+                    &src_cfg,
+                    &dst_cfg,
+                    intent.state_override.as_deref(),
+                    intent.drop_fields,
+                );
+                if recomputed.has_blockers() {
+                    return Err(AppError::Refused(format!(
+                        "{} changed in `{}` and no longer fits `{}` — source was not deleted",
+                        item.from_key, plan.from_project, plan.to_project
+                    )));
+                }
+                let updated_target = build_target_task(
+                    &changed_source,
+                    current_target.key.clone(),
+                    recomputed.target_state.clone(),
+                    recomputed.compatible_fields.clone(),
+                    jiff::Timestamp::now(),
+                );
+                let target_notice = reverse_transfer_notice(
+                    "target",
+                    &plan.from_project,
+                    &plan.to_project,
+                    std::slice::from_ref(&current_target.key),
+                );
+                let stored = runner.with_target(|target_app| {
+                    target_app.update_transfer_target(
+                        &updated_target,
+                        &expected_target_rev,
+                        &target_notice,
+                    )
+                })?;
+                let new_source_rev = revision(&changed_source);
+                target_key = stored.key.clone();
+                target_task = stored.clone();
+                record.to_key = target_key.clone();
+                intent.source_revision = new_source_rev.as_str().to_string();
+                intent.target_written_revision = Some(revision(&stored).as_str().to_string());
+                intent.target_task = Some(SerializedTask::from_task(&stored));
+                intent.dropped_fields = recomputed
+                    .dropped_fields
+                    .iter()
+                    .map(|m| m.name.clone())
+                    .collect();
+                intent.state_mapped_from = recomputed
+                    .state_mapped
+                    .then(|| recomputed.source_state.clone());
+                save_open_transfer(transfers_dir, &intent)?;
+
+                expected_source_rev = new_source_rev;
+                let retry_outcome = runner.with_source(|source_app| {
+                    source_app.remove_transfer_source(
+                        transfers_dir,
+                        &mut intent,
+                        &record,
+                        &expected_source_rev,
+                        &source_notice,
+                        false,
+                    )
+                })?;
+                if let SourceRemovalOutcome::SourceChanged(_) = retry_outcome {
+                    return Err(AppError::Refused(format!(
+                        "{} changed again in `{}` before it could be removed — run `{}` again",
+                        item.from_key,
+                        plan.from_project,
+                        intent.resume_command()
+                    )));
+                }
+            }
+        }
+
+        check_stop(options, TransferStopPoint::AfterSourceDelete)?;
+        intent.stage = TransferStage::SourceRemoved;
+        save_open_transfer(transfers_dir, &intent)?;
+        check_stop(options, TransferStopPoint::AfterSourceRemoved)?;
+    } else if intent.stage == TransferStage::SourceRemoved {
+        let source_notice = reverse_transfer_notice(
+            "source",
+            &plan.from_project,
+            &plan.to_project,
+            std::slice::from_ref(&target_key),
+        );
+        let record = TransferRecord {
+            from_key: item.from_key.clone(),
+            uid: item.uid.clone(),
+            to_project: plan.to_project.clone(),
+            to_key: target_key.clone(),
+            transferred_at: now,
+        };
+        runner.with_source(|source_app| {
+            source_app.ensure_transfer_source_committed(
+                &record,
+                intent.source_path.as_deref(),
+                &source_notice,
+            )
+        })?;
+    }
+
+    remove_open_transfer(transfers_dir, &item.uid)?;
+
+    let owner = match target_task.fields.get("owner") {
+        Some(FieldValue::Str(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ => None,
+    };
+
+    Ok(TransferredItem {
+        uid: item.uid.clone(),
+        from_key: item.from_key.clone(),
+        to_key: target_key,
+        title: target_task.title,
+        state: target_task.state,
+        state_from: intent.state_mapped_from,
+        owner,
+        dropped_fields: intent.dropped_fields,
+        already_moved: false,
+    })
+}
+
+pub fn cancel_open_transfer(
+    runner: &impl TransferRunner,
+    intent: &OpenTransfer,
+) -> Result<CancelResult, AppError> {
+    let uid = TaskUid::parse(&intent.uid)
+        .ok_or_else(|| AppError::Refused(format!("invalid uid `{}` in intent", intent.uid)))?;
+    let _transfer_lock = lock_transfer_uids(runner.transfers_dir(), std::slice::from_ref(&uid))?;
+    let intent = load_open_transfer(runner.transfers_dir(), &uid)?.ok_or_else(|| {
+        AppError::Refused(format!(
+            "cannot cancel {}: transfer already finished or was cancelled",
+            intent.source_key
+        ))
+    })?;
+    let source_key = TaskKey::parse(&intent.source_key).ok_or_else(|| {
+        AppError::Refused(format!(
+            "invalid source_key `{}` in intent",
+            intent.source_key
+        ))
+    })?;
+    if intent.stage == TransferStage::SourceRemoved {
+        return Err(AppError::Refused(format!(
+            "cannot cancel {}: the source task was already removed; run `{}` to finish closing it",
+            intent.source_key,
+            intent.resume_command()
+        )));
+    }
+    if intent.stage == TransferStage::Started {
+        remove_open_transfer(runner.transfers_dir(), &uid)?;
+        return Ok(CancelResult {
+            uid,
+            source_key,
+            target_project: intent.target_project,
+            target_key: None,
+            removed_target_copy: false,
+        });
+    }
+    let source_present = runner.with_source(|source_app| {
+        source_app.seed_path_hint(&uid);
+        Ok(source_app.backend.get(uid.clone())?.is_some())
+    })?;
+    if !source_present {
+        return Err(AppError::Refused(format!(
+            "cannot cancel {}: the task is no longer in `{}`; run `{}` to finish",
+            intent.source_key,
+            intent.source_project,
+            intent.resume_command()
+        )));
+    }
+
+    let target_key = intent.target_key.as_deref().and_then(TaskKey::parse);
+    let mut removed_target_copy = false;
+    if matches!(
+        intent.stage,
+        TransferStage::Reserved | TransferStage::Written
+    ) {
+        let expected_target_rev = intent
+            .target_written_revision
+            .as_deref()
+            .map(|s| Revision::from_raw(s.to_string()))
+            .or_else(|| {
+                intent
+                    .target_task
+                    .as_ref()
+                    .and_then(|t| t.to_task().ok())
+                    .map(|t| revision(&t))
+            });
+        let cancel_notice = format!(
+            "cancelled transfer of {} from `{}` and cannot be undone here",
+            intent.source_key, intent.source_project
+        );
+        removed_target_copy = runner.with_target(|target_app| {
+            target_app.cancel_transfer_target(&uid, expected_target_rev.as_ref(), &cancel_notice)
+        })?;
+    }
+
+    runner.with_source(|source_app| {
+        Ok(source_app
+            .backend
+            .remove_transfer(source_key.clone(), uid.clone())?)
+    })?;
+
+    remove_open_transfer(runner.transfers_dir(), &uid)?;
+    Ok(CancelResult {
+        uid,
+        source_key,
+        target_project: intent.target_project,
+        target_key,
+        removed_target_copy,
+    })
+}
+
+impl App {
+    pub fn list_transfers(&self) -> Result<TransferRecords, AppError> {
+        Ok(self.backend.list_transfers()?)
+    }
+
+    pub fn max_transferred_key_number(&self, prefix: &str) -> Result<u32, AppError> {
+        let transfers = self.backend.list_transfers()?;
+        Ok(transfers
+            .records
+            .into_iter()
+            .filter(|r| r.from_key.prefix == prefix)
+            .map(|r| r.from_key.number)
+            .max()
+            .unwrap_or(0))
+    }
+
+    pub(crate) fn max_open_transfer_target_key_number(
+        &self,
+        prefix: &str,
+    ) -> Result<u32, AppError> {
+        let Some(dir) = &self.transfers_dir else {
+            return Ok(0);
+        };
+        let (all, _) = load_all_open_transfers(dir)?;
+        Ok(all
+            .into_iter()
+            .filter(|t| t.target_project == self.project)
+            .filter_map(|t| t.target_key.as_deref().and_then(TaskKey::parse))
+            .filter(|k| k.prefix == prefix)
+            .map(|k| k.number)
+            .max()
+            .unwrap_or(0))
+    }
+
+    pub fn open_transfers_for_project(&self) -> Result<LoadedOpenTransfers, AppError> {
+        let Some(dir) = &self.transfers_dir else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let (all, malformed) = load_all_open_transfers(dir)?;
+        let matching = all
+            .into_iter()
+            .filter(|t| t.source_project == self.project || t.target_project == self.project)
+            .collect();
+        Ok((matching, malformed))
+    }
+
+    pub(crate) fn check_no_open_transfer(&self, uid: &TaskUid) -> Result<(), AppError> {
+        let Some(dir) = &self.transfers_dir else {
+            return Ok(());
+        };
+        let Some(intent) = load_open_transfer(dir, uid)? else {
+            return Ok(());
+        };
+        if intent.source_project == self.project {
+            return Err(AppError::Refused(format!(
+                "{} has an unfinished transfer to `{}` — finish it with `{}` (or cancel with `{}`)",
+                intent.source_key,
+                intent.target_project,
+                intent.resume_command(),
+                intent.cancel_command(),
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_no_open_transfer_for_project(&self) -> Result<(), AppError> {
+        let (open, malformed) = self.open_transfers_for_project()?;
+        if let Some((path, reason)) = malformed.first() {
+            return Err(AppError::Refused(format!(
+                "cannot undo while transfer intent `{path}` is unreadable ({reason})"
+            )));
+        }
+        if let Some(intent) = open.first() {
+            return Err(AppError::Refused(format!(
+                "cannot undo while {} has an unfinished transfer to `{}` — finish it with `{}`",
+                intent.source_key,
+                intent.target_project,
+                intent.resume_command(),
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn seed_path_hint(&self, uid: &TaskUid) {
+        if let Ok(Some(path)) = self.index.entry_path(&self.project, uid) {
+            self.backend.hint_path(uid.clone(), path);
+        }
+    }
+
+    fn relative_entry_path(&self, uid: &TaskUid) -> Result<String, AppError> {
+        if let Some(rel) = self.backend.relative_location_of(uid.clone())? {
+            return Ok(rel);
+        }
+        if let Some(git) = &self.git
+            && let Some(loc) = self.backend.location_of(uid.clone())?
+        {
+            let p = Path::new(&loc);
+            if let Ok(rel) = p.strip_prefix(git.work_tree()) {
+                return Ok(rel.to_string_lossy().to_string());
+            }
+            return Ok(loc);
+        }
+        Ok(uid.as_str().to_string())
+    }
+
+    fn upsert_index_task(&self, task: &Task, cfg_toml: &str) -> Result<(), AppError> {
+        let rel_path = self.relative_entry_path(&task.uid)?;
+        let entry = IndexEntry {
+            uid: task.uid.clone(),
+            path: rel_path,
+            revision: revision(task),
+            first_seen_ms: jiff::Timestamp::now().as_millisecond(),
+        };
+        self.index.apply_upsert(&self.project, &[entry])?;
+        self.index
+            .cache_upsert_tasks(&self.project, std::slice::from_ref(task))?;
+        self.index.cache_project_config(&self.project, cfg_toml)?;
+        Ok(())
+    }
+
+    pub fn reserve_transfer_key(&self) -> Result<TaskKey, AppError> {
+        let cfg = self.backend.load_project()?;
+        let next = self.mint_next(&cfg.prefix, self.last_key_number()?)?;
+        self.index.bump_high_water(&self.project, next)?;
+        Ok(TaskKey::new(cfg.prefix, next))
+    }
+
+    pub fn write_transfer_target(
+        &self,
+        task: &Task,
+        is_resume: bool,
+        transfer_notice: &str,
+    ) -> Result<(Task, Option<Revision>), AppError> {
+        let cfg = self.backend.load_project()?;
+        let cfg_toml = cfg.render_toml();
+        if is_resume {
+            self.seed_path_hint(&task.uid);
+            if let Some(existing) = self.backend.get(task.uid.clone())? {
+                self.index
+                    .bump_high_water(&self.project, existing.key.number)?;
+                self.commit_target_if_untracked(
+                    &existing,
+                    &format!("transfer in {}: {}", existing.key, existing.title),
+                    transfer_notice,
+                );
+                let _ = self.upsert_index_task(&existing, &cfg_toml);
+                return Ok((existing, None));
+            }
+        } else if self.index.entry_path(&self.project, &task.uid)?.is_some()
+            || (self.backend.has_authoritative_snapshots()
+                && self.backend.get(task.uid.clone())?.is_some())
+        {
+            return Err(AppError::Refused(format!(
+                "task `{}` is already present in `{}` — run again to check its current state",
+                task.uid.as_str(),
+                self.project
+            )));
+        }
+        validate_due(&task.due)?;
+        validate_task(task, &cfg)?;
+        validate_blocked_entry(&cfg, None, &task.state, &task.fields)?;
+        self.index.bump_high_water(&self.project, task.key.number)?;
+        let message = format!("transfer in {}: {}", task.key, task.title);
+        let write = self.begin_create(&message, &task.uid);
+        self.backend.put(
+            task.clone(),
+            None,
+            PutOptions {
+                normalize_due_spelling: true,
+                create_new: !is_resume,
+                ..Default::default()
+            },
+        )?;
+        let stored = self
+            .backend
+            .get(task.uid.clone())?
+            .ok_or(BackendError::NotFound)?;
+        let stored_rev = revision(&stored);
+        write.record_transfer(&message, self.location(&task.uid), None, transfer_notice);
+        if let Err(e) = self.upsert_index_task(&stored, &cfg_toml) {
+            self.warn(format!(
+                "{} was transferred in, but the task list could not be updated: {e}",
+                stored.key
+            ));
+        }
+        Ok((stored, Some(stored_rev)))
+    }
+
+    fn untracked_target_paths(&self, uid: &TaskUid) -> Result<Vec<String>, crate::git::GitError> {
+        let Some(git) = &self.git else {
+            return Ok(Vec::new());
+        };
+        let paths = self.location(uid)?;
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tracked: BTreeSet<String> = git.tracked_in_head(&paths)?.into_iter().collect();
+        Ok(paths.into_iter().filter(|p| !tracked.contains(p)).collect())
+    }
+
+    fn commit_target_if_untracked(&self, task: &Task, message: &str, transfer_notice: &str) {
+        if self.git.is_none() {
+            return;
+        }
+        match self.untracked_target_paths(&task.uid) {
+            Ok(untracked) if untracked.is_empty() => {}
+            Ok(untracked) => {
+                let write = self.begin_create(message, &task.uid);
+                write.record_transfer(message, Ok(untracked), None, transfer_notice);
+            }
+            Err(e) => {
+                self.warn_unrecorded("transfer target write", &e.to_string());
+            }
+        }
+    }
+
+    pub fn ensure_transfer_target_committed(
+        &self,
+        task: &Task,
+        from_project: &str,
+        from_key: &TaskKey,
+        cancel_cmd: &str,
+        transfer_notice: &str,
+    ) -> Result<(), AppError> {
+        let cfg = self.backend.load_project()?;
+        let cfg_toml = cfg.render_toml();
+        self.seed_path_hint(&task.uid);
+        let Some(existing) = self.backend.get(task.uid.clone())? else {
+            return Err(AppError::Refused(format!(
+                "{from_key} has an open transfer to `{}` ({}), but its copy in `{}` is missing — source was not deleted; cancel with `{cancel_cmd}`",
+                self.project, task.key, self.project
+            )));
+        };
+        self.index
+            .bump_high_water(&self.project, existing.key.number)?;
+        self.commit_target_if_untracked(
+            &existing,
+            &format!("transfer in {} from {from_project}", existing.key),
+            transfer_notice,
+        );
+        let _ = self.upsert_index_task(&existing, &cfg_toml);
+        self.clear_cached_dependency_snapshot();
+        Ok(())
+    }
+
+    pub fn update_transfer_target(
+        &self,
+        task: &Task,
+        expected_rev: &Revision,
+        transfer_notice: &str,
+    ) -> Result<Task, AppError> {
+        let cfg = self.backend.load_project()?;
+        let cfg_toml = cfg.render_toml();
+        self.seed_path_hint(&task.uid);
+        validate_due(&task.due)?;
+        validate_task(task, &cfg)?;
+        validate_blocked_entry(&cfg, None, &task.state, &task.fields)?;
+        let message = format!("transfer update {}: {}", task.key, task.title);
+        let write = self.begin_write(&message, self.location(&task.uid));
+        self.backend.put(
+            task.clone(),
+            Some(expected_rev.clone()),
+            PutOptions {
+                normalize_due_spelling: true,
+                ..Default::default()
+            },
+        )?;
+        let stored = self
+            .backend
+            .get(task.uid.clone())?
+            .ok_or(BackendError::NotFound)?;
+        write.record_transfer(&message, self.location(&task.uid), None, transfer_notice);
+        if let Err(e) = self.upsert_index_task(&stored, &cfg_toml) {
+            self.warn(format!(
+                "{} was updated, but the task list could not be updated: {e}",
+                stored.key
+            ));
+        }
+        Ok(stored)
+    }
+
+    pub fn ensure_transfer_source_committed(
+        &self,
+        record: &TransferRecord,
+        source_path: Option<&str>,
+        transfer_notice: &str,
+    ) -> Result<(), AppError> {
+        self.backend.record_transfer(record.clone())?;
+        self.index
+            .bump_high_water(&self.project, record.from_key.number)?;
+        let _ = self.index.forget(&self.project, &record.uid);
+        if let (Some(git), Some(path)) = (&self.git, source_path) {
+            match git.tracked_in_head(&[path.to_string()]) {
+                Ok(tracked) => {
+                    if !tracked.is_empty() && tracked.iter().all(|p| !Path::new(p).exists()) {
+                        let message = format!(
+                            "transfer {} -> {}/{}",
+                            record.from_key, record.to_project, record.to_key
+                        );
+                        let write = self.begin_transfer_write(&message, Ok(Vec::new()));
+                        write.record_transfer(&message, Ok(tracked), None, transfer_notice);
+                    }
+                }
+                Err(e) => {
+                    self.warn_unrecorded("transfer source removal", &e.to_string());
+                }
+            }
+        }
+        self.clear_cached_dependency_snapshot();
+        Ok(())
+    }
+
+    pub fn remove_transfer_source(
+        &self,
+        transfers_dir: &Path,
+        intent: &mut OpenTransfer,
+        record: &TransferRecord,
+        expected_rev: &Revision,
+        transfer_notice: &str,
+        stop_after_forwarding: bool,
+    ) -> Result<SourceRemovalOutcome, AppError> {
+        self.seed_path_hint(&record.uid);
+        let current = self.backend.get(record.uid.clone())?;
+        let Some(current) = current else {
+            self.ensure_transfer_source_committed(
+                record,
+                intent.source_path.as_deref(),
+                transfer_notice,
+            )?;
+            return Ok(SourceRemovalOutcome::AlreadyRemoved);
+        };
+        if revision(&current) != *expected_rev {
+            return Ok(SourceRemovalOutcome::SourceChanged(Box::new(current)));
+        }
+        let path = self.location(&record.uid);
+        if let Ok(paths) = &path
+            && let Some(first) = paths.first()
+            && intent.source_path.as_deref() != Some(first.as_str())
+        {
+            intent.source_path = Some(first.clone());
+            save_open_transfer(transfers_dir, intent)?;
+        }
+        let begin_paths = path
+            .as_ref()
+            .cloned()
+            .map_err(|e| crate::git::GitError::NoFile(e.to_string()));
+        let message = format!(
+            "transfer {} -> {}/{}",
+            record.from_key, record.to_project, record.to_key
+        );
+        let write = self.begin_write(&message, begin_paths);
+        self.backend.record_transfer(record.clone())?;
+        self.index
+            .bump_high_water(&self.project, record.from_key.number)?;
+        if stop_after_forwarding {
+            drop(write);
+            return Err(AppError::Refused(
+                "transfer stopped at test checkpoint `AfterForwardingRecord`".into(),
+            ));
+        }
+        let delete = || -> Result<(), AppError> {
+            Ok(self
+                .backend
+                .delete(record.uid.clone(), Some(expected_rev.clone()))?)
+        };
+        let forgot = if self.backend.has_authoritative_snapshots() {
+            delete()?;
+            self.index.forget(&self.project, &record.uid)
+        } else {
+            self.index.forget_with(&self.project, &record.uid, delete)?
+        };
+        if let Err(e) = forgot {
+            self.warn(format!(
+                "{} was transferred out, but the task list could not be updated: {e}",
+                record.from_key
+            ));
+        }
+        let removed = path.and_then(|paths| match paths.iter().find(|p| Path::new(p).exists()) {
+            Some(p) => Err(crate::git::GitError::NoFile(format!("{p} is still there"))),
+            None => Ok(paths),
+        });
+        write.record_transfer(&message, removed, None, transfer_notice);
+        self.clear_cached_dependency_snapshot();
+        Ok(SourceRemovalOutcome::Removed)
+    }
+
+    pub fn write_transfer_target_batch(
+        &self,
+        transfers_dir: &Path,
+        plan: &TransferPlan,
+        chunk: &[&TaskPlan],
+        batch_uids: &[String],
+        options: &TransferOptions,
+        now: jiff::Timestamp,
+    ) -> Result<TargetBatchResult, AppError> {
+        let cfg = self.backend.load_project()?;
+        let cfg_toml = cfg.render_toml();
+        let mut last_num = self.last_key_number()?;
+
+        let mut completed_intents: Vec<OpenTransfer> = Vec::with_capacity(chunk.len());
+        let mut written_paths: Vec<String> = Vec::new();
+        let mut location_error: Option<crate::git::GitError> = None;
+        let mut commit_target_keys: Vec<TaskKey> = Vec::new();
+        let mut written_entries: Vec<IndexEntry> = Vec::new();
+        let mut written_tasks: Vec<Task> = Vec::new();
+        let mut write: Option<crate::write::OpenWrite<'_>> = None;
+        let mut newly_written_count: usize = 0;
+        let mut batch_failed: Option<TransferFailure> = None;
+
+        for (idx, item) in chunk.iter().enumerate() {
+            if options.stop_after == Some(TransferStopPoint::FailAtTargetIndex(idx)) {
+                batch_failed = Some(TransferFailure {
+                    from_key: item.from_key.clone(),
+                    uid: item.uid.clone(),
+                    error: format!("simulated target failure at chunk index {idx}"),
+                });
+                break;
+            }
+
+            let existing_intent = match load_open_transfer(transfers_dir, &item.uid) {
+                Ok(found) => found,
+                Err(err) => {
+                    batch_failed = Some(TransferFailure {
+                        from_key: item.from_key.clone(),
+                        uid: item.uid.clone(),
+                        error: err.to_string(),
+                    });
+                    break;
+                }
+            };
+            let is_resume = existing_intent.is_some();
+
+            let mut intent = match existing_intent {
+                Some(existing) => {
+                    if existing.source_project != plan.from_project
+                        || existing.target_project != plan.to_project
+                    {
+                        batch_failed = Some(TransferFailure {
+                            from_key: item.from_key.clone(),
+                            uid: item.uid.clone(),
+                            error: format!(
+                                "{} has an unfinished transfer to `{}` — finish it with `{}`",
+                                existing.source_key,
+                                existing.target_project,
+                                existing.resume_command()
+                            ),
+                        });
+                        break;
+                    }
+                    existing
+                }
+                None => {
+                    if item.resuming.is_some() {
+                        batch_failed = Some(TransferFailure {
+                            from_key: item.from_key.clone(),
+                            uid: item.uid.clone(),
+                            error: format!(
+                                "unfinished transfer for {} was finished or cancelled by another command — run again to check its current state",
+                                item.from_key
+                            ),
+                        });
+                        break;
+                    }
+                    let fresh = OpenTransfer {
+                        version: INTENT_VERSION,
+                        uid: item.uid.as_str().to_string(),
+                        source_project: plan.from_project.clone(),
+                        source_key: item.from_key.to_string(),
+                        source_revision: item.source_revision.as_str().to_string(),
+                        target_project: plan.to_project.clone(),
+                        target_is_remote: plan.target_is_remote,
+                        target_key: None,
+                        target_written_revision: None,
+                        target_committed: false,
+                        source_path: None,
+                        stage: TransferStage::Started,
+                        state_override: options.state_override.clone(),
+                        drop_fields: options.drop_fields,
+                        dropped_fields: item
+                            .dropped_fields
+                            .iter()
+                            .map(|m| m.name.clone())
+                            .collect(),
+                        state_mapped_from: item.state_mapped.then(|| item.source_state.clone()),
+                        batch_uids: batch_uids.to_vec(),
+                        target_task: None,
+                        created_at: now.to_string(),
+                    };
+                    if let Err(err) = save_open_transfer(transfers_dir, &fresh) {
+                        batch_failed = Some(TransferFailure {
+                            from_key: item.from_key.clone(),
+                            uid: item.uid.clone(),
+                            error: err.to_string(),
+                        });
+                        break;
+                    }
+                    fresh
+                }
+            };
+
+            let step_res = (|| -> Result<bool, AppError> {
+                if intent.stage == TransferStage::Started {
+                    let next = self.mint_next(&cfg.prefix, last_num)?;
+                    last_num = next;
+                    self.index.bump_high_water(&self.project, next)?;
+                    let target_key = TaskKey::new(cfg.prefix.clone(), next);
+                    let target_task = build_target_task(
+                        &item.source_task,
+                        target_key.clone(),
+                        item.target_state.clone(),
+                        item.compatible_fields.clone(),
+                        now,
+                    );
+                    intent.target_key = Some(target_key.to_string());
+                    intent.target_task = Some(SerializedTask::from_task(&target_task));
+                    intent.stage = TransferStage::Reserved;
+                    save_open_transfer(transfers_dir, &intent)?;
+                }
+
+                if intent.stage == TransferStage::Reserved {
+                    let task = intent
+                        .target_task
+                        .as_ref()
+                        .ok_or_else(|| {
+                            AppError::Refused("transfer intent is missing target_task".into())
+                        })?
+                        .to_task()?;
+                    let planned_rev = revision(&task);
+                    if is_resume {
+                        self.seed_path_hint(&task.uid);
+                        if let Some(existing) = self.backend.get(task.uid.clone())? {
+                            self.index
+                                .bump_high_water(&self.project, existing.key.number)?;
+                            match self.untracked_target_paths(&existing.uid) {
+                                Ok(untracked) if !untracked.is_empty() => {
+                                    let _ = write.get_or_insert_with(|| {
+                                        self.begin_create("transfer in chunk", &existing.uid)
+                                    });
+                                    written_paths.extend(untracked);
+                                    commit_target_keys.push(existing.key.clone());
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    if location_error.is_none() {
+                                        location_error = Some(err);
+                                    }
+                                }
+                            }
+                            let rel_path = self.relative_entry_path(&existing.uid)?;
+                            written_entries.push(IndexEntry {
+                                uid: existing.uid.clone(),
+                                path: rel_path,
+                                revision: revision(&existing),
+                                first_seen_ms: now.as_millisecond(),
+                            });
+                            intent.target_key = Some(existing.key.to_string());
+                            if let Some(saved) = &mut intent.target_task {
+                                saved.key = existing.key.to_string();
+                            }
+                            if intent.target_written_revision.is_none() {
+                                intent.target_written_revision =
+                                    Some(planned_rev.as_str().to_string());
+                            }
+                            intent.stage = TransferStage::Written;
+                            save_open_transfer(transfers_dir, &intent)?;
+                            written_tasks.push(existing);
+                            return Ok(true);
+                        }
+                    } else if self.index.entry_path(&self.project, &task.uid)?.is_some()
+                        || (self.backend.has_authoritative_snapshots()
+                            && self.backend.get(task.uid.clone())?.is_some())
+                    {
+                        return Err(AppError::Refused(format!(
+                            "task `{}` is already present in `{}` — run again to check its current state",
+                            task.uid.as_str(),
+                            self.project
+                        )));
+                    }
+                    validate_due(&task.due)?;
+                    validate_task(&task, &cfg)?;
+                    validate_blocked_entry(&cfg, None, &task.state, &task.fields)?;
+                    let _ = write
+                        .get_or_insert_with(|| self.begin_create("transfer in chunk", &task.uid));
+                    self.backend.put(
+                        task.clone(),
+                        None,
+                        PutOptions {
+                            normalize_due_spelling: true,
+                            create_new: !is_resume,
+                            ..Default::default()
+                        },
+                    )?;
+                    let stored = self
+                        .backend
+                        .get(task.uid.clone())?
+                        .ok_or(BackendError::NotFound)?;
+                    let stored_rev = revision(&stored);
+                    match self.location(&stored.uid) {
+                        Ok(paths) => written_paths.extend(paths),
+                        Err(err) => {
+                            if location_error.is_none() {
+                                location_error = Some(err);
+                            }
+                        }
+                    }
+                    commit_target_keys.push(stored.key.clone());
+                    let rel_path = self.relative_entry_path(&stored.uid)?;
+                    written_entries.push(IndexEntry {
+                        uid: stored.uid.clone(),
+                        path: rel_path,
+                        revision: stored_rev.clone(),
+                        first_seen_ms: now.as_millisecond(),
+                    });
+                    intent.target_key = Some(stored.key.to_string());
+                    intent.target_task = Some(SerializedTask::from_task(&stored));
+                    intent.target_written_revision = Some(stored_rev.as_str().to_string());
+                    intent.stage = TransferStage::Written;
+                    save_open_transfer(transfers_dir, &intent)?;
+                    written_tasks.push(stored);
+                    return Ok(true);
+                }
+
+                if intent.stage == TransferStage::Written {
+                    self.seed_path_hint(&item.uid);
+                    let Some(existing) = self.backend.get(item.uid.clone())? else {
+                        let target_key_display = intent.target_key.as_deref().unwrap_or("?");
+                        return Err(AppError::Refused(format!(
+                            "{} has an open transfer to `{}` ({target_key_display}), but its copy in `{}` is missing — source was not deleted; cancel with `{}`",
+                            item.from_key,
+                            self.project,
+                            self.project,
+                            intent.cancel_command()
+                        )));
+                    };
+                    self.index
+                        .bump_high_water(&self.project, existing.key.number)?;
+                    match self.untracked_target_paths(&existing.uid) {
+                        Ok(untracked) if !untracked.is_empty() => {
+                            let _ = write.get_or_insert_with(|| {
+                                self.begin_create("transfer in chunk", &existing.uid)
+                            });
+                            written_paths.extend(untracked);
+                            commit_target_keys.push(existing.key.clone());
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            if location_error.is_none() {
+                                location_error = Some(err);
+                            }
+                        }
+                    }
+                    let rel_path = self.relative_entry_path(&existing.uid)?;
+                    written_entries.push(IndexEntry {
+                        uid: existing.uid.clone(),
+                        path: rel_path,
+                        revision: revision(&existing),
+                        first_seen_ms: now.as_millisecond(),
+                    });
+                    written_tasks.push(existing);
+                }
+                Ok(false)
+            })();
+
+            match step_res {
+                Ok(wrote_new) => {
+                    if wrote_new {
+                        newly_written_count += 1;
+                    }
+                    completed_intents.push(intent);
+                    if let Some(TransferStopPoint::MidChunkTarget(stop_at)) = options.stop_after
+                        && newly_written_count == stop_at
+                    {
+                        return Err(AppError::Refused(format!(
+                            "transfer stopped at test checkpoint `MidChunkTarget({stop_at})`"
+                        )));
+                    }
+                }
+                Err(err) => {
+                    batch_failed = Some(TransferFailure {
+                        from_key: item.from_key.clone(),
+                        uid: item.uid.clone(),
+                        error: err.to_string(),
+                    });
+                    break;
+                }
+            }
+        }
+
+        if let Some(open_write) = write {
+            if let Some(err) = location_error {
+                open_write.record_transfer("transfer in chunk", Err(err), None, "");
+            } else if !written_paths.is_empty() {
+                let message = format!(
+                    "transfer in {} from {}",
+                    format_key_list(&commit_target_keys),
+                    plan.from_project
+                );
+                let notice = reverse_transfer_notice(
+                    "target",
+                    &plan.from_project,
+                    &plan.to_project,
+                    &commit_target_keys,
+                );
+                open_write.record_transfer(&message, Ok(written_paths), None, &notice);
+            }
+        } else if let Some(err) = location_error {
+            self.warn_unrecorded("transfer target write", &err.to_string());
+        }
+        for intent in &mut completed_intents {
+            if intent.stage == TransferStage::Written {
+                intent.target_committed = true;
+            }
+        }
+        if !written_entries.is_empty()
+            && let Err(e) = (|| -> Result<(), AppError> {
+                self.index.apply_upsert(&self.project, &written_entries)?;
+                self.index
+                    .cache_upsert_tasks(&self.project, &written_tasks)?;
+                self.index.cache_project_config(&self.project, &cfg_toml)?;
+                Ok(())
+            })()
+        {
+            self.warn(format!(
+                "tasks were transferred in, but the task list could not be updated: {e}"
+            ));
+        }
+        self.clear_cached_dependency_snapshot();
+        Ok(TargetBatchResult {
+            intents: completed_intents,
+            failed: batch_failed,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn remove_transfer_source_batch(
+        &self,
+        transfers_dir: &Path,
+        from_project: &str,
+        to_project: &str,
+        chunk: &[&TaskPlan],
+        intents: &mut [OpenTransfer],
+        options: &TransferOptions,
+        now: jiff::Timestamp,
+    ) -> Result<SourceBatchResult, AppError> {
+        let mut outcomes: Vec<Option<SourceRemovalOutcome>> = vec![None; chunk.len()];
+        struct ReadyRemoval {
+            idx: usize,
+            record: TransferRecord,
+            expected_rev: Revision,
+            path: Result<Vec<String>, crate::git::GitError>,
+        }
+        let mut ready: Vec<ReadyRemoval> = Vec::new();
+        let mut already_deleted_candidates: Vec<(TaskKey, TaskKey, String)> = Vec::new();
+        let mut source_failed: Option<TransferFailure> = None;
+
+        for (idx, (item, intent)) in chunk.iter().zip(intents.iter_mut()).enumerate() {
+            let target_key_str = intent
+                .target_key
+                .as_deref()
+                .ok_or_else(|| AppError::Refused("transfer intent is missing target_key".into()))?;
+            let target_key = TaskKey::parse(target_key_str).ok_or_else(|| {
+                AppError::Refused(format!("invalid target_key `{target_key_str}`"))
+            })?;
+            let record = TransferRecord {
+                from_key: item.from_key.clone(),
+                uid: item.uid.clone(),
+                to_project: to_project.to_string(),
+                to_key: target_key.clone(),
+                transferred_at: now,
+            };
+            if intent.stage == TransferStage::SourceRemoved {
+                self.backend.record_transfer(record.clone())?;
+                self.index
+                    .bump_high_water(&self.project, record.from_key.number)?;
+                let _ = self.index.forget(&self.project, &record.uid);
+                if let Some(p) = &intent.source_path {
+                    already_deleted_candidates.push((record.from_key, target_key, p.clone()));
+                }
+                outcomes[idx] = Some(SourceRemovalOutcome::AlreadyRemoved);
+                continue;
+            }
+            let expected_rev = Revision::from_raw(intent.source_revision.clone());
+            self.seed_path_hint(&record.uid);
+            match self.backend.get(record.uid.clone())? {
+                None => {
+                    self.backend.record_transfer(record.clone())?;
+                    self.index
+                        .bump_high_water(&self.project, record.from_key.number)?;
+                    let _ = self.index.forget(&self.project, &record.uid);
+                    if let Some(p) = &intent.source_path {
+                        already_deleted_candidates.push((record.from_key, target_key, p.clone()));
+                    }
+                    outcomes[idx] = Some(SourceRemovalOutcome::AlreadyRemoved);
+                }
+                Some(current) if revision(&current) != expected_rev => {
+                    outcomes[idx] = Some(SourceRemovalOutcome::SourceChanged(Box::new(current)));
+                }
+                Some(_) => {
+                    let path = self.location(&record.uid);
+                    if let Ok(paths) = &path
+                        && let Some(first) = paths.first()
+                        && intent.source_path.as_deref() != Some(first.as_str())
+                    {
+                        intent.source_path = Some(first.clone());
+                        save_open_transfer(transfers_dir, intent)?;
+                    }
+                    ready.push(ReadyRemoval {
+                        idx,
+                        record,
+                        expected_rev,
+                        path,
+                    });
+                }
+            }
+        }
+
+        let candidate_paths: Vec<String> = already_deleted_candidates
+            .iter()
+            .map(|(_, _, p)| p.clone())
+            .collect();
+        let tracked_deleted_set: BTreeSet<String> = match &self.git {
+            Some(g) if !candidate_paths.is_empty() => match g.tracked_in_head(&candidate_paths) {
+                Ok(paths) => paths
+                    .into_iter()
+                    .filter(|p| !Path::new(p).exists())
+                    .collect(),
+                Err(e) => {
+                    self.warn_unrecorded("transfer source removal", &e.to_string());
+                    BTreeSet::new()
+                }
+            },
+            _ => BTreeSet::new(),
+        };
+
+        if !ready.is_empty() || !tracked_deleted_set.is_empty() {
+            let snapshot_paths: Result<Vec<String>, crate::git::GitError> = ready
+                .iter()
+                .map(|r| {
+                    r.path
+                        .as_ref()
+                        .cloned()
+                        .map_err(|e| crate::git::GitError::NoFile(e.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(|lists| lists.concat());
+            let write = self.begin_transfer_write("transfer out chunk", snapshot_paths);
+            let mut removed_paths: Vec<String> = Vec::new();
+            let mut commit_source_keys: Vec<TaskKey> = Vec::new();
+            let mut commit_target_keys: Vec<TaskKey> = Vec::new();
+            let mut max_from_num: u32 = 0;
+            let mut deleted_count: usize = 0;
+
+            for (from_key, to_key, path) in already_deleted_candidates {
+                if tracked_deleted_set.contains(&path) {
+                    removed_paths.push(path);
+                    commit_source_keys.push(from_key);
+                    commit_target_keys.push(to_key);
+                }
+            }
+
+            for ReadyRemoval {
+                idx,
+                record,
+                expected_rev,
+                path,
+            } in ready
+            {
+                let step = (|| -> Result<(), AppError> {
+                    self.backend.record_transfer(record.clone())?;
+                    max_from_num = max_from_num.max(record.from_key.number);
+                    let delete = || -> Result<(), AppError> {
+                        Ok(self
+                            .backend
+                            .delete(record.uid.clone(), Some(expected_rev.clone()))?)
+                    };
+                    let forgot = if self.backend.has_authoritative_snapshots() {
+                        delete()?;
+                        self.index.forget(&self.project, &record.uid)
+                    } else {
+                        self.index.forget_with(&self.project, &record.uid, delete)?
+                    };
+                    if let Err(e) = forgot {
+                        self.warn(format!(
+                            "{} was transferred out, but the task list could not be updated: {e}",
+                            record.from_key
+                        ));
+                    }
+                    Ok(())
+                })();
+                match step {
+                    Ok(()) => {
+                        if let Ok(paths) = path {
+                            removed_paths.extend(paths);
+                        }
+                        commit_source_keys.push(record.from_key.clone());
+                        commit_target_keys.push(record.to_key.clone());
+                        intents[idx].stage = TransferStage::SourceRemoved;
+                        save_open_transfer(transfers_dir, &intents[idx])?;
+                        outcomes[idx] = Some(SourceRemovalOutcome::Removed);
+                        deleted_count += 1;
+                        if let Some(TransferStopPoint::MidChunkSource(stop_at)) = options.stop_after
+                            && deleted_count == stop_at
+                        {
+                            return Err(AppError::Refused(format!(
+                                "transfer stopped at test checkpoint `MidChunkSource({stop_at})`"
+                            )));
+                        }
+                    }
+                    Err(err) => {
+                        source_failed = Some(TransferFailure {
+                            from_key: record.from_key,
+                            uid: record.uid,
+                            error: err.to_string(),
+                        });
+                        break;
+                    }
+                }
+            }
+            if max_from_num > 0 {
+                self.index.bump_high_water(&self.project, max_from_num)?;
+            }
+            if !removed_paths.is_empty() {
+                let message = format!(
+                    "transfer {} -> {to_project}",
+                    format_key_list(&commit_source_keys)
+                );
+                let notice = reverse_transfer_notice(
+                    "source",
+                    from_project,
+                    to_project,
+                    &commit_target_keys,
+                );
+                let checked = match removed_paths.iter().find(|p| Path::new(p).exists()) {
+                    Some(p) => Err(crate::git::GitError::NoFile(format!("{p} is still there"))),
+                    None => Ok(removed_paths),
+                };
+                write.record_transfer(&message, checked, None, &notice);
+            }
+            self.clear_cached_dependency_snapshot();
+        }
+
+        Ok(SourceBatchResult {
+            outcomes,
+            failed: source_failed,
+        })
+    }
+
+    pub fn cancel_transfer_target(
+        &self,
+        uid: &TaskUid,
+        expected_rev: Option<&Revision>,
+        transfer_notice: &str,
+    ) -> Result<bool, AppError> {
+        self.seed_path_hint(uid);
+        let Some(current) = self.backend.get(uid.clone())? else {
+            return Ok(false);
+        };
+        if let Some(expected) = expected_rev
+            && &revision(&current) != expected
+        {
+            return Err(AppError::Refused(format!(
+                "cannot cancel transfer: {}/{} was changed after the transfer wrote it",
+                self.project, current.key
+            )));
+        }
+        let snap = self.dependency_snapshot()?;
+        if !snap.complete {
+            return Err(AppError::Refused(format!(
+                "cannot cancel transfer: target project `{}` has incomplete files{}",
+                self.project,
+                snap.incomplete_suffix()
+            )));
+        }
+        for t in &snap.tasks {
+            if t.uid != *uid
+                && t.depends_on
+                    .iter()
+                    .any(|link| TaskUid::parse(link).as_ref() == Some(uid))
+            {
+                return Err(AppError::Refused(format!(
+                    "cannot cancel transfer: {}/{} depends on {}/{}",
+                    self.project, t.key, self.project, current.key
+                )));
+            }
+        }
+        for (path, links) in &snap.unidentified {
+            if links
+                .iter()
+                .any(|link| TaskUid::parse(link).as_ref() == Some(uid))
+            {
+                return Err(AppError::Refused(format!(
+                    "cannot cancel transfer: `{path}` in `{}` depends on {}/{}",
+                    self.project, self.project, current.key
+                )));
+            }
+        }
+        let path = self.location(uid);
+        let begin_paths = path
+            .as_ref()
+            .cloned()
+            .map_err(|e| crate::git::GitError::NoFile(e.to_string()));
+        let message = format!("cancel transfer {}", current.key);
+        let write = self.begin_write(&message, begin_paths);
+        let expected_for_del = revision(&current);
+        let delete = || -> Result<(), AppError> {
+            Ok(self.backend.delete(uid.clone(), Some(expected_for_del))?)
+        };
+        let forgot = if self.backend.has_authoritative_snapshots() {
+            delete()?;
+            self.index.forget(&self.project, uid)
+        } else {
+            self.index.forget_with(&self.project, uid, delete)?
+        };
+        if let Err(e) = forgot {
+            self.warn(format!(
+                "{} was removed on cancel, but the task list could not be updated: {e}",
+                current.key
+            ));
+        }
+        let removed = path.and_then(|paths| match paths.iter().find(|p| Path::new(p).exists()) {
+            Some(p) => Err(crate::git::GitError::NoFile(format!("{p} is still there"))),
+            None => Ok(paths),
+        });
+        write.record_transfer(&message, removed, None, transfer_notice);
+        self.clear_cached_dependency_snapshot();
+        Ok(true)
+    }
+
+    pub fn resolve_transferred_key(
+        &self,
+        key: &TaskKey,
+    ) -> Result<Option<ResolvedTransfer>, AppError> {
+        let transfers = self.backend.list_transfers()?;
+        let Some(first) = transfers.records.into_iter().find(|r| r.from_key == *key) else {
+            return Ok(None);
+        };
+        Ok(Some(self.follow_transfer_record(first)?))
+    }
+
+    pub fn resolve_transferred_number(
+        &self,
+        number: u32,
+    ) -> Result<Option<ResolvedTransfer>, AppError> {
+        let prefix = self.backend.load_project()?.prefix;
+        let key = TaskKey::new(prefix, number);
+        self.resolve_transferred_key(&key)
+    }
+
+    pub(crate) fn follow_transfer_record(
+        &self,
+        first: TransferRecord,
+    ) -> Result<ResolvedTransfer, AppError> {
+        let uid = first.uid.clone();
+        let from_key = first.from_key.clone();
+        let mut hops = vec![TransferHop {
+            project: first.to_project.clone(),
+            key: first.to_key.clone(),
+        }];
+        let mut visited: BTreeSet<(String, TaskKey)> = BTreeSet::new();
+        visited.insert((self.project.clone(), from_key.clone()));
+
+        let others = match &self.foreign_reader {
+            Some(reader) => reader.other_projects()?,
+            None => Vec::new(),
+        };
+
+        for _ in 0..MAX_TRANSFER_HOPS {
+            let (cur_proj, cur_key) = {
+                let last = hops.last().expect("hops is non-empty");
+                (last.project.clone(), last.key.clone())
+            };
+            if !visited.insert((cur_proj.clone(), cur_key.clone())) {
+                return Ok(ResolvedTransfer {
+                    from_project: self.project.clone(),
+                    from_key,
+                    uid,
+                    hops,
+                    destination: TransferDestination::RecordedOnly {
+                        project: cur_proj,
+                        key: cur_key,
+                    },
+                });
+            }
+
+            if cur_proj == self.project {
+                self.seed_path_hint(&uid);
+                if let Some(live) = self.backend.get(uid.clone())? {
+                    return Ok(ResolvedTransfer {
+                        from_project: self.project.clone(),
+                        from_key,
+                        uid,
+                        hops,
+                        destination: TransferDestination::Live {
+                            project: self.project.clone(),
+                            key: live.key.clone(),
+                            task: Box::new(live),
+                        },
+                    });
+                }
+                let own_transfers = self.backend.list_transfers()?;
+                if let Some(next) = find_next_hop(&own_transfers.records, &cur_key, &uid) {
+                    hops.push(TransferHop {
+                        project: next.to_project,
+                        key: next.to_key,
+                    });
+                    continue;
+                }
+                if let Some(found) = self.search_uid_across_local(&uid, &others, &visited)? {
+                    return Ok(ResolvedTransfer {
+                        from_project: self.project.clone(),
+                        from_key,
+                        uid,
+                        hops,
+                        destination: found,
+                    });
+                }
+                return Ok(ResolvedTransfer {
+                    from_project: self.project.clone(),
+                    from_key,
+                    uid,
+                    hops,
+                    destination: TransferDestination::DeletedAt {
+                        project: cur_proj,
+                        key: cur_key,
+                    },
+                });
+            }
+
+            let Some(reader) = &self.foreign_reader else {
+                return Ok(ResolvedTransfer {
+                    from_project: self.project.clone(),
+                    from_key,
+                    uid,
+                    hops,
+                    destination: TransferDestination::RecordedOnly {
+                        project: cur_proj,
+                        key: cur_key,
+                    },
+                });
+            };
+
+            match others.iter().find(|info| info.id == cur_proj) {
+                Some(info) if !info.is_local => {
+                    return Ok(ResolvedTransfer {
+                        from_project: self.project.clone(),
+                        from_key,
+                        uid,
+                        hops,
+                        destination: TransferDestination::Remote {
+                            project: info.id.clone(),
+                            key: cur_key,
+                        },
+                    });
+                }
+                Some(info) => match reader.read_project_fresh(&info.id) {
+                    Ok(snap) => {
+                        if !snap.complete {
+                            return Ok(ResolvedTransfer {
+                                from_project: self.project.clone(),
+                                from_key,
+                                uid,
+                                hops,
+                                destination: TransferDestination::Unreadable {
+                                    project: info.id.clone(),
+                                    key: cur_key,
+                                    reason: format!(
+                                        "project `{}` has incomplete files{}",
+                                        info.id,
+                                        snap.incomplete_suffix()
+                                    ),
+                                },
+                            });
+                        }
+                        if let Some(live) = snap.tasks.into_iter().find(|t| t.uid == uid) {
+                            return Ok(ResolvedTransfer {
+                                from_project: self.project.clone(),
+                                from_key,
+                                uid,
+                                hops,
+                                destination: TransferDestination::Live {
+                                    project: info.id.clone(),
+                                    key: live.key.clone(),
+                                    task: Box::new(live),
+                                },
+                            });
+                        }
+                        if let Some(next) = find_next_hop(&snap.transfers, &cur_key, &uid) {
+                            hops.push(TransferHop {
+                                project: next.to_project,
+                                key: next.to_key,
+                            });
+                            continue;
+                        }
+                        if let Some(found) =
+                            self.search_uid_across_local(&uid, &others, &visited)?
+                        {
+                            return Ok(ResolvedTransfer {
+                                from_project: self.project.clone(),
+                                from_key,
+                                uid,
+                                hops,
+                                destination: found,
+                            });
+                        }
+                        return Ok(ResolvedTransfer {
+                            from_project: self.project.clone(),
+                            from_key,
+                            uid,
+                            hops,
+                            destination: TransferDestination::DeletedAt {
+                                project: info.id.clone(),
+                                key: cur_key,
+                            },
+                        });
+                    }
+                    Err(e) => {
+                        return Ok(ResolvedTransfer {
+                            from_project: self.project.clone(),
+                            from_key,
+                            uid,
+                            hops,
+                            destination: TransferDestination::Unreadable {
+                                project: info.id.clone(),
+                                key: cur_key,
+                                reason: e.to_string(),
+                            },
+                        });
+                    }
+                },
+                None => {
+                    // Project IDs can differ across synced machines; fall back to a local UID scan.
+                    if let Some(found) = self.search_uid_across_local(&uid, &others, &visited)? {
+                        return Ok(ResolvedTransfer {
+                            from_project: self.project.clone(),
+                            from_key,
+                            uid,
+                            hops,
+                            destination: found,
+                        });
+                    }
+                    return Ok(ResolvedTransfer {
+                        from_project: self.project.clone(),
+                        from_key,
+                        uid,
+                        hops,
+                        destination: TransferDestination::RecordedOnly {
+                            project: cur_proj,
+                            key: cur_key,
+                        },
+                    });
+                }
+            }
+        }
+
+        let last = hops.last().expect("hops is non-empty");
+        Ok(ResolvedTransfer {
+            from_project: self.project.clone(),
+            from_key,
+            uid,
+            hops: hops.clone(),
+            destination: TransferDestination::RecordedOnly {
+                project: last.project.clone(),
+                key: last.key.clone(),
+            },
+        })
+    }
+
+    fn search_uid_across_local(
+        &self,
+        uid: &TaskUid,
+        others: &[crate::ForeignProjectInfo],
+        visited: &BTreeSet<(String, TaskKey)>,
+    ) -> Result<Option<TransferDestination>, AppError> {
+        let Some(reader) = &self.foreign_reader else {
+            return Ok(None);
+        };
+        let already_checked: BTreeSet<&str> = visited.iter().map(|(p, _)| p.as_str()).collect();
+        let hinted = self
+            .index
+            .other_project_uids(&self.project)?
+            .remove(uid.as_str())
+            .unwrap_or_default();
+        let mut order: Vec<&str> = Vec::new();
+        for h in &hinted {
+            if !already_checked.contains(h.as_str())
+                && others.iter().any(|p| p.is_local && p.id == *h)
+                && !order.contains(&h.as_str())
+            {
+                order.push(h.as_str());
+            }
+        }
+        for info in others {
+            if info.is_local
+                && info.id != self.project
+                && !already_checked.contains(info.id.as_str())
+                && !order.contains(&info.id.as_str())
+            {
+                order.push(info.id.as_str());
+            }
+        }
+        for project_id in order {
+            if let Ok(snap) = reader.read_project_fresh(project_id)
+                && snap.complete
+                && let Some(live) = snap.tasks.into_iter().find(|t| t.uid == *uid)
+            {
+                return Ok(Some(TransferDestination::Live {
+                    project: project_id.to_string(),
+                    key: live.key.clone(),
+                    task: Box::new(live),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn check_all_other_local_projects_readable(
+        &self,
+        moving_uids: &BTreeSet<TaskUid>,
+        target_project: &str,
+        allow_duplicate_in_target: &BTreeSet<TaskUid>,
+    ) -> Result<(), AppError> {
+        let Some(reader) = &self.foreign_reader else {
+            return Ok(());
+        };
+        for info in reader.other_projects()? {
+            if !info.is_local || info.id == self.project {
+                continue;
+            }
+            let snap = reader.read_project_fresh(&info.id).map_err(|e| {
+                AppError::Refused(format!(
+                    "cannot transfer while project `{}` cannot be read: {e}",
+                    info.id
+                ))
+            })?;
+            if !snap.complete {
+                return Err(AppError::Refused(format!(
+                    "cannot transfer while project `{}` has incomplete files{}",
+                    info.id,
+                    snap.incomplete_suffix()
+                )));
+            }
+            for t in &snap.tasks {
+                if moving_uids.contains(&t.uid) {
+                    if info.id == target_project && allow_duplicate_in_target.contains(&t.uid) {
+                        continue;
+                    }
+                    return Err(AppError::Refused(format!(
+                        "cannot transfer {}: task UID already exists in `{}` as {}",
+                        t.uid.as_str(),
+                        info.id,
+                        t.key
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_tasks_for_transfer(
+        &self,
+        keys: &[TaskKey],
+    ) -> Result<(ProjectConfig, Vec<Task>), AppError> {
+        let cfg = self.backend.load_project()?;
+        let tasks = self.resolve_batch_allowing_open_transfers(keys)?;
+        Ok((cfg, tasks))
+    }
+
+    fn resolve_batch_allowing_open_transfers(
+        &self,
+        keys: &[TaskKey],
+    ) -> Result<Vec<Task>, AppError> {
+        let mut seen: BTreeSet<TaskUid> = BTreeSet::new();
+        let mut uids: Vec<(&TaskKey, TaskUid)> = Vec::new();
+        for key in keys {
+            let uid = self
+                .index
+                .find_by_key(&self.project, key)?
+                .and_then(|s| TaskUid::parse(&s.uid))
+                .ok_or_else(|| AppError::NoSuchKey(key.to_string()))?;
+            if seen.insert(uid.clone()) {
+                if let Some(err) = self.unreadable_task_error(&uid)? {
+                    return Err(err);
+                }
+                uids.push((key, uid));
+            }
+        }
+        let mut stored = self.stored(uids.iter().map(|(_, uid)| uid.clone()).collect())?;
+        let mut out = Vec::with_capacity(uids.len());
+        for (key, uid) in uids {
+            let files = stored
+                .remove(&uid)
+                .ok_or_else(|| AppError::NoSuchKey(key.to_string()))?;
+            let task = self.only_file(files)?;
+            if task.key != *key {
+                return Err(AppError::Refused(format!(
+                    "{key} is being renumbered; retry after reconciliation"
+                )));
+            }
+            out.push(task);
+        }
+        Ok(out)
+    }
+
+    pub fn cached_task_summaries(&self) -> Result<Vec<TaskSummary>, AppError> {
+        Ok(self.index.list_tasks(&self.project, true, &[])?)
+    }
+}
+
+fn find_next_hop(
+    records: &[TransferRecord],
+    cur_key: &TaskKey,
+    uid: &TaskUid,
+) -> Option<TransferRecord> {
+    records
+        .iter()
+        .find(|r| r.from_key == *cur_key)
+        .or_else(|| {
+            let matching: Vec<&TransferRecord> = records.iter().filter(|r| r.uid == *uid).collect();
+            (matching.len() == 1).then(|| matching[0])
+        })
+        .cloned()
+}

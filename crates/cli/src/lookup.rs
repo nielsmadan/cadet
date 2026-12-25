@@ -25,13 +25,75 @@ pub(crate) fn parse_key(app: &App, raw: &str) -> Result<TaskKey, Error> {
 fn resolve(app: &App, raw: &str, titles: Titles) -> Result<TaskKey, Error> {
     match exact(app, raw)? {
         Some(key) => Ok(key),
-        None => Ok(find(
-            raw,
-            &app.load_project()?.prefix,
-            &app.list(true)?,
-            titles,
-        )?),
+        None => {
+            if let Some(moved) = lookup_transferred(app, raw)? {
+                let (dest_project, dest_key) = moved.last_known();
+                return Err(format!(
+                    "{} moved to {dest_project}/{dest_key} — run this command in project `{dest_project}` with key {dest_key}",
+                    moved.from_key
+                )
+                .into());
+            }
+            Ok(find(
+                raw,
+                &app.load_project()?.prefix,
+                &app.list(true)?,
+                titles,
+            )?)
+        }
     }
+}
+
+pub(crate) fn lookup_transferred(
+    app: &App,
+    raw: &str,
+) -> Result<Option<cadet_app::ResolvedTransfer>, Error> {
+    let named = raw.trim();
+    let resolved = if let Some(key) = TaskKey::parse(named) {
+        app.resolve_transferred_key(&key)?
+    } else if let Some(num_str) = number(named)
+        && let Ok(num) = num_str.parse::<u32>()
+    {
+        app.resolve_transferred_number(num)?
+    } else {
+        None
+    };
+    if let Some(moved) = resolved
+        && !app.has_key(&moved.from_key)?
+    {
+        return Ok(Some(moved));
+    }
+    Ok(None)
+}
+
+pub(crate) fn parse_number(named: &str) -> Option<&str> {
+    number(named)
+}
+
+pub(crate) fn parse_key_refusing_titles(
+    raw: &str,
+    prefix: &str,
+    tasks: &[TaskSummary],
+) -> Result<TaskKey, String> {
+    check_not_blank(raw)?;
+    let named = raw.trim();
+    if let Some(num_str) = number(named) {
+        let own = num_str.parse::<u32>().ok().map(|n| TaskKey::new(prefix, n));
+        if let Some(own_key) = own {
+            if tasks.iter().any(|t| t.key == own_key) {
+                return Ok(own_key);
+            }
+            if let Some(other) = tasks.iter().find(|t| t.key.number == own_key.number) {
+                return Err(format!(
+                    "no task with key {own_key}; did you mean {}?",
+                    other.key
+                ));
+            }
+            return Ok(own_key);
+        }
+        return Err(format!("no task with key {prefix}-{num_str}"));
+    }
+    find(raw, prefix, tasks, Titles::Refuse)
 }
 
 pub(crate) fn parse_key_cached(app: &App, raw: &str) -> Result<TaskKey, Error> {

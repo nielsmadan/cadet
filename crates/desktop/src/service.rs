@@ -3604,4 +3604,190 @@ mod tests {
         );
         let _ = db1;
     }
+
+    #[test]
+    fn open_transfer_blocks_desktop_writes_and_refresh_shows_moved_task() {
+        let (_dir, home, _md_dir, _db_path) = seed_workspace(std_workflow(), "", None);
+        let svc = CadetService::new(home.clone());
+
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Desktop transfer task".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        let uid = created.created.uid.clone();
+        let detail = svc.load_task_detail("md", &uid).unwrap();
+
+        let intent = cadet_app::OpenTransfer {
+            version: 1,
+            uid: uid.as_str().to_string(),
+            source_project: "md".into(),
+            source_key: "MD-1".into(),
+            source_revision: detail.revision.as_str().to_string(),
+            target_project: "db".into(),
+            target_is_remote: false,
+            target_key: None,
+            target_written_revision: None,
+            target_committed: false,
+            source_path: None,
+            stage: cadet_app::TransferStage::Started,
+            state_override: None,
+            drop_fields: false,
+            dropped_fields: Vec::new(),
+            state_mapped_from: None,
+            batch_uids: vec![uid.as_str().to_string()],
+            target_task: None,
+            created_at: jiff::Timestamp::now().to_string(),
+        };
+        cadet_app::save_open_transfer(&home.join("transfers"), &intent).unwrap();
+
+        let change_err = svc
+            .change_task(
+                "md",
+                &uid,
+                TaskChanges {
+                    title: Some("Blocked desktop edit".into()),
+                    ..Default::default()
+                },
+                &TagChange::default(),
+                today(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            change_err.contains("cadet --project md transfer MD-1 --to db"),
+            "{change_err}"
+        );
+
+        let delete_err = svc
+            .delete_task("md", &uid, today())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            delete_err.contains("cadet --project md transfer MD-1 --to db"),
+            "{delete_err}"
+        );
+
+        let ws_open = svc.load_workspace(today());
+        let md_snap_open = ws_open
+            .projects
+            .iter()
+            .find(|p| p.project.id == "md")
+            .unwrap();
+        assert!(!md_snap_open.can_undo);
+
+        // Now complete the transfer from md -> db and verify desktop refresh sees it in db with same UID.
+        struct ServiceRunner<'a> {
+            reg: &'a Registry,
+            src: &'a Project,
+            dst: &'a Project,
+            transfers_dir: PathBuf,
+        }
+        impl cadet_app::TransferRunner for ServiceRunner<'_> {
+            fn transfers_dir(&self) -> &Path {
+                &self.transfers_dir
+            }
+            fn with_source<T>(
+                &self,
+                f: impl FnOnce(&cadet_app::App) -> Result<T, cadet_app::AppError>,
+            ) -> Result<T, cadet_app::AppError> {
+                let lock = self
+                    .reg
+                    .lock_tasks(self.src, |_| {})
+                    .map_err(|e| cadet_core::BackendError::Io(e.to_string()))?;
+                let app = self
+                    .reg
+                    .open_local_app(self.src, &lock)
+                    .map_err(|e| cadet_core::BackendError::Io(e.to_string()))?;
+                f(&app)
+            }
+            fn with_target<T>(
+                &self,
+                f: impl FnOnce(&cadet_app::App) -> Result<T, cadet_app::AppError>,
+            ) -> Result<T, cadet_app::AppError> {
+                let lock = self
+                    .reg
+                    .lock_tasks(self.dst, |_| {})
+                    .map_err(|e| cadet_core::BackendError::Io(e.to_string()))?;
+                let app = self
+                    .reg
+                    .open_local_app(self.dst, &lock)
+                    .map_err(|e| cadet_core::BackendError::Io(e.to_string()))?;
+                f(&app)
+            }
+        }
+
+        let reg = Registry::load_from(home.clone()).unwrap();
+        let src_proj = reg.find("md").unwrap().clone();
+        let dst_proj = reg.find("db").unwrap().clone();
+        let (src_cfg, task) = {
+            let lock = reg.lock_tasks(&src_proj, |_| {}).unwrap();
+            let app = reg.open_local_app(&src_proj, &lock).unwrap();
+            app.reconcile(jiff::Timestamp::now().as_millisecond())
+                .unwrap();
+            let cfg = app.load_project().unwrap();
+            let (_, tasks) = app
+                .read_tasks_for_transfer(&[TaskKey::new("MD", 1)])
+                .unwrap();
+            (cfg, tasks.into_iter().next().unwrap())
+        };
+        let dst_cfg = {
+            let lock = reg.lock_tasks(&dst_proj, |_| {}).unwrap();
+            let app = reg.open_local_app(&dst_proj, &lock).unwrap();
+            app.reconcile(jiff::Timestamp::now().as_millisecond())
+                .unwrap();
+            app.load_project().unwrap()
+        };
+        let mut task_plan =
+            cadet_app::check_task_compatibility(&task, &src_cfg, &dst_cfg, None, false);
+        task_plan.resuming = Some(intent);
+        let plan = cadet_app::TransferPlan {
+            from_project: "md".into(),
+            to_project: "db".into(),
+            target_is_remote: false,
+            items: vec![task_plan],
+        };
+        let runner = ServiceRunner {
+            reg: &reg,
+            src: &src_proj,
+            dst: &dst_proj,
+            transfers_dir: home.join("transfers"),
+        };
+        let report = cadet_app::execute_transfer_plan(
+            &runner,
+            &plan,
+            &cadet_app::TransferOptions {
+                state_override: None,
+                drop_fields: false,
+                stop_after: None,
+            },
+            |_| {},
+        );
+        assert_eq!(report.failed, None);
+        assert_eq!(report.moved.len(), 1);
+
+        let ws_after = svc.load_workspace(today());
+        let md_after = ws_after
+            .projects
+            .iter()
+            .find(|p| p.project.id == "md")
+            .unwrap();
+        let db_after = ws_after
+            .projects
+            .iter()
+            .find(|p| p.project.id == "db")
+            .unwrap();
+        assert!(md_after.tasks.is_empty());
+        assert!(!md_after.can_undo);
+        assert!(!db_after.can_undo);
+        assert_eq!(db_after.tasks.len(), 1);
+        assert_eq!(db_after.tasks[0].summary.uid, uid);
+        assert_eq!(db_after.tasks[0].summary.key, TaskKey::new("DB", 1));
+        assert_eq!(db_after.tasks[0].summary.title, "Desktop transfer task");
+    }
 }

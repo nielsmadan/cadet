@@ -228,7 +228,8 @@ impl Registry {
             &project.location(),
             backend.store_id()?.as_deref(),
         )?;
-        Ok(App::new(backend, index, git, project.id.clone()))
+        Ok(App::new(backend, index, git, project.id.clone())
+            .with_transfers_dir(self.root.join("transfers")))
     }
 }
 
@@ -318,6 +319,7 @@ impl ForeignProjectReader for RegistryForeignReader {
             .filter(|o| o.uid.is_none() && !o.unidentified_dependencies.is_empty())
             .map(|o| (o.path, o.unidentified_dependencies))
             .collect();
+        let transfers = backend.list_transfers()?.records;
         Ok(ForeignProjectSnapshot {
             complete: snapshot.complete,
             incomplete_paths,
@@ -325,6 +327,7 @@ impl ForeignProjectReader for RegistryForeignReader {
             tasks: tasks.into_values().collect(),
             unsafe_uids,
             unidentified,
+            transfers,
         })
     }
 }

@@ -1174,4 +1174,108 @@ mod tests {
             unknown_err.replace(unknown_uid.as_str(), "<UID>")
         );
     }
+
+    #[tokio::test]
+    async fn open_transfer_blocks_server_put_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let served_dir = dir.path().join("served");
+        std::fs::create_dir_all(&served_dir).unwrap();
+        std::fs::write(
+            served_dir.join("project.toml"),
+            "[project]\nid = \"served\"\nname = \"Served\"\nprefix = \"SRV\"\n\n\
+             [tasks]\nmatch = \"frontmatter\"\n\n\
+             [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\n\
+             initial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        let mut reg = Registry::load_from(home.clone()).unwrap();
+        reg.upsert_project(cadet_registry::Project {
+            id: "served".into(),
+            path: Some(served_dir.clone()),
+            place: None,
+            backend: BackendKind::Markdown,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            source: None,
+            dirs: vec![],
+        });
+        reg.save().unwrap();
+
+        let uid = cadet_core::TaskUid::generate();
+        std::fs::write(
+            served_dir.join("SRV-1-open-transfer.md"),
+            format!(
+                "---\nuid: {}\nkey: SRV-1\ntitle: Open transfer\nstate: todo\n---\n",
+                uid.as_str()
+            ),
+        )
+        .unwrap();
+
+        let storage = ConfiguredStorage::open(home.clone(), Some(&["served".to_string()])).unwrap();
+        storage.scan("served", None).await.unwrap();
+        let current = storage
+            .get_task("served", uid.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let rev = cadet_core::revision(&current);
+
+        // Write an open transfer intent for SRV-1 in the same CADET_HOME.
+        let intent = cadet_app::OpenTransfer {
+            version: 1,
+            uid: uid.as_str().to_string(),
+            source_project: "served".into(),
+            source_key: "SRV-1".into(),
+            source_revision: rev.as_str().to_string(),
+            target_project: "other".into(),
+            target_is_remote: false,
+            target_key: Some("OTH-1".into()),
+            target_written_revision: None,
+            target_committed: false,
+            source_path: None,
+            stage: cadet_app::TransferStage::Written,
+            state_override: None,
+            drop_fields: false,
+            dropped_fields: Vec::new(),
+            state_mapped_from: None,
+            batch_uids: vec![uid.as_str().to_string()],
+            target_task: None,
+            created_at: jiff::Timestamp::now().to_string(),
+        };
+        cadet_app::save_open_transfer(&home.join("transfers"), &intent).unwrap();
+
+        let mut edited = current.clone();
+        edited.title = "Attempted server edit".into();
+        let put_err = storage
+            .put_task(
+                "served",
+                edited,
+                Some(rev.clone()),
+                WriteIntent {
+                    command: None,
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    normalize_due_spelling: false,
+                    set: std::collections::BTreeSet::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            put_err.contains("cadet --project served transfer SRV-1 --to other"),
+            "put_task should refuse naming resume command: {put_err}"
+        );
+
+        let del_err = storage
+            .delete_task("served", uid, Some(rev), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            del_err.contains("cadet --project served transfer SRV-1 --to other"),
+            "delete_task should refuse naming resume command: {del_err}"
+        );
+    }
 }

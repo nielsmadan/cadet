@@ -8,6 +8,7 @@ mod output;
 mod project;
 mod prompt;
 mod source;
+mod transfer;
 
 use cadet_app::{
     App, AppError, Draft, ReconcileReport, RejectReason, TaskChanges, check_title, parse_priority,
@@ -220,12 +221,36 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Move a task to a state
+    /// Move a task to a state (to move tasks to another project, use `cadet transfer`)
     Mv {
         /// Task key, its number, or the start of the title
         key: String,
         state: String,
         /// Emit the moved and newly unblocked tasks as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Transfer one or more tasks to another project (to change a task's state within a project, use `cadet mv`)
+    Transfer {
+        /// Task keys or their numbers. Titles are refused
+        #[arg(required = true)]
+        keys: Vec<String>,
+        /// Target local project (e.g. `cadet`)
+        #[arg(long, required_unless_present = "cancel", conflicts_with = "cancel")]
+        to: Option<String>,
+        /// Preview what would move and what does not fit without changing anything
+        #[arg(long, conflicts_with = "cancel")]
+        dry_run: bool,
+        /// State to use in the target project for tasks whose state does not fit there
+        #[arg(long, conflicts_with = "cancel")]
+        state: Option<String>,
+        /// Drop custom fields whose name, type, or value does not fit the target project
+        #[arg(long, conflicts_with = "cancel")]
+        drop_fields: bool,
+        /// Cancel an unfinished transfer and restore the source task if the target copy is unchanged
+        #[arg(long)]
+        cancel: bool,
+        /// Emit stable machine-readable JSON
         #[arg(long)]
         json: bool,
     },
@@ -1086,6 +1111,11 @@ fn list_cached(
     })
 }
 
+enum ShowOutcome {
+    Rendered(String),
+    Transferred(cadet_app::ResolvedTransfer),
+}
+
 fn show_task(
     project: &Project,
     app: &App,
@@ -1093,45 +1123,68 @@ fn show_task(
     now: i64,
     json: bool,
     stderr: &mut Vec<String>,
-) -> Result<String, Box<dyn std::error::Error>> {
+) -> Result<ShowOutcome, Box<dyn std::error::Error>> {
     let allow_offline = project.backend == BackendKind::Remote;
     let report = match app.reconcile(now) {
         Ok(r) => r,
         Err(e) if allow_offline && e.is_unavailable() => {
-            return show_task_cached(
+            return Ok(ShowOutcome::Rendered(show_task_cached(
                 project,
                 app,
                 raw_key,
                 json,
                 OfflineReason::from_app(&e),
                 stderr,
-            );
+            )?));
         }
         Err(e) => return Err(reconcile_error(project, e)),
     };
     let warnings = collect_reconcile_warnings(&report, stderr);
     collect_warnings(app, stderr);
-    let online = (|| -> Result<(Task, Vec<Dependency>), Box<dyn std::error::Error>> {
-        let k = parse_key(app, raw_key)?;
+    let online = (|| -> Result<ShowOutcome, Box<dyn std::error::Error>> {
+        let k = match parse_key(app, raw_key) {
+            Ok(k) if app.has_key(&k)? => k,
+            Ok(k) => {
+                if let Some(moved) = app.resolve_transferred_key(&k)? {
+                    return Ok(ShowOutcome::Transferred(moved));
+                }
+                k
+            }
+            Err(err) => {
+                if let Some(moved) = lookup::lookup_transferred(app, raw_key)? {
+                    return Ok(ShowOutcome::Transferred(moved));
+                }
+                return Err(err);
+            }
+        };
         let t = Task {
             key: k.clone(),
             ..app.get_by_key(&k)?
         };
         let dependencies = app.task_dependencies(&t)?;
-        Ok((t, dependencies))
+        Ok(ShowOutcome::Rendered(format_show(
+            &project.id,
+            &t,
+            &dependencies,
+            json,
+            false,
+            None,
+            warnings,
+            None,
+        )?))
     })();
     match online {
-        Ok((t, dependencies)) => {
-            format_show(&project.id, &t, &dependencies, json, false, None, warnings)
+        Ok(outcome) => Ok(outcome),
+        Err(e) if allow_offline && is_unavailable_err(&*e) => {
+            Ok(ShowOutcome::Rendered(show_task_cached(
+                project,
+                app,
+                raw_key,
+                json,
+                OfflineReason::from_err(&*e),
+                stderr,
+            )?))
         }
-        Err(e) if allow_offline && is_unavailable_err(&*e) => show_task_cached(
-            project,
-            app,
-            raw_key,
-            json,
-            OfflineReason::from_err(&*e),
-            stderr,
-        ),
         Err(e) => Err(e),
     }
 }
@@ -1167,9 +1220,132 @@ fn show_task_cached(
         true,
         as_of_ms.and_then(rfc3339_ms),
         Vec::new(),
+        None,
     )
 }
 
+fn render_transferred_show(
+    reg: &Registry,
+    resolved: cadet_app::ResolvedTransfer,
+    json: bool,
+    now: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use cadet_app::TransferDestination;
+
+    let from_project = resolved.from_project.clone();
+    let from_key = resolved.from_key.clone();
+    match resolved.destination {
+        TransferDestination::Live {
+            project: target_id,
+            key: target_key,
+            task,
+        } => {
+            let mut stderr = Vec::new();
+            let (live_task, deps, warnings) = match find_project(reg, &target_id)? {
+                Some(target_project) => {
+                    let lock = lock_project(reg, &target_project)?;
+                    type LiveDetail = (Task, Vec<Dependency>, Vec<String>);
+                    let res = (|| -> Result<LiveDetail, Box<dyn std::error::Error>> {
+                        let app =
+                            open_app_with_remote(reg, &target_project, &lock, None, &mut stderr)?;
+                        let report = app.reconcile(now)?;
+                        let warnings = collect_reconcile_warnings(&report, &mut stderr);
+                        collect_warnings(&app, &mut stderr);
+                        let live = app.get_by_uid(&resolved.uid)?.unwrap_or(*task);
+                        let deps = app.task_dependencies(&live)?;
+                        Ok((live, deps, warnings))
+                    })();
+                    drop(lock);
+                    output::write_stderr_lines(&stderr);
+                    res?
+                }
+                None => (*task, Vec::new(), Vec::new()),
+            };
+            let _ = target_key;
+            let stdout = format_show(
+                &target_id,
+                &live_task,
+                &deps,
+                json,
+                false,
+                None,
+                warnings,
+                Some((&from_project, &from_key)),
+            )?;
+            output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None))
+        }
+        TransferDestination::Remote {
+            project: target_id,
+            key: target_key,
+        } => {
+            let Some(target_project) = find_project(reg, &target_id)? else {
+                return Err(format!(
+                    "{from_key} moved to {target_id}/{target_key}, which is not registered on this machine"
+                )
+                .into());
+            };
+            let lock = lock_project(reg, &target_project)?;
+            let mut stderr = Vec::new();
+            let res = (|| -> Result<String, Box<dyn std::error::Error>> {
+                let app = open_app_with_remote(reg, &target_project, &lock, None, &mut stderr)?;
+                let report = app.reconcile(now)?;
+                let warnings = collect_reconcile_warnings(&report, &mut stderr);
+                collect_warnings(&app, &mut stderr);
+                let live = app.get_by_uid(&resolved.uid)?.ok_or_else(|| {
+                    format!(
+                        "{from_key} moved to {target_id}/{target_key}, where it is no longer present"
+                    )
+                })?;
+                let deps = app.task_dependencies(&live)?;
+                format_show(
+                    &target_id,
+                    &live,
+                    &deps,
+                    json,
+                    false,
+                    None,
+                    warnings,
+                    Some((&from_project, &from_key)),
+                )
+            })();
+            drop(lock);
+            output::write_stderr_lines(&stderr);
+            match res {
+                Ok(stdout) => {
+                    output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None))
+                }
+                Err(e) => Err(format!(
+                    "{from_key} moved to {target_id}/{target_key}, which cannot be read: {e}"
+                )
+                .into()),
+            }
+        }
+        TransferDestination::DeletedAt {
+            project: target_id,
+            key: target_key,
+        } => Err(format!(
+            "{from_key} moved to {target_id}/{target_key}, where it is no longer present"
+        )
+        .into()),
+        TransferDestination::Unreadable {
+            project: target_id,
+            key: target_key,
+            reason,
+        } => Err(format!(
+            "{from_key} moved to {target_id}/{target_key}, which cannot be read: {reason}"
+        )
+        .into()),
+        TransferDestination::RecordedOnly {
+            project: target_id,
+            key: target_key,
+        } => Err(format!(
+            "{from_key} moved to {target_id}/{target_key} (project `{target_id}` is not on this machine)"
+        )
+        .into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn format_show(
     project_id: &str,
     t: &Task,
@@ -1178,24 +1354,32 @@ fn format_show(
     cached: bool,
     as_of: Option<String>,
     warnings: Vec<String>,
+    moved_from: Option<(&str, &TaskKey)>,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let mut out = String::new();
     if json {
+        let mut payload =
+            json::ShowOutput::new(json::TaskOutput::from_task(project_id, t, dependencies))
+                .with_meta(cached, as_of, warnings);
+        if let Some((from_proj, from_key)) = moved_from {
+            payload = payload.with_moved_from(from_proj.to_string(), from_key.to_string());
+        }
+        output::push_line(
+            &mut out,
+            format_args!("{}", serde_json::to_string(&payload)?),
+        );
+        return Ok(out);
+    }
+    if let Some((_, from_key)) = moved_from {
         output::push_line(
             &mut out,
             format_args!(
-                "{}",
-                serde_json::to_string(
-                    &json::ShowOutput::new(json::TaskOutput::from_task(
-                        project_id,
-                        t,
-                        dependencies,
-                    ))
-                    .with_meta(cached, as_of, warnings)
-                )?
+                "{} is now {}/{}",
+                terminal_safe(&from_key.to_string()),
+                terminal_safe(project_id),
+                terminal_safe(&t.key.to_string()),
             ),
         );
-        return Ok(out);
     }
     output::push_line(
         &mut out,
@@ -1868,6 +2052,10 @@ struct CommandOutput {
 
 enum LockedOutcome {
     Done(CommandOutput),
+    ShowTransferred {
+        resolved: cadet_app::ResolvedTransfer,
+        json: bool,
+    },
     Edit {
         key: TaskKey,
         original: cadet_core::TaskText,
@@ -2262,6 +2450,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // get one error: the env spelling used to fall through to "no default
     // project set", which is false whenever a default *is* set and sends the
     // user to fix the wrong thing.
+    if matches!(command, Cmd::Transfer { .. })
+        && let Some(raw_proj) = cli
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(cadet_registry::env_project)
+        && reg.find(&raw_proj).is_none()
+        && let Some((src_name, _)) = raw_proj.split_once('/')
+        && reg.sources.iter().any(|s| s.name == src_name)
+    {
+        return Err(format!(
+            "cannot transfer from remote project `{raw_proj}` — run `cadet transfer` on the machine that hosts source `{src_name}`"
+        )
+        .into());
+    }
+
     let cwd = std::env::current_dir().ok();
     let selection = dirmatch::resolve(&reg, cli.project.as_deref(), cwd.as_deref())?;
     let project = selection.project;
@@ -2402,6 +2608,31 @@ fn run_in_project(
             }
             _ => {}
         }
+    }
+
+    if let Prepared::Other(Cmd::Transfer {
+        keys,
+        to,
+        dry_run,
+        state,
+        drop_fields,
+        cancel,
+        json,
+    }) = prepared
+    {
+        return transfer::run(
+            reg,
+            &project,
+            transfer::TransferArgs {
+                keys,
+                to,
+                dry_run,
+                state,
+                drop_fields,
+                cancel,
+                json,
+            },
+        );
     }
 
     if let Prepared::Other(Cmd::Doctor {
@@ -2553,13 +2784,19 @@ fn run_in_project(
                     }));
                 }
                 Prepared::Other(Cmd::Show { key, json }) => {
-                    let stdout = show_task(project, app, &key, now, json, stderr)?;
-                    return Ok(LockedOutcome::Done(CommandOutput {
-                        stdout,
-                        post_stderr: Vec::new(),
-                        saved_notice: None,
-                        error: None,
-                    }));
+                    match show_task(project, app, &key, now, json, stderr)? {
+                        ShowOutcome::Rendered(stdout) => {
+                            return Ok(LockedOutcome::Done(CommandOutput {
+                                stdout,
+                                post_stderr: Vec::new(),
+                                saved_notice: None,
+                                error: None,
+                            }));
+                        }
+                        ShowOutcome::Transferred(resolved) => {
+                            return Ok(LockedOutcome::ShowTransferred { resolved, json });
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -2736,19 +2973,60 @@ fn run_in_project(
                         let target_key = TaskKey::parse(key_str.trim()).ok_or_else(|| {
                             format!("`{}` is not a task key", prerequisite.trim())
                         })?;
-                        app.dependency_target_in_project(proj_id.trim(), &target_key)?
-                            .as_str()
-                            .to_string()
+                        if add {
+                            app.dependency_target_in_project(proj_id.trim(), &target_key)?
+                        } else {
+                            app.dependency_target_in_project_for_remove(
+                                proj_id.trim(),
+                                &target_key,
+                            )?
+                        }
+                        .as_str()
+                        .to_string()
                     } else if let Some(target_key) = TaskKey::parse(prerequisite.trim())
-                        && !target_key
+                        && !app.has_key(&target_key)?
+                        && (!target_key
                             .prefix
                             .eq_ignore_ascii_case(&app.load_project()?.prefix)
-                        && !app.has_key(&target_key)?
+                            || app
+                                .list_transfers()?
+                                .records
+                                .iter()
+                                .any(|r| r.from_key == target_key))
                     {
-                        app.dependency_target(&target_key)?.as_str().to_string()
+                        if add {
+                            app.dependency_target(&target_key)?
+                        } else {
+                            app.dependency_target_for_remove(&target_key)?
+                        }
+                        .as_str()
+                        .to_string()
+                    } else if let Some(num_str) = lookup::parse_number(prerequisite.trim())
+                        && let Ok(num) = num_str.parse::<u32>()
+                        && let target_key = TaskKey::new(app.load_project()?.prefix, num)
+                        && !app.has_key(&target_key)?
+                        && app
+                            .list_transfers()?
+                            .records
+                            .iter()
+                            .any(|r| r.from_key == target_key)
+                    {
+                        if add {
+                            app.dependency_target(&target_key)?
+                        } else {
+                            app.dependency_target_for_remove(&target_key)?
+                        }
+                        .as_str()
+                        .to_string()
                     } else {
                         let target = parse_key(app, &prerequisite)?;
-                        app.dependency_target(&target)?.as_str().to_string()
+                        if add {
+                            app.dependency_target(&target)?
+                        } else {
+                            app.dependency_target_for_remove(&target)?
+                        }
+                        .as_str()
+                        .to_string()
                     };
                     let task = app.change_dependency(&key, &target, add)?;
                     let stdout = format!("{}  {}\n", task.key, terminal_safe(&task.title));
@@ -2827,6 +3105,7 @@ fn run_in_project(
                         app, report, json, false,
                     )?))
                 }
+                Cmd::Transfer { .. } => unreachable!("handled before locking"),
                 Cmd::Rm { keys } => {
                     let report = app.delete_many(&resolve_keys(app, &keys, Titles::Refuse)?)?;
                     let mut stdout = String::new();
@@ -3083,6 +3362,97 @@ fn run_in_project(
                             format_args!("prefix check failed: {}", terminal_safe(&err)),
                         );
                     }
+                    match app.open_transfers_for_project() {
+                        Ok((open, malformed)) => {
+                            for t in open {
+                                if t.stage == cadet_app::TransferStage::SourceRemoved {
+                                    output::push_line(
+                                        &mut stdout,
+                                        format_args!(
+                                            "open transfer: {}/{} -> {} ({}) — finish with `{}`",
+                                            terminal_safe(&t.source_project),
+                                            terminal_safe(&t.source_key),
+                                            terminal_safe(&t.target_project),
+                                            transfer::stage_label(t.stage),
+                                            terminal_safe(&t.resume_command()),
+                                        ),
+                                    );
+                                } else {
+                                    output::push_line(
+                                        &mut stdout,
+                                        format_args!(
+                                            "open transfer: {}/{} -> {} ({}) — finish with `{}` or cancel with `{}`",
+                                            terminal_safe(&t.source_project),
+                                            terminal_safe(&t.source_key),
+                                            terminal_safe(&t.target_project),
+                                            transfer::stage_label(t.stage),
+                                            terminal_safe(&t.resume_command()),
+                                            terminal_safe(&t.cancel_command()),
+                                        ),
+                                    );
+                                }
+                            }
+                            for (path, reason) in malformed {
+                                output::push_line(
+                                    &mut stdout,
+                                    format_args!(
+                                        "malformed transfer intent: {} ({})",
+                                        terminal_safe(&path),
+                                        terminal_safe(&reason),
+                                    ),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            output::push_line(
+                                &mut stdout,
+                                format_args!(
+                                    "open transfer check failed: {}",
+                                    terminal_safe(&e.to_string())
+                                ),
+                            );
+                        }
+                    }
+                    match app.list_transfers() {
+                        Ok(transfers) => {
+                            for (path, reason) in transfers.malformed {
+                                output::push_line(
+                                    &mut stdout,
+                                    format_args!(
+                                        "malformed transfer record: {} ({})",
+                                        terminal_safe(&path),
+                                        terminal_safe(&reason),
+                                    ),
+                                );
+                            }
+                            if let Ok(live) = app.list(true) {
+                                let live_keys: std::collections::HashSet<TaskKey> =
+                                    live.into_iter().map(|t| t.key).collect();
+                                for rec in transfers.records {
+                                    if live_keys.contains(&rec.from_key) {
+                                        output::push_line(
+                                            &mut stdout,
+                                            format_args!(
+                                                "transferred key reused: {} is both a live task and a transfer record to {}/{}",
+                                                terminal_safe(&rec.from_key.to_string()),
+                                                terminal_safe(&rec.to_project),
+                                                terminal_safe(&rec.to_key.to_string()),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            output::push_line(
+                                &mut stdout,
+                                format_args!(
+                                    "transfer record check failed: {}",
+                                    terminal_safe(&e.to_string())
+                                ),
+                            );
+                        }
+                    }
                     Ok(LockedOutcome::Done(CommandOutput {
                         stdout,
                         post_stderr: Vec::new(),
@@ -3135,6 +3505,10 @@ fn run_in_project(
             if let Some(err) = out.error {
                 return Err(err);
             }
+        }
+        LockedOutcome::ShowTransferred { resolved, json } => {
+            output::write_stderr_lines(&trailing_warnings);
+            return render_transferred_show(reg, resolved, json, now);
         }
         LockedOutcome::Edit {
             key: k,

@@ -1,0 +1,969 @@
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Arc, Barrier};
+
+struct Home {
+    dir: tempfile::TempDir,
+    root: tempfile::TempDir,
+}
+
+impl Home {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            root: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn run_bin(&self, bin: &Path, project: Option<&str>, args: &[&str]) -> Output {
+        let mut cmd = Command::new(bin);
+        cmd.env("CADET_HOME", self.dir.path())
+            .env("HOME", self.root.path())
+            .env("XDG_CONFIG_HOME", self.root.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        if let Some(p) = project {
+            cmd.args(["--project", p]);
+        }
+        cmd.args(args).output().unwrap()
+    }
+
+    fn run(&self, project: Option<&str>, args: &[&str]) -> Output {
+        self.run_bin(Path::new(env!("CARGO_BIN_EXE_cadet")), project, args)
+    }
+
+    fn ok(&self, project: Option<&str>, args: &[&str]) -> String {
+        let out = self.run(project, args);
+        assert!(
+            out.status.success(),
+            "{args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn fail(&self, project: Option<&str>, args: &[&str], needle: &str) -> String {
+        let out = self.run(project, args);
+        assert!(
+            !out.status.success(),
+            "{args:?} unexpectedly succeeded:\nstdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            stderr.contains(needle),
+            "{args:?}: expected {needle:?} in stderr, got:\nstdout: {}\nstderr: {stderr}",
+            String::from_utf8_lossy(&out.stdout),
+        );
+        stderr
+    }
+
+    fn fail_output(&self, project: Option<&str>, args: &[&str]) -> (String, String) {
+        let out = self.run(project, args);
+        assert!(
+            !out.status.success(),
+            "{args:?} unexpectedly succeeded:\nstdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    }
+
+    fn add_markdown(&self, id: &str, prefix: &str) -> PathBuf {
+        let path = self.root.path().join(id);
+        self.ok(
+            None,
+            &[
+                "project",
+                "add",
+                id,
+                "--backend",
+                "markdown",
+                "--path",
+                path.to_str().unwrap(),
+                "--prefix",
+                prefix,
+            ],
+        );
+        path
+    }
+
+    fn add_local_db(&self, id: &str, prefix: &str) -> PathBuf {
+        let path = self.root.path().join(format!("{id}.db"));
+        self.ok(
+            None,
+            &[
+                "project",
+                "add",
+                id,
+                "--backend",
+                "local-db",
+                "--path",
+                path.to_str().unwrap(),
+                "--prefix",
+                prefix,
+            ],
+        );
+        path
+    }
+
+    fn show_json(&self, project: &str, key: &str) -> Value {
+        let out = self.ok(Some(project), &["show", key, "--json"]);
+        serde_json::from_str::<Value>(&out).unwrap()
+    }
+}
+
+fn append_toml(path: &Path, extra: &str) {
+    let mut cfg = std::fs::read_to_string(path).unwrap();
+    cfg.push_str(extra);
+    std::fs::write(path, cfg).unwrap();
+}
+
+#[test]
+fn help_cross_references_mv_and_transfer() {
+    let h = Home::new();
+    let mv_help = h.ok(None, &["mv", "--help"]);
+    let transfer_help = h.ok(None, &["transfer", "--help"]);
+    assert!(mv_help.contains("transfer"), "{mv_help}");
+    assert!(transfer_help.contains("mv"), "{transfer_help}");
+}
+
+#[test]
+fn markdown_to_local_db_and_back_preserves_uid_created_and_fields() {
+    let h = Home::new();
+    let md_dir = h.add_markdown("alpha", "ALF");
+    let db_path = h.add_local_db("beta", "BET");
+    let fields_toml = "\n[[fields]]\nname = \"owner\"\ntype = \"string\"\nrequired = false\n\
+                       \n[[fields]]\nname = \"size\"\ntype = \"int\"\nrequired = false\n";
+    append_toml(&md_dir.join("project.toml"), fields_toml);
+    append_toml(&db_path.with_extension("toml"), fields_toml);
+
+    h.ok(
+        Some("alpha"),
+        &[
+            "add",
+            "Round trip task | Detailed body text",
+            "--priority",
+            "high",
+            "--due",
+            "2026-09-15",
+            "--tag",
+            "backend",
+            "--tag",
+            "urgent",
+            "--set",
+            "size=5",
+        ],
+    );
+    let before = h.show_json("alpha", "ALF-1")["task"].clone();
+    let uid = before["uid"].as_str().unwrap().to_string();
+    let created = before["created"].as_str().unwrap().to_string();
+
+    // Claim in alpha so owner moves along too.
+    h.ok(
+        Some("alpha"),
+        &[
+            "claim", "ALF-1", "--uid", &uid, "--owner", "alice", "--from", "todo", "--to", "doing",
+        ],
+    );
+
+    // Dry-run preview shows claimed owner and moves nothing.
+    let preview = h.ok(
+        Some("alpha"),
+        &["transfer", "ALF-1", "--to", "beta", "--dry-run"],
+    );
+    assert!(preview.contains("ALF-1 -> beta"), "{preview}");
+    assert!(preview.contains("claimed by alice"), "{preview}");
+    assert_eq!(h.show_json("alpha", "ALF-1")["task"]["key"], "ALF-1");
+
+    // Transfer Markdown -> local-db.
+    let moved_out = h.ok(Some("alpha"), &["transfer", "ALF-1", "--to", "beta"]);
+    assert!(moved_out.contains("ALF-1 -> beta/BET-1"), "{moved_out}");
+
+    let in_beta = h.show_json("beta", "BET-1")["task"].clone();
+    assert_eq!(in_beta["uid"], uid);
+    assert_eq!(in_beta["created"], created);
+    assert_eq!(in_beta["title"], "Round trip task");
+    assert_eq!(
+        in_beta["body"].as_str().unwrap().trim(),
+        "Detailed body text"
+    );
+    assert_eq!(in_beta["priority"], "high");
+    assert_eq!(in_beta["due"], "2026-09-15");
+    assert_eq!(in_beta["state"], "doing");
+    assert_eq!(in_beta["fields"]["owner"], "alice");
+    assert_eq!(in_beta["fields"]["size"], 5);
+    assert_eq!(in_beta["tags"], serde_json::json!(["backend", "urgent"]));
+
+    // Transfer back local-db -> Markdown.
+    let back_out = h.ok(Some("beta"), &["transfer", "BET-1", "--to", "alpha"]);
+    assert!(back_out.contains("BET-1 -> alpha/ALF-2"), "{back_out}");
+
+    let back = h.show_json("alpha", "ALF-2")["task"].clone();
+    assert_eq!(back["uid"], uid);
+    assert_eq!(back["created"], created);
+    assert_eq!(back["title"], "Round trip task");
+    assert_eq!(back["body"].as_str().unwrap().trim(), "Detailed body text");
+    assert_eq!(back["fields"]["owner"], "alice");
+    assert_eq!(back["fields"]["size"], 5);
+    assert_eq!(back["state"], "doing");
+}
+
+#[test]
+fn incompatible_state_and_fields_refused_all_or_nothing_then_accepted_with_flags() {
+    let h = Home::new();
+    let src_dir = h.add_markdown("src", "SRC");
+    let dst_dir = h.add_markdown("dst", "DST");
+
+    let mut src_cfg = std::fs::read_to_string(src_dir.join("project.toml")).unwrap();
+    src_cfg = src_cfg.replace("\"doing\"", "\"review\", \"doing\"");
+    src_cfg.push_str(
+        "\n[[fields]]\nname = \"shared\"\ntype = \"string\"\nrequired = false\n\
+         \n[[fields]]\nname = \"extra\"\ntype = \"string\"\nrequired = false\n\
+         \n[[fields]]\nname = \"kind\"\ntype = \"enum\"\nvalues = [\"a\", \"b\"]\nrequired = false\n\
+         \n[[fields]]\nname = \"score\"\ntype = \"int\"\nrequired = false\n",
+    );
+    std::fs::write(src_dir.join("project.toml"), src_cfg).unwrap();
+
+    append_toml(
+        &dst_dir.join("project.toml"),
+        "\n[[fields]]\nname = \"shared\"\ntype = \"string\"\nrequired = false\n\
+         \n[[fields]]\nname = \"kind\"\ntype = \"enum\"\nvalues = [\"a\"]\nrequired = false\n\
+         \n[[fields]]\nname = \"score\"\ntype = \"string\"\nrequired = false\n",
+    );
+
+    h.ok(Some("src"), &["add", "Clean task", "--set", "shared=keep"]);
+    h.ok(
+        Some("src"),
+        &[
+            "add",
+            "Mismatched task",
+            "--state",
+            "review",
+            "--set",
+            "shared=yes",
+            "--set",
+            "extra=dropme",
+            "--set",
+            "kind=b",
+            "--set",
+            "score=42",
+        ],
+    );
+
+    // Without flags: refused, all-or-nothing (SRC-1 must NOT move either).
+    let (refused_out, refused_err) =
+        h.fail_output(Some("src"), &["transfer", "SRC-1", "SRC-2", "--to", "dst"]);
+    assert!(refused_err.contains("cannot transfer"), "{refused_err}");
+    assert!(refused_out.contains("review"), "{refused_out}");
+    assert!(refused_out.contains("extra"), "{refused_out}");
+    assert!(refused_out.contains("kind"), "{refused_out}");
+    assert!(refused_out.contains("score"), "{refused_out}");
+    let dst_ls: Value =
+        serde_json::from_str(&h.ok(Some("dst"), &["ls", "--all", "--json"])).unwrap();
+    assert!(dst_ls["tasks"].as_array().unwrap().is_empty());
+
+    // JSON preview reports schema_version=1, ready=false and lists mismatches by task.
+    let prev_out = h.run(
+        Some("src"),
+        &[
+            "transfer",
+            "SRC-1",
+            "SRC-2",
+            "--to",
+            "dst",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(!prev_out.status.success());
+    let prev: Value = serde_json::from_slice(&prev_out.stdout).unwrap();
+    assert_eq!(prev["schema_version"], 1);
+    assert_eq!(prev["ready"], false);
+    assert_eq!(prev["tasks"][1]["from_key"], "SRC-2");
+    assert!(
+        prev["tasks"][1]["state_error"]
+            .as_str()
+            .unwrap()
+            .contains("review")
+    );
+    assert_eq!(
+        prev["tasks"][1]["incompatible_fields"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // With --state todo --drop-fields --json: moves both and reports dropped fields.
+    let run_out = h.ok(
+        Some("src"),
+        &[
+            "transfer",
+            "SRC-1",
+            "SRC-2",
+            "--to",
+            "dst",
+            "--state",
+            "todo",
+            "--drop-fields",
+            "--json",
+        ],
+    );
+    let parsed: Value = serde_json::from_str(&run_out).unwrap();
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["moved"].as_array().unwrap().len(), 2);
+    let m2 = &parsed["moved"][1];
+    assert_eq!(m2["from_key"], "SRC-2");
+    assert_eq!(m2["state"], "todo");
+    assert_eq!(m2["state_from"], "review");
+    let dropped: Vec<&str> = m2["dropped_fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(dropped, vec!["extra", "kind", "score"]);
+
+    let dst2 = h.show_json("dst", "DST-2")["task"].clone();
+    assert_eq!(dst2["fields"]["shared"], "yes");
+    assert!(dst2["fields"].get("extra").is_none());
+    assert!(dst2["fields"].get("kind").is_none());
+    assert!(dst2["fields"].get("score").is_none());
+}
+
+#[test]
+fn old_key_single_and_double_hop_deleted_index_never_reused_and_synced_rename() {
+    let h = Home::new();
+    let dir_a = h.add_markdown("a", "A");
+    let dir_b = h.add_markdown("b", "B");
+    let dir_c = h.add_markdown("c", "C");
+
+    h.ok(Some("a"), &["add", "Traveler"]);
+    h.ok(Some("a"), &["add", "Stayer"]);
+    let orig_uid = h.show_json("a", "A-1")["task"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Move 1: a -> b
+    h.ok(Some("a"), &["transfer", "A-1", "--to", "b"]);
+    let show1 = h.ok(Some("a"), &["show", "A-1"]);
+    assert!(show1.contains("A-1 is now b/B-1"), "{show1}");
+    assert!(show1.contains("Traveler"), "{show1}");
+
+    // Move 2: b -> c
+    h.ok(Some("b"), &["transfer", "B-1", "--to", "c"]);
+    let show2 = h.ok(Some("a"), &["show", "A-1"]);
+    assert!(show2.contains("A-1 is now c/C-1"), "{show2}");
+    let show2_json = h.show_json("a", "A-1");
+    assert_eq!(show2_json["moved_from"]["project"], "a");
+    assert_eq!(show2_json["moved_from"]["key"], "A-1");
+    assert_eq!(show2_json["task"]["project"], "c");
+    assert_eq!(show2_json["task"]["key"], "C-1");
+    assert_eq!(show2_json["task"]["uid"], orig_uid);
+
+    // depends add/remove follows old key A-1 all the way to c/C-1.
+    h.ok(Some("a"), &["depends", "add", "A-2", "A-1"]);
+    let a2 = h.show_json("a", "A-2")["task"].clone();
+    assert_eq!(a2["waits"][0]["project"], "c");
+    assert_eq!(a2["waits"][0]["key"], "C-1");
+    h.ok(Some("a"), &["depends", "remove", "A-2", "A-1"]);
+    let a2_after = h.show_json("a", "A-2")["task"].clone();
+    assert!(a2_after["waits"].as_array().is_none_or(Vec::is_empty));
+
+    // Mutating commands on old key A-1 fail naming c/C-1.
+    h.fail(Some("a"), &["set", "A-1", "title=No"], "c/C-1");
+    h.fail(Some("a"), &["mv", "A-1", "doing"], "c/C-1");
+    h.fail(Some("a"), &["done", "A-1"], "c/C-1");
+    h.fail(Some("a"), &["rm", "A-1"], "c/C-1");
+
+    // Delete index.db -> show A-1 still works, AND new tasks in a & b never reuse A-1 or B-1.
+    let index_db = h.dir.path().join("index.db");
+    assert!(index_db.exists());
+    std::fs::remove_file(&index_db).unwrap();
+
+    let show_after_del_idx = h.ok(Some("a"), &["show", "A-1"]);
+    assert!(
+        show_after_del_idx.contains("A-1 is now c/C-1"),
+        "{show_after_del_idx}"
+    );
+    let added_a = h.ok(Some("a"), &["add", "New in A"]);
+    assert!(added_a.contains("A-3"), "must not reuse A-1: {added_a}");
+    let added_b = h.ok(Some("b"), &["add", "New in B"]);
+    assert!(added_b.contains("B-2"), "must not reuse B-1: {added_b}");
+
+    // On a second machine where `c` is registered under a different project ID,
+    // `show A-1` still finds the task by UID; and when neither `b` nor `c` exists, it prints
+    // where it was recorded without failing as corrupt.
+    let h2 = Home::new();
+    h2.ok(
+        None,
+        &[
+            "project",
+            "add",
+            "a-copy",
+            "--backend",
+            "markdown",
+            "--path",
+            dir_a.to_str().unwrap(),
+            "--prefix",
+            "A",
+            "--force",
+        ],
+    );
+    h2.ok(
+        None,
+        &[
+            "project",
+            "add",
+            "c-renamed",
+            "--backend",
+            "markdown",
+            "--path",
+            dir_c.to_str().unwrap(),
+            "--prefix",
+            "C",
+            "--force",
+        ],
+    );
+    let synced_show = h2.ok(Some("a-copy"), &["show", "A-1"]);
+    assert!(
+        synced_show.contains("A-1 is now c-renamed/C-1"),
+        "{synced_show}"
+    );
+
+    let h3 = Home::new();
+    h3.ok(
+        None,
+        &[
+            "project",
+            "add",
+            "a-only",
+            "--backend",
+            "markdown",
+            "--path",
+            dir_a.to_str().unwrap(),
+            "--prefix",
+            "A",
+            "--force",
+        ],
+    );
+    let recorded_only = h3.fail(Some("a-only"), &["show", "A-1"], "b/B-1");
+    assert!(
+        recorded_only.contains("is not on this machine"),
+        "{recorded_only}"
+    );
+
+    // Removing C-1 in c makes `show A-1` exit 1 naming c/C-1,
+    // while `depends remove A-2 A-1` still succeeds using the forwarding record's UID.
+    h.ok(Some("a"), &["depends", "add", "A-2", "A-1"]);
+    for entry in std::fs::read_dir(&dir_c).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().is_some_and(|e| e == "md") {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+    h.fail(Some("a"), &["show", "A-1"], "c/C-1");
+    h.ok(Some("a"), &["depends", "remove", "A-2", "A-1"]);
+    let a2_cleaned = h.show_json("a", "A-2")["task"].clone();
+    assert!(a2_cleaned["waits"].as_array().is_none_or(Vec::is_empty));
+    let _ = dir_b;
+}
+
+#[test]
+fn links_three_tasks_together_and_staying_waiter_both_directions_and_unreadable_project() {
+    let h = Home::new();
+    let dir_a = h.add_markdown("a", "A");
+    let dir_b = h.add_markdown("b", "B");
+    let dir_c = h.add_markdown("c", "C");
+    let owner = "\n[[fields]]\nname = \"owner\"\ntype = \"string\"\nrequired = false\n";
+    append_toml(&dir_a.join("project.toml"), owner);
+    append_toml(&dir_b.join("project.toml"), owner);
+
+    // 3 linked tasks: A-3 -> A-2 -> A-1, moved together in reverse CLI order to verify topological ordering.
+    h.ok(Some("a"), &["add", "Chain 1"]);
+    h.ok(Some("a"), &["add", "Chain 2"]);
+    h.ok(Some("a"), &["add", "Chain 3"]);
+    h.ok(Some("a"), &["depends", "add", "A-2", "A-1"]);
+    h.ok(Some("a"), &["depends", "add", "A-3", "A-2"]);
+
+    // Staying task waits on moved task: A-4 -> A-5 (A-5 moves).
+    h.ok(Some("a"), &["add", "Stay waiter"]);
+    h.ok(Some("a"), &["add", "Moved prereq"]);
+    h.ok(Some("a"), &["depends", "add", "A-4", "A-5"]);
+
+    // Moved task waits on staying task: A-6 -> A-7 (A-6 moves).
+    h.ok(Some("a"), &["add", "Moved waiter"]);
+    h.ok(Some("a"), &["add", "Stay prereq"]);
+    h.ok(Some("a"), &["depends", "add", "A-6", "A-7"]);
+
+    // Unreadable third project blocks transfer (broken project.toml, and unreadable file on unix).
+    let orig_c_toml = std::fs::read_to_string(dir_c.join("project.toml")).unwrap();
+    std::fs::write(dir_c.join("project.toml"), "not [ valid toml").unwrap();
+    h.fail(
+        Some("a"),
+        &["transfer", "A-3", "A-2", "A-1", "--to", "b"],
+        "c",
+    );
+    std::fs::write(dir_c.join("project.toml"), orig_c_toml).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stray = dir_c.join("broken.md");
+        std::fs::write(&stray, "---\ntitle: broken\n---\n").unwrap();
+        std::fs::set_permissions(&stray, std::fs::Permissions::from_mode(0o000)).unwrap();
+        h.fail(
+            Some("a"),
+            &["transfer", "A-3", "A-2", "A-1", "--to", "b"],
+            "c",
+        );
+        std::fs::set_permissions(&stray, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_file(&stray).unwrap();
+    }
+
+    // Transfer chain + A-5 + A-6 together.
+    h.ok(
+        Some("a"),
+        &["transfer", "A-3", "A-2", "A-1", "A-5", "A-6", "--to", "b"],
+    );
+
+    // Verify chain links intact in b.
+    let b2 = h.show_json("b", "B-2")["task"].clone();
+    let b3 = h.show_json("b", "B-3")["task"].clone();
+    assert_eq!(b2["waits"][0]["key"], "B-1");
+    assert_eq!(b3["waits"][0]["key"], "B-2");
+
+    // Staying A-4 waits on moved b/B-4, and claim is refused until B-4 is done.
+    let a4 = h.show_json("a", "A-4")["task"].clone();
+    assert_eq!(a4["waits"][0]["project"], "b");
+    assert_eq!(a4["waits"][0]["key"], "B-4");
+    let a4_uid = a4["uid"].as_str().unwrap().to_string();
+    h.fail(
+        Some("a"),
+        &[
+            "claim", "A-4", "--uid", &a4_uid, "--owner", "bob", "--from", "todo", "--to", "doing",
+        ],
+        "b/B-4",
+    );
+    h.ok(Some("b"), &["done", "B-4"]);
+    h.ok(
+        Some("a"),
+        &[
+            "claim", "A-4", "--uid", &a4_uid, "--owner", "bob", "--from", "todo", "--to", "doing",
+        ],
+    );
+
+    // Moved b/B-5 waits on staying a/A-7.
+    let b5 = h.show_json("b", "B-5")["task"].clone();
+    assert_eq!(b5["waits"][0]["project"], "a");
+    assert_eq!(b5["waits"][0]["key"], "A-7");
+    let _ = dir_b;
+}
+
+#[test]
+fn undo_refused_on_source_and_target_even_with_force_and_later_edits_undoable() {
+    let h = Home::new();
+    h.add_markdown("a", "A");
+    h.add_markdown("b", "B");
+    h.ok(Some("a"), &["add", "Undo check"]);
+    h.ok(Some("a"), &["transfer", "A-1", "--to", "b"]);
+
+    let expected_reverse = "cadet --project b transfer B-1 --to a";
+    h.fail(Some("a"), &["undo"], expected_reverse);
+    h.fail(Some("a"), &["undo", "--force"], expected_reverse);
+    h.fail(Some("b"), &["undo"], expected_reverse);
+    h.fail(Some("b"), &["undo", "--force"], expected_reverse);
+
+    // A later normal edit in b is still undoable.
+    h.ok(Some("b"), &["set", "B-1", "title=Updated in B"]);
+    assert_eq!(h.show_json("b", "B-1")["task"]["title"], "Updated in B");
+    let (undo_stdout, undo_stderr) = h.fail_output(Some("b"), &["undo"]);
+    let undo_preview = format!("{undo_stdout}{undo_stderr}");
+    assert!(undo_preview.contains("--op "), "{undo_preview}");
+    let op = undo_preview
+        .split("--op ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .trim_end_matches(['.', ')', '`'])
+        .to_string();
+    h.ok(Some("b"), &["undo", "--op", &op]);
+    assert_eq!(h.show_json("b", "B-1")["task"]["title"], "Undo check");
+}
+
+#[test]
+fn concurrent_opposite_direction_transfers_both_finish_without_deadlock() {
+    let h = Arc::new(Home::new());
+    h.add_markdown("a", "A");
+    h.add_markdown("b", "B");
+
+    for i in 1..=20 {
+        h.ok(Some("a"), &["add", &format!("From A {i}")]);
+        h.ok(Some("b"), &["add", &format!("From B {i}")]);
+    }
+
+    let barrier = Arc::new(Barrier::new(2));
+    let h1 = Arc::clone(&h);
+    let b1 = Arc::clone(&barrier);
+    let t1 = std::thread::spawn(move || {
+        let keys: Vec<String> = (1..=20).map(|i| format!("A-{i}")).collect();
+        let mut args = vec!["transfer"];
+        args.extend(keys.iter().map(String::as_str));
+        args.extend(["--to", "b"]);
+        b1.wait();
+        h1.ok(Some("a"), &args);
+    });
+
+    let h2 = Arc::clone(&h);
+    let b2 = Arc::clone(&barrier);
+    let t2 = std::thread::spawn(move || {
+        let keys: Vec<String> = (1..=20).map(|i| format!("B-{i}")).collect();
+        let mut args = vec!["transfer"];
+        args.extend(keys.iter().map(String::as_str));
+        args.extend(["--to", "a"]);
+        b2.wait();
+        h2.ok(Some("b"), &args);
+    });
+
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    let ls_a: Value = serde_json::from_str(&h.ok(Some("a"), &["ls", "--all", "--json"])).unwrap();
+    let ls_b: Value = serde_json::from_str(&h.ok(Some("b"), &["ls", "--all", "--json"])).unwrap();
+    assert_eq!(ls_a["tasks"].as_array().unwrap().len(), 20);
+    assert_eq!(ls_b["tasks"].as_array().unwrap().len(), 20);
+}
+
+#[test]
+fn doctor_reports_open_transfers_malformed_records_and_reused_keys() {
+    let h = Home::new();
+    let dir_a = h.add_markdown("a", "A");
+    h.add_markdown("b", "B");
+    h.ok(Some("a"), &["add", "Healthy task"]);
+    let a1 = h.show_json("a", "A-1")["task"].clone();
+    let uid = a1["uid"].as_str().unwrap().to_string();
+
+    // 1. Open transfer intent.
+    std::fs::create_dir_all(h.dir.path().join("transfers")).unwrap();
+    let intent_json = serde_json::json!({
+        "version": 1,
+        "uid": uid,
+        "source_project": "a",
+        "source_key": "A-1",
+        "source_revision": "rev",
+        "target_project": "b",
+        "target_is_remote": false,
+        "target_key": "B-1",
+        "target_written_revision": null,
+        "stage": "written",
+        "state_override": null,
+        "drop_fields": false,
+        "dropped_fields": [],
+        "state_mapped_from": null,
+        "batch_uids": [uid],
+        "target_task": null,
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+    std::fs::write(
+        h.dir.path().join("transfers").join(format!("{uid}.json")),
+        serde_json::to_string_pretty(&intent_json).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Malformed transfer record in transferred/BAD.toml.
+    std::fs::create_dir_all(dir_a.join("transferred")).unwrap();
+    std::fs::write(dir_a.join("transferred").join("BAD.toml"), "not [ valid").unwrap();
+
+    // 3. Reused transferred key (live A-1 + transferred/A-1.toml).
+    std::fs::write(
+        dir_a.join("transferred").join("A-1.toml"),
+        format!(
+            "key = \"A-1\"\nuid = \"{uid}\"\nto_project = \"b\"\nto_key = \"B-1\"\ntransferred_at = \"2026-01-01T00:00:00Z\"\n"
+        ),
+    )
+    .unwrap();
+
+    let out = h.ok(Some("a"), &["doctor"]);
+    assert!(
+        out.contains("cadet --project a transfer A-1 --to b"),
+        "doctor should show open transfer resume cmd: {out}"
+    );
+    assert!(
+        out.contains("BAD.toml"),
+        "doctor should report malformed transfer: {out}"
+    );
+    assert!(
+        out.contains("transferred key reused: A-1"),
+        "doctor should report reused key: {out}"
+    );
+
+    // Live A-1 takes precedence over transferred/A-1.toml for bare number `1` on show and mv.
+    let show_live = h.show_json("a", "1");
+    assert_eq!(show_live["task"]["key"], "A-1");
+    assert!(show_live.get("moved_from").is_none());
+}
+
+#[test]
+fn refuse_transfer_from_or_to_remote_project_and_source_backed_projects() {
+    let h = Home::new();
+    h.add_markdown("local", "LOC");
+    h.ok(Some("local"), &["add", "Local task"]);
+    std::fs::write(
+        h.dir.path().join("config.toml"),
+        format!(
+            "{}\n[projects.\"standalone\"]\nbackend = \"remote\"\nurl = \"http://127.0.0.1:9\"\nremote_project = \"proj\"\n\n[projects.\"srv/proj\"]\nbackend = \"remote\"\nurl = \"http://127.0.0.1:9\"\nremote_project = \"proj\"\nsource = \"srv\"\n\n[sources.remote-srv]\ntype = \"cadet\"\nurl = \"http://127.0.0.1:9\"\n",
+            std::fs::read_to_string(h.dir.path().join("config.toml")).unwrap()
+        ),
+    )
+    .unwrap();
+    // Standalone remote source -> local is refused naming where to run.
+    h.fail(
+        Some("standalone"),
+        &["transfer", "PRJ-1", "--to", "local"],
+        "machine that stores this project",
+    );
+    // Source-backed remote source -> local is refused naming the host of the source.
+    h.fail(
+        Some("remote-srv/other"),
+        &["transfer", "PRJ-1", "--to", "local"],
+        "machine that hosts source `remote-srv`",
+    );
+    // Local -> remote target is refused until remote-target PR lands.
+    h.fail(
+        Some("local"),
+        &["transfer", "LOC-1", "--to", "srv/proj"],
+        "not supported yet",
+    );
+    // Source-backed `<source>/<project>` target is refused cleanly without touching tokens/network.
+    h.fail(
+        Some("local"),
+        &["transfer", "LOC-1", "--to", "remote-srv/other"],
+        "not supported yet",
+    );
+}
+
+#[test]
+fn cli_cancel_key_validation_blockers_and_already_moved_idempotency() {
+    let h = Home::new();
+    let src_dir = h.add_markdown("src", "SRC");
+    let dst_dir = h.add_markdown("dst", "DST");
+    h.add_markdown("other", "OTH");
+
+    let mut src_cfg = std::fs::read_to_string(src_dir.join("project.toml")).unwrap();
+    src_cfg = src_cfg.replace("\"doing\"", "\"doing\", \"blocked\"");
+    src_cfg.push_str("\n[[fields]]\nname = \"hold_reason\"\ntype = \"string\"\nrequired = false\n");
+    std::fs::write(src_dir.join("project.toml"), src_cfg).unwrap();
+    let mut dst_cfg = std::fs::read_to_string(dst_dir.join("project.toml")).unwrap();
+    dst_cfg = dst_cfg.replace("\"doing\"", "\"doing\", \"blocked\"");
+    dst_cfg.push_str(
+        "\n[rules]\nrequire_hold_reason = true\n\
+         \n[[fields]]\nname = \"hold_reason\"\ntype = \"string\"\nrequired = false\n\
+         \n[[fields]]\nname = \"req_field\"\ntype = \"string\"\nrequired = true\n",
+    );
+    std::fs::write(dst_dir.join("project.toml"), dst_cfg).unwrap();
+
+    h.ok(Some("src"), &["add", "Unique title", "--state", "blocked"]);
+    h.ok(Some("src"), &["add", "Second task"]);
+
+    // Key validation: titles, blank keys, mangled keys, duplicate keys all refused.
+    h.fail(
+        Some("src"),
+        &["transfer", "Unique title", "--to", "dst"],
+        "does not take titles",
+    );
+    h.fail(Some("src"), &["transfer", "   ", "--to", "dst"], "empty");
+    h.fail(
+        Some("src"),
+        &["transfer", "SRC-abc", "--to", "dst"],
+        "starts like a key",
+    );
+    // Duplicate keys (SRC-1 and 1) deduplicate cleanly to one planned task.
+    let dedup_out = h.ok(
+        Some("src"),
+        &[
+            "transfer",
+            "SRC-1",
+            "1",
+            "--to",
+            "other",
+            "--state",
+            "todo",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    let dedup: Value = serde_json::from_str(&dedup_out).unwrap();
+    assert_eq!(dedup["schema_version"], 1);
+    assert_eq!(dedup["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(dedup["tasks"][0]["from_key"], "SRC-1");
+
+    // Blockers: missing_required_fields and blocked state without hold_reason.
+    let (blk_out, blk_err) = h.fail_output(Some("src"), &["transfer", "SRC-1", "--to", "dst"]);
+    assert!(blk_err.contains("cannot transfer"), "{blk_err}");
+    assert!(blk_out.contains("req_field"), "{blk_out}");
+    assert!(blk_out.contains("hold_reason"), "{blk_out}");
+
+    // Move SRC-1 to other (mapping blocked -> todo since other has no blocked state).
+    h.ok(
+        Some("src"),
+        &["transfer", "SRC-1", "--to", "other", "--state", "todo"],
+    );
+    // AlreadyMoved idempotency to same target succeeds and reports already moved.
+    let idem = h.ok(Some("src"), &["transfer", "SRC-1", "--to", "other"]);
+    assert!(idem.contains("already moved"), "{idem}");
+    let idem_json: Value = serde_json::from_str(&h.ok(
+        Some("src"),
+        &["transfer", "SRC-1", "--to", "other", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(idem_json["schema_version"], 1);
+    assert_eq!(idem_json["moved"][0]["already_moved"], true);
+    // AlreadyMoved to a DIFFERENT target fails naming current location.
+    h.fail(
+        Some("src"),
+        &["transfer", "SRC-1", "--to", "dst"],
+        "other/OTH-1",
+    );
+
+    // Cancel CLI: finished transfer fails naming destination; nonexistent fails.
+    h.fail(
+        Some("src"),
+        &["transfer", "--cancel", "SRC-1"],
+        "already finished",
+    );
+    h.fail(
+        Some("src"),
+        &["transfer", "--cancel", "SRC-2"],
+        "no unfinished transfer",
+    );
+
+    // Create an open Started transfer intent for SRC-2 and cancel it via CLI --json.
+    let src2 = h.show_json("src", "SRC-2")["task"].clone();
+    let uid2 = src2["uid"].as_str().unwrap().to_string();
+    std::fs::create_dir_all(h.dir.path().join("transfers")).unwrap();
+    let intent = serde_json::json!({
+        "version": 1,
+        "uid": uid2,
+        "source_project": "src",
+        "source_key": "SRC-2",
+        "source_revision": "r",
+        "target_project": "other",
+        "target_is_remote": false,
+        "target_key": null,
+        "target_written_revision": null,
+        "stage": "started",
+        "state_override": null,
+        "drop_fields": false,
+        "dropped_fields": [],
+        "state_mapped_from": null,
+        "target_task": null,
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+    std::fs::write(
+        h.dir.path().join("transfers").join(format!("{uid2}.json")),
+        serde_json::to_string(&intent).unwrap(),
+    )
+    .unwrap();
+    let cancel_json: Value =
+        serde_json::from_str(&h.ok(Some("src"), &["transfer", "--cancel", "SRC-2", "--json"]))
+            .unwrap();
+    assert_eq!(cancel_json["schema_version"], 1);
+    assert_eq!(cancel_json["cancelled"][0]["source_key"], "SRC-2");
+    assert_eq!(cancel_json["cancelled"][0]["removed_target_copy"], false);
+}
+
+#[test]
+#[ignore = "requires CADET_COMPAT_BIN pointing to an older cadet binary"]
+fn older_cadet_continues_working_in_source_markdown_and_local_db_projects() {
+    let bin_env = std::env::var("CADET_COMPAT_BIN")
+        .expect("set CADET_COMPAT_BIN to the older cadet binary path to run this test");
+    let old_bin = Path::new(&bin_env);
+    assert!(
+        old_bin.exists(),
+        "CADET_COMPAT_BIN does not exist: {}",
+        old_bin.display()
+    );
+
+    let h = Home::new();
+    let md_dir = h.add_markdown("src-md", "SMD");
+    let db_path = h.add_local_db("src-db", "SDB");
+    h.add_markdown("dst", "DST");
+
+    h.ok(Some("src-md"), &["add", "MD move me"]);
+    h.ok(Some("src-md"), &["add", "MD stay here"]);
+    h.ok(Some("src-db"), &["add", "DB move me"]);
+    h.ok(Some("src-db"), &["add", "DB stay here"]);
+
+    h.ok(Some("src-md"), &["transfer", "SMD-1", "--to", "dst"]);
+    h.ok(Some("src-db"), &["transfer", "SDB-1", "--to", "dst"]);
+    assert!(md_dir.join("transferred").join("SMD-1.toml").exists());
+    assert!(db_path.exists());
+
+    // Run older Cadet against both source projects in a fresh disposable CADET_HOME
+    // pointing at the exact same markdown folder and local-db file (so index schemas don't clash).
+    let old_home = Home::new();
+    let run_old_ok = |proj: Option<&str>, args: &[&str]| -> String {
+        let out = old_home.run_bin(old_bin, proj, args);
+        assert!(
+            out.status.success(),
+            "older cadet {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    run_old_ok(
+        None,
+        &[
+            "project",
+            "add",
+            "src-md",
+            "--backend",
+            "markdown",
+            "--path",
+            md_dir.to_str().unwrap(),
+            "--prefix",
+            "SMD",
+            "--force",
+        ],
+    );
+    run_old_ok(
+        None,
+        &[
+            "project",
+            "add",
+            "src-db",
+            "--backend",
+            "local-db",
+            "--path",
+            db_path.to_str().unwrap(),
+            "--prefix",
+            "SDB",
+            "--force",
+        ],
+    );
+
+    let md_ls = run_old_ok(Some("src-md"), &["ls"]);
+    assert!(md_ls.contains("SMD-2"), "{md_ls}");
+    assert!(!md_ls.contains("SMD-1"), "{md_ls}");
+    let md_add = run_old_ok(Some("src-md"), &["add", "Added by older cadet"]);
+    assert!(md_add.contains("SMD-3"), "{md_add}");
+    run_old_ok(Some("src-md"), &["mv", "SMD-2", "doing"]);
+    run_old_ok(Some("src-md"), &["doctor"]);
+
+    let db_ls = run_old_ok(Some("src-db"), &["ls"]);
+    assert!(db_ls.contains("SDB-2"), "{db_ls}");
+    assert!(!db_ls.contains("SDB-1"), "{db_ls}");
+    let db_add = run_old_ok(Some("src-db"), &["add", "Added by older cadet in db"]);
+    assert!(db_add.contains("SDB-3"), "{db_add}");
+    run_old_ok(Some("src-db"), &["mv", "SDB-2", "doing"]);
+    run_old_ok(Some("src-db"), &["doctor"]);
+}

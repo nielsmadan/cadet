@@ -181,6 +181,18 @@ impl SqliteIndex {
         Ok(Self { conn })
     }
 
+    pub fn entry_path(&self, project: &str, uid: &TaskUid) -> Result<Option<String>, IndexError> {
+        match self.conn.query_row(
+            "SELECT path FROM entries WHERE project = ?1 AND uid = ?2",
+            params![project, uid.as_str()],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(path) => Ok(Some(path)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub fn view(&self, project: &str) -> Result<IndexView, IndexError> {
         let mut v = IndexView::default();
 

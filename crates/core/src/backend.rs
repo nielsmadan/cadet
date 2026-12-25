@@ -1,7 +1,7 @@
 use crate::canonical::Revision;
 use crate::config::ProjectConfig;
 use crate::identity::Snapshot;
-use crate::model::{Task, TaskKey, TaskUid};
+use crate::model::{Task, TaskKey, TaskUid, TransferRecord, TransferRecords};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -101,6 +101,7 @@ pub struct PutOptions {
     // The keys the caller names, written even if the value on file already reads the same.
     pub set: BTreeSet<String>,
     pub operation: WriteOperation,
+    pub create_new: bool,
 }
 
 impl BackendError {
@@ -174,6 +175,10 @@ pub trait Backend {
         Ok(None)
     }
 
+    fn relative_location_of(&self, _uid: TaskUid) -> Result<Option<String>, BackendError> {
+        Ok(None)
+    }
+
     fn read_text(&self, _uid: TaskUid) -> Result<Option<TaskText>, BackendError> {
         Ok(None)
     }
@@ -212,6 +217,22 @@ pub trait Backend {
     fn drain_warnings(&self) -> Vec<String> {
         Vec::new()
     }
+
+    fn record_transfer(&self, _record: TransferRecord) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported {
+            capability: "recording transferred keys".into(),
+        })
+    }
+
+    fn remove_transfer(&self, _from_key: TaskKey, _uid: TaskUid) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    fn list_transfers(&self) -> Result<TransferRecords, BackendError> {
+        Ok(TransferRecords::default())
+    }
+
+    fn hint_path(&self, _uid: TaskUid, _rel_path: String) {}
 }
 
 #[cfg(test)]
