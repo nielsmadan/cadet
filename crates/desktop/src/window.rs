@@ -73,6 +73,7 @@ struct ActiveExternalEdit {
     project_id: String,
     uid: String,
     original: TaskText,
+    use_memory_base: bool,
     draft: Draft,
     lock_retries: u32,
     lock_retry_started_at: Option<Instant>,
@@ -611,7 +612,7 @@ fn handle_headless_draft_event(
             uid,
             edited,
         } => {
-            let (original, draft) = {
+            let (original, use_memory_base, draft) = {
                 let mut s = store.borrow_mut();
                 let Some(edit) = s.edits.get_mut(&draft_path) else {
                     s.draft_watcher
@@ -620,9 +621,13 @@ fn handle_headless_draft_event(
                     return;
                 };
                 edit.prepare_retry(&edited);
-                let pair = (edit.original.clone(), edit.draft.clone());
+                let tuple = (
+                    edit.original.clone(),
+                    edit.use_memory_base,
+                    edit.draft.clone(),
+                );
                 s.headless_merges += 1;
-                pair
+                tuple
             };
             let (tx, rx) = async_channel::bounded(1);
             let today = today_local();
@@ -635,6 +640,7 @@ fn handle_headless_draft_event(
                     &merge_proj,
                     &merge_uid,
                     original,
+                    use_memory_base,
                     &draft,
                     merge_edited,
                     today,
@@ -651,6 +657,7 @@ fn handle_headless_draft_event(
                     Ok(Ok(outcome)) => {
                         if let Some(edit) = s.edits.get_mut(&draft_path) {
                             edit.original.text = outcome.new_base.clone();
+                            edit.use_memory_base = outcome.base_update_failed;
                             edit.reset_lock_retry();
                         }
                         s.draft_watcher.finish_merge(
@@ -2372,7 +2379,7 @@ impl CadetWindow {
                 uid,
                 edited,
             } => {
-                let (original, draft) = {
+                let (original, use_memory_base, draft) = {
                     let mut store = self.external_edits.borrow_mut();
                     let Some(edit) = store.edits.get_mut(&draft_path) else {
                         store
@@ -2382,9 +2389,13 @@ impl CadetWindow {
                         return;
                     };
                     edit.prepare_retry(&edited);
-                    let pair = (edit.original.clone(), edit.draft.clone());
+                    let tuple = (
+                        edit.original.clone(),
+                        edit.use_memory_base,
+                        edit.draft.clone(),
+                    );
                     store.window_merging.insert(draft_path.clone());
-                    pair
+                    tuple
                 };
                 let generation = self.model.next_project_gen(&project_id);
                 let today = self.today();
@@ -2393,6 +2404,7 @@ impl CadetWindow {
                     project_id,
                     uid,
                     original,
+                    use_memory_base,
                     draft,
                     edited,
                     generation,
@@ -4221,6 +4233,7 @@ impl CadetWindow {
                                 project_id,
                                 uid,
                                 original,
+                                use_memory_base: false,
                                 draft,
                                 lock_retries: 0,
                                 lock_retry_started_at: None,
@@ -4281,6 +4294,7 @@ impl CadetWindow {
                             let mut store = self.external_edits.borrow_mut();
                             if let Some(edit) = store.edits.get_mut(&draft_path) {
                                 edit.original.text = outcome.new_base.clone();
+                                edit.use_memory_base = outcome.base_update_failed;
                                 edit.reset_lock_retry();
                             }
                             store.draft_watcher.finish_merge(
@@ -8588,6 +8602,39 @@ type = "list<string>"
         path
     }
 
+    fn read_existing_paths(file: &Path) -> Option<Vec<PathBuf>> {
+        let raw = std::fs::read_to_string(file).ok()?;
+        let paths: Vec<PathBuf> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        (!paths.is_empty() && paths.iter().all(|p| p.exists())).then_some(paths)
+    }
+
+    fn wait_for_recorded_path(vcx: &mut VisualTestContext, file: &Path) -> PathBuf {
+        let mut found = None;
+        wait_until(vcx, Duration::from_secs(5), |_| {
+            found = read_existing_paths(file).and_then(|mut p| p.pop());
+            found.is_some()
+        });
+        found.unwrap()
+    }
+
+    fn wait_for_recorded_paths(
+        vcx: &mut VisualTestContext,
+        file: &Path,
+        count: usize,
+    ) -> Vec<PathBuf> {
+        let mut found = None;
+        wait_until(vcx, Duration::from_secs(5), |_| {
+            found = read_existing_paths(file).filter(|p| p.len() == count);
+            found.is_some()
+        });
+        found.unwrap()
+    }
+
     #[gpui::test]
     fn external_editor_merges_concurrent_changes_and_advances_base_across_two_saves(
         cx: &mut TestAppContext,
@@ -8628,8 +8675,7 @@ type = "list<string>"
                 w.open_external_editor(&created.created, cx);
             });
         });
-        wait_until(&mut vcx, Duration::from_secs(5), |_| record_file.exists());
-        let draft_path = PathBuf::from(std::fs::read_to_string(&record_file).unwrap());
+        let draft_path = wait_for_recorded_path(&mut vcx, &record_file);
         assert_ne!(draft_path, task_path);
 
         let disk_before = std::fs::read_to_string(&task_path).unwrap();
@@ -8708,8 +8754,7 @@ type = "list<string>"
                 w.open_external_editor(&created.created, cx);
             });
         });
-        wait_until(&mut vcx, Duration::from_secs(5), |_| record_file.exists());
-        let draft_path = PathBuf::from(std::fs::read_to_string(&record_file).unwrap());
+        let draft_path = wait_for_recorded_path(&mut vcx, &record_file);
 
         let theirs = std::fs::read_to_string(&task_path)
             .unwrap()
@@ -8780,8 +8825,7 @@ type = "list<string>"
                 w.open_external_editor(&created.created, cx);
             });
         });
-        wait_until(&mut vcx, Duration::from_secs(5), |_| record_file.exists());
-        let draft_path = PathBuf::from(std::fs::read_to_string(&record_file).unwrap());
+        let draft_path = wait_for_recorded_path(&mut vcx, &record_file);
 
         let reg = Registry::load_from(home.clone()).unwrap();
         let project = reg.find("md").unwrap().clone();
@@ -8882,8 +8926,7 @@ type = "list<string>"
                 w.open_external_editor(&created.created, cx);
             });
         });
-        wait_until(&mut vcx, Duration::from_secs(5), |_| record_file.exists());
-        let draft_path = PathBuf::from(std::fs::read_to_string(&record_file).unwrap());
+        let draft_path = wait_for_recorded_path(&mut vcx, &record_file);
 
         let pending_edit = std::fs::read_to_string(&draft_path)
             .unwrap()
@@ -8976,16 +9019,7 @@ type = "list<string>"
                 w.open_external_editor(&created.created, cx);
             });
         });
-        wait_until(&mut vcx, Duration::from_secs(5), |_| {
-            std::fs::read_to_string(&log_file)
-                .map(|s| s.lines().count() == 2)
-                .unwrap_or(false)
-        });
-        let lines: Vec<String> = std::fs::read_to_string(&log_file)
-            .unwrap()
-            .lines()
-            .map(ToString::to_string)
-            .collect();
+        let lines = wait_for_recorded_paths(&mut vcx, &log_file, 2);
         assert_eq!(lines[0], lines[1]);
 
         vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-z").unwrap());
@@ -9035,11 +9069,7 @@ type = "list<string>"
                 w.open_external_editor(&created.created, cx);
             });
         });
-        wait_until(&mut vcx, Duration::from_secs(5), |_| {
-            std::fs::read_to_string(&log_file)
-                .map(|s| s.lines().count() == 1)
-                .unwrap_or(false)
-        });
+        wait_for_recorded_paths(&mut vcx, &log_file, 1);
 
         let external = std::fs::read_to_string(&task_path)
             .unwrap()
@@ -9051,17 +9081,7 @@ type = "list<string>"
                 w.open_external_editor(&created.created, cx);
             });
         });
-        wait_until(&mut vcx, Duration::from_secs(5), |_| {
-            std::fs::read_to_string(&log_file)
-                .map(|s| s.lines().count() == 2)
-                .unwrap_or(false)
-        });
-
-        let lines: Vec<PathBuf> = std::fs::read_to_string(&log_file)
-            .unwrap()
-            .lines()
-            .map(PathBuf::from)
-            .collect();
+        let lines = wait_for_recorded_paths(&mut vcx, &log_file, 2);
         assert_ne!(lines[0], lines[1]);
         assert!(
             std::fs::read_to_string(&lines[1])
@@ -9124,12 +9144,7 @@ type = "list<string>"
                 w.open_external_editor(&created.created, cx);
             });
         });
-        wait_until(&mut vcx, Duration::from_secs(5), |_| {
-            std::fs::read_to_string(&log_file)
-                .map(|s| s.lines().count() == 1)
-                .unwrap_or(false)
-        });
-        let first_path = PathBuf::from(std::fs::read_to_string(&log_file).unwrap().trim());
+        let first_path = wait_for_recorded_path(&mut vcx, &log_file);
         std::fs::remove_dir_all(first_path.parent().unwrap()).unwrap();
 
         vcx.update(|_, cx| {
@@ -9137,22 +9152,32 @@ type = "list<string>"
                 w.open_external_editor(&created.created, cx);
             });
         });
+        let mut second = None;
         wait_until(&mut vcx, Duration::from_secs(5), |_| {
-            std::fs::read_to_string(&log_file)
-                .map(|s| s.lines().count() == 2)
-                .unwrap_or(false)
+            let paths: Vec<PathBuf> = std::fs::read_to_string(&log_file)
+                .ok()
+                .map(|s| {
+                    s.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            second = paths.get(1).filter(|p| p.exists()).cloned();
+            second.is_some()
         });
-        let lines: Vec<PathBuf> = std::fs::read_to_string(&log_file)
-            .unwrap()
-            .lines()
-            .map(PathBuf::from)
-            .collect();
-        assert_ne!(lines[0], lines[1]);
-        assert!(lines[1].exists());
+        let second_path = second.unwrap();
+        assert_ne!(first_path, second_path);
+        assert!(second_path.exists());
 
         let future = SystemTime::now() + Duration::from_secs(8 * 24 * 60 * 60);
-        Draft::sweep_excluding(&home, future, &[lines[1].parent().unwrap().to_path_buf()]);
-        assert!(lines[1].exists());
+        Draft::sweep_excluding(
+            &home,
+            future,
+            &[second_path.parent().unwrap().to_path_buf()],
+        );
+        assert!(second_path.exists());
     }
 
     #[gpui::test]
@@ -9220,12 +9245,14 @@ type = "list<string>"
         });
 
         let deadline2 = Instant::now() + Duration::from_secs(5);
-        while !record_file.exists() {
+        let draft_path = loop {
             cx.run_until_parked();
+            if let Some(path) = read_existing_paths(&record_file).and_then(|mut p| p.pop()) {
+                break path;
+            }
             assert!(Instant::now() < deadline2, "timed out waiting for editor");
             std::thread::sleep(Duration::from_millis(10));
-        }
-        let draft_path = PathBuf::from(std::fs::read_to_string(&record_file).unwrap());
+        };
 
         cx.update(|cx| {
             controller.close_active_window(cx);
@@ -9316,12 +9343,14 @@ type = "list<string>"
         });
 
         let deadline2 = Instant::now() + Duration::from_secs(5);
-        while !record_file.exists() {
+        let draft_path = loop {
             cx.run_until_parked();
+            if let Some(path) = read_existing_paths(&record_file).and_then(|mut p| p.pop()) {
+                break path;
+            }
             assert!(Instant::now() < deadline2, "timed out waiting for editor");
             std::thread::sleep(Duration::from_millis(10));
-        }
-        let draft_path = PathBuf::from(std::fs::read_to_string(&record_file).unwrap());
+        };
 
         let reg = Registry::load_from(home.clone()).unwrap();
         let project = reg.find("md").unwrap().clone();
@@ -9439,8 +9468,7 @@ type = "list<string>"
                 w.open_external_editor(&created.created, cx);
             });
         });
-        wait_until(&mut vcx, Duration::from_secs(5), |_| record_file.exists());
-        let draft_path = PathBuf::from(std::fs::read_to_string(&record_file).unwrap());
+        let draft_path = wait_for_recorded_path(&mut vcx, &record_file);
         let draft_str = draft_path.display().to_string();
 
         let unclosed_frontmatter = crlf_bytes.replacen("\r\n---\r\n", "\r\n", 1);

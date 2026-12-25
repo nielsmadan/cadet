@@ -45,17 +45,39 @@ fn parse(src: &str) -> Option<Doc<'_>> {
     })
 }
 
-pub(crate) fn merge(base: &str, current: &str, edited: &str) -> Result<String, Vec<String>> {
-    if current == base || current == edited {
-        return Ok(edited.to_string());
+fn convert_eol(text: &str, eol: &str) -> String {
+    if eol == "\r\n" {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text.replace("\r\n", "\n")
     }
-    if edited == base {
-        return Ok(current.to_string());
+}
+
+pub(crate) fn merge(
+    base_src: &str,
+    current_src: &str,
+    edited_src: &str,
+) -> Result<String, Vec<String>> {
+    if current_src == base_src || current_src == edited_src {
+        return Ok(edited_src.to_string());
     }
-    let (Some(base), Some(current), Some(edited)) = (parse(base), parse(current), parse(edited))
+    if edited_src == base_src {
+        return Ok(current_src.to_string());
+    }
+    let (Some(mut base), Some(current), Some(mut edited)) =
+        (parse(base_src), parse(current_src), parse(edited_src))
     else {
         return Err(vec!["the frontmatter".into()]);
     };
+    let file_eol = current.open.1;
+    let base_norm = (base.open.1 != file_eol).then(|| convert_eol(base_src, file_eol));
+    let edited_norm = (edited.open.1 != file_eol).then(|| convert_eol(edited_src, file_eol));
+    if let Some(norm) = base_norm.as_deref() {
+        base = parse(norm).ok_or_else(|| vec!["the frontmatter".into()])?;
+    }
+    if let Some(norm) = edited_norm.as_deref() {
+        edited = parse(norm).ok_or_else(|| vec!["the frontmatter".into()])?;
+    }
 
     let mut conflicts = Vec::new();
     let keys: BTreeSet<&String> = [&base, &current, &edited]
@@ -135,36 +157,170 @@ fn render_header(layout: &Doc, mut merged: BTreeMap<&str, Option<&Lines>>) -> St
     out
 }
 
-// Line breaks are tokens of their own, so appending does not change a last line that has none.
-fn tokens(text: &str) -> Vec<&str> {
-    text.split_inclusive('\n')
-        .flat_map(|line| match line.strip_suffix('\n') {
-            Some("") => vec!["\n"],
-            Some(content) => vec![content, "\n"],
-            None => vec![line],
-        })
-        .collect()
+#[derive(Clone, Copy, Debug)]
+struct Line<'a> {
+    text: &'a str,
+    eol: &'a str,
 }
 
+impl PartialEq for Line<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for Line<'_> {}
+
+fn split_merge_lines(text: &str) -> (Vec<Line<'_>>, bool) {
+    if text.is_empty() {
+        return (Vec::new(), false);
+    }
+    let lines = text
+        .split_inclusive('\n')
+        .map(|chunk| {
+            if let Some(stripped) = chunk.strip_suffix("\r\n") {
+                Line {
+                    text: stripped,
+                    eol: "\r\n",
+                }
+            } else if let Some(stripped) = chunk.strip_suffix('\n') {
+                Line {
+                    text: stripped,
+                    eol: "\n",
+                }
+            } else {
+                Line {
+                    text: chunk,
+                    eol: "",
+                }
+            }
+        })
+        .collect();
+    (lines, text.ends_with('\n'))
+}
+
+const MAX_DIFF_DISTANCE: usize = 2048;
+
+#[derive(Clone, Copy)]
 struct Change<'a> {
     start: usize,
     end: usize,
-    new: &'a [&'a str],
+    new: &'a [Line<'a>],
 }
 
-fn change<'a>(base: &[&str], side: &'a [&'a str]) -> Change<'a> {
-    let start = base.iter().zip(side).take_while(|(a, b)| a == b).count();
-    let kept = base[start..]
+fn diff_hunks<'a>(base: &[Line<'_>], side: &'a [Line<'a>]) -> Vec<Change<'a>> {
+    let prefix = base.iter().zip(side).take_while(|(a, b)| a == b).count();
+    let kept = base[prefix..]
         .iter()
         .rev()
-        .zip(side[start..].iter().rev())
+        .zip(side[prefix..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
-    Change {
-        start,
-        end: base.len() - kept,
-        new: &side[start..side.len() - kept],
+    let a_end = base.len() - kept;
+    let b_end = side.len() - kept;
+    let a = &base[prefix..a_end];
+    let b = &side[prefix..b_end];
+    let n = a.len();
+    let m = b.len();
+    if n == 0 && m == 0 {
+        return Vec::new();
     }
+    if n == 0 || m == 0 {
+        return vec![Change {
+            start: prefix,
+            end: a_end,
+            new: b,
+        }];
+    }
+
+    let max_d = MAX_DIFF_DISTANCE.min(n + m);
+    let offset = max_d as isize;
+    let mut v = vec![0isize; 2 * max_d + 1];
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let mut found_d = None;
+
+    for d in 0..=max_d {
+        let di = d as isize;
+        for k in (-di..=di).step_by(2) {
+            let down = k == -di
+                || (k != di && v[(k - 1 + offset) as usize] < v[(k + 1 + offset) as usize]);
+            let mut x = if down {
+                v[(k + 1 + offset) as usize]
+            } else {
+                v[(k - 1 + offset) as usize] + 1
+            };
+            let mut y = x - k;
+            while x < n as isize && y < m as isize && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[(k + offset) as usize] = x;
+            if x >= n as isize && y >= m as isize {
+                found_d = Some(d);
+                break;
+            }
+        }
+        if found_d.is_some() {
+            break;
+        }
+        trace.push(v[(max_d - d)..=(max_d + d)].to_vec());
+    }
+
+    let Some(final_d) = found_d else {
+        return vec![Change {
+            start: prefix,
+            end: a_end,
+            new: b,
+        }];
+    };
+
+    let mut eq_blocks: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut x = n as isize;
+    let mut y = m as isize;
+    for d in (1..=final_d).rev() {
+        let di = d as isize;
+        let prev = &trace[d - 1];
+        let prev_off = (d - 1) as isize;
+        let k = x - y;
+        let down = k == -di
+            || (k != di && prev[(k - 1 + prev_off) as usize] < prev[(k + 1 + prev_off) as usize]);
+        let prev_k = if down { k + 1 } else { k - 1 };
+        let prev_x = prev[(prev_k + prev_off) as usize];
+        let x_mid = if down { prev_x } else { prev_x + 1 };
+        let y_mid = x_mid - k;
+        if x > x_mid {
+            eq_blocks.push((x_mid as usize, x as usize, y_mid as usize, y as usize));
+        }
+        x = prev_x;
+        y = prev_x - prev_k;
+    }
+    if x > 0 {
+        eq_blocks.push((0, x as usize, 0, y as usize));
+    }
+    eq_blocks.reverse();
+
+    let mut hunks = Vec::new();
+    let mut cur_a = 0;
+    let mut cur_b = 0;
+    for (ea_start, ea_end, eb_start, eb_end) in eq_blocks {
+        if cur_a < ea_start || cur_b < eb_start {
+            hunks.push(Change {
+                start: prefix + cur_a,
+                end: prefix + ea_start,
+                new: &b[cur_b..eb_start],
+            });
+        }
+        cur_a = ea_end;
+        cur_b = eb_end;
+    }
+    if cur_a < n || cur_b < m {
+        hunks.push(Change {
+            start: prefix + cur_a,
+            end: prefix + n,
+            new: &b[cur_b..m],
+        });
+    }
+    hunks
 }
 
 fn merge_text(base: &str, current: &str, edited: &str, eol: &str) -> Option<String> {
@@ -174,40 +330,94 @@ fn merge_text(base: &str, current: &str, edited: &str, eol: &str) -> Option<Stri
     if edited == base {
         return Some(current.to_string());
     }
-    let (base_t, current_t, edited_t) = (tokens(base), tokens(current), tokens(edited));
-    let (theirs, mine) = (change(&base_t, &current_t), change(&base_t, &edited_t));
-    if mine.start == mine.end
-        && ((theirs.start == mine.start && theirs.new.starts_with(mine.new))
-            || (theirs.end == mine.end && theirs.new.ends_with(mine.new)))
-    {
-        return Some(current.to_string());
+    let (base_l, base_eol) = split_merge_lines(base);
+    let (current_l, current_eol) = split_merge_lines(current);
+    let (edited_l, edited_eol) = split_merge_lines(edited);
+    let theirs = diff_hunks(&base_l, &current_l);
+    let mine = diff_hunks(&base_l, &edited_l);
+
+    let mut out: Vec<Line<'_>> = Vec::with_capacity(base_l.len());
+    let mut pos = 0;
+    let mut ti = 0;
+    let mut mi = 0;
+
+    while ti < theirs.len() && mi < mine.len() {
+        let t = theirs[ti];
+        let m = mine[mi];
+        if t.start == m.start
+            && t.end == m.end
+            && (t.new == m.new
+                || ((t.new.is_empty() || m.new.is_empty())
+                    && base_l[t.start..t.end]
+                        .iter()
+                        .all(|l| l.text.trim().is_empty())))
+        {
+            let chosen = if t.new.is_empty() { m.new } else { t.new };
+            out.extend_from_slice(&base_l[pos..t.start]);
+            out.extend_from_slice(chosen);
+            pos = t.end;
+            ti += 1;
+            mi += 1;
+        } else if m.start == m.end
+            && ((t.start == m.start && t.new.starts_with(m.new))
+                || (t.end == m.end && t.new.ends_with(m.new)))
+        {
+            mi += 1;
+        } else if t.start == t.end
+            && ((m.start == t.start && m.new.starts_with(t.new))
+                || (m.end == t.end && m.new.ends_with(t.new)))
+        {
+            ti += 1;
+        } else if t.end <= m.start {
+            out.extend_from_slice(&base_l[pos..t.start]);
+            out.extend_from_slice(t.new);
+            pos = t.end;
+            ti += 1;
+        } else if m.end <= t.start {
+            out.extend_from_slice(&base_l[pos..m.start]);
+            out.extend_from_slice(m.new);
+            pos = m.end;
+            mi += 1;
+        } else {
+            return None;
+        }
     }
-    if theirs.start == theirs.end
-        && ((mine.start == theirs.start && mine.new.starts_with(theirs.new))
-            || (mine.end == theirs.end && mine.new.ends_with(theirs.new)))
-    {
-        return Some(edited.to_string());
+
+    while ti < theirs.len() {
+        let t = theirs[ti];
+        out.extend_from_slice(&base_l[pos..t.start]);
+        out.extend_from_slice(t.new);
+        pos = t.end;
+        ti += 1;
     }
-    let (first, second) = if theirs.end <= mine.start {
-        (theirs, mine)
-    } else if mine.end <= theirs.start {
-        (mine, theirs)
+    while mi < mine.len() {
+        let m = mine[mi];
+        out.extend_from_slice(&base_l[pos..m.start]);
+        out.extend_from_slice(m.new);
+        pos = m.end;
+        mi += 1;
+    }
+    if pos < base_l.len() {
+        out.extend_from_slice(&base_l[pos..]);
+    }
+
+    if out.is_empty() {
+        return Some(String::new());
+    }
+    let trailing_eol = if current_eol == base_eol {
+        edited_eol
     } else {
-        return None;
+        current_eol
     };
-    let mut out: Vec<&str> = [
-        &base_t[..first.start],
-        first.new,
-        &base_t[first.end..second.start],
-    ]
-    .concat();
-    let next = second.new.first().or(base_t.get(second.end));
-    if out.last().is_some_and(|t| *t != "\n") && next.is_some_and(|t| *t != "\n") {
-        out.push(eol);
+    let mut rendered = String::with_capacity(base.len().max(current.len()).max(edited.len()));
+    for (i, line) in out.iter().enumerate() {
+        rendered.push_str(line.text);
+        let is_last = i + 1 == out.len();
+        if !is_last || trailing_eol {
+            rendered.push_str(if line.eol.is_empty() { eol } else { line.eol });
+        }
     }
-    out.extend(second.new);
-    out.extend(&base_t[second.end..]);
-    Some(out.concat())
+    Some(rendered)
 }
 
 #[cfg(test)]
@@ -355,6 +565,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn deleting_a_non_blank_line_against_a_change_conflicts() {
+        let (base, changed, deleted) = (
+            "para one\nold note\npara two\n",
+            "para one\nnew note\npara two\n",
+            "para one\npara two\n",
+        );
+        for (theirs, mine) in [(changed, deleted), (deleted, changed)] {
+            assert_eq!(merge_text(base, theirs, mine, "\n"), None);
+        }
+    }
+
+    #[test]
+    fn two_saves_with_different_line_endings_keep_file_ending_and_mixed_untouched_lines() {
+        for (file_eol, editor_eol) in [("\r\n", "\n"), ("\n", "\r\n")] {
+            let base1 = BASE.replace('\n', file_eol);
+            let current1 = base1.replace("one", "ONE");
+            let save1 = BASE.replace('\n', editor_eol).replace("two", "TWO");
+            let merged1 = merge(&base1, &current1, &save1).unwrap();
+            let expected1 = base1.replace("one", "ONE").replace("two", "TWO");
+            assert_eq!(merged1, expected1);
+
+            let save2 = save1.replace("three", "THREE");
+            let merged2 = merge(&save1, &merged1, &save2).unwrap();
+            let expected2 = expected1.replace("three", "THREE");
+            assert_eq!(merged2, expected2);
+        }
+
+        let mixed = "---\r\nkey: T-1\r\nstate: todo\r\n---\r\n\r\nfirst\nsecond\r\nthird\r\n";
+        let current = mixed.replace("first\n", "FIRST\n");
+        let edited = mixed.replace("third\r\n", "THIRD\r\n");
+        let merged = merge(mixed, &current, &edited).unwrap();
+        assert_eq!(
+            merged,
+            "---\r\nkey: T-1\r\nstate: todo\r\n---\r\n\r\nFIRST\nsecond\r\nTHIRD\r\n"
+        );
+    }
+
     struct Random(u64);
 
     impl Random {
@@ -479,5 +727,262 @@ mod tests {
         let merged = merge(BASE, &theirs, &mine).unwrap();
         assert!(merged.contains("note A"), "merged: {merged:?}");
         assert!(merged.contains("note B"), "merged: {merged:?}");
+    }
+
+    #[test]
+    fn five_line_middle_and_outer_stretches_merge_both_ways() {
+        let base = "L1\nL2\nL3\nL4\nL5\n";
+        let outer = "L1_outer\nL2\nL3\nL4\nL5_outer\n";
+        let middle = "L1\nL2\nL3_middle\nL4\nL5\n";
+        let expected = "L1_outer\nL2\nL3_middle\nL4\nL5_outer\n";
+        assert_eq!(
+            merge_text(base, outer, middle, "\n").as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            merge_text(base, middle, outer, "\n").as_deref(),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn touching_lines_and_adjacent_insertion_are_kept() {
+        let base = "line 1\nline 2\nline 3\n";
+        let theirs = "LINE 1\nline 2\nline 3\n";
+        let mine = "line 1\nLINE 2\nline 3\n";
+        assert_eq!(
+            merge_text(base, theirs, mine, "\n").as_deref(),
+            Some("LINE 1\nLINE 2\nline 3\n")
+        );
+
+        let ins = "line 1\ninserted\nline 2\nline 3\n";
+        assert_eq!(
+            merge_text(base, ins, mine, "\n").as_deref(),
+            Some("line 1\ninserted\nLINE 2\nline 3\n")
+        );
+        assert_eq!(
+            merge_text(base, mine, ins, "\n").as_deref(),
+            Some("line 1\ninserted\nLINE 2\nline 3\n")
+        );
+    }
+
+    #[test]
+    fn several_interleaved_stretches_merge_cleanly() {
+        let base = "a\nb\nc\nd\ne\nf\ng\n";
+        let theirs = "A\nb\nc\nD\ne\nf\nG\n";
+        let mine = "a\nB\nc\nd\nE\nf\ng\n";
+        assert_eq!(
+            merge_text(base, theirs, mine, "\n").as_deref(),
+            Some("A\nB\nc\nD\nE\nf\nG\n")
+        );
+    }
+
+    #[test]
+    fn deleted_stretch_changed_by_other_side_is_a_conflict() {
+        let base = "keep\ndel 1\ndel 2\nend\n";
+        let deleted = "keep\nend\n";
+        let changed = "keep\ndel 1\nDEL 2\nend\n";
+        assert_eq!(merge_text(base, deleted, changed, "\n"), None);
+        assert_eq!(merge_text(base, changed, deleted, "\n"), None);
+    }
+
+    #[test]
+    fn moved_lines_merge_when_disjoint_and_conflict_when_overlapping() {
+        let base = "head\nA\nB\nC\ntail\n";
+        let moved = "head\nB\nC\nA\ntail\n";
+        let disjoint = "HEAD\nA\nB\nC\ntail\n";
+        assert_eq!(
+            merge_text(base, moved, disjoint, "\n").as_deref(),
+            Some("HEAD\nB\nC\nA\ntail\n")
+        );
+        let overlapping = "head\nA_edit\nB\nC\ntail\n";
+        assert_eq!(merge_text(base, moved, overlapping, "\n"), None);
+    }
+
+    #[test]
+    fn repeated_lines_added_or_deleted_are_not_lost_or_doubled() {
+        let base = "- [ ] x\n\n- [ ] x\n\nfooter\n";
+        let added = "- [ ] x\n\n- [ ] x\n- [ ] x\n\nfooter\n";
+        let footer_edit = "- [ ] x\n\n- [ ] x\n\nFOOTER\n";
+        let merged_add = merge_text(base, added, footer_edit, "\n").unwrap();
+        assert_eq!(merged_add.matches("- [ ] x").count(), 3);
+        assert!(merged_add.contains("FOOTER"));
+
+        let deleted = "- [ ] x\n\nfooter\n";
+        let merged_del = merge_text(base, deleted, footer_edit, "\n").unwrap();
+        assert_eq!(merged_del.matches("- [ ] x").count(), 1);
+        assert!(merged_del.contains("FOOTER"));
+    }
+
+    #[test]
+    fn diff_distance_cap_falls_back_to_single_stretch_without_losing_disjoint_edit() {
+        let mut lines: Vec<String> = (0..2600).map(|i| format!("line {i}")).collect();
+        let base = format!("{}\n", lines.join("\n"));
+
+        let mut theirs_lines = lines.clone();
+        for item in theirs_lines.iter_mut().take(2500) {
+            *item = format!("{item}_t");
+        }
+        let theirs = format!("{}\n", theirs_lines.join("\n"));
+
+        lines[2599] = "line 2599_m".to_string();
+        let mine = format!("{}\n", lines.join("\n"));
+
+        let merged = merge_text(&base, &theirs, &mine, "\n").unwrap();
+        assert!(merged.contains("line 0_t"));
+        assert!(merged.contains("line 2499_t"));
+        assert!(merged.contains("line 2599_m"));
+    }
+
+    #[test]
+    fn blank_lines_and_repeated_lines_keep_exact_count() {
+        let base = "\n\n\n\ntext\ntext\n- [ ] x\ntext\n- [ ] x\n\n\n\ntext\ntext\ntext\ntext\n";
+        let theirs = "\ni1_1\np1_2\n\n\ntext\ntext\n- [ ] x\ntext\n- [ ] x\n\n\n\ntext\ni1_12\np1_13\ntext\ntext\ntext\n";
+        let mine = "\n\n\n\np2_4\ntext\ntext\ni2_5\n- [ ] x\nw2_7\n- [ ] x\ni2_8\n\n\n\ntext\ntext\ntext\np2_15\ntext\n";
+        let exp = "\ni1_1\np1_2\n\n\np2_4\ntext\ntext\ni2_5\n- [ ] x\nw2_7\n- [ ] x\ni2_8\n\n\n\ntext\ni1_12\np1_13\ntext\ntext\np2_15\ntext\n";
+        assert_eq!(merge_text(base, theirs, mine, "\n").as_deref(), Some(exp));
+    }
+
+    #[test]
+    fn property_separate_marked_lines_and_unchanged_side() {
+        let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            rng_state
+        };
+
+        let pool = ["- [ ] x", "", "text", "- note"];
+        for case in 0..300 {
+            let n = 6 + (next_u64() as usize % 14);
+            let repeated = case % 2 == 1;
+            let base_lines: Vec<String> = (0..n)
+                .map(|i| {
+                    if repeated {
+                        pool[next_u64() as usize % pool.len()].to_string()
+                    } else {
+                        format!("base_{case}_{i}")
+                    }
+                })
+                .collect();
+
+            let mut theirs_lines = Vec::new();
+            let mut mine_lines = Vec::new();
+            let mut expected_marks = Vec::new();
+            let mut i = 0;
+            while i < n {
+                let l = &base_lines[i];
+                match next_u64() % 7 {
+                    0 => {
+                        let m = format!("T_REP_{i}");
+                        theirs_lines.push(m.clone());
+                        mine_lines.push(l.clone());
+                        expected_marks.push(m);
+                        i += 1;
+                        if i < n {
+                            theirs_lines.push(base_lines[i].clone());
+                            mine_lines.push(base_lines[i].clone());
+                            i += 1;
+                        }
+                    }
+                    1 => {
+                        let m = format!("M_INS_{i}");
+                        theirs_lines.push(l.clone());
+                        mine_lines.push(l.clone());
+                        mine_lines.push(m.clone());
+                        expected_marks.push(m);
+                        i += 1;
+                        if i < n {
+                            theirs_lines.push(base_lines[i].clone());
+                            mine_lines.push(base_lines[i].clone());
+                            i += 1;
+                        }
+                    }
+                    2 => {
+                        mine_lines.push(l.clone());
+                        i += 1;
+                        if i < n {
+                            theirs_lines.push(base_lines[i].clone());
+                            mine_lines.push(base_lines[i].clone());
+                            i += 1;
+                        }
+                    }
+                    3 => {
+                        theirs_lines.push(l.clone());
+                        i += 1;
+                        if i < n {
+                            theirs_lines.push(base_lines[i].clone());
+                            mine_lines.push(base_lines[i].clone());
+                            i += 1;
+                        }
+                    }
+                    _ => {
+                        theirs_lines.push(l.clone());
+                        mine_lines.push(l.clone());
+                        i += 1;
+                    }
+                }
+            }
+            let eol = if case % 3 == 0 { "\r\n" } else { "\n" };
+            let theirs = format!("{}{eol}", theirs_lines.join(eol));
+            let mine = format!("{}{eol}", mine_lines.join(eol));
+            let base_eol = format!("{}{eol}", base_lines.join(eol));
+
+            assert_eq!(
+                merge_text(&base_eol, &theirs, &base_eol, eol).as_deref(),
+                Some(theirs.as_str())
+            );
+            assert_eq!(
+                merge_text(&base_eol, &base_eol, &mine, eol).as_deref(),
+                Some(mine.as_str())
+            );
+
+            if !repeated {
+                let merged = merge_text(&base_eol, &theirs, &mine, eol).unwrap();
+                let mut last_pos = 0;
+                for mark in &expected_marks {
+                    assert_eq!(
+                        merged
+                            .lines()
+                            .filter(|l| l.trim_end_matches('\r') == mark)
+                            .count(),
+                        1,
+                        "mark {mark} in {merged}"
+                    );
+                    let pos = merged.find(mark).unwrap();
+                    assert!(pos >= last_pos, "out of order for {mark}");
+                    last_pos = pos + mark.len();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_megabyte_text_merges_quickly() {
+        let mut lines: Vec<String> = (0..35_000)
+            .map(|i| format!("line {i:05} padding text for size"))
+            .collect();
+        let base = format!("{}\n", lines.join("\n"));
+        assert!(base.len() >= 1_000_000);
+
+        let mut theirs_lines = lines.clone();
+        theirs_lines[100] = "theirs_100".into();
+        theirs_lines[25_000] = "theirs_25000".into();
+        let theirs = format!("{}\n", theirs_lines.join("\n"));
+
+        lines[15_000] = "mine_15000".into();
+        let mine = format!("{}\n", lines.join("\n"));
+
+        let start = std::time::Instant::now();
+        let merged = merge_text(&base, &theirs, &mine, "\n").unwrap();
+        let elapsed = start.elapsed();
+        assert!(merged.contains("theirs_100"));
+        assert!(merged.contains("mine_15000"));
+        assert!(merged.contains("theirs_25000"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "took {elapsed:?}"
+        );
     }
 }

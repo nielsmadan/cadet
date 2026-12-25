@@ -50,6 +50,7 @@ pub struct ExternalMergeOutcome {
     pub can_undo: bool,
     pub pre_revision: Option<Revision>,
     pub new_base: String,
+    pub base_update_failed: bool,
     pub warnings: Vec<String>,
 }
 
@@ -1306,11 +1307,13 @@ impl CadetService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn merge_external_edit(
         &self,
         project_id: &str,
         uid: &str,
-        original: TaskText,
+        mut original: TaskText,
+        use_memory_base: bool,
         draft: &Draft,
         edited: String,
         today: jiff::civil::Date,
@@ -1347,6 +1350,9 @@ impl CadetService {
             .ok_or_else(|| kept("Task no longer exists.".into()))?;
         let pre_revision = revision(&current);
         let key = current.key.clone();
+        if !use_memory_base && let Ok(disk_base) = draft.read_original() {
+            original.text = disk_base;
+        }
         match opened.app.save_edit(&key, original, edited.clone()) {
             Ok(()) => {}
             Err(AppError::EditConflict { key, both }) => {
@@ -1365,12 +1371,15 @@ impl CadetService {
         }
         // Task is saved first; .original follows so a crash between the two never loses the edit.
         let mut warnings = Vec::new();
-        if let Err(err) = draft.update_original(&edited) {
+        let base_update_failed = if let Err(err) = draft.update_original(&edited) {
             warnings.push(format!(
                 "Saved {key}, but could not update base copy {}: {err}",
                 draft.path().display()
             ));
-        }
+            true
+        } else {
+            false
+        };
         let can_undo = opened.app.can_undo();
         let (snapshot, detail) = match opened.reconcile().and_then(|report| {
             let cfg = opened.config()?;
@@ -1392,6 +1401,7 @@ impl CadetService {
             can_undo,
             pre_revision: Some(pre_revision),
             new_base: edited,
+            base_update_failed,
             warnings,
         })
     }
@@ -1973,6 +1983,7 @@ pub enum WorkerCommand {
         project_id: String,
         uid: String,
         original: TaskText,
+        use_memory_base: bool,
         draft: Draft,
         edited: String,
         generation: u64,
@@ -2275,12 +2286,21 @@ pub(crate) fn execute_command(
             project_id,
             uid,
             original,
+            use_memory_base,
             draft,
             edited,
             generation,
             today,
         } => WorkerEvent::ExternalEditMerged {
-            result: service.merge_external_edit(&project_id, &uid, original, &draft, edited, today),
+            result: service.merge_external_edit(
+                &project_id,
+                &uid,
+                original,
+                use_memory_base,
+                &draft,
+                edited,
+                today,
+            ),
             draft_path,
             project_id,
             uid,
@@ -3054,6 +3074,7 @@ mod tests {
                 "md",
                 &created.created.uid,
                 original.clone(),
+                false,
                 &draft,
                 edited.clone(),
                 today(),
@@ -3076,6 +3097,7 @@ mod tests {
                 "md",
                 &created.created.uid,
                 original,
+                false,
                 &draft,
                 edited,
                 today(),
@@ -3127,6 +3149,7 @@ mod tests {
                 "md",
                 &created.created.uid,
                 original,
+                false,
                 &draft,
                 edited,
                 today(),
@@ -3142,6 +3165,62 @@ mod tests {
                 .body
                 .contains("updated after move")
         );
+    }
+
+    #[test]
+    fn external_edit_reads_original_from_disk_even_if_memory_base_was_dropped() {
+        let (_dir, home, _md_dir, _) = seed_workspace(std_workflow(), "", None);
+        let svc = CadetService::new(home);
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Disk base test".into(),
+                    body: "line 1\nline 2\nline 3".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        let PreparedExternalEdit::Ready {
+            original, draft, ..
+        } = svc
+            .prepare_external_edit("md", &created.created.uid, &[], &[])
+            .unwrap()
+        else {
+            panic!("expected Ready");
+        };
+
+        let edited1 = original.text.replace("line 1", "line 1\ninserted_1");
+        std::fs::write(draft.path(), &edited1).unwrap();
+        let _ = svc
+            .merge_external_edit(
+                "md",
+                &created.created.uid,
+                original.clone(),
+                false,
+                &draft,
+                edited1.clone(),
+                today(),
+            )
+            .unwrap();
+
+        let edited2 = edited1.replace("line 3", "line 3_updated");
+        std::fs::write(draft.path(), &edited2).unwrap();
+        let outcome2 = svc
+            .merge_external_edit(
+                "md",
+                &created.created.uid,
+                original,
+                false,
+                &draft,
+                edited2,
+                today(),
+            )
+            .unwrap();
+        let body = outcome2.detail.unwrap().task.body;
+        assert_eq!(body.matches("inserted_1").count(), 1, "body: {body:?}");
+        assert_eq!(body.matches("line 3_updated").count(), 1, "body: {body:?}");
     }
 
     #[test]
@@ -3180,6 +3259,7 @@ mod tests {
                 "md",
                 &created.created.uid,
                 original,
+                false,
                 &draft,
                 edited.clone(),
                 today(),
@@ -3228,6 +3308,7 @@ mod tests {
             "md",
             &created.created.uid,
             original,
+            false,
             &draft,
             edited.clone(),
             today(),
