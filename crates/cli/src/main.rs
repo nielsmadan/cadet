@@ -2,6 +2,7 @@ mod add;
 mod dirmatch;
 mod draft;
 mod json;
+mod lookup;
 mod project;
 mod prompt;
 mod source;
@@ -20,6 +21,7 @@ use cadet_sources::{KnownSource, SourceError};
 use cadet_store_sqlite::TaskSummary;
 use clap::{Parser, Subcommand};
 use draft::Draft;
+use lookup::{Titles, check_not_blank, parse_key, parse_key_cached, resolve_keys};
 use std::collections::BTreeMap;
 
 #[derive(Parser)]
@@ -127,7 +129,7 @@ enum Cmd {
     },
     /// Set fields on a task
     Set {
-        /// Task key, e.g. T-1
+        /// Task key, its number, or the start of the title
         key: String,
         /// name=value, repeatable. An empty value clears the field.
         assignments: Vec<String>,
@@ -178,6 +180,7 @@ enum Cmd {
     },
     /// Show one task
     Show {
+        /// Task key, its number, or the start of the title
         key: String,
         /// Emit stable machine-readable JSON
         #[arg(long)]
@@ -187,9 +190,13 @@ enum Cmd {
     ///
     /// Changes others make to the task meanwhile are kept. If they touch the same field or lines
     /// as your edit, nothing is saved and the error names the file that holds your text.
-    Edit { key: String },
+    Edit {
+        /// Task key, its number, or the start of the title
+        key: String,
+    },
     /// Mark one or more tasks done
     Done {
+        /// Task keys, their numbers, or the starts of titles
         #[arg(required = true)]
         keys: Vec<String>,
         /// Emit the completed and newly unblocked tasks as JSON
@@ -198,6 +205,7 @@ enum Cmd {
     },
     /// Move a task to a state
     Mv {
+        /// Task key, its number, or the start of the title
         key: String,
         state: String,
         /// Emit the moved and newly unblocked tasks as JSON
@@ -206,6 +214,7 @@ enum Cmd {
     },
     /// Remove one or more tasks
     Rm {
+        /// Task keys or their numbers. Titles are refused
         #[arg(required = true)]
         keys: Vec<String>,
     },
@@ -509,65 +518,6 @@ fn spawn_editor(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>
         eprintln!("⚠ {editor} exited with {status}");
     }
     Ok(())
-}
-
-fn resolve_keys(app: &App, raw: &[String]) -> Result<Vec<TaskKey>, Box<dyn std::error::Error>> {
-    raw.iter().map(|k| parse_key(app, k)).collect()
-}
-
-fn parse_key(app: &App, raw: &str) -> Result<TaskKey, Box<dyn std::error::Error>> {
-    if let Some(k) = TaskKey::parse(raw) {
-        return Ok(k);
-    }
-    resolve_key_from_tasks(raw, &app.list(true)?)
-}
-
-fn parse_key_cached(app: &App, raw: &str) -> Result<TaskKey, Box<dyn std::error::Error>> {
-    if let Some(k) = TaskKey::parse(raw) {
-        return Ok(k);
-    }
-    resolve_key_from_tasks(
-        raw,
-        &app.list_cached_filtered(true, &TaskFilter::default())?,
-    )
-}
-
-fn resolve_key_from_tasks(
-    raw: &str,
-    tasks: &[TaskSummary],
-) -> Result<TaskKey, Box<dyn std::error::Error>> {
-    let lower = raw.to_lowercase();
-    let title_matches: Vec<_> = tasks
-        .iter()
-        .filter(|t| t.title.to_lowercase().starts_with(&lower))
-        .collect();
-    let numeric_match = raw
-        .parse::<u32>()
-        .ok()
-        .and_then(|n| tasks.iter().find(|t| t.key.number == n));
-
-    // A bare number is ambiguous when it also matches a title prefix — e.g.
-    // `show 1` could mean key number 1 or a task literally titled `1`.
-    // Silently preferring the numeric match would make the title-matching
-    // task permanently unreachable by this path.
-    if let Some(t) = numeric_match {
-        if title_matches.is_empty() {
-            return Ok(t.key.clone());
-        }
-        return Err(format!(
-            "`{raw}` is ambiguous — it matches key {} and {} task title(s) starting with `{raw}`; use the full key (e.g. `{}`) to disambiguate",
-            t.key,
-            title_matches.len(),
-            t.key
-        )
-        .into());
-    }
-
-    match title_matches.len() {
-        1 => Ok(title_matches[0].key.clone()),
-        0 => Err(format!("no task matching `{raw}`").into()),
-        n => Err(format!("`{raw}` matches {n} tasks — be more specific").into()),
-    }
 }
 
 /// The library deliberately never prints — a caller (here, the CLI) drains
@@ -1807,6 +1757,7 @@ fn run_in_project(
                 | DependsCmd::Remove { key, prerequisite } => (key, prerequisite),
             };
             let key = parse_key(&app, &key)?;
+            check_not_blank(&prerequisite)?;
             let target = if !add
                 && (TaskUid::parse(&prerequisite).is_some()
                     || app.get_by_key(&key)?.depends_on.contains(&prerequisite))
@@ -1890,7 +1841,8 @@ fn run_in_project(
         }
         Cmd::Show { .. } => unreachable!("handled above"),
         Cmd::Done { keys, json } => {
-            let report = app.complete_tasks(&resolve_keys(&app, &keys)?, reconciled)?;
+            let report =
+                app.complete_tasks(&resolve_keys(&app, &keys, Titles::Match)?, reconciled)?;
             print_state_change(&app, report, json, true)?;
         }
         Cmd::Mv { key, state, json } => {
@@ -1899,7 +1851,7 @@ fn run_in_project(
             print_state_change(&app, report, json, false)?;
         }
         Cmd::Rm { keys } => {
-            let report = app.delete_many(&resolve_keys(&app, &keys)?)?;
+            let report = app.delete_many(&resolve_keys(&app, &keys, Titles::Refuse)?)?;
             for k in report.keys {
                 println!("{k} removed");
             }

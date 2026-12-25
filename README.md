@@ -37,10 +37,11 @@ cadet undo        # shows the last change and asks before taking it back
 ```
 
 `[bug]` in a title becomes a tag, and the text after ` | ` becomes the task body. Tasks get keys
-such as `DEMO-1`; a command also accepts the bare number or the start of a title. The first
-project added becomes the default; `cadet project use <id>` changes it, `--project <id>` picks
-one for a single command, and `cadet project dirs <id> --add <dir>` selects a project whenever
-Cadet runs inside that directory.
+such as `DEMO-1`; a command also accepts the bare number and, except for `rm`, the start of a
+title (see [Naming a task](docs/configuration.md#naming-a-task)). The first project added becomes
+the default; `cadet project use <id>` changes it, `--project <id>` picks one for a single
+command, and `cadet project dirs <id> --add <dir>` selects a project whenever Cadet runs inside
+that directory.
 
 Run `cadet --help` or `cadet <command> --help` for every command and flag.
 

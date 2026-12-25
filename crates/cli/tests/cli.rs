@@ -822,7 +822,7 @@ fn cadet_adopt_adopts_immediately() {
 }
 
 #[test]
-fn a_numeric_key_ambiguous_with_a_title_is_rejected_rather_than_guessed() {
+fn a_number_shows_that_key_beside_a_title_of_the_same_text() {
     let e = env();
     cadet(&e.home)
         .args(["add", "first task"])
@@ -832,8 +832,8 @@ fn a_numeric_key_ambiguous_with_a_title_is_rejected_rather_than_guessed() {
     cadet(&e.home)
         .args(["show", "1"])
         .assert()
-        .failure()
-        .stderr(predicates::str::contains("ambiguous"));
+        .success()
+        .stdout(predicates::str::starts_with("PERS-1  first task\n"));
 }
 
 #[test]

@@ -11,6 +11,7 @@ declares.
 - [Remote credentials: `credentials.toml`](#remote-credentials-credentialstoml)
 - [Desktop preferences and shortcuts](#desktop-preferences-and-shortcuts)
 - [Project selection](#project-selection)
+- [Naming a task](#naming-a-task)
 - [Project config: `project.toml`](#project-config-projecttoml)
 - [Due dates and defaults](#due-dates-and-defaults)
 - [Changing a workflow](#changing-a-workflow)
@@ -256,6 +257,21 @@ possible (so `/tmp/x` matches `/private/tmp/x` on macOS). When several projects 
 pattern with more literal leading components wins; a tie between two projects is an error.
 
 `cadet ls --all-projects` ignores selection and lists every registered project.
+
+## Naming a task
+
+A command that takes a task acts on the one you named, or fails and changes nothing:
+
+| You type | Meaning |
+|---|---|
+| `DEMO-12` | The task with exactly this key. `demo-12` is refused, and the error names `DEMO-12`. |
+| `12` | The key number 12 under the project's own prefix, never a title. |
+| `DEMO-`, `DEMO-12:`, `OTHER-3 x` | Refused: text that starts like a key is never matched against titles. |
+| `Fix the lo` | The one task whose title starts with this text, in any case. More than one is an error. `cadet rm` refuses titles. |
+| an empty or blank argument | Always an error, so an unset variable in a script picks nothing. |
+
+A key's prefix counts here if a task or the project uses it, in any case, or if it is written in
+capitals before a number.
 
 ## Project config: `project.toml`
 
