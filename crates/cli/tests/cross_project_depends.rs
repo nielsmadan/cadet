@@ -587,3 +587,84 @@ fn own_prefix_case_mismatch_keeps_did_you_mean_hint() {
         "did you mean ALF-1?",
     );
 }
+
+#[test]
+fn delete_checks_cached_links_of_broken_foreign_file() {
+    let h = Home::new();
+    h.add_markdown("alf", "ALF");
+    let gam_dir = h.add_markdown("gam", "GAM");
+
+    h.ok(Some("alf"), &["add", "Alpha target"]);
+    h.ok(Some("gam"), &["add", "Gamma broken"]);
+    h.ok(Some("gam"), &["add", "Gamma local"]);
+    h.ok(Some("gam"), &["depends", "add", "GAM-1", "ALF-1"]);
+    h.ok(Some("gam"), &["depends", "add", "GAM-1", "GAM-2"]);
+    h.ok(Some("gam"), &["ls"]);
+
+    let gam1_file = std::fs::read_dir(&gam_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.extension().is_some_and(|e| e == "md")
+                && std::fs::read_to_string(p).unwrap().contains("key: GAM-1")
+        })
+        .unwrap();
+    let src = std::fs::read_to_string(&gam1_file).unwrap();
+    std::fs::write(&gam1_file, format!("<<<<<<< HEAD\n{src}")).unwrap();
+
+    h.fail(Some("gam"), &["rm", "GAM-2"], "depends on it");
+    h.fail(Some("alf"), &["rm", "ALF-1"], "depends on it");
+}
+
+#[test]
+fn duplicate_uid_reached_through_foreign_task_blocks_consistently() {
+    let h = Home::new();
+    let alf_dir = h.add_markdown("alf", "ALF");
+    h.add_markdown("bet", "BET");
+    let gam_dir = h.add_markdown("gam", "GAM");
+    add_owner_and_shipped(&alf_dir.join("project.toml"), false);
+
+    for i in 1..=5 {
+        h.ok(Some("alf"), &["add", &format!("Alpha {i}")]);
+    }
+    for i in 1..=5 {
+        h.ok(Some("bet"), &["add", &format!("Beta {i}")]);
+    }
+    h.ok(Some("gam"), &["add", "Gamma dup"]);
+
+    h.ok(Some("alf"), &["depends", "add", "ALF-4", "ALF-3"]);
+    h.ok(Some("bet"), &["depends", "add", "BET-5", "ALF-3"]);
+    h.ok(Some("alf"), &["depends", "add", "ALF-5", "BET-5"]);
+
+    let alf3_uid = h.show("alf", "ALF-3")["uid"].as_str().unwrap().to_string();
+    let gam1_file = std::fs::read_dir(&gam_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "md"))
+        .unwrap();
+    let gam_src = std::fs::read_to_string(&gam1_file).unwrap();
+    let gam_uid = h.show("gam", "GAM-1")["uid"].as_str().unwrap().to_string();
+    std::fs::write(&gam1_file, gam_src.replace(&gam_uid, &alf3_uid)).unwrap();
+    h.ok(Some("gam"), &["ls"]);
+
+    h.ok(Some("alf"), &["done", "ALF-3"]);
+    h.ok(Some("bet"), &["done", "BET-5"]);
+
+    let shown4 = h.show("alf", "ALF-4");
+    assert_eq!(shown4["waits"][0]["reason"], "ambiguous_uid");
+    let shown5 = h.show("alf", "ALF-5");
+    assert_eq!(shown5["waits"][0]["reason"], "invalid_dependency");
+    let elig = h.eligible_keys("alf");
+    assert!(!elig.contains(&"ALF-4".to_string()), "{elig:?}");
+    assert!(!elig.contains(&"ALF-5".to_string()), "{elig:?}");
+    let uid5 = shown5["uid"].as_str().unwrap().to_string();
+    h.fail(
+        Some("alf"),
+        &[
+            "claim", "ALF-5", "--uid", &uid5, "--owner", "bob", "--from", "todo", "--to", "doing",
+        ],
+        "invalid_dependency",
+    );
+}

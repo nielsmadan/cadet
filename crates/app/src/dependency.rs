@@ -238,73 +238,65 @@ impl App {
         let Some(reader) = &self.foreign_reader else {
             return;
         };
-        let local_map: BTreeMap<&str, &Task> =
-            snapshot.tasks.iter().map(|t| (t.uid.as_str(), t)).collect();
-        let mut queue: VecDeque<String> = VecDeque::new();
-        let mut queued: BTreeSet<String> = BTreeSet::new();
-        let mut visited_local: BTreeSet<String> = BTreeSet::new();
-        let mut local_stack: Vec<String> = Vec::new();
-        let mut local_to_check: Vec<String> = Vec::new();
-        let mut local_checked: BTreeSet<String> = BTreeSet::new();
-
-        let enqueue_uid = |s: String,
-                           local_stack: &mut Vec<String>,
-                           visited_local: &mut BTreeSet<String>,
-                           local_to_check: &mut Vec<String>,
-                           local_checked: &mut BTreeSet<String>,
-                           queue: &mut VecDeque<String>,
-                           queued: &mut BTreeSet<String>| {
-            if local_map.contains_key(s.as_str()) {
-                if local_checked.insert(s.clone()) {
-                    local_to_check.push(s.clone());
-                }
-                if visited_local.insert(s.clone()) {
-                    local_stack.push(s);
-                }
-            } else if queued.insert(s.clone()) {
-                queue.push_back(s);
-            }
-        };
-
-        for raw in root_links {
-            if let Some(uid) = TaskUid::parse(raw) {
-                enqueue_uid(
-                    uid.as_str().to_string(),
-                    &mut local_stack,
-                    &mut visited_local,
-                    &mut local_to_check,
-                    &mut local_checked,
-                    &mut queue,
-                    &mut queued,
-                );
-            }
+        struct ForeignWalk<'a> {
+            local_map: BTreeMap<&'a str, &'a Task>,
+            visited_local: BTreeSet<String>,
+            queue: VecDeque<String>,
+            queued: BTreeSet<String>,
+            pending_local_dups: Vec<String>,
         }
-        while let Some(local_uid) = local_stack.pop() {
-            if let Some(task) = local_map.get(local_uid.as_str()) {
-                for dep in &task.depends_on {
-                    if let Some(dep_uid) = TaskUid::parse(dep) {
-                        enqueue_uid(
-                            dep_uid.as_str().to_string(),
-                            &mut local_stack,
-                            &mut visited_local,
-                            &mut local_to_check,
-                            &mut local_checked,
-                            &mut queue,
-                            &mut queued,
-                        );
+
+        impl<'a> ForeignWalk<'a> {
+            fn new(tasks: &'a [Task]) -> Self {
+                Self {
+                    local_map: tasks.iter().map(|t| (t.uid.as_str(), t)).collect(),
+                    visited_local: BTreeSet::new(),
+                    queue: VecDeque::new(),
+                    queued: BTreeSet::new(),
+                    pending_local_dups: Vec::new(),
+                }
+            }
+
+            fn expand(&mut self, links: &[String]) {
+                let mut stack = Vec::new();
+                self.push_links(links, &mut stack);
+                while let Some(local_uid) = stack.pop() {
+                    if let Some(task) = self.local_map.get(local_uid.as_str()) {
+                        self.push_links(&task.depends_on, &mut stack);
+                    }
+                }
+            }
+
+            fn push_links(&mut self, links: &[String], stack: &mut Vec<String>) {
+                for raw in links {
+                    let Some(uid) = TaskUid::parse(raw) else {
+                        continue;
+                    };
+                    let s = uid.as_str().to_string();
+                    if self.local_map.contains_key(s.as_str()) {
+                        if self.visited_local.insert(s.clone()) {
+                            self.pending_local_dups.push(s.clone());
+                            stack.push(s);
+                        }
+                    } else if self.queued.insert(s.clone()) {
+                        self.queue.push_back(s);
                     }
                 }
             }
         }
-        let mut local_dups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for uid in &local_to_check {
-            if let Ok(hints) = self.index.projects_holding_uid(uid, &self.project)
+
+        let mut walk = ForeignWalk::new(&snapshot.tasks);
+        walk.expand(root_links);
+
+        let mut initial_dups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for uid in walk.pending_local_dups.drain(..) {
+            if let Ok(hints) = self.index.projects_holding_uid(&uid, &self.project)
                 && !hints.is_empty()
             {
-                local_dups.insert(uid.clone(), hints);
+                initial_dups.insert(uid, hints);
             }
         }
-        if queue.is_empty() && local_dups.is_empty() {
+        if walk.queue.is_empty() && initial_dups.is_empty() {
             return;
         }
         let others = match reader.other_projects() {
@@ -345,25 +337,29 @@ impl App {
             }
         };
 
-        for (uid, hints) in local_dups {
-            for hint_id in hints {
-                if !served_map.contains_key(hint_id.as_str()) {
-                    continue;
+        let record_local_dups =
+            |dups: BTreeMap<String, Vec<String>>,
+             loaded: &mut BTreeMap<String, Result<ForeignProjectSnapshot, String>>,
+             foreign_tasks: &mut Vec<(String, Task, Vec<String>)>| {
+                for (uid, hints) in dups {
+                    for hint_id in hints {
+                        if !served_map.contains_key(hint_id.as_str()) {
+                            continue;
+                        }
+                        load_one(loaded, &hint_id);
+                        if let Some(Ok(snap)) = loaded.get(&hint_id)
+                            && let Some(task) = snap.tasks.iter().find(|t| t.uid.as_str() == uid)
+                        {
+                            foreign_tasks.push((hint_id, task.clone(), snap.terminal.clone()));
+                            break;
+                        }
+                    }
                 }
-                load_one(&mut loaded, &hint_id);
-                if let Some(Ok(snap)) = loaded.get(&hint_id)
-                    && let Some(task) = snap.tasks.iter().find(|t| t.uid.as_str() == uid)
-                {
-                    snapshot
-                        .foreign
-                        .tasks
-                        .push((hint_id, task.clone(), snap.terminal.clone()));
-                    break;
-                }
-            }
-        }
+            };
 
-        while let Some(uid) = queue.pop_front() {
+        record_local_dups(initial_dups, &mut loaded, &mut snapshot.foreign.tasks);
+
+        while let Some(uid) = walk.queue.pop_front() {
             let mut found_in: Vec<String> = Vec::new();
             let mut hinted_errors: Vec<(Option<String>, &'static str, Option<String>)> = Vec::new();
 
@@ -486,36 +482,17 @@ impl App {
                                 task.clone(),
                                 snap.terminal.clone(),
                             ));
-                            for dep in &task.depends_on {
-                                if let Some(dep_uid) = TaskUid::parse(dep) {
-                                    enqueue_uid(
-                                        dep_uid.as_str().to_string(),
-                                        &mut local_stack,
-                                        &mut visited_local,
-                                        &mut local_to_check,
-                                        &mut local_checked,
-                                        &mut queue,
-                                        &mut queued,
-                                    );
+                            walk.expand(&task.depends_on);
+                            let mut more_dups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                            for local_uid in walk.pending_local_dups.drain(..) {
+                                if let Ok(hints) =
+                                    self.index.projects_holding_uid(&local_uid, &self.project)
+                                    && !hints.is_empty()
+                                {
+                                    more_dups.insert(local_uid, hints);
                                 }
                             }
-                            while let Some(local_uid) = local_stack.pop() {
-                                if let Some(local_task) = local_map.get(local_uid.as_str()) {
-                                    for dep in &local_task.depends_on {
-                                        if let Some(dep_uid) = TaskUid::parse(dep) {
-                                            enqueue_uid(
-                                                dep_uid.as_str().to_string(),
-                                                &mut local_stack,
-                                                &mut visited_local,
-                                                &mut local_to_check,
-                                                &mut local_checked,
-                                                &mut queue,
-                                                &mut queued,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
+                            record_local_dups(more_dups, &mut loaded, &mut snapshot.foreign.tasks);
                         }
                     }
                 }
@@ -1206,10 +1183,19 @@ impl App {
                         "cannot check references from another project".into(),
                     ));
                 }
+                let foreign_live_uids: BTreeSet<&str> =
+                    snap.tasks.iter().map(|task| task.uid.as_str()).collect();
+                let cached_foreign = self.index.list_tasks(&info.id, true, &[])?;
                 let foreign_refs = snap
                     .tasks
                     .iter()
                     .map(|task| (task.key.to_string(), &task.depends_on))
+                    .chain(
+                        cached_foreign
+                            .iter()
+                            .filter(|task| !foreign_live_uids.contains(task.uid.as_str()))
+                            .map(|task| (task.key.to_string(), &task.depends_on)),
+                    )
                     .chain(
                         snap.unidentified
                             .iter()
