@@ -491,8 +491,29 @@ fn a_create_without_an_answer_is_sent_once(cx: &mut TestAppContext) {
     desk.act(|w, _, cx| {
         w.request_create_task(WORK.into(), draft("answer lost"), cx);
     });
-    desk.wait_for("the failure", Duration::from_secs(45), |w| {
-        w.model().transient_toast.is_some()
+    desk.wait_for("confirmation via read-back", Duration::from_secs(45), |w| {
+        w.model()
+            .transient_toast
+            .as_ref()
+            .is_some_and(|toast| toast.contains("Created "))
+    });
+    assert!(desk.toast().contains("Created "), "{}", desk.toast());
+    assert_eq!(machines.creates.load(Ordering::SeqCst), before + 1);
+    let landed = machines.work_files();
+    assert_eq!(
+        landed.iter().filter(|f| f.contains("answer lost")).count(),
+        1
+    );
+
+    machines.set_mode(Mode::CreateAndReadbackUnanswered);
+    desk.act(|w, _, cx| {
+        w.request_create_task(WORK.into(), draft("readback lost"), cx);
+    });
+    desk.wait_for("the unconfirmed failure", Duration::from_secs(20), |w| {
+        w.model()
+            .transient_toast
+            .as_ref()
+            .is_some_and(|toast| toast.contains("may or may not have been saved"))
     });
     assert!(
         desk.toast().contains("may or may not have been saved"),
@@ -502,11 +523,14 @@ fn a_create_without_an_answer_is_sent_once(cx: &mut TestAppContext) {
 
     machines.set_mode(Mode::Serve);
     desk.act(|w, _, cx| w.request_refresh_workspace(cx));
-    desk.wait_task(WORK, "answer lost");
-    assert_eq!(machines.creates.load(Ordering::SeqCst), before + 1);
+    desk.wait_task(WORK, "readback lost");
+    assert_eq!(machines.creates.load(Ordering::SeqCst), before + 2);
     let landed = machines.work_files();
     assert_eq!(
-        landed.iter().filter(|f| f.contains("answer lost")).count(),
+        landed
+            .iter()
+            .filter(|f| f.contains("readback lost"))
+            .count(),
         1
     );
 }

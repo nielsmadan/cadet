@@ -30,6 +30,8 @@ pub enum Mode {
     WorkBusy,
     // Stores a new task and never says so.
     CreateUnanswered,
+    // Stores a new task, fails the PUT answer, and withholds the read-back GET.
+    CreateAndReadbackUnanswered,
 }
 
 struct Server {
@@ -257,6 +259,15 @@ async fn answer(mode: Mode, creates: &AtomicUsize, request: Request, next: Next)
         }
         Mode::CreateUnanswered if is_put => {
             next.run(request).await;
+            std::future::pending().await
+        }
+        Mode::CreateAndReadbackUnanswered if is_put => {
+            next.run(request).await;
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Mode::CreateAndReadbackUnanswered
+            if request.method() == axum::http::Method::GET && path.contains("/tasks/") =>
+        {
             std::future::pending().await
         }
         _ => next.run(request).await,

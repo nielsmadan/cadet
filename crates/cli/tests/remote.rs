@@ -1724,3 +1724,483 @@ fn never_read_remote_project_waits_past_2s_for_busy_lock() {
         .stdout(predicate::str::contains("no tasks"));
     holder.join().unwrap();
 }
+
+#[derive(Clone)]
+enum WriteFault {
+    DropAfterForward,
+    DropWithoutForward,
+    Busy503WithoutForward,
+    DropPreWriteScan,
+    BobClaimsThenForwardAndDrop {
+        admin_home: std::path::PathBuf,
+        uid: String,
+    },
+}
+
+struct FaultProxy {
+    url: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FaultProxy {
+    fn start(
+        upstream_url: &str,
+        fault: WriteFault,
+        remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        use std::io::{Read, Write};
+        let upstream = upstream_url.strip_prefix("http://").unwrap().to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_loop = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_loop.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut client, _)) => {
+                        let upstream = upstream.clone();
+                        let remaining = remaining.clone();
+                        let fault = fault.clone();
+                        workers.push(std::thread::spawn(move || {
+                            let _ = client.set_nonblocking(false);
+                            let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            let header_end;
+                            loop {
+                                match client.read(&mut tmp) {
+                                    Ok(0) => return,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&tmp[..n]);
+                                        if let Some(pos) =
+                                            buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            header_end = pos + 4;
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => return,
+                                }
+                            }
+                            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                            let forward_buf = if head.to_ascii_lowercase().contains("\r\nconnection:")
+                            {
+                                buf.clone()
+                            } else {
+                                let mut out = Vec::with_capacity(buf.len() + 19);
+                                out.extend_from_slice(&buf[..header_end - 2]);
+                                out.extend_from_slice(b"Connection: close\r\n\r\n");
+                                out.extend_from_slice(&buf[header_end..]);
+                                out
+                            };
+                            let content_len: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            while buf.len() < header_end + content_len {
+                                match client.read(&mut tmp) {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                            let request_line = head.lines().next().unwrap_or("");
+                            let is_write = request_line.starts_with("PUT /v1/projects/")
+                                || request_line.starts_with("DELETE /v1/projects/");
+                            let is_scan = request_line.starts_with("GET /v1/projects/")
+                                && request_line.contains("/scan");
+                            let trigger = match &fault {
+                                WriteFault::DropPreWriteScan => is_scan,
+                                _ => is_write,
+                            };
+                            let should_fault = trigger
+                                && remaining
+                                    .try_update(
+                                        std::sync::atomic::Ordering::SeqCst,
+                                        std::sync::atomic::Ordering::SeqCst,
+                                        |n| n.checked_sub(1),
+                                    )
+                                    .is_ok();
+                            if should_fault {
+                                match &fault {
+                                    WriteFault::DropWithoutForward | WriteFault::DropPreWriteScan => {
+                                        let _ = client.shutdown(std::net::Shutdown::Both);
+                                        return;
+                                    }
+                                    WriteFault::Busy503WithoutForward => {
+                                        let body = serde_json::to_string(
+                                            &cadet_remote_protocol::ErrorResponse {
+                                                code: cadet_remote_protocol::ErrorCode::Internal,
+                                                message: "the project is busy — try again".into(),
+                                            },
+                                        )
+                                        .unwrap();
+                                        let resp = format!(
+                                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                            body.len()
+                                        );
+                                        let _ = client.write_all(resp.as_bytes());
+                                        let _ = client.shutdown(std::net::Shutdown::Both);
+                                        return;
+                                    }
+                                    WriteFault::BobClaimsThenForwardAndDrop { admin_home, uid } => {
+                                        cadet(admin_home)
+                                            .args([
+                                                "claim", "WRK-1", "--uid", uid, "--owner", "bob",
+                                                "--from", "todo", "--to", "doing",
+                                            ])
+                                            .assert()
+                                            .success();
+                                        if let Ok(mut server_stream) =
+                                            std::net::TcpStream::connect(&upstream)
+                                        {
+                                            let _ = server_stream.write_all(&forward_buf);
+                                            let _ = server_stream.flush();
+                                            let _ = server_stream.set_read_timeout(Some(
+                                                std::time::Duration::from_secs(2),
+                                            ));
+                                            let mut resp_buf = [0u8; 4096];
+                                            let _ = server_stream.read(&mut resp_buf);
+                                        }
+                                        let _ = client.shutdown(std::net::Shutdown::Both);
+                                        return;
+                                    }
+                                    WriteFault::DropAfterForward => {
+                                        if let Ok(mut server_stream) =
+                                            std::net::TcpStream::connect(&upstream)
+                                        {
+                                            let _ = server_stream.write_all(&forward_buf);
+                                            let _ = server_stream.flush();
+                                            let _ = server_stream.set_read_timeout(Some(
+                                                std::time::Duration::from_secs(2),
+                                            ));
+                                            let mut resp_buf = [0u8; 4096];
+                                            let _ = server_stream.read(&mut resp_buf);
+                                        }
+                                        let _ = client.shutdown(std::net::Shutdown::Both);
+                                        return;
+                                    }
+                                }
+                            }
+                            let Ok(mut server_stream) = std::net::TcpStream::connect(&upstream)
+                            else {
+                                return;
+                            };
+                            let _ = server_stream.write_all(&forward_buf);
+                            let _ = server_stream.flush();
+                            let _ = server_stream
+                                .set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                            let mut resp_buf = [0u8; 4096];
+                            loop {
+                                match server_stream.read(&mut resp_buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if client.write_all(&resp_buf[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let _ = client.shutdown(std::net::Shutdown::Both);
+                        }));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        Self {
+            url: format!("http://{addr}"),
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for FaultProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn task_uid(home: &Path, key: &str) -> String {
+    let out = cadet(home)
+        .args(["show", key, "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let val: Value = serde_json::from_slice(&out).unwrap();
+    val["task"]["uid"].as_str().unwrap().to_string()
+}
+
+fn setup_claimable_remote_project(base_url: &str) {
+    let backend = cadet_backend_remote::RemoteBackend::new(base_url, "work", TEST_TOKEN).unwrap();
+    backend
+        .create_project(
+            "[project]\nid = \"work\"\nname = \"Work\"\nprefix = \"WRK\"\n\n[workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n\n[[fields]]\nname = \"owner\"\nkind = \"str\"\n",
+        )
+        .unwrap();
+}
+
+#[test]
+fn lost_answer_after_server_applied_confirms_claim_add_rm_and_release() {
+    let server = LiveServer::start();
+    setup_claimable_remote_project(&server.base_url);
+    let admin = tempfile::tempdir().unwrap();
+    cadet(admin.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+    cadet(admin.path())
+        .args(["add", "Claimable task"])
+        .assert()
+        .success();
+    let uid = task_uid(admin.path(), "WRK-1");
+
+    let remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(4));
+    let proxy = FaultProxy::start(&server.base_url, WriteFault::DropAfterForward, remaining);
+
+    let home = tempfile::tempdir().unwrap();
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &proxy.url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    cadet(home.path())
+        .args([
+            "claim", "WRK-1", "--uid", &uid, "--owner", "alice", "--from", "todo", "--to", "doing",
+        ])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args([
+            "release", "WRK-1", "--uid", &uid, "--owner", "alice", "--from", "doing", "--to",
+            "todo",
+        ])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["add", "Added with lost answer"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("WRK-2"));
+    cadet(home.path())
+        .args(["rm", "WRK-2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("WRK-2 removed"));
+}
+
+#[test]
+fn lost_answer_not_applied_and_503_busy_and_pre_write_refresh_failure() {
+    let server = LiveServer::start();
+    setup_claimable_remote_project(&server.base_url);
+    let admin = tempfile::tempdir().unwrap();
+    cadet(admin.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+    cadet(admin.path())
+        .args(["add", "Target task"])
+        .assert()
+        .success();
+    let uid = task_uid(admin.path(), "WRK-1");
+
+    let rem1 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(2));
+    let proxy1 = FaultProxy::start(&server.base_url, WriteFault::DropWithoutForward, rem1);
+    let home = tempfile::tempdir().unwrap();
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &proxy1.url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args([
+            "claim", "WRK-1", "--uid", &uid, "--owner", "alice", "--from", "todo", "--to", "doing",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("the change may have been saved"))
+        .stderr(predicate::str::contains("cadet show WRK-1"));
+
+    cadet(home.path())
+        .args(["rm", "WRK-1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("the deletion may have been saved"))
+        .stderr(predicate::str::contains("cadet ls"));
+
+    // 2. 503 with Cadet's own JSON error body -> today's words, not "may have been saved".
+    let rem2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let proxy2 = FaultProxy::start(&server.base_url, WriteFault::Busy503WithoutForward, rem2);
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--force",
+            "--backend",
+            "remote",
+            "--url",
+            &proxy2.url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["set", "WRK-1", "title=Changed"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("the project is busy"))
+        .stderr(predicate::str::contains("may have been saved").not());
+
+    // 3. Pre-write refresh failure (scan dropped before put) -> nothing sent, not "may have been saved".
+    let rem3 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let proxy3 = FaultProxy::start(&server.base_url, WriteFault::DropPreWriteScan, rem3);
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--force",
+            "--backend",
+            "remote",
+            "--url",
+            &proxy3.url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["set", "WRK-1", "title=Changed"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("backend unavailable"))
+        .stderr(predicate::str::contains("nothing was changed"))
+        .stderr(predicate::str::contains("may have been saved").not());
+}
+
+#[test]
+fn claim_with_lost_answer_is_not_confirmed_when_another_caller_holds_it() {
+    let server = LiveServer::start();
+    setup_claimable_remote_project(&server.base_url);
+    let admin = tempfile::tempdir().unwrap();
+    cadet(admin.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+    cadet(admin.path())
+        .args(["add", "Contested task"])
+        .assert()
+        .success();
+    let uid = task_uid(admin.path(), "WRK-1");
+
+    let rem = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let proxy = FaultProxy::start(
+        &server.base_url,
+        WriteFault::BobClaimsThenForwardAndDrop {
+            admin_home: admin.path().to_path_buf(),
+            uid: uid.clone(),
+        },
+        rem,
+    );
+    let alice = tempfile::tempdir().unwrap();
+    cadet(alice.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &proxy.url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    // Alice's refresh sees WRK-1 unowned, then Bob claims it right before Alice's PUT.
+    cadet(alice.path())
+        .args([
+            "claim", "WRK-1", "--uid", &uid, "--owner", "alice", "--from", "todo", "--to", "doing",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("the change may have been saved"));
+
+    cadet(admin.path())
+        .args(["show", "WRK-1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("owner: bob"));
+}

@@ -1531,3 +1531,56 @@ fn a_client_hears_that_the_server_could_not_record_its_write() {
     let one = std::fs::read_to_string(f.store().join("one.md")).unwrap();
     assert!(one.contains("changed"), "{one}");
 }
+
+#[test]
+fn write_whose_client_left_while_waiting_for_lock_is_not_started() {
+    use std::io::Write;
+    let f = Fixture::new("markdown");
+    ok(&f.studio(), &["add", "stay untouched"]);
+    let before = f.fetch("WOR-1");
+    let rev = revision(&before);
+    let addr = f.server.url.strip_prefix("http://").unwrap().to_string();
+
+    let lock = cadet_registry::lock_project(&f.studio(), "work", |_| {}).unwrap();
+    let mut put_task = before.clone();
+    put_task.title = "should never land".into();
+    let put_body = serde_json::to_vec(&cadet_remote_protocol::PutTaskRequest {
+        task: cadet_remote_protocol::TaskDto::from(&put_task),
+        expected_revision: Some(rev.as_str().to_string()),
+        operation: Some(cadet_remote_protocol::WriteOperationDto::from(
+            WriteOperation::Edit,
+        )),
+        normalize_due_spelling: false,
+        set: std::collections::BTreeSet::from(["title".to_string()]),
+    })
+    .unwrap();
+    let put_req = format!(
+        "PUT /v1/projects/work/tasks/{} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        before.uid.as_str(),
+        put_body.len()
+    );
+    let mut put_stream = std::net::TcpStream::connect(&addr).unwrap();
+    put_stream.write_all(put_req.as_bytes()).unwrap();
+    put_stream.write_all(&put_body).unwrap();
+    put_stream.flush().unwrap();
+
+    let del_req = format!(
+        "DELETE /v1/projects/work/tasks/{}?expected_revision={} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n",
+        before.uid.as_str(),
+        rev.as_str()
+    );
+    let mut del_stream = std::net::TcpStream::connect(&addr).unwrap();
+    del_stream.write_all(del_req.as_bytes()).unwrap();
+    del_stream.flush().unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    drop(put_stream);
+    drop(del_stream);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    drop(lock);
+
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let after = f.fetch("WOR-1");
+    assert_eq!(after.title, "stay untouched");
+    assert_eq!(revision(&after), rev);
+}
