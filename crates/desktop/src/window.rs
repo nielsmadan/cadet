@@ -73,6 +73,7 @@ struct ActiveExternalEdit {
     project_id: String,
     uid: String,
     original: TaskText,
+    use_memory_base: bool,
     draft: Draft,
     lock_retries: u32,
     lock_retry_started_at: Option<Instant>,
@@ -611,7 +612,7 @@ fn handle_headless_draft_event(
             uid,
             edited,
         } => {
-            let (original, draft) = {
+            let (original, use_memory_base, draft) = {
                 let mut s = store.borrow_mut();
                 let Some(edit) = s.edits.get_mut(&draft_path) else {
                     s.draft_watcher
@@ -620,9 +621,13 @@ fn handle_headless_draft_event(
                     return;
                 };
                 edit.prepare_retry(&edited);
-                let pair = (edit.original.clone(), edit.draft.clone());
+                let tuple = (
+                    edit.original.clone(),
+                    edit.use_memory_base,
+                    edit.draft.clone(),
+                );
                 s.headless_merges += 1;
-                pair
+                tuple
             };
             let (tx, rx) = async_channel::bounded(1);
             let today = today_local();
@@ -635,6 +640,7 @@ fn handle_headless_draft_event(
                     &merge_proj,
                     &merge_uid,
                     original,
+                    use_memory_base,
                     &draft,
                     merge_edited,
                     today,
@@ -651,6 +657,7 @@ fn handle_headless_draft_event(
                     Ok(Ok(outcome)) => {
                         if let Some(edit) = s.edits.get_mut(&draft_path) {
                             edit.original.text = outcome.new_base.clone();
+                            edit.use_memory_base = outcome.base_update_failed;
                             edit.reset_lock_retry();
                         }
                         s.draft_watcher.finish_merge(
@@ -2372,7 +2379,7 @@ impl CadetWindow {
                 uid,
                 edited,
             } => {
-                let (original, draft) = {
+                let (original, use_memory_base, draft) = {
                     let mut store = self.external_edits.borrow_mut();
                     let Some(edit) = store.edits.get_mut(&draft_path) else {
                         store
@@ -2382,9 +2389,13 @@ impl CadetWindow {
                         return;
                     };
                     edit.prepare_retry(&edited);
-                    let pair = (edit.original.clone(), edit.draft.clone());
+                    let tuple = (
+                        edit.original.clone(),
+                        edit.use_memory_base,
+                        edit.draft.clone(),
+                    );
                     store.window_merging.insert(draft_path.clone());
-                    pair
+                    tuple
                 };
                 let generation = self.model.next_project_gen(&project_id);
                 let today = self.today();
@@ -2393,6 +2404,7 @@ impl CadetWindow {
                     project_id,
                     uid,
                     original,
+                    use_memory_base,
                     draft,
                     edited,
                     generation,
@@ -4221,6 +4233,7 @@ impl CadetWindow {
                                 project_id,
                                 uid,
                                 original,
+                                use_memory_base: false,
                                 draft,
                                 lock_retries: 0,
                                 lock_retry_started_at: None,
@@ -4281,6 +4294,7 @@ impl CadetWindow {
                             let mut store = self.external_edits.borrow_mut();
                             if let Some(edit) = store.edits.get_mut(&draft_path) {
                                 edit.original.text = outcome.new_base.clone();
+                                edit.use_memory_base = outcome.base_update_failed;
                                 edit.reset_lock_retry();
                             }
                             store.draft_watcher.finish_merge(
