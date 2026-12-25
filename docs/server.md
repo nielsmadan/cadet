@@ -79,7 +79,15 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 ### How requests behave
 
 - Each request takes the project lock, reconciles as a local command does, and then acts. If the
-  lock is not free within 10 seconds the answer is `503`.
+  lock is not free within 10 seconds the answer is `503`. On a configured server, if a client
+  disconnects while a write is waiting for the project lock, the write is not started once the
+  lock is acquired; once started, it finishes.
+- When a remote `put` or `delete` fails in a way that may have reached the server (transport
+  timeout after connect, connection reset, `500`, `502`–`504`, or a truncated response), the
+  client reads the task back once (5 s limit) and compares everything sent (`updated` included);
+  if confirmed, the command succeeds, and otherwise it reports that the change may have been
+  saved and how to check (except a `503` with Cadet's own JSON error body, which keeps the
+  server's reason when unconfirmed). Failures before anything was sent keep their direct error.
 - A project that cannot be read completely because of a sudden mass disappearance, held-back
   duplicate keys, a missing folder or database, or a database that a local command created in
   place of a missing one answers `503`. Other projects are unaffected. On `503`, when the

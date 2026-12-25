@@ -24,6 +24,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const GLOBAL_TIMEOUT: Duration = Duration::from_secs(30);
 // Longer than the 10 s a server may wait for one busy project before leaving it out.
 const LISTING_TIMEOUT: Duration = Duration::from_secs(15);
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
 const MAX_ERROR_SNIPPET_CHARS: usize = 200;
@@ -514,6 +515,61 @@ impl RemoteBackend {
         })
     }
 
+    fn get_with_timeout(
+        &self,
+        uid: TaskUid,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Task>, BackendError> {
+        let url = self.task_url(&uid);
+        let req = self
+            .server
+            .agent
+            .get(&url)
+            .header("Authorization", self.server.bearer_header());
+        let mut resp = match timeout {
+            Some(limit) => req.config().timeout_global(Some(limit)).build().call(),
+            None => req.call(),
+        }
+        .map_err(|err| self.server.map_transport_error(err))?;
+
+        let status = resp.status().as_u16();
+        if status == 404 {
+            let bytes = read_error_body(&mut resp);
+            if let Ok(err) = serde_json::from_slice::<ErrorResponse>(&bytes)
+                && err.code == ErrorCode::NotFound
+            {
+                return Ok(None);
+            }
+            return Err(BackendError::NotFound);
+        }
+        if !(200..=299).contains(&status) {
+            let bytes = read_error_body(&mut resp);
+            return Err(self.classify_error_status(status, &bytes, false));
+        }
+
+        let payload: GetTaskResponse = self.server.read_json(resp)?;
+        let path = payload.task.uid.clone();
+        let task = Task::try_from(payload.task).map_err(|reason| BackendError::Malformed {
+            path,
+            reason: self.server.redact(&reason),
+        })?;
+        Ok(Some(task))
+    }
+
+    fn confirm_put(&self, sent: &Task) -> Option<Revision> {
+        match self.get_with_timeout(sent.uid.clone(), Some(CONFIRM_TIMEOUT)) {
+            Ok(Some(got)) if tasks_match(sent, &got) => Some(revision(&got)),
+            _ => None,
+        }
+    }
+
+    fn confirm_delete(&self, uid: &TaskUid) -> bool {
+        matches!(
+            self.get_with_timeout(uid.clone(), Some(CONFIRM_TIMEOUT)),
+            Ok(None)
+        )
+    }
+
     fn classify_error_status(&self, status: u16, body: &[u8], is_config: bool) -> BackendError {
         let parsed = serde_json::from_slice::<ErrorResponse>(body).ok();
         if status == 404
@@ -548,36 +604,7 @@ impl Backend for RemoteBackend {
     }
 
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
-        let url = self.task_url(&uid);
-        let req = self
-            .server
-            .agent
-            .get(&url)
-            .header("Authorization", self.server.bearer_header());
-        let mut resp = self.send_read(req)?;
-
-        let status = resp.status().as_u16();
-        if status == 404 {
-            let bytes = read_error_body(&mut resp);
-            if let Ok(err) = serde_json::from_slice::<ErrorResponse>(&bytes)
-                && err.code == ErrorCode::NotFound
-            {
-                return Ok(None);
-            }
-            return Err(BackendError::NotFound);
-        }
-        if !(200..=299).contains(&status) {
-            let bytes = read_error_body(&mut resp);
-            return Err(self.classify_error_status(status, &bytes, false));
-        }
-
-        let payload: GetTaskResponse = self.server.read_json(resp)?;
-        let path = payload.task.uid.clone();
-        let task = Task::try_from(payload.task).map_err(|reason| BackendError::Malformed {
-            path,
-            reason: self.server.redact(&reason),
-        })?;
-        Ok(Some(task))
+        self.get_with_timeout(uid, self.read_timeout)
     }
 
     fn check_ownership(&self, _uid: TaskUid) -> Result<(), BackendError> {
@@ -635,19 +662,47 @@ impl Backend for RemoteBackend {
         if let Some(id) = &self.command {
             req = req.header(COMMAND_HEADER, id.as_str());
         }
-        let mut resp = req
-            .send_json(&body)
-            .map_err(|err| self.server.map_transport_error(err))?;
+        let mut resp = match req.send_json(&body) {
+            Ok(resp) => resp,
+            Err(err) => {
+                let uncertain = may_have_reached_server(&err);
+                let mapped = self.server.map_transport_error(err);
+                if uncertain {
+                    if let Some(rev) = self.confirm_put(&task) {
+                        return Ok(rev);
+                    }
+                    return Err(uncertain_put_error(mapped, &task.key));
+                }
+                return Err(mapped);
+            }
+        };
 
         let status = resp.status().as_u16();
         if !(200..=299).contains(&status) {
             let bytes = read_error_body(&mut resp);
-            return Err(self.classify_error_status(status, &bytes, false));
+            let mapped = self.classify_error_status(status, &bytes, false);
+            if status == 500 || (502..=504).contains(&status) {
+                if let Some(rev) = self.confirm_put(&task) {
+                    return Ok(rev);
+                }
+                if status == 503 && serde_json::from_slice::<ErrorResponse>(&bytes).is_ok() {
+                    return Err(mapped);
+                }
+                return Err(uncertain_put_error(mapped, &task.key));
+            }
+            return Err(mapped);
         }
 
         self.note_unrecorded(&resp);
-        let payload: PutTaskResponse = self.server.read_json(resp)?;
-        Ok(Revision::from_raw(payload.revision))
+        match self.server.read_json::<PutTaskResponse>(resp) {
+            Ok(payload) => Ok(Revision::from_raw(payload.revision)),
+            Err(mapped) => {
+                if let Some(rev) = self.confirm_put(&task) {
+                    return Ok(rev);
+                }
+                Err(uncertain_put_error(mapped, &task.key))
+            }
+        }
     }
 
     fn delete(&self, uid: TaskUid, expected: Option<Revision>) -> Result<(), BackendError> {
@@ -664,13 +719,34 @@ impl Backend for RemoteBackend {
             req = req.query("expected_revision", rev.as_str());
         }
 
-        let mut resp = req
-            .call()
-            .map_err(|err| self.server.map_transport_error(err))?;
+        let mut resp = match req.call() {
+            Ok(resp) => resp,
+            Err(err) => {
+                let uncertain = may_have_reached_server(&err);
+                let mapped = self.server.map_transport_error(err);
+                if uncertain {
+                    if self.confirm_delete(&uid) {
+                        return Ok(());
+                    }
+                    return Err(uncertain_delete_error(mapped));
+                }
+                return Err(mapped);
+            }
+        };
         let status = resp.status().as_u16();
         if !(200..=299).contains(&status) {
             let bytes = read_error_body(&mut resp);
-            return Err(self.classify_error_status(status, &bytes, false));
+            let mapped = self.classify_error_status(status, &bytes, false);
+            if status == 500 || (502..=504).contains(&status) {
+                if self.confirm_delete(&uid) {
+                    return Ok(());
+                }
+                if status == 503 && serde_json::from_slice::<ErrorResponse>(&bytes).is_ok() {
+                    return Err(mapped);
+                }
+                return Err(uncertain_delete_error(mapped));
+            }
+            return Err(mapped);
         }
         self.note_unrecorded(&resp);
         Ok(())
@@ -832,6 +908,61 @@ fn is_rustls_io_error(err: &std::io::Error) -> bool {
         .is_some_and(|inner| inner.is::<rustls::Error>())
 }
 
+fn may_have_reached_server(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::ConnectProxyFailed(_)
+        | ureq::Error::Http(_)
+        | ureq::Error::Rustls(_)
+        | ureq::Error::Tls(_)
+        | ureq::Error::Pem(_)
+        | ureq::Error::TlsRequired => false,
+        ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve) => false,
+        ureq::Error::Io(io_err) if is_rustls_io_error(io_err) => false,
+        ureq::Error::Timeout(_) | ureq::Error::Io(_) => true,
+        _ => true,
+    }
+}
+
+fn tasks_match(sent: &Task, got: &Task) -> bool {
+    got.uid == sent.uid
+        && got.key == sent.key
+        && got.title == sent.title
+        && got.state == sent.state
+        && got.created == sent.created
+        && got.updated == sent.updated
+        && got.due == sent.due
+        && got.priority == sent.priority
+        && got.tags == sent.tags
+        && got.renumbered_from == sent.renumbered_from
+        && got.possible_duplicate_of == sent.possible_duplicate_of
+        && got.depends_on == sent.depends_on
+        && got.fields == sent.fields
+        && got.body == sent.body
+}
+
+fn error_reason(err: BackendError) -> String {
+    match err {
+        BackendError::Unavailable(msg) => msg,
+        other => other.to_string(),
+    }
+}
+
+fn uncertain_put_error(err: BackendError, key: &TaskKey) -> BackendError {
+    BackendError::Unavailable(format!(
+        "{}; the change may have been saved — check with `cadet show {key}`",
+        error_reason(err)
+    ))
+}
+
+fn uncertain_delete_error(err: BackendError) -> BackendError {
+    BackendError::Unavailable(format!(
+        "{}; the deletion may have been saved — check with `cadet ls`",
+        error_reason(err)
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,5 +1031,81 @@ mod tests {
         assert_eq!(cached.version, 2);
         assert_eq!(cached.toml, toml_v2);
         assert_eq!(cached.config.name, "V2");
+    }
+
+    fn sample_task(updated_ms: i64, owner: &str, state: &str) -> Task {
+        let mut fields = BTreeMap::new();
+        fields.insert("owner".into(), cadet_core::FieldValue::Str(owner.into()));
+        Task {
+            uid: TaskUid::parse("01M00000000000000000000001").unwrap(),
+            key: TaskKey::new("WRK", 1),
+            title: "Sample".into(),
+            state: state.into(),
+            created: jiff::Timestamp::from_millisecond(1_700_000_000_000).unwrap(),
+            updated: jiff::Timestamp::from_millisecond(updated_ms).unwrap(),
+            due: Some("2026-12-31".into()),
+            priority: cadet_core::Priority::Normal,
+            tags: vec!["a".into()],
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: Vec::new(),
+            fields,
+            body: "body".into(),
+        }
+    }
+
+    #[test]
+    fn tasks_match_requires_all_sent_fields_including_updated() {
+        let sent = sample_task(1_700_000_001_000, "alice", "doing");
+        assert!(tasks_match(&sent, &sent));
+
+        let older_claim = sample_task(1_700_000_000_500, "alice", "doing");
+        assert!(!tasks_match(&sent, &older_claim));
+
+        let other_owner = sample_task(1_700_000_001_000, "bob", "doing");
+        assert!(!tasks_match(&sent, &other_owner));
+
+        let mut different_due = sent.clone();
+        different_due.due = Some("2027-01-01".into());
+        assert!(!tasks_match(&sent, &different_due));
+    }
+
+    #[test]
+    fn uncertain_errors_do_not_double_prefix_unavailable() {
+        let put_err = uncertain_put_error(
+            BackendError::Unavailable("timeout: global".into()),
+            &TaskKey::new("WRK", 1),
+        );
+        assert_eq!(
+            put_err.to_string(),
+            "backend unavailable: timeout: global; the change may have been saved — check with `cadet show WRK-1`"
+        );
+
+        let del_err = uncertain_delete_error(BackendError::Unavailable("timeout: global".into()));
+        assert_eq!(
+            del_err.to_string(),
+            "backend unavailable: timeout: global; the deletion may have been saved — check with `cadet ls`"
+        );
+    }
+
+    #[test]
+    fn may_have_reached_server_distinguishes_pre_send_and_post_send_errors() {
+        assert!(!may_have_reached_server(&ureq::Error::ConnectionFailed));
+        assert!(!may_have_reached_server(&ureq::Error::HostNotFound));
+        assert!(!may_have_reached_server(&ureq::Error::Timeout(
+            ureq::Timeout::Connect
+        )));
+        assert!(!may_have_reached_server(&ureq::Error::Timeout(
+            ureq::Timeout::Resolve
+        )));
+        assert!(may_have_reached_server(&ureq::Error::Timeout(
+            ureq::Timeout::Global
+        )));
+        assert!(may_have_reached_server(&ureq::Error::Timeout(
+            ureq::Timeout::RecvResponse
+        )));
+        assert!(may_have_reached_server(&ureq::Error::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")
+        )));
     }
 }

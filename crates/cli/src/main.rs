@@ -1925,9 +1925,13 @@ fn run_in_project(
         _ => {}
     }
 
-    let report = app
-        .reconcile(now)
-        .map_err(|err| reconcile_error(&project, err))?;
+    let report = app.reconcile(now).map_err(|err| {
+        if project.backend == BackendKind::Remote && err.is_unavailable() {
+            format!("{}; nothing was changed", reconcile_error(&project, err)).into()
+        } else {
+            reconcile_error(&project, err)
+        }
+    })?;
     report_reconcile(&report);
     if matches!(&prepared, Prepared::Other(Cmd::Claim(_) | Cmd::Release(_))) {
         require_complete_ownership_scan(&report)?;

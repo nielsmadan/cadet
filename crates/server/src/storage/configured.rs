@@ -234,6 +234,14 @@ impl Served<'_> {
     }
 }
 
+struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl ConfiguredStorage {
     pub fn open(home: PathBuf, allowed: Option<&[String]>) -> Result<Self, String> {
         let registry = Registry::load_existing(home.clone()).map_err(|err| err.to_string())?;
@@ -253,6 +261,15 @@ impl ConfiguredStorage {
         id: &str,
         action: impl FnOnce(Served<'_>) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
+        self.with_project_checked(id, None, action)
+    }
+
+    fn with_project_checked<T>(
+        &self,
+        id: &str,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+        action: impl FnOnce(Served<'_>) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
         let hidden = || StorageError::ProjectNotFound(id.to_string());
         if !self.served.contains(id) {
             return Err(hidden());
@@ -263,6 +280,13 @@ impl ConfiguredStorage {
             std::io::ErrorKind::TimedOut => unavailable(id, "the project is busy — try again", err),
             _ => unavailable(id, "the project cannot be locked", err),
         })?;
+        if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(unavailable(
+                id,
+                "the client disconnected before the write started",
+                "connection closed",
+            ));
+        }
         let registry = Registry::load_existing(self.home.to_path_buf()).map_err(|err| {
             unavailable(id, "the server's project configuration cannot be read", err)
         })?;
@@ -305,6 +329,24 @@ impl ConfiguredStorage {
     ) -> BoxFuture<'a, Result<T, StorageError>> {
         let id = id.to_string();
         self.run(move |storage| storage.with_project(&id, action))
+    }
+
+    fn on_project_write<'a, T: Send + 'static>(
+        &self,
+        id: &str,
+        action: impl FnOnce(Served<'_>) -> Result<T, StorageError> + Send + 'static,
+    ) -> BoxFuture<'a, Result<T, StorageError>> {
+        let storage = self.clone();
+        let id = id.to_string();
+        Box::pin(async move {
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _guard = CancelOnDrop(std::sync::Arc::clone(&cancelled));
+            tokio::task::spawn_blocking(move || {
+                storage.with_project_checked(&id, Some(&cancelled), action)
+            })
+            .await
+            .map_err(|err| StorageError::Internal(format!("storage task failed: {err}")))?
+        })
     }
 }
 
@@ -404,7 +446,7 @@ impl Storage for ConfiguredStorage {
         expected: Option<Revision>,
         intent: WriteIntent,
     ) -> BoxFuture<'_, Result<(Revision, Written), StorageError>> {
-        self.on_project(project_id, move |served| {
+        self.on_project_write(project_id, move |served| {
             let uid = task.uid.clone();
             served.with_reconciled(Some(&uid), |app| {
                 let revision = app.apply_client_write(ClientWrite {
@@ -427,7 +469,7 @@ impl Storage for ConfiguredStorage {
         expected: Option<Revision>,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
-        self.on_project(project_id, move |served| {
+        self.on_project_write(project_id, move |served| {
             served.with_reconciled(Some(&uid), |app| {
                 app.delete_for_client(&uid, expected, command)?;
                 Ok(served.written(app))
