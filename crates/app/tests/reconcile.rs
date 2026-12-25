@@ -4824,6 +4824,124 @@ fn quoted_uid_note_is_adopted_and_stays_the_same_task() {
     assert_eq!(task2.key, task.key);
 }
 
+#[test]
+fn mass_missing_report_and_accept_missing_behaviour() {
+    let f = fixture();
+    let mut created = Vec::new();
+    for i in 1..=15 {
+        created.push(f.app.add(&format!("Task {i}")).unwrap());
+    }
+    f.app.reconcile(0).unwrap();
+
+    let mut removed_contents = Vec::new();
+    for t in &created[..7] {
+        let slug = format!("task-{}.md", t.title.strip_prefix("Task ").unwrap());
+        let p = f.vault_path.join(&slug);
+        removed_contents.push((p.clone(), std::fs::read_to_string(&p).unwrap()));
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    let rej = f.app.reconcile(1_000).unwrap();
+    assert_eq!(
+        rej.scan_rejected,
+        Some(RejectReason::SuspectedIncompleteScan)
+    );
+    assert_eq!(rej.known_tasks, 15);
+    assert_eq!(rej.missing_tasks.len(), 7);
+    let warnings = format_incomplete_warnings(&rej);
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("7 of 15 task files are missing")
+            && warnings[0].contains("P-1 (task-1.md)")
+            && warnings[0].contains("put the files back")
+            && warnings[0].contains("cadet doctor accept-missing"),
+        "unexpected warning: {}",
+        warnings[0]
+    );
+
+    let inspection = f.app.inspect_missing().unwrap();
+    assert_eq!(inspection.missing.len(), 7);
+    let accepted_set: std::collections::BTreeSet<cadet_core::TaskUid> =
+        inspection.missing.iter().map(|m| m.uid.clone()).collect();
+
+    // A file coming back between list and confirm must refuse.
+    std::fs::write(&removed_contents[0].0, &removed_contents[0].1).unwrap();
+    assert!(f.app.accept_missing(&accepted_set, 2_000).is_err());
+    std::fs::remove_file(&removed_contents[0].0).unwrap();
+
+    // Another file going missing between list and confirm must refuse.
+    let eighth_path = f.vault_path.join("task-8.md");
+    let eighth_body = std::fs::read_to_string(&eighth_path).unwrap();
+    std::fs::remove_file(&eighth_path).unwrap();
+    assert!(f.app.accept_missing(&accepted_set, 2_000).is_err());
+    std::fs::write(&eighth_path, eighth_body).unwrap();
+
+    let removed = f.app.accept_missing(&accepted_set, 2_000).unwrap();
+    assert_eq!(removed.len(), 7);
+    assert_eq!(f.app.list(true).unwrap().len(), 8);
+
+    // High-water is never lowered: next add gets P-16.
+    let next = f.app.add("Sixteenth").unwrap();
+    assert_eq!(next.key, cadet_core::TaskKey::new("P", 16));
+
+    // A second mass removal right after an accepted one hits the guard again (6 of 9 > 5 and > 10%).
+    for i in 8..=13 {
+        std::fs::remove_file(f.vault_path.join(format!("task-{i}.md"))).unwrap();
+    }
+    let second_rej = f.app.reconcile(3_000).unwrap();
+    assert_eq!(
+        second_rej.scan_rejected,
+        Some(RejectReason::SuspectedIncompleteScan)
+    );
+}
+
+#[test]
+fn returning_accepted_file_is_adopted_again_as_the_same_task() {
+    let f = fixture();
+    let mut created = Vec::new();
+    for i in 1..=10 {
+        created.push(f.app.add(&format!("Task {i}")).unwrap());
+    }
+    f.app.reconcile(0).unwrap();
+
+    let first_path = f.vault_path.join("task-1.md");
+    let first_body = std::fs::read_to_string(&first_path).unwrap();
+    for i in 1..=6 {
+        std::fs::remove_file(f.vault_path.join(format!("task-{i}.md"))).unwrap();
+    }
+    let accepted: std::collections::BTreeSet<cadet_core::TaskUid> = f
+        .app
+        .inspect_missing()
+        .unwrap()
+        .missing
+        .into_iter()
+        .map(|m| m.uid)
+        .collect();
+    f.app.accept_missing(&accepted, 1_000).unwrap();
+    assert_eq!(f.app.list(true).unwrap().len(), 4);
+
+    std::fs::write(&first_path, first_body).unwrap();
+    f.app.reconcile(2_000).unwrap();
+    let listed = f.app.list(true).unwrap();
+    let back = listed.iter().find(|t| t.title == "Task 1").unwrap();
+    assert_eq!(back.uid.as_str(), created[0].uid.as_str());
+    assert_eq!(back.key, created[0].key);
+}
+
+#[test]
+fn accept_missing_refuses_on_local_db_and_empty_or_incomplete_folder() {
+    let ldb = local_db_fixture();
+    ldb.app.reconcile(0).unwrap();
+    assert!(ldb.app.inspect_missing().is_err());
+
+    let f = fixture();
+    f.app.add("Only").unwrap();
+    f.app.reconcile(0).unwrap();
+    std::fs::remove_file(f.vault_path.join("only.md")).unwrap();
+    let empty_err = f.app.inspect_missing().unwrap_err().to_string();
+    assert!(empty_err.contains("no task files are left"), "{empty_err}");
+}
+
 #[cfg(unix)]
 #[test]
 fn unwritable_duplicate_key_file_is_held_during_renumber() {

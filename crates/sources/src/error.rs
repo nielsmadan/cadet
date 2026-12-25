@@ -48,7 +48,11 @@ impl SourceError {
     pub fn from_backend(source: &str, err: &BackendError) -> Self {
         match err {
             BackendError::Unavailable(reason) => {
-                Self::Unreachable(format!("source `{source}` is unreachable: {reason}"))
+                if reason.contains("accept-missing") || reason.contains("task files are missing") {
+                    Self::Unreachable(format!("source `{source}`: {reason}"))
+                } else {
+                    Self::Unreachable(format!("source `{source}` is unreachable: {reason}"))
+                }
             }
             BackendError::TokenRejected => Self::TokenRejected(format!(
                 "source `{source}` rejected its token — run `cadet source token {source}`"

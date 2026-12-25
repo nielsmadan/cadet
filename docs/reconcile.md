@@ -84,7 +84,17 @@ a transient directory failure from becoming mass deletion.
    to carry counts as absent.
 2. **A large drop is not evidence.** If more than 5 known uids **and** more than 10 % of them
    are missing, the whole scan is rejected (`DROP_ABSOLUTE`, `DROP_FRACTION` in
-   `identity.rs`).
+   `identity.rs`). The warning names how many of how many task files are missing, the first few by
+   key and path, and both ways out: put the files back, or confirm that they are gone with
+   `cadet doctor accept-missing` (on the machine that holds the files for a remote project).
+   `cadet doctor accept-missing` lists every missing task (key, title, and path), asks for
+   confirmation at a terminal (or requires `--count <n>` matching the missing count without one),
+   and removes only those tasks immediately without lowering `high_water`, so their key numbers are
+   never reused. It refuses when the project folder is missing, no task files remain, any file is
+   unreadable or a cloud placeholder, or the project is remote. `cadet undo` cannot take back an
+   `accept-missing` removal; if an accepted file later returns to the folder, the next scan
+   adopts it again as the same task (`uid` and `key` preserved). A folder synced across multiple
+   machines has one index per machine, so each machine must accept missing files for itself.
 3. **Grace period.** Absence must persist for `GRACE_MS` (60 s) before a deletion is
    confirmed. Every write reconcile makes to a file it did not just write (adoption, copy,
    renumber) needs the file observed at the same revision in two scans at least 60 s apart;
