@@ -244,18 +244,22 @@ impl WorkerCommand {
                 generation,
                 result: Err(err()),
             },
-            Self::PrepareExternalEdit { project_id, uid } => WorkerEvent::ExternalEditPrepared {
+            Self::PrepareExternalEdit {
+                project_id, uid, ..
+            } => WorkerEvent::ExternalEditPrepared {
                 project_id,
                 uid,
                 result: Err(err()),
             },
             Self::MergeExternalEdit {
+                draft_path,
                 project_id,
                 uid,
                 generation,
                 draft,
                 ..
             } => WorkerEvent::ExternalEditMerged {
+                draft_path,
                 project_id,
                 uid,
                 generation,
@@ -300,7 +304,10 @@ impl WorkerEvent {
                 uid,
                 result: Ok(outcome),
                 ..
-            } => vec![own(project_id, uid, Some(&outcome.detail.task.state))],
+            } => {
+                let state = outcome.detail.as_ref().map(|d| &d.task.state);
+                vec![own(project_id, uid, state)]
+            }
             Self::TaskMoved {
                 project_id,
                 uid,

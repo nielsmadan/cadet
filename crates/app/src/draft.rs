@@ -94,7 +94,14 @@ impl Draft {
 
     // An editor may have returned while its window is still open, so an unchanged draft stays a while.
     pub fn sweep(home: &Path, now: SystemTime) {
+        Self::sweep_excluding(home, now, &[]);
+    }
+
+    pub fn sweep_excluding(home: &Path, now: SystemTime, keep_dirs: &[PathBuf]) {
         for dir in entries(&home.join("edits")) {
+            if keep_dirs.iter().any(|k| k == &dir) {
+                continue;
+            }
             let mut files = entries(&dir)
                 .filter(|file| {
                     file.file_name()

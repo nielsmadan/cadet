@@ -30,21 +30,27 @@ const EXTERNAL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis
 #[derive(Debug, Clone)]
 pub enum PreparedExternalEdit {
     Unsupported,
+    Reuse {
+        draft: Draft,
+        gone_drafts: Vec<PathBuf>,
+    },
     Ready {
         key: TaskKey,
         original: TaskText,
         draft: Draft,
         others: Vec<PathBuf>,
+        gone_drafts: Vec<PathBuf>,
     },
 }
 
 #[derive(Debug, Clone)]
 pub struct ExternalMergeOutcome {
-    pub snapshot: ProjectSnapshot,
-    pub detail: TaskDetailData,
-    pub pre_revision: Revision,
+    pub snapshot: Option<ProjectSnapshot>,
+    pub detail: Option<TaskDetailData>,
+    pub can_undo: bool,
+    pub pre_revision: Option<Revision>,
     pub new_base: String,
-    pub base_error: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1249,6 +1255,8 @@ impl CadetService {
         &self,
         project_id: &str,
         uid: &str,
+        watched_for_task: &[(Draft, TaskText)],
+        watched_dirs: &[PathBuf],
     ) -> Result<PreparedExternalEdit, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
         if project.backend != BackendKind::Markdown {
@@ -1266,7 +1274,26 @@ impl CadetService {
             .app
             .edit_text(&task.key)
             .map_err(|err| opened.error(Step::Read, err))?;
-        Draft::sweep(&reg.root, std::time::SystemTime::now());
+        Draft::sweep_excluding(&reg.root, std::time::SystemTime::now(), watched_dirs);
+
+        let mut gone_drafts = Vec::new();
+        let mut reusable = None;
+        for (draft, base) in watched_for_task {
+            if !draft.path().exists() {
+                gone_drafts.push(draft.path().to_path_buf());
+                continue;
+            }
+            if reusable.is_none()
+                && base.text == original.text
+                && draft.read().ok().as_deref() == Some(base.text.as_str())
+            {
+                reusable = Some(draft.clone());
+            }
+        }
+        if let Some(draft) = reusable {
+            return Ok(PreparedExternalEdit::Reuse { draft, gone_drafts });
+        }
+
         let others = Draft::others(&reg.root, &original.uid);
         let draft = Draft::create(&reg.root, &original)
             .map_err(|err| ServiceError::Message(format!("Could not create edit copy: {err}")))?;
@@ -1275,6 +1302,7 @@ impl CadetService {
             original,
             draft,
             others,
+            gone_drafts,
         })
     }
 
@@ -1335,26 +1363,36 @@ impl CadetService {
             }
             Err(err) => return Err(kept(format!("Could not save {key}: {err}."))),
         }
-        // Task is saved and committed first; updating .original afterwards ensures a crash
-        // between the two never loses the edit.
-        let base_error = draft.update_original(&edited).err().map(|err| {
-            format!(
+        // Task is saved first; .original follows so a crash between the two never loses the edit.
+        let mut warnings = Vec::new();
+        if let Err(err) = draft.update_original(&edited) {
+            warnings.push(format!(
                 "Saved {key}, but could not update base copy {}: {err}",
                 draft.path().display()
-            )
-        });
-        let report = opened.reconcile().map_err(|err| kept(err.to_string()))?;
-        let cfg = opened.config().map_err(|err| kept(err.to_string()))?;
-        let detail = opened
-            .written_detail(cfg.clone(), &task_uid, None)
-            .map_err(|err| kept(err.to_string()))?;
-        let snapshot = opened.snapshot(cfg, &report, today);
+            ));
+        }
+        let can_undo = opened.app.can_undo();
+        let (snapshot, detail) = match opened.reconcile().and_then(|report| {
+            let cfg = opened.config()?;
+            let detail = opened.written_detail(cfg.clone(), &task_uid, None)?;
+            let snapshot = opened.snapshot(cfg, &report, today);
+            Ok((snapshot, detail))
+        }) {
+            Ok((snapshot, detail)) => (Some(snapshot), Some(detail)),
+            Err(err) => {
+                warnings.push(format!(
+                    "Saved {key}, but could not refresh the task list: {err}"
+                ));
+                (None, None)
+            }
+        };
         Ok(ExternalMergeOutcome {
             snapshot,
             detail,
-            pre_revision,
+            can_undo,
+            pre_revision: Some(pre_revision),
             new_base: edited,
-            base_error,
+            warnings,
         })
     }
 
@@ -1927,8 +1965,11 @@ pub enum WorkerCommand {
     PrepareExternalEdit {
         project_id: String,
         uid: String,
+        watched_for_task: Vec<(Draft, TaskText)>,
+        watched_dirs: Vec<PathBuf>,
     },
     MergeExternalEdit {
+        draft_path: PathBuf,
         project_id: String,
         uid: String,
         original: TaskText,
@@ -2026,6 +2067,7 @@ pub enum WorkerEvent {
         result: Result<PreparedExternalEdit, ServiceError>,
     },
     ExternalEditMerged {
+        draft_path: PathBuf,
         project_id: String,
         uid: String,
         generation: u64,
@@ -2213,14 +2255,23 @@ pub(crate) fn execute_command(
             project_id,
             generation,
         },
-        WorkerCommand::PrepareExternalEdit { project_id, uid } => {
-            WorkerEvent::ExternalEditPrepared {
-                result: service.prepare_external_edit(&project_id, &uid),
-                project_id,
-                uid,
-            }
-        }
+        WorkerCommand::PrepareExternalEdit {
+            project_id,
+            uid,
+            watched_for_task,
+            watched_dirs,
+        } => WorkerEvent::ExternalEditPrepared {
+            result: service.prepare_external_edit(
+                &project_id,
+                &uid,
+                &watched_for_task,
+                &watched_dirs,
+            ),
+            project_id,
+            uid,
+        },
         WorkerCommand::MergeExternalEdit {
+            draft_path,
             project_id,
             uid,
             original,
@@ -2230,6 +2281,7 @@ pub(crate) fn execute_command(
             today,
         } => WorkerEvent::ExternalEditMerged {
             result: service.merge_external_edit(&project_id, &uid, original, &draft, edited, today),
+            draft_path,
             project_id,
             uid,
             generation,
@@ -2987,7 +3039,7 @@ mod tests {
         let PreparedExternalEdit::Ready {
             original, draft, ..
         } = svc
-            .prepare_external_edit("md", &created.created.uid)
+            .prepare_external_edit("md", &created.created.uid, &[], &[])
             .unwrap()
         else {
             panic!("expected Ready");
@@ -3007,11 +3059,12 @@ mod tests {
                 today(),
             )
             .unwrap();
+        let detail = outcome.detail.unwrap();
         assert_eq!(
-            outcome.detail.task.body.matches("inserted").count(),
+            detail.task.body.matches("inserted").count(),
             1,
             "body was: {:?}",
-            outcome.detail.task.body
+            detail.task.body
         );
 
         let with_other = edited
@@ -3028,14 +3081,15 @@ mod tests {
                 today(),
             )
             .unwrap();
-        assert_eq!(outcome2.detail.task.state, "doing");
+        let detail2 = outcome2.detail.unwrap();
+        assert_eq!(detail2.task.state, "doing");
         assert_eq!(
-            outcome2.detail.task.body.matches("inserted").count(),
+            detail2.task.body.matches("inserted").count(),
             1,
             "body was: {:?}",
-            outcome2.detail.task.body
+            detail2.task.body
         );
-        assert!(outcome2.detail.task.body.contains("LINE THREE"));
+        assert!(detail2.task.body.contains("LINE THREE"));
     }
 
     #[test]
@@ -3056,7 +3110,7 @@ mod tests {
         let PreparedExternalEdit::Ready {
             original, draft, ..
         } = svc
-            .prepare_external_edit("md", &created.created.uid)
+            .prepare_external_edit("md", &created.created.uid, &[], &[])
             .unwrap()
         else {
             panic!("expected Ready");
@@ -3080,7 +3134,14 @@ mod tests {
             .unwrap();
         assert!(!old_path.exists());
         assert!(new_path.exists());
-        assert!(outcome.detail.task.body.contains("updated after move"));
+        assert!(
+            outcome
+                .detail
+                .unwrap()
+                .task
+                .body
+                .contains("updated after move")
+        );
     }
 
     #[test]
@@ -3101,7 +3162,7 @@ mod tests {
         let PreparedExternalEdit::Ready {
             original, draft, ..
         } = svc
-            .prepare_external_edit("md", &created.created.uid)
+            .prepare_external_edit("md", &created.created.uid, &[], &[])
             .unwrap()
         else {
             panic!("expected Ready");
@@ -3131,5 +3192,58 @@ mod tests {
             }
         );
         assert_eq!(draft.read().unwrap(), edited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_edit_base_error_still_returns_ok_with_warning_and_new_base() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, home, _md_dir, _) = seed_workspace(std_workflow(), "", None);
+        let svc = CadetService::new(home);
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Base error test".into(),
+                    body: "initial".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        let PreparedExternalEdit::Ready {
+            original, draft, ..
+        } = svc
+            .prepare_external_edit("md", &created.created.uid, &[], &[])
+            .unwrap()
+        else {
+            panic!("expected Ready");
+        };
+
+        let edited = original.text.replace("initial", "saved despite ro dir");
+        std::fs::write(draft.path(), &edited).unwrap();
+        std::fs::set_permissions(draft.dir(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let outcome = svc.merge_external_edit(
+            "md",
+            &created.created.uid,
+            original,
+            &draft,
+            edited.clone(),
+            today(),
+        );
+        std::fs::set_permissions(draft.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let outcome = outcome.expect("save_edit succeeded so outcome must be Ok");
+        assert_eq!(outcome.new_base, edited);
+        assert!(!outcome.warnings.is_empty());
+        assert!(
+            outcome
+                .detail
+                .unwrap()
+                .task
+                .body
+                .contains("saved despite ro dir")
+        );
     }
 }

@@ -28,9 +28,10 @@ use crate::prefs::{
 };
 use crate::remote::{RemoteProblem, SaveClaim, SourceForm};
 use crate::service::{
-    CadetWorker, CreateDraft, ExternalMergeError, PreparedExternalEdit, ProjectSnapshot,
-    ServiceError, SourceLoad, TagChange, TaskRef, UndoAnswer, UndoOutcome, UndoQuestion,
-    WorkerCommand, WorkerEnqueue, WorkerEvent, now_ms, project_display_name, today_local,
+    CadetService, CadetWorker, CreateDraft, ExternalMergeError, PreparedExternalEdit,
+    ProjectSnapshot, ServiceError, SourceLoad, TagChange, TaskRef, UndoAnswer, UndoOutcome,
+    UndoQuestion, WorkerCommand, WorkerEnqueue, WorkerEvent, now_ms, project_display_name,
+    today_local,
 };
 use crate::shortcuts::{
     AppAction, CTX_APP, CTX_DETAIL, CTX_LIST, CommandContext, DetailAction, GlobalAction,
@@ -65,13 +66,64 @@ const LEAVE_TICK: Duration = Duration::from_millis(400);
 const SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const SOURCE_INTERVAL: Duration = Duration::from_secs(60);
 const SOURCE_FOCUS_AGE: Duration = Duration::from_secs(10);
-const MAX_EXTERNAL_LOCK_RETRIES: u8 = 5;
+const LOCK_BUSY_NOTIFY_AFTER: Duration = Duration::from_secs(10);
+const MAX_LOCK_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 struct ActiveExternalEdit {
+    project_id: String,
+    uid: String,
     original: TaskText,
     draft: Draft,
-    lock_retries: u8,
+    lock_retries: u32,
+    lock_retry_started_at: Option<Instant>,
     lock_retry_notified: bool,
+    last_retry_text: Option<String>,
+}
+
+impl ActiveExternalEdit {
+    fn reset_lock_retry(&mut self) {
+        self.lock_retries = 0;
+        self.lock_retry_started_at = None;
+        self.lock_retry_notified = false;
+        self.last_retry_text = None;
+    }
+
+    fn prepare_retry(&mut self, edited: &str) {
+        if self.last_retry_text.as_deref() != Some(edited) {
+            self.lock_retries = 0;
+            self.lock_retry_started_at = None;
+            self.lock_retry_notified = false;
+            self.last_retry_text = Some(edited.to_string());
+        }
+    }
+
+    fn next_lock_delay(&mut self) -> (Duration, bool) {
+        let started = *self.lock_retry_started_at.get_or_insert_with(Instant::now);
+        let delay = Duration::from_millis(200u64.saturating_mul(1u64 << self.lock_retries.min(5)))
+            .min(MAX_LOCK_RETRY_DELAY);
+        self.lock_retries = self.lock_retries.saturating_add(1);
+        let notify = !self.lock_retry_notified && started.elapsed() >= LOCK_BUSY_NOTIFY_AFTER;
+        if notify {
+            self.lock_retry_notified = true;
+        }
+        (delay, notify)
+    }
+}
+
+struct ExternalEditStore {
+    draft_watcher: DraftWatcher,
+    edits: HashMap<PathBuf, ActiveExternalEdit>,
+    headless_merges: usize,
+}
+
+impl ExternalEditStore {
+    fn new() -> Self {
+        Self {
+            draft_watcher: DraftWatcher::new(),
+            edits: HashMap::new(),
+            headless_merges: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -212,9 +264,11 @@ pub struct MainWindowController {
     shortcuts: Rc<ShortcutRuntime>,
     slot: Rc<RefCell<SecondaryWindowSlot>>,
     active_view: Rc<RefCell<Option<WeakEntity<CadetWindow>>>>,
+    external_edits: Rc<RefCell<ExternalEditStore>>,
     pending_quick_create: Rc<Cell<bool>>,
     today_override: Cell<Option<jiff::civil::Date>>,
     _close_sub: Subscription,
+    _draft_watch_task: Task<()>,
 }
 
 impl MainWindowController {
@@ -238,14 +292,39 @@ impl MainWindowController {
             }
         });
 
+        let external_edits = Rc::new(RefCell::new(ExternalEditStore::new()));
+        let draft_watch_rx = external_edits.borrow().draft_watcher.events();
+        let watch_view = Rc::clone(&active_view);
+        let watch_store = Rc::clone(&external_edits);
+        let watch_home = config.cadet_home.clone();
+        let draft_watch_task = cx.spawn(async move |cx| {
+            while let Ok(event) = draft_watch_rx.recv().await {
+                let maybe_view = watch_view.borrow().as_ref().and_then(WeakEntity::upgrade);
+                if let Some(view) = maybe_view {
+                    view.update(cx, |this, cx| {
+                        this.handle_draft_watch_event(event, cx);
+                    });
+                } else {
+                    handle_headless_draft_event(
+                        event,
+                        &watch_store,
+                        watch_home.clone(),
+                        cx.clone(),
+                    );
+                }
+            }
+        });
+
         let controller = Rc::new(Self {
             config,
             shortcuts,
             slot,
             active_view,
+            external_edits,
             pending_quick_create,
             today_override: Cell::new(None),
             _close_sub: close_sub,
+            _draft_watch_task: draft_watch_task,
         });
 
         let view_source = Rc::clone(&controller.active_view);
@@ -363,10 +442,17 @@ impl MainWindowController {
         let config = self.config.clone();
         let shortcuts = Rc::clone(&self.shortcuts);
         let active_view = Rc::clone(&self.active_view);
+        let external_edits = Rc::clone(&self.external_edits);
         let today_override = self.today_override.get();
         let open_task = cx.open_window(options, move |window, cx| {
             let view: Entity<CadetWindow> = cx.new(|cx| {
-                let mut win = CadetWindow::new_with_shortcuts(config, shortcuts, window, cx);
+                let mut win = CadetWindow::init_with_shortcuts(
+                    config,
+                    shortcuts,
+                    Some(external_edits),
+                    window,
+                    cx,
+                );
                 if let Some(date) = today_override {
                     win.set_today_override(Some(date));
                 }
@@ -452,7 +538,25 @@ impl MainWindowController {
         if has_main_window {
             self.with_main_window(cx, |this, window, cx| this.leave(Leave::Quit, window, cx));
         } else {
-            cx.quit();
+            self.external_edits.borrow().draft_watcher.flush_all_sync();
+            let store = Rc::clone(&self.external_edits);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            cx.spawn(async move |cx| {
+                loop {
+                    let pending = {
+                        let s = store.borrow();
+                        s.headless_merges + s.draft_watcher.in_flight_events()
+                    };
+                    if pending == 0 || Instant::now() >= deadline {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
         }
     }
 
@@ -478,6 +582,88 @@ impl MainWindowController {
     }
 }
 
+fn handle_headless_draft_event(
+    event: DraftWatchEvent,
+    store: &Rc<RefCell<ExternalEditStore>>,
+    cadet_home: PathBuf,
+    cx: gpui::AsyncApp,
+) {
+    match event {
+        DraftWatchEvent::ReadyToMerge {
+            draft_path,
+            project_id,
+            uid,
+            edited,
+        } => {
+            let (original, draft) = {
+                let mut s = store.borrow_mut();
+                let Some(edit) = s.edits.get_mut(&draft_path) else {
+                    s.draft_watcher
+                        .finish_merge(&draft_path, MergeOutcome::Failed);
+                    s.draft_watcher.ack_event();
+                    return;
+                };
+                edit.prepare_retry(&edited);
+                let pair = (edit.original.clone(), edit.draft.clone());
+                s.headless_merges += 1;
+                pair
+            };
+            let (tx, rx) = async_channel::bounded(1);
+            let today = today_local();
+            let merge_edited = edited.clone();
+            let merge_proj = project_id.clone();
+            let merge_uid = uid.clone();
+            std::thread::spawn(move || {
+                let service = CadetService::new(cadet_home);
+                let res = service.merge_external_edit(
+                    &merge_proj,
+                    &merge_uid,
+                    original,
+                    &draft,
+                    merge_edited,
+                    today,
+                );
+                let _ = tx.send_blocking(res);
+            });
+            store.borrow().draft_watcher.ack_event();
+            let store_done = Rc::clone(store);
+            cx.spawn(async move |_| {
+                let res = rx.recv().await;
+                let mut s = store_done.borrow_mut();
+                s.headless_merges = s.headless_merges.saturating_sub(1);
+                match res {
+                    Ok(Ok(outcome)) => {
+                        if let Some(edit) = s.edits.get_mut(&draft_path) {
+                            edit.original.text = outcome.new_base.clone();
+                            edit.reset_lock_retry();
+                        }
+                        s.draft_watcher.finish_merge(
+                            &draft_path,
+                            MergeOutcome::Merged(outcome.new_base.into_bytes()),
+                        );
+                    }
+                    Ok(Err(ExternalMergeError::LockBusy { .. })) => {
+                        s.draft_watcher
+                            .finish_merge(&draft_path, MergeOutcome::RetryPending);
+                        if let Some(edit) = s.edits.get_mut(&draft_path) {
+                            let (delay, _) = edit.next_lock_delay();
+                            s.draft_watcher.schedule_retry(&draft_path, delay);
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        s.draft_watcher
+                            .finish_merge(&draft_path, MergeOutcome::Failed);
+                    }
+                }
+            })
+            .detach();
+        }
+        DraftWatchEvent::InvalidUtf8 { .. } => {
+            store.borrow().draft_watcher.ack_event();
+        }
+    }
+}
+
 pub struct CadetWindow {
     config: DesktopConfig,
     window_handle: AnyWindowHandle,
@@ -490,8 +676,7 @@ pub struct CadetWindow {
     worker: CadetWorker,
     watcher: Option<ProjectWatcher>,
     watcher_notice: Option<String>,
-    draft_watcher: DraftWatcher,
-    external_edits: HashMap<(String, String), ActiveExternalEdit>,
+    external_edits: Rc<RefCell<ExternalEditStore>>,
     startup_pending_edits_shown: bool,
     shortcuts: Rc<ShortcutRuntime>,
     settings_controller: SettingsWindowController,
@@ -580,7 +765,7 @@ impl CadetWindow {
             let _ = weak_global.update(app, |_, cx| cx.notify());
         });
 
-        Self::init_with_shortcuts(config, shortcuts, window, cx)
+        Self::init_with_shortcuts(config, shortcuts, None, window, cx)
     }
 
     pub fn new_with_shortcuts(
@@ -589,12 +774,13 @@ impl CadetWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::init_with_shortcuts(config, shortcuts, window, cx)
+        Self::init_with_shortcuts(config, shortcuts, None, window, cx)
     }
 
     fn init_with_shortcuts(
         config: DesktopConfig,
         shortcuts: Rc<ShortcutRuntime>,
+        shared_external_edits: Option<Rc<RefCell<ExternalEditStore>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -682,19 +868,25 @@ impl CadetWindow {
             }));
         }
 
-        let draft_watcher = DraftWatcher::new();
-        let draft_watch_rx = draft_watcher.events();
-        tasks.push(cx.spawn_in(window, async move |weak, cx| {
-            while let Ok(event) = draft_watch_rx.recv().await {
-                if update_here(&weak, cx, |this, window, cx| {
-                    this.handle_draft_watch_event(event, window, cx);
-                })
-                .is_none()
-                {
-                    break;
-                }
+        let external_edits = match shared_external_edits {
+            Some(store) => store,
+            None => {
+                let store = Rc::new(RefCell::new(ExternalEditStore::new()));
+                let draft_watch_rx = store.borrow().draft_watcher.events();
+                tasks.push(cx.spawn_in(window, async move |weak, cx| {
+                    while let Ok(event) = draft_watch_rx.recv().await {
+                        if update_here(&weak, cx, |this, _, cx| {
+                            this.handle_draft_watch_event(event, cx);
+                        })
+                        .is_none()
+                        {
+                            break;
+                        }
+                    }
+                }));
+                store
             }
-        }));
+        };
 
         let search_sub = cx.subscribe_in(
             &search_input,
@@ -759,8 +951,7 @@ impl CadetWindow {
             worker,
             watcher,
             watcher_notice,
-            draft_watcher,
-            external_edits: HashMap::new(),
+            external_edits,
             startup_pending_edits_shown: false,
             shortcuts,
             settings_controller,
@@ -2127,42 +2318,54 @@ impl CadetWindow {
             );
             return;
         }
-        let key = (task.project_id.clone(), task.uid.clone());
-        if let Some(existing) = self.external_edits.get(&key) {
-            self.launch_external_editor(existing.draft.path().to_path_buf(), cx);
-            return;
-        }
+        let (watched_for_task, watched_dirs) = {
+            let store = self.external_edits.borrow();
+            let for_task: Vec<(Draft, TaskText)> = store
+                .edits
+                .values()
+                .filter(|e| e.project_id == task.project_id && e.uid == task.uid)
+                .map(|e| (e.draft.clone(), e.original.clone()))
+                .collect();
+            let dirs: Vec<PathBuf> = store
+                .edits
+                .values()
+                .map(|e| e.draft.dir().to_path_buf())
+                .collect();
+            (for_task, dirs)
+        };
         self.send_worker(WorkerCommand::PrepareExternalEdit {
             project_id: task.project_id.clone(),
             uid: task.uid.clone(),
+            watched_for_task,
+            watched_dirs,
         });
         cx.notify();
     }
 
-    fn handle_draft_watch_event(
-        &mut self,
-        event: DraftWatchEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_draft_watch_event(&mut self, event: DraftWatchEvent, cx: &mut Context<Self>) {
         match event {
             DraftWatchEvent::ReadyToMerge {
+                draft_path,
                 project_id,
                 uid,
                 edited,
             } => {
-                let key = (project_id.clone(), uid.clone());
-                let Some(edit) = self.external_edits.get_mut(&key) else {
-                    self.draft_watcher
-                        .finish_merge(&project_id, &uid, MergeOutcome::Failed);
-                    self.draft_watcher.ack_event();
-                    return;
+                let (original, draft) = {
+                    let mut store = self.external_edits.borrow_mut();
+                    let Some(edit) = store.edits.get_mut(&draft_path) else {
+                        store
+                            .draft_watcher
+                            .finish_merge(&draft_path, MergeOutcome::Failed);
+                        store.draft_watcher.ack_event();
+                        return;
+                    };
+                    edit.prepare_retry(&edited);
+                    (edit.original.clone(), edit.draft.clone())
                 };
-                let original = edit.original.clone();
-                let draft = edit.draft.clone();
                 let generation = self.model.next_project_gen(&project_id);
                 let today = self.today();
                 self.send_worker(WorkerCommand::MergeExternalEdit {
+                    draft_path,
                     project_id,
                     uid,
                     original,
@@ -2171,19 +2374,31 @@ impl CadetWindow {
                     generation,
                     today,
                 });
-                self.draft_watcher.ack_event();
+                self.external_edits.borrow().draft_watcher.ack_event();
                 cx.notify();
             }
-            DraftWatchEvent::InvalidUtf8 { path, .. } => {
-                self.draft_watcher.ack_event();
+            DraftWatchEvent::InvalidUtf8 { draft_path, .. } => {
+                self.external_edits.borrow().draft_watcher.ack_event();
                 self.show_toast(
                     format!(
                         "External edit is not valid UTF-8; kept in {}.",
-                        path.display()
+                        draft_path.display()
                     ),
                     true,
                     cx,
                 );
+            }
+        }
+    }
+
+    fn unwatch_gone_drafts(&mut self, gone: &[PathBuf]) {
+        if gone.is_empty() {
+            return;
+        }
+        let mut store = self.external_edits.borrow_mut();
+        for path in gone {
+            if let Some(removed) = store.edits.remove(path) {
+                store.draft_watcher.unwatch(path, removed.draft.dir());
             }
         }
     }
@@ -2375,8 +2590,8 @@ impl CadetWindow {
 
     // `false` means that the window stays for now and goes by itself when it can.
     fn may_leave(&mut self, how: Leave, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.leaving.is_none() {
-            self.draft_watcher.flush_all_sync();
+        if how == Leave::Quit && self.leaving.is_none() {
+            self.external_edits.borrow().draft_watcher.flush_all_sync();
         }
         if let Some(leaving) = self.leaving.as_mut() {
             if leaving.how < how {
@@ -2472,7 +2687,11 @@ impl CadetWindow {
             .unanswered_writes
             .len()
             .saturating_sub(cancelled.count());
-        unanswered + self.unsent_changes() + self.draft_watcher.in_flight_events()
+        let store = self.external_edits.borrow();
+        unanswered
+            + self.unsent_changes()
+            + store.draft_watcher.in_flight_events()
+            + store.headless_merges
     }
 
     fn unsent_source_form(&self, cx: &App) -> Option<Entity<SourcesView>> {
@@ -3514,7 +3733,10 @@ impl CadetWindow {
                             .map(|p| p.display().to_string())
                             .collect();
                         self.show_toast(
-                            format!("Unsaved external edit(s) kept in {}", paths.join(", ")),
+                            format!(
+                                "Unsaved external edit(s) kept in {} — put the text into the task or delete the file.",
+                                paths.join(", ")
+                            ),
                             false,
                             cx,
                         );
@@ -3941,129 +4163,138 @@ impl CadetWindow {
                     false,
                     cx,
                 ),
+                Ok(PreparedExternalEdit::Reuse { draft, gone_drafts }) => {
+                    self.unwatch_gone_drafts(&gone_drafts);
+                    self.launch_external_editor(draft.path().to_path_buf(), cx);
+                }
                 Ok(PreparedExternalEdit::Ready {
                     key,
                     original,
                     draft,
                     others,
+                    gone_drafts,
                 }) => {
-                    let map_key = (project_id.clone(), uid.clone());
-                    if let Some(existing) = self.external_edits.get(&map_key) {
-                        draft.discard();
-                        self.launch_external_editor(existing.draft.path().to_path_buf(), cx);
-                    } else {
-                        let path = draft.path().to_path_buf();
-                        let dir = draft.dir().to_path_buf();
-                        let base = original.text.as_bytes().to_vec();
-                        self.draft_watcher.watch(
+                    self.unwatch_gone_drafts(&gone_drafts);
+                    let path = draft.path().to_path_buf();
+                    let dir = draft.dir().to_path_buf();
+                    let base = original.text.as_bytes().to_vec();
+                    {
+                        let mut store = self.external_edits.borrow_mut();
+                        store.draft_watcher.watch(
+                            path.clone(),
                             project_id.clone(),
                             uid.clone(),
                             dir,
-                            path.clone(),
                             base,
                         );
-                        self.external_edits.insert(
-                            map_key,
+                        store.edits.insert(
+                            path.clone(),
                             ActiveExternalEdit {
+                                project_id,
+                                uid,
                                 original,
                                 draft,
                                 lock_retries: 0,
+                                lock_retry_started_at: None,
                                 lock_retry_notified: false,
+                                last_retry_text: None,
                             },
                         );
-                        if !others.is_empty() {
-                            let paths: Vec<String> =
-                                others.iter().map(|p| p.display().to_string()).collect();
-                            self.show_toast(
-                                format!(
-                                    "Another edit of {key} is still open or was not saved; its text is in {}",
-                                    paths.join(", ")
-                                ),
-                                false,
-                                cx,
-                            );
-                        }
-                        self.launch_external_editor(path, cx);
                     }
+                    if !others.is_empty() {
+                        let paths: Vec<String> =
+                            others.iter().map(|p| p.display().to_string()).collect();
+                        self.show_toast(
+                            format!(
+                                "Another edit of {key} is still open or was not saved; its text is in {}",
+                                paths.join(", ")
+                            ),
+                            false,
+                            cx,
+                        );
+                    }
+                    self.launch_external_editor(path, cx);
                 }
                 Err(err) => self.show_toast(err.to_string(), true, cx),
             },
             WorkerEvent::ExternalEditMerged {
+                draft_path,
                 project_id,
                 uid,
                 generation,
                 result,
-            } => {
-                let map_key = (project_id.clone(), uid.clone());
-                match result {
-                    Ok(outcome) => {
-                        self.show_own_change(generation, outcome.snapshot, window, cx);
-                        self.sync_snapshot_can_undo(&project_id, outcome.detail.can_undo);
-                        if let Some(editor) = self.detail_editor.as_mut()
-                            && editor.matches(&project_id, &uid)
-                        {
-                            editor.apply_external_mutation_detail(
-                                outcome.detail.clone(),
-                                Some(&outcome.pre_revision),
-                                window,
-                                cx,
-                            );
-                            if matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid)
-                            {
-                                self.model.active_detail = Some(outcome.detail);
-                            }
-                        }
-                        if let Some(base_err) = outcome.base_error {
-                            self.draft_watcher.finish_merge(
-                                &project_id,
-                                &uid,
-                                MergeOutcome::Failed,
-                            );
-                            self.show_toast(base_err, true, cx);
-                        } else {
-                            if let Some(edit) = self.external_edits.get_mut(&map_key) {
-                                edit.original.text = outcome.new_base.clone();
-                                edit.lock_retries = 0;
-                                edit.lock_retry_notified = false;
-                            }
-                            self.draft_watcher.finish_merge(
-                                &project_id,
-                                &uid,
-                                MergeOutcome::Merged(outcome.new_base.into_bytes()),
-                            );
-                        }
+            } => match result {
+                Ok(outcome) => {
+                    self.sync_snapshot_can_undo(&project_id, outcome.can_undo);
+                    if let Some(snapshot) = outcome.snapshot {
+                        self.show_own_change(generation, snapshot, window, cx);
                     }
-                    Err(ExternalMergeError::LockBusy { path }) => {
-                        self.draft_watcher.finish_merge(
-                            &project_id,
-                            &uid,
-                            MergeOutcome::RetryPending,
+                    if let Some(detail) = outcome.detail
+                        && let Some(editor) = self.detail_editor.as_mut()
+                        && editor.matches(&project_id, &uid)
+                    {
+                        editor.apply_external_mutation_detail(
+                            detail.clone(),
+                            outcome.pre_revision.as_ref(),
+                            window,
+                            cx,
                         );
-                        if let Some(edit) = self.external_edits.get_mut(&map_key) {
-                            if edit.lock_retries < MAX_EXTERNAL_LOCK_RETRIES {
-                                let delay = Duration::from_millis(200 << edit.lock_retries);
-                                edit.lock_retries += 1;
-                                self.draft_watcher.schedule_retry(&project_id, &uid, delay);
-                            } else if !edit.lock_retry_notified {
-                                edit.lock_retry_notified = true;
-                                self.show_toast(
-                                    format!(
-                                        "Project is locked; your edit is kept in {}.",
-                                        path.display()
-                                    ),
-                                    true,
-                                    cx,
-                                );
-                            }
+                        if matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid)
+                        {
+                            self.model.active_detail = Some(detail);
                         }
                     }
-                    Err(err) => {
-                        self.draft_watcher
-                            .finish_merge(&project_id, &uid, MergeOutcome::Failed);
-                        self.show_toast(err.to_string(), true, cx);
+                    {
+                        let mut store = self.external_edits.borrow_mut();
+                        if let Some(edit) = store.edits.get_mut(&draft_path) {
+                            edit.original.text = outcome.new_base.clone();
+                            edit.reset_lock_retry();
+                        }
+                        store.draft_watcher.finish_merge(
+                            &draft_path,
+                            MergeOutcome::Merged(outcome.new_base.into_bytes()),
+                        );
+                    }
+                    if !outcome.warnings.is_empty() {
+                        self.show_toast(outcome.warnings.join(" "), true, cx);
                     }
                 }
-            }
+                Err(ExternalMergeError::LockBusy { path }) => {
+                    let (delay, notify) = {
+                        let mut store = self.external_edits.borrow_mut();
+                        store
+                            .draft_watcher
+                            .finish_merge(&draft_path, MergeOutcome::RetryPending);
+                        store
+                            .edits
+                            .get_mut(&draft_path)
+                            .map_or((Duration::from_secs(5), false), |edit| {
+                                edit.next_lock_delay()
+                            })
+                    };
+                    self.external_edits
+                        .borrow()
+                        .draft_watcher
+                        .schedule_retry(&draft_path, delay);
+                    if notify {
+                        self.show_toast(
+                            format!(
+                                "Project is locked; your edit is kept in {}.",
+                                path.display()
+                            ),
+                            true,
+                            cx,
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.external_edits
+                        .borrow()
+                        .draft_watcher
+                        .finish_merge(&draft_path, MergeOutcome::Failed);
+                    self.show_toast(err.to_string(), true, cx);
+                }
+            },
         }
         if self.model.route == Route::List && self.route_context != CTX_LIST {
             self.page_closed(window, cx);
@@ -8518,7 +8749,27 @@ type = "list<string>"
         std::fs::write(&draft_path, &edited).unwrap();
 
         let draft_str = draft_path.display().to_string();
-        wait_until(&mut vcx, Duration::from_secs(15), |vcx| {
+        wait_until(&mut vcx, Duration::from_secs(20), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model()
+                    .transient_toast
+                    .as_deref()
+                    .is_some_and(|m| m.contains("locked") && m.contains(&draft_str))
+            })
+        });
+
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.toast = None;
+                w.toast_task = None;
+                w.model.transient_toast = None;
+                cx.notify();
+            });
+        });
+
+        let edited_second = edited.replace("during lock", "second save during lock");
+        std::fs::write(&draft_path, &edited_second).unwrap();
+        wait_until(&mut vcx, Duration::from_secs(20), |vcx| {
             view.read_with(vcx, |w, _| {
                 w.model()
                     .transient_toast
@@ -8528,16 +8779,14 @@ type = "list<string>"
         });
         drop(lock);
 
-        let edited2 = edited.replace("during lock", "after lock");
-        std::fs::write(&draft_path, &edited2).unwrap();
-        wait_until(&mut vcx, Duration::from_secs(5), |_| {
+        wait_until(&mut vcx, Duration::from_secs(10), |_| {
             std::fs::read_to_string(&task_path)
                 .unwrap()
-                .contains("after lock")
+                .contains("second save during lock")
         });
 
         std::fs::remove_file(&task_path).unwrap();
-        let edited3 = edited2.replace("after lock", "after delete");
+        let edited3 = edited_second.replace("second save during lock", "after delete");
         std::fs::write(&draft_path, &edited3).unwrap();
         wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
             view.read_with(vcx, |w, _| {
@@ -8612,10 +8861,10 @@ type = "list<string>"
         let draft_str = draft_path.display().to_string();
         wait_until(&mut vcx2, Duration::from_secs(5), |vcx| {
             view2.read_with(vcx, |w, _| {
-                w.model()
-                    .transient_toast
-                    .as_deref()
-                    .is_some_and(|m| m.contains(&draft_str))
+                w.model().transient_toast.as_deref().is_some_and(|m| {
+                    m.contains(&draft_str)
+                        && m.contains("put the text into the task or delete the file")
+                })
             })
         });
         assert!(
@@ -8699,5 +8948,260 @@ type = "list<string>"
                 .unwrap()
                 .contains("before external")
         });
+    }
+
+    #[gpui::test]
+    fn external_editor_reopen_after_external_change_creates_fresh_copy_and_watches_both(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Reopen test".into(),
+                    body: "line one\nline two\nline three".into(),
+                    ..Default::default()
+                },
+                today_local(),
+            )
+            .unwrap();
+        let detail = svc.load_task_detail("md", &created.created.uid).unwrap();
+        let task_path = PathBuf::from(detail.file_path.unwrap());
+
+        let log_file = dir.path().join("reopen-paths.log");
+        let script = write_script_editor(
+            dir.path(),
+            "editor-reopen.sh",
+            &format!("printf '%s\\n' \"$1\" >> '{}'", log_file.display()),
+        );
+
+        let (view, _handle, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| !w.model().snapshot.projects.is_empty())
+        });
+
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.set_external_editor_override(Some(Some(script.to_string_lossy().into_owned())));
+                w.open_external_editor(&created.created, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |_| {
+            std::fs::read_to_string(&log_file)
+                .map(|s| s.lines().count() == 1)
+                .unwrap_or(false)
+        });
+
+        let external = std::fs::read_to_string(&task_path)
+            .unwrap()
+            .replace("state: todo", "state: doing");
+        std::fs::write(&task_path, &external).unwrap();
+
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.open_external_editor(&created.created, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |_| {
+            std::fs::read_to_string(&log_file)
+                .map(|s| s.lines().count() == 2)
+                .unwrap_or(false)
+        });
+
+        let lines: Vec<PathBuf> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(PathBuf::from)
+            .collect();
+        assert_ne!(lines[0], lines[1]);
+        assert!(
+            std::fs::read_to_string(&lines[1])
+                .unwrap()
+                .contains("state: doing")
+        );
+
+        let edit1 = std::fs::read_to_string(&lines[0])
+            .unwrap()
+            .replace("line one", "LINE ONE");
+        std::fs::write(&lines[0], &edit1).unwrap();
+        wait_until(&mut vcx, Duration::from_secs(5), |_| {
+            std::fs::read_to_string(&task_path)
+                .unwrap()
+                .contains("LINE ONE")
+        });
+
+        let edit2 = std::fs::read_to_string(&lines[1])
+            .unwrap()
+            .replace("line three", "LINE THREE");
+        std::fs::write(&lines[1], &edit2).unwrap();
+        wait_until(&mut vcx, Duration::from_secs(5), |_| {
+            let now = std::fs::read_to_string(&task_path).unwrap();
+            now.contains("LINE ONE") && now.contains("LINE THREE") && now.contains("state: doing")
+        });
+    }
+
+    #[gpui::test]
+    fn external_editor_gone_copy_opens_fresh_copy_and_sweep_skips_watched(cx: &mut TestAppContext) {
+        let (dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Gone copy test".into(),
+                    body: "initial".into(),
+                    ..Default::default()
+                },
+                today_local(),
+            )
+            .unwrap();
+
+        let log_file = dir.path().join("gone-paths.log");
+        let script = write_script_editor(
+            dir.path(),
+            "editor-gone.sh",
+            &format!("printf '%s\\n' \"$1\" >> '{}'", log_file.display()),
+        );
+
+        let (view, _handle, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| !w.model().snapshot.projects.is_empty())
+        });
+
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.set_external_editor_override(Some(Some(script.to_string_lossy().into_owned())));
+                w.open_external_editor(&created.created, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |_| {
+            std::fs::read_to_string(&log_file)
+                .map(|s| s.lines().count() == 1)
+                .unwrap_or(false)
+        });
+        let first_path = PathBuf::from(std::fs::read_to_string(&log_file).unwrap().trim());
+        std::fs::remove_dir_all(first_path.parent().unwrap()).unwrap();
+
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.open_external_editor(&created.created, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |_| {
+            std::fs::read_to_string(&log_file)
+                .map(|s| s.lines().count() == 2)
+                .unwrap_or(false)
+        });
+        let lines: Vec<PathBuf> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(PathBuf::from)
+            .collect();
+        assert_ne!(lines[0], lines[1]);
+        assert!(lines[1].exists());
+
+        let future = SystemTime::now() + Duration::from_secs(8 * 24 * 60 * 60);
+        Draft::sweep_excluding(&home, future, &[lines[1].parent().unwrap().to_path_buf()]);
+        assert!(lines[1].exists());
+    }
+
+    #[gpui::test]
+    fn external_editor_keeps_watching_after_window_closes_without_quitting(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Cmd-W test".into(),
+                    body: "before close".into(),
+                    ..Default::default()
+                },
+                today_local(),
+            )
+            .unwrap();
+        let detail = svc.load_task_detail("md", &created.created.uid).unwrap();
+        let task_path = PathBuf::from(detail.file_path.unwrap());
+
+        let record_file = dir.path().join("cmdw-draft-path.txt");
+        let script = write_script_editor(
+            dir.path(),
+            "editor-cmdw.sh",
+            &format!("printf '%s' \"$1\" > '{}'", record_file.display()),
+        );
+
+        cx.executor().allow_parking();
+        cx.update(gpui_component::init);
+        let controller = cx.update(|cx| {
+            let ctrl = MainWindowController::new(
+                DesktopConfig {
+                    cadet_home: home.clone(),
+                    enable_global_hotkeys: false,
+                    enable_watcher: false,
+                    watcher_poll_interval: None,
+                },
+                cx,
+            );
+            ctrl.open_or_focus(cx);
+            ctrl
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if controller
+                .active_view()
+                .is_some_and(|v| v.read_with(cx, |w, _| !w.model().snapshot.projects.is_empty()))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out opening main window");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let view = controller.active_view().unwrap();
+        cx.update(|cx| {
+            view.update(cx, |w, cx| {
+                w.set_external_editor_override(Some(Some(script.to_string_lossy().into_owned())));
+                w.open_external_editor(&created.created, cx);
+            });
+        });
+
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while !record_file.exists() {
+            cx.run_until_parked();
+            assert!(Instant::now() < deadline2, "timed out waiting for editor");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let draft_path = PathBuf::from(std::fs::read_to_string(&record_file).unwrap());
+
+        cx.update(|cx| {
+            controller.close_active_window(cx);
+        });
+        let deadline3 = Instant::now() + Duration::from_secs(5);
+        while controller.active_view().is_some() {
+            cx.run_until_parked();
+            assert!(Instant::now() < deadline3, "timed out closing window");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let edited = std::fs::read_to_string(&draft_path)
+            .unwrap()
+            .replace("before close", "saved after window closed");
+        std::fs::write(&draft_path, &edited).unwrap();
+
+        let deadline4 = Instant::now() + Duration::from_secs(5);
+        while !std::fs::read_to_string(&task_path)
+            .unwrap()
+            .contains("saved after window closed")
+        {
+            cx.run_until_parked();
+            assert!(Instant::now() < deadline4, "timed out merging after Cmd+W");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

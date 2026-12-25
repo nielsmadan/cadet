@@ -1,7 +1,7 @@
 use async_channel::{Receiver, Sender};
 use notify::{Event, RecursiveMode, Watcher};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -11,19 +11,18 @@ use std::time::{Duration, Instant};
 const STABILITY_DEBOUNCE: Duration = Duration::from_millis(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-pub type DraftKey = (String, String);
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DraftWatchEvent {
     ReadyToMerge {
+        draft_path: PathBuf,
         project_id: String,
         uid: String,
         edited: String,
     },
     InvalidUtf8 {
+        draft_path: PathBuf,
         project_id: String,
         uid: String,
-        path: PathBuf,
     },
 }
 
@@ -35,17 +34,21 @@ pub enum MergeOutcome {
 
 enum DraftWatchMsg {
     Watch {
-        key: DraftKey,
+        draft_path: PathBuf,
+        project_id: String,
+        uid: String,
         dir: PathBuf,
-        file: PathBuf,
         base: Vec<u8>,
     },
+    Unwatch {
+        draft_path: PathBuf,
+    },
     FinishMerge {
-        key: DraftKey,
+        draft_path: PathBuf,
         outcome: MergeOutcome,
     },
     Retry {
-        key: DraftKey,
+        draft_path: PathBuf,
         delay: Duration,
     },
     FlushAll(mpsc::SyncSender<()>),
@@ -55,9 +58,10 @@ enum DraftWatchMsg {
 }
 
 struct WatchedDraft {
-    key: DraftKey,
+    draft_path: PathBuf,
+    project_id: String,
+    uid: String,
     dir: PathBuf,
-    file: PathBuf,
     last_merged_bytes: Vec<u8>,
     last_attempted_bytes: Option<Vec<u8>>,
     pending_bytes: Option<Vec<u8>>,
@@ -120,33 +124,43 @@ impl DraftWatcher {
 
     pub fn watch(
         &mut self,
+        draft_path: PathBuf,
         project_id: String,
         uid: String,
         dir: PathBuf,
-        file: PathBuf,
         base: Vec<u8>,
     ) {
         if let Some(watcher) = self._watcher.as_mut() {
             let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
         }
         let _ = self.msg_tx.send(DraftWatchMsg::Watch {
-            key: (project_id, uid),
+            draft_path,
+            project_id,
+            uid,
             dir,
-            file,
             base,
         });
     }
 
-    pub fn finish_merge(&self, project_id: &str, uid: &str, outcome: MergeOutcome) {
+    pub fn unwatch(&mut self, draft_path: &Path, dir: &Path) {
+        if let Some(watcher) = self._watcher.as_mut() {
+            let _ = watcher.unwatch(dir);
+        }
+        let _ = self.msg_tx.send(DraftWatchMsg::Unwatch {
+            draft_path: draft_path.to_path_buf(),
+        });
+    }
+
+    pub fn finish_merge(&self, draft_path: &Path, outcome: MergeOutcome) {
         let _ = self.msg_tx.send(DraftWatchMsg::FinishMerge {
-            key: (project_id.to_string(), uid.to_string()),
+            draft_path: draft_path.to_path_buf(),
             outcome,
         });
     }
 
-    pub fn schedule_retry(&self, project_id: &str, uid: &str, delay: Duration) {
+    pub fn schedule_retry(&self, draft_path: &Path, delay: Duration) {
         let _ = self.msg_tx.send(DraftWatchMsg::Retry {
-            key: (project_id.to_string(), uid.to_string()),
+            draft_path: draft_path.to_path_buf(),
             delay,
         });
     }
@@ -179,7 +193,7 @@ fn run_loop(
     event_tx: Sender<DraftWatchEvent>,
     in_flight_events: Arc<AtomicUsize>,
 ) {
-    let mut watched: HashMap<DraftKey, WatchedDraft> = HashMap::new();
+    let mut watched: HashMap<PathBuf, WatchedDraft> = HashMap::new();
     loop {
         let next_wait = if watched.is_empty() {
             None
@@ -210,17 +224,19 @@ fn run_loop(
         if let Some(msg) = msg {
             match msg {
                 DraftWatchMsg::Watch {
-                    key,
+                    draft_path,
+                    project_id,
+                    uid,
                     dir,
-                    file,
                     base,
                 } => {
                     watched.insert(
-                        key.clone(),
+                        draft_path.clone(),
                         WatchedDraft {
-                            key,
+                            draft_path,
+                            project_id,
+                            uid,
                             dir,
-                            file,
                             last_merged_bytes: base,
                             last_attempted_bytes: None,
                             pending_bytes: None,
@@ -230,8 +246,14 @@ fn run_loop(
                         },
                     );
                 }
-                DraftWatchMsg::FinishMerge { key, outcome } => {
-                    if let Some(draft) = watched.get_mut(&key) {
+                DraftWatchMsg::Unwatch { draft_path } => {
+                    watched.remove(&draft_path);
+                }
+                DraftWatchMsg::FinishMerge {
+                    draft_path,
+                    outcome,
+                } => {
+                    if let Some(draft) = watched.get_mut(&draft_path) {
                         draft.merging = false;
                         match outcome {
                             MergeOutcome::Merged(base) => {
@@ -239,15 +261,12 @@ fn run_loop(
                                 draft.last_attempted_bytes = None;
                                 check_draft(draft, now, false, &event_tx, &in_flight_events);
                             }
-                            MergeOutcome::RetryPending | MergeOutcome::Failed => {
-                                // Keep `last_attempted_bytes` so we don't spin on the same bytes;
-                                // only a new file edit or explicit `Retry` triggers another merge.
-                            }
+                            MergeOutcome::RetryPending | MergeOutcome::Failed => {}
                         }
                     }
                 }
-                DraftWatchMsg::Retry { key, delay } => {
-                    if let Some(draft) = watched.get_mut(&key) {
+                DraftWatchMsg::Retry { draft_path, delay } => {
+                    if let Some(draft) = watched.get_mut(&draft_path) {
                         draft.retry_at = Some(now + delay);
                     }
                 }
@@ -260,7 +279,7 @@ fn run_loop(
                 DraftWatchMsg::FsEvent(event) => {
                     for draft in watched.values_mut() {
                         if event.paths.iter().any(|p| {
-                            p == &draft.file || p == &draft.dir || p.starts_with(&draft.dir)
+                            p == &draft.draft_path || p == &draft.dir || p.starts_with(&draft.dir)
                         }) {
                             check_draft(draft, now, false, &event_tx, &in_flight_events);
                         }
@@ -291,7 +310,7 @@ fn check_draft(
     if draft.merging {
         return;
     }
-    let Ok(bytes) = std::fs::read(&draft.file) else {
+    let Ok(bytes) = std::fs::read(&draft.draft_path) else {
         draft.stable_at = None;
         return;
     };
@@ -320,22 +339,22 @@ fn check_draft(
         draft.stable_at = None;
         draft.retry_at = None;
         draft.last_attempted_bytes = Some(bytes.clone());
-        let (project_id, uid) = draft.key.clone();
         in_flight_events.fetch_add(1, Ordering::SeqCst);
         match String::from_utf8(bytes) {
             Ok(edited) => {
                 draft.merging = true;
                 let _ = event_tx.send_blocking(DraftWatchEvent::ReadyToMerge {
-                    project_id,
-                    uid,
+                    draft_path: draft.draft_path.clone(),
+                    project_id: draft.project_id.clone(),
+                    uid: draft.uid.clone(),
                     edited,
                 });
             }
             Err(_) => {
                 let _ = event_tx.send_blocking(DraftWatchEvent::InvalidUtf8 {
-                    project_id,
-                    uid,
-                    path: draft.file.clone(),
+                    draft_path: draft.draft_path.clone(),
+                    project_id: draft.project_id.clone(),
+                    uid: draft.uid.clone(),
                 });
             }
         }

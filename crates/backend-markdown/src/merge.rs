@@ -471,4 +471,13 @@ mod tests {
             with_other_change
         );
     }
+
+    #[test]
+    fn two_different_notes_appended_at_the_same_place_are_both_kept() {
+        let theirs = BASE.replace("three\n", "three\nnote A\n");
+        let mine = BASE.replace("three\n", "three\nnote B\n");
+        let merged = merge(BASE, &theirs, &mine).unwrap();
+        assert!(merged.contains("note A"), "merged: {merged:?}");
+        assert!(merged.contains("note B"), "merged: {merged:?}");
+    }
 }

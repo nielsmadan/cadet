@@ -190,10 +190,13 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   or the task is gone, nothing is written, the error names the copy, and the copy stays.
 - In `cadet-desktop`, each successful merge updates `.original` after the task is saved so the next
   save merges against what was last taken from the copy, while keeping the copy on disk for further
-  edits. Pending changes in watched copies are merged before quitting when possible, and unmerged
-  copies left in `<cadet home>/edits/` are named at the next start and when opening the task again
-  without auto-merging. Because the copy lives outside the project folder, an editor that only opens
-  files inside its own folder (such as a vault-based notes app) will not find it.
+  edits and watching it for as long as the app runs (including after closing the window without
+  quitting). Opening the same task again reuses the existing copy only when the copy still matches
+  `.original` and the task's file still has that text; otherwise it opens and watches a fresh copy.
+  Pending changes in watched copies are merged before quitting when possible, and unmerged copies
+  left in `<cadet home>/edits/` are named at every start and when opening the task again without
+  auto-merging. Because the copy lives outside the project folder, an editor that only opens files
+  inside its own folder (such as a vault-based notes app) will not find it.
 - `cadet edit <KEY> --body-file <path>` (with `-` for standard input, up to 1 MiB) reads the
   text before taking the lock and replaces only the description on the revision read under the
   lock, leaving fields, tags, dates, unknown frontmatter keys, and comments as they are. A leading
