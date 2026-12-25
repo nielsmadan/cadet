@@ -58,7 +58,7 @@ fn check_owner_change(
 }
 
 impl App {
-    // A client evicts whatever a snapshot leaves out, so a partial result is an error.
+    // Mass disappearances and held-back rows stay errors; unreadable files are logged and kept.
     pub fn reconcile_completely(&self, now_ms: i64) -> Result<(), AppError> {
         let report = self.reconcile(now_ms)?;
         if report.held_from_list > 0 {
@@ -66,18 +66,22 @@ impl App {
                 "tasks with conflicting keys or identities are held back",
             ));
         }
-        match report.scan_rejected {
-            Some(RejectReason::SuspectedIncompleteScan) => Err(AppError::Incomplete(
+        if matches!(
+            report.scan_rejected,
+            Some(RejectReason::SuspectedIncompleteScan)
+        ) {
+            return Err(AppError::Incomplete(
                 "an unexpectedly large number of tasks disappeared",
-            )),
-            Some(RejectReason::Incomplete) => {
-                Err(AppError::Incomplete("some task files could not be read"))
-            }
-            None if report.incomplete_scan => {
-                Err(AppError::Incomplete("some task files could not be read"))
-            }
-            None => Ok(()),
+            ));
         }
+        *self
+            .incomplete_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (
+            report.unreadable_paths.clone(),
+            report.unmaterialised_paths.clone(),
+        );
+        Ok(())
     }
 
     pub fn reconciled_tasks(&self) -> Result<Vec<Task>, AppError> {
@@ -262,9 +266,10 @@ impl App {
         }
         let mut snapshot = self.dependency_snapshot()?;
         if !snapshot.complete {
-            return Err(AppError::Dependency(
-                "cannot change prerequisites from an incomplete project snapshot".into(),
-            ));
+            return Err(AppError::Dependency(format!(
+                "cannot change prerequisites from an incomplete project snapshot{}",
+                snapshot.incomplete_suffix()
+            )));
         }
         let terminal = &cfg.workflow.terminal;
         if current.is_some() && !snapshot.graph(terminal).contains(next.uid.as_str()) {

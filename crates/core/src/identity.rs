@@ -1,5 +1,5 @@
 use crate::canonical::Revision;
-use crate::model::TaskUid;
+use crate::model::{TaskKey, TaskUid};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -11,10 +11,13 @@ pub struct Observed {
     pub unidentified_dependencies: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Snapshot {
     pub complete: bool,
     pub observed: Vec<Observed>,
+    pub unreadable: Vec<String>,
+    pub unmaterialised: Vec<String>,
+    pub unreadable_keys: Vec<TaskKey>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -172,6 +175,24 @@ pub fn resolve_identity(snap: &Snapshot, idx: &IndexView, clock: ScanClock) -> V
         .collect();
     let observed_known = covered.len();
 
+    if !snap.unreadable.is_empty() || !snap.unmaterialised.is_empty() {
+        let incomplete: BTreeSet<&str> = snap
+            .unreadable
+            .iter()
+            .chain(snap.unmaterialised.iter())
+            .map(String::as_str)
+            .collect();
+        if idx
+            .entries
+            .iter()
+            .any(|e| incomplete.contains(e.path.as_str()))
+        {
+            return vec![Outcome::ScanRejected {
+                reason: RejectReason::Incomplete,
+            }];
+        }
+    }
+
     // Guard 2: a proportionally large *and* absolutely significant drop is not evidence.
     if known > 0 && observed_known < known {
         let dropped = known - observed_known;
@@ -326,6 +347,7 @@ mod tests {
                 path: "new.md".into(),
                 revision: rev("r1"),
             }],
+            ..Default::default()
         };
         let out = resolve_identity(&snap, &IndexView::default(), clock(0));
         assert_eq!(
@@ -347,6 +369,7 @@ mod tests {
                 path: "new.md".into(),
                 revision: rev("r1"),
             }],
+            ..Default::default()
         };
         let mut idx = IndexView::default();
         idx.pending.insert("new.md".into(), (rev("r1"), 0));
@@ -370,6 +393,7 @@ mod tests {
                 path: "new.md".into(),
                 revision: rev("r2"),
             }],
+            ..Default::default()
         };
         let mut idx = IndexView::default();
         idx.pending.insert("new.md".into(), (rev("r1"), 0));
@@ -393,6 +417,7 @@ mod tests {
                 path: "a.md".into(),
                 revision: rev("r2"),
             }],
+            ..Default::default()
         };
         let mut idx = IndexView::default();
         idx.entries.push(seen(uid(1), "a.md"));
@@ -417,6 +442,7 @@ mod tests {
                 path: "b.md".into(),
                 revision: rev("r1"),
             }],
+            ..Default::default()
         };
         let mut idx = IndexView::default();
         idx.entries.push(seen(uid(1), "a.md"));
@@ -450,6 +476,7 @@ mod tests {
                     revision: rev("r1"),
                 },
             ],
+            ..Default::default()
         };
         let mut idx = IndexView::default();
         idx.entries.push(seen(uid(1), "a.md"));
@@ -492,6 +519,7 @@ mod tests {
                     revision: rev("r1"),
                 },
             ],
+            ..Default::default()
         };
         let out = resolve_identity(&snap, &IndexView::default(), clock(0));
         assert!(
@@ -532,6 +560,7 @@ mod tests {
                     revision: rev("r2"),
                 },
             ],
+            ..Default::default()
         };
         let mut idx = IndexView::default();
         idx.entries.push(seen(uid(1), "a.md"));
@@ -578,6 +607,7 @@ mod tests {
                     revision: rev("r1"),
                 },
             ],
+            ..Default::default()
         };
         let mut idx = IndexView::default();
         idx.entries.push(seen(uid(1), "a.md"));
@@ -633,6 +663,7 @@ mod tests {
                     revision: rev("r1"),
                 },
             ],
+            ..Default::default()
         };
         let reversed = Snapshot {
             complete: true,
@@ -652,6 +683,7 @@ mod tests {
                     revision: rev("r1"),
                 },
             ],
+            ..Default::default()
         };
 
         let mut out_forward = resolve_identity(&forward, &idx, clock(0));
@@ -671,6 +703,7 @@ mod tests {
         let snap = Snapshot {
             complete: true,
             observed: vec![],
+            ..Default::default()
         };
         let mut idx = IndexView::default();
         idx.entries.push(seen(uid(1), "a.md"));
@@ -683,6 +716,7 @@ mod tests {
         let snap = Snapshot {
             complete: true,
             observed: vec![],
+            ..Default::default()
         };
         let mut idx = IndexView::default();
         idx.entries.push(seen(uid(1), "a.md"));
@@ -696,6 +730,7 @@ mod tests {
         let snap = Snapshot {
             complete: true,
             observed: vec![],
+            ..Default::default()
         };
         let mut idx = IndexView::default();
         idx.entries.push(seen(uid(1), "a.md"));
@@ -710,6 +745,7 @@ mod tests {
         let snap = Snapshot {
             complete: true,
             observed: vec![],
+            ..Default::default()
         };
         let mut idx = IndexView::default();
         idx.entries.push(seen(uid(1), "a.md"));
@@ -728,6 +764,7 @@ mod tests {
         let snap = Snapshot {
             complete: false,
             observed: vec![],
+            ..Default::default()
         };
         let mut idx = IndexView::default();
         idx.entries.push(seen(uid(1), "a.md"));
@@ -758,6 +795,7 @@ mod tests {
                 path: "a.md".into(),
                 revision: rev("r2"),
             }],
+            ..Default::default()
         };
         let out = resolve_identity(&snap, &idx, clock(0));
         assert_eq!(
@@ -787,6 +825,7 @@ mod tests {
                     revision: rev("r1"),
                 })
                 .collect(),
+            ..Default::default()
         };
         let out = resolve_identity(&snap, &idx, clock(0));
         assert_eq!(
@@ -827,6 +866,7 @@ mod tests {
         let snap = Snapshot {
             complete: true,
             observed,
+            ..Default::default()
         };
         let out = resolve_identity(&snap, &idx, clock(0));
         assert_eq!(
@@ -855,6 +895,7 @@ mod tests {
                     revision: rev("r1"),
                 })
                 .collect(),
+            ..Default::default()
         };
         let out = resolve_identity(&snap, &idx, clock(0));
         assert_eq!(
@@ -862,6 +903,32 @@ mod tests {
                 .filter(|o| matches!(o, Outcome::PendingDeletion { .. }))
                 .count(),
             3
+        );
+    }
+
+    #[test]
+    fn unreadable_indexed_path_rejects_scan_even_when_uid_appears_in_copy() {
+        let idx = IndexView {
+            entries: vec![seen(uid(1), "task.md")],
+            ..Default::default()
+        };
+        let snap = Snapshot {
+            complete: false,
+            observed: vec![Observed {
+                uid: Some(uid(1)),
+                path: "a-copy.md".into(),
+                revision: rev("r1"),
+                unsafe_dependency_target: false,
+                unidentified_dependencies: Vec::new(),
+            }],
+            unreadable: vec!["task.md".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_identity(&snap, &idx, clock(120_000)),
+            vec![Outcome::ScanRejected {
+                reason: RejectReason::Incomplete,
+            }]
         );
     }
 }

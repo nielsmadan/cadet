@@ -320,6 +320,7 @@ impl LocalDbBackend {
             snapshot: Snapshot {
                 complete: true,
                 observed,
+                ..Default::default()
             },
             tasks,
             cursor: Some(Cursor(head.to_string().into_bytes())),

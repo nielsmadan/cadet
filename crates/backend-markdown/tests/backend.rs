@@ -1539,3 +1539,88 @@ fn fs_backend_satisfies_the_conformance_suite() {
     assert_scan_detects_a_change(&b, task("Changeable"));
     assert_default_put_carries_the_task_forward(&b, task("Carried forward"));
 }
+
+#[cfg(unix)]
+#[test]
+fn scan_records_unreadable_paths_and_keys() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (d, b) = setup();
+    let t = b.put(task("healthy"), None, PutOptions::default()).unwrap();
+    let _ = t;
+
+    let latin1 = d.path().join("latin1.md");
+    std::fs::write(
+        &latin1,
+        b"---\nkey: T-42\nstate: todo\ntitle: caf\xe9\n---\nbody\n",
+    )
+    .unwrap();
+
+    let locked = d.path().join("locked.md");
+    std::fs::write(&locked, "---\nstate: todo\ntitle: locked\n---\nbody\n").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let broken = d.path().join("broken.md");
+    symlink(d.path().join("missing-target.md"), &broken).unwrap();
+
+    let res = b.scan(None);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let ChangeSet::Snapshot { snapshot, .. } = res.unwrap() else {
+        panic!("expected snapshot");
+    };
+    assert!(!snapshot.complete);
+    assert_eq!(
+        snapshot.unreadable,
+        vec!["broken.md", "latin1.md", "locked.md"]
+    );
+    assert_eq!(snapshot.unreadable_keys, vec![TaskKey::new("T", 42)]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn scan_records_unmaterialised_placeholders() {
+    let (d, b) = setup();
+    let placeholder = d.path().join("cloud.md");
+    std::fs::write(&placeholder, "---\nstate: todo\ntitle: cloud\n---\n").unwrap();
+    std::fs::write(d.path().join(".cloud.md.icloud"), b"").unwrap();
+
+    let ChangeSet::Snapshot { snapshot, .. } = b.scan(None).unwrap() else {
+        panic!("expected snapshot");
+    };
+    assert!(!snapshot.complete);
+    assert_eq!(snapshot.unmaterialised, vec!["cloud.md"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn ownership_checks_skip_unrelated_unreadable_files_and_name_target_if_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (d, b) = setup();
+    std::fs::write(
+        d.path().join("project.toml"),
+        "[project]\nid = \"t\"\nname = \"Test\"\nprefix = \"T\"\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\n\
+         [[fields]]\nname = \"owner\"\ntype = \"str\"\nrequired = false\n",
+    )
+    .unwrap();
+    let healthy = task("healthy");
+    b.put(healthy.clone(), None, PutOptions::default()).unwrap();
+
+    let bad = task("bad");
+    b.put(bad.clone(), None, PutOptions::default()).unwrap();
+    let bad_path = d.path().join("bad.md");
+    std::fs::set_permissions(&bad_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let unowned = b.unowned_task_uids();
+    let check_healthy = b.check_ownership(healthy.uid.clone());
+    let check_bad = b.check_ownership(bad.uid.clone());
+
+    std::fs::set_permissions(&bad_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    assert_eq!(unowned.unwrap(), vec![healthy.uid]);
+    check_healthy.unwrap();
+    let err = check_bad.unwrap_err().to_string();
+    assert!(err.contains("bad.md"), "expected bad.md in error: {err}");
+}

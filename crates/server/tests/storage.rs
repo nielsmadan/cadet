@@ -153,7 +153,8 @@ async fn assert_contract_projects_and_config_cas(s: &dyn Storage) {
     assert_eq!(updated_proj.change_seq, 2);
     assert_eq!(updated_proj.config_toml, coerced_cfg);
 
-    let ScanResult::Snapshot { tasks, cursor } = s.scan("alpha", Some(&old_cursor)).await.unwrap()
+    let ScanResult::Snapshot { tasks, cursor, .. } =
+        s.scan("alpha", Some(&old_cursor)).await.unwrap()
     else {
         panic!("config edit must raise prune_floor and force a snapshot");
     };
@@ -1113,6 +1114,7 @@ async fn concurrent_wal_writers_and_readers_stay_consistent() {
                     ScanResult::Snapshot {
                         tasks,
                         cursor: next,
+                        ..
                     } => {
                         for task in tasks {
                             assert_task_children_match_title(&task);

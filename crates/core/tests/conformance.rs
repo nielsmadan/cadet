@@ -89,6 +89,7 @@ impl Backend for BrokenBackend {
             snapshot: Snapshot {
                 complete: true,
                 observed: vec![],
+                ..Default::default()
             },
             tasks: Default::default(),
             cursor: None,

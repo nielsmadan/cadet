@@ -583,9 +583,10 @@ impl App {
         let cfg = self.backend.load_project()?;
         let mut snapshot = self.dependency_snapshot()?;
         if !snapshot.complete {
-            return Err(AppError::Dependency(
-                "cannot change prerequisites from an incomplete project snapshot".into(),
-            ));
+            return Err(AppError::Dependency(format!(
+                "cannot change prerequisites from an incomplete project snapshot{}",
+                snapshot.incomplete_suffix()
+            )));
         }
         let terminal = &cfg.workflow.terminal;
         if !snapshot.graph(terminal).contains(task.uid.as_str()) {
@@ -874,6 +875,9 @@ impl App {
         for key in keys {
             let uid = self.uid_of(key)?;
             if uids.iter().all(|(_, known)| *known != uid) {
+                if let Some(err) = self.unreadable_task_error(&uid)? {
+                    return Err(err);
+                }
                 uids.push((key, uid));
             }
         }

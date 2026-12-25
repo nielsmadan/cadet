@@ -20,6 +20,7 @@ pub struct ProjectRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScanResult {
     Snapshot {
+        complete: bool,
         tasks: Vec<Task>,
         cursor: String,
     },

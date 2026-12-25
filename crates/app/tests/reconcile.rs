@@ -1308,6 +1308,7 @@ impl cadet_core::Backend for IncompleteBackend {
                 snapshot: cadet_core::Snapshot {
                     complete: false,
                     observed,
+                    ..Default::default()
                 },
                 tasks,
                 cursor,
@@ -3982,6 +3983,7 @@ fn snapshot_of(
         snapshot: cadet_core::Snapshot {
             complete: true,
             observed,
+            ..Default::default()
         },
         tasks: map,
         cursor: cursor.map(|c| cadet_core::Cursor(c.as_bytes().to_vec())),

@@ -23,12 +23,51 @@ impl App {
         Ok(found)
     }
 
+    pub(crate) fn unreadable_task_error(
+        &self,
+        uid: &TaskUid,
+    ) -> Result<Option<AppError>, AppError> {
+        let (unreadable, unmaterialised) = self
+            .last_incomplete_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if unreadable.is_empty() && unmaterialised.is_empty() {
+            return Ok(None);
+        }
+        let view = self.index.view(&self.project)?;
+        let Some(entry) = view.entries.iter().find(|e| &e.uid == uid) else {
+            return Ok(None);
+        };
+        let detail = if unreadable.iter().any(|p| p == &entry.path) {
+            "could not be read"
+        } else if unmaterialised.iter().any(|p| p == &entry.path) {
+            "is not downloaded yet"
+        } else {
+            return Ok(None);
+        };
+        let key = self
+            .index
+            .get_cached_task(&self.project, uid)?
+            .map_or_else(|| uid.as_str().to_string(), |t| t.key.to_string());
+        Ok(Some(AppError::Refused(format!(
+            "{key}: `{}` {detail}",
+            entry.path
+        ))))
+    }
+
     pub(crate) fn read_listed(&self, uid: &TaskUid) -> Result<Option<Task>, AppError> {
+        if let Some(err) = self.unreadable_task_error(uid)? {
+            return Err(err);
+        }
         let files = self.stored(vec![uid.clone()])?.remove(uid);
         Ok(files.and_then(|files| files.into_iter().next().map(|file| file.task)))
     }
 
     pub(crate) fn read_to_change(&self, uid: &TaskUid) -> Result<Option<Task>, AppError> {
+        if let Some(err) = self.unreadable_task_error(uid)? {
+            return Err(err);
+        }
         let files = self.stored(vec![uid.clone()])?.remove(uid);
         files.map(|files| self.only_file(files)).transpose()
     }

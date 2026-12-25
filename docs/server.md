@@ -80,10 +80,17 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 
 - Each request takes the project lock, reconciles as a local command does, and then acts. If the
   lock is not free within 10 seconds the answer is `503`.
-- A project that cannot be read completely (an unreadable file, a cloud placeholder, a sudden
-  mass disappearance, a missing folder or database, or a database that a local command created in
-  place of a missing one) answers `503`. Other projects are unaffected. On `503`, or when the server is down, `cadet ls` and `cadet show` print a warning
-  and the cached tasks, and writes fail.
+- A project that cannot be read completely because of a sudden mass disappearance, held-back
+  duplicate keys, a missing folder or database, or a database that a local command created in
+  place of a missing one answers `503`. Other projects are unaffected. On `503`, or when the
+  server is down, `cadet ls` and `cadet show` print a warning and the cached tasks, and writes
+  fail.
+- A single unreadable file or cloud placeholder does not stop a served project: the server keeps
+  last-known tasks in its index (so clients keep them too), serves healthy tasks and `add`,
+  logs the full paths once per distinct set of incomplete files, and sends `complete: false` in
+  `ScanResponse::Snapshot` whenever any unreadable or unmaterialised file is present.
+  On a client, `rm` and prerequisite changes refuse on an incomplete snapshot (`complete: false`)
+  and point to the server's log; on the server's own machine they name the paths.
 - Deletion, adoption and renumbering wait out the usual grace period
   ([reconcile.md](reconcile.md)).
 - An update or delete needs the current revision, and a claim or release also the current key. Workflow, fields, prerequisites, ownership and

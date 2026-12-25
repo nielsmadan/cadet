@@ -771,7 +771,11 @@ impl Storage for SqliteStorage {
                     }
                     _ => {
                         let tasks = hydrate_tasks(&tx, &project_id, &cfg, None)?;
-                        Ok(ScanResult::Snapshot { tasks, cursor })
+                        Ok(ScanResult::Snapshot {
+                            complete: true,
+                            tasks,
+                            cursor,
+                        })
                     }
                 }
             })
