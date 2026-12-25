@@ -78,10 +78,11 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 
 ### How requests behave
 
-- Each request takes the project lock, reconciles as a local command does, and then acts. If the
-  lock is not free within 10 seconds the answer is `503`. On a configured server, if a client
-  disconnects while a write is waiting for the project lock, the write is not started once the
-  lock is acquired; once started, it finishes.
+- Each request takes the project lock, reconciles as a local command does, and then acts.
+  Concurrent threads in `cadet-server` and local processes queue in arrival order on the same
+  per-project lock; if the lock is not free within 10 seconds the answer is `503`. On a
+  configured server, if a client disconnects while a write is waiting for the project lock, the
+  write is not started once the lock is acquired; once started, it finishes.
 - When a remote `put` or `delete` fails in a way that may have reached the server (transport
   timeout after connect, connection reset, `500`, `502`–`504`, or a truncated response), the
   client reads the task back once (5 s limit) and compares everything sent (`updated` included);

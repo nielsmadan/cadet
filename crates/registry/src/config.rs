@@ -4,7 +4,8 @@ use cadet_backend_local_db::{Place, replace_file};
 use std::fs::TryLockError;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The project id the environment selects, if any. A blank value counts as
 /// unset: `CADET_PROJECT=` left in a shell profile means "no override", not
@@ -785,6 +786,250 @@ fn lock_file(
     lock_file_for(home, name, LOCK_WAIT_LIMIT, on_wait)
 }
 
+const HEAD_POLL_INTERVAL: Duration = Duration::from_millis(15);
+const WAITER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const QUEUE_STALL_GRACE: Duration = Duration::from_millis(500);
+static NEXT_TICKET_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct QueueTicket {
+    name: String,
+    path: PathBuf,
+    queue_dir: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl QueueTicket {
+    fn acquire(queue_dir: &Path) -> io::Result<Self> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let pid = std::process::id();
+        let seq = NEXT_TICKET_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{nanos:016x}-{pid:08x}-{seq:016x}");
+        let ticket_path = queue_dir.join(&name);
+        let tmp_path = queue_dir.join(format!(".tmp-{pid:08x}-{seq:016x}"));
+
+        for attempt in 0..8 {
+            std::fs::create_dir_all(queue_dir)?;
+            let file = match std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+            {
+                Ok(file) => file,
+                Err(err)
+                    if (err.kind() == io::ErrorKind::NotFound
+                        || err.kind() == io::ErrorKind::AlreadyExists)
+                        && attempt < 7 =>
+                {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            // Lock before rename so no live ticket ever exists unlocked in the queue dir.
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    if attempt < 7 {
+                        continue;
+                    }
+                    return Err(io::Error::other(
+                        "unexpected lock contention on staging ticket",
+                    ));
+                }
+                Err(TryLockError::Error(err)) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+            }
+            if let Err(err) = std::fs::rename(&tmp_path, &ticket_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                if err.kind() == io::ErrorKind::NotFound && attempt < 7 {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(Self {
+                name,
+                path: ticket_path,
+                queue_dir: queue_dir.to_path_buf(),
+                file: Some(file),
+            });
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "queue directory vanished while creating ticket",
+        ))
+    }
+}
+
+impl Drop for QueueTicket {
+    fn drop(&mut self) {
+        // Unlink while still holding LOCK_EX so cleaners never race with a live ticket.
+        let _ = std::fs::remove_file(&self.path);
+        drop(self.file.take());
+        let _ = sweep_dead_entries(&self.queue_dir);
+    }
+}
+
+fn try_remove_dead_ticket(path: &Path) -> io::Result<bool> {
+    let file = match std::fs::File::options().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(err) => return Err(err),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = std::fs::remove_file(path);
+            drop(file);
+            Ok(true)
+        }
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
+}
+
+fn list_queue_entries(queue_dir: &Path) -> io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(queue_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with('.') {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn sweep_dead_entries(queue_dir: &Path) -> io::Result<()> {
+    let entries = match std::fs::read_dir(queue_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(".tmp-") || !name.starts_with('.') {
+            let _ = try_remove_dead_ticket(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn has_live_waiters(queue_dir: &Path) -> io::Result<bool> {
+    let names = list_queue_entries(queue_dir)?;
+    for name in names {
+        if !try_remove_dead_ticket(&queue_dir.join(name))? {
+            return Ok(true);
+        }
+    }
+    let _ = sweep_dead_entries(queue_dir);
+    Ok(false)
+}
+
+fn lock_file_polling(
+    file: &std::fs::File,
+    deadline: Instant,
+    wait_limit: Duration,
+    mut on_wait: Option<impl FnOnce(Duration)>,
+) -> io::Result<Option<()>> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(())),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        if let Some(on_wait) = on_wait.take() {
+            on_wait(wait_limit);
+        }
+        std::thread::sleep(remaining.min(WAITER_POLL_INTERVAL));
+    }
+}
+
+struct StallTracker {
+    head: String,
+    since: Instant,
+    first_free: Option<Instant>,
+}
+
+fn scan_ahead(queue_dir: &Path, own_name: &str) -> io::Result<(bool, Vec<String>)> {
+    let entries = list_queue_entries(queue_dir)?;
+    let own_present = entries.iter().any(|name| name == own_name);
+    let mut ahead = Vec::new();
+    for name in entries {
+        if name.as_str() >= own_name {
+            break;
+        }
+        if !try_remove_dead_ticket(&queue_dir.join(&name))? {
+            ahead.push(name);
+        }
+    }
+    Ok((own_present, ahead))
+}
+
+fn drop_stalled_head(
+    file: &std::fs::File,
+    queue_dir: &Path,
+    tracker: &mut StallTracker,
+) -> io::Result<()> {
+    match tracker.first_free {
+        None => {
+            if tracker.since.elapsed() < QUEUE_STALL_GRACE {
+                return Ok(());
+            }
+            match file.try_lock() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    tracker.first_free = Some(Instant::now());
+                }
+                Err(TryLockError::WouldBlock) => tracker.since = Instant::now(),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+            Ok(())
+        }
+        Some(first_free) => {
+            if first_free.elapsed() < QUEUE_STALL_GRACE {
+                return Ok(());
+            }
+            match file.try_lock() {
+                Ok(()) => {
+                    // Only the head is known to be stalled; the waiters behind it keep their places.
+                    let _ = std::fs::remove_file(queue_dir.join(&tracker.head));
+                    let _ = file.unlock();
+                    Ok(())
+                }
+                Err(TryLockError::WouldBlock) => {
+                    tracker.since = Instant::now();
+                    tracker.first_free = None;
+                    Ok(())
+                }
+                Err(TryLockError::Error(error)) => Err(error),
+            }
+        }
+    }
+}
+
 fn lock_file_for(
     home: &Path,
     name: &str,
@@ -798,22 +1043,101 @@ fn lock_file_for(
         .create(true)
         .truncate(false)
         .open(dir.join(name))?;
+    let queue_dir = dir.join(format!("{name}.queue"));
     let deadline = Instant::now() + wait_limit;
     let mut on_wait = Some(on_wait);
-    loop {
+
+    let live_waiters = match has_live_waiters(&queue_dir) {
+        Ok(live) => live,
+        Err(_) => {
+            return Ok(lock_file_polling(&file, deadline, wait_limit, on_wait)?.map(|()| file));
+        }
+    };
+
+    if !live_waiters {
         match file.try_lock() {
             Ok(()) => return Ok(Some(file)),
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(error)) => return Err(error),
         }
+    }
+
+    if wait_limit.is_zero() {
+        return Ok(None);
+    }
+
+    if let Some(cb) = on_wait.take() {
+        cb(wait_limit);
+    }
+
+    let mut ticket = match QueueTicket::acquire(&queue_dir) {
+        Ok(ticket) => ticket,
+        Err(_) => {
+            return Ok(lock_file_polling(&file, deadline, wait_limit, on_wait)?.map(|()| file));
+        }
+    };
+
+    let mut stall: Option<StallTracker> = None;
+    loop {
+        let (own_present, ahead) = match scan_ahead(&queue_dir, &ticket.name) {
+            Ok(result) => result,
+            Err(_) => {
+                drop(ticket);
+                return Ok(lock_file_polling(&file, deadline, wait_limit, on_wait)?.map(|()| file));
+            }
+        };
+
+        if !own_present {
+            drop(ticket);
+            ticket = match QueueTicket::acquire(&queue_dir) {
+                Ok(t) => t,
+                Err(_) => {
+                    return Ok(
+                        lock_file_polling(&file, deadline, wait_limit, on_wait)?.map(|()| file)
+                    );
+                }
+            };
+            stall = None;
+            continue;
+        }
+
+        let poll_interval = if ahead.is_empty() {
+            stall = None;
+            match file.try_lock() {
+                Ok(()) => {
+                    drop(ticket);
+                    return Ok(Some(file));
+                }
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => {
+                    drop(ticket);
+                    return Err(error);
+                }
+            }
+            HEAD_POLL_INTERVAL
+        } else {
+            let head = &ahead[0];
+            let tracker = match &mut stall {
+                Some(t) if &t.head == head => t,
+                _ => stall.insert(StallTracker {
+                    head: head.clone(),
+                    since: Instant::now(),
+                    first_free: None,
+                }),
+            };
+            if let Err(error) = drop_stalled_head(&file, &queue_dir, tracker) {
+                drop(ticket);
+                return Err(error);
+            }
+            WAITER_POLL_INTERVAL
+        };
+
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            drop(ticket);
             return Ok(None);
         }
-        if let Some(on_wait) = on_wait.take() {
-            on_wait(wait_limit);
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        std::thread::sleep(remaining.min(poll_interval));
     }
 }
 
