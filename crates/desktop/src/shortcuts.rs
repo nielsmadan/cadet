@@ -84,6 +84,7 @@ define_actions! {
             id: "undo",
             display_name: "Undo Project Change",
             defaults: ["cmd+z"],
+            allows_key_repeat: false,
         },
         CycleTheme {
             id: "cycle_theme",
@@ -206,31 +207,37 @@ define_actions! {
             id: "set_state",
             display_name: "Set State",
             defaults: ["s"],
+            allows_key_repeat: false,
         },
         SetPriority {
             id: "set_priority",
             display_name: "Set Priority",
             defaults: ["p"],
+            allows_key_repeat: false,
         },
         SetDue {
             id: "set_due",
             display_name: "Set Due Date",
             defaults: ["d"],
+            allows_key_repeat: false,
         },
         EditTags {
             id: "edit_tags",
             display_name: "Edit Tags",
             defaults: ["t"],
+            allows_key_repeat: false,
         },
         MarkDone {
             id: "mark_done",
             display_name: "Mark Done",
             defaults: ["x"],
+            allows_key_repeat: false,
         },
         DeleteTask {
             id: "delete_task",
             display_name: "Delete Task",
             defaults: ["shift+cmd+backspace"],
+            allows_key_repeat: false,
         },
     }
 }
@@ -246,21 +253,25 @@ define_actions! {
             id: "set_state",
             display_name: "Set State",
             defaults: ["s"],
+            allows_key_repeat: false,
         },
         SetPriority {
             id: "set_priority",
             display_name: "Set Priority",
             defaults: ["p"],
+            allows_key_repeat: false,
         },
         SetDue {
             id: "set_due",
             display_name: "Set Due Date",
             defaults: ["d"],
+            allows_key_repeat: false,
         },
         EditTags {
             id: "edit_tags",
             display_name: "Edit Tags",
             defaults: ["t"],
+            allows_key_repeat: false,
         },
         ToggleBodyEdit {
             id: "toggle_body_edit",
@@ -276,11 +287,13 @@ define_actions! {
             id: "mark_done",
             display_name: "Mark Done",
             defaults: ["x"],
+            allows_key_repeat: false,
         },
         DeleteTask {
             id: "delete_task",
             display_name: "Delete Task",
             defaults: ["shift+cmd+backspace"],
+            allows_key_repeat: false,
         },
     }
 }

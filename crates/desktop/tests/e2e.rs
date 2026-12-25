@@ -615,3 +615,280 @@ fn empty_cadet_home_renders_onboarding_empty_state_without_errors(cx: &mut TestA
         "onboarding empty state should render cleanly"
     );
 }
+
+struct ListDesk {
+    _dir: tempfile::TempDir,
+    service: CadetService,
+    project: &'static str,
+    view: gpui::Entity<CadetWindow>,
+    vcx: VisualTestContext,
+}
+
+impl ListDesk {
+    // `count` open tasks named "task 1" and so on, in the order the list shows them.
+    fn open(project: &'static str, count: usize, cx: &mut TestAppContext) -> Self {
+        let (dir, home, _, _) = seed_md_and_db();
+        let service = CadetService::new(home.clone());
+        for n in 1..=count {
+            let draft = CreateDraft {
+                title: format!("task {n}"),
+                ..Default::default()
+            };
+            service.create_task(project, draft, test_today()).unwrap();
+        }
+        let (view, _, vcx) = open_test_window(home, cx);
+        let mut desk = Self {
+            _dir: dir,
+            service,
+            project,
+            view,
+            vcx,
+        };
+        desk.settle();
+        desk.act(|w, window, cx| w.select_nav(NavTarget::Project(project.into()), window, cx));
+        desk
+    }
+
+    fn act(
+        &mut self,
+        act: impl FnOnce(&mut CadetWindow, &mut gpui::Window, &mut gpui::Context<CadetWindow>),
+    ) {
+        let view = self.view.clone();
+        self.vcx
+            .update(|window, cx| view.update(cx, |w, cx| act(w, window, cx)));
+        self.vcx.run_until_parked();
+    }
+
+    fn settle(&mut self) {
+        let view = self.view.clone();
+        wait_until(&mut self.vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().workspace_loaded && w.active_requests() == 0
+            })
+        });
+    }
+
+    fn press(&mut self, keys: &str) {
+        self.vcx.simulate_keystrokes(keys);
+        self.settle();
+    }
+
+    fn hold(&mut self, key: &'static str) {
+        self.vcx.simulate_event(gpui::KeyDownEvent {
+            keystroke: Keystroke::parse(key).unwrap(),
+            is_held: true,
+            prefer_character_input: false,
+        });
+        self.settle();
+    }
+
+    fn select(&mut self, title: &str) {
+        for _ in 0..20 {
+            if self.selected() == title {
+                return;
+            }
+            self.press("j");
+        }
+        panic!("`{title}` is not in the list");
+    }
+
+    fn selected(&self) -> String {
+        self.view.read_with(&self.vcx, |w, _| {
+            w.model()
+                .selected_row()
+                .map(|row| row.summary.title)
+                .unwrap_or_default()
+        })
+    }
+
+    fn toast(&self) -> String {
+        self.view
+            .read_with(&self.vcx, |w, _| w.model().transient_toast.clone())
+            .unwrap_or_default()
+    }
+
+    // By title, as the files or the database have it.
+    fn stored(&self) -> Vec<(String, String)> {
+        let snapshot = self
+            .service
+            .load_project(self.project, test_today())
+            .unwrap();
+        let mut tasks: Vec<_> = snapshot
+            .tasks
+            .into_iter()
+            .map(|row| (row.summary.title, row.summary.state))
+            .collect();
+        tasks.sort();
+        tasks
+    }
+
+    fn done(&self) -> Vec<String> {
+        self.stored()
+            .into_iter()
+            .filter(|(_, state)| state == "done")
+            .map(|(title, _)| title)
+            .collect()
+    }
+
+    // As another program would, with the app told by a refresh.
+    fn finish_elsewhere(&mut self, title: &str) {
+        let project = self
+            .service
+            .load_project(self.project, test_today())
+            .unwrap();
+        let row = project
+            .tasks
+            .iter()
+            .find(|row| row.summary.title == title)
+            .unwrap();
+        self.service
+            .complete_task(self.project, &row.summary.uid, test_today())
+            .unwrap();
+        self.act(|w, _, cx| w.request_refresh_workspace(cx));
+        self.settle();
+    }
+}
+
+#[gpui::test]
+fn finishing_a_task_selects_the_row_that_took_its_place(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    desk.select("task 3");
+
+    desk.press("x");
+    assert_eq!(desk.selected(), "task 4");
+    assert_eq!(desk.toast(), "DB-3 done");
+
+    desk.press("x");
+    assert_eq!(desk.selected(), "task 2");
+    assert_eq!(desk.done(), ["task 3", "task 4"]);
+}
+
+#[gpui::test]
+fn finishing_a_task_on_its_page_keeps_the_place_in_the_list(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 4, cx);
+    desk.select("task 2");
+
+    desk.press("enter");
+    desk.press("x");
+    desk.press("escape");
+
+    assert_eq!(desk.selected(), "task 3");
+    desk.press("x");
+    assert_eq!(desk.done(), ["task 2", "task 3"]);
+}
+
+#[gpui::test]
+fn a_held_key_changes_one_task(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    desk.select("task 2");
+
+    desk.press("x");
+    for _ in 0..3 {
+        desk.hold("x");
+    }
+
+    assert_eq!(desk.done(), ["task 2"]);
+}
+
+#[gpui::test]
+fn a_task_finished_elsewhere_does_not_pass_its_key_on(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    desk.select("task 2");
+    desk.finish_elsewhere("task 2");
+    assert_eq!(desk.selected(), "task 3");
+
+    desk.press("x x");
+    assert_eq!(
+        desk.toast(),
+        "DB-2 is no longer in this list. Select a task first."
+    );
+    assert_eq!(desk.done(), ["task 2"]);
+}
+
+#[gpui::test]
+fn a_task_finished_elsewhere_while_another_page_was_open_does_not_pass_its_key_on(
+    cx: &mut TestAppContext,
+) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    desk.select("task 2");
+    desk.press("enter");
+    desk.finish_elsewhere("task 2");
+    desk.press("escape");
+    assert_eq!(desk.selected(), "task 3");
+
+    desk.press("x");
+    assert_eq!(desk.done(), ["task 2"]);
+}
+
+#[gpui::test]
+fn choosing_a_row_ends_the_warning_about_the_one_that_left(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    desk.select("task 2");
+    desk.finish_elsewhere("task 2");
+
+    desk.press("j");
+    desk.press("x");
+
+    assert_eq!(desk.done(), ["task 2", "task 4"]);
+}
+
+#[gpui::test]
+fn a_click_on_the_row_that_took_the_place_allows_changing_it(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    desk.select("task 2");
+    desk.finish_elsewhere("task 2");
+
+    desk.act(|w, window, cx| {
+        let task = w.model().selected_task.clone().unwrap();
+        w.select_task_row(task, false, window, cx);
+    });
+    desk.press("x");
+
+    assert_eq!(desk.done(), ["task 2", "task 3"]);
+}
+
+#[gpui::test]
+fn opening_the_row_that_took_the_place_allows_changing_it(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    desk.select("task 2");
+    desk.finish_elsewhere("task 2");
+
+    desk.press("enter");
+    desk.press("escape");
+    desk.press("x");
+
+    assert_eq!(desk.done(), ["task 2", "task 3"]);
+}
+
+#[gpui::test]
+fn a_held_undo_takes_back_one_change(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 3, cx);
+
+    desk.press("cmd-z");
+    for _ in 0..3 {
+        desk.hold("cmd-z");
+    }
+
+    let left: Vec<_> = desk.stored().into_iter().map(|(title, _)| title).collect();
+    assert_eq!(left, ["task 1", "task 2"]);
+}
+
+#[gpui::test]
+fn an_undo_waits_for_the_one_before_it(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 3, cx);
+
+    desk.act(|w, _, cx| {
+        w.request_undo_current(cx);
+        w.request_undo_current(cx);
+    });
+    assert_eq!(desk.toast(), "The last undo is still running.");
+    desk.settle();
+
+    let left: Vec<_> = desk.stored().into_iter().map(|(title, _)| title).collect();
+    assert_eq!(left, ["task 1", "task 2"]);
+
+    desk.act(|w, _, cx| w.request_undo_current(cx));
+    desk.settle();
+    let left: Vec<_> = desk.stored().into_iter().map(|(title, _)| title).collect();
+    assert_eq!(left, ["task 1"]);
+}

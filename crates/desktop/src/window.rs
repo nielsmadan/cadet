@@ -474,6 +474,7 @@ pub struct CadetWindow {
     toast: Option<ToastState>,
     toast_task: Option<Task<()>>,
     active_requests: usize,
+    undoing: HashSet<String>,
     was_active: bool,
     sidebar_drag: Option<(f32, f32)>,
     today_override: Option<jiff::civil::Date>,
@@ -696,6 +697,7 @@ impl CadetWindow {
             toast: None,
             toast_task: None,
             active_requests: 0,
+            undoing: HashSet::new(),
             was_active,
             sidebar_drag: None,
             today_override: None,
@@ -797,7 +799,7 @@ impl CadetWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.model.selected_task = Some(task_ref.clone());
+        self.model.select(task_ref.clone());
         self.scroll_selection_into_view();
         if open_detail {
             self.push_detail(task_ref, window, cx);
@@ -2295,13 +2297,20 @@ impl CadetWindow {
             self.show_toast("Undo is only supported for Markdown projects.", false, cx);
             return;
         }
+        if self.undoing.contains(&project_id) {
+            self.show_toast("The last undo is still running.", false, cx);
+            return;
+        }
         let generation = self.model.next_project_gen(&project_id);
         let today = self.today();
-        self.send_worker(WorkerCommand::UndoProject {
-            project_id,
+        let status = self.send_worker(WorkerCommand::UndoProject {
+            project_id: project_id.clone(),
             generation,
             today,
         });
+        if status == WorkerEnqueue::Enqueued {
+            self.undoing.insert(project_id);
+        }
         cx.notify();
     }
 
@@ -2683,12 +2692,37 @@ impl CadetWindow {
         }
     }
 
+    // The selected task left the list without the user's doing, and the selection moved on.
+    fn stops_at_replaced_task(&mut self, action: ListAction, cx: &mut Context<Self>) -> bool {
+        let changes_task = match action {
+            ListAction::NextTask | ListAction::PrevTask | ListAction::OpenDetail => false,
+            ListAction::SetState
+            | ListAction::SetPriority
+            | ListAction::SetDue
+            | ListAction::EditTags
+            | ListAction::MarkDone
+            | ListAction::DeleteTask => true,
+        };
+        if !changes_task {
+            return false;
+        }
+        let Some(gone) = self.model.replaced_task() else {
+            return false;
+        };
+        let message = format!("{gone} is no longer in this list. Select a task first.");
+        self.show_toast(message, false, cx);
+        true
+    }
+
     fn handle_list_action(
         &mut self,
         action: ListAction,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if self.stops_at_replaced_task(action, cx) {
+            return;
+        }
         match action {
             ListAction::NextTask => {
                 self.model.select_next();
@@ -2810,6 +2844,12 @@ impl CadetWindow {
         if answers_request {
             self.active_requests = self.active_requests.saturating_sub(1);
         }
+        if let WorkerEvent::ProjectUndone { project_id, .. } = &event {
+            self.undoing.remove(project_id);
+        }
+        let changed_task = event
+            .changed_task()
+            .map(|(project_id, uid)| (project_id.to_string(), uid.to_string()));
         match event {
             WorkerEvent::SourceWarning { name, message } => {
                 if let Some(state) = self.model.source_state_mut(&name)
@@ -3000,7 +3040,7 @@ impl CadetWindow {
                                     && r.summary.uid == outcome.created.uid
                             })
                         {
-                            self.model.selected_task = Some(outcome.created);
+                            self.model.select(outcome.created);
                         }
                         self.scroll_selection_into_view();
                         self.sync_watcher_project(&project_id);
@@ -3184,11 +3224,18 @@ impl CadetWindow {
                 result,
             } => match result {
                 Ok(outcome) => {
+                    let moved = outcome
+                        .snapshot
+                        .tasks
+                        .iter()
+                        .find(|row| row.summary.uid == uid)
+                        .map(|row| format!("{} {}", row.summary.key, row.summary.state));
                     if self
                         .model
                         .apply_project_snapshot(generation, outcome.snapshot)
                     {
                         self.model.last_mutated_project = Some(project_id.clone());
+                        self.scroll_selection_into_view();
                         self.sync_watcher_project(&project_id);
                         self.schedule_grace_timer(window, cx);
                     }
@@ -3208,14 +3255,14 @@ impl CadetWindow {
                             self.model.active_detail = Some(detail);
                         }
                     }
-                    if !outcome.unblocked.is_empty() {
-                        let keys = outcome
-                            .unblocked
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        self.show_toast(format!("Unblocked {keys}"), false, cx);
+                    let unblocked = (!outcome.unblocked.is_empty()).then(|| {
+                        let keys: Vec<_> =
+                            outcome.unblocked.iter().map(ToString::to_string).collect();
+                        format!("Unblocked {}", keys.join(", "))
+                    });
+                    let said: Vec<_> = moved.into_iter().chain(unblocked).collect();
+                    if !said.is_empty() {
+                        self.show_toast(said.join(". "), false, cx);
                     }
                 }
                 Err(err) => self.show_toast(err.to_string(), true, cx),
@@ -3372,6 +3419,9 @@ impl CadetWindow {
                 Err(err) => self.show_toast(err.to_string(), true, cx),
             },
         }
+        if let Some((project_id, uid)) = changed_task {
+            self.model.end_own_change(&project_id, &uid);
+        }
         cx.notify();
     }
 
@@ -3423,9 +3473,15 @@ impl CadetWindow {
     }
 
     fn send_worker(&mut self, cmd: WorkerCommand) -> WorkerEnqueue {
+        let changed_task = cmd
+            .changed_task()
+            .map(|(project_id, uid)| (project_id.to_string(), uid.to_string()));
         let status = self.worker.send_command(cmd);
         if status == WorkerEnqueue::Enqueued {
             self.active_requests += 1;
+            if let Some((project_id, uid)) = changed_task {
+                self.model.begin_own_change(project_id, uid);
+            }
         }
         status
     }
@@ -5752,6 +5808,38 @@ type = "list<string>"
                         .is_some_and(|e| e.detail.task.title == "Before Edit")
                 })
         });
+    }
+
+    #[gpui::test]
+    fn finishing_a_task_off_screen_scrolls_to_the_next_one(cx: &mut TestAppContext) {
+        let (_dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        for n in 1..=80 {
+            let draft = CreateDraft {
+                title: format!("task {n}"),
+                ..Default::default()
+            };
+            svc.create_task("db", draft, test_today()).unwrap();
+        }
+        let (view, _, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 80
+            })
+        });
+        vcx.update(|window, cx| view.focus_handle(cx).focus(window, cx));
+        let scroll = view.read_with(&vcx, |w, _| w.list_scroll_handle.clone());
+        scroll.scroll_to_bottom();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert!(scroll.offset().y < px(-1000.));
+
+        vcx.simulate_keystrokes("x");
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.active_requests() == 0)
+        });
+
+        assert!(scroll.offset().y > px(-100.));
     }
 
     #[gpui::test]

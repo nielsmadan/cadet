@@ -53,6 +53,31 @@ impl WorkerCommand {
         }
     }
 
+    // The task that a change is made to.
+    pub(crate) fn changed_task(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::UpdateTask {
+                project_id, uid, ..
+            }
+            | Self::MoveTask {
+                project_id, uid, ..
+            }
+            | Self::CompleteTask {
+                project_id, uid, ..
+            }
+            | Self::DeleteTask {
+                project_id, uid, ..
+            }
+            | Self::AddDependency {
+                project_id, uid, ..
+            }
+            | Self::RemoveDependency {
+                project_id, uid, ..
+            } => Some((project_id, uid)),
+            _ => None,
+        }
+    }
+
     fn is_write(&self) -> bool {
         matches!(
             self,
@@ -210,6 +235,24 @@ impl WorkerCommand {
 }
 
 impl WorkerEvent {
+    pub(crate) fn changed_task(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::TaskUpdated {
+                project_id, uid, ..
+            }
+            | Self::TaskMoved {
+                project_id, uid, ..
+            }
+            | Self::TaskDeleted {
+                project_id, uid, ..
+            }
+            | Self::DependencyChanged {
+                project_id, uid, ..
+            } => Some((project_id, uid)),
+            _ => None,
+        }
+    }
+
     fn problem_mut(&mut self) -> Option<&mut RemoteProblem> {
         let err = match self {
             Self::ProjectLoaded { result, .. } => match result {
