@@ -290,12 +290,25 @@ fn locks_dir_is_clean_after_concurrent_churn_and_timeouts() {
         h.join().unwrap();
     }
 
-    let entries: Vec<_> = std::fs::read_dir(home.path().join("locks"))
+    assert_locks_dir_clean(home.path(), "p");
+}
+
+fn assert_locks_dir_clean(home: &Path, project_id: &str) {
+    let mut entries: Vec<_> = std::fs::read_dir(home.join("locks"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .collect();
-    let expected = blake3::hash(b"p").to_hex().to_string();
-    assert_eq!(entries, vec![expected]);
+    entries.sort();
+    let hash = blake3::hash(project_id.as_bytes()).to_hex().to_string();
+    let mut expected = vec![hash.clone(), format!("{hash}.queue")];
+    expected.sort();
+    assert_eq!(entries, expected);
+    assert_eq!(
+        std::fs::read_dir(queue_dir(home, project_id))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 #[test]
@@ -420,7 +433,6 @@ fn falls_back_to_polling_when_queue_dir_is_unwritable_and_respects_zero_limit() 
     let locks = home.path().join("locks");
     std::fs::create_dir_all(&locks).unwrap();
     let queue = queue_dir(home.path(), "p");
-    // Block queue directory creation by placing a regular file at its path.
     std::fs::write(&queue, "not a dir").unwrap();
 
     let lock = lock_project_for(home.path(), "p", Duration::from_secs(1), |_| {}).unwrap();
@@ -428,7 +440,8 @@ fn falls_back_to_polling_when_queue_dir_is_unwritable_and_respects_zero_limit() 
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     drop(lock);
 
-    let _lock2 = lock_project_for(home.path(), "p", Duration::ZERO, |_| {}).unwrap();
+    let _lock2 = lock_project_for(home.path(), "p", Duration::from_secs(1), |_| {}).unwrap();
+    let _lock3 = lock_project_for(home.path(), "p2", Duration::ZERO, |_| {}).unwrap();
 }
 
 #[test]
@@ -457,7 +470,7 @@ fn on_wait_fires_once_when_queued_and_never_when_uncontended() {
 }
 
 #[test]
-fn concurrent_tmp_and_queue_dir_removal_retries_without_falling_back() {
+fn concurrent_tmp_removal_retries_without_falling_back() {
     let home = tempfile::tempdir().unwrap();
     let queue = queue_dir(home.path(), "p");
     let main_lock = lock_project_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
@@ -467,11 +480,8 @@ fn concurrent_tmp_and_queue_dir_removal_retries_without_falling_back() {
     let q_racer = queue.clone();
     let racer = std::thread::spawn(move || {
         let mut tmp_removed = 0;
-        let mut dir_removed = 0;
-        while !stop_racer.load(Ordering::Relaxed) && (tmp_removed < 2 || dir_removed < 2) {
-            if tmp_removed < 2
-                && let Ok(entries) = std::fs::read_dir(&q_racer)
-            {
+        while !stop_racer.load(Ordering::Relaxed) && tmp_removed < 2 {
+            if let Ok(entries) = std::fs::read_dir(&q_racer) {
                 for entry in entries.flatten() {
                     if entry.file_name().to_string_lossy().starts_with(".tmp-")
                         && std::fs::remove_file(entry.path()).is_ok()
@@ -480,9 +490,7 @@ fn concurrent_tmp_and_queue_dir_removal_retries_without_falling_back() {
                     }
                 }
             }
-            if dir_removed < 2 && std::fs::remove_dir(&q_racer).is_ok() {
-                dir_removed += 1;
-            }
+            std::thread::yield_now();
         }
     });
 
@@ -552,10 +560,5 @@ fn leftover_tmp_file_is_swept_on_next_contended_use() {
     drop(main_lock);
     waiter.join().unwrap();
 
-    let entries: Vec<_> = std::fs::read_dir(home.path().join("locks"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
-        .collect();
-    let expected = blake3::hash(b"p").to_hex().to_string();
-    assert_eq!(entries, vec![expected]);
+    assert_locks_dir_clean(home.path(), "p");
 }

@@ -872,10 +872,7 @@ impl Drop for QueueTicket {
         // Unlink while still holding LOCK_EX so cleaners never race with a live ticket.
         let _ = std::fs::remove_file(&self.path);
         drop(self.file.take());
-        if std::fs::remove_dir(&self.queue_dir).is_err() {
-            let _ = sweep_dead_entries(&self.queue_dir);
-            let _ = std::fs::remove_dir(&self.queue_dir);
-        }
+        let _ = sweep_dead_entries(&self.queue_dir);
     }
 }
 
@@ -943,10 +940,7 @@ fn has_live_waiters(queue_dir: &Path) -> io::Result<bool> {
             return Ok(true);
         }
     }
-    if std::fs::remove_dir(queue_dir).is_err() {
-        let _ = sweep_dead_entries(queue_dir);
-        let _ = std::fs::remove_dir(queue_dir);
-    }
+    let _ = sweep_dead_entries(queue_dir);
     Ok(false)
 }
 
