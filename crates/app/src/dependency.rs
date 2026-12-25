@@ -31,6 +31,16 @@ pub struct ForeignProjectSnapshot {
     pub unidentified: Vec<(String, Vec<String>)>,
 }
 
+impl ForeignProjectSnapshot {
+    pub fn incomplete_suffix(&self) -> String {
+        if self.incomplete_paths.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", crate::format_path_list(&self.incomplete_paths))
+        }
+    }
+}
+
 pub trait ForeignProjectReader: Send + Sync {
     fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError>;
     fn other_project_ids(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
@@ -460,8 +470,8 @@ impl App {
                                 .insert(uid.clone(), (proj, "incomplete_snapshot"));
                             if is_served {
                                 let detail = format!(
-                                    "project `{hint_id}` has incomplete files ({})",
-                                    crate::format_path_list(&snap.incomplete_paths)
+                                    "project `{hint_id}` has incomplete files{}",
+                                    snap.incomplete_suffix()
                                 );
                                 if !foreign.unreadable_details.contains(&detail) {
                                     foreign.unreadable_details.push(detail);
@@ -546,8 +556,8 @@ impl App {
                             let proj = is_served.then(|| hint_id.clone());
                             let detail = is_served.then(|| {
                                 format!(
-                                    "project `{hint_id}` has incomplete files ({})",
-                                    crate::format_path_list(&snap.incomplete_paths)
+                                    "project `{hint_id}` has incomplete files{}",
+                                    snap.incomplete_suffix()
                                 )
                             });
                             hinted_errors.push((proj, "incomplete_snapshot", detail));
@@ -626,8 +636,8 @@ impl App {
                         );
                         if is_served {
                             let detail = format!(
-                                "project `{proj_id}` has incomplete files ({})",
-                                crate::format_path_list(&snap.incomplete_paths)
+                                "project `{proj_id}` has incomplete files{}",
+                                snap.incomplete_suffix()
                             );
                             if !snapshot.foreign.unreadable_details.contains(&detail) {
                                 snapshot.foreign.unreadable_details.push(detail);
@@ -687,8 +697,8 @@ impl App {
                         bad_reason.get_or_insert("incomplete_snapshot");
                         if is_served {
                             let detail = format!(
-                                "project `{proj_id}` has incomplete files ({})",
-                                crate::format_path_list(&snap.incomplete_paths)
+                                "project `{proj_id}` has incomplete files{}",
+                                snap.incomplete_suffix()
                             );
                             if !snapshot.foreign.unreadable_details.contains(&detail) {
                                 snapshot.foreign.unreadable_details.push(detail);
@@ -1091,8 +1101,8 @@ impl App {
         let snap = reader.read_project_fresh(&resolved_id)?;
         if !snap.complete {
             return Err(AppError::Dependency(format!(
-                "cannot resolve {resolved_id}/{key}: project `{resolved_id}` has incomplete files ({})",
-                crate::format_path_list(&snap.incomplete_paths)
+                "cannot resolve {resolved_id}/{key}: project `{resolved_id}` has incomplete files{}",
+                snap.incomplete_suffix()
             )));
         }
         let matching: Vec<&Task> = snap.tasks.iter().filter(|t| t.key == *key).collect();
@@ -1140,9 +1150,9 @@ impl App {
                 let snap = reader.read_project_fresh(&only.id)?;
                 if !snap.complete {
                     return Err(AppError::Dependency(format!(
-                        "cannot resolve {key}: project `{}` has incomplete files ({})",
+                        "cannot resolve {key}: project `{}` has incomplete files{}",
                         only.id,
-                        crate::format_path_list(&snap.incomplete_paths)
+                        snap.incomplete_suffix()
                     )));
                 }
                 let exact: Vec<&Task> = snap.tasks.iter().filter(|t| t.key == *key).collect();
@@ -1372,9 +1382,9 @@ impl App {
                 if !snap.complete {
                     if info.is_served {
                         return Err(AppError::Dependency(format!(
-                            "cannot check references from project `{}` ({})",
+                            "cannot check references from project `{}`{}",
                             info.id,
-                            crate::format_path_list(&snap.incomplete_paths)
+                            snap.incomplete_suffix()
                         )));
                     }
                     return Err(AppError::Dependency(
@@ -1871,6 +1881,57 @@ mod source_tests {
         assert_eq!(
             fallback_elig.waits[0].project.as_deref(),
             Some("studio/oldbet")
+        );
+    }
+
+    #[test]
+    fn incomplete_foreign_snapshot_without_paths_omits_empty_brackets() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let alf_dir = dir.path().join("alf");
+        std::fs::create_dir_all(&alf_dir).unwrap();
+        std::fs::write(
+            alf_dir.join("project.toml"),
+            "[project]\nid = \"studio/alf\"\nname = \"Alf\"\nprefix = \"ALF\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+        let backend = MarkdownBackend::new(alf_dir);
+
+        let reader = Arc::new(CountingReader {
+            source: Some("studio".into()),
+            peers: vec![ForeignProjectInfo {
+                id: "studio/bet".into(),
+                prefix: Some("BET".into()),
+                is_local: false,
+                is_served: true,
+            }],
+            snaps: BTreeMap::from([(
+                "studio/bet".into(),
+                ForeignProjectSnapshot {
+                    complete: false,
+                    incomplete_paths: Vec::new(),
+                    terminal: vec!["done".into()],
+                    tasks: Vec::new(),
+                    unsafe_uids: BTreeSet::new(),
+                    unidentified: Vec::new(),
+                },
+            )]),
+            other_calls: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+        });
+
+        let app = App::new(Box::new(backend), index, None, "studio/alf".into())
+            .with_foreign_reader(reader);
+        let err = app
+            .dependency_target(&TaskKey {
+                prefix: "BET".into(),
+                number: 1,
+            })
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("has incomplete files") && !msg.contains("()"),
+            "{msg}"
         );
     }
 }

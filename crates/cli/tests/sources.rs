@@ -1552,7 +1552,7 @@ fn source_standalone_server_refuses_delete_until_link_removed() {
     );
 
     let rm_refused = cadet(&home)
-        .args(["--project", "std/bet", "rm", "BET-1", "--yes"])
+        .args(["--project", "std/bet", "rm", "BET-1"])
         .output()
         .unwrap();
     assert!(!rm_refused.status.success());
@@ -1561,9 +1561,16 @@ fn source_standalone_server_refuses_delete_until_link_removed() {
 
     ok(
         &home,
-        &["--project", "std/alf", "depends", "rm", "ALF-1", "BET-1"],
+        &[
+            "--project",
+            "std/alf",
+            "depends",
+            "remove",
+            "ALF-1",
+            "BET-1",
+        ],
     );
-    ok(&home, &["--project", "std/bet", "rm", "BET-1", "--yes"]);
+    ok(&home, &["--project", "std/bet", "rm", "BET-1"]);
 }
 
 #[test]
@@ -1581,8 +1588,15 @@ fn source_broken_file_in_neighbour_marks_incomplete_snapshot_and_blocks_claim() 
         &["--project", "std/alf", "depends", "add", "ALF-1", "BET-1"],
     );
 
-    // Corrupt a task file in neighbour `bet` on the server.
-    std::fs::write(m.path("bet").join("broken.md"), "not frontmatter").unwrap();
+    // Damage a task file in neighbour `bet` on the server so it cannot be opened.
+    ok(&m.mac(), &["--project", "std/bet", "add", "Beta 2"]);
+    ok(&m.mac(), &["--project", "std/bet", "ls"]);
+    let damaged = m.path("bet").join("beta-2.md");
+    assert!(damaged.is_file());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&damaged, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
 
     let ls_out = ok(
         &m.mac(),
@@ -1596,10 +1610,36 @@ fn source_broken_file_in_neighbour_marks_incomplete_snapshot_and_blocks_claim() 
         &["--project", "std/alf", "show", "ALF-1", "--json"],
     );
     let show_val: Value = serde_json::from_str(&show_out).unwrap();
+    let uid = show_val["task"]["uid"].as_str().unwrap().to_string();
     assert_eq!(
         show_val["task"]["depends_on"][0]["reason"],
         "incomplete_snapshot"
     );
+
+    let claim = cadet(&m.mac())
+        .args([
+            "--project",
+            "std/alf",
+            "claim",
+            "ALF-1",
+            "--uid",
+            &uid,
+            "--owner",
+            "bob",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ])
+        .output()
+        .unwrap();
+    assert!(!claim.status.success());
+    let claim_err = String::from_utf8_lossy(&claim.stderr);
+    assert!(claim_err.contains("incomplete_snapshot"), "{claim_err}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&damaged, std::fs::Permissions::from_mode(0o644));
+    }
 }
 
 #[test]
