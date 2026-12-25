@@ -11,14 +11,19 @@ use cadet_registry::{
 };
 use cadet_sources::{SourceError, credentials, known_sources, open_cached, open_project};
 use cadet_store_sqlite::TaskSummary;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
 pub use crate::worker::{CadetWorker, WorkerEnqueue};
 
-use crate::remote::{ProblemKind, RemoteProblem, RemoteState, SourceForm, SourceSnapshot};
+use crate::remote::{
+    ProblemKind, RemoteProblem, RemoteState, SaveClaim, SourceForm, SourceSnapshot,
+};
+
+// How often a tag change is tried again when somebody writes the task in between.
+const CHANGE_TRIES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TaskRef {
@@ -188,6 +193,7 @@ pub struct CreateOutcome {
 #[derive(Debug, Clone)]
 pub struct UpdateOutcome {
     pub snapshot: ProjectSnapshot,
+    pub written: Task,
     pub detail: TaskDetailData,
     pub pre_revision: Revision,
     pub warnings: Vec<String>,
@@ -216,6 +222,37 @@ pub struct AdoptOutcome {
     pub held: usize,
     pub message: String,
     pub warnings: Vec<String>,
+}
+
+// What a person did to the tags of a task, whatever others did to them since.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TagChange {
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+}
+
+impl TagChange {
+    pub fn between(before: &[String], after: &BTreeSet<String>) -> Self {
+        let missing = |tag: &&String| !before.contains(tag);
+        Self {
+            add: after.iter().filter(missing).cloned().collect(),
+            remove: before
+                .iter()
+                .filter(|tag| !after.contains(*tag))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.add.is_empty() && self.remove.is_empty()
+    }
+
+    fn apply(&self, tags: &[String]) -> Vec<String> {
+        let kept = tags.iter().filter(|tag| !self.remove.contains(tag));
+        let added = self.add.iter().filter(|tag| !tags.contains(tag));
+        kept.chain(added).cloned().collect()
+    }
 }
 
 pub fn now_ms() -> i64 {
@@ -518,6 +555,16 @@ impl CadetService {
     }
 
     pub fn save_source(&self, form: SourceForm, warn: &dyn Fn(&str)) -> Result<(), RemoteProblem> {
+        self.save_source_if(form, || true, warn).map(drop)
+    }
+
+    // Asks the source first. `may_save` has the last word, and `false` means nothing was kept.
+    pub fn save_source_if(
+        &self,
+        form: SourceForm,
+        may_save: impl FnOnce() -> bool,
+        warn: &dyn Fn(&str),
+    ) -> Result<bool, RemoteProblem> {
         let mut reg = self.registry()?;
         let config = CadetSource {
             url: form.url,
@@ -532,8 +579,11 @@ impl CadetService {
             form.replace,
             warn,
         )?;
+        if !may_save() {
+            return Ok(false);
+        }
         cadet_sources::save_source(&mut reg, &checked, now_ms())?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn remove_source(&self, name: &str) -> Result<(), RemoteProblem> {
@@ -647,73 +697,45 @@ impl CadetService {
         project_id: &str,
         uid: &str,
         expected_revision: &Revision,
-        mut changes: TaskChanges,
+        changes: TaskChanges,
         today: jiff::civil::Date,
     ) -> Result<UpdateOutcome, ServiceError> {
         let task_uid = parse_uid(uid)?;
-        if let Some(ref title) = changes.title {
-            check_title(title).map_err(ServiceError::Message)?;
-        }
-        if let Some(Some(ref spec)) = changes.due {
-            changes.due = Some(Some(resolve_due(spec, today)?));
-        }
-
-        let mut opened = self.open(project_id)?;
+        let changes = checked_changes(changes, today)?;
+        let opened = self.open(project_id)?;
         let cfg = opened.config()?;
-        let updated_task = opened
-            .app
-            .update_with_expected_revision(&task_uid, expected_revision, changes)
-            .map_err(|err| match err {
-                AppError::Backend(BackendError::RevisionMismatch) => {
-                    ServiceError::RevisionConflict {
-                        project_id: project_id.to_string(),
-                        uid: uid.to_string(),
-                    }
-                }
-                err => opened.error(Step::Write, err),
-            })?;
-        opened.keep_warnings();
-        opened.remember_written(&updated_task);
-        // A remote project was read again in full after the write.
-        let reconciled = if opened.is_remote() {
-            Ok(ReconcileReport::default())
-        } else {
-            opened.app.reconcile(now_ms())
-        };
-        opened.keep_warnings();
-        let (detail, snapshot) = match reconciled {
-            Ok(report) => {
-                let detail =
-                    match opened.written_detail(cfg.clone(), &task_uid, Some(updated_task.clone()))
-                    {
-                        Ok(detail) => detail,
-                        Err(err) => {
-                            opened
-                                .warnings
-                                .push(format!("saved changes, but could not reload detail: {err}"));
-                            opened.detail_of(cfg.clone(), updated_task)
-                        }
-                    };
-                (detail, opened.snapshot(cfg, &report, today))
+        let updated_task = opened.update(&task_uid, expected_revision, changes)?;
+        Ok(opened.updated(cfg, updated_task, expected_revision.clone(), today))
+    }
+
+    // For changes that do not depend on what the user saw: `changes` without its tags, and `tags`.
+    pub fn change_task(
+        &self,
+        project_id: &str,
+        uid: &str,
+        changes: TaskChanges,
+        tags: &TagChange,
+        today: jiff::civil::Date,
+    ) -> Result<UpdateOutcome, ServiceError> {
+        let task_uid = parse_uid(uid)?;
+        let changes = checked_changes(changes, today)?;
+        let opened = self.open(project_id)?;
+        let cfg = opened.config()?;
+        let mut tries = CHANGE_TRIES;
+        loop {
+            let before = opened.detail(cfg.clone(), &task_uid)?;
+            let now = tags.apply(&before.task.tags);
+            let changes = TaskChanges {
+                tags: (now != before.task.tags).then_some(now),
+                ..changes.clone()
+            };
+            tries -= 1;
+            match opened.update(&task_uid, &before.revision, changes) {
+                Err(ServiceError::RevisionConflict { .. }) if tries > 0 => {}
+                Err(err) => return Err(err),
+                Ok(written) => return Ok(opened.updated(cfg, written, before.revision, today)),
             }
-            Err(err) => {
-                let detail = opened
-                    .detail(cfg.clone(), &task_uid)
-                    .unwrap_or_else(|_| opened.detail_of(cfg.clone(), updated_task));
-                let snapshot = ProjectSnapshot {
-                    warnings: dedup_warnings(opened.warnings),
-                    can_undo: opened.app.can_undo(),
-                    ..error_snapshot(&opened.project, Some(cfg), err.to_string())
-                };
-                (detail, snapshot)
-            }
-        };
-        Ok(UpdateOutcome {
-            warnings: snapshot.warnings.clone(),
-            snapshot,
-            detail,
-            pre_revision: expected_revision.clone(),
-        })
+        }
     }
 
     pub fn move_task(
@@ -868,11 +890,12 @@ impl CadetService {
             .map_err(|err| opened.error(Step::Write, err))?;
         opened.keep_warnings();
         opened.remember_written(&written);
-        let detail = opened.written_detail(cfg.clone(), &task_uid, Some(written))?;
+        let detail = opened.written_detail(cfg.clone(), &task_uid, Some(written.clone()))?;
         let snapshot = opened.snapshot(cfg, &report, today);
         Ok(UpdateOutcome {
             warnings: snapshot.warnings.clone(),
             snapshot,
+            written,
             detail,
             pre_revision: revision(&before),
         })
@@ -890,7 +913,7 @@ impl CadetService {
             ));
         }
         let mut opened = self.open_in(&reg, &project)?;
-        let before = opened.app.list(true).unwrap_or_default();
+        let before = opened.app.list(true)?;
         opened.app.undo()?;
         opened.keep_warnings();
         let report = opened.app.reconcile_after_undo(now_ms())?;
@@ -1032,6 +1055,76 @@ impl CadetService {
 }
 
 impl Opened {
+    fn update(
+        &self,
+        uid: &TaskUid,
+        expected: &Revision,
+        changes: TaskChanges,
+    ) -> Result<Task, ServiceError> {
+        self.app
+            .update_with_expected_revision(uid, expected, changes)
+            .map_err(|err| match err {
+                AppError::Backend(BackendError::RevisionMismatch) => {
+                    ServiceError::RevisionConflict {
+                        project_id: self.project.id.clone(),
+                        uid: uid.as_str().to_string(),
+                    }
+                }
+                err => self.error(Step::Write, err),
+            })
+    }
+
+    // The project and the task as they are after `written` was saved.
+    fn updated(
+        mut self,
+        cfg: ProjectConfig,
+        written: Task,
+        pre_revision: Revision,
+        today: jiff::civil::Date,
+    ) -> UpdateOutcome {
+        let uid = written.uid.clone();
+        self.keep_warnings();
+        self.remember_written(&written);
+        // A remote project was read again in full after the write.
+        let reconciled = if self.is_remote() {
+            Ok(ReconcileReport::default())
+        } else {
+            self.app.reconcile(now_ms())
+        };
+        self.keep_warnings();
+        let (detail, snapshot) = match reconciled {
+            Ok(report) => {
+                let detail = match self.written_detail(cfg.clone(), &uid, Some(written.clone())) {
+                    Ok(detail) => detail,
+                    Err(err) => {
+                        self.warnings
+                            .push(format!("saved changes, but could not reload detail: {err}"));
+                        self.detail_of(cfg.clone(), written.clone())
+                    }
+                };
+                (detail, self.snapshot(cfg, &report, today))
+            }
+            Err(err) => {
+                let detail = self
+                    .detail(cfg.clone(), &uid)
+                    .unwrap_or_else(|_| self.detail_of(cfg.clone(), written.clone()));
+                let snapshot = ProjectSnapshot {
+                    warnings: dedup_warnings(self.warnings),
+                    can_undo: self.app.can_undo(),
+                    ..error_snapshot(&self.project, Some(cfg), err.to_string())
+                };
+                (detail, snapshot)
+            }
+        };
+        UpdateOutcome {
+            warnings: snapshot.warnings.clone(),
+            snapshot,
+            written,
+            detail,
+            pre_revision,
+        }
+    }
+
     fn canonical_key(&self, uid: &TaskUid) -> Result<TaskKey, ServiceError> {
         if !self.is_remote() {
             return resolve_canonical_key(&self.app, uid);
@@ -1148,6 +1241,19 @@ fn task_rows(
             )
         })
         .collect()
+}
+
+fn checked_changes(
+    mut changes: TaskChanges,
+    today: jiff::civil::Date,
+) -> Result<TaskChanges, ServiceError> {
+    if let Some(title) = &changes.title {
+        check_title(title).map_err(ServiceError::Message)?;
+    }
+    if let Some(Some(spec)) = &changes.due {
+        changes.due = Some(Some(resolve_due(spec, today)?));
+    }
+    Ok(changes)
 }
 
 fn parse_uid(uid: &str) -> Result<TaskUid, ServiceError> {
@@ -1417,13 +1523,11 @@ pub enum WorkerCommand {
         name: String,
         today: jiff::civil::Date,
     },
-    SaveSource(SourceForm),
-    RemoveSource(String),
-    LoadTriageDetail {
-        project_id: String,
-        uid: String,
-        request_id: u64,
+    SaveSource {
+        form: SourceForm,
+        claim: SaveClaim,
     },
+    RemoveSource(String),
     CreateTask {
         project_id: String,
         draft: CreateDraft,
@@ -1437,6 +1541,15 @@ pub enum WorkerCommand {
         changes: TaskChanges,
         today: jiff::civil::Date,
         detail_generation: Option<u64>,
+        project_generation: u64,
+    },
+    // Applied to the task as it is when its turn comes.
+    ChangeTask {
+        project_id: String,
+        uid: String,
+        changes: TaskChanges,
+        tags: TagChange,
+        today: jiff::civil::Date,
         project_generation: u64,
     },
     MoveTask {
@@ -1523,15 +1636,12 @@ pub enum WorkerEvent {
         name: String,
         result: Result<(), RemoteProblem>,
     },
+    SourceSaveCancelled {
+        name: String,
+    },
     SourceRemoved {
         name: String,
         result: Result<(), RemoteProblem>,
-    },
-    TriageDetailLoaded {
-        project_id: String,
-        uid: String,
-        request_id: u64,
-        result: Result<TaskDetailData, ServiceError>,
     },
     TaskCreated {
         project_id: String,
@@ -1592,10 +1702,19 @@ pub(crate) fn execute_command(
             requested: true,
             name,
         },
-        WorkerCommand::SaveSource(form) => {
+        WorkerCommand::SaveSource { form, claim } => {
             let name = form.name.clone();
+            if claim.is_cancelled() {
+                return WorkerEvent::SourceSaveCancelled { name };
+            }
+            let result = service.save_source_if(form, || claim.begin_saving(), &|message| {
+                warn(&name, message)
+            });
+            if claim.is_cancelled() {
+                return WorkerEvent::SourceSaveCancelled { name };
+            }
             WorkerEvent::SourceSaved {
-                result: service.save_source(form, &|message| warn(&name, message)),
+                result: result.map(drop),
                 name,
             }
         }
@@ -1632,16 +1751,6 @@ pub(crate) fn execute_command(
             generation,
             cached,
         },
-        WorkerCommand::LoadTriageDetail {
-            project_id,
-            uid,
-            request_id,
-        } => WorkerEvent::TriageDetailLoaded {
-            result: service.load_task_detail(&project_id, &uid),
-            project_id,
-            uid,
-            request_id,
-        },
         WorkerCommand::CreateTask {
             project_id,
             draft,
@@ -1665,6 +1774,20 @@ pub(crate) fn execute_command(
             project_id,
             uid,
             detail_generation,
+            project_generation,
+        },
+        WorkerCommand::ChangeTask {
+            project_id,
+            uid,
+            changes,
+            tags,
+            today,
+            project_generation,
+        } => WorkerEvent::TaskUpdated {
+            result: service.change_task(&project_id, &uid, changes, &tags, today),
+            project_id,
+            uid,
+            detail_generation: None,
             project_generation,
         },
         WorkerCommand::MoveTask {
@@ -1837,6 +1960,31 @@ mod tests {
 
     fn std_workflow() -> &'static str {
         "states = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]"
+    }
+
+    #[test]
+    fn a_change_is_checked_and_its_due_date_resolved_like_an_edit() {
+        let (_dir, home, ..) = seed_workspace(std_workflow(), "", None);
+        let svc = CadetService::new(home);
+        let draft = CreateDraft {
+            title: "task".into(),
+            ..Default::default()
+        };
+        let uid = svc.create_task("db", draft, today()).unwrap().created.uid;
+        let change = |changes| svc.change_task("db", &uid, changes, &TagChange::default(), today());
+
+        let due = TaskChanges {
+            due: Some(Some("+2d".into())),
+            ..Default::default()
+        };
+        let task = change(due).unwrap().detail.task;
+        assert_eq!(task.due.as_deref(), Some("2026-08-12"));
+
+        let title = TaskChanges {
+            title: Some("  ".into()),
+            ..Default::default()
+        };
+        assert!(change(title).is_err());
     }
 
     #[test]

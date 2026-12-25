@@ -1,250 +1,17 @@
+#[allow(dead_code)]
 mod support;
 
 use cadet_app::TaskChanges;
-use cadet_desktop::DesktopConfig;
-use cadet_desktop::remote::{ProblemKind, Secret, SourceForm};
-use cadet_desktop::service::{CadetService, CreateDraft, TaskRef};
+use cadet_desktop::remote::ProblemKind;
+use cadet_desktop::service::CadetService;
 use cadet_desktop::shortcuts::WindowCommand;
 use cadet_desktop::state::{NavTarget, Route, SmartView};
 use cadet_desktop::views::sources::SourcesView;
-use cadet_desktop::window::CadetWindow;
-use gpui::{
-    AnyWindowHandle, AppContext as _, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
-    TestAppContext, VisualTestContext,
-};
-use gpui_component::Root;
+use gpui::{Entity, KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+use support::desk::{BASE, Desk, WORK, draft, find, form, state_of, today};
 use support::{Machines, Mode, TOKEN};
-
-const WORK: &str = "studio/work";
-const BASE: &str = "studio/base";
-
-fn today() -> jiff::civil::Date {
-    jiff::civil::date(2026, 8, 10)
-}
-
-fn form(machines: &Machines) -> SourceForm {
-    SourceForm {
-        name: "studio".into(),
-        url: machines.url(),
-        token: Some(Secret::new(TOKEN)),
-        token_env: None,
-        projects: None,
-        replace: false,
-    }
-}
-
-fn draft(title: &str) -> CreateDraft {
-    CreateDraft {
-        title: title.into(),
-        ..Default::default()
-    }
-}
-
-struct Desk {
-    view: Entity<CadetWindow>,
-    cx: VisualTestContext,
-}
-
-impl Desk {
-    fn open(machines: &Machines, cx: &mut TestAppContext) -> Self {
-        cx.executor().allow_parking();
-        cx.update(gpui_component::init);
-        let config = DesktopConfig {
-            cadet_home: machines.mac(),
-            enable_global_hotkeys: false,
-            enable_watcher: false,
-            watcher_poll_interval: None,
-        };
-        let mut slot = None;
-        let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| {
-                let mut win = CadetWindow::new(config, window, cx);
-                win.set_today_override(Some(today()));
-                win
-            });
-            slot = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let handle: AnyWindowHandle = window.into();
-        let mut desk = Self {
-            view: slot.unwrap(),
-            cx: VisualTestContext::from_window(handle, cx),
-        };
-        desk.wait("the local project", |w| {
-            w.model().project_snapshot("own").is_some()
-        });
-        desk
-    }
-
-    // With the source already added and read once.
-    fn with_source(machines: &Machines, cx: &mut TestAppContext) -> Self {
-        let service = CadetService::new(machines.mac());
-        service.save_source(form(machines), &|_| {}).unwrap();
-        service
-            .create_task(WORK, draft("first of work"), today())
-            .unwrap();
-        let mut desk = Self::open(machines, cx);
-        desk.wait_synced();
-        desk
-    }
-
-    fn wait(&mut self, what: &str, pred: impl Fn(&CadetWindow) -> bool) -> Duration {
-        self.wait_for(what, Duration::from_secs(25), pred)
-    }
-
-    fn wait_for(
-        &mut self,
-        what: &str,
-        limit: Duration,
-        pred: impl Fn(&CadetWindow) -> bool,
-    ) -> Duration {
-        let started = Instant::now();
-        loop {
-            self.cx.run_until_parked();
-            if self.view.read_with(&self.cx, |w, _| pred(w)) {
-                return started.elapsed();
-            }
-            assert!(
-                started.elapsed() < limit,
-                "timed out waiting for {what}: {}",
-                self.describe()
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    fn describe(&self) -> String {
-        self.read(|w| {
-            let model = w.model();
-            let sources: Vec<_> = model
-                .sources
-                .iter()
-                .map(|s| (&s.source.name, s.asking, &s.problem))
-                .collect();
-            let projects: Vec<_> = model
-                .snapshot
-                .projects
-                .iter()
-                .map(|p| (&p.project.id, p.tasks.len(), &p.remote, &p.error))
-                .collect();
-            format!(
-                "sources {sources:?}, projects {projects:?}, toast {:?}",
-                model.transient_toast
-            )
-        })
-    }
-
-    fn wait_synced(&mut self) {
-        self.wait("both projects to be read", |w| {
-            [WORK, BASE].iter().all(|id| {
-                w.model()
-                    .project_snapshot(id)
-                    .is_some_and(|p| p.remote.as_ref().unwrap().synced_ms.is_some())
-            }) && w.model().sources.iter().all(|state| !state.asking)
-        });
-        self.cx.run_until_parked();
-    }
-
-    fn act(
-        &mut self,
-        act: impl FnOnce(&mut CadetWindow, &mut gpui::Window, &mut gpui::Context<CadetWindow>),
-    ) {
-        let view = self.view.clone();
-        self.cx
-            .update(|window, cx| view.update(cx, |w, cx| act(w, window, cx)));
-        self.cx.run_until_parked();
-    }
-
-    fn read<T>(&self, read: impl Fn(&CadetWindow) -> T) -> T {
-        self.view.read_with(&self.cx, |w, _| read(w))
-    }
-
-    fn task(&self, project: &str, title: &str) -> TaskRef {
-        self.read(|w| find(w, project, title).unwrap_or_else(|| panic!("no task `{title}`")))
-    }
-
-    fn wait_task(&mut self, project: &str, title: &str) -> TaskRef {
-        self.wait(title, |w| find(w, project, title).is_some());
-        self.task(project, title)
-    }
-
-    fn open_task(&mut self, task: &TaskRef) {
-        let task = task.clone();
-        let uid = task.uid.clone();
-        self.act(move |w, window, cx| w.push_detail(task, window, cx));
-        self.wait("the task to open", |w| {
-            w.detail_editor()
-                .is_some_and(|editor| editor.detail.task.uid.as_str() == uid)
-        });
-    }
-
-    fn type_title(&mut self, title: &str) {
-        self.act(|w, window, cx| {
-            let input = w.detail_editor().unwrap().title_input.clone();
-            input.update(cx, |input, cx| input.focus(window, cx));
-        });
-        self.cx.simulate_keystrokes("cmd-a");
-        self.cx.simulate_input(title);
-        self.cx.run_until_parked();
-    }
-
-    fn click(&mut self, id: &str) {
-        self.cx.update(|window, cx| {
-            window.refresh();
-            let _ = window.draw(cx);
-        });
-        let id: &'static str = Box::leak(id.to_string().into_boxed_str());
-        let bounds = self.cx.debug_bounds(id).expect(id);
-        self.cx
-            .simulate_click(bounds.center(), Modifiers::default());
-        self.cx.run_until_parked();
-    }
-
-    fn typed_title(&mut self) -> String {
-        let view = self.view.clone();
-        self.cx.update(|_, cx| {
-            let input = view.read(cx).detail_editor().unwrap().title_input.clone();
-            input.read(cx).value().to_string()
-        })
-    }
-
-    fn pass(&mut self, time: Duration) {
-        self.cx.executor().advance_clock(time);
-        self.cx.run_until_parked();
-    }
-
-    fn problem(&self, project: &str) -> Option<ProblemKind> {
-        self.read(|w| {
-            w.model()
-                .remote_problem(project)
-                .map(|problem| problem.kind)
-        })
-    }
-
-    fn toast(&self) -> String {
-        self.read(|w| w.model().transient_toast.clone().unwrap_or_default())
-    }
-}
-
-fn find(w: &CadetWindow, project: &str, title: &str) -> Option<TaskRef> {
-    let project = w.model().project_snapshot(project)?;
-    let row = project
-        .tasks
-        .iter()
-        .find(|row| row.summary.title == title)?;
-    Some(cadet_desktop::state::AppModel::task_ref(row))
-}
-
-fn state_of(w: &CadetWindow, project: &str, title: &str) -> Option<String> {
-    let project = w.model().project_snapshot(project)?;
-    project
-        .tasks
-        .iter()
-        .find(|row| row.summary.title == title)
-        .map(|row| row.summary.state.clone())
-}
 
 struct Preferences {
     view: Entity<SourcesView>,
@@ -372,6 +139,45 @@ fn a_source_is_added_repaired_and_removed_in_preferences(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn a_source_cancelled_while_connecting_is_not_kept(cx: &mut TestAppContext) {
+    is_not_kept_after(cx, |mut prefs| prefs.keys("escape"));
+}
+
+#[gpui::test]
+fn a_source_is_not_kept_when_preferences_close_while_connecting(cx: &mut TestAppContext) {
+    is_not_kept_after(cx, |Preferences { view, mut cx }| {
+        drop(view);
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+    });
+}
+
+fn is_not_kept_after(cx: &mut TestAppContext, leave: impl FnOnce(Preferences)) {
+    let machines = Machines::new();
+    let mut desk = Desk::open(&machines, cx);
+    let mut prefs = Preferences::open(&mut desk, cx, WindowCommand::AddSource);
+    prefs.type_text("studio");
+    prefs.keys("tab");
+    prefs.type_text(&machines.url());
+    prefs.keys("tab tab");
+    prefs.type_text(TOKEN);
+    machines.set_mode(Mode::Held);
+    prefs.keys("enter");
+    assert_eq!(prefs.form_error(), None);
+    assert!(desk.read(|w| w.active_requests() > 0));
+
+    leave(prefs);
+    machines.set_mode(Mode::Serve);
+    desk.wait("the answer", |w| w.active_requests() == 0);
+
+    let config = std::fs::read_to_string(machines.mac().join("config.toml")).unwrap();
+    assert!(!config.contains("studio"), "{config}");
+    let credentials = std::fs::read_to_string(machines.mac().join("credentials.toml"));
+    assert!(!credentials.unwrap_or_default().contains(TOKEN));
+    assert!(desk.read(|w| w.model().sources.is_empty()));
+}
+
+#[gpui::test]
 fn a_token_goes_over_plain_http_only_when_asked_to(cx: &mut TestAppContext) {
     let machines = Machines::new();
     let mut desk = Desk::open(&machines, cx);
@@ -493,7 +299,7 @@ fn work_on_a_source_reaches_the_files_it_is_served_from(cx: &mut TestAppContext)
             title: Some("edited on the mac".into()),
             ..Default::default()
         };
-        desk.act(|w, _, cx| w.request_triage_update(task.clone(), edited, None, cx));
+        desk.act(|w, _, cx| w.request_triage_update(task.clone(), edited, cx));
         desk.wait_task(project, "edited on the mac");
         desk.act(|w, _, cx| w.request_move_task(task.clone(), "doing".into(), cx));
         desk.wait("the move", |w| {

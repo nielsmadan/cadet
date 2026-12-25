@@ -9,11 +9,12 @@ use cadet_app::{GRACE_MS, TaskChanges};
 use cadet_core::{FieldValue, Priority};
 use cadet_registry::BackendKind;
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, CursorStyle, Entity,
-    FocusHandle, Focusable, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement as _, Render, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TitlebarOptions, WeakEntity,
-    Window, WindowBounds, WindowOptions, div, prelude::FluentBuilder as _, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext as _, AsyncWindowContext, Bounds, Context,
+    CursorStyle, Entity, EntityId, FocusHandle, Focusable, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Render,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div,
+    prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{Root, TitleBar, h_flex, v_flex};
@@ -24,10 +25,10 @@ use crate::prefs::{
     DEFAULT_SIDEBAR_WIDTH, DesktopPrefs, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, ThemeMode,
     clamp_sidebar_width,
 };
-use crate::remote::{RemoteProblem, SourceForm};
+use crate::remote::{RemoteProblem, SaveClaim, SourceForm};
 use crate::service::{
-    CadetWorker, CreateDraft, ProjectSnapshot, ServiceError, SourceLoad, TaskRef, WorkerCommand,
-    WorkerEnqueue, WorkerEvent, now_ms, project_display_name, today_local,
+    CadetWorker, CreateDraft, ProjectSnapshot, ServiceError, SourceLoad, TagChange, TaskRef,
+    WorkerCommand, WorkerEnqueue, WorkerEvent, now_ms, project_display_name, today_local,
 };
 use crate::shortcuts::{
     AppAction, CTX_APP, CTX_DETAIL, CTX_LIST, CommandContext, DetailAction, GlobalAction,
@@ -44,28 +45,22 @@ use crate::views::detail::{
     detail_prerequisite_candidates, open_enum_picker, open_prerequisite_picker, render_detail_view,
 };
 use crate::views::glyphs::{kbd_hint, svg_icon};
+use crate::views::leave::{Leave, LeaveAnswer, LeaveDialog, LeaveStep, open_leave_dialog};
 use crate::views::list::{
     ListViewProps, banner_box, render_list_view, render_remote_notice, selected_child_index,
 };
 use crate::views::sidebar::render_sidebar;
 use crate::views::triage::{
-    DeleteConfirmView, TriageContext, open_delete_confirm, open_due_picker, open_priority_picker,
-    open_state_picker, open_tag_picker,
+    CloseDialogFn, DeleteConfirmView, TriageContext, open_delete_confirm, open_due_picker,
+    open_priority_picker, open_state_picker, open_tag_picker,
 };
 use crate::watcher::ProjectWatcher;
 
 const TOAST_DURATION: Duration = Duration::from_secs(4);
+const LEAVE_TICK: Duration = Duration::from_millis(400);
 const SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const SOURCE_INTERVAL: Duration = Duration::from_secs(60);
 const SOURCE_FOCUS_AGE: Duration = Duration::from_secs(10);
-
-#[derive(Debug, Clone)]
-struct PendingTriageUpdate {
-    project_id: String,
-    uid: String,
-    changes: TaskChanges,
-    success_toast: Option<String>,
-}
 
 #[derive(Debug, Clone)]
 struct ToastState {
@@ -77,6 +72,16 @@ struct ToastState {
 struct ActiveQuickCreate {
     view: WeakEntity<QuickCreateView>,
     in_flight: Option<(u64, bool)>,
+}
+
+// The user asked to close or quit, and something still has to be saved or decided first.
+struct Leaving {
+    how: Leave,
+    drops_text: bool,
+    failure: Option<String>,
+    dialog: Option<(Entity<LeaveDialog>, CloseDialogFn)>,
+    waited: bool,
+    _tick: Task<()>,
 }
 
 fn split_shell_words(input: &str) -> Vec<String> {
@@ -414,6 +419,31 @@ impl MainWindowController {
         self.open_or_focus(cx);
     }
 
+    // Asks first when the main window would lose something.
+    pub fn close_active_window(&self, cx: &mut App) {
+        let Some(active) = cx.active_window() else {
+            return;
+        };
+        if matches!(*self.slot.borrow(), SecondaryWindowSlot::Open(main) if main == active) {
+            self.with_main_window(cx, |this, window, cx| {
+                this.leave(Leave::CloseWindow, window, cx);
+            });
+            return;
+        }
+        cx.defer(move |cx| {
+            let _ = active.update(cx, |_, window, _| window.remove_window());
+        });
+    }
+
+    pub fn quit(&self, cx: &mut App) {
+        let has_main_window = matches!(*self.slot.borrow(), SecondaryWindowSlot::Open(main) if cx.windows().contains(&main));
+        if has_main_window {
+            self.with_main_window(cx, |this, window, cx| this.leave(Leave::Quit, window, cx));
+        } else {
+            cx.quit();
+        }
+    }
+
     pub fn with_main_window(
         &self,
         cx: &mut App,
@@ -456,9 +486,6 @@ pub struct CadetWindow {
     _app_context_guard: Option<ActiveContextGuard>,
     route_context: &'static str,
     route_context_guard: Option<ActiveContextGuard>,
-    triage_request_seq: u64,
-    pending_triage_updates: HashMap<u64, PendingTriageUpdate>,
-    pending_triage_toasts: HashMap<(String, u64), String>,
     detail_editor: Option<DetailEditorState>,
     pending_detail_saves: HashMap<u64, PendingDetailSave>,
     queued_detail_save: Option<(TaskChanges, PendingDetailSave)>,
@@ -476,11 +503,24 @@ pub struct CadetWindow {
     toast_task: Option<Task<()>>,
     active_requests: usize,
     pending_undos: HashSet<String>,
+    unanswered_writes: usize,
+    leaving: Option<Leaving>,
     was_active: bool,
     sidebar_drag: Option<(f32, f32)>,
     today_override: Option<jiff::civil::Date>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+// `update_in` would take the window that drew the view last, and Preferences draws it too.
+fn update_here<R>(
+    weak: &WeakEntity<CadetWindow>,
+    cx: &mut AsyncWindowContext,
+    update: impl FnOnce(&mut CadetWindow, &mut Window, &mut Context<CadetWindow>) -> R,
+) -> Option<R> {
+    cx.update(|window, cx| weak.update(cx, |this, cx| update(this, window, cx)))
+        .ok()?
+        .ok()
 }
 
 impl CadetWindow {
@@ -574,11 +614,10 @@ impl CadetWindow {
         let worker_rx = worker.events();
         let worker_task = cx.spawn_in(window, async move |weak, cx| {
             while let Ok(event) = worker_rx.recv().await {
-                if weak
-                    .update_in(cx, |this, window, cx| {
-                        this.handle_worker_event(event, window, cx);
-                    })
-                    .is_err()
+                if update_here(&weak, cx, |this, window, cx| {
+                    this.handle_worker_event(event, window, cx);
+                })
+                .is_none()
                 {
                     break;
                 }
@@ -612,11 +651,10 @@ impl CadetWindow {
             let watch_rx = watcher_ref.events();
             tasks.push(cx.spawn_in(window, async move |weak, cx| {
                 while let Ok(project_id) = watch_rx.recv().await {
-                    if weak
-                        .update_in(cx, |this, _, cx| {
-                            this.request_refresh_project(&project_id, cx);
-                        })
-                        .is_err()
+                    if update_here(&weak, cx, |this, _, cx| {
+                        this.request_refresh_project(&project_id, cx);
+                    })
+                    .is_none()
                     {
                         break;
                     }
@@ -658,6 +696,21 @@ impl CadetWindow {
             this.was_active = is_active;
         });
 
+        // Dock > Quit, logout and shutdown cannot be held up by a question.
+        let on_quit = cx.on_app_quit(|this, _| {
+            this.worker.finish();
+            async {}
+        });
+
+        let weak_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak_close
+                .update(cx, |this, cx| {
+                    this.may_leave(Leave::CloseWindow, window, cx)
+                })
+                .unwrap_or(true)
+        });
+
         focus_handle.focus(window, cx);
 
         let mut this = Self {
@@ -680,9 +733,6 @@ impl CadetWindow {
             _app_context_guard,
             route_context: CTX_LIST,
             route_context_guard,
-            triage_request_seq: 0,
-            pending_triage_updates: HashMap::new(),
-            pending_triage_toasts: HashMap::new(),
             detail_editor: None,
             pending_detail_saves: HashMap::new(),
             queued_detail_save: None,
@@ -700,11 +750,13 @@ impl CadetWindow {
             toast_task: None,
             active_requests: 0,
             pending_undos: HashSet::new(),
+            unanswered_writes: 0,
+            leaving: None,
             was_active,
             sidebar_drag: None,
             today_override: None,
             _tasks: tasks,
-            _subscriptions: vec![search_sub, appearance_sub, activation_sub],
+            _subscriptions: vec![search_sub, appearance_sub, activation_sub, on_quit],
         };
         this.request_refresh_workspace(cx);
         this
@@ -1379,23 +1431,11 @@ impl CadetWindow {
             uid: editor.detail.task.uid.as_str().to_string(),
             key: editor.detail.task.key.clone(),
         };
-        let next_tags: Vec<String> = editor
-            .detail
-            .task
-            .tags
-            .iter()
-            .filter(|t| t.as_str() != tag)
-            .cloned()
-            .collect();
-        self.request_triage_update(
-            task_ref,
-            TaskChanges {
-                tags: Some(next_tags),
-                ..Default::default()
-            },
-            None,
-            cx,
-        );
+        let change = TagChange {
+            remove: vec![tag.to_string()],
+            ..Default::default()
+        };
+        self.request_tag_change(task_ref, change, cx);
     }
 
     pub fn open_add_prerequisite_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1804,9 +1844,14 @@ impl CadetWindow {
         self.settings_controller.active_view()
     }
 
-    pub fn request_save_source(&mut self, form: SourceForm, cx: &mut Context<Self>) {
-        self.send_worker(WorkerCommand::SaveSource(form));
+    pub fn request_save_source(&mut self, form: SourceForm, cx: &mut Context<Self>) -> SaveClaim {
+        let claim = SaveClaim::default();
+        self.send_worker(WorkerCommand::SaveSource {
+            form,
+            claim: claim.clone(),
+        });
         cx.notify();
+        claim
     }
 
     pub fn request_remove_source(&mut self, name: String, cx: &mut Context<Self>) {
@@ -2202,8 +2247,252 @@ impl CadetWindow {
         }
     }
 
-    pub fn finish_writes(&self) {
-        self.worker.finish_writes();
+    // Closes or quits, now or once nothing would be lost without the user knowing.
+    pub fn leave(&mut self, how: Leave, window: &mut Window, cx: &mut Context<Self>) {
+        if self.may_leave(how, window, cx) {
+            self.leave_now(how, window, cx);
+        }
+    }
+
+    // `false` means that the window stays for now and goes by itself when it can.
+    fn may_leave(&mut self, how: Leave, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(leaving) = self.leaving.as_mut() {
+            if leaving.how < how {
+                leaving.how = how;
+                self.close_leave_dialog(window, cx);
+            }
+        } else if self.has_unsent_text(cx) || self.changes_on_their_way() > 0 {
+            let tick = cx.spawn_in(window, async move |weak, cx| {
+                loop {
+                    cx.background_executor().timer(LEAVE_TICK).await;
+                    let ticked = update_here(&weak, cx, |this, window, cx| {
+                        if let Some(leaving) = this.leaving.as_mut() {
+                            leaving.waited = true;
+                        }
+                        this.continue_leaving(window, cx);
+                    });
+                    if ticked.is_none() {
+                        break;
+                    }
+                }
+            });
+            self.leaving = Some(Leaving {
+                how,
+                drops_text: false,
+                failure: None,
+                dialog: None,
+                waited: false,
+                _tick: tick,
+            });
+        } else {
+            return true;
+        }
+        cx.defer_in(window, Self::continue_leaving);
+        false
+    }
+
+    fn leave_now(&mut self, how: Leave, window: &mut Window, cx: &mut Context<Self>) {
+        self.leaving = None;
+        window.remove_window();
+        if how == Leave::Quit {
+            cx.quit();
+        }
+    }
+
+    pub fn leave_dialog(&self) -> Option<&Entity<LeaveDialog>> {
+        let dialog = self.leaving.as_ref()?.dialog.as_ref();
+        dialog.map(|(view, _)| view)
+    }
+
+    fn close_leave_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = self.leaving.as_mut().and_then(|l| l.dialog.take());
+        if let Some((_, close)) = dialog {
+            close(window, cx);
+        }
+    }
+
+    // Text in the open task or the create form that no save on its way carries.
+    fn has_unsent_text(&self, cx: &App) -> bool {
+        let mut saves: Vec<_> = self.pending_detail_saves.iter().collect();
+        saves.sort_by_key(|(generation, _)| **generation);
+        let queued = self.queued_detail_save.iter().map(|(_, pending)| pending);
+        let sent: Vec<_> = saves
+            .into_iter()
+            .map(|(_, save)| save)
+            .chain(queued)
+            .collect();
+        let in_task = self
+            .detail_editor
+            .as_ref()
+            .is_some_and(|editor| editor.has_unsent_edits(&sent, cx));
+        in_task || self.unsent_create_form(cx).is_some()
+    }
+
+    fn unsent_create_form(&self, cx: &App) -> Option<Entity<QuickCreateView>> {
+        self.active_quick_create
+            .as_ref()
+            .filter(|active| active.in_flight.is_none())
+            .and_then(|active| active.view.upgrade())
+            .filter(|view| view.read(cx).has_text(cx))
+    }
+
+    // Changes that are made in two steps, and are still at the first.
+    fn unsent_changes(&self) -> usize {
+        usize::from(self.queued_detail_save.is_some())
+    }
+
+    fn changes_on_their_way(&self) -> usize {
+        self.unanswered_writes + self.unsent_changes()
+    }
+
+    fn continue_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(leaving) = self.leaving.as_ref() else {
+            return;
+        };
+        let how = leaving.how;
+        let unsent_text = self.has_unsent_text(cx);
+        let total = self.changes_on_their_way();
+        let step = if let Some(reason) = &leaving.failure {
+            LeaveStep::Failed {
+                reason: reason.clone(),
+                text_kept: unsent_text,
+            }
+        } else if unsent_text && !leaving.drops_text {
+            LeaveStep::Unsaved
+        } else if total > 0 {
+            if !leaving.waited && leaving.dialog.is_none() {
+                return;
+            }
+            let waiting = (self.worker.waiting_writes() + self.unsent_changes()).min(total);
+            LeaveStep::Waiting {
+                waiting,
+                sent: total - waiting,
+            }
+        } else {
+            self.leave_now(how, window, cx);
+            return;
+        };
+        match self.leave_dialog().cloned() {
+            Some(view) => view.update(cx, |view, cx| view.set_step(step, cx)),
+            None => self.ask_before_leaving(how, step, window, cx),
+        }
+    }
+
+    fn ask_before_leaving(
+        &mut self,
+        how: Leave,
+        step: LeaveStep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.activate(true);
+        window.activate_window();
+        let (weak_answer, weak_dismiss) = (cx.weak_entity(), cx.weak_entity());
+        let shown: Rc<Cell<Option<EntityId>>> = Rc::default();
+        let dismissed = Rc::clone(&shown);
+        let (view, close) = open_leave_dialog(
+            self.shortcuts.registry.clone(),
+            self.palette,
+            (how, step),
+            move |answer, window, app| {
+                let _ = weak_answer.update(app, |this, cx| {
+                    this.answer_leaving(answer, window, cx);
+                });
+            },
+            Rc::new(move |app| {
+                let (weak, shown) = (weak_dismiss.clone(), dismissed.get());
+                app.defer(move |app| {
+                    let _ = weak.update(app, |this, _| {
+                        if this.leave_dialog().map(Entity::entity_id) == shown {
+                            this.leaving = None;
+                        }
+                    });
+                });
+            }),
+            window,
+            cx,
+        );
+        shown.set(Some(view.entity_id()));
+        if let Some(leaving) = self.leaving.as_mut() {
+            leaving.dialog = Some((view, close));
+        }
+    }
+
+    fn answer_leaving(&mut self, answer: LeaveAnswer, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(step) = self.leave_dialog().map(|view| view.read(cx).step().clone()) else {
+            return;
+        };
+        match (answer, step) {
+            (LeaveAnswer::Stay, _) => {
+                self.close_leave_dialog(window, cx);
+                self.leaving = None;
+            }
+            (LeaveAnswer::Save, _) => self.save_before_leaving(window, cx),
+            (LeaveAnswer::LeaveAnyway, LeaveStep::Waiting { .. }) => {
+                self.worker.abandon_writes();
+                if let Some(how) = self.leaving.as_ref().map(|leaving| leaving.how) {
+                    self.leave_now(how, window, cx);
+                }
+            }
+            (LeaveAnswer::LeaveAnyway, _) => {
+                if let Some(leaving) = self.leaving.as_mut() {
+                    leaving.drops_text = true;
+                    leaving.failure = None;
+                }
+                self.continue_leaving(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_before_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(reason) = self.save_open_task(cx) {
+            self.fail_leaving(reason, window, cx);
+            return;
+        }
+        let Some(form) = self.unsent_create_form(cx) else {
+            self.continue_leaving(window, cx);
+            return;
+        };
+        // The form hands the new task to this window, which must not be in use then. It hears of
+        // a refusal later still.
+        let weak = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            form.update(cx, |form, cx| form.submit(window, cx));
+            window.defer(cx, move |window, cx| {
+                let refusal = form.read(cx).refusal().map(String::from);
+                let _ = weak.update(cx, |this, cx| match refusal {
+                    Some(reason) => this.fail_leaving(reason, window, cx),
+                    None => this.continue_leaving(window, cx),
+                });
+            });
+        });
+    }
+
+    fn fail_leaving(&mut self, reason: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(leaving) = self.leaving.as_mut() {
+            leaving.failure = Some(reason);
+        }
+        self.continue_leaving(window, cx);
+    }
+
+    fn save_open_task(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(editor) = self.detail_editor.as_mut().filter(|e| e.is_dirty()) else {
+            return Ok(());
+        };
+        if let Some(reason) = self.model.edit_block(&editor.detail.project.id) {
+            return Err(reason);
+        }
+        if editor.conflict.is_some() {
+            return Err(
+                "The task was changed by someone else while you were typing. Go back and choose “Reload” or “Keep Mine”."
+                    .into(),
+            );
+        }
+        let revision = editor.base_revision.clone();
+        let (changes, pending) = editor.collect_dirty_changes(cx)?;
+        self.send_detail_update(changes, pending, revision, cx);
+        Ok(())
     }
 
     pub fn request_refresh_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
@@ -2270,27 +2559,41 @@ impl CadetWindow {
         &mut self,
         task_ref: TaskRef,
         changes: TaskChanges,
-        success_toast: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_task(task_ref, changes, TagChange::default(), cx);
+    }
+
+    pub fn request_tag_change(
+        &mut self,
+        task_ref: TaskRef,
+        tags: TagChange,
+        cx: &mut Context<Self>,
+    ) {
+        if !tags.is_empty() {
+            self.change_task(task_ref, TaskChanges::default(), tags, cx);
+        }
+    }
+
+    fn change_task(
+        &mut self,
+        task_ref: TaskRef,
+        changes: TaskChanges,
+        tags: TagChange,
         cx: &mut Context<Self>,
     ) {
         if self.refuse_change(&task_ref.project_id, cx) {
             return;
         }
-        self.triage_request_seq += 1;
-        let request_id = self.triage_request_seq;
-        self.pending_triage_updates.insert(
-            request_id,
-            PendingTriageUpdate {
-                project_id: task_ref.project_id.clone(),
-                uid: task_ref.uid.clone(),
-                changes,
-                success_toast,
-            },
-        );
-        self.send_worker(WorkerCommand::LoadTriageDetail {
+        let project_generation = self.model.next_project_gen(&task_ref.project_id);
+        let today = self.today();
+        self.send_worker(WorkerCommand::ChangeTask {
             project_id: task_ref.project_id,
             uid: task_ref.uid,
-            request_id,
+            changes,
+            tags,
+            today,
+            project_generation,
         });
         cx.notify();
     }
@@ -2402,7 +2705,6 @@ impl CadetWindow {
                             priority: Some(priority),
                             ..Default::default()
                         },
-                        None,
                         cx,
                     );
                 });
@@ -2437,7 +2739,6 @@ impl CadetWindow {
                             due: Some(due),
                             ..Default::default()
                         },
-                        None,
                         cx,
                     );
                 });
@@ -2464,17 +2765,9 @@ impl CadetWindow {
             },
             row,
             tags,
-            move |next_tags, _, app| {
+            move |change, _, app| {
                 let _ = weak.update(app, |this, cx| {
-                    this.request_triage_update(
-                        task_ref.clone(),
-                        TaskChanges {
-                            tags: Some(next_tags),
-                            ..Default::default()
-                        },
-                        None,
-                        cx,
-                    );
+                    this.request_tag_change(task_ref.clone(), change, cx);
                 });
             },
             window,
@@ -2578,7 +2871,6 @@ impl CadetWindow {
                         priority: Some(priority),
                         ..Default::default()
                     },
-                    None,
                     cx,
                 );
             }
@@ -2855,6 +3147,13 @@ impl CadetWindow {
         }
         self.model.note_own_changes(event.own_changes());
         let selected = self.model.selected_task().cloned();
+        let failure = match event.write_result() {
+            Some(result) => {
+                self.unanswered_writes = self.unanswered_writes.saturating_sub(1);
+                result.err().map(ToString::to_string)
+            }
+            None => None,
+        };
         match event {
             WorkerEvent::SourceWarning { name, message } => {
                 if let Some(state) = self.model.source_state_mut(&name)
@@ -2875,6 +3174,7 @@ impl CadetWindow {
                 }
                 self.settings_controller.source_changed(name, result, cx);
             }
+            WorkerEvent::SourceSaveCancelled { .. } => {}
             WorkerEvent::SourceRemoved { name, result } => {
                 self.load_workspace(cx);
                 self.settings_controller.source_changed(name, result, cx);
@@ -3002,31 +3302,6 @@ impl CadetWindow {
                     }
                 }
             }
-            WorkerEvent::TriageDetailLoaded {
-                request_id, result, ..
-            } => {
-                if let Some(pending) = self.pending_triage_updates.remove(&request_id) {
-                    match result {
-                        Ok(detail) => {
-                            let project_gen = self.model.next_project_gen(&pending.project_id);
-                            if let Some(msg) = pending.success_toast {
-                                self.pending_triage_toasts
-                                    .insert((pending.project_id.clone(), project_gen), msg);
-                            }
-                            self.send_worker(WorkerCommand::UpdateTask {
-                                project_id: pending.project_id,
-                                uid: pending.uid,
-                                expected_revision: detail.revision,
-                                changes: pending.changes,
-                                today: self.today(),
-                                detail_generation: None,
-                                project_generation: project_gen,
-                            });
-                        }
-                        Err(err) => self.show_toast(err.to_string(), true, cx),
-                    }
-                }
-            }
             WorkerEvent::TaskCreated {
                 project_id,
                 generation,
@@ -3098,14 +3373,8 @@ impl CadetWindow {
             } => {
                 let pending_save =
                     detail_generation.and_then(|g| self.pending_detail_saves.remove(&g));
-                let triage_toast = self
-                    .pending_triage_toasts
-                    .remove(&(project_id.clone(), project_generation));
                 match result {
                     Ok(outcome) => {
-                        if let Some(msg) = triage_toast {
-                            self.show_toast(msg, false, cx);
-                        }
                         self.show_own_change(project_generation, outcome.snapshot, window, cx);
                         self.sync_snapshot_can_undo(&project_id, outcome.detail.can_undo);
                         let target_detail_gen = detail_generation.unwrap_or(self.model.detail_gen);
@@ -3120,6 +3389,7 @@ impl CadetWindow {
                             if let Some(saved) = pending_save {
                                 editor.apply_saved_detail(
                                     outcome.detail.clone(),
+                                    &outcome.written,
                                     &saved,
                                     window,
                                     cx,
@@ -3414,6 +3684,10 @@ impl CadetWindow {
         if !is_same && self.model.unconfirmed_since().is_none() {
             self.scroll_selection_into_view();
         }
+        if let Some(leaving) = self.leaving.as_mut() {
+            leaving.failure = leaving.failure.take().or(failure);
+            self.continue_leaving(window, cx);
+        }
         cx.notify();
     }
 
@@ -3482,9 +3756,11 @@ impl CadetWindow {
     }
 
     fn send_worker(&mut self, cmd: WorkerCommand) -> WorkerEnqueue {
+        let is_write = cmd.is_write();
         let status = self.worker.send_command(cmd);
         if status == WorkerEnqueue::Enqueued {
             self.active_requests += 1;
+            self.unanswered_writes += usize::from(is_write);
         }
         status
     }
@@ -3588,7 +3864,7 @@ impl CadetWindow {
             cx.background_executor()
                 .timer(Duration::from_millis(wait_ms))
                 .await;
-            let _ = weak.update_in(cx, |this, _, cx| {
+            let _ = update_here(&weak, cx, |this, _, cx| {
                 this.grace_deadline_ms = None;
                 this.grace_task = None;
                 let now = now_ms();
@@ -3840,6 +4116,9 @@ impl Render for CadetWindow {
             "icons/panel-left-close.svg"
         };
         let title_bar = TitleBar::new()
+            .on_close_window(cx.listener(|this, _, window, cx| {
+                this.leave(Leave::CloseWindow, window, cx);
+            }))
             .bg(palette.sidebar)
             .border_color(palette.border_subtle)
             .child(
@@ -7284,7 +7563,7 @@ type = "list<string>"
 
         view.read_with(&vcx, |w, cx| {
             let editor = w.detail_editor().unwrap();
-            assert!(!editor.is_dirty());
+            assert!(editor.is_dirty());
             match &editor.custom_fields["flag"] {
                 CustomFieldEditor::Bool { value, error, .. } => {
                     assert_eq!(*value, Some(false));
@@ -7300,7 +7579,7 @@ type = "list<string>"
                     ..
                 } => {
                     assert_eq!(*items, vec!["a".to_string()]);
-                    assert_eq!(input.read(cx).value().as_ref(), "");
+                    assert_eq!(input.read(cx).value().as_ref(), "b");
                     assert_eq!(error.as_deref(), Some("disk error"));
                 }
                 _ => panic!("expected list editor"),
@@ -7317,8 +7596,6 @@ type = "list<string>"
         vcx.update(|window, cx| {
             view.update(cx, |w, cx| {
                 w.queued_detail_save = Some((TaskChanges::default(), PendingDetailSave::default()));
-                w.pending_triage_toasts
-                    .insert(("md".into(), 777), "Triage ok".into());
                 w.handle_worker_event(
                     WorkerEvent::TaskUpdated {
                         project_id: "md".into(),
@@ -7340,7 +7617,6 @@ type = "list<string>"
         view.read_with(&vcx, |w, _| {
             assert!(w.queued_detail_save.is_some());
             assert!(w.detail_editor().unwrap().conflict.is_none());
-            assert!(w.pending_triage_toasts.is_empty());
             assert_eq!(
                 w.model().transient_toast.as_deref(),
                 Some("Task was modified externally; retry your edit.")

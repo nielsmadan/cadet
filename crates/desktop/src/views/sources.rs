@@ -10,7 +10,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 
 use crate::remote::{
-    ProblemContext, ProblemKind, RemoteProblem, Secret, SourceForm, format_synced,
+    ProblemContext, ProblemKind, RemoteProblem, SaveClaim, Secret, SourceForm, format_synced,
 };
 use crate::service::today_local;
 use crate::state::SourceState;
@@ -26,9 +26,18 @@ pub struct SourceEditor {
     pub token_env: Entity<InputState>,
     pub projects: Entity<InputState>,
     from_variable: bool,
-    saving: Option<String>,
+    saving: Option<(String, SaveClaim)>,
     pub error: Option<String>,
     _subscriptions: Vec<Subscription>,
+}
+
+// Also when Preferences closes: nobody would see what became of the source.
+impl Drop for SourceEditor {
+    fn drop(&mut self) {
+        if let Some((_, claim)) = &self.saving {
+            claim.cancel();
+        }
+    }
 }
 
 impl SourceEditor {
@@ -227,7 +236,15 @@ impl SourcesView {
         cx.notify();
     }
 
-    pub fn close_editor(&mut self, cx: &mut Context<Self>) {
+    // A source that is being saved at this moment closes the editor itself when it is.
+    pub fn cancel_editor(&mut self, cx: &mut Context<Self>) {
+        let saving = self.editor.as_ref().and_then(|e| e.saving.as_ref());
+        if saving.is_none_or(|(_, claim)| claim.cancel()) {
+            self.close_editor(cx);
+        }
+    }
+
+    fn close_editor(&mut self, cx: &mut Context<Self>) {
         self.editor = None;
         self.focus_list(cx);
     }
@@ -280,7 +297,7 @@ impl SourcesView {
                 let sent = self
                     .cadet
                     .update(cx, |w, cx| w.request_save_source(form, cx));
-                editor.saving = sent.is_ok().then_some(name);
+                editor.saving = sent.ok().map(|claim| (name, claim));
             }
             Err(err) => editor.error = Some(err),
         }
@@ -308,11 +325,12 @@ impl SourcesView {
             self.error = result
                 .err()
                 .map(|problem| format!("{name} was not removed: {}", problem.detail));
-        } else if let Some(editor) = self
-            .editor
-            .as_mut()
-            .filter(|editor| editor.saving.as_deref() == Some(name))
-        {
+        } else if let Some(editor) = self.editor.as_mut().filter(|editor| {
+            editor
+                .saving
+                .as_ref()
+                .is_some_and(|(saving, _)| saving == name)
+        }) {
             match result {
                 Ok(()) => self.close_editor(cx),
                 Err(problem) => {
@@ -526,7 +544,7 @@ impl SourcesView {
             .bg(theme.background)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
-                    this.close_editor(cx);
+                    this.cancel_editor(cx);
                     cx.stop_propagation();
                 }
             }))
@@ -590,7 +608,7 @@ impl SourcesView {
                         Button::new("source-cancel")
                             .small()
                             .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| this.close_editor(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_editor(cx))),
                     )
                     .child(
                         Button::new("source-submit")
