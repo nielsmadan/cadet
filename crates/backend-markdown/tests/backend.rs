@@ -892,7 +892,7 @@ fn a_priority_set_to_the_value_an_unreadable_one_reads_as_is_written() {
         got,
         None,
         PutOptions {
-            set_priority: true,
+            set: ["priority".to_string()].into(),
             ..Default::default()
         },
     )

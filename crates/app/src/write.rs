@@ -35,6 +35,21 @@ pub struct TaskChanges {
 }
 
 impl TaskChanges {
+    fn named(&self) -> BTreeSet<String> {
+        [
+            ("title", self.title.is_some()),
+            ("state", self.state.is_some()),
+            ("due", self.due.is_some()),
+            ("priority", self.priority.is_some()),
+            ("tags", self.tags.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, named)| *named)
+        .map(|(key, _)| key.to_string())
+        .chain(self.fields.keys().cloned())
+        .collect()
+    }
+
     fn is_empty(&self) -> bool {
         self.title.is_none()
             && self.state.is_none()
@@ -566,7 +581,7 @@ impl App {
         }
         let state_changed = changes.state.is_some();
         let normalize_due_spelling = changes.due.is_some();
-        let set_priority = changes.priority.is_some();
+        let set = changes.named();
 
         if let Some(title) = changes.title {
             task.title = title;
@@ -606,7 +621,7 @@ impl App {
             Some(expected),
             PutOptions {
                 normalize_due_spelling,
-                set_priority,
+                set,
                 operation,
             },
         )?;

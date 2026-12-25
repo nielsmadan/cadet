@@ -1396,3 +1396,62 @@ fn a_remote_removal_the_index_missed_is_caught_up_by_the_next_command() {
         assert!(state.contains("pending deletions: 0"), "{state}");
     }
 }
+
+#[test]
+fn a_field_named_in_a_command_is_written_whatever_the_file_holds() {
+    let f = Fixture::new("markdown");
+    ok(&f.studio(), &["add", "note"]);
+    let file = f.store().join("note.md");
+    let clean = std::fs::read_to_string(&file).unwrap();
+    for home in [f.studio(), f.mac()] {
+        for (unreadable, args, written) in [
+            ("tags: {a: 1}\n", "tags=", ""),
+            ("owner:\n  - a\n", "owner=", ""),
+            ("title: |\n  one\n", "title=|", "title: \"|\"\n"),
+        ] {
+            let base = match unreadable.starts_with("title") {
+                true => clean.replace("title: \"note\"\n", ""),
+                false => clean.clone(),
+            };
+            std::fs::write(
+                &file,
+                base.replace("state: ", &format!("{unreadable}state: ")),
+            )
+            .unwrap();
+            ok(&home, &["set", "WOR-1", args]);
+            let text = std::fs::read_to_string(&file).unwrap();
+            let expected = base.replace("state: ", &format!("{written}state: "));
+            assert_eq!(without_updated(&text), without_updated(&expected), "{args}");
+        }
+    }
+}
+
+#[test]
+fn a_client_can_only_name_fields_that_a_command_can_set() {
+    let f = Fixture::new("markdown");
+    ok(&f.studio(), &["add", "note"]);
+    let file = f.store().join("note.md");
+    let text = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("state: ", "mine: kept\nstate: ");
+    let text: String = text
+        .split_inclusive('\n')
+        .map(|line| match line.split_once(": ") {
+            Some((key @ ("created" | "updated"), _)) => format!("{key}: someday\n"),
+            Some((key @ ("uid" | "key"), value)) => format!("{key}:   {value}"),
+            _ => line.to_string(),
+        })
+        .collect();
+    std::fs::write(&file, &text).unwrap();
+    let read = f.fetch("WOR-1");
+    let options = PutOptions {
+        set: ["mine", "uid", "key", "created", "updated", "tags"]
+            .map(String::from)
+            .into(),
+        ..Default::default()
+    };
+    f.remote()
+        .put(read.clone(), Some(revision(&read)), options)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+}

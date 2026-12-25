@@ -1774,6 +1774,7 @@ fn run_in_project(
         Cmd::Edit { key } => {
             let k = parse_key(&app, &key)?;
             let original = app.edit_text(&k)?;
+            Draft::sweep(&reg.root, std::time::SystemTime::now());
             for path in Draft::others(&reg.root, &original.uid) {
                 eprintln!(
                     "note: another edit of {k} is still open or was not saved; its text is in {}",
@@ -1792,9 +1793,9 @@ fn run_in_project(
             let edited = draft.read().map_err(|e| kept(&e))?;
             if edited == original.text {
                 eprintln!(
-                    "note: {k} was not changed. If your editor opens a window and returns at once, set $EDITOR to make it wait, such as `code --wait`"
+                    "note: {k} was not changed. If your editor is still open, what you save there goes to {} and not to the task; set $EDITOR to make it wait, such as `code --wait`",
+                    draft.path().display()
                 );
-                draft.discard();
                 return Ok(());
             }
             let _lock = lock_project(reg, &project).map_err(|e| kept(&e))?;

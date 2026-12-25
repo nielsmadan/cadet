@@ -86,6 +86,7 @@ impl Machine {
             for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
                 match entry.path() {
                     path if path.is_dir() => folders.push(path),
+                    path if path.ends_with(".original") => {}
                     path => found.push(path),
                 }
             }
@@ -211,13 +212,10 @@ fn an_edit_that_changes_nothing_says_so_and_records_nothing() {
     let before = m.task();
     let out = m.edit("true");
     assert!(out.status.success());
-    assert!(
-        stderr(&out).contains("T-1 was not changed"),
-        "{}",
-        stderr(&out)
-    );
+    let log = stderr(&out);
+    assert!(log.contains("T-1 was not changed"), "{log}");
+    assert!(log.contains(&m.drafts()[0].display().to_string()), "{log}");
     assert_eq!(m.task(), before);
-    assert_eq!(m.drafts(), Vec::<PathBuf>::new());
     m.ok(&["undo"]);
     assert!(!m.task().contains("three"));
 }
@@ -250,4 +248,96 @@ fn an_editor_that_cannot_start_leaves_no_draft() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("could not launch editor"));
     assert_eq!(m.drafts(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn text_saved_after_the_editor_command_returned_is_found_again() {
+    let m = Machine::new();
+    assert!(m.edit("true").status.success());
+    let draft = m.drafts().remove(0);
+    assert!(!stderr(&m.edit("true")).contains("another edit of"));
+
+    std::fs::write(&draft, "typed late").unwrap();
+    let log = stderr(&m.edit("echo typed >> \"$1\""));
+    assert!(log.contains("another edit of T-1"), "{log}");
+    assert!(log.contains(&draft.display().to_string()), "{log}");
+}
+
+#[test]
+fn a_draft_left_unchanged_goes_away_after_a_week() {
+    let m = Machine::new();
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let mut left = Vec::new();
+    for (days, text) in [(6, None), (8, None), (8, Some("typed late"))] {
+        let known = m.drafts();
+        assert!(m.edit("true").status.success());
+        let draft = m.drafts().into_iter().find(|d| !known.contains(d)).unwrap();
+        if let Some(text) = text {
+            std::fs::write(&draft, text).unwrap();
+        }
+        let file = std::fs::File::options().write(true).open(&draft).unwrap();
+        file.set_modified(std::time::SystemTime::now() - day * days)
+            .unwrap();
+        left.push(draft);
+    }
+
+    assert!(m.edit("echo typed >> \"$1\"").status.success());
+    let mut kept = m.drafts();
+    kept.sort();
+    let mut expected = vec![left[0].clone(), left[2].clone()];
+    expected.sort();
+    assert_eq!(kept, expected);
+}
+
+#[test]
+fn an_edit_of_a_linked_task_reaches_the_file_the_link_leads_to() {
+    let m = Machine::new();
+    let (link, target) = (m.path("tasks/shared.md"), m.path("elsewhere.md"));
+    std::fs::rename(&link, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    let out = m.edit("echo typed >> \"$1\"");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(link.symlink_metadata().unwrap().is_symlink());
+    let text = std::fs::read_to_string(&target).unwrap();
+    assert!(text.ends_with("three\ntyped\n"), "{text}");
+    assert_eq!(mode(&target), 0o640);
+}
+
+#[test]
+fn a_write_keeps_the_mode_of_the_file() {
+    let m = Machine::new();
+    let file = m.path("tasks/shared.md");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    m.ok(&["set", "T-1", "title=Private"]);
+    assert_eq!(mode(&file), 0o600);
+    assert!(m.edit("echo typed >> \"$1\"").status.success());
+    assert_eq!(mode(&file), 0o600);
+}
+
+#[test]
+fn an_edit_that_would_leave_another_task_behind_is_refused() {
+    let m = Machine::new();
+    let out = m.edit(
+        "\"$cadet\" set T-1 priority=high > /dev/null\n\
+         sed 's/^key: T-1/key: T-9/' \"$1\" > \"$1.new\"; mv \"$1.new\" \"$1\"",
+    );
+    m.assert_refused(&out, "the task's uid or key", "\nkey: T-9\n");
+    assert!(m.task().contains("\nkey: T-1\n"), "{}", m.task());
+}
+
+#[test]
+fn text_added_while_the_edit_drops_the_last_line_break_is_kept() {
+    let m = Machine::new();
+    m.ok(&["set", "T-1", "body="]);
+    let out = m.edit(
+        "echo 'Repro: run foo twice' >> \"$task\"\n\
+         printf '%s' \"$(sed 's/^title: .*/title: Mine/' \"$1\")\" > \"$1\"",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let task = m.task();
+    assert!(task.contains("\ntitle: Mine\n"), "{task}");
+    assert!(task.ends_with("\n---\nRepro: run foo twice\n"), "{task}");
+    assert!(m.ok(&["ls"]).contains("Mine"));
 }

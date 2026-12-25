@@ -479,7 +479,7 @@ async fn full_http_lifecycle_and_error_contracts() {
         expected_revision: None,
         operation: None,
         normalize_due_spelling: false,
-        set_priority: false,
+        set: Default::default(),
     })
     .unwrap();
     let resp = send(
@@ -557,7 +557,7 @@ async fn full_http_lifecycle_and_error_contracts() {
         expected_revision: Some("wrong-rev".into()),
         operation: None,
         normalize_due_spelling: false,
-        set_priority: false,
+        set: Default::default(),
     })
     .unwrap();
     let resp = send(
@@ -617,7 +617,7 @@ async fn full_http_lifecycle_and_error_contracts() {
         expected_revision: Some(rev1),
         operation: None,
         normalize_due_spelling: false,
-        set_priority: false,
+        set: Default::default(),
     })
     .unwrap();
     let resp = send(

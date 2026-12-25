@@ -83,13 +83,18 @@ pub(crate) fn merge(base: &str, current: &str, edited: &str) -> Result<String, V
         conflicts.push("the comments in the frontmatter".into());
         None
     };
-    let body = merge_text(base.body, current.body, edited.body);
+    let body = merge_text(base.body, current.body, edited.body, current.open.1);
     if body.is_none() {
         conflicts.push("the same part of the text".into());
     }
     match (layout, body) {
         (Some(layout), Some(body)) if conflicts.is_empty() => {
-            Ok(format!("{}{body}", render_header(layout, merged)))
+            let gap = if layout.close.1.is_empty() && !body.is_empty() {
+                layout.open.1
+            } else {
+                ""
+            };
+            Ok(format!("{}{gap}{body}", render_header(layout, merged)))
         }
         _ => Err(conflicts),
     }
@@ -162,7 +167,7 @@ fn change<'a>(base: &[&str], side: &'a [&'a str]) -> Change<'a> {
     }
 }
 
-fn merge_text(base: &str, current: &str, edited: &str) -> Option<String> {
+fn merge_text(base: &str, current: &str, edited: &str, eol: &str) -> Option<String> {
     if current == base || current == edited {
         return Some(edited.to_string());
     }
@@ -184,8 +189,9 @@ fn merge_text(base: &str, current: &str, edited: &str) -> Option<String> {
         &base[first.end..second.start],
     ]
     .concat();
-    if out.last().is_some_and(|t| *t != "\n") && second.new.first().is_some_and(|t| *t != "\n") {
-        out.push("\n");
+    let next = second.new.first().or(base.get(second.end));
+    if out.last().is_some_and(|t| *t != "\n") && next.is_some_and(|t| *t != "\n") {
+        out.push(eol);
     }
     out.extend(second.new);
     out.extend(&base[second.end..]);
@@ -304,8 +310,106 @@ mod tests {
             ("a", "a\nb", "a\nc", "a\nb\nc"),
             ("", "b", "c", "b\nc"),
         ] {
-            assert_eq!(merge_text(base, theirs, mine).as_deref(), Some(merged));
+            assert_eq!(
+                merge_text(base, theirs, mine, "\n").as_deref(),
+                Some(merged)
+            );
         }
+    }
+
+    #[test]
+    fn text_added_under_a_fence_saved_without_a_line_break_starts_on_its_own_line() {
+        let base = "---\nuid: U\nstate: todo\n---\n";
+        assert_eq!(
+            merge(
+                base,
+                &format!("{base}Repro: run foo twice\n"),
+                base.trim_end()
+            )
+            .unwrap(),
+            format!("{base}Repro: run foo twice\n")
+        );
+    }
+
+    #[test]
+    fn text_written_where_a_blank_line_was_removed_stays_on_its_own_line() {
+        let (base, note, removed) = (
+            "para one\n\npara two\n",
+            "para one\nother note\npara two\n",
+            "para one\npara two\n",
+        );
+        for (theirs, mine) in [(note, removed), (removed, note)] {
+            assert_eq!(merge_text(base, theirs, mine, "\n").as_deref(), Some(note));
+        }
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, end: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize % end
+        }
+
+        fn edit(&mut self, text: &str, tag: &str) -> String {
+            let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
+            for i in 0..=self.below(2) {
+                let at = self.below(lines.len() + 1);
+                match self.below(4) {
+                    1 if at < lines.len() => drop(lines.remove(at)),
+                    2 if at < lines.len() => {
+                        let end = if lines[at].ends_with('\n') { "\n" } else { "" };
+                        lines[at] = format!("{tag}{i}{end}");
+                    }
+                    3 => {
+                        let trimmed = lines.concat().trim_end_matches('\n').to_string();
+                        lines = trimmed.split_inclusive('\n').map(String::from).collect();
+                    }
+                    _ => lines.insert(at, format!("{tag}{i}\n")),
+                }
+            }
+            lines.concat()
+        }
+    }
+
+    #[test]
+    fn random_merges_keep_every_added_line_whole() {
+        let mut random = Random(88172645463325252);
+        let mut merges = 0;
+        for _ in 0..60_000 {
+            let body: String = (0..random.below(6))
+                .map(|_| ["a\n", "b\n", "\n", "c\n"][random.below(4)])
+                .collect();
+            let head = "---\nuid: U\nstate: todo\n---";
+            let doc = |head: &str, body: &str| match body {
+                "" => head.to_string(),
+                body => format!("{head}\n{body}"),
+            };
+            let (theirs, mine) = (random.edit(&body, "T"), random.edit(&body, "M"));
+            let base = doc(head, &body);
+            let theirs = doc(&head.replace("todo", "doing\nowner: alice"), &theirs);
+            let mine = doc(head, &mine);
+            let Ok(merged) = merge(&base, &theirs, &mine) else {
+                continue;
+            };
+            merges += 1;
+            let lines = |text: &str| -> BTreeSet<String> {
+                text.lines()
+                    .map(String::from)
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            };
+            let (was, now) = (lines(&base), lines(&merged));
+            let known: BTreeSet<String> = &lines(&theirs) | &lines(&mine);
+            let added = &known - &was;
+            assert!(
+                now.is_subset(&known) && added.is_subset(&now) && parse(&merged).is_some(),
+                "base {base:?}\ntheirs {theirs:?}\nmine {mine:?}\nmerged {merged:?}"
+            );
+        }
+        assert!(merges > 10_000, "{merges}");
     }
 
     #[test]

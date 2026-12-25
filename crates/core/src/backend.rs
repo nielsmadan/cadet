@@ -2,6 +2,7 @@ use crate::canonical::Revision;
 use crate::config::ProjectConfig;
 use crate::identity::Snapshot;
 use crate::model::{Task, TaskKey, TaskUid};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,14 +83,14 @@ pub enum WriteOperation {
 
 /// Per-write policy: how a backend should reconcile the given `Task` against
 /// what its storage already holds.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PutOptions {
     /// Whether the caller's spelling of `task.due` is authoritative. `false`,
     /// the default, means the caller is not setting `due`: a backend storing
     /// author-written text keeps that text whenever it denotes the same day.
     pub normalize_due_spelling: bool,
-    // Also true when the new priority is what an unreadable one already reads as.
-    pub set_priority: bool,
+    // The keys the caller names, written even if the value on file already reads the same.
+    pub set: BTreeSet<String>,
     pub operation: WriteOperation,
 }
 

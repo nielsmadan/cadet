@@ -1,6 +1,10 @@
 use cadet_core::{TaskText, TaskUid};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+const ORIGINAL: &str = ".original";
+const KEEP_UNCHANGED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub(crate) struct Draft {
     dir: PathBuf,
@@ -21,8 +25,9 @@ impl Draft {
             dir,
         };
         create_private_dir(&draft.dir)?;
-        let written =
-            private_file(&draft.file).and_then(|mut file| file.write_all(original.text.as_bytes()));
+        let written = [&draft.dir.join(ORIGINAL), &draft.file]
+            .into_iter()
+            .try_for_each(|path| private_file(path)?.write_all(original.text.as_bytes()));
         if written.is_err() {
             draft.discard();
         }
@@ -44,14 +49,42 @@ impl Draft {
                 name.starts_with(uid.as_str())
             })
             .flat_map(|dir| entries(&dir))
-            .filter(|file| file.extension().is_some_and(|e| e == "md"))
+            .filter(|file| file.extension().is_some_and(|e| e == "md") && !unchanged(file))
             .collect();
         files.sort();
         files
     }
 
+    // An editor may have returned while its window is still open, so an unchanged draft stays a while.
+    pub(crate) fn sweep(home: &Path, now: SystemTime) {
+        for dir in entries(&home.join("edits")) {
+            let mut files = entries(&dir)
+                .filter(|file| !file.ends_with(ORIGINAL))
+                .peekable();
+            let stale = files.peek().is_some()
+                && files.all(|file| {
+                    let modified = file.metadata().and_then(|meta| meta.modified());
+                    let age = modified.ok().and_then(|at| now.duration_since(at).ok());
+                    age.is_some_and(|age| age > KEEP_UNCHANGED) && unchanged(&file)
+                });
+            if stale {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
     pub(crate) fn discard(&self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn unchanged(draft: &Path) -> bool {
+    match (
+        std::fs::read(draft),
+        std::fs::read(draft.with_file_name(ORIGINAL)),
+    ) {
+        (Ok(text), Ok(original)) => text == original,
+        _ => false,
     }
 }
 

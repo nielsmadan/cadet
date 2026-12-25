@@ -372,7 +372,7 @@ impl Storage for ConfiguredStorage {
                     operation: intent.operation,
                     command: intent.command,
                     normalize_due_spelling: intent.normalize_due_spelling,
-                    set_priority: intent.set_priority,
+                    set: intent.set,
                 })?;
                 Ok((revision, served.change_seq_after_write(app)))
             })

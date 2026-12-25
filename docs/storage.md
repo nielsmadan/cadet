@@ -72,7 +72,8 @@ The body is everything after the closing fence, kept verbatim.
   `crates/backend-markdown/src/frontmatter.rs`). It appends a missing key at the end of the block
   and removes one whose value is now empty. A changed key loses its whole old value, including
   list items that stand unindented under it.
-- A change to an existing file goes to a sibling `<name>.md.tmp` and is renamed into place.
+- A change to an existing file goes to a sibling `<name>.md.tmp`, with the same file mode, and is
+  renamed into place.
 - A new task is written at the top of the project folder as `<slug>.md`: the title lowercased,
   ASCII letters and digits only, words joined by `-`, at most 40 characters, `untitled` if
   nothing is left. If that name is taken, the file is `<slug>-<KEY>.md`, then
@@ -131,8 +132,9 @@ The body is everything after the closing fence, kept verbatim.
   bytes: quoting, spacing, a comment on the line, a folded or literal block. That holds for a value
   Cadet cannot read too, such as `priority: High`, `created: 2026-12-01` or a text field written as
   a `|` block. Cadet shows its default for it (`normal`, the Unix epoch) until someone sets it.
-- `cadet set P-1 priority=normal` replaces an unreadable priority although it already reads as
-  `normal` (`PutOptions::set_priority`).
+- A field that a command names is always written, even if the value on file already reads the same:
+  `cadet set P-1 priority=normal` replaces `priority: High`, and `cadet set P-1 tags=` removes tags
+  Cadet cannot read (`PutOptions::set`).
 - Cadet edits only the lines of the frontmatter keys it owns and of declared fields. It
   preserves comments, field ordering, unknown and nested fields, line endings and the Markdown
   body. It never parses a complete task into a generic YAML value and reserializes the file.
@@ -176,9 +178,13 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   only by its owner. When the editor exits, Cadet takes the lock and merges the copy into the file as
   it is by then: per frontmatter key, and per changed stretch of the body. A change made by another
   command or program meanwhile is kept, whether to a field or to the text. If both changed the same
-  key or the same lines, or the task is gone, nothing is written, the command fails, and the copy
-  stays with its path in the error. The copy is removed once it is saved, and when nothing was
-  changed. A later edit of the task names copies that are still there.
+  key or the same lines, the merged text is no longer the same task, or the task is gone, nothing is
+  written, the command fails, and the copy stays with its path in the error.
+- The copy is removed once it is saved. One that comes back unchanged stays, with its path in a note,
+  because an editor may return while its window is open. Text saved to it later does not reach the
+  task, but the next edit of the task names the copy. A later `cadet edit` removes copies that are
+  unchanged for a week.
+- If the task's file is a symbolic link, `cadet edit` writes to the file it leads to.
 - `cadet project add` and `cadet project rm` take the same lock. After getting it, every command
   checks that the project still points at the same place, and stops without writing if another
   command moved or removed it. Text typed in `cadet edit` then stays in its copy.
@@ -316,8 +322,8 @@ for server configuration, deployment, HTTP API, and backup/restore.
 - In a standalone database, delete tombstones are retained for `CADET_TOMBSTONE_RETENTION_SECS`
   (default 30 days) rather than pruned on `scan`. Cursors are `<epoch>:<seq>`; a stale cursor or changed
   epoch triggers a complete snapshot resync.
-- `put` sends its operation, whether to rewrite the `due` spelling and whether it sets the priority;
-  a standalone server ignores all three. Undeclared custom fields survive writes on the server, and `adopt`, `edit` and `undo`
+- `put` sends its operation, whether to rewrite the `due` spelling and the names of the fields the
+  command sets (`set`); a standalone server ignores all three. Undeclared custom fields survive writes on the server, and `adopt`, `edit` and `undo`
   report that the backend does not support them.
 
 ## Index

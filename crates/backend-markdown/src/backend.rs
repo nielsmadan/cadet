@@ -6,11 +6,11 @@ use crate::merge::merge;
 use crate::probe::{Probe, probe};
 use crate::slug::slugify;
 use cadet_core::{
-    Backend, BackendError, ChangeSet, Cursor, FieldType, FieldValue, Observed, Priority,
+    Backend, BackendError, ChangeSet, Cursor, FieldDef, FieldType, FieldValue, Observed, Priority,
     ProjectConfig, PutOptions, Revision, Snapshot, Task, TaskKey, TaskText, TaskUid, TextMerge,
     canonical_due_date, revision,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -108,11 +108,14 @@ fn render_state(state: &str) -> String {
     }
 }
 
+const SETTABLE: [&str; 6] = ["title", "state", "due", "priority", "tags", "depends_on"];
+
 // Compares with what the file reads as, so a value Cadet cannot read is not an edit.
 fn edits(
     current: Option<&Task>,
     next: &Task,
-    options: PutOptions,
+    options: &PutOptions,
+    declared: &[FieldDef],
 ) -> Vec<(String, Option<String>)> {
     let owned = |t: &Task| {
         let list = |items: &[String]| (!items.is_empty()).then(|| render_list(items));
@@ -147,17 +150,21 @@ fn edits(
         )
         .collect::<Vec<_>>()
     };
-    let asked = |k: &str| match k {
-        "due" => options.normalize_due_spelling,
-        "priority" => options.set_priority,
-        _ => false,
+    let asked = |k: &str| {
+        let settable = SETTABLE.contains(&k) || declared.iter().any(|d| d.name == k);
+        (settable && options.set.contains(k)) || (k == "due" && options.normalize_due_spelling)
     };
     let before = current.map(owned).unwrap_or_default();
     let after = owned(next);
-    let removed: Vec<_> = before
+    let names: BTreeSet<&String> = before
         .iter()
-        .filter(|(k, _)| !after.iter().any(|(kept, _)| kept == k))
-        .map(|(k, _)| (k.clone(), None))
+        .map(|(k, _)| k)
+        .chain(declared.iter().map(|d| &d.name).filter(|k| asked(k)))
+        .collect();
+    let removed: Vec<_> = names
+        .into_iter()
+        .filter(|k| !after.iter().any(|(kept, _)| kept == *k))
+        .map(|k| (k.clone(), None))
         .collect();
     after
         .into_iter()
@@ -365,10 +372,16 @@ impl MarkdownBackend {
 
     /// Atomic: write to a temp file in the same directory, then rename.
     fn write_atomic(path: &Path, contents: &str) -> Result<(), BackendError> {
+        let mode = std::fs::metadata(path).map_err(Self::io)?.permissions();
         let tmp = path.with_extension("md.tmp");
-        std::fs::write(&tmp, contents).map_err(Self::io)?;
-        std::fs::rename(&tmp, path).map_err(Self::io)?;
-        Ok(())
+        let mut file = std::fs::File::create(&tmp).map_err(Self::io)?;
+        file.set_permissions(mode)
+            .and_then(|()| file.write_all(contents.as_bytes()))
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                Self::io(e)
+            })
     }
 }
 
@@ -485,7 +498,12 @@ impl Backend for MarkdownBackend {
                 return Err(BackendError::Malformed { path: path.display().to_string(), reason: "ambiguous task UID, key or state; repair it with cadet edit before moving the task".into() });
             }
         }
-        let edits = edits(current.as_ref().map(|(task, _)| task), &task, options);
+        let edits = edits(
+            current.as_ref().map(|(task, _)| task),
+            &task,
+            &options,
+            &self.config()?.fields,
+        );
         let edit_refs: Vec<(&str, Option<String>)> =
             edits.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
         let spliced = splice(&base, &edit_refs);
@@ -568,10 +586,19 @@ impl Backend for MarkdownBackend {
             _ => self.path_for(&uid)?.ok_or(BackendError::NotFound)?,
         };
         let current = std::fs::read_to_string(&path).map_err(Self::io)?;
+        let identity = |raw: &str| {
+            let task = self.parse_task(&path, raw).ok().flatten();
+            task.map(|(task, _)| (task.uid, task.key))
+        };
         match merge(&text, &current, &edited) {
+            Ok(merged) if current != text && identity(&merged) != identity(&current) => {
+                Ok(TextMerge::Conflict(vec!["the task's uid or key".into()]))
+            }
             Ok(merged) => {
                 if merged != current {
-                    Self::write_atomic(&path, &merged)?;
+                    // `edit` writes through a link, like an editor that opened the file itself.
+                    let file = std::fs::canonicalize(&path).map_err(Self::io)?;
+                    Self::write_atomic(&file, &merged)?;
                 }
                 Ok(TextMerge::Saved {
                     path: path.to_string_lossy().into_owned(),
