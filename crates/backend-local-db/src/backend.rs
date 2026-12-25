@@ -132,17 +132,23 @@ impl LocalDbBackend {
         tx.commit().map_err(Self::io)
     }
 
+    fn shell_quote(path: &Path) -> String {
+        format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+    }
+
     fn missing_store(path: &Path) -> BackendError {
         let display = path.display();
+        let quoted = Self::shell_quote(path);
         BackendError::Io(format!(
-            "database file {display} is missing: put it back, or start empty with `cadet project rm <id>` and `cadet project add <id> --backend local-db --path {display} --force`"
+            "database file {display} is missing: put it back, or start empty with `cadet project rm <id>` and `cadet project add <id> --backend local-db --path {quoted} --force`"
         ))
     }
 
     fn empty_store(path: &Path) -> BackendError {
         let display = path.display();
+        let quoted = Self::shell_quote(path);
         BackendError::Io(format!(
-            "database file {display} is empty: put it back, or start empty with `cadet project rm <id>` and `cadet project add <id> --backend local-db --path {display} --force`"
+            "database file {display} is empty: put it back, or start empty with `cadet project rm <id>` and `cadet project add <id> --backend local-db --path {quoted} --force`"
         ))
     }
 

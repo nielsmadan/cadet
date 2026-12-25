@@ -5657,25 +5657,25 @@ fn local_db_missing_blank_and_stand_in_refuse_with_path_and_recover() {
         let (_, rest) = err.split_once("start empty with `").unwrap();
         let (rm_cmd, rest) = rest.split_once("` and `").unwrap();
         let (add_cmd, _) = rest.split_once('`').unwrap();
-        let rm_args: Vec<String> = rm_cmd
-            .replace("<id>", id)
-            .split_whitespace()
-            .skip(1)
-            .map(str::to_string)
-            .collect();
-        let add_args: Vec<String> = add_cmd
-            .replace("<id>", id)
-            .split_whitespace()
-            .skip(1)
-            .map(str::to_string)
-            .collect();
-        let rm_refs: Vec<&str> = rm_args.iter().map(String::as_str).collect();
-        let add_refs: Vec<&str> = add_args.iter().map(String::as_str).collect();
-        h.cadet(&rm_refs).assert().success();
-        h.cadet(&add_refs).assert().success();
+        let bin = assert_cmd::cargo::cargo_bin("cadet");
+        let bin_quoted = format!("'{}'", bin.to_string_lossy().replace('\'', "'\\''"));
+        for cmd in [rm_cmd, add_cmd] {
+            let line = cmd.replace("<id>", id);
+            let shell_cmd = format!(
+                "{bin_quoted}{}",
+                line.strip_prefix("cadet")
+                    .expect("command starts with cadet")
+            );
+            let status = std::process::Command::new("sh")
+                .args(["-c", &shell_cmd])
+                .env("CADET_HOME", h.home())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{shell_cmd}");
+        }
     };
 
-    let custom_db = h.root.path().join("custom/tasks.db");
+    let custom_db = h.root.path().join("my 'custom' dir/tasks.db");
     h.cadet(&[
         "project",
         "add",
