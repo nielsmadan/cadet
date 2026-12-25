@@ -72,6 +72,13 @@ pub enum TextMerge {
     Conflict(Vec<String>),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredTask {
+    // As in `Observed`.
+    pub path: String,
+    pub task: Task,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WriteOperation {
     #[default]
@@ -116,6 +123,14 @@ pub trait Backend {
     fn save_project(&self, cfg: ProjectConfig) -> Result<(), BackendError>;
 
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError>;
+    // Every place that holds one of these tasks. A file that was copied is there twice.
+    fn find_all(&self, uids: Vec<TaskUid>) -> Result<Vec<StoredTask>, BackendError> {
+        let found = uids.into_iter().map(|uid| {
+            let path = uid.as_str().to_string();
+            Ok(self.get(uid)?.map(|task| StoredTask { path, task }))
+        });
+        found.filter_map(Result::transpose).collect()
+    }
     fn check_ownership(&self, _uid: TaskUid) -> Result<(), BackendError> {
         Ok(())
     }

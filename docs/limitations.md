@@ -29,7 +29,7 @@ These items are current limitations, not implemented behavior.
 - The Git safety repository does not yet perform the planned 90-day history squash.
 - Opening a task in an external editor from `cadet-desktop` opens the task's own file, so an editor that saves over a change made meanwhile loses that change. `cadet edit` merges the two.
 - `cadet undo` after `cadet edit` restores the file as it was just before the save, and the text of an edit that was refused stays in `<cadet home>/edits/` until someone deletes it.
-- A task file that is a symbolic link is only partly supported: `cadet edit` writes to the file it leads to, which the safety net cannot record. The command warns, and `cadet undo` refuses at that point unless given `--force`. Every other write replaces the link with a regular file.
+- A task file that is a symbolic link is only partly supported: `cadet edit` writes to the file it leads to, which the safety net cannot record. The command warns, and `cadet undo` refuses at that point unless given `--force`. Every other write replaces the link with a regular file. If a second link leads to the same file, that link then counts as a copy of the task.
 - `cadet undo` does not restore `project.toml`. After `cadet project state rename` or `rm` it refuses to put tasks back into a state that is gone, unless given `--force`. Declare the state again first to undo the move.
 - A `cadet add` that was killed counts as not recorded even if it created no file, so `cadet undo` refuses at that point unless given `--force`.
 - After going back to the previous build, `cadet undo` refuses a change to a file whose name is spelled in decomposed Unicode (NFD). The current build undoes it.

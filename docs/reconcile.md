@@ -2,7 +2,7 @@
 
 How the index converges with a project's backend, and the rules that keep a half-synced folder
 from destroying data. Cadet treats an incomplete or surprising scan as uncertainty, not as
-permission to delete. Entry point: `App::reconcile_with` (`crates/app/src/reconcile.rs:326`).
+permission to delete. Entry point: `App::reconcile_with` (`crates/app/src/reconcile.rs:486`).
 
 ## Contents
 
@@ -58,7 +58,13 @@ order, so the result does not depend on directory walk order.
 | `uid` already claimed by another live path | `PendingCopy`, then `Copy`: the copy gets a fresh `uid` and key plus `possible_duplicate_of` naming the original. The path the index already records keeps the `uid`; failing that, the lexicographically smallest path does |
 | Known `uid` absent from the snapshot | `PendingDeletion`, then `Delete` once the grace period passes |
 
-While a copy is pending it stays out of the task list, and a warning names it.
+While a copy is pending it stays out of the task list, and a warning names both files. `ls` and
+`show` read the file at the recorded path. No command changes the task in that time, because the
+change could land in the wrong file: `set`, `edit`, `done`, `mv`, `rm`, `claim`, `release`,
+`depends`, `project state rename` and `rm`, and writes from a client all refuse, name both files
+and exit with 1 (`crates/app/src/files.rs`). Every command reconciles first, a refused one too, so
+this ends on its own about a minute after the copy last changed, or at once when one of the files
+is removed or `cadet adopt` runs.
 
 ## Safety guards
 
@@ -92,17 +98,22 @@ recorded and pending renumbers, and tasks stranded in states the workflow no lon
 ## Key collisions and renumbering
 
 Two files can carry the same key, for example when two machines each create the next task
-before syncing. `resolve_collisions` (`crates/core/src/collision.rs:46`) runs over every
+before syncing. `resolve_collisions` (`crates/core/src/collision.rs:50`) runs over every
 parsed task, whatever its prefix, so input order cannot decide the winner:
 
 - Within a group sharing a key, the earliest `created` keeps it; ties break on the canonical
   projection and then on the path, so every machine picks the same winner from the same scan.
 - Each loser gets the next number above both the stored high-water mark and the highest key in
   the scan, under the project's own prefix, and records the old key in `renumbered_from`.
+- A loser that is waiting for its file to be rewritten keeps the number it was given (index table
+  `shown_keys`). `add`, adoption and a server's key reservations count from above it, so the key
+  that `ls` shows is not given to another task. An older build does not know the table. If it gave
+  the number away, the loser gets a new one and a warning names both.
 
 The index shows the new key immediately. On the snapshot path the file is rewritten only after
 the grace period and only from a complete snapshot; until then the task counts as a pending
-renumber. On the delta path the loser is rewritten at once, and an upsert whose key collides
+renumber. Commands take the new key and report it; `depends`, `claim` and `release` refuse until
+the file has it. On the delta path the loser is rewritten at once, and an upsert whose key collides
 with a different uid already in the display cache is renumbered too. A task the resolver could
 not place in the display cache (a duplicate `uid` or key carried over from the previous cache)
 is dropped from the list with a warning instead of failing the command.

@@ -1796,8 +1796,7 @@ fn a_pending_renumber_row_does_not_outlive_its_file() {
     );
 }
 
-#[test]
-fn a_group_that_becomes_unresolvable_clears_the_renumber_it_can_no_longer_mint() {
+fn waiting_renumber_at_the_ceiling() -> Fixture {
     let f = fixture();
     f.app.add("keeper").unwrap();
     plant_task_file(
@@ -1810,7 +1809,6 @@ fn a_group_that_becomes_unresolvable_clears_the_renumber_it_can_no_longer_mint()
     );
     f.app.reconcile(0).unwrap();
     assert_eq!(f.app.renumber_status().unwrap().pending, 1);
-
     plant_task_file(
         &f,
         "ceiling.md",
@@ -1818,6 +1816,29 @@ fn a_group_that_becomes_unresolvable_clears_the_renumber_it_can_no_longer_mint()
         u32::MAX,
         "ceiling",
         "2099-01-02T00:00:00Z",
+    );
+    f
+}
+
+#[test]
+fn a_renumber_keeps_the_key_it_showed_when_no_higher_number_is_left() {
+    let f = waiting_renumber_at_the_ceiling();
+    let report = f.app.reconcile(100_000).unwrap();
+    assert_eq!(report.renumbered, 1);
+    let renumbered = std::fs::read_to_string(f.vault_path.join("dup.md")).unwrap();
+    assert!(renumbered.contains("key: P-2"), "{renumbered}");
+}
+
+#[test]
+fn a_group_that_becomes_unresolvable_clears_the_renumber_it_can_no_longer_mint() {
+    let f = waiting_renumber_at_the_ceiling();
+    plant_task_file(
+        &f,
+        "taken.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F44",
+        2,
+        "taken",
+        "2099-01-03T00:00:00Z",
     );
     let report = f.app.reconcile(100_000).unwrap();
 

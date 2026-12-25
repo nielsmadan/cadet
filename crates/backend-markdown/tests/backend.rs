@@ -254,6 +254,47 @@ fn markdown_files_under_returns_limit_plus_one_paths() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_walk_lists_each_real_file_once_under_a_path_that_does_not_depend_on_the_order() {
+    use std::os::unix::fs::symlink;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("project");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::create_dir_all(d.path().join("shared/deep")).unwrap();
+    for file in ["project/sub/real.md", "shared/one.md", "shared/deep/two.md"] {
+        std::fs::write(d.path().join(file), "note\n").unwrap();
+    }
+    for (target, link) in [
+        ("sub/real.md", "0-file.md"),
+        ("sub", "0-folder"),
+        (".", "loop"),
+        ("nowhere", "dead"),
+        ("nowhere.md", "dead.md"),
+        ("../shared", "a-shared"),
+        ("../shared", "b-shared"),
+        ("../shared/one.md", "z-one.md"),
+    ] {
+        symlink(target, root.join(link)).unwrap();
+    }
+    symlink("..", d.path().join("shared/deep/up")).unwrap();
+    let pipe = std::process::Command::new("mkfifo")
+        .arg(root.join("pipe.md"))
+        .status();
+    assert!(pipe.unwrap().success());
+
+    let mut found = markdown_files_under(&root, None).unwrap();
+    found.sort();
+
+    let expected = [
+        "a-shared/deep/two.md",
+        "a-shared/one.md",
+        "dead.md",
+        "sub/real.md",
+    ];
+    assert_eq!(found, expected.map(|file| root.join(file)));
+}
+
 #[test]
 fn loads_project_config() {
     let (_d, b) = setup();

@@ -7,10 +7,10 @@ use crate::probe::{Probe, probe};
 use crate::slug::slugify;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldDef, FieldType, FieldValue, Observed, Priority,
-    ProjectConfig, PutOptions, Revision, Snapshot, Task, TaskKey, TaskText, TaskUid, TextMerge,
-    canonical_due_date, revision,
+    ProjectConfig, PutOptions, Revision, Snapshot, StoredTask, Task, TaskKey, TaskText, TaskUid,
+    TextMerge, canonical_due_date, revision,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -23,6 +23,10 @@ pub struct MarkdownBackend {
 /// Every `.md` under `root`, dot entries skipped, in unspecified order —
 /// `MarkdownBackend::markdown_files` sorts on top of this; this does not.
 ///
+/// Links are followed after everything that is really there, in path order, and
+/// each real folder and file is visited once: a link never makes one file look
+/// like two, and the path a file is listed under does not depend on `readdir`.
+///
 /// `stop_after` is a trip-wire, not a cap: the walk stops once it has pushed
 /// one path *past* it, so `Some(n)` returns up to `n + 1` paths and a caller
 /// asks `len() > n` to mean "more than n exist". A result of `n` or fewer
@@ -34,30 +38,63 @@ pub fn markdown_files_under(
     root: &Path,
     stop_after: Option<usize>,
 ) -> Result<Vec<PathBuf>, BackendError> {
+    let unreadable = |path: &Path, e: std::io::Error| {
+        BackendError::Io(format!("`{}` could not be read: {e}", path.display()))
+    };
+    let is_markdown = |path: &Path| path.extension().is_some_and(|e| e == "md");
     let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)
-            .map_err(|e| BackendError::Io(format!("`{}` could not be read: {e}", dir.display())))?
-        {
-            let entry = entry.map_err(|e| {
-                BackendError::Io(format!("`{}` could not be read: {e}", dir.display()))
-            })?;
-            if entry.file_name().to_string_lossy().starts_with('.') {
+    let mut links = BTreeSet::new();
+    let mut seen = HashSet::new();
+    let real_root = std::fs::canonicalize(root).map_err(|e| unreadable(root, e))?;
+    let mut stack = vec![(root.to_path_buf(), real_root)];
+    loop {
+        while let Some((dir, real_dir)) = stack.pop() {
+            if !seen.insert(real_dir.clone()) {
                 continue;
             }
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "md") {
-                out.push(path);
-                if stop_after.is_some_and(|stop_after| out.len() > stop_after) {
-                    return Ok(out);
+            for entry in std::fs::read_dir(&dir).map_err(|e| unreadable(&dir, e))? {
+                let entry = entry.map_err(|e| unreadable(&dir, e))?;
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                let kind = entry.file_type().map_err(|e| unreadable(&path, e))?;
+                if kind.is_symlink() {
+                    links.insert(path);
+                } else if kind.is_dir() {
+                    stack.push((path, real_dir.join(entry.file_name())));
+                } else if kind.is_file()
+                    && is_markdown(&path)
+                    && seen.insert(real_dir.join(entry.file_name()))
+                {
+                    out.push(path);
+                    if stop_after.is_some_and(|stop_after| out.len() > stop_after) {
+                        return Ok(out);
+                    }
                 }
             }
         }
+        let Some(link) = links.pop_first() else {
+            return Ok(out);
+        };
+        let target = std::fs::canonicalize(&link)
+            .and_then(|real| std::fs::metadata(&real).map(|found| (real, found)));
+        match target {
+            Ok((real, found)) if found.is_dir() => stack.push((link, real)),
+            Ok((real, found)) => {
+                if found.is_file() && is_markdown(&link) && seen.insert(real) {
+                    out.push(link);
+                }
+            }
+            // Listed, so that a scan reports it as unreadable and concludes nothing from it.
+            Err(_) if is_markdown(&link) => out.push(link),
+            Err(e) if link.is_dir() => return Err(unreadable(&link, e)),
+            Err(_) => {}
+        }
+        if stop_after.is_some_and(|stop_after| out.len() > stop_after) {
+            return Ok(out);
+        }
     }
-    Ok(out)
 }
 
 /// Renders a `FieldValue` to its frontmatter text form.
@@ -238,6 +275,13 @@ impl MarkdownBackend {
         let mut out = markdown_files_under(&self.root, None)?;
         out.sort();
         Ok(out)
+    }
+
+    fn relative(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string()
     }
 
     fn read_task(&self, path: &Path) -> Result<Option<Task>, BackendError> {
@@ -463,6 +507,23 @@ impl Backend for MarkdownBackend {
         }
     }
 
+    // Skips what it cannot read, for the reason `path_for` gives.
+    fn find_all(&self, uids: Vec<TaskUid>) -> Result<Vec<StoredTask>, BackendError> {
+        self.config()?;
+        let mut found = Vec::new();
+        for path in self.markdown_files()? {
+            match self.read_task(&path) {
+                Ok(Some(task)) if uids.contains(&task.uid) => found.push(StoredTask {
+                    path: self.relative(&path),
+                    task,
+                }),
+                Ok(_) | Err(BackendError::Malformed { .. } | BackendError::Io(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(found)
+    }
+
     fn put(
         &self,
         task: Task,
@@ -619,11 +680,7 @@ impl Backend for MarkdownBackend {
         let mut tasks = BTreeMap::new();
         let mut complete = true;
         for p in self.markdown_files()? {
-            let rel = p
-                .strip_prefix(&self.root)
-                .unwrap_or(&p)
-                .to_string_lossy()
-                .to_string();
+            let rel = self.relative(&p);
             // A single locked file, cloud-sync permission glitch or stray
             // ACL must not take down every read in the project — treat it
             // the same as a cloud placeholder: mark the snapshot incomplete

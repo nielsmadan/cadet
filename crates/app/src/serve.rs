@@ -93,7 +93,7 @@ impl App {
     }
 
     pub fn get_by_uid(&self, uid: &TaskUid) -> Result<Option<Task>, AppError> {
-        Ok(self.backend.get(uid.clone())?)
+        self.read_listed(uid)
     }
 
     pub fn reserve_key(&self, prefix: &str) -> Result<u32, AppError> {
@@ -104,13 +104,13 @@ impl App {
                 cfg.prefix
             ));
         }
-        let next = self.mint_next(prefix, self.index.high_water(&self.project)?)?;
+        let next = self.mint_next(prefix, self.last_key_number()?)?;
         self.index.reserve_key(&self.project, next)?;
         Ok(next)
     }
 
     pub fn apply_client_write(&self, write: ClientWrite) -> Result<Revision, AppError> {
-        let Some(current) = self.backend.get(write.task.uid.clone())? else {
+        let Some(current) = self.read_to_change(&write.task.uid)? else {
             return match write.expected {
                 Some(_) => Err(BackendError::RevisionMismatch.into()),
                 None => self.create_for_client(write.task, write.operation, write.command.as_ref()),
@@ -314,10 +314,7 @@ impl App {
         let Some(expected) = expected else {
             return refused("a delete must name the revision it was based on");
         };
-        let task = self
-            .backend
-            .get(uid.clone())?
-            .ok_or(BackendError::NotFound)?;
+        let task = self.read_to_change(uid)?.ok_or(BackendError::NotFound)?;
         if revision(&task) != expected {
             return Err(BackendError::RevisionMismatch.into());
         }

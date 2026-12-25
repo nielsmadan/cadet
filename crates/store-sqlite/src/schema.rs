@@ -58,6 +58,14 @@ CREATE TABLE IF NOT EXISTS pending_renumbers (
     since_ms  INTEGER NOT NULL,
     PRIMARY KEY (project, path)
 );
+-- The key number the list already shows for a task in `pending_renumbers`. It is
+-- given to nobody else, and `high_water` rises to it only when the file is written.
+CREATE TABLE IF NOT EXISTS shown_keys (
+    project   TEXT NOT NULL,
+    uid       TEXT NOT NULL,
+    key_num   INTEGER NOT NULL,
+    PRIMARY KEY (project, uid)
+);
 -- Tags and custom fields for the display cache. Separate tables rather than
 -- delimited columns: a tag or a list item may contain any character, and a
 -- delimiter that appears in the data is a silent corruption. Disposable like
