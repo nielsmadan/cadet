@@ -29,7 +29,7 @@ pub struct ListViewProps<'a> {
 }
 
 pub fn selected_child_index(model: &AppModel) -> Option<usize> {
-    let selected = model.selected_task.as_ref()?;
+    let selected = model.selected_task()?;
     let mut child_idx = 0usize;
     for group in model.visible_groups() {
         child_idx += 1;
@@ -80,7 +80,7 @@ pub fn render_list_view(props: ListViewProps<'_>) -> AnyElement {
             children.push(render_group_header(group, collapsed, model, palette, &weak));
             if !collapsed {
                 for row in &group.tasks {
-                    let is_selected = model.selected_task.as_ref().is_some_and(|sel| {
+                    let is_selected = model.selected_task().is_some_and(|sel| {
                         sel.project_id == row.project_id && sel.uid == row.summary.uid
                     });
                     children.push(render_task_row(
@@ -843,8 +843,10 @@ fn render_task_row(
     let due_tint = due_color(row, palette);
     let priority = row.summary.priority;
 
+    let row_id = format!("task-row-{}-{}", row.project_id, row.summary.uid);
     h_flex()
-        .id(format!("task-row-{}-{}", row.project_id, row.summary.uid))
+        .id(row_id.clone())
+        .debug_selector(move || row_id)
         .relative()
         .h(px(34.))
         .w_full()

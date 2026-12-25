@@ -2,16 +2,18 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cadet_core::{Task, TaskKey};
+use cadet_core::{Priority, Task, TaskKey};
 use cadet_desktop::DesktopConfig;
 use cadet_desktop::prefs::{DesktopPrefs, ThemeMode};
 use cadet_desktop::service::{CadetService, CreateDraft};
 use cadet_desktop::shortcuts::{AppAction, CTX_APP, SHORTCUTS_FILE};
-use cadet_desktop::state::NavTarget;
+use cadet_desktop::state::{AppModel, NavTarget, SmartView};
 use cadet_desktop::theme::CadetPalette;
 use cadet_desktop::window::CadetWindow;
 use cadet_registry::{BackendKind, Project, Registry};
-use gpui::{AnyWindowHandle, AppContext as _, Keystroke, TestAppContext, VisualTestContext};
+use gpui::{
+    AnyWindowHandle, AppContext as _, Keystroke, Modifiers, TestAppContext, VisualTestContext,
+};
 use gpui_component::{ActiveTheme as _, Root, WindowExt as _};
 use gpui_shortcutkit::SAVE_DEBOUNCE_DURATION;
 use gpui_shortcutkit::action::{ActionRef, ShortcutAction as _};
@@ -217,8 +219,7 @@ fn command_palette_filters_jumps_project_and_executes_state_change(cx: &mut Test
     assert_eq!(
         win.read_with(&vcx, |w, _| w
             .model()
-            .selected_task
-            .as_ref()
+            .selected_task()
             .map(|t| t.key.clone())),
         Some(TaskKey::new("DB", 1))
     );
@@ -283,8 +284,7 @@ fn legend_suppresses_list_and_preferences_rebinds_and_persists_across_windows(
     assert_eq!(
         win.read_with(&vcx, |w, _| w
             .model()
-            .selected_task
-            .as_ref()
+            .selected_task()
             .map(|t| t.key.clone())),
         Some(TaskKey::new("MD", 1))
     );
@@ -326,8 +326,7 @@ fn legend_suppresses_list_and_preferences_rebinds_and_persists_across_windows(
     assert_eq!(
         win.read_with(&vcx, |w, _| w
             .model()
-            .selected_task
-            .as_ref()
+            .selected_task()
             .map(|t| t.key.clone())),
         Some(TaskKey::new("MD", 1))
     );
@@ -545,8 +544,7 @@ fn external_markdown_edit_triggers_watcher_refresh_and_preserves_selection(
     assert_eq!(
         win.read_with(&vcx, |w, _| w
             .model()
-            .selected_task
-            .as_ref()
+            .selected_task()
             .map(|t| t.uid.clone())),
         Some(second_uid.clone())
     );
@@ -583,8 +581,7 @@ fn external_markdown_edit_triggers_watcher_refresh_and_preserves_selection(
     assert_eq!(
         win.read_with(&vcx, |w, _| w
             .model()
-            .selected_task
-            .as_ref()
+            .selected_task()
             .map(|t| t.uid.clone())),
         Some(second_uid)
     );
@@ -684,11 +681,11 @@ impl ListDesk {
     }
 
     fn select(&mut self, title: &str) {
-        for _ in 0..20 {
+        for key in ["j"; 20].into_iter().chain(["k"; 20]) {
             if self.selected() == title {
                 return;
             }
-            self.press("j");
+            self.press(key);
         }
         panic!("`{title}` is not in the list");
     }
@@ -708,25 +705,14 @@ impl ListDesk {
             .unwrap_or_default()
     }
 
-    // By title, as the files or the database have it.
-    fn stored(&self) -> Vec<(String, String)> {
-        let snapshot = self
-            .service
-            .load_project(self.project, test_today())
-            .unwrap();
-        let mut tasks: Vec<_> = snapshot
-            .tasks
-            .into_iter()
-            .map(|row| (row.summary.title, row.summary.state))
-            .collect();
-        tasks.sort();
-        tasks
+    fn titles(&self) -> Vec<String> {
+        self.tasks().into_keys().collect()
     }
 
     fn done(&self) -> Vec<String> {
-        self.stored()
-            .into_iter()
-            .filter(|(_, state)| state == "done")
+        let tasks = self.tasks().into_iter();
+        tasks
+            .filter(|(_, task)| task.state == "done")
             .map(|(title, _)| title)
             .collect()
     }
@@ -736,11 +722,41 @@ impl ListDesk {
         self.move_elsewhere(title, "done");
     }
 
+    fn finish_unseen(&self, title: &str) {
+        self.move_unseen(title, "done");
+    }
+
     fn move_elsewhere(&mut self, title: &str, state: &str) {
-        let uid = self.tasks()[title].uid.as_str().to_string();
+        self.move_unseen(title, state);
+        self.refresh();
+    }
+
+    fn move_unseen(&self, title: &str, state: &str) {
         self.service
-            .move_task(self.project, &uid, state, test_today())
+            .move_task(self.project, &self.uid(title), state, test_today())
             .unwrap();
+    }
+
+    // Tasks in the project that this desk is not about.
+    fn fill_other_project(&mut self, titles: &[&str]) -> &'static str {
+        let other = if self.project == "db" { "md" } else { "db" };
+        for title in titles {
+            let draft = CreateDraft {
+                title: (*title).into(),
+                ..Default::default()
+            };
+            self.service
+                .create_task(other, draft, test_today())
+                .unwrap();
+        }
+        self.refresh();
+        other
+    }
+
+    fn forget_project(&mut self, project: &str) {
+        let mut registry = Registry::load_from(self._dir.path().join("cadet")).unwrap();
+        assert!(registry.remove_project(project));
+        registry.save().unwrap();
         self.refresh();
     }
 
@@ -772,6 +788,22 @@ impl ListDesk {
             .map(|row| load(&row.summary.uid).task)
             .map(|task| (task.title.clone(), task))
             .collect()
+    }
+
+    fn uid(&self, title: &str) -> String {
+        self.tasks()[title].uid.as_str().to_string()
+    }
+
+    fn click_row(&mut self, title: &str) {
+        let id: &'static str =
+            Box::leak(format!("task-row-{}-{}", self.project, self.uid(title)).into_boxed_str());
+        self.vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let row = self.vcx.debug_bounds(id).expect(id);
+        self.vcx.simulate_click(row.center(), Modifiers::default());
+        self.settle();
     }
 
     fn asks(&mut self) -> bool {
@@ -890,14 +922,19 @@ fn a_task_that_comes_back_is_selected_again(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_question_about_a_task_that_left_the_list_is_still_about_that_task(cx: &mut TestAppContext) {
-    let questions = [
-        ("s", "down enter"),
-        ("p", "k enter"),
-        ("d", "down enter"),
-        ("t", "n e w enter cmd-enter"),
-        ("shift-cmd-backspace", "enter"),
+    type Answered = fn(Option<&Task>) -> bool;
+    let questions: [(&str, &str, Answered); 5] = [
+        ("s", "down enter", |task| task.unwrap().state != "done"),
+        ("p", "k enter", |task| {
+            task.unwrap().priority != Priority::Normal
+        }),
+        ("d", "down enter", |task| task.unwrap().due.is_some()),
+        ("t", "n e w enter cmd-enter", |task| {
+            task.unwrap().tags == ["new"]
+        }),
+        ("shift-cmd-backspace", "enter", |task| task.is_none()),
     ];
-    for (key, answer) in questions {
+    for (key, answer, answered) in questions {
         let mut desk = ListDesk::open("db", 4, cx);
         desk.select("task 2");
         desk.press(key);
@@ -909,7 +946,8 @@ fn a_question_about_a_task_that_left_the_list_is_still_about_that_task(cx: &mut 
         desk.press(answer);
 
         let after = desk.tasks();
-        assert_ne!(after.get("task 2"), before.get("task 2"), "{key}");
+        assert!(!answered(before.get("task 2")), "{key}");
+        assert!(answered(after.get("task 2")), "{key}");
         for other in ["task 1", "task 3", "task 4"] {
             assert_eq!(after[other], before[other], "{key}");
         }
@@ -934,10 +972,7 @@ fn a_click_on_the_row_that_took_the_place_allows_changing_it(cx: &mut TestAppCon
     desk.select("task 2");
     desk.finish_elsewhere("task 2");
 
-    desk.act(|w, window, cx| {
-        let task = w.model().selected_task.clone().unwrap();
-        w.select_task_row(task, false, window, cx);
-    });
+    desk.click_row("task 3");
     desk.press("x");
 
     assert_eq!(desk.done(), ["task 2", "task 3"]);
@@ -965,8 +1000,7 @@ fn a_held_undo_takes_back_one_change(cx: &mut TestAppContext) {
         desk.hold("cmd-z");
     }
 
-    let left: Vec<_> = desk.stored().into_iter().map(|(title, _)| title).collect();
-    assert_eq!(left, ["task 1", "task 2"]);
+    assert_eq!(desk.titles(), ["task 1", "task 2"]);
 }
 
 #[gpui::test]
@@ -976,15 +1010,213 @@ fn an_undo_waits_for_the_one_before_it(cx: &mut TestAppContext) {
     desk.act(|w, _, cx| {
         w.request_undo_current(cx);
         w.request_undo_current(cx);
+        assert_eq!(
+            w.model().transient_toast.as_deref(),
+            Some("The last undo is still running.")
+        );
     });
-    assert_eq!(desk.toast(), "The last undo is still running.");
     desk.settle();
 
-    let left: Vec<_> = desk.stored().into_iter().map(|(title, _)| title).collect();
-    assert_eq!(left, ["task 1", "task 2"]);
+    assert_eq!(desk.titles(), ["task 1", "task 2"]);
 
     desk.act(|w, _, cx| w.request_undo_current(cx));
     desk.settle();
-    let left: Vec<_> = desk.stored().into_iter().map(|(title, _)| title).collect();
-    assert_eq!(left, ["task 1"]);
+    assert_eq!(desk.titles(), ["task 1"]);
+}
+
+#[gpui::test]
+fn a_task_finished_here_is_not_missed_when_a_refresh_overtakes_the_answer(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    desk.select("task 2");
+
+    desk.act(|w, _, cx| {
+        let task = w.model().selected_task().cloned().unwrap();
+        w.request_complete_task(task, cx);
+        w.request_refresh_project("db", cx);
+    });
+    desk.settle();
+    assert_eq!(desk.selected(), "task 3");
+
+    desk.press("x");
+    assert_eq!(desk.done(), ["task 2", "task 3"]);
+}
+
+#[gpui::test]
+fn a_change_made_here_does_not_hide_that_another_program_finished_the_task(
+    cx: &mut TestAppContext,
+) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    desk.select("task 2");
+    desk.press("p");
+    desk.press("k enter");
+    desk.finish_elsewhere("task 2");
+
+    desk.press("x");
+    assert_eq!(desk.done(), ["task 2"]);
+}
+
+#[gpui::test]
+fn a_refused_change_does_not_hide_that_another_program_finished_the_task(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    desk.select("task 2");
+    desk.act(|w, _, cx| {
+        let task = w.model().selected_task().cloned().unwrap();
+        w.request_move_task(task, "no such state".into(), cx);
+    });
+    desk.settle();
+    desk.finish_elsewhere("task 2");
+
+    desk.press("x");
+    assert_eq!(desk.done(), ["task 2"]);
+}
+
+#[gpui::test]
+fn a_task_taken_back_here_passes_its_key_on(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 3, cx);
+    desk.select("task 3");
+
+    desk.press("cmd-z");
+    assert_eq!(desk.selected(), "task 2");
+    desk.press("x");
+
+    assert_eq!(desk.done(), ["task 2"]);
+}
+
+#[gpui::test]
+fn a_task_finished_and_taken_back_on_its_page_is_still_selected(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 4, cx);
+    desk.select("task 2");
+
+    desk.press("enter");
+    desk.press("x");
+    desk.press("cmd-z");
+    desk.press("escape");
+
+    assert_eq!(desk.selected(), "task 2");
+}
+
+#[gpui::test]
+fn another_view_starts_at_the_top_from_the_page_of_a_task(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    let md = desk.fill_other_project(&["note 1", "note 2"]);
+    desk.act(|w, window, cx| w.select_nav(NavTarget::Smart(SmartView::Active), window, cx));
+    desk.select("task 2");
+    desk.press("enter");
+
+    desk.act(|w, window, cx| w.select_nav(NavTarget::Project(md.into()), window, cx));
+
+    assert_eq!(desk.selected(), "note 1");
+}
+
+#[gpui::test]
+fn another_view_ends_the_warning_and_a_filter_does_not(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    desk.select("task 2");
+    desk.finish_elsewhere("task 2");
+
+    desk.act(|w, _, cx| w.toggle_eligible_filter(cx));
+    desk.press("x");
+    assert_eq!(desk.done(), ["task 2"]);
+
+    desk.act(|w, window, cx| w.select_nav(NavTarget::Smart(SmartView::Active), window, cx));
+    desk.select("task 1");
+    desk.act(|w, window, cx| w.select_nav(NavTarget::Project("db".into()), window, cx));
+    desk.press("x");
+    assert_eq!(desk.done(), ["task 1", "task 2"]);
+}
+
+#[gpui::test]
+fn a_search_that_hides_the_selected_task_starts_at_the_top(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 12, cx);
+    desk.select("task 9");
+
+    desk.press("/");
+    desk.vcx.simulate_input("task 1");
+    desk.press("enter");
+    assert_eq!(desk.selected(), "task 1");
+
+    desk.press("x");
+    assert_eq!(desk.done(), ["task 1"]);
+}
+
+#[gpui::test]
+fn keys_that_change_a_task_do_nothing_while_held(cx: &mut TestAppContext) {
+    for on_page in [false, true] {
+        let mut desk = ListDesk::open("db", 4, cx);
+        desk.select("task 2");
+        if on_page {
+            desk.press("enter");
+        }
+        let before = desk.tasks();
+        for key in ["s", "p", "d", "t", "x", "shift-cmd-backspace"] {
+            desk.hold(key);
+            assert!(!desk.asks(), "{key}");
+        }
+        assert_eq!(desk.tasks(), before);
+        desk.press("s");
+        assert!(desk.asks());
+    }
+}
+
+#[gpui::test]
+fn the_place_is_found_past_neighbours_that_left_too(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 5, cx);
+    desk.select("task 2");
+    desk.finish_unseen("task 3");
+    desk.finish_elsewhere("task 2");
+    assert_eq!(desk.selected(), "task 4");
+
+    desk.press("j");
+    desk.finish_unseen("task 4");
+    desk.finish_elsewhere("task 5");
+    assert_eq!(desk.selected(), "task 1");
+}
+
+#[gpui::test]
+fn the_list_keeps_its_place_while_the_page_of_another_task_is_open(cx: &mut TestAppContext) {
+    for comes_back in [false, true] {
+        let mut desk = ListDesk::open("db", 4, cx);
+        desk.select("task 2");
+        desk.act(|w, window, cx| {
+            let rows = w.model().flat_visible_tasks();
+            let first = AppModel::task_ref(&rows[0]);
+            w.push_detail(first, window, cx);
+        });
+        desk.settle();
+        desk.finish_elsewhere("task 2");
+        if comes_back {
+            desk.move_elsewhere("task 2", "todo");
+        }
+        desk.press("escape");
+        desk.press("x");
+
+        assert_eq!(desk.selected(), "task 3", "{comes_back}");
+        assert_eq!(desk.done(), ["task 2"], "{comes_back}");
+    }
+}
+
+#[gpui::test]
+fn a_page_whose_project_is_gone_does_not_pass_its_keys_on(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    let md = desk.fill_other_project(&["note 1", "note 2"]);
+    desk.act(|w, window, cx| w.select_nav(NavTarget::Smart(SmartView::Active), window, cx));
+    desk.select("note 1");
+    desk.press("enter");
+    desk.forget_project(md);
+    let before = desk.tasks();
+
+    for key in ["s", "p", "d", "t", "x", "shift-cmd-backspace"] {
+        desk.press(key);
+        assert!(!desk.asks(), "{key}");
+    }
+    assert_eq!(desk.tasks(), before);
+    assert_eq!(
+        desk.toast(),
+        "MD-1 is no longer in this list. Select a task first."
+    );
+
+    desk.select("task 2");
+    desk.finish_elsewhere("task 2");
+    desk.press("x");
+    assert_eq!(desk.done(), ["task 2"]);
 }

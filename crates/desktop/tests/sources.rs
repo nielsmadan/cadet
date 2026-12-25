@@ -459,7 +459,7 @@ fn the_controls_of_a_source_that_is_gone_do_nothing_until_it_is_back(cx: &mut Te
     let toast = desk.toast();
     desk.click(&circle);
     assert_eq!(
-        desk.read(|w| w.model().selected_task.clone()),
+        desk.read(|w| w.model().selected_task().cloned()),
         Some(task.clone())
     );
     desk.open_task(&task);

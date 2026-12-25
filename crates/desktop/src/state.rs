@@ -167,13 +167,13 @@ pub struct AppModel {
     pub route: Route,
     pub filter: ListFilter,
     pub collapsed_groups: HashSet<String>,
-    pub selected_task: Option<TaskRef>,
-    pub saved_list_selection: Option<TaskRef>,
-    shown_rows: Vec<TaskRow>,
-    // Left the list without the user's doing; kept until they choose a task or another list.
-    lost_choice: Option<TaskRef>,
-    // Changes from this window that are not answered yet, by project and task.
-    own_changes: Vec<(String, String)>,
+    selected_task: Option<TaskRef>,
+    saved_list_selection: Option<TaskRef>,
+    shown_tasks: Vec<TaskRef>,
+    // The user's choice, gone from the list; kept until they choose a task or another list.
+    departed: Option<Departed>,
+    // Done by this window, and not in the list before a snapshot of that generation is.
+    own_changes: Vec<OwnChange>,
     pub active_detail: Option<TaskDetailData>,
     pub last_mutated_project: Option<String>,
     pub transient_toast: Option<String>,
@@ -185,21 +185,36 @@ pub struct AppModel {
     pub detail_gen: u64,
 }
 
-fn find_row<'a>(rows: &'a [TaskRow], task: &TaskRef) -> Option<&'a TaskRow> {
-    rows.iter()
-        .find(|row| row.project_id == task.project_id && row.summary.uid == task.uid)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnChange {
+    pub project_id: String,
+    // Any task of the project without one.
+    pub uid: Option<String>,
+    pub generation: u64,
 }
 
-// The row now where `gone` was: the next one that is still there, or else the one before.
-fn neighbour<'a>(shown: &[TaskRow], rows: &'a [TaskRow], gone: &TaskRef) -> Option<&'a TaskRow> {
-    let at = shown
-        .iter()
-        .position(|row| row.project_id == gone.project_id && row.summary.uid == gone.uid)?;
+#[derive(Debug, Clone)]
+struct Departed {
+    task: TaskRef,
+    by_user: bool,
+}
+
+fn find<'a>(tasks: &'a [TaskRef], task: &TaskRef) -> Option<&'a TaskRef> {
+    tasks.iter().find(|other| other.is_same_task(task))
+}
+
+// The task now where `gone` was: the next one that is still there, or else the one before.
+fn neighbour<'a>(shown: &[TaskRef], tasks: &'a [TaskRef], gone: &TaskRef) -> Option<&'a TaskRef> {
+    let at = shown.iter().position(|task| task.is_same_task(gone))?;
     let (before, after) = shown.split_at(at);
+    let left: HashMap<_, _> = tasks
+        .iter()
+        .map(|task| ((&task.project_id, &task.uid), task))
+        .collect();
     after[1..]
         .iter()
         .chain(before.iter().rev())
-        .find_map(|row| find_row(rows, &AppModel::task_ref(row)))
+        .find_map(|task| left.get(&(&task.project_id, &task.uid)).copied())
 }
 
 impl AppModel {
@@ -218,8 +233,8 @@ impl AppModel {
             collapsed_groups: HashSet::new(),
             selected_task: None,
             saved_list_selection: None,
-            shown_rows: Vec::new(),
-            lost_choice: None,
+            shown_tasks: Vec::new(),
+            departed: None,
             own_changes: Vec::new(),
             active_detail: None,
             last_mutated_project: None,
@@ -493,17 +508,16 @@ impl AppModel {
     }
 
     fn drop_missing_projects(&mut self) {
+        if let Route::Detail(ref task_ref) = self.route
+            && self.project_snapshot(&task_ref.project_id).is_none()
+        {
+            self.close_gone_page();
+        }
         let has_project = |id: &str| self.snapshot.projects.iter().any(|p| p.project.id == id);
         if let NavTarget::Project(ref id) = self.nav
             && !has_project(id)
         {
             self.nav = NavTarget::Smart(SmartView::Active);
-        }
-        if let Route::Detail(ref task_ref) = self.route
-            && !has_project(&task_ref.project_id)
-        {
-            self.route = Route::List;
-            self.active_detail = None;
         }
         if self
             .active_detail
@@ -527,6 +541,8 @@ impl AppModel {
             self.last_mutated_project = None;
         }
         self.project_gens.retain(|id, _| has_project(id));
+        self.own_changes
+            .retain(|change| has_project(&change.project_id));
     }
 
     pub fn apply_project_snapshot(&mut self, generation: u64, snap: ProjectSnapshot) -> bool {
@@ -543,6 +559,7 @@ impl AppModel {
             return false;
         }
         self.project_gens.insert(id.clone(), generation);
+        let has_tasks = snap.error.is_none();
 
         if let Some(pos) = self
             .snapshot
@@ -568,6 +585,10 @@ impl AppModel {
             self.snapshot.projects.push(snap);
         }
         self.follow_selection();
+        if has_tasks {
+            self.own_changes
+                .retain(|change| change.project_id != id || change.generation > generation);
+        }
         true
     }
 
@@ -713,96 +734,108 @@ impl AppModel {
         Some(prev)
     }
 
+    pub fn selected_task(&self) -> Option<&TaskRef> {
+        self.selected_task.as_ref()
+    }
+
     pub fn select(&mut self, task: TaskRef) {
-        self.accept_selection();
+        self.departed = None;
         self.selected_task = Some(task);
     }
 
+    pub fn show_nav(&mut self, nav: NavTarget) {
+        self.nav = nav;
+        self.departed = None;
+        self.restart_selection();
+    }
+
     // For a list that shows something else now: a selection it does not have starts at the top.
-    pub fn reconcile_selection(&mut self) {
-        self.shown_rows.clear();
+    pub fn restart_selection(&mut self) {
+        self.shown_tasks.clear();
         self.follow_selection();
     }
 
     // For the same list after a change: a task that left it hands the selection to its neighbour.
     fn follow_selection(&mut self) {
-        let rows = self.flat_visible_tasks();
-        let shown = std::mem::take(&mut self.shown_rows);
-        let place = |gone: &TaskRef| {
-            find_row(&rows, gone)
-                .or_else(|| neighbour(&shown, &rows, gone))
-                .map(Self::task_ref)
+        let tasks: Vec<_> = self
+            .flat_visible_tasks()
+            .iter()
+            .map(Self::task_ref)
+            .collect();
+        let shown = std::mem::replace(&mut self.shown_tasks, tasks.clone());
+        let place = |task: &TaskRef| {
+            find(&tasks, task)
+                .or_else(|| neighbour(&shown, &tasks, task))
+                .cloned()
         };
         let selected = self.selected_task.take();
-        // Selected again when the page that is open now closes.
         let saved = self.saved_list_selection.take();
+        let choice = saved.as_ref().or(selected.as_ref());
 
-        let chosen = saved.as_ref().or(selected.as_ref());
-        let lost = chosen.filter(|task| {
-            find_row(&shown, task).is_some()
-                && find_row(&rows, task).is_none()
-                && !self.is_own_change(task)
-        });
-        self.lost_choice = self.lost_choice.take().or_else(|| lost.cloned());
+        if let Some(task) = choice
+            && find(&shown, task).is_some()
+            && find(&tasks, task).is_none()
+        {
+            self.note_departure(task.clone(), saved.is_some());
+        }
         let back = self
-            .lost_choice
+            .departed
             .as_ref()
-            .and_then(|task| find_row(&rows, task));
-        let back = back.map(Self::task_ref);
+            .and_then(|departed| find(&tasks, &departed.task))
+            .cloned();
         if back.is_some() {
-            self.lost_choice = None;
+            self.departed = None;
         }
 
-        let on_page = saved.is_some();
-        self.saved_list_selection = saved.map(|saved| {
-            let place = back.clone().or_else(|| place(&saved));
-            place.unwrap_or_else(|| self.renumbered(&saved))
-        });
-        self.selected_task = back
-            .filter(|_| !on_page)
-            .or_else(|| selected.as_ref().and_then(place))
-            .or_else(|| rows.first().map(Self::task_ref));
-        self.shown_rows = rows;
+        let next = back.or_else(|| choice.and_then(place));
+        let top = || tasks.first().cloned();
+        if let Some(saved) = saved {
+            self.saved_list_selection = next.or_else(|| Some(self.renumbered(saved)));
+            self.selected_task = selected.as_ref().and_then(place).or_else(top);
+        } else {
+            self.selected_task = next.or_else(top);
+        }
+    }
+
+    fn note_departure(&mut self, task: TaskRef, on_page: bool) {
+        let by_user = self.is_own_change(&task);
+        let is_known = self
+            .departed
+            .as_ref()
+            .is_some_and(|departed| by_user || !departed.by_user);
+        if !is_known && (on_page || !by_user) {
+            self.departed = Some(Departed { task, by_user });
+        }
     }
 
     fn is_own_change(&self, task: &TaskRef) -> bool {
-        self.own_changes
-            .iter()
-            .any(|(project_id, uid)| *project_id == task.project_id && *uid == task.uid)
+        self.own_changes.iter().any(|change| {
+            change.project_id == task.project_id
+                && change.uid.as_ref().is_none_or(|uid| *uid == task.uid)
+        })
     }
 
-    fn renumbered(&self, task: &TaskRef) -> TaskRef {
-        self.project_snapshot(&task.project_id)
-            .and_then(|project| find_row(&project.tasks, task))
-            .map_or_else(|| task.clone(), Self::task_ref)
+    fn renumbered(&self, task: TaskRef) -> TaskRef {
+        self.detail_row(&task)
+            .map_or(task, |row| Self::task_ref(&row))
     }
 
-    pub fn lost_choice(&self) -> Option<&TaskKey> {
-        let lost = self.lost_choice.as_ref()?;
-        self.selected_task.is_some().then_some(&lost.key)
+    // The task that left the list, while the selection is on one the user did not choose.
+    pub fn unconfirmed_since(&self) -> Option<&TaskKey> {
+        let departed = self
+            .departed
+            .as_ref()
+            .filter(|departed| !departed.by_user)?;
+        self.selected_task.is_some().then_some(&departed.task.key)
     }
 
-    pub fn accept_selection(&mut self) {
-        self.lost_choice = None;
-    }
-
-    pub fn begin_own_change(&mut self, project_id: String, uid: String) {
-        self.own_changes.push((project_id, uid));
-    }
-
-    pub fn end_own_change(&mut self, project_id: &str, uid: &str) {
-        let at = self
-            .own_changes
-            .iter()
-            .position(|(project, task)| project == project_id && task == uid);
-        if let Some(at) = at {
-            self.own_changes.swap_remove(at);
-        }
+    pub(crate) fn note_own_change(&mut self, change: OwnChange) {
+        self.own_changes.push(change);
     }
 
     pub fn push_detail(&mut self, task_ref: TaskRef) {
         if self.route == Route::List {
-            self.accept_selection();
+            self.departed = None;
             self.saved_list_selection = self
                 .selected_task
                 .clone()
@@ -819,19 +852,40 @@ impl AppModel {
     }
 
     pub fn pop_detail(&mut self) {
+        self.show_list();
+        self.follow_selection();
+        self.departed.take_if(|departed| departed.by_user);
+    }
+
+    // For a page that closes without the user's doing.
+    pub fn pop_gone_detail(&mut self) {
+        self.close_gone_page();
+        self.follow_selection();
+    }
+
+    fn close_gone_page(&mut self) {
+        if let Route::Detail(task) = self.route.clone() {
+            self.departed = Some(Departed {
+                task,
+                by_user: false,
+            });
+        }
+        self.show_list();
+    }
+
+    fn show_list(&mut self) {
         self.route = Route::List;
         self.active_detail = None;
         if let Some(saved) = self.saved_list_selection.take() {
             self.selected_task = Some(saved);
         }
-        self.follow_selection();
     }
 
     pub fn toggle_group(&mut self, group_id: &str) {
         if !self.collapsed_groups.remove(group_id) {
             self.collapsed_groups.insert(group_id.to_string());
         }
-        self.reconcile_selection();
+        self.restart_selection();
     }
 
     pub fn smart_view_count(&self, view: SmartView) -> usize {
@@ -1359,7 +1413,7 @@ mod tests {
     fn selection_skips_collapsed_groups_survives_renumbers_and_detail_round_trip() {
         let mut model = seeded_model();
         model.nav = NavTarget::Project("a".into());
-        model.reconcile_selection();
+        model.restart_selection();
         assert_eq!(model.selected_task.as_ref().unwrap().uid, "u1");
 
         model.toggle_group("project:a:doing");

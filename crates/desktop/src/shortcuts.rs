@@ -242,6 +242,20 @@ define_actions! {
     }
 }
 
+impl ListAction {
+    pub fn changes_task(self) -> bool {
+        match self {
+            Self::NextTask | Self::PrevTask | Self::OpenDetail => false,
+            Self::SetState
+            | Self::SetPriority
+            | Self::SetDue
+            | Self::EditTags
+            | Self::MarkDone
+            | Self::DeleteTask => true,
+        }
+    }
+}
+
 define_actions! {
     pub enum DetailAction {
         BackToList {
@@ -1835,7 +1849,7 @@ mod tests {
             .snapshot
             .projects
             .push(sample_project("p", tasks, cfg));
-        model.selected_task = Some(TaskRef {
+        model.select(TaskRef {
             project_id: "p".into(),
             uid: "u-1".into(),
             key: TaskKey::new("PRJ", 1),

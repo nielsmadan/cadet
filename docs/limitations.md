@@ -25,6 +25,7 @@ These items are current limitations, not implemented behavior.
 - A task file whose `uid` stops parsing is an adoption candidate in a complete snapshot, so after the grace period its old uid is deleted from the index and adoption stamps a new uid and key with no `renumbered_from` pointing back.
 - `cadet undo` starts afresh after an upgrade from a version that did not record a repository's folder, and after a project folder is renamed, replaced or restored from a backup. The earlier history stays under `<cadet home>/repos/`, but only `git` can read it back.
 - Adopting a note and renumbering a key are not recorded as operations, so `cadet undo` straight after one reverts the command before it. The rewritten file is recorded the next time a command changes it.
+- `Cmd+Z` in `cadet-desktop` reverts the last operation that Cadet recorded in the project without asking, also when the CLI or another program made it.
 - The Git safety repository does not yet perform the planned 90-day history squash.
 - Opening a task in an external editor from `cadet-desktop` opens the task's own file, so an editor that saves over a change made meanwhile loses that change. `cadet edit` merges the two.
 - `cadet undo` after `cadet edit` restores the file as it was just before the save, and the text of an edit that was refused stays in `<cadet home>/edits/` until someone deletes it.

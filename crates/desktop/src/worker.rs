@@ -2,6 +2,7 @@ use crate::remote::{ProblemKind, RemoteProblem};
 use crate::service::{
     CadetService, ServiceError, WorkerCommand, WorkerEvent, WorkspaceSnapshot, execute_command,
 };
+use crate::state::OwnChange;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -50,30 +51,6 @@ impl WorkerCommand {
             | Self::RefreshSource { .. }
             | Self::SaveSource(_)
             | Self::RemoveSource(_) => None,
-        }
-    }
-
-    pub(crate) fn changed_task(&self) -> Option<(&str, &str)> {
-        match self {
-            Self::UpdateTask {
-                project_id, uid, ..
-            }
-            | Self::MoveTask {
-                project_id, uid, ..
-            }
-            | Self::CompleteTask {
-                project_id, uid, ..
-            }
-            | Self::DeleteTask {
-                project_id, uid, ..
-            }
-            | Self::AddDependency {
-                project_id, uid, ..
-            }
-            | Self::RemoveDependency {
-                project_id, uid, ..
-            } => Some((project_id, uid)),
-            _ => None,
         }
     }
 
@@ -234,22 +211,62 @@ impl WorkerCommand {
 }
 
 impl WorkerEvent {
-    pub(crate) fn changed_task(&self) -> Option<(&str, &str)> {
-        match self {
+    // What this answer says that the window has done itself.
+    pub(crate) fn own_change(&self) -> Option<OwnChange> {
+        let (project_id, uid, generation) = match self {
             Self::TaskUpdated {
-                project_id, uid, ..
-            }
-            | Self::TaskMoved {
-                project_id, uid, ..
-            }
-            | Self::TaskDeleted {
-                project_id, uid, ..
+                project_id,
+                uid,
+                project_generation: generation,
+                result: Ok(_),
+                ..
             }
             | Self::DependencyChanged {
-                project_id, uid, ..
-            } => Some((project_id, uid)),
-            _ => None,
-        }
+                project_id,
+                uid,
+                project_generation: generation,
+                result: Ok(_),
+                ..
+            }
+            | Self::TaskMoved {
+                project_id,
+                uid,
+                generation,
+                result: Ok(_),
+            }
+            | Self::TaskDeleted {
+                project_id,
+                uid,
+                generation,
+                result: Ok(_),
+            } => (project_id, Some(uid), generation),
+            Self::ProjectUndone {
+                project_id,
+                generation,
+                result: Ok(_),
+            } => (project_id, None, generation),
+            Self::TaskUpdated { .. }
+            | Self::DependencyChanged { .. }
+            | Self::TaskMoved { .. }
+            | Self::TaskDeleted { .. }
+            | Self::ProjectUndone { .. }
+            | Self::WorkspaceLoaded { .. }
+            | Self::ProjectLoaded { .. }
+            | Self::DetailLoaded { .. }
+            | Self::SourceWarning { .. }
+            | Self::SourceRefreshed { .. }
+            | Self::SourceSaved { .. }
+            | Self::SourceRemoved { .. }
+            | Self::TriageDetailLoaded { .. }
+            | Self::TaskCreated { .. }
+            | Self::PendingAdopted { .. }
+            | Self::EditorPathResolved { .. } => return None,
+        };
+        Some(OwnChange {
+            project_id: project_id.clone(),
+            uid: uid.cloned(),
+            generation: *generation,
+        })
     }
 
     fn problem_mut(&mut self) -> Option<&mut RemoteProblem> {

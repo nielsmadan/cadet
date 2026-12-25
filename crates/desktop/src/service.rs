@@ -27,6 +27,12 @@ pub struct TaskRef {
     pub key: TaskKey,
 }
 
+impl TaskRef {
+    pub fn is_same_task(&self, other: &TaskRef) -> bool {
+        self.project_id == other.project_id && self.uid == other.uid
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskRow {
     pub project_id: String,
