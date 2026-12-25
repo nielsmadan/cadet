@@ -25,6 +25,66 @@ pub struct ReconcileReport {
     pub scan_rejected: Option<RejectReason>,
     // Set even when the scan was accepted.
     pub incomplete_scan: bool,
+    pub unreadable_paths: Vec<String>,
+    pub unmaterialised_paths: Vec<String>,
+}
+
+pub fn format_path_list(paths: &[String]) -> String {
+    if paths.len() <= 5 {
+        paths.join(", ")
+    } else {
+        format!("{}, and {} more", paths[..5].join(", "), paths.len() - 5)
+    }
+}
+
+pub fn format_incomplete_warnings(report: &ReconcileReport) -> Vec<String> {
+    let mut warnings = Vec::new();
+    match &report.scan_rejected {
+        Some(RejectReason::SuspectedIncompleteScan) => warnings.push(
+            "scan rejected: an unexpectedly large number of tasks disappeared; nothing was deleted"
+                .into(),
+        ),
+        Some(RejectReason::Incomplete) => {
+            if !report.unreadable_paths.is_empty() {
+                warnings.push(format!(
+                    "scan rejected: could not read {}; nothing was deleted",
+                    format_path_list(&report.unreadable_paths)
+                ));
+            }
+            if !report.unmaterialised_paths.is_empty() {
+                warnings.push(format!(
+                    "scan rejected: not downloaded yet (wait for your sync tool to finish): {}; nothing was deleted",
+                    format_path_list(&report.unmaterialised_paths)
+                ));
+            }
+            if report.unreadable_paths.is_empty() && report.unmaterialised_paths.is_empty() {
+                warnings.push(
+                    "scan rejected: the server could not read every task file; its log names them; nothing was deleted"
+                        .into(),
+                );
+            }
+        }
+        None if report.incomplete_scan => {
+            if !report.unreadable_paths.is_empty() {
+                warnings.push(format!(
+                    "scan incomplete: could not read {}",
+                    format_path_list(&report.unreadable_paths)
+                ));
+            }
+            if !report.unmaterialised_paths.is_empty() {
+                warnings.push(format!(
+                    "scan incomplete: not downloaded yet (wait for your sync tool to finish): {}",
+                    format_path_list(&report.unmaterialised_paths)
+                ));
+            }
+            if report.unreadable_paths.is_empty() && report.unmaterialised_paths.is_empty() {
+                warnings
+                    .push("the server could not read every task file; its log names them".into());
+            }
+        }
+        None => {}
+    }
+    warnings
 }
 
 pub const GRACE_MS: i64 = 60_000;
@@ -184,6 +244,9 @@ pub struct App {
     pub(crate) last_write: std::sync::Mutex<Option<crate::LastWrite>>,
     pub(crate) cached_dependency_snapshot:
         std::sync::Mutex<Option<(Snapshot, std::collections::BTreeMap<String, Task>)>>,
+    pub(crate) scan_incomplete: std::sync::atomic::AtomicBool,
+    pub(crate) incomplete_paths: std::sync::Mutex<(Vec<String>, Vec<String>)>,
+    pub(crate) last_incomplete_paths: std::sync::Mutex<(Vec<String>, Vec<String>)>,
 }
 
 impl App {
@@ -203,7 +266,23 @@ impl App {
             unrecorded: std::sync::atomic::AtomicBool::new(false),
             last_write: std::sync::Mutex::default(),
             cached_dependency_snapshot: std::sync::Mutex::new(None),
+            scan_incomplete: std::sync::atomic::AtomicBool::new(false),
+            incomplete_paths: std::sync::Mutex::default(),
+            last_incomplete_paths: std::sync::Mutex::default(),
         }
+    }
+
+    pub fn drain_incomplete_paths(&self) -> (Vec<String>, Vec<String>) {
+        let mut guard = self
+            .incomplete_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    pub fn scan_incomplete(&self) -> bool {
+        self.scan_incomplete
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn clear_cached_dependency_snapshot(&self) {
@@ -237,6 +316,12 @@ impl App {
         self.clear_cached_dependency_snapshot();
         self.cache_complete
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.scan_incomplete
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        *self
+            .last_incomplete_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (Vec::new(), Vec::new());
         self.index.clear(&self.project)?;
         Ok(())
     }
@@ -494,6 +579,12 @@ impl App {
         self.clear_cached_dependency_snapshot();
         self.cache_complete
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.scan_incomplete
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        *self
+            .last_incomplete_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (Vec::new(), Vec::new());
         // A backend that has never handed out a cursor gets asked from
         // sequence zero rather than `None`. `ChangeSet::Snapshot` carries no
         // cursor, so a reconcile that took the snapshot path would have
@@ -548,15 +639,6 @@ impl App {
         // keys that are already on disk. Must run before the outcomes loop:
         // `adopt` mints from this mark.
         let prefix = cfg.prefix.as_str();
-        let max_key = parsed
-            .values()
-            .filter(|t| t.key.prefix == prefix)
-            .map(|t| t.key.number)
-            .max();
-        if let Some(max) = max_key {
-            self.index.bump_high_water(&self.project, max)?;
-        }
-
         let view = self.index.view(&self.project)?;
         let cached_by_uid: std::collections::BTreeMap<String, CachedTask> = self
             .index
@@ -564,6 +646,25 @@ impl App {
             .into_iter()
             .map(|entry| (entry.task.uid.as_str().to_string(), entry))
             .collect();
+        let max_key = parsed
+            .values()
+            .map(|t| &t.key)
+            .chain(snap.unreadable_keys.iter())
+            .filter(|k| k.prefix == prefix)
+            .map(|k| k.number)
+            .max();
+        if let Some(max) = max_key {
+            self.index.bump_high_water(&self.project, max)?;
+        }
+        if !snap.unreadable.is_empty() || !snap.unmaterialised.is_empty() {
+            self.scan_incomplete
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            *self
+                .last_incomplete_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                (snap.unreadable.clone(), snap.unmaterialised.clone());
+        }
         if snapshot_matches_index(&snap, &view)
             && view.pending.is_empty()
             && view.pending_deletions.is_empty()
@@ -628,6 +729,8 @@ impl App {
 
         let mut report = ReconcileReport {
             incomplete_scan: !snap.complete,
+            unreadable_paths: snap.unreadable.clone(),
+            unmaterialised_paths: snap.unmaterialised.clone(),
             ..Default::default()
         };
         let mut adoption_held = false;

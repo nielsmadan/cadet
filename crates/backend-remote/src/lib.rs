@@ -729,7 +729,11 @@ impl Backend for RemoteBackend {
                     task_map.insert(uid_str, task);
                 }
                 Ok(ChangeSet::Snapshot {
-                    snapshot: Snapshot { complete, observed },
+                    snapshot: Snapshot {
+                        complete,
+                        observed,
+                        ..Default::default()
+                    },
                     tasks: task_map,
                     cursor: Some(Cursor(cursor.into_bytes())),
                 })

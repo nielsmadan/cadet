@@ -932,21 +932,54 @@ fn an_unreadable_file_makes_only_its_project_unavailable() {
         };
         set_mode(&file, 0o000);
 
-        assert!(matches!(
-            f.remote().scan(None),
-            Err(BackendError::Unavailable(message)) if message.contains("could not be read")
-        ));
-        cadet(&f.mac())
-            .args(["ls"])
-            .assert()
-            .success()
-            .stdout(predicate::str::contains("readable").and(predicate::str::contains("locked")))
-            .stderr(predicate::str::contains("showing cached data"));
-        refused(&f.mac(), &["add", "blocked"], "could not be read");
+        let ChangeSet::Snapshot {
+            snapshot, tasks, ..
+        } = f.remote().scan(None).unwrap()
+        else {
+            panic!("expected snapshot");
+        };
+        assert!(!snapshot.complete);
+        assert!(tasks.values().any(|t| t.title == "readable"));
+        assert!(tasks.values().any(|t| t.title == "locked"));
+
+        let ls = cadet(&f.mac()).args(["ls"]).assert().success();
+        let stdout = String::from_utf8_lossy(&ls.get_output().stdout);
+        let stderr = String::from_utf8_lossy(&ls.get_output().stderr);
+        assert!(stdout.contains("readable") && stdout.contains("locked"));
+        assert!(
+            stderr.contains("the server could not read every task file"),
+            "expected server incomplete warning in stderr: {stderr}"
+        );
+
+        let uid1 = f.uid("WOR-1");
+        ok(
+            &f.mac(),
+            &[
+                "claim",
+                "--uid",
+                uid1.as_str(),
+                "--owner",
+                "alice",
+                "--from",
+                "todo",
+                "--to",
+                "doing",
+                "WOR-1",
+            ],
+        );
+        ok(&f.mac(), &["set", "WOR-1", "title=updated"]);
+        ok(&f.mac(), &["mv", "WOR-1", "done"]);
+        ok(&f.mac(), &["add", "added while unreadable"]);
+        let rm = cadet(&f.mac()).args(["rm", "WOR-1"]).assert().failure();
+        let rm_err = String::from_utf8_lossy(&rm.get_output().stderr);
+        assert!(
+            rm_err.contains("the server's log names the files"),
+            "rm error must point to the server log: {rm_err}"
+        );
         assert!(f.remote().load_project().is_ok());
 
         set_mode(&file, 0o644);
-        assert_eq!(listed(&f.remote()).len(), 2);
+        assert_eq!(listed(&f.remote()).len(), 3);
     }
 }
 

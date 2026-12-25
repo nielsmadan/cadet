@@ -3,10 +3,10 @@ use cadet_app::{App, AppError, ClientWrite};
 use cadet_core::{BackendError, ProjectConfig, Revision, Task, TaskUid};
 use cadet_registry::{BackendKind, MissingStore, Project, Registry};
 use cadet_remote_protocol::{TaskDto, validate_project_id};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const LOCAL_ONLY: &str = "this server serves projects configured on its own machine — create \
                           projects and change their configuration there";
@@ -18,6 +18,7 @@ const VERSION_MASK: u64 = (1 << 53) - 1;
 pub struct ConfiguredStorage {
     home: Arc<Path>,
     served: Arc<BTreeSet<String>>,
+    logged_incomplete: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
 }
 
 fn unservable_reason(project: &Project) -> Option<String> {
@@ -117,6 +118,7 @@ struct Served<'a> {
     registry: Registry,
     project: Project,
     lock: &'a File,
+    logged_incomplete: &'a Mutex<BTreeMap<String, Vec<String>>>,
 }
 
 impl Served<'_> {
@@ -155,24 +157,57 @@ impl Served<'_> {
             .reconcile_completely(now)
             .and_then(|()| action(&app))
             .map_err(|err| app_error(&self.project.id, uid, err));
+        let (unreadable, unmaterialised) = app.drain_incomplete_paths();
+        let mut incomplete_warnings = Vec::new();
+        for rel in unreadable {
+            let full = Path::new(&self.project.location())
+                .join(rel)
+                .display()
+                .to_string();
+            incomplete_warnings.push(format!("incomplete scan: could not read {full}"));
+        }
+        for rel in unmaterialised {
+            let full = Path::new(&self.project.location())
+                .join(rel)
+                .display()
+                .to_string();
+            incomplete_warnings.push(format!("incomplete scan: not downloaded yet: {full}"));
+        }
         for warning in app.drain_warnings() {
             tracing::warn!(project = %self.project.id, "{warning}");
+        }
+        incomplete_warnings.sort();
+        let mut logged = self
+            .logged_incomplete
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = logged.get(&self.project.id);
+        if prev != Some(&incomplete_warnings) {
+            for warning in &incomplete_warnings {
+                tracing::warn!(project = %self.project.id, "{warning}");
+            }
+            if incomplete_warnings.is_empty() {
+                logged.remove(&self.project.id);
+            } else {
+                logged.insert(self.project.id.clone(), incomplete_warnings);
+            }
         }
         result
     }
 
-    fn snapshot(&self, app: &App) -> Result<(Vec<Task>, String, i64), StorageError> {
+    fn snapshot(&self, app: &App) -> Result<(Vec<Task>, String, i64, bool), StorageError> {
         let failed = |err| app_error(&self.project.id, None, err);
         let tasks = app.reconciled_tasks().map_err(failed)?;
         let hash = snapshot_hash(&self.project.location(), &tasks)?;
         let seq = app.record_snapshot(&hash).map_err(failed)?;
-        Ok((tasks, format!("snapshot:{hash}"), seq))
+        let complete = !app.scan_incomplete();
+        Ok((tasks, format!("snapshot:{hash}"), seq, complete))
     }
 
     // The write has landed, so nothing after it may turn the answer into a failure.
     fn written(&self, app: &App) -> Written {
         let seq = match self.snapshot(app) {
-            Ok((_, _, seq)) => seq,
+            Ok((_, _, seq, _)) => seq,
             Err(err) => {
                 tracing::warn!(project = %self.project.id, error = %err, "change not recorded");
                 app.change_seq().unwrap_or_default()
@@ -205,6 +240,7 @@ impl ConfiguredStorage {
         Ok(Self {
             home: Arc::from(home),
             served: Arc::new(select_projects(&registry, allowed)?),
+            logged_incomplete: Arc::default(),
         })
     }
 
@@ -246,6 +282,7 @@ impl ConfiguredStorage {
             registry,
             project,
             lock: &lock,
+            logged_incomplete: &self.logged_incomplete,
         })
     }
 
@@ -404,9 +441,13 @@ impl Storage for ConfiguredStorage {
         _since: Option<&str>,
     ) -> BoxFuture<'_, Result<ScanResult, StorageError>> {
         self.on_project(project_id, |served| {
-            let (tasks, cursor, _) =
+            let (tasks, cursor, _, complete) =
                 served.with_reconciled(None, |app| Ok(served.snapshot(app)))??;
-            Ok(ScanResult::Snapshot { tasks, cursor })
+            Ok(ScanResult::Snapshot {
+                complete,
+                tasks,
+                cursor,
+            })
         })
     }
 
@@ -456,12 +497,14 @@ mod tests {
         }
 
         let lock = cadet_registry::lock_project(dir.path(), "work", |_| {}).unwrap();
+        let logged_incomplete = Mutex::default();
         let served = || {
             let registry = load();
             Served {
                 project: registry.find("work").unwrap().clone(),
                 registry,
                 lock: &lock,
+                logged_incomplete: &logged_incomplete,
             }
         };
         let request = served();
@@ -507,12 +550,14 @@ mod tests {
         let lock = registry.lock_tasks(project, |_| {}).unwrap();
         let app = registry.open_local_app(project, &lock, MissingStore::Create);
         let ours = app.unwrap().add("already here").unwrap();
+        let logged_incomplete = Mutex::default();
         let served = || {
             let registry = load();
             Served {
                 project: registry.find("work").unwrap().clone(),
                 registry,
                 lock: &lock,
+                logged_incomplete: &logged_incomplete,
             }
         };
         let swap = || {
@@ -593,12 +638,14 @@ mod tests {
                 _ => link(Path::new(target), "work.db"),
             }
         }
+        let logged_incomplete = Mutex::default();
         let request = |project: Option<cadet_registry::Project>| {
             let registry = load();
             Served {
                 project: project.unwrap_or_else(|| registry.find("work").unwrap().clone()),
                 registry,
                 lock: &lock,
+                logged_incomplete: &logged_incomplete,
             }
         };
         let add = |title: &'static str| {
@@ -657,5 +704,98 @@ mod tests {
         assert_eq!(stored(), [theirs]);
         restore();
         assert_eq!(stored(), [ours]);
+    }
+
+    #[tokio::test]
+    async fn scan_keeps_unreadable_known_task_and_tracks_completeness_and_log_dedup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("proj");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            folder.join("project.toml"),
+            "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+             [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!(
+                "[projects.p]\nbackend = \"markdown\"\npath = '{}'\n",
+                folder.display()
+            ),
+        )
+        .unwrap();
+        let registry = Registry::load_existing(dir.path().to_path_buf()).unwrap();
+        let project = registry.find("p").unwrap();
+        let lock = registry.lock_tasks(project, |_| {}).unwrap();
+        let app = registry
+            .open_local_app(project, &lock, MissingStore::Create)
+            .unwrap();
+        let t1 = app.add("first").unwrap();
+        let t2 = app.add("second").unwrap();
+        app.reconcile(1_000).unwrap();
+        drop(lock);
+        drop(app);
+
+        let storage = ConfiguredStorage::open(dir.path().to_path_buf(), None).unwrap();
+
+        let t2_path = folder.join("second.md");
+        std::fs::set_permissions(&t2_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let ScanResult::Snapshot {
+            complete, tasks, ..
+        } = storage.scan("p", None).await.unwrap()
+        else {
+            panic!("expected snapshot");
+        };
+        assert!(!complete);
+        assert!(tasks.iter().any(|t| t.uid == t2.uid));
+        let logged_first = storage
+            .logged_incomplete
+            .lock()
+            .unwrap()
+            .get("p")
+            .cloned()
+            .unwrap();
+        assert_eq!(logged_first.len(), 1);
+        assert!(logged_first[0].contains(&t2_path.display().to_string()));
+
+        let _ = storage.scan("p", None).await.unwrap();
+        assert_eq!(
+            storage.logged_incomplete.lock().unwrap().get("p").unwrap(),
+            &logged_first
+        );
+
+        let unknown = folder.join("unknown.md");
+        std::fs::write(&unknown, b"---\nstate: todo\ntitle: bad\xe9\n---\n").unwrap();
+        let ScanResult::Snapshot { complete, .. } = storage.scan("p", None).await.unwrap() else {
+            panic!("expected snapshot");
+        };
+        assert!(!complete);
+        let next_num = storage.allocate_key_number("p", "P").await.unwrap();
+        assert_eq!(next_num, 3);
+        let mut t1_edit = t1.clone();
+        t1_edit.title = "updated".into();
+        storage
+            .put_task(
+                "p",
+                t1_edit,
+                Some(cadet_core::revision(&t1)),
+                WriteIntent {
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        std::fs::set_permissions(&t2_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_file(&unknown).unwrap();
+        let ScanResult::Snapshot { complete, .. } = storage.scan("p", None).await.unwrap() else {
+            panic!("expected snapshot");
+        };
+        assert!(complete);
+        assert!(storage.logged_incomplete.lock().unwrap().get("p").is_none());
     }
 }

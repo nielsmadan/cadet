@@ -334,8 +334,12 @@ async fn scan(
     let since = query.since.as_deref().filter(|s| !s.is_empty());
     let res = state.storage.scan(&project_id, since).await?;
     let body = match res {
-        ScanResult::Snapshot { tasks, cursor } => ScanResponse::Snapshot {
-            complete: true,
+        ScanResult::Snapshot {
+            complete,
+            tasks,
+            cursor,
+        } => ScanResponse::Snapshot {
+            complete,
             tasks: tasks.iter().map(TaskDto::from).collect(),
             cursor,
         },

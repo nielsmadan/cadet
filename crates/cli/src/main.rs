@@ -484,18 +484,8 @@ fn warn_offline(project: &Project, app: &App, all_projects: bool, err: &str) {
 }
 
 fn report_reconcile(report: &cadet_app::ReconcileReport) {
-    match &report.scan_rejected {
-        Some(RejectReason::SuspectedIncompleteScan) => {
-            eprintln!("⚠ scan rejected: an unexpectedly large number of tasks disappeared.");
-            eprintln!("  Nothing was deleted. Check that your sync tool has finished.");
-        }
-        Some(RejectReason::Incomplete) => {
-            eprintln!("⚠ scan rejected: some files could not be read.");
-            eprintln!(
-                "  Nothing was deleted. Check file permissions, or wait for a cloud-synced folder to finish downloading."
-            );
-        }
-        None => {}
+    for line in cadet_app::format_incomplete_warnings(report) {
+        eprintln!("⚠ {}", terminal_safe(&line));
     }
     if report.pending_adoption > 0 {
         eprintln!(
@@ -687,7 +677,11 @@ fn filtered_tasks(
 }
 
 fn require_complete_ownership_scan(report: &ReconcileReport) -> Result<(), &'static str> {
-    if report.scan_rejected.is_some() || report.held_from_list > 0 {
+    if matches!(
+        report.scan_rejected,
+        Some(RejectReason::SuspectedIncompleteScan)
+    ) || report.held_from_list > 0
+    {
         return Err("cannot check ownership while reconciliation is incomplete");
     }
     Ok(())
@@ -1677,10 +1671,18 @@ fn run_in_project(
             Prepared::Other(Cmd::Depends { .. } | Cmd::Rm { .. })
         ) && report.scan_rejected.is_some())
     {
-        return Err(
-            "cannot safely resolve task keys or references while reconciliation is incomplete"
-                .into(),
-        );
+        let mut paths = report.unreadable_paths.clone();
+        paths.extend(report.unmaterialised_paths.iter().cloned());
+        let detail = if paths.is_empty() {
+            String::new()
+        } else {
+            let safe: Vec<String> = paths.iter().map(|p| terminal_safe(p)).collect();
+            format!(" ({})", cadet_app::format_path_list(&safe))
+        };
+        return Err(format!(
+            "cannot safely resolve task keys or references while reconciliation is incomplete{detail}"
+        )
+        .into());
     }
     // Reconcile runs ahead of every command, reads included, and it is where
     // a duplicate the resolver could not settle gets held back out of the
@@ -1969,8 +1971,26 @@ fn run_in_project(
                      `cadet doctor repair-state <from> <to>`"
                 );
             }
+            if !report.unreadable_paths.is_empty() {
+                let safe: Vec<String> = report
+                    .unreadable_paths
+                    .iter()
+                    .map(|p| terminal_safe(p))
+                    .collect();
+                println!("unreadable files: {}", cadet_app::format_path_list(&safe));
+            }
+            if !report.unmaterialised_paths.is_empty() {
+                let safe: Vec<String> = report
+                    .unmaterialised_paths
+                    .iter()
+                    .map(|p| terminal_safe(p))
+                    .collect();
+                println!("not downloaded yet: {}", cadet_app::format_path_list(&safe));
+            }
             if report.scan_rejected.is_some() {
                 println!("scan rejected — see the warning above");
+            } else if report.incomplete_scan {
+                println!("scan incomplete — see the warning above");
             }
         }
         Cmd::Undo { op, force } => {

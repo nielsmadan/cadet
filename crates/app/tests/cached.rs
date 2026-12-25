@@ -94,6 +94,7 @@ impl Backend for Rounds {
             snapshot: Snapshot {
                 observed,
                 complete: true,
+                ..Default::default()
             },
             tasks,
             cursor: Some(Cursor(b"1".to_vec())),

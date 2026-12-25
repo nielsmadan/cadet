@@ -73,10 +73,15 @@ a transient directory failure from becoming mass deletion.
 
 1. **Deletion needs a complete snapshot.** If any known `uid` is absent and the snapshot is
    incomplete, the whole scan is rejected. The Markdown backend marks a snapshot incomplete
-   when a file cannot be probed or read, or when a file is a cloud placeholder (macOS only:
-   the `SF_DATALESS` flag or a `.<name>.icloud` sidecar, `crates/backend-markdown/src/probe.rs`).
-   A file whose `uid` is missing or invalid does not make the snapshot incomplete: it is an
-   adoption candidate, so the uid it used to carry counts as absent.
+   when a file cannot be probed or read (`unreadable`), or when a file is a cloud placeholder
+   (macOS only: the `SF_DATALESS` flag or a `.<name>.icloud` sidecar,
+   `crates/backend-markdown/src/probe.rs`, `unmaterialised`), and records those relative paths
+   on `Snapshot`. For a non-UTF-8 file that can still be read as bytes, it also extracts any
+   frontmatter `key:` into `unreadable_keys` so `add` counts above it. The scan is also rejected
+   as incomplete when the indexed path of a known task is unreadable or a cloud placeholder, even
+   if the same `uid` appears in another file (such as a copy). A file whose `uid` is missing or
+   invalid does not make the snapshot incomplete: it is an adoption candidate, so the uid it used
+   to carry counts as absent.
 2. **A large drop is not evidence.** If more than 5 known uids **and** more than 10 % of them
    are missing, the whole scan is rejected (`DROP_ABSOLUTE`, `DROP_FRACTION` in
    `identity.rs`).

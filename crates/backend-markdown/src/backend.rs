@@ -256,8 +256,20 @@ impl MarkdownBackend {
         }
     }
 
+    fn extract_key_from_bytes(path: &Path) -> Option<TaskKey> {
+        let bytes = std::fs::read(path).ok()?;
+        let lossy = String::from_utf8_lossy(&bytes);
+        parse_frontmatter(&lossy)?
+            .get("key")
+            .and_then(TaskKey::parse)
+    }
+
     fn io<E: std::fmt::Display>(e: E) -> BackendError {
         BackendError::Io(e.to_string())
+    }
+
+    fn io_path(path: &Path, e: impl std::fmt::Display) -> BackendError {
+        BackendError::Io(format!("`{}` could not be read: {e}", path.display()))
     }
 
     /// Cached project config: parsed from `project.toml` at most once per
@@ -289,10 +301,10 @@ impl MarkdownBackend {
     }
 
     fn read_task_with_status(&self, path: &Path) -> Result<Option<(Task, bool)>, BackendError> {
-        if probe(path).map_err(Self::io)? != Probe::Task {
+        if probe(path).map_err(|e| Self::io_path(path, e))? != Probe::Task {
             return Ok(None);
         }
-        let raw = std::fs::read_to_string(path).map_err(Self::io)?;
+        let raw = std::fs::read_to_string(path).map_err(|e| Self::io_path(path, e))?;
         self.parse_task(path, &raw)
     }
 
@@ -433,21 +445,27 @@ impl Backend for MarkdownBackend {
     fn unowned_task_uids(&self) -> Result<Vec<TaskUid>, BackendError> {
         let mut candidates = std::collections::BTreeMap::new();
         for path in self.markdown_files()? {
-            if probe(&path).map_err(Self::io)? == Probe::NotMaterialised {
-                return Err(BackendError::UnsafeOwnership(
-                    "a Markdown file is not materialised".into(),
-                ));
+            match probe(&path) {
+                Ok(Probe::NotMaterialised) => {
+                    return Err(BackendError::UnsafeOwnership(format!(
+                        "`{}` is not materialised",
+                        self.relative(&path)
+                    )));
+                }
+                Ok(_) => {}
+                Err(_) => continue,
             }
             match self.read_task(&path) {
                 Ok(Some(task)) => {
-                    let raw = std::fs::read_to_string(&path).map_err(Self::io)?;
+                    let raw =
+                        std::fs::read_to_string(&path).map_err(|e| Self::io_path(&path, e))?;
                     let unowned = matches!(Self::ownership_present(&raw), Ok(false));
                     candidates
                         .entry(task.uid)
                         .and_modify(|eligible| *eligible = false)
                         .or_insert(unowned);
                 }
-                Ok(None) | Err(BackendError::Malformed { .. }) => {}
+                Ok(None) | Err(BackendError::Malformed { .. } | BackendError::Io(_)) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -458,24 +476,42 @@ impl Backend for MarkdownBackend {
     }
     fn check_ownership(&self, uid: TaskUid) -> Result<(), BackendError> {
         let mut matches = Vec::new();
+        let mut unreadable = None;
         for path in self.markdown_files()? {
-            if probe(&path).map_err(Self::io)? == Probe::NotMaterialised {
-                return Err(BackendError::UnsafeOwnership(
-                    "a Markdown file is not materialised".into(),
-                ));
+            match probe(&path) {
+                Ok(Probe::NotMaterialised) => {
+                    return Err(BackendError::UnsafeOwnership(format!(
+                        "`{}` is not materialised",
+                        self.relative(&path)
+                    )));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    unreadable.get_or_insert(path);
+                    continue;
+                }
             }
             match self.read_task(&path) {
                 Ok(Some(task)) if task.uid == uid => matches.push(path),
                 Ok(_) | Err(BackendError::Malformed { .. }) => {}
+                Err(BackendError::Io(_)) => {
+                    unreadable.get_or_insert(path);
+                }
                 Err(error) => return Err(error),
             }
         }
         if matches.len() != 1 {
-            return Err(BackendError::UnsafeOwnership(
-                "task UID is missing or appears in multiple files".into(),
-            ));
+            let reason = match (matches.is_empty(), unreadable) {
+                (true, Some(path)) => format!(
+                    "task UID is missing or appears in multiple files (`{}` could not be read)",
+                    self.relative(&path)
+                ),
+                _ => "task UID is missing or appears in multiple files".into(),
+            };
+            return Err(BackendError::UnsafeOwnership(reason));
         }
-        let raw = std::fs::read_to_string(&matches[0]).map_err(Self::io)?;
+        let raw =
+            std::fs::read_to_string(&matches[0]).map_err(|e| Self::io_path(&matches[0], e))?;
         Self::ownership_present(&raw).map(|_| ())
     }
     fn load_project(&self) -> Result<ProjectConfig, BackendError> {
@@ -642,11 +678,31 @@ impl Backend for MarkdownBackend {
         let TaskText { uid, path, text } = original;
         // A copy can share the uid, so the file that was opened comes first.
         let opened = PathBuf::from(path);
-        let path = match self.read_task(&opened) {
-            Ok(Some(task)) if task.uid == uid => opened,
-            _ => self.path_for(&uid)?.ok_or(BackendError::NotFound)?,
+        let path = match probe(&opened) {
+            Ok(Probe::NotMaterialised) => {
+                return Err(BackendError::Refused(format!(
+                    "`{}` is not downloaded yet",
+                    self.relative(&opened)
+                )));
+            }
+            Ok(Probe::NotATask) => self.path_for(&uid)?.ok_or(BackendError::NotFound)?,
+            Ok(Probe::Task) => match self.read_task(&opened) {
+                Ok(Some(task)) if task.uid == uid => opened,
+                Ok(Some(_)) | Ok(None) => self.path_for(&uid)?.ok_or(BackendError::NotFound)?,
+                Err(err) => return Err(err),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(&opened) {
+                    Ok(_) => return Err(Self::io_path(&opened, e)),
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                        self.path_for(&uid)?.ok_or(BackendError::NotFound)?
+                    }
+                    Err(meta_err) => return Err(Self::io_path(&opened, meta_err)),
+                }
+            }
+            Err(e) => return Err(Self::io_path(&opened, e)),
         };
-        let current = std::fs::read_to_string(&path).map_err(Self::io)?;
+        let current = std::fs::read_to_string(&path).map_err(|e| Self::io_path(&path, e))?;
         let identity = |raw: &str| {
             let task = self.parse_task(&path, raw).ok().flatten();
             task.map(|(task, _)| (task.uid, task.key))
@@ -678,6 +734,9 @@ impl Backend for MarkdownBackend {
         self.config()?;
         let mut observed = Vec::new();
         let mut tasks = BTreeMap::new();
+        let mut unreadable = Vec::new();
+        let mut unmaterialised = Vec::new();
+        let mut unreadable_keys = Vec::new();
         let mut complete = true;
         for p in self.markdown_files()? {
             let rel = self.relative(&p);
@@ -688,6 +747,7 @@ impl Backend for MarkdownBackend {
             let probed = match probe(&p) {
                 Ok(v) => v,
                 Err(_) => {
+                    unreadable.push(rel);
                     complete = false;
                     continue;
                 }
@@ -697,6 +757,7 @@ impl Backend for MarkdownBackend {
                 // A placeholder means the tree is not fully materialised: the
                 // snapshot must not be used to infer deletion (§5 guard 1).
                 Probe::NotMaterialised => {
+                    unmaterialised.push(rel);
                     complete = false;
                     continue;
                 }
@@ -731,17 +792,31 @@ impl Backend for MarkdownBackend {
                         });
                     }
                     Err(_) => {
+                        if let Some(key) = Self::extract_key_from_bytes(&p) {
+                            unreadable_keys.push(key);
+                        }
+                        unreadable.push(rel);
                         complete = false;
                     }
                 },
                 Err(BackendError::Io(_)) => {
+                    if let Some(key) = Self::extract_key_from_bytes(&p) {
+                        unreadable_keys.push(key);
+                    }
+                    unreadable.push(rel);
                     complete = false;
                 }
                 Err(e) => return Err(e),
             }
         }
         Ok(ChangeSet::Snapshot {
-            snapshot: Snapshot { complete, observed },
+            snapshot: Snapshot {
+                complete,
+                observed,
+                unreadable,
+                unmaterialised,
+                unreadable_keys,
+            },
             tasks,
             // A filesystem has no cursor to resume from — every scan is a
             // full scan.

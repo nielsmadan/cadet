@@ -19,9 +19,17 @@ pub(crate) struct DependencySnapshot {
     pub cached: Vec<TaskSummary>,
     pub unsafe_uids: BTreeSet<String>,
     pub unidentified: Vec<(String, Vec<String>)>,
+    pub incomplete_paths: Vec<String>,
 }
 
 impl DependencySnapshot {
+    pub fn incomplete_suffix(&self) -> String {
+        if self.incomplete_paths.is_empty() {
+            " (the server's log names the files)".to_string()
+        } else {
+            format!(" ({})", crate::format_path_list(&self.incomplete_paths))
+        }
+    }
     pub fn graph<'a>(&'a self, terminal: &'a [String]) -> DependencyGraph<'a> {
         DependencyGraph::new(self.tasks.iter(), terminal, &self.unsafe_uids)
     }
@@ -91,6 +99,7 @@ impl App {
             cached,
             unsafe_uids: BTreeSet::new(),
             unidentified: Vec::new(),
+            incomplete_paths: Vec::new(),
         })
     }
 
@@ -136,6 +145,11 @@ impl App {
             .filter(|o| o.unsafe_dependency_target)
             .filter_map(|o| o.uid.as_ref().map(|uid| uid.as_str().to_string()))
             .collect();
+        let incomplete_paths: Vec<String> = snapshot
+            .unreadable
+            .into_iter()
+            .chain(snapshot.unmaterialised)
+            .collect();
         let unidentified = snapshot
             .observed
             .into_iter()
@@ -148,6 +162,7 @@ impl App {
             cached,
             unsafe_uids,
             unidentified,
+            incomplete_paths,
         })
     }
 
@@ -331,9 +346,10 @@ impl App {
         }
         let snapshot = self.dependency_snapshot()?;
         if eligible && !snapshot.complete {
-            return Err(AppError::Dependency(
-                "cannot check prerequisites from an incomplete project snapshot".into(),
-            ));
+            return Err(AppError::Dependency(format!(
+                "cannot check prerequisites from an incomplete project snapshot{}",
+                snapshot.incomplete_suffix()
+            )));
         }
         let cfg = self.backend.load_project()?;
         Ok(Self::list_dependencies_with(
@@ -503,9 +519,10 @@ impl App {
     pub(crate) fn check_deletion_dependencies(&self, tasks: &[Task]) -> Result<(), AppError> {
         let snapshot = self.dependency_snapshot()?;
         if !snapshot.complete {
-            return Err(AppError::Dependency(
-                "cannot check references from an incomplete project snapshot".into(),
-            ));
+            return Err(AppError::Dependency(format!(
+                "cannot check references from an incomplete project snapshot{}",
+                snapshot.incomplete_suffix()
+            )));
         }
         let keys = self.listed_keys(tasks)?;
         let deleting: BTreeMap<_, _> = tasks.iter().map(|task| &task.uid).zip(&keys).collect();

@@ -3,8 +3,8 @@ use cadet_app::{
     TaskEligibility, UndoneChange, check_title, parse_message, resolve_default_terminal_state,
 };
 use cadet_core::{
-    BackendError, Dependency, FieldValue, Priority, ProjectConfig, RejectReason, Revision, Task,
-    TaskKey, TaskUid, canonical_due_date, resolve_due, resolve_due_for_new_task, revision,
+    BackendError, Dependency, FieldValue, Priority, ProjectConfig, Revision, Task, TaskKey,
+    TaskUid, canonical_due_date, resolve_due, resolve_due_for_new_task, revision,
 };
 use cadet_registry::{
     BackendKind, CadetSource, MissingStore, Project, Registry, load_project_config,
@@ -1627,17 +1627,7 @@ fn build_task_row(
 }
 
 fn reconcile_warnings(report: &ReconcileReport) -> Vec<String> {
-    let mut warnings = Vec::new();
-    match &report.scan_rejected {
-        Some(RejectReason::SuspectedIncompleteScan) => warnings.push(
-            "scan rejected: an unexpectedly large number of tasks disappeared; nothing was deleted"
-                .into(),
-        ),
-        Some(RejectReason::Incomplete) => {
-            warnings.push("scan rejected: some files could not be read; nothing was deleted".into())
-        }
-        None => {}
-    }
+    let mut warnings = cadet_app::format_incomplete_warnings(report);
     if report.pending_adoption > 0 {
         warnings.push(format!(
             "{} note(s) ready to adopt",
