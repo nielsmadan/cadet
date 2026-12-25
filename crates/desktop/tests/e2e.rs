@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cadet_core::TaskKey;
+use cadet_core::{Task, TaskKey};
 use cadet_desktop::DesktopConfig;
 use cadet_desktop::prefs::{DesktopPrefs, ThemeMode};
 use cadet_desktop::service::{CadetService, CreateDraft};
@@ -732,20 +733,50 @@ impl ListDesk {
 
     // As another program would, with the app told by a refresh.
     fn finish_elsewhere(&mut self, title: &str) {
-        let project = self
+        self.move_elsewhere(title, "done");
+    }
+
+    fn move_elsewhere(&mut self, title: &str, state: &str) {
+        let uid = self.tasks()[title].uid.as_str().to_string();
+        self.service
+            .move_task(self.project, &uid, state, test_today())
+            .unwrap();
+        self.refresh();
+    }
+
+    fn create_elsewhere(&self, title: &str) {
+        let draft = CreateDraft {
+            title: title.into(),
+            ..Default::default()
+        };
+        self.service
+            .create_task(self.project, draft, test_today())
+            .unwrap();
+    }
+
+    fn refresh(&mut self) {
+        self.act(|w, _, cx| w.request_refresh_workspace(cx));
+        self.settle();
+    }
+
+    // By title, as the files or the database have them.
+    fn tasks(&self) -> BTreeMap<String, Task> {
+        let snapshot = self
             .service
             .load_project(self.project, test_today())
             .unwrap();
-        let row = project
+        let load = |uid: &str| self.service.load_task_detail(self.project, uid).unwrap();
+        snapshot
             .tasks
             .iter()
-            .find(|row| row.summary.title == title)
-            .unwrap();
-        self.service
-            .complete_task(self.project, &row.summary.uid, test_today())
-            .unwrap();
-        self.act(|w, _, cx| w.request_refresh_workspace(cx));
-        self.settle();
+            .map(|row| load(&row.summary.uid).task)
+            .map(|task| (task.title.clone(), task))
+            .collect()
+    }
+
+    fn asks(&mut self) -> bool {
+        self.vcx
+            .update(gpui_component::WindowExt::has_active_dialog)
     }
 }
 
@@ -818,6 +849,71 @@ fn a_task_finished_elsewhere_while_another_page_was_open_does_not_pass_its_key_o
 
     desk.press("x");
     assert_eq!(desk.done(), ["task 2"]);
+}
+
+#[gpui::test]
+fn a_task_that_appears_after_the_only_one_left_waits_to_be_chosen(cx: &mut TestAppContext) {
+    let mut at_once = ListDesk::open("db", 1, cx);
+    at_once.create_elsewhere("task 2");
+    at_once.finish_elsewhere("task 1");
+    assert_eq!(at_once.selected(), "task 2");
+    at_once.press("x");
+    assert_eq!(
+        at_once.toast(),
+        "DB-1 is no longer in this list. Select a task first."
+    );
+    assert_eq!(at_once.done(), ["task 1"]);
+
+    let mut later = ListDesk::open("db", 1, cx);
+    later.finish_elsewhere("task 1");
+    assert_eq!(later.selected(), "");
+    later.create_elsewhere("task 2");
+    later.refresh();
+    later.press("x");
+    assert_eq!(later.done(), ["task 1"]);
+
+    later.press("j x");
+    assert_eq!(later.done(), ["task 1", "task 2"]);
+}
+
+#[gpui::test]
+fn a_task_that_comes_back_is_selected_again(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    desk.select("task 2");
+    desk.finish_elsewhere("task 2");
+    desk.move_elsewhere("task 2", "todo");
+    assert_eq!(desk.selected(), "task 2");
+
+    desk.press("x");
+    assert_eq!(desk.done(), ["task 2"]);
+}
+
+#[gpui::test]
+fn a_question_about_a_task_that_left_the_list_is_still_about_that_task(cx: &mut TestAppContext) {
+    let questions = [
+        ("s", "down enter"),
+        ("p", "k enter"),
+        ("d", "down enter"),
+        ("t", "n e w enter cmd-enter"),
+        ("shift-cmd-backspace", "enter"),
+    ];
+    for (key, answer) in questions {
+        let mut desk = ListDesk::open("db", 4, cx);
+        desk.select("task 2");
+        desk.press(key);
+        assert!(desk.asks(), "{key}");
+        desk.finish_elsewhere("task 2");
+        assert_eq!(desk.selected(), "task 3");
+        let before = desk.tasks();
+
+        desk.press(answer);
+
+        let after = desk.tasks();
+        assert_ne!(after.get("task 2"), before.get("task 2"), "{key}");
+        for other in ["task 1", "task 3", "task 4"] {
+            assert_eq!(after[other], before[other], "{key}");
+        }
+    }
 }
 
 #[gpui::test]

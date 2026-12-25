@@ -170,7 +170,8 @@ pub struct AppModel {
     pub selected_task: Option<TaskRef>,
     pub saved_list_selection: Option<TaskRef>,
     shown_rows: Vec<TaskRow>,
-    replaced: Option<(TaskKey, TaskRef)>,
+    // Left the list without the user's doing. Kept until they choose a task or another list.
+    lost_choice: Option<TaskRef>,
     // Changes from this window that are not answered yet, by project and task.
     own_changes: Vec<(String, String)>,
     pub active_detail: Option<TaskDetailData>,
@@ -182,10 +183,6 @@ pub struct AppModel {
     pub workspace_gen: u64,
     pub project_gens: HashMap<String, u64>,
     pub detail_gen: u64,
-}
-
-fn is_same_task(a: &TaskRef, b: &TaskRef) -> bool {
-    a.project_id == b.project_id && a.uid == b.uid
 }
 
 fn find_row<'a>(rows: &'a [TaskRow], task: &TaskRef) -> Option<&'a TaskRow> {
@@ -222,7 +219,7 @@ impl AppModel {
             selected_task: None,
             saved_list_selection: None,
             shown_rows: Vec::new(),
-            replaced: None,
+            lost_choice: None,
             own_changes: Vec::new(),
             active_detail: None,
             last_mutated_project: None,
@@ -718,7 +715,7 @@ impl AppModel {
 
     // For a task the user chose.
     pub fn select(&mut self, task: TaskRef) {
-        self.replaced = None;
+        self.accept_selection();
         self.selected_task = Some(task);
     }
 
@@ -738,29 +735,41 @@ impl AppModel {
                 .map(Self::task_ref)
         };
         let selected = self.selected_task.take();
-        let next = selected.as_ref().and_then(place);
-        self.note_replaced(selected.as_ref(), next.as_ref(), &shown);
-        self.selected_task = next.or_else(|| rows.first().map(Self::task_ref));
         // Selected again when the page that is open now closes.
-        if let Some(saved) = self.saved_list_selection.take() {
-            let next = place(&saved).unwrap_or_else(|| self.renumbered(&saved));
-            self.note_replaced(Some(&saved), Some(&next), &shown);
-            self.saved_list_selection = Some(next);
+        let saved = self.saved_list_selection.take();
+
+        let chosen = saved.as_ref().or(selected.as_ref());
+        let lost = chosen.filter(|task| {
+            find_row(&shown, task).is_some()
+                && find_row(&rows, task).is_none()
+                && !self.is_own_change(task)
+        });
+        self.lost_choice = self.lost_choice.take().or_else(|| lost.cloned());
+        let back = self
+            .lost_choice
+            .as_ref()
+            .and_then(|task| find_row(&rows, task));
+        let back = back.map(Self::task_ref);
+        if back.is_some() {
+            self.lost_choice = None;
         }
+
+        let on_page = saved.is_some();
+        self.saved_list_selection = saved.map(|saved| {
+            let place = back.clone().or_else(|| place(&saved));
+            place.unwrap_or_else(|| self.renumbered(&saved))
+        });
+        self.selected_task = back
+            .filter(|_| !on_page)
+            .or_else(|| selected.as_ref().and_then(place))
+            .or_else(|| rows.first().map(Self::task_ref));
         self.shown_rows = rows;
     }
 
-    fn note_replaced(&mut self, old: Option<&TaskRef>, new: Option<&TaskRef>, shown: &[TaskRow]) {
-        if let (Some(old), Some(new)) = (old, new)
-            && !is_same_task(old, new)
-            && find_row(shown, old).is_some()
-        {
-            let is_own = self
-                .own_changes
-                .iter()
-                .any(|(project_id, uid)| *project_id == old.project_id && *uid == old.uid);
-            self.replaced = (!is_own).then(|| (old.key.clone(), new.clone()));
-        }
+    fn is_own_change(&self, task: &TaskRef) -> bool {
+        self.own_changes
+            .iter()
+            .any(|(project_id, uid)| *project_id == task.project_id && *uid == task.uid)
     }
 
     fn renumbered(&self, task: &TaskRef) -> TaskRef {
@@ -769,14 +778,14 @@ impl AppModel {
             .map_or_else(|| task.clone(), Self::task_ref)
     }
 
-    // The task whose place the selected one took when somebody else changed it, until the user
-    // chooses one.
-    pub fn replaced_task(&self) -> Option<&TaskKey> {
-        let (gone, now) = self.replaced.as_ref()?;
-        self.selected_task
-            .as_ref()
-            .is_some_and(|selected| is_same_task(selected, now))
-            .then_some(gone)
+    // The task the user had selected, if another one is selected now without their doing.
+    pub fn lost_choice(&self) -> Option<&TaskKey> {
+        let lost = self.lost_choice.as_ref()?;
+        self.selected_task.is_some().then_some(&lost.key)
+    }
+
+    pub fn accept_selection(&mut self) {
+        self.lost_choice = None;
     }
 
     pub fn begin_own_change(&mut self, project_id: String, uid: String) {
@@ -795,7 +804,7 @@ impl AppModel {
 
     pub fn push_detail(&mut self, task_ref: TaskRef) {
         if self.route == Route::List {
-            self.replaced = None;
+            self.accept_selection();
             self.saved_list_selection = self
                 .selected_task
                 .clone()

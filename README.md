@@ -67,7 +67,7 @@ cannot be reached, its tasks stay readable and editing them is off. See
 | `c` | Quick create task (supports `[tag] title \| body` shorthand) |
 | `/` | Filter tasks |
 | `j` / `k`, `Enter` / `o`, `Esc` | Navigate list, open detail, return to list |
-| `s` / `p` / `d` / `t` / `x` | Set state, priority, due date, tags, or mark done. If someone else's change took the selected task off the list, select a task first |
+| `s` / `p` / `d` / `t` / `x` | Set state, priority, due date, tags, or mark done. If the selected task left the list without your doing, select one first |
 | `e`, `Cmd+Shift+E` | Toggle Markdown body editor, open task file in external editor |
 | `Cmd+Z` | Undo last Markdown project change, one for each press |
 | `Cmd+Shift+L` | Cycle theme (`System` / `Dark` / `Light`) |

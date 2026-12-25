@@ -784,6 +784,7 @@ impl CadetWindow {
         if self.model.route != Route::List {
             self.pop_detail_internal(window, cx);
         }
+        self.model.accept_selection();
         self.model.reconcile_selection();
         self.scroll_selection_into_view();
         self.prefs.last_nav = Some(format_nav_target(&nav));
@@ -2693,7 +2694,7 @@ impl CadetWindow {
     }
 
     // The selected task left the list without the user's doing, and the selection moved on.
-    fn stops_at_replaced_task(&mut self, action: ListAction, cx: &mut Context<Self>) -> bool {
+    fn stops_at_lost_choice(&mut self, action: ListAction, cx: &mut Context<Self>) -> bool {
         let changes_task = match action {
             ListAction::NextTask | ListAction::PrevTask | ListAction::OpenDetail => false,
             ListAction::SetState
@@ -2706,7 +2707,7 @@ impl CadetWindow {
         if !changes_task {
             return false;
         }
-        let Some(gone) = self.model.replaced_task() else {
+        let Some(gone) = self.model.lost_choice() else {
             return false;
         };
         let message = format!("{gone} is no longer in this list. Select a task first.");
@@ -2720,7 +2721,7 @@ impl CadetWindow {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.stops_at_replaced_task(action, cx) {
+        if self.stops_at_lost_choice(action, cx) {
             return;
         }
         match action {
