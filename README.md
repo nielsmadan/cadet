@@ -29,14 +29,14 @@ cadet --version
 ```bash
 cadet project add demo --path ~/notes/demo/tasks
 cadet add "[bug] Fix the login redirect | Users land on a blank page" --due tomorrow --priority high
-cadet add "Write the release notes"
+printf 'First line\nSecond line\n' | cadet add "Write the release notes" --body-file -
 cadet ls
 cadet mv DEMO-1 doing
 cadet done DEMO-2
 cadet undo        # shows the last change and asks before taking it back
 ```
 
-`[bug]` in a title becomes a tag when preceded by the start of the title, whitespace, or another tag and followed by the end of the title, whitespace, or another tag (so `[bug][frontend] text` makes two tags, while `Fix arr[i] overflow` keeps its brackets). The text after ` | ` becomes the task body; scripts passing untrusted titles can pass `--literal` to disable shorthand. Tasks get keys
+`[bug]` in a title becomes a tag when preceded by the start of the title, whitespace, or another tag and followed by the end of the title, whitespace, or another tag (so `[bug][frontend] text` makes two tags, while `Fix arr[i] overflow` keeps its brackets). The text after ` | ` becomes the task body; scripts passing untrusted titles can pass `--literal` to disable shorthand. For multi-line descriptions without an editor, pass `--body-file <path>` (or `-` for standard input, up to 1 MiB) to `cadet add` or `cadet edit`: the text is taken as it is, without shorthand, and works on local, remote, and source projects (`cadet edit --body-file` replaces the entire description without changing fields; `cadet show --json` includes the leading line break, and writing that `body` back via `--body-file` is a no-op). Tasks get keys
 such as `DEMO-1`; a command also accepts the bare number and, except for `rm`, the start of a
 title (see [Naming a task](docs/configuration.md#naming-a-task)). The first project added becomes
 the default; `cadet project use <id>` changes it, `--project <id>` picks one for a single

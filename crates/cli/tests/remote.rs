@@ -756,7 +756,7 @@ fn offline_reads_fall_back_and_writes_fail_fast() {
 
     for (cmd_args, msg) in [
         (vec!["--project", "remote", "adopt"], "adopt"),
-        (vec!["--project", "remote", "edit", "REM-1"], "edit"),
+        (vec!["--project", "remote", "edit", "REM-1"], "--body-file"),
         (vec!["--project", "remote", "undo"], "undo"),
     ] {
         cadet(home.path())
@@ -2203,4 +2203,190 @@ fn claim_with_lost_answer_is_not_confirmed_when_another_caller_holds_it() {
         .assert()
         .success()
         .stdout(predicate::str::contains("owner: bob"));
+}
+
+#[test]
+fn remote_add_and_edit_body_file_round_trip_and_size_limits() {
+    use std::io::Write;
+    use std::process::{Command as StdCommand, Stdio};
+
+    let server = LiveServer::start();
+    let admin = tempfile::tempdir().unwrap();
+    cadet(admin.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    let scratch = tempfile::tempdir().unwrap();
+    let rich = "---\r\ntitle: fake\r\n---\r\nLine 1 [not-tag] | kept café 🚀\r\n";
+    let rich_path = scratch.path().join("rich.md");
+    std::fs::write(&rich_path, rich).unwrap();
+
+    let add_out = cadet(admin.path())
+        .args([
+            "add",
+            "[real] Remote task",
+            "--body-file",
+            rich_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let add_stdout = String::from_utf8(add_out.stdout).unwrap();
+    let key1 = add_stdout.split_whitespace().next().unwrap().to_string();
+
+    let shown: Value = serde_json::from_slice(
+        &cadet(admin.path())
+            .args(["show", &key1, "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(shown["task"]["tags"], serde_json::json!(["real"]));
+    let expected_body = format!("\n{rich}");
+    assert_eq!(shown["task"]["body"], expected_body);
+
+    for _ in 0..3 {
+        let bin = assert_cmd::cargo::cargo_bin("cadet");
+        let mut child = StdCommand::new(bin)
+            .env("CADET_HOME", admin.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env_remove("CADET_REMOTE_TOKEN")
+            .env_remove("CADET_PROJECT")
+            .args(["edit", &key1, "--body-file", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(expected_body.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&format!("{key1} was not changed")), "{err}");
+    }
+    let after_noop: Value = serde_json::from_slice(
+        &cadet(admin.path())
+            .args(["show", &key1, "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(after_noop["task"]["updated"], shown["task"]["updated"]);
+
+    let empty_path = scratch.path().join("empty.md");
+    std::fs::write(&empty_path, b"").unwrap();
+    cadet(admin.path())
+        .args(["edit", &key1, "--body-file", empty_path.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!("cadet set {key1} body=")));
+
+    let one_mb = "x".repeat(1024 * 1024);
+    let one_mb_path = scratch.path().join("1mb.md");
+    std::fs::write(&one_mb_path, one_mb.as_bytes()).unwrap();
+    cadet(admin.path())
+        .args(["edit", &key1, "--body-file", one_mb_path.to_str().unwrap()])
+        .assert()
+        .success();
+
+    let too_big = "y".repeat(1024 * 1024 + 1);
+    let too_big_path = scratch.path().join("over1mb.md");
+    std::fs::write(&too_big_path, too_big.as_bytes()).unwrap();
+    cadet(admin.path())
+        .args([
+            "add",
+            "Too big",
+            "--body-file",
+            too_big_path.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("1 MiB"))
+        .stderr(predicate::str::contains(too_big_path.to_str().unwrap()));
+
+    let remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(2));
+    let proxy = FaultProxy::start(&server.base_url, WriteFault::DropAfterForward, remaining);
+    let client = tempfile::tempdir().unwrap();
+    cadet(client.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &proxy.url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    let lost_path = scratch.path().join("lost.md");
+    std::fs::write(&lost_path, b"Lost answer body\n").unwrap();
+    let lost_add = cadet(client.path())
+        .args([
+            "add",
+            "Lost add",
+            "--body-file",
+            lost_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        lost_add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lost_add.stderr)
+    );
+    let lost_stdout = String::from_utf8(lost_add.stdout).unwrap();
+    let key2 = lost_stdout.split_whitespace().next().unwrap().to_string();
+
+    let lost_edit_path = scratch.path().join("lost_edit.md");
+    std::fs::write(&lost_edit_path, b"Lost edit body\n").unwrap();
+    cadet(client.path())
+        .args([
+            "edit",
+            &key2,
+            "--body-file",
+            lost_edit_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let shown_lost: Value = serde_json::from_slice(
+        &cadet(admin.path())
+            .args(["show", &key2, "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(shown_lost["task"]["body"], "\nLost edit body\n");
 }
