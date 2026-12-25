@@ -83,7 +83,10 @@ pub fn run(cmd: SourceCmd, mut reg: Registry) -> Result<(), String> {
                 .ok_or("a token is required — run this in a terminal, or pass --token-stdin")?;
             cadet_sources::replace_source_token(&mut reg, &name, token, jiff_now_ms(), &print_note)
                 .map_err(|e| rejected_new_token(&name, e))?;
-            println!("source `{name}` accepted the new token");
+            crate::output::write_stdout_line(&format!("source `{name}` accepted the new token"))
+                .map_err(|e| {
+                    crate::output::stdout_write_error(e, crate::output::SAVED).to_string()
+                })?;
             Ok(())
         }
         SourceCmd::Rm { name } => {
@@ -95,9 +98,10 @@ pub fn run(cmd: SourceCmd, mut reg: Registry) -> Result<(), String> {
                 Some(id) => format!("; default project is now `{id}`"),
                 None => "; no default project is set".to_string(),
             };
-            println!(
+            crate::output::write_stdout_line(&format!(
                 "removed source `{name}` with its stored token and cached tasks — nothing on the server was touched{moved}"
-            );
+            ))
+            .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())?;
             Ok(())
         }
     }
@@ -149,13 +153,19 @@ fn add(
         .map(|id| format!("{name}/{id}"))
         .collect();
     let action = if existed { "updated" } else { "added" };
-    println!("{action} source `{name}` at {}", config.url);
+    let mut out = String::new();
+    crate::output::push_line(
+        &mut out,
+        format_args!("{action} source `{name}` at {}", config.url),
+    );
     if ids.is_empty() {
-        println!("  it serves no project yet");
+        crate::output::push_line(&mut out, format_args!("  it serves no project yet"));
     }
     for id in ids {
-        println!("  {id}");
+        crate::output::push_line(&mut out, format_args!("  {id}"));
     }
+    crate::output::write_stdout(&out)
+        .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())?;
     Ok(())
 }
 
@@ -164,30 +174,38 @@ fn list(reg: &Registry) -> Result<(), String> {
         return Err(error.clone());
     }
     if reg.sources.is_empty() {
-        println!("no sources — run `cadet source add <name> --url <url>`");
+        crate::output::write_stdout_line("no sources — run `cadet source add <name> --url <url>`")
+            .map_err(|e| crate::output::stdout_write_error(e, None).to_string())?;
         return Ok(());
     }
     let answers: BTreeMap<_, _> = cadet_sources::refresh_sources(reg, jiff_now_ms(), &print_note)
         .into_iter()
         .collect();
+    let mut out = String::new();
     for source in cadet_sources::known_sources(reg).map_err(|e| e.to_string())? {
         let url = source.config.as_ref().map_or("", |c| c.url.as_str());
         let answered = match answers.get(&source.name) {
             Some(Ok(())) => {
-                println!("{:<12} {url}", source.name);
+                crate::output::push_line(&mut out, format_args!("{:<12} {url}", source.name));
                 true
             }
             Some(Err(err)) => {
-                println!("{:<12} {url}", source.name);
-                println!("  ✗ {}", terminal_safe(&err.to_string()));
+                crate::output::push_line(&mut out, format_args!("{:<12} {url}", source.name));
+                crate::output::push_line(
+                    &mut out,
+                    format_args!("  ✗ {}", terminal_safe(&err.to_string())),
+                );
                 false
             }
             None => false,
         };
         if !answered && source.config.is_ok() {
             match source.synced_ms {
-                Some(ms) => println!("  last answered {}", local_time(ms)),
-                None => println!("  never answered"),
+                Some(ms) => crate::output::push_line(
+                    &mut out,
+                    format_args!("  last answered {}", local_time(ms)),
+                ),
+                None => crate::output::push_line(&mut out, format_args!("  never answered")),
             }
         }
         for known in &source.projects {
@@ -196,10 +214,16 @@ fn list(reg: &Registry) -> Result<(), String> {
                 Some(ms) => format!("  tasks as of {}", local_time(ms)),
                 None => String::new(),
             };
-            println!("  {}{listed}{synced}", known.project.id);
+            crate::output::push_line(
+                &mut out,
+                format_args!("  {}{listed}{synced}", known.project.id),
+            );
         }
         for id in &source.hidden {
-            println!("  {id}  hidden by the local project of the same id");
+            crate::output::push_line(
+                &mut out,
+                format_args!("  {id}  hidden by the local project of the same id"),
+            );
         }
         let limit = source
             .config
@@ -208,9 +232,11 @@ fn list(reg: &Registry) -> Result<(), String> {
         for id in limit.map(|id| format!("{}/{id}", source.name)) {
             let seen = source.projects.iter().any(|known| known.project.id == id);
             if answered && !seen && !source.hidden.contains(&id) {
-                println!("  {id}  not served");
+                crate::output::push_line(&mut out, format_args!("  {id}  not served"));
             }
         }
     }
+    crate::output::write_stdout(&out)
+        .map_err(|e| crate::output::stdout_write_error(e, None).to_string())?;
     Ok(())
 }
