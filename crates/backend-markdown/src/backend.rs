@@ -1,6 +1,6 @@
 use crate::frontmatter::{
-    Frontmatter, has_ambiguous_keys, has_duplicate_uid, parse_frontmatter, render_list,
-    render_string, replace_body, splice,
+    Frontmatter, find_fences, has_ambiguous_keys, has_duplicate_uid, parse_frontmatter,
+    render_list, render_string, replace_body, splice, split_lines,
 };
 use crate::merge::merge;
 use crate::probe::{Probe, probe};
@@ -8,7 +8,7 @@ use crate::slug::slugify;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldDef, FieldType, FieldValue, Observed, Priority,
     ProjectConfig, PutOptions, Revision, Snapshot, StoredTask, Task, TaskKey, TaskText, TaskUid,
-    TextMerge, TransferRecord, TransferRecords, canonical_due_date, revision,
+    TextMerge, TransferExtra, TransferRecord, TransferRecords, canonical_due_date, revision,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -437,30 +437,45 @@ impl MarkdownBackend {
 
     fn create(&self, task: &Task, contents: &str) -> Result<PathBuf, BackendError> {
         let base = slugify(&task.title);
+        let tmp = self.root.join(format!(
+            ".{}.{}.{}.md.tmp",
+            task.key,
+            std::process::id(),
+            TaskUid::generate().as_str()
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| Self::io_write_path(&tmp, e))?;
+        if let Err(e) = file
+            .write_all(contents.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Self::io_write_path(&tmp, e));
+        }
+        drop(file);
+
         let names = [format!("{base}.md"), format!("{base}-{}.md", task.key)]
             .into_iter()
             .chain((2u32..).map(|n| format!("{base}-{}-{n}.md", task.key)));
         for name in names {
             let path = self.root.join(name);
-            let created = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path);
-            let mut file = match created {
-                Ok(file) => file,
+            match std::fs::hard_link(&tmp, &path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Ok(path);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(Self::io_write_path(&path, e)),
-            };
-            file.write_all(contents.as_bytes()).map_err(|e| {
-                let _ = std::fs::remove_file(&path);
-                Self::io_write_path(&path, e)
-            })?;
-            file.sync_all().map_err(|e| {
-                let _ = std::fs::remove_file(&path);
-                Self::io_write_path(&path, e)
-            })?;
-            return Ok(path);
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(Self::io_write_path(&path, e));
+                }
+            }
         }
+        let _ = std::fs::remove_file(&tmp);
         Err(Self::io("no file name is left for this task"))
     }
 
@@ -1088,6 +1103,147 @@ impl Backend for MarkdownBackend {
             .unwrap_or_else(|e| e.into_inner())
             .insert(uid, self.root.join(rel));
     }
+
+    fn supports_raw_markdown(&self) -> bool {
+        true
+    }
+
+    fn transfer_extras(&self, uid: TaskUid) -> Result<Vec<TransferExtra>, BackendError> {
+        let Some(text) = self.read_text(uid)? else {
+            return Ok(Vec::new());
+        };
+        let cfg = self.config()?;
+        let Some(fm) = parse_frontmatter(&text.text) else {
+            return Ok(Vec::new());
+        };
+        const BUILTIN_KEYS: [&str; 12] = [
+            "uid",
+            "key",
+            "title",
+            "state",
+            "created",
+            "updated",
+            "due",
+            "priority",
+            "tags",
+            "renumbered_from",
+            "possible_duplicate_of",
+            "depends_on",
+        ];
+        let mut extras = Vec::new();
+        for key in fm.keys() {
+            if BUILTIN_KEYS.contains(&key) {
+                continue;
+            }
+            if let Some(def) = cfg.fields.iter().find(|d| d.name == key) {
+                if !matches!(def.ty, FieldType::ListStr) && fm.get(key).is_none() {
+                    extras.push(TransferExtra {
+                        name: key.to_string(),
+                        value: "<nested>".to_string(),
+                        reason: "nested or non-scalar value cannot be stored in target".to_string(),
+                        frontmatter_key: Some(key.to_string()),
+                    });
+                }
+                continue;
+            }
+            let value = if let Some(raw) = fm.raw(key) {
+                raw.to_string()
+            } else {
+                let list = fm.list(key);
+                if !list.is_empty() {
+                    list.join(", ")
+                } else {
+                    "<nested>".to_string()
+                }
+            };
+            extras.push(TransferExtra {
+                name: key.to_string(),
+                value,
+                reason: "undeclared frontmatter key cannot be stored in target".to_string(),
+                frontmatter_key: Some(key.to_string()),
+            });
+        }
+        if let Some(raw_prio) = fm.get("priority")
+            && !matches!(raw_prio, "high" | "normal" | "low")
+        {
+            extras.push(TransferExtra {
+                name: "priority".to_string(),
+                value: raw_prio.to_string(),
+                reason: "non-standard priority is normalized to normal in target".to_string(),
+                frontmatter_key: None,
+            });
+        }
+        if frontmatter_has_comments(&text.text) {
+            extras.push(TransferExtra {
+                name: "frontmatter comments".to_string(),
+                value: "# ...".to_string(),
+                reason: "YAML frontmatter comments cannot be stored in target".to_string(),
+                frontmatter_key: None,
+            });
+        }
+        Ok(extras)
+    }
+
+    fn write_transferred_markdown(
+        &self,
+        task: Task,
+        source_text: String,
+        dropped_fields: Vec<String>,
+        state_mapped: bool,
+        expected: Option<Revision>,
+        create_new: bool,
+    ) -> Result<Revision, BackendError> {
+        let existing = if create_new {
+            None
+        } else {
+            self.path_for(&task.uid)?
+        };
+        if let Some(exp) = expected {
+            match &existing {
+                Some(path) => {
+                    let current = self.read_task(path)?.ok_or(BackendError::NotFound)?;
+                    if revision(&current) != exp {
+                        return Err(BackendError::RevisionMismatch);
+                    }
+                }
+                None => return Err(BackendError::RevisionMismatch),
+            }
+        }
+        let mut owned_edits: Vec<(String, Option<String>)> = vec![
+            ("key".to_string(), Some(task.key.to_string())),
+            ("updated".to_string(), Some(task.updated.to_string())),
+        ];
+        if state_mapped {
+            owned_edits.push(("state".to_string(), Some(render_state(&task.state))));
+        }
+        for name in dropped_fields {
+            owned_edits.push((name, None));
+        }
+        if let Some(fm) = parse_frontmatter(&source_text) {
+            if fm.keys().any(|k| k == "renumbered_from") {
+                owned_edits.push(("renumbered_from".to_string(), None));
+            }
+            if fm.keys().any(|k| k == "possible_duplicate_of") {
+                owned_edits.push(("possible_duplicate_of".to_string(), None));
+            }
+        }
+        let edit_refs: Vec<(&str, Option<String>)> = owned_edits
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        let out = splice(&source_text, &edit_refs);
+        match existing {
+            Some(path) => Self::write_atomic(&path, &out)?,
+            None => {
+                let created = self.create(&task, &out)?;
+                self.path_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(task.uid.clone(), created);
+            }
+        }
+        Ok(revision(&task))
+    }
 }
 
 fn ensure_safe_transferred_dir(dir: &Path, create: bool) -> Result<bool, BackendError> {
@@ -1116,6 +1272,56 @@ fn ensure_safe_transferred_dir(dir: &Path, create: bool) -> Result<bool, Backend
             dir.display()
         ))),
     }
+}
+
+fn frontmatter_has_comments(raw: &str) -> bool {
+    let lines = split_lines(raw);
+    let Some((open, close)) = find_fences(&lines) else {
+        return false;
+    };
+    for (line, _) in &lines[open + 1..close] {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            return true;
+        }
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut prev_ws = false;
+        for ch in line.chars() {
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_double = false;
+                }
+                prev_ws = false;
+                continue;
+            }
+            if in_single {
+                if ch == '\'' {
+                    in_single = false;
+                }
+                prev_ws = false;
+                continue;
+            }
+            match ch {
+                '"' => {
+                    in_double = true;
+                    prev_ws = false;
+                }
+                '\'' => {
+                    in_single = true;
+                    prev_ws = false;
+                }
+                '#' if prev_ws => return true,
+                _ => prev_ws = ch.is_whitespace(),
+            }
+        }
+    }
+    false
 }
 
 fn first_line(s: &str) -> String {

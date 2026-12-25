@@ -993,6 +993,35 @@ impl Backend for LocalDbBackend {
         }
         Ok(TransferRecords { records, malformed })
     }
+
+    fn transfer_extras(
+        &self,
+        uid: TaskUid,
+    ) -> Result<Vec<cadet_core::TransferExtra>, BackendError> {
+        let cfg = self.config()?;
+        let mut st = self
+            .conn
+            .prepare("SELECT name, value FROM task_fields WHERE uid = ?1 ORDER BY name")
+            .map_err(Self::io)?;
+        let rows = st
+            .query_map(params![uid.as_str()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(Self::io)?;
+        let mut extras = Vec::new();
+        for row in rows {
+            let (name, value) = row.map_err(Self::io)?;
+            if !cfg.fields.iter().any(|d| d.name == name) {
+                extras.push(cadet_core::TransferExtra {
+                    name,
+                    value,
+                    reason: "undeclared field stored in source database".to_string(),
+                    frontmatter_key: None,
+                });
+            }
+        }
+        Ok(extras)
+    }
 }
 
 #[cfg(test)]

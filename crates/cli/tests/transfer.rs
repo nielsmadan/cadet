@@ -619,6 +619,9 @@ fn concurrent_opposite_direction_transfers_both_finish_without_deadlock() {
             .unwrap();
         }
     }
+    // Create and initialize index.db before the two concurrent transfers start.
+    h.ok(Some("a"), &["ls"]);
+    h.ok(Some("b"), &["ls"]);
 
     let barrier = Arc::new(Barrier::new(2));
     let h1 = Arc::clone(&h);
@@ -1142,6 +1145,276 @@ fn project_rm_refused_during_open_transfer_and_partial_failure_names_recovery() 
     std::fs::remove_file(h.dir.path().join("transfers").join(format!("{uid}.json"))).unwrap();
     h.ok(None, &["project", "rm", "dst"]);
     let _ = src_dir;
+}
+
+#[test]
+fn cli_overlapping_folders_and_symlinks_refused_before_writing() {
+    let h = Home::new();
+    let parent_dir = h.add_markdown("parent", "PAR");
+    let sub_dir = parent_dir.join("child");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    h.ok(
+        None,
+        &[
+            "project",
+            "add",
+            "child",
+            "--backend",
+            "markdown",
+            "--path",
+            sub_dir.to_str().unwrap(),
+            "--prefix",
+            "CHD",
+        ],
+    );
+    h.ok(Some("parent"), &["add", "Parent task"]);
+    h.ok(Some("child"), &["add", "Child task"]);
+
+    h.fail(
+        Some("parent"),
+        &["transfer", "PAR-1", "--to", "child"],
+        "overlap",
+    );
+    h.fail(
+        Some("child"),
+        &["transfer", "CHD-1", "--to", "parent"],
+        "overlap",
+    );
+
+    #[cfg(unix)]
+    {
+        let link_path = h.dir.path().join("symlink-to-child");
+        std::os::unix::fs::symlink(&sub_dir, &link_path).unwrap();
+        h.ok(
+            None,
+            &[
+                "project",
+                "add",
+                "linked",
+                "--backend",
+                "markdown",
+                "--path",
+                link_path.to_str().unwrap(),
+                "--prefix",
+                "LNK",
+                "--force",
+            ],
+        );
+        h.fail(
+            Some("parent"),
+            &["transfer", "PAR-1", "--to", "linked"],
+            "overlap",
+        );
+    }
+
+    assert!(
+        !h.dir.path().join("transfers").exists(),
+        "overlapping refusal must happen before writing any intent"
+    );
+}
+
+#[test]
+fn cli_empty_title_fails_dry_run_and_moves_nothing_in_batch() {
+    let h = Home::new();
+    let src_dir = h.add_markdown("src", "SRC");
+    let dst_dir = h.add_markdown("dst", "DST");
+    h.ok(Some("src"), &["add", "Valid first"]);
+    h.ok(Some("src"), &["add", "Will become empty"]);
+
+    let bad_file = src_dir.join("will-become-empty.md");
+    let raw = std::fs::read_to_string(&bad_file).unwrap();
+    let edited = raw.replace("title: \"Will become empty\"", "title: \"\"");
+    assert_ne!(edited, raw, "test edit must change title line: {raw}");
+    std::fs::write(&bad_file, edited).unwrap();
+
+    let dry_out = h.run(
+        Some("src"),
+        &["transfer", "SRC-1", "SRC-2", "--to", "dst", "--dry-run"],
+    );
+    assert!(!dry_out.status.success());
+    let dry_stdout = String::from_utf8(dry_out.stdout).unwrap();
+    assert!(dry_stdout.contains("invalid:"), "{dry_stdout}");
+
+    let dry_json = h.run(
+        Some("src"),
+        &[
+            "transfer",
+            "SRC-1",
+            "SRC-2",
+            "--to",
+            "dst",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(!dry_json.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&dry_json.stdout).unwrap();
+    assert_eq!(parsed["ready"], false);
+    assert!(parsed["tasks"][1]["validation_error"].is_string());
+
+    // Actual move also refuses before moving SRC-1 or leaving any open intent.
+    h.fail(
+        Some("src"),
+        &["transfer", "SRC-1", "SRC-2", "--to", "dst"],
+        "do not fit",
+    );
+    assert!(src_dir.join("valid-first.md").exists());
+    let dst_ls: serde_json::Value =
+        serde_json::from_str(&h.ok(Some("dst"), &["ls", "--json"])).unwrap();
+    assert_eq!(dst_ls["tasks"].as_array().unwrap().len(), 0);
+    assert!(!h.dir.path().join("transfers").exists());
+    let _ = dst_dir;
+}
+
+#[test]
+fn cli_markdown_extras_leave_copy_quoted_state_and_roundtrip_already_moved() {
+    let h = Home::new();
+    let a_dir = h.add_markdown("a", "AAA");
+    let b_dir = h.add_markdown("b", "BBB");
+    h.add_local_db("db", "DDB");
+
+    // 1. Markdown -> Markdown preserves comments, unmanaged keys, nested maps, priority: urgent.
+    h.ok(Some("a"), &["add", "Preserved note"]);
+    let a_file = a_dir.join("preserved-note.md");
+    let raw = std::fs::read_to_string(&a_file).unwrap();
+    let rich = raw
+        .replace(
+            "title: \"Preserved note\"",
+            "# top comment\ntitle: \"Preserved note\"\nmy_extra: hello\nnested:\n  x: 1",
+        )
+        .replace("priority: normal", "priority: urgent");
+    assert_ne!(rich, raw, "test edit must inject rich frontmatter: {raw}");
+    std::fs::write(&a_file, rich).unwrap();
+    h.ok(Some("a"), &["transfer", "AAA-1", "--to", "b"]);
+    let b_file = b_dir.join("preserved-note.md");
+    let moved_raw = std::fs::read_to_string(&b_file).unwrap();
+    assert!(moved_raw.contains("# top comment"), "{moved_raw}");
+    assert!(moved_raw.contains("priority: urgent"), "{moved_raw}");
+    assert!(moved_raw.contains("my_extra: hello"), "{moved_raw}");
+    assert!(moved_raw.contains("nested:\n  x: 1"), "{moved_raw}");
+
+    // 2. Markdown -> local-db refuses naming unmanaged items without --drop-fields, succeeds with it.
+    let db_refuse = h.run(Some("b"), &["transfer", "BBB-1", "--to", "db"]);
+    assert!(!db_refuse.status.success());
+    let db_stdout = String::from_utf8(db_refuse.stdout).unwrap();
+    assert!(db_stdout.contains("my_extra"), "{db_stdout}");
+    assert!(db_stdout.contains("nested"), "{db_stdout}");
+    assert!(db_stdout.contains("priority"), "{db_stdout}");
+    assert!(db_stdout.contains("frontmatter comments"), "{db_stdout}");
+
+    // 3. Roundtrip A-1 -> B-1 -> A-2, then `transfer AAA-1 --to b` MUST name a/AAA-2 (not already moved to b)!
+    h.ok(Some("b"), &["transfer", "BBB-1", "--to", "a"]);
+    let roundtrip_err = h.fail(Some("a"), &["transfer", "AAA-1", "--to", "b"], "a/AAA-2");
+    assert!(!roundtrip_err.contains("already moved"), "{roundtrip_err}");
+
+    // Move AAA-2 to db with --drop-fields succeeds and lists dropped items in JSON.
+    let db_ok = h.ok(
+        Some("a"),
+        &["transfer", "AAA-2", "--to", "db", "--drop-fields", "--json"],
+    );
+    let db_json: serde_json::Value = serde_json::from_str(&db_ok).unwrap();
+    let dropped = db_json["moved"][0]["dropped_fields"].as_array().unwrap();
+    assert!(dropped.len() >= 4, "{db_json}");
+
+    // 4. Target folder deleted during open transfer: finish, cancel, project rm name --cancel --leave-copy,
+    //    and --cancel --leave-copy closes intent keeping source (also check quoted state with spaces).
+    let gone_dir = h.add_markdown("gone", "GON");
+    h.ok(Some("a"), &["add", "Stuck task"]);
+    let stuck_show = h.ok(Some("a"), &["show", "AAA-3", "--json"]);
+    let stuck_json: serde_json::Value = serde_json::from_str(&stuck_show).unwrap();
+    let uid = stuck_json["task"]["uid"].as_str().unwrap();
+    let created = stuck_json["task"]["created"].as_str().unwrap();
+    let updated = stuck_json["task"]["updated"].as_str().unwrap();
+    std::fs::create_dir_all(h.dir.path().join("transfers")).unwrap();
+    let intent = serde_json::json!({
+        "version": 1,
+        "uid": uid,
+        "source_project": "a",
+        "source_key": "AAA-3",
+        "source_revision": "rev",
+        "target_project": "gone",
+        "target_is_remote": false,
+        "target_key": "GON-1",
+        "target_written_revision": "trev",
+        "stage": "written",
+        "state_override": "in progress",
+        "drop_fields": false,
+        "dropped_fields": [],
+        "state_mapped_from": "todo",
+        "target_task": {
+            "uid": uid,
+            "key": "GON-1",
+            "title": "Stuck task",
+            "state": "in progress",
+            "created": created,
+            "updated": updated,
+            "due": null,
+            "priority": "normal",
+            "tags": [],
+            "depends_on": [],
+            "fields": {},
+            "body": ""
+        },
+        "created_at": updated
+    });
+    std::fs::write(
+        h.dir.path().join("transfers").join(format!("{uid}.json")),
+        serde_json::to_string(&intent).unwrap(),
+    )
+    .unwrap();
+
+    // Quoted state in blocked edit error message!
+    h.fail(
+        Some("a"),
+        &["mv", "AAA-3", "doing"],
+        "--state 'in progress'",
+    );
+
+    // Delete target folder completely.
+    std::fs::remove_dir_all(&gone_dir).unwrap();
+    h.fail(
+        Some("a"),
+        &["transfer", "AAA-3", "--to", "gone"],
+        "--cancel --leave-copy",
+    );
+    h.fail(
+        Some("a"),
+        &["transfer", "--cancel", "AAA-3"],
+        "--cancel --leave-copy",
+    );
+    h.fail(None, &["project", "rm", "gone"], "--cancel --leave-copy");
+
+    // Escape hatch succeeds!
+    let cancel_out = h.ok(
+        Some("a"),
+        &["transfer", "--cancel", "--leave-copy", "AAA-3", "--json"],
+    );
+    let cancel_json: serde_json::Value = serde_json::from_str(&cancel_out).unwrap();
+    assert_eq!(cancel_json["cancelled"][0]["left_target_copy"], true);
+    assert_eq!(cancel_json["cancelled"][0]["removed_target_copy"], false);
+    h.ok(Some("a"), &["mv", "AAA-3", "doing"]);
+    h.ok(None, &["project", "rm", "gone"]);
+
+    // 5. Unreadable intent in transfers/ does not block ls/add/edits on other tasks, blocks that UID, reported by doctor.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        h.ok(Some("a"), &["add", "Other task"]);
+        let bad_path = h.dir.path().join("transfers").join(format!("{uid}.json"));
+        std::fs::write(&bad_path, "{}").unwrap();
+        std::fs::set_permissions(&bad_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        h.ok(Some("a"), &["ls"]);
+        h.ok(Some("b"), &["ls"]);
+        h.ok(Some("a"), &["add", "Can still add"]);
+        h.ok(Some("a"), &["mv", "AAA-4", "doing"]);
+        h.fail(Some("a"), &["mv", "AAA-3", "done"], "transfer intent");
+        let doc = h.ok(Some("a"), &["doctor"]);
+        assert!(doc.contains("malformed transfer intent"), "{doc}");
+        assert!(doc.contains(uid), "{doc}");
+
+        std::fs::set_permissions(&bad_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use crate::canonical::Revision;
 use crate::config::ProjectConfig;
 use crate::identity::Snapshot;
-use crate::model::{Task, TaskKey, TaskUid, TransferRecord, TransferRecords};
+use crate::model::{Task, TaskKey, TaskUid, TransferExtra, TransferRecord, TransferRecords};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -233,6 +233,29 @@ pub trait Backend {
     }
 
     fn hint_path(&self, _uid: TaskUid, _rel_path: String) {}
+
+    fn supports_raw_markdown(&self) -> bool {
+        false
+    }
+
+    fn transfer_extras(&self, _uid: TaskUid) -> Result<Vec<TransferExtra>, BackendError> {
+        Ok(Vec::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_transferred_markdown(
+        &self,
+        _task: Task,
+        _source_text: String,
+        _dropped_fields: Vec<String>,
+        _state_mapped: bool,
+        _expected: Option<Revision>,
+        _create_new: bool,
+    ) -> Result<Revision, BackendError> {
+        Err(BackendError::Unsupported {
+            capability: "writing raw markdown transfer".into(),
+        })
+    }
 }
 
 #[cfg(test)]

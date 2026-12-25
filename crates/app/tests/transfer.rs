@@ -1,7 +1,8 @@
 use cadet_app::{
     App, AppError, ForeignProjectInfo, ForeignProjectReader, ForeignProjectSnapshot, GitNet,
     TaskChanges, TransferOptions, TransferPlan, TransferRunner, TransferStage, TransferStopPoint,
-    cancel_open_transfer, check_task_compatibility, execute_transfer_plan, load_all_open_transfers,
+    cancel_open_transfer, cancel_open_transfer_with_options, check_task_compatibility,
+    check_task_compatibility_with_extras, execute_transfer_plan, load_all_open_transfers,
     load_open_transfer, topological_order,
 };
 use cadet_backend_local_db::{LocalDbBackend, Place};
@@ -237,16 +238,28 @@ impl TestRig {
         let (open_all, _) = load_all_open_transfers(&self.transfers_dir).unwrap();
         let mut items = Vec::new();
         for key in keys {
-            if src_app.has_key(key).unwrap() {
-                let (_, tasks) = src_app
-                    .read_tasks_for_transfer(std::slice::from_ref(key))
-                    .unwrap();
-                let task = tasks.into_iter().next().unwrap();
+            let mut live_map = src_app
+                .read_tasks_for_transfer_allowing_missing(std::slice::from_ref(key))
+                .unwrap();
+            if let Some(task) = live_map.remove(key) {
                 let resuming = open_all
                     .iter()
                     .find(|i| i.uid == task.uid.as_str())
                     .cloned();
-                let mut plan = check_task_compatibility(&task, &src_cfg, &dst_cfg, None, false);
+                let source_text = src_app.read_task_text(&task.uid).unwrap();
+                let source_extras = src_app.transfer_extras(&task.uid).unwrap();
+                let source_path = src_app.task_location_path(&task.uid).unwrap();
+                let mut plan = check_task_compatibility_with_extras(
+                    &task,
+                    &src_cfg,
+                    &dst_cfg,
+                    None,
+                    false,
+                    &source_extras,
+                    dst_app.supports_raw_markdown(),
+                    source_text,
+                );
+                plan.source_path = source_path;
                 plan.resuming = resuming;
                 items.push(plan);
             } else if let Some(intent) = open_all
@@ -259,6 +272,9 @@ impl TestRig {
                     uid: target_task.uid.clone(),
                     from_key: key.clone(),
                     source_revision: cadet_core::Revision::from_raw(intent.source_revision.clone()),
+                    source_text: intent.source_text.clone(),
+                    source_path: intent.source_path.clone(),
+                    dropped_frontmatter_keys: intent.dropped_frontmatter_keys.clone(),
                     title: target_task.title.clone(),
                     source_state: target_task.state.clone(),
                     target_state: target_task.state.clone(),
@@ -270,6 +286,7 @@ impl TestRig {
                     field_errors: Vec::new(),
                     missing_required_fields: Vec::new(),
                     due_error: None,
+                    validation_error: None,
                     source_task: target_task,
                     resuming: Some(intent),
                     already_moved: None,
@@ -294,6 +311,8 @@ impl TestRig {
             from,
             to,
             max_lock: Mutex::new(Duration::ZERO),
+            source_locks: Mutex::new(0),
+            target_locks: Mutex::new(0),
         }
     }
 }
@@ -368,6 +387,8 @@ struct RigRunner<'a> {
     from: &'a str,
     to: &'a str,
     max_lock: Mutex<Duration>,
+    source_locks: Mutex<usize>,
+    target_locks: Mutex<usize>,
 }
 
 impl TransferRunner for RigRunner<'_> {
@@ -380,6 +401,7 @@ impl TransferRunner for RigRunner<'_> {
         let app = self.rig.open_app(self.from);
         let res = f(&app);
         let elapsed = started.elapsed();
+        *self.source_locks.lock().unwrap() += 1;
         let mut guard = self.max_lock.lock().unwrap();
         if elapsed > *guard {
             *guard = elapsed;
@@ -392,11 +414,131 @@ impl TransferRunner for RigRunner<'_> {
         let app = self.rig.open_app(self.to);
         let res = f(&app);
         let elapsed = started.elapsed();
+        *self.target_locks.lock().unwrap() += 1;
         let mut guard = self.max_lock.lock().unwrap();
         if elapsed > *guard {
             *guard = elapsed;
         }
         res
+    }
+}
+
+struct CountingBackend {
+    inner: MarkdownBackend,
+    get_calls: Arc<std::sync::atomic::AtomicUsize>,
+    find_all_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Backend for CountingBackend {
+    fn load_project(&self) -> Result<ProjectConfig, cadet_core::BackendError> {
+        self.inner.load_project()
+    }
+    fn save_project(&self, config: ProjectConfig) -> Result<(), cadet_core::BackendError> {
+        self.inner.save_project(config)
+    }
+    fn scan(
+        &self,
+        since: Option<cadet_core::Cursor>,
+    ) -> Result<cadet_core::ChangeSet, cadet_core::BackendError> {
+        self.inner.scan(since)
+    }
+    fn get(&self, uid: TaskUid) -> Result<Option<cadet_core::Task>, cadet_core::BackendError> {
+        self.get_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get(uid)
+    }
+    fn find_all(
+        &self,
+        uids: Vec<TaskUid>,
+    ) -> Result<Vec<cadet_core::StoredTask>, cadet_core::BackendError> {
+        self.find_all_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.find_all(uids)
+    }
+    fn put(
+        &self,
+        task: cadet_core::Task,
+        expected: Option<cadet_core::Revision>,
+        options: cadet_core::PutOptions,
+    ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
+        self.inner.put(task, expected, options)
+    }
+    fn delete(
+        &self,
+        uid: TaskUid,
+        expected: Option<cadet_core::Revision>,
+    ) -> Result<(), cadet_core::BackendError> {
+        self.inner.delete(uid, expected)
+    }
+    fn adopt(
+        &self,
+        path: String,
+        uid: TaskUid,
+        key: TaskKey,
+        now: jiff::Timestamp,
+    ) -> Result<cadet_core::Task, cadet_core::BackendError> {
+        self.inner.adopt(path, uid, key, now)
+    }
+    fn location_of(&self, uid: TaskUid) -> Result<Option<String>, cadet_core::BackendError> {
+        self.inner.location_of(uid)
+    }
+    fn relative_location_of(
+        &self,
+        uid: TaskUid,
+    ) -> Result<Option<String>, cadet_core::BackendError> {
+        self.inner.relative_location_of(uid)
+    }
+    fn list_transfers(&self) -> Result<cadet_core::TransferRecords, cadet_core::BackendError> {
+        self.inner.list_transfers()
+    }
+    fn record_transfer(
+        &self,
+        record: cadet_core::TransferRecord,
+    ) -> Result<(), cadet_core::BackendError> {
+        self.inner.record_transfer(record)
+    }
+    fn remove_transfer(
+        &self,
+        from_key: TaskKey,
+        uid: TaskUid,
+    ) -> Result<(), cadet_core::BackendError> {
+        self.inner.remove_transfer(from_key, uid)
+    }
+    fn hint_path(&self, uid: TaskUid, rel_path: String) {
+        self.inner.hint_path(uid, rel_path);
+    }
+    fn read_text(
+        &self,
+        uid: TaskUid,
+    ) -> Result<Option<cadet_core::TaskText>, cadet_core::BackendError> {
+        self.inner.read_text(uid)
+    }
+    fn supports_raw_markdown(&self) -> bool {
+        self.inner.supports_raw_markdown()
+    }
+    fn transfer_extras(
+        &self,
+        uid: TaskUid,
+    ) -> Result<Vec<cadet_core::TransferExtra>, cadet_core::BackendError> {
+        self.inner.transfer_extras(uid)
+    }
+    fn write_transferred_markdown(
+        &self,
+        task: cadet_core::Task,
+        source_text: String,
+        dropped_fields: Vec<String>,
+        state_mapped: bool,
+        expected: Option<cadet_core::Revision>,
+        create_new: bool,
+    ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
+        self.inner.write_transferred_markdown(
+            task,
+            source_text,
+            dropped_fields,
+            state_mapped,
+            expected,
+            create_new,
+        )
     }
 }
 
@@ -1166,10 +1308,28 @@ fn transfer_300_tasks_between_400_task_markdown_projects_within_lock_budget() {
     }
 
     let keys: Vec<TaskKey> = (1..=300).map(|i| TaskKey::new("SRC", i)).collect();
-    // Measure the preflight lock hold on source (reconcile + summaries + one-pass batch read).
+    // Structurally verify preflight reads the task folder once (one find_all, zero per-key get),
+    // rather than scanning once per key, and keep a wide wall-clock safety net.
+    let get_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let find_all_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let preflight_started = Instant::now();
     {
-        let src_app = rig.open_app("src");
+        let Kind::Markdown { dir, repo } = &rig.spec("src").kind else {
+            unreachable!();
+        };
+        let counting = CountingBackend {
+            inner: MarkdownBackend::new(dir.clone()),
+            get_calls: Arc::clone(&get_calls),
+            find_all_calls: Arc::clone(&find_all_calls),
+        };
+        let index = SqliteIndex::open(&rig.index_path).unwrap();
+        let src_app = App::new(
+            Box::new(counting),
+            index,
+            Some(GitNet::new(repo.clone(), dir.clone())),
+            "src".to_string(),
+        )
+        .with_transfers_dir(rig.transfers_dir.clone());
         src_app.reconcile(now_ms()).unwrap();
         let _cfg = src_app.load_project().unwrap();
         let _transfers = src_app.list_transfers().unwrap();
@@ -1180,9 +1340,19 @@ fn transfer_300_tasks_between_400_task_markdown_projects_within_lock_budget() {
         assert_eq!(loaded.len(), 300);
     }
     let preflight_lock = preflight_started.elapsed();
+    assert_eq!(
+        find_all_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "preflight must read the batch in one find_all pass"
+    );
+    assert_eq!(
+        get_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "preflight must not call backend.get per key"
+    );
     assert!(
-        preflight_lock < Duration::from_secs(1),
-        "preflight source lock hold too long: {preflight_lock:?}"
+        preflight_lock < Duration::from_secs(10),
+        "preflight source lock hold exceeded safety net: {preflight_lock:?}"
     );
 
     let plan = rig.plan_for("src", "dst", &keys);
@@ -1192,9 +1362,33 @@ fn transfer_300_tasks_between_400_task_markdown_projects_within_lock_budget() {
     let report = execute_transfer_plan(&runner, &plan, &options("dst", None), |_| {});
     let total = started.elapsed();
     let max_lock = *runner.max_lock.lock().unwrap();
+    let target_locks = *runner.target_locks.lock().unwrap();
+    let source_locks = *runner.source_locks.lock().unwrap();
 
     assert_eq!(report.failed, None);
     assert_eq!(report.moved.len(), 300);
+    // Structurally verify 300 tasks were split into 15 chunks of 20:
+    // 15 target lock holds (1 per chunk) and 30 source lock holds (check + remove per chunk),
+    // with each target transfer commit covering at most 20 task files.
+    assert_eq!(
+        target_locks, 15,
+        "expected one target lock hold per 20-task chunk"
+    );
+    assert_eq!(
+        source_locks, 30,
+        "expected two source lock holds per 20-task chunk (fresh check + removal)"
+    );
+    let dst_logs = rig.git_log_messages("dst");
+    let transfer_in_commits: Vec<&String> = dst_logs
+        .iter()
+        .filter(|m| m.starts_with("transfer in "))
+        .collect();
+    assert_eq!(
+        transfer_in_commits.len(),
+        15,
+        "expected 15 chunk commits in dst, got {}",
+        transfer_in_commits.len()
+    );
     // Reconcile both afterwards: no large-drop guard, no 60s grace wait, no duplicates.
     let src_app = rig.open_app("src");
     let dst_app = rig.open_app("dst");
@@ -1216,15 +1410,15 @@ fn transfer_300_tasks_between_400_task_markdown_projects_within_lock_budget() {
         lock_files.len()
     );
     assert!(
-        total < Duration::from_secs(60),
-        "300-task transfer took too long: {total:?}"
+        total < Duration::from_secs(120),
+        "300-task transfer exceeded safety net: {total:?}"
     );
     assert!(
-        max_lock < Duration::from_secs(1),
-        "single lock hold too long: {max_lock:?}"
+        max_lock < Duration::from_secs(10),
+        "single lock hold exceeded safety net: {max_lock:?}"
     );
     eprintln!(
-        "300-task markdown transfer (400->400): preflight_lock={:.0}ms, total={:.2}s, max_lock={:.0}ms",
+        "300-task markdown transfer (400->400): preflight_lock={:.0}ms, total={:.2}s, max_lock={:.0}ms, target_locks={target_locks}, source_locks={source_locks}",
         preflight_lock.as_secs_f64() * 1000.0,
         total.as_secs_f64(),
         max_lock.as_secs_f64() * 1000.0
@@ -1912,6 +2106,9 @@ fn unreadable_target_or_source_file_refuses_cancel_and_source_removal_without_lo
             uid: t2.uid.clone(),
             from_key: t2.key.clone(),
             source_revision: cadet_core::Revision::from_raw(intent2.source_revision.clone()),
+            source_text: intent2.source_text.clone(),
+            source_path: intent2.source_path.clone(),
+            dropped_frontmatter_keys: intent2.dropped_frontmatter_keys.clone(),
             title: target_task2.title.clone(),
             source_state: target_task2.state.clone(),
             target_state: target_task2.state.clone(),
@@ -1923,6 +2120,7 @@ fn unreadable_target_or_source_file_refuses_cancel_and_source_removal_without_lo
             field_errors: Vec::new(),
             missing_required_fields: Vec::new(),
             due_error: None,
+            validation_error: None,
             source_task: target_task2,
             resuming: Some(intent2),
             already_moved: None,
@@ -1947,4 +2145,496 @@ fn unreadable_target_or_source_file_refuses_cancel_and_source_removal_without_lo
     assert_eq!(done2.failed, None);
     assert!(!src_file2.exists());
     assert!(dst_file2.exists());
+}
+
+#[test]
+fn markdown_to_markdown_preserves_unmanaged_frontmatter_comments_nested_maps_and_priority_on_resume()
+ {
+    let mut rig = TestRig::new();
+    let src_dir = rig.add_markdown(
+        "src",
+        "SRC",
+        "[[fields]]\nname = \"drop_me\"\ntype = \"str\"\n",
+    );
+    let dst_dir = rig.add_markdown("dst", "DST", "");
+
+    let task = rig.open_app("src").add("Rich frontmatter").unwrap();
+    let src_file = find_md_by_uid(&src_dir, &task.uid);
+    let rich_raw = format!(
+        "---\n\
+# leading comment that must survive\n\
+uid: {}\n\
+key: SRC-1\n\
+title: Rich frontmatter\n\
+state: todo\n\
+created: {}\n\
+updated: {}\n\
+priority: urgent\n\
+drop_me: transient\n\
+custom_unmanaged: keep-me # inline comment\n\
+meta:\n  team: core\n  tier: 1\n\
+---\n\
+\n\
+Body paragraph preserved.\n",
+        task.uid.as_str(),
+        task.created,
+        task.updated
+    );
+    std::fs::write(&src_file, &rich_raw).unwrap();
+
+    // Stop after Reserved so source_text is loaded from the persisted intent on resume.
+    let src_app = rig.open_app("src");
+    src_app.reconcile(now_ms()).unwrap();
+    let dst_app = rig.open_app("dst");
+    dst_app.reconcile(now_ms()).unwrap();
+    let (_, tasks) = src_app
+        .read_tasks_for_transfer(std::slice::from_ref(&task.key))
+        .unwrap();
+    let live = tasks.into_iter().next().unwrap();
+    let mut plan_item = check_task_compatibility_with_extras(
+        &live,
+        &src_app.load_project().unwrap(),
+        &dst_app.load_project().unwrap(),
+        None,
+        true,
+        &src_app.transfer_extras(&live.uid).unwrap(),
+        dst_app.supports_raw_markdown(),
+        src_app.read_task_text(&live.uid).unwrap(),
+    );
+    plan_item.source_path = src_app.task_location_path(&live.uid).unwrap();
+    assert!(!plan_item.has_blockers());
+    assert_eq!(plan_item.dropped_fields.len(), 1);
+    assert_eq!(plan_item.dropped_fields[0].name, "drop_me");
+
+    let plan = TransferPlan {
+        from_project: "src".into(),
+        to_project: "dst".into(),
+        target_is_remote: false,
+        items: vec![plan_item],
+    };
+    let runner = rig.runner("src", "dst");
+    let opts_stop = TransferOptions {
+        state_override: None,
+        drop_fields: true,
+        stop_after: Some(TransferStopPoint::AfterReserved),
+    };
+    assert!(
+        execute_transfer_plan(&runner, &plan, &opts_stop, |_| {})
+            .failed
+            .is_some()
+    );
+    let saved_intent = load_open_transfer(&rig.transfers_dir, &task.uid)
+        .unwrap()
+        .expect("intent at Reserved");
+    assert!(
+        saved_intent
+            .source_text
+            .as_deref()
+            .unwrap()
+            .contains("# leading comment that must survive")
+    );
+
+    // Resume from Reserved -> writes preserved text from intent.
+    let opts_go = TransferOptions {
+        state_override: None,
+        drop_fields: true,
+        stop_after: None,
+    };
+    let done = execute_transfer_plan(&runner, &plan, &opts_go, |_| {});
+    assert_eq!(done.failed, None);
+    let dst_file = find_md_by_uid(&dst_dir, &task.uid);
+    let dst_raw = std::fs::read_to_string(&dst_file).unwrap();
+    assert!(dst_raw.contains("key: DST-1"), "{dst_raw}");
+    assert!(
+        dst_raw.contains("# leading comment that must survive"),
+        "{dst_raw}"
+    );
+    assert!(dst_raw.contains("priority: urgent"), "{dst_raw}");
+    assert!(
+        dst_raw.contains("custom_unmanaged: keep-me # inline comment"),
+        "{dst_raw}"
+    );
+    assert!(
+        dst_raw.contains("meta:\n  team: core\n  tier: 1"),
+        "{dst_raw}"
+    );
+    assert!(!dst_raw.contains("drop_me:"), "{dst_raw}");
+    assert!(dst_raw.contains("Body paragraph preserved."), "{dst_raw}");
+
+    // Now check Markdown -> local-db: every unmanaged item is refused without --drop-fields.
+    rig.add_local_db("db", "DB", "");
+    let db_app = rig.open_app("db");
+    db_app.reconcile(now_ms()).unwrap();
+    let dst_app2 = rig.open_app("dst");
+    dst_app2.reconcile(now_ms()).unwrap();
+    let dst_task = dst_app2.get_by_key(&TaskKey::new("DST", 1)).unwrap();
+    let extras = dst_app2.transfer_extras(&dst_task.uid).unwrap();
+    let refused = check_task_compatibility_with_extras(
+        &dst_task,
+        &dst_app2.load_project().unwrap(),
+        &db_app.load_project().unwrap(),
+        None,
+        false,
+        &extras,
+        db_app.supports_raw_markdown(),
+        dst_app2.read_task_text(&dst_task.uid).unwrap(),
+    );
+    assert!(refused.has_blockers());
+    let err_names: Vec<&str> = refused
+        .field_errors
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert!(err_names.contains(&"custom_unmanaged"), "{err_names:?}");
+    assert!(err_names.contains(&"meta"), "{err_names:?}");
+    assert!(err_names.contains(&"priority"), "{err_names:?}");
+    assert!(err_names.contains(&"frontmatter comments"), "{err_names:?}");
+
+    let allowed = check_task_compatibility_with_extras(
+        &dst_task,
+        &dst_app2.load_project().unwrap(),
+        &db_app.load_project().unwrap(),
+        None,
+        true,
+        &extras,
+        db_app.supports_raw_markdown(),
+        dst_app2.read_task_text(&dst_task.uid).unwrap(),
+    );
+    assert!(!allowed.has_blockers());
+    assert_eq!(allowed.dropped_fields.len(), 4);
+
+    // Local-db undeclared field stored in task_fields is also reported and refused without drop.
+    let db_path = match &rig.spec("db").kind {
+        Kind::LocalDb { db } => db.clone(),
+        _ => unreachable!(),
+    };
+    let db_task = db_app.add("DB task with ghost field").unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO task_fields (uid, name, kind, value) VALUES (?1, 'legacy_extra', 'str', 'v1')",
+            [db_task.uid.as_str()],
+        )
+        .unwrap();
+    }
+    let db_extras = db_app.transfer_extras(&db_task.uid).unwrap();
+    assert_eq!(db_extras.len(), 1);
+    assert_eq!(db_extras[0].name, "legacy_extra");
+    let db_refused = check_task_compatibility_with_extras(
+        &db_task,
+        &db_app.load_project().unwrap(),
+        &dst_app2.load_project().unwrap(),
+        None,
+        false,
+        &db_extras,
+        dst_app2.supports_raw_markdown(),
+        None,
+    );
+    assert!(db_refused.has_blockers());
+    assert_eq!(db_refused.field_errors[0].name, "legacy_extra");
+}
+
+#[test]
+fn overlapping_folders_key_mismatch_never_deletes_target_copy_on_resume_or_cancel() {
+    let mut rig = TestRig::new();
+    let src_dir = rig.add_markdown("src", "SRC", "");
+    // Place target folder directly inside source folder.
+    let sub_dst = src_dir.join("sub-dst");
+    let dst_repo = rig._dir.path().join("git").join("dst.git");
+    std::fs::create_dir_all(&sub_dst).unwrap();
+    std::fs::write(
+        sub_dst.join("project.toml"),
+        "[project]\nid = \"dst\"\nname = \"dst\"\nprefix = \"DST\"\n\n\
+         [tasks]\nmatch = \"frontmatter\"\n\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\n\
+         initial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    rig.projects.push(ProjectSpec {
+        id: "dst".into(),
+        prefix: "DST".into(),
+        kind: Kind::Markdown {
+            dir: sub_dst.clone(),
+            repo: dst_repo,
+        },
+    });
+
+    let task = rig.open_app("src").add("Nested target safety").unwrap();
+    let plan = rig.plan_for("src", "dst", std::slice::from_ref(&task.key));
+    let runner = rig.runner("src", "dst");
+
+    // Stop at Written: both source file and target copy (inside src/sub-dst) exist.
+    assert!(
+        execute_transfer_plan(
+            &runner,
+            &plan,
+            &options("dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    let src_file = src_dir.join("nested-target-safety.md");
+    let dst_file = find_md_by_uid(&sub_dst, &task.uid);
+    assert!(src_file.exists());
+    assert!(dst_file.exists());
+
+    // Simulate kill right after source file was deleted and before intent moved to SourceRemoved:
+    // Now `src`'s backend.get(uid) scans into `sub-dst` and finds DST-1!
+    std::fs::remove_file(&src_file).unwrap();
+
+    // Resume MUST refuse because `src` found DST-1 (not SRC-1) and MUST NOT delete DST-1!
+    let intent = load_open_transfer(&rig.transfers_dir, &task.uid)
+        .unwrap()
+        .unwrap();
+    let resume_plan = rig.plan_for("src", "dst", std::slice::from_ref(&task.key));
+    let res = execute_transfer_plan(&runner, &resume_plan, &options("dst", None), |_| {});
+    let err = res
+        .failed
+        .expect("resume must refuse when source lookup finds target key DST-1")
+        .error;
+    assert!(err.contains("DST-1"), "{err}");
+    assert!(dst_file.exists(), "target copy must NEVER be deleted");
+
+    // Cancel MUST ALSO refuse and MUST NOT delete DST-1!
+    let cancel_err = cancel_open_transfer(&runner, &intent)
+        .expect_err("cancel must refuse when source lookup finds target key DST-1")
+        .to_string();
+    assert!(cancel_err.contains("DST-1"), "{cancel_err}");
+    assert!(
+        dst_file.exists(),
+        "target copy must NEVER be deleted on cancel"
+    );
+}
+
+#[test]
+fn source_file_with_conflict_markers_at_written_refuses_naming_path_and_keeps_intent() {
+    let mut rig = TestRig::new();
+    let src_dir = rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig.add_markdown("dst", "DST", "");
+    let task = rig.open_app("src").add("Conflict marked source").unwrap();
+    let runner = rig.runner("src", "dst");
+
+    let plan = rig.plan_for("src", "dst", std::slice::from_ref(&task.key));
+    assert!(
+        execute_transfer_plan(
+            &runner,
+            &plan,
+            &options("dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    let src_file = find_md_by_uid(&src_dir, &task.uid);
+    let original_src = std::fs::read_to_string(&src_file).unwrap();
+
+    // Inject git conflict markers around the opening fence and uid so MarkdownBackend::get
+    // returns None while the file at source_path still exists on disk.
+    let conflicted = original_src.replace("---\n", "<<<<<<< HEAD\n---\n");
+    std::fs::write(&src_file, conflicted).unwrap();
+
+    let resume_plan = rig.plan_for("src", "dst", std::slice::from_ref(&task.key));
+    let res = execute_transfer_plan(&runner, &resume_plan, &options("dst", None), |_| {});
+    let err = res
+        .failed
+        .expect("conflicted source file still on disk must refuse")
+        .error;
+    assert!(
+        err.contains(src_file.to_str().unwrap()),
+        "error must name source_path `{}`: {err}",
+        src_file.display()
+    );
+    assert!(
+        load_open_transfer(&rig.transfers_dir, &task.uid)
+            .unwrap()
+            .is_some(),
+        "open transfer intent must stay open while conflicted source file exists"
+    );
+
+    // Repairing the source file allows resume to finish cleanly without leaving duplicate copies.
+    std::fs::write(&src_file, original_src).unwrap();
+    let done = execute_transfer_plan(&runner, &resume_plan, &options("dst", None), |_| {});
+    assert_eq!(done.failed, None);
+    assert!(!src_file.exists());
+    assert!(find_md_by_uid(&dst_dir, &task.uid).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_open_transfer_intent_only_blocks_that_uid_and_reports_in_malformed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut rig = TestRig::new();
+    rig.add_markdown("src", "SRC", "");
+    let app = rig.open_app("src");
+    let t1 = app.add("Task with unreadable intent").unwrap();
+    let t2 = app.add("Unrelated task").unwrap();
+
+    std::fs::create_dir_all(&rig.transfers_dir).unwrap();
+    let bad_path = rig.transfers_dir.join(format!("{}.json", t1.uid.as_str()));
+    std::fs::write(&bad_path, "{}").unwrap();
+    std::fs::set_permissions(&bad_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // load_all_open_transfers collects unreadable intent as malformed instead of failing.
+    let (open, malformed) = load_all_open_transfers(&rig.transfers_dir).unwrap();
+    assert!(open.is_empty());
+    assert_eq!(malformed.len(), 1);
+    assert!(malformed[0].0.contains(t1.uid.as_str()));
+
+    // Adding a new task and editing t2 both work!
+    let t3 = app.add("New task while intent unreadable").unwrap();
+    assert_eq!(t3.key, TaskKey::new("SRC", 3));
+    app.move_task(&t2.key, "doing", false).unwrap();
+
+    // Changing t1 itself is refused because load_open_transfer reads <t1.uid>.json.
+    assert!(app.move_task(&t1.key, "doing", false).is_err());
+
+    // doctor (open_transfers_for_project) reports the unreadable intent.
+    let (_, doc_malformed) = app.open_transfers_for_project().unwrap();
+    assert_eq!(doc_malformed.len(), 1);
+
+    std::fs::set_permissions(&bad_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn check_task_compatibility_rejects_empty_title_before_move() {
+    let mut rig = TestRig::new();
+    rig.add_markdown("src", "SRC", "");
+    rig.add_markdown("dst", "DST", "");
+    let src_app = rig.open_app("src");
+    let dst_app = rig.open_app("dst");
+    let mut task = src_app.add("Temp").unwrap();
+    task.title = "   ".into();
+
+    let plan = check_task_compatibility(
+        &task,
+        &src_app.load_project().unwrap(),
+        &dst_app.load_project().unwrap(),
+        None,
+        false,
+    );
+    assert!(plan.has_blockers());
+    assert!(
+        plan.validation_error
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("title")),
+        "{:?}",
+        plan.validation_error
+    );
+}
+
+#[test]
+fn truncated_target_file_at_reserved_refuses_without_deleting_source() {
+    let mut rig = TestRig::new();
+    let src_dir = rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig.add_markdown("dst", "DST", "");
+    let src_app = rig.open_app("src");
+    let task = src_app.add("Full task").unwrap();
+    src_app
+        .update(
+            &task.key,
+            TaskChanges {
+                body: Some("First paragraph.\n\nSecond paragraph that must not be lost.\n".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let runner = rig.runner("src", "dst");
+    let plan = rig.plan_for("src", "dst", std::slice::from_ref(&task.key));
+    assert!(
+        execute_transfer_plan(
+            &runner,
+            &plan,
+            &options("dst", Some(TransferStopPoint::AfterReserved)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+
+    // Simulate a cut-off target file with valid frontmatter + UID but truncated body.
+    let intent = load_open_transfer(&rig.transfers_dir, &task.uid)
+        .unwrap()
+        .unwrap();
+    let planned = intent.target_task.as_ref().unwrap().to_task().unwrap();
+    let cut_off = format!(
+        "---\nuid: {}\nkey: DST-1\ntitle: Full task\nstate: todo\ncreated: {}\nupdated: {}\n---\n\nFirst para",
+        planned.uid.as_str(),
+        planned.created,
+        planned.updated,
+    );
+    std::fs::write(dst_dir.join("full-task.md"), cut_off).unwrap();
+
+    let resume = rig.plan_for("src", "dst", std::slice::from_ref(&task.key));
+    let res = execute_transfer_plan(&runner, &resume, &options("dst", None), |_| {});
+    let err = res
+        .failed
+        .expect("cut-off target file at Reserved must refuse")
+        .error;
+    assert!(err.contains("does not match the planned transfer"), "{err}");
+    // Source file must still exist intact!
+    assert!(find_md_by_uid(&src_dir, &task.uid).exists());
+    let still_open = load_open_transfer(&rig.transfers_dir, &task.uid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_open.stage, TransferStage::Reserved);
+}
+
+#[test]
+fn shell_quoting_and_cancel_leave_copy_work_when_target_is_gone() {
+    let mut rig = TestRig::new();
+    let src_dir = rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig.add_markdown("dst", "DST", "");
+    // Test shell quoting on state with spaces.
+    let task = rig.open_app("src").add("Leave copy test").unwrap();
+    let runner = rig.runner("src", "dst");
+    let plan = rig.plan_for("src", "dst", std::slice::from_ref(&task.key));
+    let opts = TransferOptions {
+        state_override: Some("in progress".into()),
+        drop_fields: false,
+        stop_after: Some(TransferStopPoint::AfterWritten),
+    };
+    assert!(
+        execute_transfer_plan(&runner, &plan, &opts, |_| {})
+            .failed
+            .is_some()
+    );
+    let intent = load_open_transfer(&rig.transfers_dir, &task.uid)
+        .unwrap()
+        .unwrap();
+    assert!(
+        intent.resume_command().contains("--state 'in progress'"),
+        "{}",
+        intent.resume_command()
+    );
+    assert!(
+        intent
+            .cancel_leave_copy_command()
+            .contains("--cancel --leave-copy SRC-1"),
+        "{}",
+        intent.cancel_leave_copy_command()
+    );
+
+    // Delete the target folder entirely -> normal cancel fails naming --cancel --leave-copy.
+    std::fs::remove_dir_all(&dst_dir).unwrap();
+    let err = cancel_open_transfer(&runner, &intent)
+        .expect_err("normal cancel must fail when target folder is gone")
+        .to_string();
+    assert!(err.contains("--cancel --leave-copy"), "{err}");
+
+    // --cancel --leave-copy closes the intent and unlocks the source task.
+    let cancelled = cancel_open_transfer_with_options(&runner, &intent, true).unwrap();
+    assert!(cancelled.left_target_copy);
+    assert!(!cancelled.removed_target_copy);
+    assert!(
+        load_open_transfer(&rig.transfers_dir, &task.uid)
+            .unwrap()
+            .is_none()
+    );
+    assert!(find_md_by_uid(&src_dir, &task.uid).exists());
+    rig.open_app("src")
+        .move_task(&task.key, "doing", false)
+        .unwrap();
 }

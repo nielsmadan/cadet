@@ -94,7 +94,11 @@ The body is everything after the closing fence, kept verbatim.
 
 When a task is transferred out of a Markdown project, Cadet writes a forwarding record to
 `transferred/<KEY>.toml` beside `project.toml` (written atomically via a hidden `.tmp` file and
-renamed into place). Because `transferred/` is a non-hidden directory and holds one `.toml` file
+renamed into place). Markdown-to-Markdown transfers preserve the source file's raw frontmatter
+(including unmanaged keys, nested maps, comments, and non-standard priorities) by splicing only the
+fields the move changes (`key`, `updated`, a mapped `state`, and any dropped declared fields) into
+a temporary file before linking it into place without overwriting existing files. Because
+`transferred/` is a non-hidden directory and holds one `.toml` file
 per key, sync tools replicate it cleanly, concurrent moves on two machines merge without conflict,
 and older Cadet versions ignore `.toml` files during Markdown scans. Each file stores `key`,
 `uid`, `to_project`, `to_key`, and `transferred_at`. Reconcile floors the project's `high_water`

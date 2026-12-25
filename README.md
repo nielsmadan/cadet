@@ -133,8 +133,11 @@ cadet transfer DEMO-1 DEMO-2 --to work
 cadet transfer DEMO-3 --to work --state todo --drop-fields
 ```
 
-Every named task is checked before the first is moved. If a task's state or custom fields do not
-fit the target project, the command lists the mismatches by task and refuses until you pass
+Every named task is checked before the first is moved. Markdown-to-Markdown transfers keep
+unmanaged frontmatter keys, nested maps, comments, and non-standard priorities intact; when moving
+to `local-db` (or from `local-db` with undeclared fields), anything the target cannot store is
+reported alongside incompatible fields. If a task's state, fields, or unmanaged data do not fit
+the target project, the command lists the mismatches by task and refuses until you pass
 `--state <state>` and/or `--drop-fields`. Claimed tasks keep their `owner`, and the preview says
 so.
 
@@ -149,9 +152,10 @@ Each transfer writes a crash-safe intent under `<cadet home>/transfers/` before 
 target or source. If interrupted at any point, re-running the same `cadet transfer` command
 finishes it; while open, the source task cannot be changed or claimed, `cadet doctor` reports the
 open transfer, and `cadet transfer --cancel <KEY>` rolls back an unfinished move whose source is
-still intact and whose target copy has not been edited. `cadet undo` refuses to
-revert a transfer (which would otherwise leave a second copy) and prints the reverse `cadet
-transfer` command instead.
+still intact and whose target copy has not been edited (pass `--cancel --leave-copy <KEY>` if the
+target project is gone and you need to close the transfer and keep the source). `cadet undo`
+refuses to revert a transfer (which would otherwise leave a second copy) and prints the reverse
+`cadet transfer` command instead.
 
 ## Claiming work
 

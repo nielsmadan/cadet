@@ -1056,12 +1056,13 @@ fn check_no_open_transfers_for_project_rm(root: &Path, id: &str) -> Result<(), S
             ));
         }
         return Err(format!(
-            "cannot remove project `{id}` while {}/{} has an unfinished transfer to `{}` — finish it with `{}` or cancel with `{}`",
+            "cannot remove project `{id}` while {}/{} has an unfinished transfer to `{}` — finish it with `{}`, cancel with `{}`, or if the target is gone use `{}`",
             intent.source_project,
             intent.source_key,
             intent.target_project,
             intent.resume_command(),
             intent.cancel_command(),
+            intent.cancel_leave_copy_command(),
         ));
     }
     Ok(())

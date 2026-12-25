@@ -45,6 +45,7 @@ These items are current limitations, not implemented behavior.
 - On a remote client, `ls --eligible` cannot see prerequisites in projects the server does not serve and keeps those tasks out of the eligible list, while `claim` sends the request to the server so the server decides against all projects there.
 - On a standalone server, the check before a deletion covers only the projects the source shows; a task in a project hidden by the source's filter can still lose its prerequisite.
 - `cadet transfer` currently moves tasks between local projects on this machine; moving to or from a remote project, or between two projects of a source from another machine, is refused.
+- An older Cadet's `undo` right after a transfer ignores the `cadet-transfer` marker and takes the moved task out of the target again (or restores a second copy in the source); move tasks back with `cadet transfer` before downgrading, or do not run `undo` there.
 - A second copy of a task UID in another local project is noticed only once Cadet has opened the project that holds it (Cadet does not scan every other project on every claim).
 - Offline or cached `show` and `ls` (e.g. an unreachable remote or `cadet-desktop` display) resolve same-source prerequisites from `index.db` (reporting unloaded peers as `not_loaded_yet`), while cached reads of local or standalone remote projects report foreign prerequisites as `missing`.
 

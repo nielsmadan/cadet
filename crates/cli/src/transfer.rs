@@ -4,12 +4,14 @@ use crate::{
     known_projects, lock_project, open_app_with_remote, output, terminal_safe,
 };
 use cadet_app::{
-    AlreadyMoved, App, AppError, CancelResult, OpenTransfer, TaskPlan, TransferExecutionReport,
-    TransferOptions, TransferPlan, TransferRunner, TransferStage, TransferredItem,
-    cancel_open_transfer, check_task_compatibility, execute_transfer_plan, load_all_open_transfers,
-    topological_order,
+    AlreadyMoved, App, AppError, CancelResult, OpenTransfer, TaskPlan, TransferDestination,
+    TransferExecutionReport, TransferOptions, TransferPlan, TransferRunner, TransferStage,
+    TransferredItem, cancel_open_transfer_with_options, check_task_compatibility_with_extras,
+    execute_transfer_plan, load_all_open_transfers, topological_order,
 };
-use cadet_core::{BackendError, ProjectConfig, Revision, Task, TaskKey, TaskUid, TransferRecord};
+use cadet_core::{
+    BackendError, ProjectConfig, Revision, Task, TaskKey, TaskUid, TransferExtra, TransferRecord,
+};
 use cadet_registry::{BackendKind, Project, Registry};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -22,13 +24,14 @@ pub(crate) struct TransferArgs {
     pub state: Option<String>,
     pub drop_fields: bool,
     pub cancel: bool,
+    pub leave_copy: bool,
     pub json: bool,
 }
 
 struct CliTransferRunner<'a> {
     reg: &'a Registry,
     source: &'a Project,
-    target: &'a Project,
+    target: Option<&'a Project>,
     transfers_dir: PathBuf,
 }
 
@@ -42,7 +45,10 @@ impl TransferRunner for CliTransferRunner<'_> {
     }
 
     fn with_target<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError> {
-        run_locked(self.reg, self.target, f)
+        let target = self
+            .target
+            .ok_or_else(|| AppError::Refused("target project is not available".into()))?;
+        run_locked(self.reg, target, f)
     }
 
     fn lock_transfer(&self) -> Result<Box<dyn std::any::Any>, AppError> {
@@ -105,6 +111,8 @@ struct PreviewTaskOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     due_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    validation_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     already_moved_to: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     resuming: bool,
@@ -166,6 +174,90 @@ struct CancelledItemOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     target_key: Option<String>,
     removed_target_copy: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    left_target_copy: bool,
+}
+
+fn canonicalize_or_ancestor(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut cur = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return abs,
+        }
+    }
+}
+
+fn check_non_overlapping_projects(source: &Project, target: &Project) -> Result<(), String> {
+    let (Some(src_place), Some(dst_place)) = (source.place(), target.place()) else {
+        return Ok(());
+    };
+    let src_store = canonicalize_or_ancestor(&src_place.store);
+    let dst_store = canonicalize_or_ancestor(&dst_place.store);
+    let src_config = canonicalize_or_ancestor(&src_place.config);
+    let dst_config = canonicalize_or_ancestor(&dst_place.config);
+    if src_config == dst_config {
+        return Err(format!(
+            "cannot transfer between `{}` and `{}`: both projects share config `{}`",
+            source.id,
+            target.id,
+            src_config.display()
+        ));
+    }
+    match (source.backend, target.backend) {
+        (BackendKind::Markdown, BackendKind::Markdown)
+            if src_store == dst_store
+                || src_store.starts_with(&dst_store)
+                || dst_store.starts_with(&src_store) =>
+        {
+            return Err(format!(
+                "cannot transfer between `{}` ({}) and `{}` ({}): their folders overlap",
+                source.id,
+                src_store.display(),
+                target.id,
+                dst_store.display()
+            ));
+        }
+        (BackendKind::LocalDb, BackendKind::LocalDb) if src_store == dst_store => {
+            return Err(format!(
+                "cannot transfer between `{}` and `{}`: both projects use database `{}`",
+                source.id,
+                target.id,
+                src_store.display()
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn leave_copy_hint_for_target(
+    transfers_dir: &Path,
+    source_id: &str,
+    target_id: &str,
+) -> Option<String> {
+    let (open, _) = load_all_open_transfers(transfers_dir).ok()?;
+    let intent = open.into_iter().find(|i| {
+        i.source_project == source_id
+            && i.target_project == target_id
+            && i.stage != TransferStage::SourceRemoved
+    })?;
+    Some(format!(
+        " — if `{target_id}` is gone, close the open transfer and keep the source with `{}`",
+        intent.cancel_leave_copy_command()
+    ))
 }
 
 pub(crate) fn run(
@@ -189,9 +281,10 @@ pub(crate) fn run(
     }
 
     if args.cancel {
-        return run_cancel(reg, source, &args.keys, args.json);
+        return run_cancel(reg, source, &args.keys, args.leave_copy, args.json);
     }
 
+    let transfers_dir = reg.root.join("transfers");
     let to_id = args
         .to
         .as_deref()
@@ -206,8 +299,18 @@ pub(crate) fn run(
             format!("transferring to remote project `{to_id}` is not supported yet").into(),
         );
     }
-    let target = find_project(reg, &to_id)?
-        .ok_or_else(|| format!("unknown project `{to_id}` (known: {})", known_projects(reg)))?;
+    let target = match find_project(reg, &to_id)? {
+        Some(project) => project,
+        None => {
+            let hint =
+                leave_copy_hint_for_target(&transfers_dir, &source.id, &to_id).unwrap_or_default();
+            return Err(format!(
+                "unknown project `{to_id}` (known: {}){hint}",
+                known_projects(reg)
+            )
+            .into());
+        }
+    };
     if target.id == source.id {
         return Err(format!("cannot transfer tasks to the same project `{}`", source.id).into());
     }
@@ -218,14 +321,28 @@ pub(crate) fn run(
         )
         .into());
     }
+    check_non_overlapping_projects(source, &target)?;
 
     let now = jiff_now_ms();
-    let transfers_dir = reg.root.join("transfers");
 
     let source_data =
-        read_source_for_transfer(reg, source, &target, &args.keys, &transfers_dir, now)?;
+        match read_source_for_transfer(reg, source, &target, &args.keys, &transfers_dir, now) {
+            Ok(data) => data,
+            Err(err) => {
+                let hint = leave_copy_hint_for_target(&transfers_dir, &source.id, &target.id)
+                    .unwrap_or_default();
+                return Err(format!("{err}{hint}").into());
+            }
+        };
 
-    let dst_cfg = read_target_config(reg, &target, now)?;
+    let (dst_cfg, target_supports_raw) = match read_target_config(reg, &target, now) {
+        Ok(res) => res,
+        Err(err) => {
+            let hint = leave_copy_hint_for_target(&transfers_dir, &source.id, &target.id)
+                .unwrap_or_default();
+            return Err(format!("{err}{hint}").into());
+        }
+    };
     if let Some(state) = &args.state
         && !dst_cfg.workflow.states.iter().any(|s| s == state)
     {
@@ -240,7 +357,13 @@ pub(crate) fn run(
     let mut items = Vec::new();
     for resolved in source_data.resolved {
         match resolved {
-            SourceItem::Live { task, resuming } => {
+            SourceItem::Live {
+                task,
+                source_text,
+                source_extras,
+                source_path,
+                resuming,
+            } => {
                 let effective_state = args.state.as_deref().or_else(|| {
                     resuming
                         .as_deref()
@@ -248,13 +371,17 @@ pub(crate) fn run(
                 });
                 let effective_drop =
                     args.drop_fields || resuming.as_deref().is_some_and(|i| i.drop_fields);
-                let mut plan = check_task_compatibility(
+                let mut plan = check_task_compatibility_with_extras(
                     &task,
                     &source_data.src_cfg,
                     &dst_cfg,
                     effective_state,
                     effective_drop,
+                    &source_extras,
+                    target_supports_raw,
+                    source_text,
                 );
+                plan.source_path = source_path;
                 plan.resuming = resuming.map(|i| *i);
                 items.push(plan);
             }
@@ -284,6 +411,9 @@ pub(crate) fn run(
                     uid,
                     from_key,
                     source_revision: Revision::from_raw(intent.source_revision.clone()),
+                    source_text: intent.source_text.clone(),
+                    source_path: intent.source_path.clone(),
+                    dropped_frontmatter_keys: intent.dropped_frontmatter_keys.clone(),
                     title: target_task.title.clone(),
                     source_state: intent
                         .state_mapped_from
@@ -298,6 +428,7 @@ pub(crate) fn run(
                     field_errors: Vec::new(),
                     missing_required_fields: Vec::new(),
                     due_error: None,
+                    validation_error: None,
                     source_task: target_task,
                     resuming: Some(intent),
                     already_moved: None,
@@ -325,6 +456,9 @@ pub(crate) fn run(
                     from_key: record.from_key,
                     source_revision: Revision::from_raw(String::new()),
                     source_task: placeholder,
+                    source_text: None,
+                    source_path: None,
+                    dropped_frontmatter_keys: Vec::new(),
                     title: String::new(),
                     source_state: String::new(),
                     target_state: String::new(),
@@ -336,6 +470,7 @@ pub(crate) fn run(
                     field_errors: Vec::new(),
                     missing_required_fields: Vec::new(),
                     due_error: None,
+                    validation_error: None,
                     resuming: None,
                     already_moved: Some(AlreadyMoved {
                         to_project: record.to_project,
@@ -372,7 +507,7 @@ pub(crate) fn run(
     let runner = CliTransferRunner {
         reg,
         source,
-        target: &target,
+        target: Some(&target),
         transfers_dir,
     };
     let options = TransferOptions {
@@ -404,8 +539,10 @@ pub(crate) fn run(
                 ));
             } else {
                 failed.error.push_str(&format!(
-                    " — task stays locked while transfer is open; finish with `{resume_cmd}` or cancel with `{}`",
-                    intent.cancel_command()
+                    " — task stays locked while transfer is open; finish with `{resume_cmd}`, cancel with `{}`, or if `{}` is gone use `{}`",
+                    intent.cancel_command(),
+                    intent.target_project,
+                    intent.cancel_leave_copy_command()
                 ));
             }
         }
@@ -434,6 +571,9 @@ pub(crate) fn run(
 enum SourceItem {
     Live {
         task: Box<Task>,
+        source_text: Option<String>,
+        source_extras: Vec<TransferExtra>,
+        source_path: Option<String>,
         resuming: Option<Box<OpenTransfer>>,
     },
     ResumeSourceRemoved {
@@ -444,9 +584,26 @@ enum SourceItem {
     },
 }
 
+enum LockedSourceItem {
+    Ready(SourceItem),
+    PendingTransferRecord(TransferRecord),
+}
+
 struct SourcePreflight {
     src_cfg: ProjectConfig,
     resolved: Vec<SourceItem>,
+}
+
+fn malformed_intent_for_uid<'a>(
+    malformed: &'a [(String, String)],
+    uid: &TaskUid,
+) -> Option<&'a (String, String)> {
+    malformed.iter().find(|(path, _)| {
+        Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem == uid.as_str())
+    })
 }
 
 fn read_source_for_transfer(
@@ -460,7 +617,7 @@ fn read_source_for_transfer(
     struct LockedSourcePreflight {
         app: App,
         src_cfg: ProjectConfig,
-        resolved: Vec<SourceItem>,
+        items: Vec<LockedSourceItem>,
         moving_uids: BTreeSet<TaskUid>,
         resuming_uids: BTreeSet<TaskUid>,
     }
@@ -481,9 +638,6 @@ fn read_source_for_transfer(
         }
         let src_cfg = app.load_project()?;
         let (open_all, malformed_intents) = load_all_open_transfers(transfers_dir)?;
-        if let Some((path, reason)) = malformed_intents.first() {
-            return Err(format!("malformed transfer intent `{path}`: {reason}").into());
-        }
         let transfers = app.list_transfers()?;
         let summaries = app.cached_task_summaries()?;
 
@@ -513,7 +667,7 @@ fn read_source_for_transfer(
 
         let mut seen_keys: BTreeSet<TaskKey> = BTreeSet::new();
         let mut seen_uids: BTreeSet<TaskUid> = BTreeSet::new();
-        let mut resolved: Vec<SourceItem> = Vec::new();
+        let mut items: Vec<LockedSourceItem> = Vec::new();
         let mut moving_uids: BTreeSet<TaskUid> = BTreeSet::new();
         let mut resuming_uids: BTreeSet<TaskUid> = BTreeSet::new();
 
@@ -525,6 +679,9 @@ fn read_source_for_transfer(
                 let uid = task.uid.clone();
                 if !seen_uids.insert(uid.clone()) {
                     continue;
+                }
+                if let Some((path, reason)) = malformed_intent_for_uid(&malformed_intents, &uid) {
+                    return Err(format!("malformed transfer intent `{path}`: {reason}").into());
                 }
                 let open = open_by_uid.get(uid.as_str()).copied().cloned();
                 if let Some(ref intent) = open {
@@ -540,11 +697,17 @@ fn read_source_for_transfer(
                     }
                     resuming_uids.insert(uid.clone());
                 }
+                let source_text = app.read_task_text(&uid)?;
+                let source_extras = app.transfer_extras(&uid)?;
+                let source_path = app.task_location_path(&uid)?;
                 moving_uids.insert(uid);
-                resolved.push(SourceItem::Live {
+                items.push(LockedSourceItem::Ready(SourceItem::Live {
                     task: Box::new(task),
+                    source_text,
+                    source_extras,
+                    source_path,
                     resuming: open.map(Box::new),
-                });
+                }));
                 continue;
             }
 
@@ -564,27 +727,18 @@ fn read_source_for_transfer(
                 if seen_uids.insert(uid.clone()) {
                     resuming_uids.insert(uid.clone());
                     moving_uids.insert(uid);
-                    resolved.push(SourceItem::ResumeSourceRemoved {
+                    items.push(LockedSourceItem::Ready(SourceItem::ResumeSourceRemoved {
                         intent: Box::new(intent.clone()),
-                    });
+                    }));
                 }
                 continue;
             }
 
             if let Some(&rec) = transfer_by_key.get(&candidate_key) {
-                if rec.to_project == target.id {
-                    if seen_uids.insert(rec.uid.clone()) {
-                        resolved.push(SourceItem::AlreadyMoved {
-                            record: rec.clone(),
-                        });
-                    }
-                    continue;
+                if seen_uids.insert(rec.uid.clone()) {
+                    items.push(LockedSourceItem::PendingTransferRecord(rec.clone()));
                 }
-                return Err(format!(
-                    "{} was already transferred to {}/{}",
-                    rec.from_key, rec.to_project, rec.to_key
-                )
-                .into());
+                continue;
             }
 
             return Err(AppError::NoSuchKey(candidate_key.to_string()).into());
@@ -593,7 +747,7 @@ fn read_source_for_transfer(
         Ok(LockedSourcePreflight {
             app,
             src_cfg,
-            resolved,
+            items,
             moving_uids,
             resuming_uids,
         })
@@ -603,10 +757,73 @@ fn read_source_for_transfer(
     let LockedSourcePreflight {
         app,
         src_cfg,
-        resolved,
+        items,
         moving_uids,
         resuming_uids,
     } = res?;
+
+    let mut resolved = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            LockedSourceItem::Ready(ready) => resolved.push(ready),
+            LockedSourceItem::PendingTransferRecord(rec) => {
+                let followed = app.resolve_transferred_key(&rec.from_key)?;
+                let Some(followed) = followed else {
+                    return Err(AppError::NoSuchKey(rec.from_key.to_string()).into());
+                };
+                match followed.destination {
+                    TransferDestination::Live { project, key, .. }
+                    | TransferDestination::Remote { project, key }
+                        if project == target.id =>
+                    {
+                        resolved.push(SourceItem::AlreadyMoved {
+                            record: TransferRecord {
+                                from_key: rec.from_key,
+                                uid: rec.uid,
+                                to_project: project,
+                                to_key: key,
+                                transferred_at: rec.transferred_at,
+                            },
+                        });
+                    }
+                    TransferDestination::Live { project, key, .. }
+                    | TransferDestination::Remote { project, key } => {
+                        return Err(format!(
+                            "{} was already transferred out and is now {project}/{key}",
+                            rec.from_key
+                        )
+                        .into());
+                    }
+                    TransferDestination::DeletedAt { project, key } => {
+                        return Err(format!(
+                            "{} was transferred to {project}/{key} and later deleted",
+                            rec.from_key
+                        )
+                        .into());
+                    }
+                    TransferDestination::Unreadable {
+                        project,
+                        key,
+                        reason,
+                    } => {
+                        return Err(format!(
+                            "{} was transferred toward {project}/{key}, which could not be read: {reason}",
+                            rec.from_key
+                        )
+                        .into());
+                    }
+                    TransferDestination::RecordedOnly { project, key } => {
+                        return Err(format!(
+                            "{} was already transferred to {project}/{key}",
+                            rec.from_key
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+    }
+
     app.check_all_other_local_projects_readable(&moving_uids, &target.id, &resuming_uids)?;
     Ok(SourcePreflight { src_cfg, resolved })
 }
@@ -615,10 +832,10 @@ fn read_target_config(
     reg: &Registry,
     target: &Project,
     now: i64,
-) -> Result<ProjectConfig, Box<dyn std::error::Error>> {
+) -> Result<(ProjectConfig, bool), Box<dyn std::error::Error>> {
     let lock = lock_project(reg, target)?;
     let mut stderr = Vec::new();
-    let res = (|| -> Result<ProjectConfig, Box<dyn std::error::Error>> {
+    let res = (|| -> Result<(ProjectConfig, bool), Box<dyn std::error::Error>> {
         let app = open_app_with_remote(reg, target, &lock, None, &mut stderr)?;
         let report = app.reconcile(now)?;
         collect_reconcile_warnings(&report, &mut stderr);
@@ -630,7 +847,7 @@ fn read_target_config(
             )
             .into());
         }
-        Ok(app.load_project()?)
+        Ok((app.load_project()?, app.supports_raw_markdown()))
     })();
     drop(lock);
     output::write_stderr_lines(&stderr);
@@ -641,13 +858,11 @@ fn run_cancel(
     reg: &Registry,
     source: &Project,
     raw_keys: &[String],
+    leave_copy: bool,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let transfers_dir = reg.root.join("transfers");
     let (open_all, malformed) = load_all_open_transfers(&transfers_dir)?;
-    if let Some((path, reason)) = malformed.first() {
-        return Err(format!("malformed transfer intent `{path}`: {reason}").into());
-    }
 
     struct CancelSourceState {
         prefix: String,
@@ -691,6 +906,12 @@ fn run_cancel(
             }
             continue;
         }
+        if let Some(summary) = summaries.iter().find(|s| s.key == key)
+            && let Some(uid) = TaskUid::parse(&summary.uid)
+            && let Some((path, reason)) = malformed_intent_for_uid(&malformed, &uid)
+        {
+            return Err(format!("malformed transfer intent `{path}`: {reason}").into());
+        }
         if let Some(rec) = finished_transfers.iter().find(|r| r.from_key == key) {
             return Err(format!(
                 "cannot cancel {key}: transfer to {}/{} already finished",
@@ -703,27 +924,48 @@ fn run_cancel(
 
     let mut results: Vec<CancelResult> = Vec::new();
     for intent in matched {
-        let target = find_project(reg, &intent.target_project)?.ok_or_else(|| {
-            format!(
-                "cannot cancel {}: target project `{}` is not registered",
-                intent.source_key, intent.target_project
-            )
-        })?;
+        let target = if leave_copy {
+            None
+        } else {
+            let found = find_project(reg, &intent.target_project)?.ok_or_else(|| {
+                format!(
+                    "cannot cancel {}: target project `{}` is not registered — run `{}` to close the transfer and keep the source",
+                    intent.source_key,
+                    intent.target_project,
+                    intent.cancel_leave_copy_command()
+                )
+            })?;
+            Some(found)
+        };
         let runner = CliTransferRunner {
             reg,
             source,
-            target: &target,
+            target: target.as_ref(),
             transfers_dir: transfers_dir.clone(),
         };
-        let done = cancel_open_transfer(&runner, &intent)?;
+        let done = cancel_open_transfer_with_options(&runner, &intent, leave_copy)?;
         if !json {
-            let detail = match (&done.target_key, done.removed_target_copy) {
-                (Some(k), true) => format!(
-                    " (removed {}/{})",
-                    terminal_safe(&done.target_project),
-                    terminal_safe(&k.to_string()),
-                ),
-                _ => String::new(),
+            let detail = if done.left_target_copy {
+                match &done.target_key {
+                    Some(k) => format!(
+                        " (a copy may remain in {}/{})",
+                        terminal_safe(&done.target_project),
+                        terminal_safe(&k.to_string()),
+                    ),
+                    None => format!(
+                        " (a copy may remain in {})",
+                        terminal_safe(&done.target_project),
+                    ),
+                }
+            } else {
+                match (&done.target_key, done.removed_target_copy) {
+                    (Some(k), true) => format!(
+                        " (removed {}/{})",
+                        terminal_safe(&done.target_project),
+                        terminal_safe(&k.to_string()),
+                    ),
+                    _ => String::new(),
+                }
             };
             output::write_stdout_line(&format!(
                 "cancelled transfer of {}{detail}",
@@ -745,6 +987,7 @@ fn run_cancel(
                     target_project: r.target_project,
                     target_key: r.target_key.map(|k| k.to_string()),
                     removed_target_copy: r.removed_target_copy,
+                    left_target_copy: r.left_target_copy,
                 })
                 .collect(),
         };
@@ -797,6 +1040,7 @@ fn print_preview(
                     missing_required_fields: item.missing_required_fields.clone(),
                     state_error: item.state_error.clone(),
                     due_error: item.due_error.clone(),
+                    validation_error: item.validation_error.clone(),
                     already_moved_to: item
                         .already_moved
                         .as_ref()
@@ -865,6 +1109,9 @@ fn print_preview(
         }
         if let Some(err) = &item.due_error {
             output::push_line(&mut out, format_args!("  due: {}", terminal_safe(err)));
+        }
+        if let Some(err) = &item.validation_error {
+            output::push_line(&mut out, format_args!("  invalid: {}", terminal_safe(err)));
         }
         for m in &item.field_errors {
             output::push_line(

@@ -170,6 +170,10 @@ pub struct OpenTransfer {
     pub target_committed: bool,
     #[serde(default)]
     pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_frontmatter_keys: Vec<String>,
     pub stage: TransferStage,
     pub state_override: Option<String>,
     pub drop_fields: bool,
@@ -181,14 +185,28 @@ pub struct OpenTransfer {
     pub created_at: String,
 }
 
+pub fn shell_quote_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '+' | ',')
+        })
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 impl OpenTransfer {
     pub fn resume_command(&self) -> String {
         let mut cmd = format!(
             "cadet --project {} transfer {} --to {}",
-            self.source_project, self.source_key, self.target_project
+            shell_quote_arg(&self.source_project),
+            shell_quote_arg(&self.source_key),
+            shell_quote_arg(&self.target_project),
         );
         if let Some(state) = &self.state_override {
-            cmd.push_str(&format!(" --state {state}"));
+            cmd.push_str(&format!(" --state {}", shell_quote_arg(state)));
         }
         if self.drop_fields {
             cmd.push_str(" --drop-fields");
@@ -199,7 +217,16 @@ impl OpenTransfer {
     pub fn cancel_command(&self) -> String {
         format!(
             "cadet --project {} transfer --cancel {}",
-            self.source_project, self.source_key
+            shell_quote_arg(&self.source_project),
+            shell_quote_arg(&self.source_key),
+        )
+    }
+
+    pub fn cancel_leave_copy_command(&self) -> String {
+        format!(
+            "cadet --project {} transfer --cancel --leave-copy {}",
+            shell_quote_arg(&self.source_project),
+            shell_quote_arg(&self.source_key),
         )
     }
 }
@@ -394,12 +421,17 @@ pub fn load_all_open_transfers(transfers_dir: &Path) -> Result<LoadedOpenTransfe
     let mut intents = Vec::new();
     let mut malformed = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|e| {
-            BackendError::Io(format!(
-                "cannot read transfer directory `{}`: {e}",
-                transfers_dir.display()
-            ))
-        })?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(BackendError::Io(format!(
+                    "cannot read transfer directory `{}`: {e}",
+                    transfers_dir.display()
+                ))
+                .into());
+            }
+        };
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str.starts_with('.') {
@@ -409,29 +441,33 @@ pub fn load_all_open_transfers(transfers_dir: &Path) -> Result<LoadedOpenTransfe
         if path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
-        let ft = entry.file_type().map_err(|e| {
-            BackendError::Io(format!(
-                "cannot inspect transfer intent `{}`: {e}",
-                path.display()
-            ))
-        })?;
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                malformed.push((path.display().to_string(), first_line(&e.to_string())));
+                continue;
+            }
+        };
         if !ft.is_file() {
             malformed.push((path.display().to_string(), "not a regular file".to_string()));
             continue;
         }
-        let raw = std::fs::read_to_string(&path).map_err(|e| {
-            BackendError::Io(format!(
-                "cannot read transfer intent `{}`: {e}",
-                path.display()
-            ))
-        })?;
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                malformed.push((path.display().to_string(), first_line(&e.to_string())));
+                continue;
+            }
+        };
         let stem = path.file_stem().and_then(|s| s.to_str());
         match serde_json::from_str::<OpenTransfer>(&raw) {
             Ok(intent) => match validate_loaded_intent(&intent, stem) {
                 Ok(()) => intents.push(intent),
                 Err(reason) => malformed.push((path.display().to_string(), reason)),
             },
-            Err(e) => malformed.push((path.display().to_string(), e.to_string())),
+            Err(e) => malformed.push((path.display().to_string(), first_line(&e.to_string()))),
         }
     }
     intents.sort_by(|a, b| {
@@ -528,6 +564,9 @@ pub struct TaskPlan {
     pub from_key: TaskKey,
     pub source_revision: Revision,
     pub source_task: Task,
+    pub source_text: Option<String>,
+    pub source_path: Option<String>,
+    pub dropped_frontmatter_keys: Vec<String>,
     pub title: String,
     pub source_state: String,
     pub target_state: String,
@@ -539,6 +578,7 @@ pub struct TaskPlan {
     pub field_errors: Vec<FieldMismatch>,
     pub missing_required_fields: Vec<String>,
     pub due_error: Option<String>,
+    pub validation_error: Option<String>,
     pub resuming: Option<OpenTransfer>,
     pub already_moved: Option<AlreadyMoved>,
 }
@@ -549,6 +589,7 @@ impl TaskPlan {
             || !self.field_errors.is_empty()
             || !self.missing_required_fields.is_empty()
             || self.due_error.is_some()
+            || self.validation_error.is_some()
     }
 }
 
@@ -661,6 +702,7 @@ pub struct CancelResult {
     pub target_project: String,
     pub target_key: Option<TaskKey>,
     pub removed_target_copy: bool,
+    pub left_target_copy: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -736,9 +778,33 @@ pub fn check_task_compatibility(
     state_override: Option<&str>,
     drop_fields: bool,
 ) -> TaskPlan {
+    check_task_compatibility_with_extras(
+        task,
+        src_cfg,
+        dst_cfg,
+        state_override,
+        drop_fields,
+        &[],
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_task_compatibility_with_extras(
+    task: &Task,
+    src_cfg: &ProjectConfig,
+    dst_cfg: &ProjectConfig,
+    state_override: Option<&str>,
+    drop_fields: bool,
+    source_extras: &[TransferExtra],
+    target_supports_raw_markdown: bool,
+    source_text: Option<String>,
+) -> TaskPlan {
     let mut compatible_fields = BTreeMap::new();
     let mut dropped_fields = Vec::new();
     let mut field_errors = Vec::new();
+    let mut dropped_frontmatter_keys = Vec::new();
 
     for (name, value) in &task.fields {
         let rendered = crate::render_field_value(value);
@@ -761,11 +827,48 @@ pub fn check_task_compatibility(
             };
             if drop_fields {
                 dropped_fields.push(mismatch);
+                dropped_frontmatter_keys.push(name.clone());
             } else {
                 field_errors.push(mismatch);
             }
         } else {
             compatible_fields.insert(name.clone(), value.clone());
+        }
+    }
+
+    let preserve_raw_markdown = target_supports_raw_markdown && source_text.is_some();
+    for extra in source_extras {
+        if preserve_raw_markdown {
+            if let Some(fm_key) = &extra.frontmatter_key
+                && dst_cfg.fields.iter().any(|d| d.name == *fm_key)
+            {
+                let mismatch = FieldMismatch {
+                    name: extra.name.clone(),
+                    value: extra.value.clone(),
+                    reason: format!(
+                        "unmanaged value in source collides with declared field `{fm_key}` in target"
+                    ),
+                };
+                if drop_fields {
+                    dropped_fields.push(mismatch);
+                    if !dropped_frontmatter_keys.contains(fm_key) {
+                        dropped_frontmatter_keys.push(fm_key.clone());
+                    }
+                } else {
+                    field_errors.push(mismatch);
+                }
+            }
+            continue;
+        }
+        let mismatch = FieldMismatch {
+            name: extra.name.clone(),
+            value: extra.value.clone(),
+            reason: extra.reason.clone(),
+        };
+        if drop_fields {
+            dropped_fields.push(mismatch);
+        } else {
+            field_errors.push(mismatch);
         }
     }
 
@@ -822,6 +925,26 @@ pub fn check_task_compatibility(
             )
     };
 
+    let preview_state = if state_error.is_none() {
+        target_state.clone()
+    } else {
+        dst_cfg.workflow.initial.clone()
+    };
+    let preview_task = build_target_task(
+        task,
+        TaskKey::new(dst_cfg.prefix.clone(), 1),
+        preview_state,
+        compatible_fields.clone(),
+        task.updated,
+    );
+    let validation_error = match validate_task(&preview_task, dst_cfg) {
+        Ok(()) => None,
+        Err(CoreError::FieldType { ref field, .. }) if missing_required_fields.contains(field) => {
+            None
+        }
+        Err(err) => Some(err.to_string()),
+    };
+
     let owner = match task.fields.get("owner") {
         Some(FieldValue::Str(s)) if !s.trim().is_empty() => Some(s.clone()),
         _ => None,
@@ -832,6 +955,13 @@ pub fn check_task_compatibility(
         from_key: task.key.clone(),
         source_revision: revision(task),
         source_task: task.clone(),
+        source_text: if preserve_raw_markdown {
+            source_text
+        } else {
+            None
+        },
+        source_path: None,
+        dropped_frontmatter_keys,
         title: task.title.clone(),
         source_state: task.state.clone(),
         target_state,
@@ -843,6 +973,7 @@ pub fn check_task_compatibility(
         field_errors,
         missing_required_fields,
         due_error,
+        validation_error,
         resuming: None,
         already_moved: None,
     }
@@ -936,12 +1067,14 @@ pub fn reverse_transfer_notice(
         .map(TaskKey::to_string)
         .collect::<Vec<_>>()
         .join(" ");
+    let quoted_to = shell_quote_arg(to_project);
+    let quoted_from = shell_quote_arg(from_project);
     match side {
         "source" => format!(
-            "the last change transferred task(s) to `{to_project}` and cannot be undone here — run `cadet --project {to_project} transfer {keys_arg} --to {from_project}` to move them back"
+            "the last change transferred task(s) to `{to_project}` and cannot be undone here — run `cadet --project {quoted_to} transfer {keys_arg} --to {quoted_from}` to move them back"
         ),
         _ => format!(
-            "the last change received task(s) transferred from `{from_project}` and cannot be undone here — run `cadet --project {to_project} transfer {keys_arg} --to {from_project}` to move them back"
+            "the last change received task(s) transferred from `{from_project}` and cannot be undone here — run `cadet --project {quoted_to} transfer {keys_arg} --to {quoted_from}` to move them back"
         ),
     }
 }
@@ -1132,8 +1265,15 @@ fn run_local_chunk(
         let missing = runner.with_source(|source_app| {
             for item in &fresh_items {
                 source_app.seed_path_hint(&item.uid);
-                if source_app.backend.get(item.uid.clone())?.is_none() {
-                    return Ok(Some((*item).clone()));
+                match source_app.backend.get(item.uid.clone())? {
+                    Some(current) if current.key == item.from_key => {}
+                    Some(other) => {
+                        return Err(AppError::Refused(format!(
+                            "expected {} in `{}`, but found {} for the same UID — refusing to continue",
+                            item.from_key, plan.from_project, other.key
+                        )));
+                    }
+                    None => return Ok(Some((*item).clone())),
                 }
             }
             Ok(None)
@@ -1363,7 +1503,14 @@ fn execute_one_local_locked(
             }
             let still_in_source = runner.with_source(|source_app| {
                 source_app.seed_path_hint(&item.uid);
-                Ok(source_app.backend.get(item.uid.clone())?.is_some())
+                match source_app.backend.get(item.uid.clone())? {
+                    Some(current) if current.key == item.from_key => Ok(true),
+                    Some(other) => Err(AppError::Refused(format!(
+                        "expected {} in `{}`, but found {} for the same UID — refusing to continue",
+                        item.from_key, plan.from_project, other.key
+                    ))),
+                    None => Ok(false),
+                }
             })?;
             if !still_in_source {
                 return Err(AppError::Refused(format!(
@@ -1382,7 +1529,9 @@ fn execute_one_local_locked(
                 target_key: None,
                 target_written_revision: None,
                 target_committed: false,
-                source_path: None,
+                source_path: item.source_path.clone(),
+                source_text: item.source_text.clone(),
+                dropped_frontmatter_keys: item.dropped_frontmatter_keys.clone(),
                 stage: TransferStage::Started,
                 state_override: options.state_override.clone(),
                 drop_fields: options.drop_fields,
@@ -1435,8 +1584,20 @@ fn execute_one_local_locked(
             &plan.to_project,
             std::slice::from_ref(&target_key),
         );
+        let cancel_cmd = intent.cancel_command();
         let (stored, written_rev) = runner.with_target(|target_app| {
-            target_app.write_transfer_target(&target_task, is_resume, &target_notice)
+            target_app.write_transfer_target(
+                &target_task,
+                intent.source_text.as_deref(),
+                &intent.dropped_frontmatter_keys,
+                intent.state_mapped_from.is_some(),
+                intent.source_path.as_deref(),
+                &plan.from_project,
+                &item.from_key,
+                &cancel_cmd,
+                is_resume,
+                &target_notice,
+            )
         })?;
         check_stop(options, TransferStopPoint::AfterTargetWrite)?;
         target_key = stored.key.clone();
@@ -1451,8 +1612,6 @@ fn execute_one_local_locked(
                 saved.key = stored.key.to_string();
             }
             if intent.target_written_revision.is_none() {
-                // Keep the originally planned revision so external target edits made after a crash
-                // before Written are still detected instead of silently overwritten.
                 intent.target_written_revision = Some(planned_rev.as_str().to_string());
             }
         }
@@ -1473,6 +1632,7 @@ fn execute_one_local_locked(
                 &target_task,
                 &plan.from_project,
                 &item.from_key,
+                intent.source_path.as_deref(),
                 &cancel_cmd,
                 &target_notice,
             )
@@ -1520,12 +1680,30 @@ fn execute_one_local_locked(
                     .as_deref()
                     .map(|s| Revision::from_raw(s.to_string()))
                     .unwrap_or_else(|| revision(&target_task));
-                let src_cfg = runner.with_source(|source_app| source_app.load_project())?;
-                let dst_cfg = runner.with_target(|target_app| target_app.load_project())?;
-                let current_target = runner.with_target(|target_app| {
-                    target_app.seed_path_hint(&item.uid);
-                    Ok(target_app.backend.get(item.uid.clone())?)
-                })?;
+                let (src_cfg, changed_source_text, changed_source_extras) =
+                    runner.with_source(|source_app| {
+                        let cfg = source_app.load_project()?;
+                        source_app.seed_path_hint(&item.uid);
+                        let text = source_app.read_task_text(&item.uid)?;
+                        let extras = source_app.transfer_extras(&item.uid)?;
+                        Ok((cfg, text, extras))
+                    })?;
+                let (dst_cfg, target_supports_raw, current_target) =
+                    runner.with_target(|target_app| {
+                        let cfg = target_app.load_project()?;
+                        let supports_raw = target_app.supports_raw_markdown();
+                        target_app.seed_path_hint(&item.uid);
+                        let cur = target_app.backend.get(item.uid.clone())?;
+                        if let Some(ref existing) = cur {
+                            target_app.ensure_target_key_fits(
+                                existing,
+                                &cfg,
+                                intent.source_path.as_deref(),
+                                "update transferred copy",
+                            )?;
+                        }
+                        Ok((cfg, supports_raw, cur))
+                    })?;
                 let Some(current_target) = current_target else {
                     return Err(AppError::Refused(format!(
                         "{} changed in `{}` and its copy in `{}` is missing — source was not deleted",
@@ -1538,12 +1716,15 @@ fn execute_one_local_locked(
                         plan.from_project, item.from_key, plan.to_project, current_target.key
                     )));
                 }
-                let recomputed = check_task_compatibility(
+                let recomputed = check_task_compatibility_with_extras(
                     &changed_source,
                     &src_cfg,
                     &dst_cfg,
                     intent.state_override.as_deref(),
                     intent.drop_fields,
+                    &changed_source_extras,
+                    target_supports_raw,
+                    changed_source_text,
                 );
                 if recomputed.has_blockers() {
                     return Err(AppError::Refused(format!(
@@ -1568,6 +1749,9 @@ fn execute_one_local_locked(
                     target_app.update_transfer_target(
                         &updated_target,
                         &expected_target_rev,
+                        recomputed.source_text.as_deref(),
+                        &recomputed.dropped_frontmatter_keys,
+                        recomputed.state_mapped,
                         &target_notice,
                     )
                 })?;
@@ -1576,6 +1760,8 @@ fn execute_one_local_locked(
                 target_task = stored.clone();
                 record.to_key = target_key.clone();
                 intent.source_revision = new_source_rev.as_str().to_string();
+                intent.source_text = recomputed.source_text;
+                intent.dropped_frontmatter_keys = recomputed.dropped_frontmatter_keys;
                 intent.target_written_revision = Some(revision(&stored).as_str().to_string());
                 intent.target_task = Some(SerializedTask::from_task(&stored));
                 intent.dropped_fields = recomputed
@@ -1661,6 +1847,14 @@ pub fn cancel_open_transfer(
     runner: &impl TransferRunner,
     intent: &OpenTransfer,
 ) -> Result<CancelResult, AppError> {
+    cancel_open_transfer_with_options(runner, intent, false)
+}
+
+pub fn cancel_open_transfer_with_options(
+    runner: &impl TransferRunner,
+    intent: &OpenTransfer,
+    leave_copy: bool,
+) -> Result<CancelResult, AppError> {
     let uid = TaskUid::parse(&intent.uid)
         .ok_or_else(|| AppError::Refused(format!("invalid uid `{}` in intent", intent.uid)))?;
     let _transfer_lock = runner.lock_transfer()?;
@@ -1691,12 +1885,28 @@ pub fn cancel_open_transfer(
             target_project: intent.target_project,
             target_key: None,
             removed_target_copy: false,
+            left_target_copy: false,
         });
     }
     let source_present = runner.with_source(|source_app| {
         source_app.seed_path_hint(&uid);
-        if source_app.backend.get(uid.clone())?.is_some() {
-            return Ok(true);
+        match source_app.backend.get(uid.clone())? {
+            Some(current) if current.key == source_key => return Ok(true),
+            Some(other) => {
+                return Err(AppError::Refused(format!(
+                    "cannot cancel {}: expected {} in `{}`, but found {} for the same UID",
+                    intent.source_key, source_key, intent.source_project, other.key
+                )));
+            }
+            None => {}
+        }
+        if let Some(ref p) = intent.source_path
+            && std::fs::symlink_metadata(p).is_ok()
+        {
+            return Err(AppError::Refused(format!(
+                "cannot cancel {}: source file `{p}` still exists on disk (it may have conflict markers or unreadable metadata) — repair it before cancelling",
+                intent.source_key
+            )));
         }
         source_app.ensure_no_unreadable_files("cancel transfer")?;
         Ok(false)
@@ -1712,28 +1922,48 @@ pub fn cancel_open_transfer(
 
     let target_key = intent.target_key.as_deref().and_then(TaskKey::parse);
     let mut removed_target_copy = false;
+    let mut left_target_copy = false;
     if matches!(
         intent.stage,
         TransferStage::Reserved | TransferStage::Written
     ) {
-        let expected_target_rev = intent
-            .target_written_revision
-            .as_deref()
-            .map(|s| Revision::from_raw(s.to_string()))
-            .or_else(|| {
-                intent
-                    .target_task
-                    .as_ref()
-                    .and_then(|t| t.to_task().ok())
-                    .map(|t| revision(&t))
+        if leave_copy {
+            left_target_copy = true;
+        } else {
+            let expected_target_rev = intent
+                .target_written_revision
+                .as_deref()
+                .map(|s| Revision::from_raw(s.to_string()))
+                .or_else(|| {
+                    intent
+                        .target_task
+                        .as_ref()
+                        .and_then(|t| t.to_task().ok())
+                        .map(|t| revision(&t))
+                });
+            let cancel_notice = format!(
+                "cancelled transfer of {} from `{}` and cannot be undone here",
+                intent.source_key, intent.source_project
+            );
+            let target_res = runner.with_target(|target_app| {
+                target_app.cancel_transfer_target(
+                    &uid,
+                    expected_target_rev.as_ref(),
+                    intent.source_path.as_deref(),
+                    &cancel_notice,
+                )
             });
-        let cancel_notice = format!(
-            "cancelled transfer of {} from `{}` and cannot be undone here",
-            intent.source_key, intent.source_project
-        );
-        removed_target_copy = runner.with_target(|target_app| {
-            target_app.cancel_transfer_target(&uid, expected_target_rev.as_ref(), &cancel_notice)
-        })?;
+            removed_target_copy = match target_res {
+                Ok(removed) => removed,
+                Err(err) => {
+                    return Err(AppError::Refused(format!(
+                        "{err} (if `{}` is gone or unreachable, run `{}` to close the transfer and keep the source)",
+                        intent.target_project,
+                        intent.cancel_leave_copy_command()
+                    )));
+                }
+            };
+        }
     }
 
     runner.with_source(|source_app| {
@@ -1749,10 +1979,55 @@ pub fn cancel_open_transfer(
         target_project: intent.target_project,
         target_key,
         removed_target_copy,
+        left_target_copy,
     })
 }
 
 impl App {
+    pub fn supports_raw_markdown(&self) -> bool {
+        self.backend.supports_raw_markdown()
+    }
+
+    pub fn read_task_text(&self, uid: &TaskUid) -> Result<Option<String>, AppError> {
+        if !self.backend.supports_raw_markdown() {
+            return Ok(None);
+        }
+        Ok(self.backend.read_text(uid.clone())?.map(|t| t.text))
+    }
+
+    pub fn transfer_extras(&self, uid: &TaskUid) -> Result<Vec<TransferExtra>, AppError> {
+        Ok(self.backend.transfer_extras(uid.clone())?)
+    }
+
+    pub fn task_location_path(&self, uid: &TaskUid) -> Result<Option<String>, AppError> {
+        Ok(self.backend.location_of(uid.clone())?)
+    }
+
+    fn ensure_target_key_fits(
+        &self,
+        existing: &Task,
+        cfg: &ProjectConfig,
+        source_path: Option<&str>,
+        action: &str,
+    ) -> Result<(), AppError> {
+        if existing.key.prefix != cfg.prefix {
+            return Err(AppError::Refused(format!(
+                "cannot {action}: found task {} in `{}` (expected prefix `{}`) — refusing to treat it as the target copy",
+                existing.key, self.project, cfg.prefix
+            )));
+        }
+        if let Some(src_path) = source_path
+            && let Ok(Some(target_path)) = self.backend.location_of(existing.uid.clone())
+            && same_canonical_path(src_path, &target_path)
+        {
+            return Err(AppError::Refused(format!(
+                "cannot {action}: target lookup for {} resolved to the source file `{src_path}` — refusing to continue",
+                existing.key
+            )));
+        }
+        Ok(())
+    }
+
     pub fn list_transfers(&self) -> Result<TransferRecords, AppError> {
         Ok(self.backend.list_transfers()?)
     }
@@ -1893,17 +2168,33 @@ impl App {
         Ok(TaskKey::new(cfg.prefix, next))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn write_transfer_target(
         &self,
         task: &Task,
+        source_text: Option<&str>,
+        dropped_frontmatter_keys: &[String],
+        state_mapped: bool,
+        source_path: Option<&str>,
+        from_project: &str,
+        from_key: &TaskKey,
+        cancel_cmd: &str,
         is_resume: bool,
         transfer_notice: &str,
     ) -> Result<(Task, Option<Revision>), AppError> {
         let cfg = self.backend.load_project()?;
         let cfg_toml = cfg.render_toml();
+        let planned_rev = revision(task);
         if is_resume {
             self.seed_path_hint(&task.uid);
             if let Some(existing) = self.backend.get(task.uid.clone())? {
+                self.ensure_target_key_fits(&existing, &cfg, source_path, "resume transfer")?;
+                if revision(&existing) != planned_rev {
+                    return Err(AppError::Refused(format!(
+                        "existing copy {}/{} does not match the planned transfer for {from_project}/{from_key} (it may be cut off or edited) — source was not deleted; inspect both copies or cancel with `{cancel_cmd}`",
+                        self.project, existing.key
+                    )));
+                }
                 self.index
                     .bump_high_water(&self.project, existing.key.number)?;
                 self.commit_target_if_untracked(
@@ -1929,20 +2220,40 @@ impl App {
         self.index.bump_high_water(&self.project, task.key.number)?;
         let message = format!("transfer in {}: {}", task.key, task.title);
         let write = self.begin_create(&message, &task.uid);
-        self.backend.put(
-            task.clone(),
-            None,
-            PutOptions {
-                normalize_due_spelling: true,
-                create_new: !is_resume,
-                ..Default::default()
-            },
-        )?;
+        if self.backend.supports_raw_markdown()
+            && let Some(raw) = source_text
+        {
+            self.backend.write_transferred_markdown(
+                task.clone(),
+                raw.to_string(),
+                dropped_frontmatter_keys.to_vec(),
+                state_mapped,
+                None,
+                !is_resume,
+            )?;
+        } else {
+            self.backend.put(
+                task.clone(),
+                None,
+                PutOptions {
+                    normalize_due_spelling: true,
+                    create_new: !is_resume,
+                    ..Default::default()
+                },
+            )?;
+        }
         let stored = self
             .backend
             .get(task.uid.clone())?
             .ok_or(BackendError::NotFound)?;
+        self.ensure_target_key_fits(&stored, &cfg, source_path, "finish transfer")?;
         let stored_rev = revision(&stored);
+        if stored_rev != planned_rev {
+            return Err(AppError::Refused(format!(
+                "written copy {}/{} does not match the planned transfer for {from_project}/{from_key} — source was not deleted",
+                self.project, stored.key
+            )));
+        }
         write.record_transfer(&message, self.location(&task.uid), None, transfer_notice);
         if let Err(e) = self.upsert_index_task(&stored, &cfg_toml) {
             self.warn(format!(
@@ -1986,6 +2297,7 @@ impl App {
         task: &Task,
         from_project: &str,
         from_key: &TaskKey,
+        source_path: Option<&str>,
         cancel_cmd: &str,
         transfer_notice: &str,
     ) -> Result<(), AppError> {
@@ -1998,6 +2310,7 @@ impl App {
                 self.project, task.key, self.project
             )));
         };
+        self.ensure_target_key_fits(&existing, &cfg, source_path, "resume transfer")?;
         self.index
             .bump_high_water(&self.project, existing.key.number)?;
         self.commit_target_if_untracked(
@@ -2014,6 +2327,9 @@ impl App {
         &self,
         task: &Task,
         expected_rev: &Revision,
+        source_text: Option<&str>,
+        dropped_frontmatter_keys: &[String],
+        state_mapped: bool,
         transfer_notice: &str,
     ) -> Result<Task, AppError> {
         let cfg = self.backend.load_project()?;
@@ -2024,14 +2340,27 @@ impl App {
         validate_blocked_entry(&cfg, None, &task.state, &task.fields)?;
         let message = format!("transfer update {}: {}", task.key, task.title);
         let write = self.begin_write(&message, self.location(&task.uid));
-        self.backend.put(
-            task.clone(),
-            Some(expected_rev.clone()),
-            PutOptions {
-                normalize_due_spelling: true,
-                ..Default::default()
-            },
-        )?;
+        if self.backend.supports_raw_markdown()
+            && let Some(raw) = source_text
+        {
+            self.backend.write_transferred_markdown(
+                task.clone(),
+                raw.to_string(),
+                dropped_frontmatter_keys.to_vec(),
+                state_mapped,
+                Some(expected_rev.clone()),
+                false,
+            )?;
+        } else {
+            self.backend.put(
+                task.clone(),
+                Some(expected_rev.clone()),
+                PutOptions {
+                    normalize_due_spelling: true,
+                    ..Default::default()
+                },
+            )?;
+        }
         let stored = self
             .backend
             .get(task.uid.clone())?
@@ -2089,6 +2418,14 @@ impl App {
         self.seed_path_hint(&record.uid);
         let current = self.backend.get(record.uid.clone())?;
         let Some(current) = current else {
+            if let Some(ref p) = intent.source_path
+                && std::fs::symlink_metadata(p).is_ok()
+            {
+                return Err(AppError::Refused(format!(
+                    "cannot finish removing {}: source file `{p}` still exists on disk (it may have conflict markers or unreadable metadata) — repair or remove it before finishing",
+                    record.from_key
+                )));
+            }
             self.ensure_no_unreadable_files(&format!("finish removing {}", record.from_key))?;
             self.ensure_transfer_source_committed(
                 record,
@@ -2097,6 +2434,12 @@ impl App {
             )?;
             return Ok(SourceRemovalOutcome::AlreadyRemoved);
         };
+        if current.key != record.from_key {
+            return Err(AppError::Refused(format!(
+                "cannot remove {}: expected {} in `{}`, but found {} for the same UID — refusing to delete it",
+                record.from_key, record.from_key, self.project, current.key
+            )));
+        }
         if revision(&current) != *expected_rev {
             return Ok(SourceRemovalOutcome::SourceChanged(Box::new(current)));
         }
@@ -2240,7 +2583,9 @@ impl App {
                         target_key: None,
                         target_written_revision: None,
                         target_committed: false,
-                        source_path: None,
+                        source_path: item.source_path.clone(),
+                        source_text: item.source_text.clone(),
+                        dropped_frontmatter_keys: item.dropped_frontmatter_keys.clone(),
                         stage: TransferStage::Started,
                         state_override: options.state_override.clone(),
                         drop_fields: options.drop_fields,
@@ -2297,6 +2642,22 @@ impl App {
                     if is_resume {
                         self.seed_path_hint(&task.uid);
                         if let Some(existing) = self.backend.get(task.uid.clone())? {
+                            self.ensure_target_key_fits(
+                                &existing,
+                                &cfg,
+                                intent.source_path.as_deref(),
+                                "resume transfer",
+                            )?;
+                            if revision(&existing) != planned_rev {
+                                return Err(AppError::Refused(format!(
+                                    "existing copy {}/{} does not match the planned transfer for {}/{} (it may be cut off or edited) — source was not deleted; inspect both copies or cancel with `{}`",
+                                    self.project,
+                                    existing.key,
+                                    plan.from_project,
+                                    item.from_key,
+                                    intent.cancel_command()
+                                )));
+                            }
                             self.index
                                 .bump_high_water(&self.project, existing.key.number)?;
                             match self.untracked_target_paths(&existing.uid) {
@@ -2348,20 +2709,45 @@ impl App {
                     validate_blocked_entry(&cfg, None, &task.state, &task.fields)?;
                     let _ = write
                         .get_or_insert_with(|| self.begin_create("transfer in chunk", &task.uid));
-                    self.backend.put(
-                        task.clone(),
-                        None,
-                        PutOptions {
-                            normalize_due_spelling: true,
-                            create_new: !is_resume,
-                            ..Default::default()
-                        },
-                    )?;
+                    if self.backend.supports_raw_markdown()
+                        && let Some(raw) = intent.source_text.as_deref()
+                    {
+                        self.backend.write_transferred_markdown(
+                            task.clone(),
+                            raw.to_string(),
+                            intent.dropped_frontmatter_keys.clone(),
+                            intent.state_mapped_from.is_some(),
+                            None,
+                            !is_resume,
+                        )?;
+                    } else {
+                        self.backend.put(
+                            task.clone(),
+                            None,
+                            PutOptions {
+                                normalize_due_spelling: true,
+                                create_new: !is_resume,
+                                ..Default::default()
+                            },
+                        )?;
+                    }
                     let stored = self
                         .backend
                         .get(task.uid.clone())?
                         .ok_or(BackendError::NotFound)?;
+                    self.ensure_target_key_fits(
+                        &stored,
+                        &cfg,
+                        intent.source_path.as_deref(),
+                        "finish transfer",
+                    )?;
                     let stored_rev = revision(&stored);
+                    if stored_rev != planned_rev {
+                        return Err(AppError::Refused(format!(
+                            "written copy {}/{} does not match the planned transfer for {}/{} — source was not deleted",
+                            self.project, stored.key, plan.from_project, item.from_key
+                        )));
+                    }
                     match self.location(&stored.uid) {
                         Ok(paths) => written_paths.extend(paths),
                         Err(err) => {
@@ -2399,6 +2785,12 @@ impl App {
                             intent.cancel_command()
                         )));
                     };
+                    self.ensure_target_key_fits(
+                        &existing,
+                        &cfg,
+                        intent.source_path.as_deref(),
+                        "resume transfer",
+                    )?;
                     self.index
                         .bump_high_water(&self.project, existing.key.number)?;
                     match self.untracked_target_paths(&existing.uid) {
@@ -2550,6 +2942,19 @@ impl App {
             self.seed_path_hint(&record.uid);
             match self.backend.get(record.uid.clone())? {
                 None => {
+                    if let Some(ref p) = intent.source_path
+                        && std::fs::symlink_metadata(p).is_ok()
+                    {
+                        source_failed = Some(TransferFailure {
+                            from_key: record.from_key.clone(),
+                            uid: record.uid,
+                            error: format!(
+                                "cannot finish removing {}: source file `{p}` still exists on disk (it may have conflict markers or unreadable metadata) — repair or remove it before finishing",
+                                record.from_key
+                            ),
+                        });
+                        break;
+                    }
                     if let Err(err) = self
                         .ensure_no_unreadable_files(&format!("finish removing {}", record.from_key))
                     {
@@ -2568,6 +2973,17 @@ impl App {
                         already_deleted_candidates.push((record.from_key, target_key, p.clone()));
                     }
                     outcomes[idx] = Some(SourceRemovalOutcome::AlreadyRemoved);
+                }
+                Some(current) if current.key != record.from_key => {
+                    source_failed = Some(TransferFailure {
+                        from_key: record.from_key.clone(),
+                        uid: record.uid,
+                        error: format!(
+                            "cannot remove {}: expected {} in `{}`, but found {} for the same UID — refusing to delete it",
+                            record.from_key, record.from_key, self.project, current.key
+                        ),
+                    });
+                    break;
                 }
                 Some(current) if revision(&current) != expected_rev => {
                     outcomes[idx] = Some(SourceRemovalOutcome::SourceChanged(Box::new(current)));
@@ -2764,13 +3180,16 @@ impl App {
         &self,
         uid: &TaskUid,
         expected_rev: Option<&Revision>,
+        source_path: Option<&str>,
         transfer_notice: &str,
     ) -> Result<bool, AppError> {
+        let cfg = self.backend.load_project()?;
         self.seed_path_hint(uid);
         let Some(current) = self.backend.get(uid.clone())? else {
             self.ensure_no_unreadable_files("cancel transfer")?;
             return Ok(false);
         };
+        self.ensure_target_key_fits(&current, &cfg, source_path, "cancel transfer")?;
         if let Some(expected) = expected_rev
             && &revision(&current) != expected
         {
@@ -3242,6 +3661,20 @@ impl App {
     pub fn cached_task_summaries(&self) -> Result<Vec<TaskSummary>, AppError> {
         Ok(self.index.list_tasks(&self.project, true, &[])?)
     }
+}
+
+fn first_line(s: &str) -> String {
+    s.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(s)
+        .to_string()
+}
+
+fn same_canonical_path(a: &str, b: &str) -> bool {
+    let pa = std::fs::canonicalize(a).unwrap_or_else(|_| PathBuf::from(a));
+    let pb = std::fs::canonicalize(b).unwrap_or_else(|_| PathBuf::from(b));
+    pa == pb
 }
 
 fn find_next_hop(

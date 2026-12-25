@@ -1235,6 +1235,8 @@ mod tests {
             target_written_revision: None,
             target_committed: false,
             source_path: None,
+            source_text: None,
+            dropped_frontmatter_keys: Vec::new(),
             stage: cadet_app::TransferStage::Written,
             state_override: None,
             drop_fields: false,

@@ -108,6 +108,14 @@ pub struct TransferRecords {
     pub malformed: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferExtra {
+    pub name: String,
+    pub value: String,
+    pub reason: String,
+    pub frontmatter_key: Option<String>,
+}
+
 pub fn has_unsafe_transfer_chars(s: &str) -> bool {
     s.chars()
         .any(|c| c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))

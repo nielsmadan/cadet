@@ -250,6 +250,9 @@ enum Cmd {
         /// Cancel an unfinished transfer and restore the source task if the target copy is unchanged
         #[arg(long)]
         cancel: bool,
+        /// With `--cancel`, close the transfer and keep the source without touching the target
+        #[arg(long, requires = "cancel")]
+        leave_copy: bool,
         /// Emit stable machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -2621,6 +2624,7 @@ fn run_in_project(
         state,
         drop_fields,
         cancel,
+        leave_copy,
         json,
     }) = prepared
     {
@@ -2634,6 +2638,7 @@ fn run_in_project(
                 state,
                 drop_fields,
                 cancel,
+                leave_copy,
                 json,
             },
         );
