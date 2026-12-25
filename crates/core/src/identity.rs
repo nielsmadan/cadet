@@ -18,6 +18,7 @@ pub struct Snapshot {
     pub unreadable: Vec<String>,
     pub unmaterialised: Vec<String>,
     pub unreadable_keys: Vec<TaskKey>,
+    pub non_tasks: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -162,11 +163,29 @@ fn copy(source: &TaskUid, o: &Observed, idx: &IndexView, clock: ScanClock) -> Ou
 /// to walk the directory in (which is `readdir` order — unstable across
 /// filesystems and across scans of the same directory).
 pub fn resolve_identity(snap: &Snapshot, idx: &IndexView, clock: ScanClock) -> Vec<Outcome> {
-    let known = idx.entries.len();
+    resolve_identity_accepting(snap, idx, clock, &BTreeSet::new())
+}
+
+pub fn resolve_identity_accepting(
+    snap: &Snapshot,
+    idx: &IndexView,
+    clock: ScanClock,
+    accepted_missing: &BTreeSet<TaskUid>,
+) -> Vec<Outcome> {
+    let known = idx
+        .entries
+        .iter()
+        .filter(|e| !accepted_missing.contains(&e.uid))
+        .count();
     // Distinct known uids covered by the snapshot, not observed rows — a
     // duplicated path (an ordinary copy) must not be able to mask real
     // absences by inflating the count of "things we saw".
-    let known_uids: BTreeSet<&TaskUid> = idx.entries.iter().map(|e| &e.uid).collect();
+    let known_uids: BTreeSet<&TaskUid> = idx
+        .entries
+        .iter()
+        .filter(|e| !accepted_missing.contains(&e.uid))
+        .map(|e| &e.uid)
+        .collect();
     let covered: BTreeSet<&TaskUid> = snap
         .observed
         .iter()
@@ -284,7 +303,9 @@ pub fn resolve_identity(snap: &Snapshot, idx: &IndexView, clock: ScanClock) -> V
         // Guard 3: absence must persist across the grace period — except a
         // fresh (never-before-seen) absence during the post-undo pass,
         // which is confirmed on the spot. See `ScanClock::immediate_deletion`.
-        let confirmed = if clock.immediate_deletion && !idx.pending_deletions.contains_key(&e.uid) {
+        let confirmed = if accepted_missing.contains(&e.uid)
+            || (clock.immediate_deletion && !idx.pending_deletions.contains_key(&e.uid))
+        {
             true
         } else {
             idx.pending_deletions
@@ -928,6 +949,63 @@ mod tests {
             resolve_identity(&snap, &idx, clock(120_000)),
             vec![Outcome::ScanRejected {
                 reason: RejectReason::Incomplete,
+            }]
+        );
+    }
+
+    #[test]
+    fn resolve_identity_accepting_deletes_only_accepted_without_grace_and_keeps_guard_for_others() {
+        let idx = IndexView {
+            entries: (1..=20)
+                .map(|i| seen(uid(i), &format!("t{i}.md")))
+                .collect(),
+            ..Default::default()
+        };
+        let snap = Snapshot {
+            complete: true,
+            observed: (7..=20)
+                .map(|i| Observed {
+                    uid: Some(uid(i)),
+                    path: format!("t{i}.md"),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let accepted: BTreeSet<TaskUid> = (1..=6).map(uid).collect();
+        let out = resolve_identity_accepting(&snap, &idx, clock(0), &accepted);
+        assert_eq!(
+            out.iter()
+                .filter(|o| matches!(o, Outcome::Delete { .. }))
+                .count(),
+            6
+        );
+        assert_eq!(
+            out.iter()
+                .filter(|o| matches!(o, Outcome::Update { .. }))
+                .count(),
+            14
+        );
+
+        let extra_missing_snap = Snapshot {
+            complete: true,
+            observed: (13..=20)
+                .map(|i| Observed {
+                    uid: Some(uid(i)),
+                    path: format!("t{i}.md"),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_identity_accepting(&extra_missing_snap, &idx, clock(0), &accepted),
+            vec![Outcome::ScanRejected {
+                reason: RejectReason::SuspectedIncompleteScan,
             }]
         );
     }

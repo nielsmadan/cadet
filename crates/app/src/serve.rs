@@ -60,10 +60,11 @@ fn check_owner_change(
 impl App {
     // Mass disappearances and held-back rows stay errors; unreadable files are logged and kept.
     pub fn reconcile_completely(&self, now_ms: i64) -> Result<(), AppError> {
-        let report = self.reconcile_with_options(now_ms, false, false, false)?;
+        let empty = std::collections::BTreeSet::new();
+        let report = self.reconcile_with_options(now_ms, false, false, false, &empty)?;
         if report.held_from_list > 0 {
             return Err(AppError::Incomplete(
-                "tasks with conflicting keys or identities are held back",
+                "tasks with conflicting keys or identities are held back".into(),
             ));
         }
         if matches!(
@@ -71,7 +72,12 @@ impl App {
             Some(RejectReason::SuspectedIncompleteScan)
         ) {
             return Err(AppError::Incomplete(
-                "an unexpectedly large number of tasks disappeared",
+                crate::reconcile::format_mass_missing_message(
+                    &report.missing_tasks,
+                    &report.damaged_tasks,
+                    report.known_tasks,
+                    true,
+                ),
             ));
         }
         *self

@@ -193,7 +193,10 @@ when `./cadet.db` exists, it serves a standalone database instead, which is what
 over plain HTTP, with only the token to protect it: put TLS in front, or pass `--bind`.
 
 When the server is unreachable, `cadet ls` and `cadet show` warn on stderr and serve from the
-local `index.db` cache; writes, `--unowned`, and `--eligible` fail fast. See
+local `index.db` cache; writes, `--unowned`, and `--eligible` fail fast. If many task files are
+moved or deleted outside Cadet at once, Cadet holds the scan and names the missing tasks; run
+`cadet doctor accept-missing` on the machine that holds the files to confirm their removal (`--count
+<n>` without a terminal; `cadet undo` cannot take it back). See
 [docs/server.md](docs/server.md) for deployment, configuration, backups, and security.
 
 ## Documentation

@@ -759,6 +759,7 @@ impl Backend for MarkdownBackend {
         let mut unreadable = Vec::new();
         let mut unmaterialised = Vec::new();
         let mut unreadable_keys = Vec::new();
+        let mut non_tasks = Vec::new();
         let mut complete = true;
         for p in self.markdown_files()? {
             let rel = self.relative(&p);
@@ -775,7 +776,10 @@ impl Backend for MarkdownBackend {
                 }
             };
             match probed {
-                Probe::NotATask => continue,
+                Probe::NotATask => {
+                    non_tasks.push(rel);
+                    continue;
+                }
                 // A placeholder means the tree is not fully materialised: the
                 // snapshot must not be used to infer deletion (§5 guard 1).
                 Probe::NotMaterialised => {
@@ -838,6 +842,7 @@ impl Backend for MarkdownBackend {
                 unreadable,
                 unmaterialised,
                 unreadable_keys,
+                non_tasks,
             },
             tasks,
             // A filesystem has no cursor to resume from — every scan is a

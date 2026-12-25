@@ -3,6 +3,20 @@ use cadet_core::*;
 use cadet_store_sqlite::{CachedTask, DeltaCommit, SnapshotCommit, SqliteIndex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingTask {
+    pub uid: TaskUid,
+    pub key: TaskKey,
+    pub title: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingInspection {
+    pub missing: Vec<MissingTask>,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldWrite {
     pub path: String,
     pub reason: String,
@@ -35,6 +49,9 @@ pub struct ReconcileReport {
     pub unreadable_paths: Vec<String>,
     pub unmaterialised_paths: Vec<String>,
     pub held_writes: Vec<HeldWrite>,
+    pub missing_tasks: Vec<MissingTask>,
+    pub damaged_tasks: Vec<MissingTask>,
+    pub known_tasks: usize,
 }
 
 pub fn format_path_list(paths: &[String]) -> String {
@@ -45,13 +62,62 @@ pub fn format_path_list(paths: &[String]) -> String {
     }
 }
 
+pub fn format_mass_missing_message(
+    missing: &[MissingTask],
+    damaged: &[MissingTask],
+    total: usize,
+    remote: bool,
+) -> String {
+    if total > 0 && missing.len() == total && damaged.is_empty() {
+        return format!(
+            "none of the {total} task files is there; is the folder complete (mounted, synced)? put the files back; nothing was deleted"
+        );
+    }
+    let how = if remote {
+        "put the files back or run `cadet doctor accept-missing` on the machine that holds the files"
+    } else {
+        "put the files back or run `cadet doctor accept-missing`"
+    };
+    if missing.is_empty() && damaged.is_empty() {
+        return format!(
+            "scan rejected: an unexpectedly large number of tasks disappeared; nothing was deleted; {how}"
+        );
+    }
+    let mut parts = Vec::new();
+    if !missing.is_empty() {
+        let named: Vec<String> = missing
+            .iter()
+            .map(|m| format!("{} ({})", m.key, m.path))
+            .collect();
+        parts.push(format!(
+            "{} of {total} task files are missing ({})",
+            missing.len(),
+            format_path_list(&named),
+        ));
+    }
+    if !damaged.is_empty() {
+        let dpaths: Vec<String> = damaged.iter().map(|m| m.path.clone()).collect();
+        parts.push(format!(
+            "still there, but without a readable uid: {} — repair them",
+            format_path_list(&dpaths)
+        ));
+    }
+    if missing.is_empty() {
+        format!("{}; nothing was deleted", parts.join("; "))
+    } else {
+        format!("{}; nothing was deleted; {how}", parts.join("; "))
+    }
+}
+
 pub fn format_incomplete_warnings(report: &ReconcileReport) -> Vec<String> {
     let mut warnings = Vec::new();
     match &report.scan_rejected {
-        Some(RejectReason::SuspectedIncompleteScan) => warnings.push(
-            "scan rejected: an unexpectedly large number of tasks disappeared; nothing was deleted"
-                .into(),
-        ),
+        Some(RejectReason::SuspectedIncompleteScan) => warnings.push(format_mass_missing_message(
+            &report.missing_tasks,
+            &report.damaged_tasks,
+            report.known_tasks,
+            false,
+        )),
         Some(RejectReason::Incomplete) => {
             if !report.unreadable_paths.is_empty() {
                 warnings.push(format!(
@@ -203,7 +269,7 @@ pub enum AppError {
     #[error("{0}")]
     Refused(String),
     #[error("the project cannot be read completely: {0}")]
-    Incomplete(&'static str),
+    Incomplete(String),
     #[error("{cause} — {did}: {}; not {did}: {}", keys(.done), keys(.left))]
     Partial {
         did: &'static str,
@@ -590,7 +656,8 @@ impl App {
         force_adopt: bool,
         immediate_deletion: bool,
     ) -> Result<ReconcileReport, AppError> {
-        self.reconcile_with_options(now_ms, force_adopt, immediate_deletion, true)
+        let empty = std::collections::BTreeSet::new();
+        self.reconcile_with_options(now_ms, force_adopt, immediate_deletion, true, &empty)
     }
 
     pub(crate) fn reconcile_with_options(
@@ -599,6 +666,7 @@ impl App {
         force_adopt: bool,
         immediate_deletion: bool,
         warn_held_writes: bool,
+        accepted_missing: &std::collections::BTreeSet<TaskUid>,
     ) -> Result<ReconcileReport, AppError> {
         self.clear_cached_dependency_snapshot();
         self.cache_complete
@@ -733,7 +801,7 @@ impl App {
             grace_ms: GRACE_MS,
             immediate_deletion,
         };
-        let mut outcomes = resolve_identity(&snap, &view, clock);
+        let mut outcomes = resolve_identity_accepting(&snap, &view, clock, accepted_missing);
         if force_adopt {
             for o in outcomes.iter_mut() {
                 match o {
@@ -764,6 +832,13 @@ impl App {
             .find(|o| matches!(o, Outcome::ScanRejected { .. }))
         {
             report.scan_rejected = Some(reason.clone());
+            if *reason == RejectReason::SuspectedIncompleteScan {
+                let (missing, damaged, total, _) =
+                    self.collect_missing_and_damaged(&snap, &view)?;
+                report.known_tasks = total;
+                report.missing_tasks = missing;
+                report.damaged_tasks = damaged;
+            }
             return Ok(report);
         }
 
@@ -1771,6 +1846,183 @@ impl App {
         });
         parsed.insert(path.to_string(), task);
         Ok(true)
+    }
+
+    fn collect_missing_and_damaged(
+        &self,
+        snap: &Snapshot,
+        view: &IndexView,
+    ) -> Result<(Vec<MissingTask>, Vec<MissingTask>, usize, usize), AppError> {
+        let cached_list = self.index.list_cached_tasks(&self.project)?;
+        let cached: std::collections::HashMap<TaskUid, (TaskKey, String)> = cached_list
+            .iter()
+            .map(|t| (t.uid.clone(), (t.key.clone(), t.title.clone())))
+            .collect();
+        let mut all_known: std::collections::BTreeMap<TaskUid, (TaskKey, String, String)> = view
+            .entries
+            .iter()
+            .map(|e| {
+                let (key, title) = cached
+                    .get(&e.uid)
+                    .cloned()
+                    .unwrap_or_else(|| (TaskKey::new("?", 0), String::new()));
+                (e.uid.clone(), (key, title, e.path.clone()))
+            })
+            .collect();
+        for t in cached_list {
+            all_known
+                .entry(t.uid)
+                .or_insert_with(|| (t.key, t.title, "(not yet scanned)".into()));
+        }
+
+        let total = all_known.len();
+        let observed_uids: std::collections::BTreeSet<&TaskUid> = snap
+            .observed
+            .iter()
+            .filter_map(|o| o.uid.as_ref())
+            .collect();
+        let observed_known = all_known
+            .keys()
+            .filter(|u| observed_uids.contains(u))
+            .count();
+        let unreadable_uid_paths: std::collections::BTreeSet<&str> = snap
+            .observed
+            .iter()
+            .filter(|o| o.uid.is_none())
+            .map(|o| o.path.as_str())
+            .collect();
+        let non_task_paths: std::collections::BTreeSet<&str> =
+            snap.non_tasks.iter().map(String::as_str).collect();
+
+        let mut missing = Vec::new();
+        let mut damaged = Vec::new();
+        for (uid, (key, title, path)) in all_known {
+            if observed_uids.contains(&uid) {
+                continue;
+            }
+            let item = MissingTask {
+                uid,
+                key,
+                title,
+                path,
+            };
+            if unreadable_uid_paths.contains(item.path.as_str())
+                || non_task_paths.contains(item.path.as_str())
+            {
+                damaged.push(item);
+            } else {
+                missing.push(item);
+            }
+        }
+        missing.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.path.cmp(&b.path)));
+        damaged.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.path.cmp(&b.path)));
+        Ok((missing, damaged, total, observed_known))
+    }
+
+    fn scan_for_accept_missing(
+        &self,
+    ) -> Result<(Snapshot, IndexView, Vec<MissingTask>, usize), AppError> {
+        if self.backend.has_authoritative_snapshots() || self.index.cursor(&self.project)?.is_some()
+        {
+            return Err(AppError::Refused(
+                "this backend has no task files to accept — it tracks deletions directly".into(),
+            ));
+        }
+        let ChangeSet::Snapshot { snapshot: snap, .. } = self.backend.scan(None)? else {
+            return Err(AppError::Refused(
+                "this backend has no task files to accept".into(),
+            ));
+        };
+        let view = self.index.view(&self.project)?;
+        let (missing, damaged, total, observed_known) =
+            self.collect_missing_and_damaged(&snap, &view)?;
+        if total > 0 && observed_known == 0 && damaged.is_empty() {
+            return Err(AppError::Refused(format!(
+                "none of the {total} task files is there; is the folder complete (mounted, \
+                 synced)? put the files back"
+            )));
+        }
+        if !snap.complete {
+            let mut problems = Vec::new();
+            if !snap.unreadable.is_empty() {
+                problems.push(format!(
+                    "could not read {}",
+                    format_path_list(&snap.unreadable)
+                ));
+            }
+            if !snap.unmaterialised.is_empty() {
+                problems.push(format!(
+                    "not downloaded yet: {}",
+                    format_path_list(&snap.unmaterialised)
+                ));
+            }
+            let detail = if problems.is_empty() {
+                "the scan is incomplete".to_string()
+            } else {
+                problems.join("; ")
+            };
+            return Err(AppError::Refused(format!(
+                "cannot accept missing files while the scan is incomplete ({detail}) — fix or \
+                 download those files first"
+            )));
+        }
+        if !damaged.is_empty() {
+            let dpaths: Vec<String> = damaged.iter().map(|m| m.path.clone()).collect();
+            return Err(AppError::Refused(format!(
+                "these task files are still there, but without a readable uid: {} — repair them \
+                 first",
+                format_path_list(&dpaths)
+            )));
+        }
+        Ok((snap, view, missing, total))
+    }
+
+    pub fn inspect_missing(&self) -> Result<MissingInspection, AppError> {
+        let (_, _, missing, total) = self.scan_for_accept_missing()?;
+        Ok(MissingInspection { missing, total })
+    }
+
+    pub fn accept_missing(
+        &self,
+        accepted: &std::collections::BTreeSet<TaskUid>,
+        now_ms: i64,
+    ) -> Result<Vec<MissingTask>, AppError> {
+        let (_, _, missing, _) = self.scan_for_accept_missing()?;
+        let current_uids: std::collections::BTreeSet<TaskUid> =
+            missing.iter().map(|m| m.uid.clone()).collect();
+        if current_uids != *accepted {
+            return Err(AppError::Refused(
+                "the missing files changed since they were listed — run `cadet doctor \
+                 accept-missing` again"
+                    .into(),
+            ));
+        }
+        let report = self.reconcile_with_options(now_ms, false, false, true, accepted)?;
+        if report.scan_rejected.is_some() {
+            return Err(AppError::Refused(
+                "the folder changed while accepting missing files — run `cadet doctor \
+                 accept-missing` again"
+                    .into(),
+            ));
+        }
+        let remaining_entries: std::collections::BTreeSet<TaskUid> = self
+            .index
+            .view(&self.project)?
+            .entries
+            .into_iter()
+            .map(|e| e.uid)
+            .collect();
+        let remaining_cached: std::collections::BTreeSet<TaskUid> = self
+            .index
+            .list_cached_tasks(&self.project)?
+            .into_iter()
+            .map(|t| t.uid)
+            .collect();
+        let removed = missing
+            .into_iter()
+            .filter(|m| !remaining_entries.contains(&m.uid) && !remaining_cached.contains(&m.uid))
+            .collect();
+        Ok(removed)
     }
 }
 

@@ -284,6 +284,18 @@ enum DoctorCmd {
     /// already in the removed state — every ordinary write refuses those
     /// tasks, including the move that would fix them.
     RepairState { from: String, to: String },
+    /// Confirm that missing task files were removed outside Cadet and drop them from the index.
+    ///
+    /// Lists every missing task by key, title, and path, asks for confirmation at a terminal
+    /// (or requires `--count <N>` matching the missing count without a terminal), and removes
+    /// only those tasks without lowering the high-water key number. `cadet undo` cannot take
+    /// back this removal.
+    AcceptMissing {
+        #[arg(long)]
+        count: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub(crate) const TEMPLATE: &str = r#"[project]
@@ -559,21 +571,39 @@ fn collect_offline_warning(
         ),
         (OfflineReason::Unreachable(err), Some(source), _) => {
             let err = terminal_safe(err);
-            format!(
-                "⚠ source `{source}` is unreachable ({err}); showing `{}` {as_of}",
-                project.id,
-            )
+            if err.contains("accept-missing") || err.contains("task files are missing") {
+                format!(
+                    "⚠ source `{source}`, project `{}`: {err}; showing cached data ({as_of})",
+                    project.id
+                )
+            } else {
+                format!(
+                    "⚠ source `{source}` is unreachable ({err}); showing `{}` {as_of}",
+                    project.id,
+                )
+            }
         }
         (OfflineReason::Unreachable(err), None, true) => {
             let err = terminal_safe(err);
-            format!(
-                "⚠ project `{}`: remote server unreachable ({err}); showing cached data ({as_of})",
-                project.id
-            )
+            if err.contains("accept-missing") || err.contains("task files are missing") {
+                format!(
+                    "⚠ project `{}`: {err}; showing cached data ({as_of})",
+                    project.id
+                )
+            } else {
+                format!(
+                    "⚠ project `{}`: remote server unreachable ({err}); showing cached data ({as_of})",
+                    project.id
+                )
+            }
         }
         (OfflineReason::Unreachable(err), None, false) => {
             let err = terminal_safe(err);
-            format!("⚠ remote server unreachable ({err}); showing cached data ({as_of})")
+            if err.contains("accept-missing") || err.contains("task files are missing") {
+                format!("⚠ {err}; showing cached data ({as_of})")
+            } else {
+                format!("⚠ remote server unreachable ({err}); showing cached data ({as_of})")
+            }
         }
     };
     stderr.push(line);
@@ -1869,6 +1899,150 @@ fn with_locked_app<T>(
     }
 }
 
+fn missing_tasks_json(tasks: &[cadet_app::MissingTask]) -> Vec<serde_json::Value> {
+    tasks
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "uid": m.uid.as_str(),
+                "key": m.key.to_string(),
+                "title": m.title,
+                "path": m.path,
+            })
+        })
+        .collect()
+}
+
+fn run_accept_missing(
+    reg: &Registry,
+    project: &Project,
+    count: Option<usize>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{IsTerminal, Write};
+
+    if project.backend == BackendKind::LocalDb {
+        return Err(
+            "this backend has no task files to accept — it tracks deletions directly".into(),
+        );
+    }
+    if let Some(path) = &project.path
+        && !path.is_dir()
+    {
+        return Err(format!(
+            "project folder `{}` is missing — restore the folder instead of accepting missing files",
+            path.display()
+        )
+        .into());
+    }
+
+    let inspection = {
+        let lock = reg.lock_tasks(project, |_| {})?;
+        let app = reg.open_local_app(project, &lock, MissingStore::Refuse)?;
+        app.inspect_missing()?
+    };
+
+    if inspection.missing.is_empty() {
+        if json {
+            let payload = serde_json::json!({
+                "accepted": [],
+                "count": 0,
+                "undoable": false,
+            });
+            return output::write_stdout(&format!("{payload}\n"))
+                .map_err(|e| output::stdout_write_error(e, None));
+        }
+        return output::write_stdout("no missing task files\n")
+            .map_err(|e| output::stdout_write_error(e, None));
+    }
+
+    if let Some(n) = count
+        && n != inspection.missing.len()
+    {
+        return Err(format!(
+            "--count {n} does not match the {} missing task file(s) — run `cadet doctor accept-missing` to list them",
+            inspection.missing.len()
+        )
+        .into());
+    }
+
+    if !json {
+        let mut list_out = String::new();
+        for m in &inspection.missing {
+            output::push_line(
+                &mut list_out,
+                format_args!(
+                    "{}  {}  ({})",
+                    m.key,
+                    terminal_safe(&m.title),
+                    terminal_safe(&m.path)
+                ),
+            );
+        }
+        output::push_line(
+            &mut list_out,
+            format_args!("cadet undo cannot take back this removal"),
+        );
+        output::write_stdout(&list_out).map_err(|e| output::stdout_write_error(e, None))?;
+    }
+
+    if count.is_none() {
+        if !std::io::stdin().is_terminal() {
+            if json {
+                let payload = serde_json::json!({
+                    "missing": missing_tasks_json(&inspection.missing),
+                    "count": inspection.missing.len(),
+                    "undoable": false,
+                });
+                output::write_stdout(&format!("{payload}\n"))
+                    .map_err(|e| output::stdout_write_error(e, None))?;
+            }
+            return Err(format!(
+                "refusing without a terminal — pass --count {} to confirm removing these {} missing task(s) (cadet undo cannot take this back)",
+                inspection.missing.len(),
+                inspection.missing.len()
+            )
+            .into());
+        }
+        let prompt = format!(
+            "Accept removal of {} missing task(s)? [y/N] ",
+            inspection.missing.len()
+        );
+        let _ = std::io::stderr().write_all(prompt.as_bytes());
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        let answer = line.trim().to_ascii_lowercase();
+        if answer != "y" && answer != "yes" {
+            return output::write_stdout("cancelled; nothing was removed\n")
+                .map_err(|e| output::stdout_write_error(e, None));
+        }
+    }
+
+    let accepted_uids: std::collections::BTreeSet<TaskUid> =
+        inspection.missing.iter().map(|m| m.uid.clone()).collect();
+    let removed = {
+        let lock = reg.lock_tasks(project, |_| {})?;
+        let app = reg.open_local_app(project, &lock, MissingStore::Refuse)?;
+        app.accept_missing(&accepted_uids, jiff_now_ms())?
+    };
+
+    if json {
+        let payload = serde_json::json!({
+            "accepted": missing_tasks_json(&removed),
+            "count": removed.len(),
+            "undoable": false,
+        });
+        return output::write_stdout(&format!("{payload}\n"))
+            .map_err(|e| output::stdout_write_error(e, None));
+    }
+    output::write_stdout(&format!(
+        "removed {} missing task(s) from the index (cadet undo cannot take this back)\n",
+        removed.len()
+    ))
+    .map_err(|e| output::stdout_write_error(e, None))
+}
+
 fn run_undo_op(
     app: &App,
     op: &str,
@@ -2163,8 +2337,23 @@ fn run_in_project(
                         .into(),
                 );
             }
+            Prepared::Other(Cmd::Doctor {
+                cmd: Some(DoctorCmd::AcceptMissing { .. }),
+            }) => {
+                return Err(
+                    "cannot accept missing files on a remote project — run `cadet doctor accept-missing` on the machine that holds the files"
+                        .into(),
+                );
+            }
             _ => {}
         }
+    }
+
+    if let Prepared::Other(Cmd::Doctor {
+        cmd: Some(DoctorCmd::AcceptMissing { count, json }),
+    }) = prepared
+    {
+        return run_accept_missing(reg, &project, count, json);
     }
 
     let allow_offline_read = project.backend == BackendKind::Remote
@@ -2577,6 +2766,9 @@ fn run_in_project(
                         error: None,
                     }))
                 }
+                Cmd::Doctor {
+                    cmd: Some(DoctorCmd::AcceptMissing { .. }),
+                } => unreachable!("handled before locking"),
                 Cmd::Doctor {
                     cmd: Some(DoctorCmd::RepairState { from, to }),
                 } => {
