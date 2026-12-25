@@ -218,7 +218,7 @@ impl App {
             check_owner_change(&cfg, &current, &next, operation)?;
         }
         if operation == WriteOperation::Claim {
-            self.check_prerequisites(&current)?;
+            self.check_prerequisites_on_server(&current)?;
         }
         if next.state != current.state {
             check_transition(&cfg.workflow, &current.state, &next.state)?;
@@ -277,6 +277,7 @@ impl App {
                 snapshot.incomplete_suffix()
             )));
         }
+        self.populate_foreign(&mut snapshot, &next.depends_on);
         let terminal = &cfg.workflow.terminal;
         if current.is_some() && !snapshot.graph(terminal).contains(next.uid.as_str()) {
             return Err(AppError::Dependency(format!(
@@ -291,6 +292,14 @@ impl App {
             .iter()
             .filter(|link| !has_link(before, link))
         {
+            let is_unserved_target = snapshot.foreign.tasks.iter().any(|(proj, task, _)| {
+                task.uid.as_str() == target && snapshot.foreign.unserved_projects.contains(proj)
+            });
+            if is_unserved_target {
+                return Err(AppError::Dependency(format!(
+                    "prerequisite {target} does not identify a unique task in this project"
+                )));
+            }
             let uid = snapshot.resolve_prerequisite(&linked, target, terminal)?;
             if has_link(&linked.depends_on, target) || uid.as_str() != target {
                 return refused(format!("{} lists a prerequisite incorrectly", next.key));

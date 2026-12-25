@@ -1,11 +1,15 @@
 use crate::{BackendKind, Project, Registry};
-use cadet_app::{App, AppError, GitNet};
+use cadet_app::{
+    App, AppError, ForeignProjectInfo, ForeignProjectReader, ForeignProjectSnapshot, GitNet,
+};
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::MarkdownBackend;
-use cadet_core::{Backend, BackendError, ProjectConfig};
+use cadet_core::{Backend, BackendError, ChangeSet, ProjectConfig};
 use cadet_store_sqlite::SqliteIndex;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub fn parse_project_config(src: &str, config_path: &Path) -> Result<ProjectConfig, BackendError> {
     ProjectConfig::parse(src).map_err(|e| BackendError::malformed_project_config(config_path, e))
@@ -156,6 +160,15 @@ impl Registry {
     }
 
     pub fn open_local_app(&self, project: &Project, lock: &File) -> Result<App, AppError> {
+        self.open_local_app_with_served(project, lock, None)
+    }
+
+    pub fn open_local_app_with_served(
+        &self,
+        project: &Project,
+        lock: &File,
+        served: Option<&BTreeSet<String>>,
+    ) -> Result<App, AppError> {
         let path = project.path.as_deref().ok_or_else(|| {
             BackendError::Io(format!(
                 "{} project `{}` is missing `path`",
@@ -170,7 +183,7 @@ impl Registry {
             place: Some(place.clone()),
             ..project.clone()
         };
-        match project.backend {
+        let app = match project.backend {
             BackendKind::Markdown => {
                 let git =
                     GitNet::for_folder(&self.root.join("repos"), &project.id, path, &place.store)
@@ -182,18 +195,24 @@ impl Registry {
                     lock,
                     Box::new(MarkdownBackend::new(place.store)),
                     Some(git),
-                )
+                )?
             }
             // No work tree, so nothing for git to hold.
             BackendKind::LocalDb => {
                 let backend = LocalDbBackend::open_existing(&place)?;
-                self.open_app(project, lock, Box::new(backend), None)
+                self.open_app(project, lock, Box::new(backend), None)?
             }
-            BackendKind::Remote => Err(BackendError::Unsupported {
-                capability: format!("opening remote project `{}` as a local store", project.id),
+            BackendKind::Remote => {
+                return Err(BackendError::Unsupported {
+                    capability: format!("opening remote project `{}` as a local store", project.id),
+                }
+                .into());
             }
-            .into()),
-        }
+        };
+        Ok(app.with_foreign_reader(Arc::new(RegistryForeignReader {
+            registry: self.clone(),
+            served: served.cloned(),
+        })))
     }
 
     pub fn open_app(
@@ -210,6 +229,103 @@ impl Registry {
             backend.store_id()?.as_deref(),
         )?;
         Ok(App::new(backend, index, git, project.id.clone()))
+    }
+}
+
+struct RegistryForeignReader {
+    registry: Registry,
+    served: Option<BTreeSet<String>>,
+}
+
+impl ForeignProjectReader for RegistryForeignReader {
+    fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+        let index = self
+            .registry
+            .open_index_if_present()
+            .map_err(BackendError::Io)?;
+        Ok(self
+            .registry
+            .projects
+            .iter()
+            .map(|p| {
+                let is_local = p.source.is_none()
+                    && matches!(p.backend, BackendKind::Markdown | BackendKind::LocalDb);
+                let is_served = self
+                    .served
+                    .as_ref()
+                    .is_none_or(|served| served.contains(&p.id));
+                let prefix = Registry::project_prefix_with_index(p, index.as_ref())
+                    .ok()
+                    .flatten();
+                ForeignProjectInfo {
+                    id: p.id.clone(),
+                    prefix,
+                    is_local,
+                    is_served,
+                }
+            })
+            .collect())
+    }
+
+    fn read_project_fresh(&self, project_id: &str) -> Result<ForeignProjectSnapshot, AppError> {
+        let project = self
+            .registry
+            .find(project_id)
+            .ok_or_else(|| BackendError::Io(format!("project `{project_id}` is not registered")))?;
+        let path = project.path.as_deref().ok_or_else(|| {
+            BackendError::Io(format!(
+                "{} project `{}` is missing `path`",
+                project.backend.as_str(),
+                project.id
+            ))
+        })?;
+        let place = project.place().ok_or_else(|| {
+            BackendError::Io(format!("cannot tell where {} leads", path.display()))
+        })?;
+        let backend: Box<dyn Backend> = match project.backend {
+            BackendKind::Markdown => Box::new(MarkdownBackend::new(place.store)),
+            BackendKind::LocalDb => Box::new(LocalDbBackend::open_read_only(&place)?),
+            BackendKind::Remote => {
+                return Err(BackendError::Unsupported {
+                    capability: format!("reading remote project `{}` locally", project.id),
+                }
+                .into());
+            }
+        };
+        let cfg = backend.load_project()?;
+        let ChangeSet::Snapshot {
+            snapshot, tasks, ..
+        } = backend.scan(None)?
+        else {
+            return Err(AppError::Dependency(
+                "expected a complete project snapshot".into(),
+            ));
+        };
+        let unsafe_uids = snapshot
+            .observed
+            .iter()
+            .filter(|o| o.unsafe_dependency_target)
+            .filter_map(|o| o.uid.as_ref().map(|uid| uid.as_str().to_string()))
+            .collect();
+        let incomplete_paths = snapshot
+            .unreadable
+            .into_iter()
+            .chain(snapshot.unmaterialised)
+            .collect();
+        let unidentified = snapshot
+            .observed
+            .into_iter()
+            .filter(|o| o.uid.is_none() && !o.unidentified_dependencies.is_empty())
+            .map(|o| (o.path, o.unidentified_dependencies))
+            .collect();
+        Ok(ForeignProjectSnapshot {
+            complete: snapshot.complete,
+            incomplete_paths,
+            terminal: cfg.workflow.terminal,
+            tasks: tasks.into_values().collect(),
+            unsafe_uids,
+            unidentified,
+        })
     }
 }
 

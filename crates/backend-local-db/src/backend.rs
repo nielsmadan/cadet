@@ -72,6 +72,62 @@ impl LocalDbBackend {
         }
     }
 
+    pub fn open_read_only(place: &Place) -> Result<Self, BackendError> {
+        let open = place.open().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Self::missing_store(&place.store)
+            } else {
+                Self::lost(e)
+            }
+        })?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&place.store, flags).map_err(|e| {
+            if std::fs::symlink_metadata(&place.store)
+                .is_err_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+            {
+                Self::missing_store(&place.store)
+            } else {
+                BackendError::Io(format!("{}: {e}", place.store.display()))
+            }
+        })?;
+        open.check().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Self::missing_store(&place.store)
+            } else {
+                Self::lost(e)
+            }
+        })?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(Self::io)?;
+        if Self::is_blank(&conn)? {
+            return Err(Self::empty_store(&place.store));
+        }
+        let backend = Self {
+            conn,
+            config_path: place.config.clone(),
+            place: Some(open),
+            config: OnceLock::new(),
+        };
+        let is_stand_in: bool = backend
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM meta WHERE k = 'stand_in')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Self::io)?;
+        let has_tasks: bool = backend
+            .conn
+            .query_row("SELECT EXISTS (SELECT 1 FROM tasks)", [], |r| r.get(0))
+            .map_err(Self::io)?;
+        if is_stand_in && !has_tasks {
+            return Err(Self::empty_store(&place.store));
+        }
+        Ok(backend)
+    }
+
     // SQLite opens by path, so it never creates the file itself, and the folders are checked
     // again once it has it open.
     fn connect(place: &Place, create: bool) -> Result<(Connection, OpenPlace), BackendError> {
@@ -261,6 +317,17 @@ impl LocalDbBackend {
     }
 
     fn load_dependencies(&self, uid: &TaskUid) -> Result<Vec<String>, BackendError> {
+        let has_table: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_dependencies')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Self::io)?;
+        if !has_table {
+            return Ok(Vec::new());
+        }
         let mut st = self
             .conn
             .prepare("SELECT prerequisite FROM task_dependencies WHERE uid = ?1 ORDER BY ord")

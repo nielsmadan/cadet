@@ -82,26 +82,29 @@ cannot be reached, its tasks stay readable and editing them is off. See
 
 ## Task prerequisites
 
-Link two tasks in the same project by key:
+Link two tasks by key — either in the same project or in another local project on the same machine (pass `<project>/<key>` when a prefix is shared):
 
 ```bash
 cadet depends add FLEET-71 FLEET-52
+cadet depends add FLEET-71 CADET-4
 cadet show FLEET-71
 cadet depends remove FLEET-71 FLEET-52
 ```
 
-A task waits until every direct prerequisite is in a state listed in the project's
+A task waits until every direct prerequisite is in a state listed in the prerequisite's owning project's
 `workflow.terminal`. Closing or reopening the prerequisite changes the wait on the next
 read. Workflow states and existing assignments stay as they are. Add is idempotent, and
-Cadet rejects missing targets, self-links, cross-project links and cycles. Remove the
-inbound links before deleting a referenced task, including when deleting a batch.
+Cadet rejects missing targets, self-links, remote prerequisites and cycles (including cycles
+across projects). Remove the inbound links before deleting a referenced task, including when
+deleting a batch or when another local project depends on it.
 
 `show` and `ls` display the prerequisites and waits, including hand-edited missing or
 invalid links. Their existing versioned JSON envelopes include `depends_on` and `waits`
-arrays on each task. Each entry has `uid`, `key`, `title`, `state` and `reason`; unresolved
-metadata is `null`. `reason` is `null` for a satisfied prerequisite. Waits are entries with
-an `unfinished`, `missing`, `invalid_uid`, `ambiguous_uid`, `invalid_dependency`, `cycle` or
-`incomplete_snapshot` reason. Invalid links reachable through a prerequisite withhold the
+arrays on each task. Each entry has `uid`, `key`, `title`, `state` and `reason` (plus `project`
+when the prerequisite lives in another project); unresolved metadata is `null`. `reason` is
+`null` for a satisfied prerequisite. Waits are entries with an `unfinished`, `missing`,
+`invalid_uid`, `ambiguous_uid`, `invalid_dependency`, `cycle`, `incomplete_snapshot` or
+`unreadable_project` reason. Invalid links reachable through a prerequisite withhold the
 dependent even if that prerequisite is terminal. A missing target can be removed by its UID
 shown in `waits`. Use `cadet edit` to correct a malformed Markdown prerequisite field.
 
@@ -110,8 +113,8 @@ shown in `waits`. Use `cadet edit` to correct a malformed Markdown prerequisite 
 `ls --eligible` restricts the inventory to tasks with satisfied prerequisites. Combine it
 with the desired workflow state and other filters to select pickup candidates.
 
-When `done` or `mv` clears the last wait on another task, the command prints `unblocked KEY`
-with its title. The dependent keeps its current state, owner and manual hold. With `--json`,
+When `done` or `mv` clears the last wait on another task in the same project, the command prints `unblocked KEY`
+with its title (dependents in other projects see the change on their next read). The dependent keeps its current state, owner and manual hold. With `--json`,
 both commands return `{"schema_version":1,"tasks":[...],"unblocked":[...]}`; each task in either
 array has `uid`, `key`, `title` and `state`. Reopening a prerequisite or completing only one
 of several outstanding prerequisites produces no newly unblocked tasks. An unavailable

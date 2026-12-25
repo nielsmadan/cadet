@@ -198,6 +198,8 @@ impl From<&Task> for StateChangeTask {
 #[derive(Serialize)]
 struct DependencyOutput {
     uid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
     key: Option<String>,
     title: Option<String>,
     state: Option<String>,
@@ -208,6 +210,7 @@ impl From<&Dependency> for DependencyOutput {
     fn from(value: &Dependency) -> Self {
         Self {
             uid: value.uid.clone(),
+            project: value.project.clone(),
             key: value.key.clone(),
             title: value.title.clone(),
             state: value.state.clone(),

@@ -1284,6 +1284,7 @@ mod tests {
         row.is_eligible = false;
         row.waits = vec![Dependency {
             uid: "dep".into(),
+            project: None,
             key: Some("DEP-1".into()),
             title: Some("Blocker".into()),
             state: Some("todo".into()),

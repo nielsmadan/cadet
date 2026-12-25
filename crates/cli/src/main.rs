@@ -143,7 +143,7 @@ enum Cmd {
         /// name=value, repeatable. An empty value clears the field.
         assignments: Vec<String>,
     },
-    /// Manage same-project prerequisites
+    /// Manage task prerequisites
     Depends {
         #[command(subcommand)]
         cmd: DependsCmd,
@@ -1288,7 +1288,11 @@ fn task_rows(tasks: &[TaskSummary]) -> Vec<String> {
 }
 
 fn dependency_label(dependency: &Dependency) -> String {
-    let target = dependency.key.as_deref().unwrap_or(&dependency.uid);
+    let raw_target = dependency.key.as_deref().unwrap_or(&dependency.uid);
+    let target = match &dependency.project {
+        Some(project) => format!("{project}/{raw_target}"),
+        None => raw_target.to_string(),
+    };
     let title = dependency.title.as_deref().unwrap_or("");
     match dependency.reason {
         Some(reason) => format!("waiting for {target} {title} ({reason})"),
@@ -2690,6 +2694,7 @@ fn run_in_project(
                                 .iter()
                                 .map(|uid| Dependency {
                                     uid: uid.clone(),
+                                    project: None,
                                     key: None,
                                     state: None,
                                     title: None,
@@ -2727,6 +2732,20 @@ fn run_in_project(
                             || app.get_by_key(&key)?.depends_on.contains(&prerequisite))
                     {
                         prerequisite
+                    } else if let Some((proj_id, key_str)) = prerequisite.trim().rsplit_once('/') {
+                        let target_key = TaskKey::parse(key_str.trim()).ok_or_else(|| {
+                            format!("`{}` is not a task key", prerequisite.trim())
+                        })?;
+                        app.dependency_target_in_project(proj_id.trim(), &target_key)?
+                            .as_str()
+                            .to_string()
+                    } else if let Some(target_key) = TaskKey::parse(prerequisite.trim())
+                        && !target_key
+                            .prefix
+                            .eq_ignore_ascii_case(&app.load_project()?.prefix)
+                        && !app.has_key(&target_key)?
+                    {
+                        app.dependency_target(&target_key)?.as_str().to_string()
                     } else {
                         let target = parse_key(app, &prerequisite)?;
                         app.dependency_target(&target)?.as_str().to_string()
