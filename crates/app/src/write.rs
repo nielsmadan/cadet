@@ -189,6 +189,8 @@ pub struct UndoneChange {
     pub tasks: Vec<UndoneTask>,
     /// Files whose newer version is lost with it. Only `force` allows that.
     pub overwrites: Vec<String>,
+    /// Stands for the text of those files, to notice another edit within the same process.
+    pub newer_version: u64,
 }
 
 fn undone_task((next, now): (Option<&[u8]>, Option<&[u8]>)) -> Option<UndoneTask> {
@@ -242,6 +244,7 @@ fn described(undo: &Undo) -> UndoneChange {
         keys,
         tasks: undo.files().filter_map(undone_task).collect(),
         overwrites: undo.overwrites.clone(),
+        newer_version: undo.newer_version(),
     }
 }
 

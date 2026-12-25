@@ -27,9 +27,9 @@ use crate::prefs::{
 };
 use crate::remote::{RemoteProblem, SaveClaim, SourceForm};
 use crate::service::{
-    AgreedUndo, CadetWorker, CreateDraft, ProjectSnapshot, ServiceError, SourceLoad, TagChange,
-    TaskRef, UndoAnswer, UndoOutcome, UndoQuestion, WorkerCommand, WorkerEnqueue, WorkerEvent,
-    now_ms, project_display_name, today_local,
+    CadetWorker, CreateDraft, ProjectSnapshot, ServiceError, SourceLoad, TagChange, TaskRef,
+    UndoAnswer, UndoOutcome, UndoQuestion, WorkerCommand, WorkerEnqueue, WorkerEvent, now_ms,
+    project_display_name, today_local,
 };
 use crate::shortcuts::{
     AppAction, CTX_APP, CTX_DETAIL, CTX_LIST, CommandContext, DetailAction, GlobalAction,
@@ -2716,7 +2716,7 @@ impl CadetWindow {
     fn send_undo(
         &mut self,
         project_id: String,
-        agreed: Option<AgreedUndo>,
+        agreed: Option<Box<UndoQuestion>>,
         cx: &mut Context<Self>,
     ) {
         if self.undo_question.is_some() {
@@ -2767,7 +2767,7 @@ impl CadetWindow {
         if self.leaving.is_some() || self.undo_question.is_some() {
             return;
         }
-        let agreed = question.agreed();
+        let agreed = Box::new(question.clone());
         let (weak_answer, weak_dismiss) = (cx.weak_entity(), cx.weak_entity());
         let dialog = open_undo_dialog(
             self.shortcuts.registry.clone(),
@@ -7850,6 +7850,7 @@ type = "list<string>"
                                 keys: Vec::new(),
                                 tasks: Vec::new(),
                                 overwrites: Vec::new(),
+                                newer_version: 0,
                             },
                             not_refreshed: None,
                             snapshot: stale_snap.clone(),

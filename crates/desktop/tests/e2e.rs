@@ -1588,3 +1588,66 @@ fn an_undo_whose_list_cannot_be_read_afterwards_is_still_reported_as_done(cx: &m
     desk.press("cmd-z");
     assert_eq!(desk.states(), ["todo", "todo"]);
 }
+
+#[gpui::test]
+fn undo_still_asks_about_a_change_here_that_was_not_recorded_after_a_later_one_is_taken_back(
+    cx: &mut TestAppContext,
+) {
+    let mut desk = ListDesk::open("md", 3, cx);
+    desk.finish_here(&["task 1"]);
+    let lock = desk.path("cadet/repos/md.git/refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    desk.finish_here(&["task 2"]);
+    std::fs::remove_file(&lock).unwrap();
+    desk.move_elsewhere("task 3", "doing");
+
+    let (_, details) = desk.asked_by_undo();
+    assert!(details.contains("“MD-3 -> doing”"), "{details}");
+    desk.press("cmd-enter");
+    assert_eq!(desk.states(), ["done", "done", "todo"]);
+
+    let (_, details) = desk.asked_by_undo();
+    let reason = "Reason: the last change (MD-2 -> done, ";
+    assert!(details.starts_with(reason), "{details}");
+    assert!(details.contains("“MD-1 -> done”"), "{details}");
+}
+
+#[gpui::test]
+fn undo_asks_again_when_a_file_is_edited_while_it_asks(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 1, cx);
+    desk.finish_here(&["task 1"]);
+    let file = desk.path("md/task-1.md");
+    let first = std::fs::read_to_string(&file).unwrap() + "first\n";
+    std::fs::write(&file, &first).unwrap();
+    desk.asked_by_undo();
+
+    let second = first + "second\n";
+    std::fs::write(&file, &second).unwrap();
+    desk.press("cmd-enter");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), second);
+    let (headline, _) = desk.question().expect("another question");
+    assert_eq!(headline, "Undo in Markdown would not be clean");
+
+    desk.press("cmd-enter");
+    assert_eq!(desk.states(), ["todo"]);
+}
+
+#[gpui::test]
+fn undo_asks_again_when_another_change_goes_unrecorded_while_it_asks(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 3, cx);
+    desk.finish_here(&["task 1"]);
+    let lock = desk.path("cadet/repos/md.git/refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    desk.finish_here(&["task 2"]);
+    std::fs::remove_file(&lock).unwrap();
+    let (_, details) = desk.asked_by_undo();
+    assert!(details.contains("(MD-2 -> done, "), "{details}");
+
+    std::fs::write(&lock, "").unwrap();
+    desk.move_unseen("task 3", "doing");
+    std::fs::remove_file(&lock).unwrap();
+    desk.press("cmd-enter");
+    assert_eq!(desk.states(), ["done", "done", "doing"]);
+    let (_, details) = desk.question().expect("another question");
+    assert!(details.contains("(MD-3 -> doing, "), "{details}");
+}

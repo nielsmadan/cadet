@@ -219,22 +219,6 @@ pub struct UndoQuestion {
     pub refusal: Option<String>,
 }
 
-impl UndoQuestion {
-    pub fn agreed(&self) -> AgreedUndo {
-        AgreedUndo {
-            id: self.change.id.clone(),
-            force: self.refusal.is_some(),
-        }
-    }
-}
-
-// The change a person was shown and agreed to take back.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgreedUndo {
-    pub id: String,
-    pub force: bool,
-}
-
 #[derive(Debug, Clone)]
 pub enum UndoAnswer {
     Done(Box<UndoOutcome>),
@@ -1012,7 +996,7 @@ impl CadetService {
     pub fn undo_project(
         &self,
         project_id: &str,
-        agreed: Option<AgreedUndo>,
+        agreed: Option<UndoQuestion>,
         today: jiff::civil::Date,
     ) -> Result<UndoAnswer, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
@@ -1024,12 +1008,18 @@ impl CadetService {
         let mut opened = self.open_in(&reg, &project)?;
         let cfg = opened.config()?;
         let before = opened.app.list(true)?;
-        let own = || {
-            let id = self.own_writes.last_id(project_id)?;
-            Some(AgreedUndo { id, force: false })
-        };
-        let Some(AgreedUndo { id, force }) = agreed.or_else(own) else {
-            return self.ask_about_undo(&opened, &cfg);
+        let force = agreed.as_ref().is_some_and(|shown| shown.refusal.is_some());
+        if force {
+            // `force` would also pass what happened since the question was shown.
+            let now = self.undo_question(&opened, &cfg)?;
+            if agreed.as_ref() != Some(&now) {
+                return Ok(UndoAnswer::Ask(Box::new(now)));
+            }
+        }
+        let shown = agreed.map(|shown| shown.change.id);
+        let Some(id) = shown.or_else(|| self.own_writes.last_id(project_id)) else {
+            let question = self.undo_question(&opened, &cfg)?;
+            return Ok(UndoAnswer::Ask(Box::new(question)));
         };
         let change = match opened.app.undo_change(Some(&id), force) {
             Ok(change) => change,
@@ -1037,7 +1027,8 @@ impl CadetService {
                 if err.yields_to_force()
                     || matches!(err, AppError::Git(GitError::NotLast { .. })) =>
             {
-                return self.ask_about_undo(&opened, &cfg);
+                let question = self.undo_question(&opened, &cfg)?;
+                return Ok(UndoAnswer::Ask(Box::new(question)));
             }
             Err(err) => return Err(err.into()),
         };
@@ -1076,11 +1067,11 @@ impl CadetService {
         })))
     }
 
-    fn ask_about_undo(
+    fn undo_question(
         &self,
         opened: &Opened,
         cfg: &ProjectConfig,
-    ) -> Result<UndoAnswer, ServiceError> {
+    ) -> Result<UndoQuestion, ServiceError> {
         let (change, refusal) = match opened.app.next_undo(false) {
             Ok(change) => (change, None),
             Err(refusal) if refusal.yields_to_force() => match opened.app.next_undo(true) {
@@ -1093,12 +1084,12 @@ impl CadetService {
             },
             Err(err) => return Err(err.into()),
         };
-        Ok(UndoAnswer::Ask(Box::new(UndoQuestion {
+        Ok(UndoQuestion {
             project_name: project_display_name(&opened.project, Some(cfg)),
             made_here: self.own_writes.contains(&opened.project.id, &change.id),
             change,
             refusal,
-        })))
+        })
     }
 
     pub fn adopt_pending(
@@ -1759,7 +1750,7 @@ pub enum WorkerCommand {
     },
     UndoProject {
         project_id: String,
-        agreed: Option<AgreedUndo>,
+        agreed: Option<Box<UndoQuestion>>,
         generation: u64,
         today: jiff::civil::Date,
     },
@@ -2029,7 +2020,7 @@ pub(crate) fn execute_command(
             generation,
             today,
         } => WorkerEvent::ProjectUndone {
-            result: service.undo_project(&project_id, agreed, today),
+            result: service.undo_project(&project_id, agreed.map(|shown| *shown), today),
             project_id,
             generation,
         },
