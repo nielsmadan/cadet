@@ -1301,3 +1301,157 @@ fn health_follows_the_registry() {
         Err(StorageError::Unavailable(_))
     ));
 }
+
+fn note_with_unreadable_values(f: &Fixture) -> (PathBuf, String) {
+    ok(&f.studio(), &["add", "note"]);
+    let file = f.store().join("note.md");
+    let text = std::fs::read_to_string(&file).unwrap().replace(
+        "priority: normal\n",
+        "priority: High\ntags:\n- home\n- work\n",
+    );
+    let created = text.lines().find(|l| l.starts_with("created: ")).unwrap();
+    let text = text.replace(created, "created: 2026-12-01");
+    std::fs::write(&file, &text).unwrap();
+    (file, text)
+}
+
+fn without_updated(text: &str) -> String {
+    text.split_inclusive('\n')
+        .filter(|line| !line.starts_with("updated: "))
+        .collect()
+}
+
+#[test]
+fn a_remote_write_changes_only_what_it_was_asked_to_change() {
+    let f = Fixture::new("markdown");
+    let (file, text) = note_with_unreadable_values(&f);
+    ok(&f.mac(), &["mv", "WOR-1", "doing"]);
+    let moved = std::fs::read_to_string(&file).unwrap();
+    let expected = text.replace("state: todo", "state: doing");
+    assert_eq!(without_updated(&moved), without_updated(&expected));
+
+    ok(&f.mac(), &["set", "WOR-1", "priority=normal"]);
+    let set = std::fs::read_to_string(&file).unwrap();
+    let expected = expected.replace("priority: High", "priority: normal");
+    assert_eq!(without_updated(&set), without_updated(&expected));
+}
+
+#[test]
+fn a_client_that_cannot_say_it_sets_a_priority_leaves_an_unreadable_one() {
+    let f = Fixture::new("markdown");
+    let (file, text) = note_with_unreadable_values(&f);
+    let read = f.fetch("WOR-1");
+    let mut next = cadet_remote_protocol::TaskDto::from(&read);
+    next.state = "doing".into();
+    let sent = json!({
+        "task": next,
+        "expected_revision": revision(&read).as_str(),
+        "operation": "edit",
+    });
+    let answer = ureq::put(format!(
+        "{}/v1/projects/work/tasks/{}",
+        f.server.url,
+        read.uid.as_str()
+    ))
+    .header("Authorization", format!("Bearer {TOKEN}"))
+    .send_json(sent)
+    .unwrap();
+    assert_eq!(answer.status(), 200);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        text.replace("state: todo", "state: doing")
+    );
+}
+
+#[test]
+fn a_remote_removal_the_index_missed_is_caught_up_by_the_next_command() {
+    for backend in BACKENDS {
+        let f = Fixture::new(backend);
+        ok(&f.studio(), &["add", "one"]);
+        ok(&f.studio(), &["add", "two"]);
+        ok(&f.mac(), &["ls"]);
+        let index = rusqlite::Connection::open(f.mac().join("index.db")).unwrap();
+        index
+            .execute_batch(
+                "CREATE TRIGGER stuck BEFORE DELETE ON entries
+                 BEGIN SELECT RAISE(ABORT, 'stuck'); END",
+            )
+            .unwrap();
+        cadet(&f.mac())
+            .args(["rm", "WOR-1"])
+            .assert()
+            .success()
+            .stdout("WOR-1 removed\n")
+            .stderr(predicate::str::contains(
+                "WOR-1 was removed, but the task list could not be updated",
+            ));
+        index.execute_batch("DROP TRIGGER stuck").unwrap();
+
+        let listed = ok(&f.mac(), &["ls"]);
+        assert!(
+            listed.contains("two") && !listed.contains("one"),
+            "{listed}"
+        );
+        let state = ok(&f.mac(), &["doctor"]);
+        assert!(state.contains("pending deletions: 0"), "{state}");
+    }
+}
+
+#[test]
+fn a_field_named_in_a_command_is_written_whatever_the_file_holds() {
+    let f = Fixture::new("markdown");
+    ok(&f.studio(), &["add", "note"]);
+    let file = f.store().join("note.md");
+    let clean = std::fs::read_to_string(&file).unwrap();
+    for home in [f.studio(), f.mac()] {
+        for (unreadable, args, written) in [
+            ("tags: {a: 1}\n", "tags=", ""),
+            ("owner:\n  - a\n", "owner=", ""),
+            ("title: |\n  one\n", "title=|", "title: \"|\"\n"),
+        ] {
+            let base = match unreadable.starts_with("title") {
+                true => clean.replace("title: \"note\"\n", ""),
+                false => clean.clone(),
+            };
+            std::fs::write(
+                &file,
+                base.replace("state: ", &format!("{unreadable}state: ")),
+            )
+            .unwrap();
+            ok(&home, &["set", "WOR-1", args]);
+            let text = std::fs::read_to_string(&file).unwrap();
+            let expected = base.replace("state: ", &format!("{written}state: "));
+            assert_eq!(without_updated(&text), without_updated(&expected), "{args}");
+        }
+    }
+}
+
+#[test]
+fn a_client_can_only_name_fields_that_a_command_can_set() {
+    let f = Fixture::new("markdown");
+    ok(&f.studio(), &["add", "note"]);
+    let file = f.store().join("note.md");
+    let text = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("state: ", "mine: kept\nstate: ");
+    let text: String = text
+        .split_inclusive('\n')
+        .map(|line| match line.split_once(": ") {
+            Some((key @ ("created" | "updated"), _)) => format!("{key}: someday\n"),
+            Some((key @ ("uid" | "key"), value)) => format!("{key}:   {value}"),
+            _ => line.to_string(),
+        })
+        .collect();
+    std::fs::write(&file, &text).unwrap();
+    let read = f.fetch("WOR-1");
+    let options = PutOptions {
+        set: ["mine", "uid", "key", "created", "updated", "tags"]
+            .map(String::from)
+            .into(),
+        ..Default::default()
+    };
+    f.remote()
+        .put(read.clone(), Some(revision(&read)), options)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+}

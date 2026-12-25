@@ -96,6 +96,8 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 |---|---|---|
 | Before operations were added | Configured projects | Reads, adds and deletes work; edits, moves and claims are refused with a request to upgrade |
 | Current | Standalone or older | Works as before. A claim on a task with prerequisites warns that the server did not recheck them |
+| Before `set` was added | Configured projects | Works. A value the server cannot read stays in the file when the client sets the field to what it already reads as, such as `priority=normal` over `High` or `tags=` over unreadable tags; any other value replaces it |
+| Current | Before `set` was added | Works. The server still replaces values it cannot read on every write, as it did |
 
 ## Architecture
 

@@ -35,6 +35,21 @@ pub struct TaskChanges {
 }
 
 impl TaskChanges {
+    fn named(&self) -> BTreeSet<String> {
+        [
+            ("title", self.title.is_some()),
+            ("state", self.state.is_some()),
+            ("due", self.due.is_some()),
+            ("priority", self.priority.is_some()),
+            ("tags", self.tags.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, named)| *named)
+        .map(|(key, _)| key.to_string())
+        .chain(self.fields.keys().cloned())
+        .collect()
+    }
+
     fn is_empty(&self) -> bool {
         self.title.is_none()
             && self.state.is_none()
@@ -78,6 +93,24 @@ pub(crate) fn validate_due(due: &Option<String>) -> Result<(), CoreError> {
         });
     }
     Ok(())
+}
+
+pub struct DeletionReport {
+    pub keys: Vec<TaskKey>,
+    pub error: Option<AppError>,
+}
+
+fn partial(did: &'static str, tasks: &[Task], done: usize, cause: AppError) -> AppError {
+    if done == 0 || done == tasks.len() {
+        return cause;
+    }
+    let keys = |tasks: &[Task]| tasks.iter().map(|t| t.key.clone()).collect();
+    AppError::Partial {
+        did,
+        done: keys(&tasks[..done]),
+        left: keys(&tasks[done..]),
+        cause: Box::new(cause),
+    }
 }
 
 pub struct StateChangeReport {
@@ -285,8 +318,8 @@ impl App {
         validate_due(&task.due)?;
         validate_task(&task, &cfg)?;
         validate_blocked_entry(&cfg, None, &task.state, &task.fields)?;
-        // The slug-collision fallback can land a new task on an existing file,
-        // where preserving would let that file's `due` bytes win.
+        // Before the write, or a number whose recording fails is given out again.
+        self.index.bump_high_water(&self.project, next)?;
         self.backend.put(
             task.clone(),
             None,
@@ -295,7 +328,6 @@ impl App {
                 ..Default::default()
             },
         )?;
-        self.index.bump_high_water(&self.project, next)?;
         self.refresh_cache_or_warn();
         let paths = self.location(&task.uid);
         self.commit_or_warn(&format!("add {}: {}", task.key, task.title), &paths);
@@ -549,6 +581,7 @@ impl App {
         }
         let state_changed = changes.state.is_some();
         let normalize_due_spelling = changes.due.is_some();
+        let set = changes.named();
 
         if let Some(title) = changes.title {
             task.title = title;
@@ -588,6 +621,7 @@ impl App {
             Some(expected),
             PutOptions {
                 normalize_due_spelling,
+                set,
                 operation,
             },
         )?;
@@ -649,25 +683,31 @@ impl App {
         let now = Self::now();
         let mut paths = Vec::new();
         let mut moved = 0;
-        for mut task in tasks {
-            let expected = revision(&task);
-            task.state = to_state.to_string();
-            task.updated = now;
-            self.backend.put(
-                task.clone(),
-                Some(expected),
-                PutOptions {
-                    operation: WriteOperation::MoveUnchecked,
-                    ..Default::default()
-                },
-            )?;
+        let mut error = None;
+        for task in &tasks {
+            let next = Task {
+                state: to_state.to_string(),
+                updated: now,
+                ..task.clone()
+            };
+            let options = PutOptions {
+                operation: WriteOperation::MoveUnchecked,
+                ..Default::default()
+            };
+            if let Err(e) = self.backend.put(next, Some(revision(task)), options) {
+                error = Some(partial("moved", &tasks, moved, e.into()));
+                break;
+            }
             paths.extend(self.location(&task.uid));
             moved += 1;
         }
         if moved > 0 {
             self.finish_batch(&format!("move {moved} task(s) -> {to_state}"), &paths);
         }
-        Ok(moved)
+        match error {
+            Some(error) => Err(error),
+            None => Ok(moved),
+        }
     }
 
     /// The tail every batch write shares: refresh the cache once, commit once.
@@ -718,22 +758,24 @@ impl App {
         let mut paths = Vec::new();
         let mut completed = Vec::new();
         let mut error = None;
-        for mut task in tasks {
-            let expected = revision(&task);
-            task.state = "done".to_string();
-            task.updated = now;
-            if let Err(failure) =
+        for task in &tasks {
+            let next = Task {
+                state: "done".to_string(),
+                updated: now,
+                ..task.clone()
+            };
+            let written =
                 self.backend
-                    .put(task.clone(), Some(expected), PutOptions::default())
-            {
+                    .put(next.clone(), Some(revision(task)), PutOptions::default());
+            if let Err(failure) = written {
                 if completed.is_empty() {
                     return Err(failure.into());
                 }
-                error = Some(failure.into());
+                error = Some(partial("done", &tasks, completed.len(), failure.into()));
                 break;
             }
             paths.extend(self.location(&task.uid));
-            completed.push(task);
+            completed.push(next);
         }
         match completed.as_slice() {
             [] => {}
@@ -785,26 +827,24 @@ impl App {
     }
 
     /// `cadet rm`, for any number of keys. Ten keys leave one commit.
-    pub fn delete_many(&self, keys: &[TaskKey]) -> Result<Vec<TaskKey>, AppError> {
-        let tasks = self.resolve_batch(keys)?;
-        self.delete_tasks(&tasks, None)?;
-        Ok(tasks.into_iter().map(|t| t.key).collect())
+    pub fn delete_many(&self, keys: &[TaskKey]) -> Result<DeletionReport, AppError> {
+        self.delete_tasks(&self.resolve_batch(keys)?, None)
     }
 
     pub(crate) fn delete_tasks(
         &self,
         tasks: &[Task],
         command: Option<&TaskUid>,
-    ) -> Result<(), AppError> {
+    ) -> Result<DeletionReport, AppError> {
         self.check_deletion_dependencies(tasks)?;
         self.record_before_write(&self.locations(tasks));
         let mut paths = Vec::new();
+        let mut keys = Vec::new();
+        let mut error = None;
         for task in tasks {
-            let expected = revision(task);
             // Resolved before the delete: afterwards there is no file to
             // locate, and the safety net would never record the removal.
-            paths.extend(self.location(&task.uid));
-            self.backend.delete(task.uid.clone(), Some(expected))?;
+            let location = self.location(&task.uid);
             // An explicit `cadet rm` is certain, not inferred — the file's
             // absence is never going to be resolved by a sync tool catching
             // up. Retire the identity outright instead of leaving it in
@@ -814,16 +854,45 @@ impl App {
             // `ScanRejected` guard) for no reason, and misreported by
             // `cadet doctor` as still pending when the user already confirmed
             // it.
-            self.index.forget(&self.project, &task.uid)?;
+            match self.delete_and_forget(task) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => self.warn(format!(
+                    "{} was removed, but the task list could not be updated: {e}",
+                    task.key
+                )),
+                Err(e) => {
+                    error = Some(partial("removed", tasks, keys.len(), e));
+                    break;
+                }
+            }
+            paths.extend(location);
+            keys.push(task.key.clone());
         }
-        let message = match tasks {
-            [] => return Ok(()),
-            [one] => format!("remove {}", one.key),
+        let message = match keys.as_slice() {
+            [] => return error.map_or(Ok(DeletionReport { keys, error: None }), Err),
+            [one] => format!("remove {one}"),
             many => format!("remove {} task(s)", many.len()),
         };
         self.refresh_cache_or_warn();
         self.commit_for_command_or_warn(&message, &paths, command);
-        Ok(())
+        Ok(DeletionReport { keys, error })
+    }
+
+    fn delete_and_forget(
+        &self,
+        task: &Task,
+    ) -> Result<Result<(), cadet_store_sqlite::IndexError>, AppError> {
+        let delete = || -> Result<(), AppError> {
+            Ok(self
+                .backend
+                .delete(task.uid.clone(), Some(revision(task)))?)
+        };
+        // Every project shares the index, so its lock is not held while a server answers.
+        if self.backend.has_authoritative_snapshots() {
+            delete()?;
+            return Ok(self.index.forget(&self.project, &task.uid));
+        }
+        self.index.forget_with(&self.project, &task.uid, delete)
     }
 
     /// Every task whose state is not declared in the project's workflow —
@@ -839,17 +908,32 @@ impl App {
             .collect())
     }
 
-    /// The file to open in `$EDITOR`, or an error for a backend that has no
+    /// The text to open in `$EDITOR`, or an error for a backend that has no
     /// files. Resolved before anything is spawned, so an unsupported backend
     /// never launches an editor on nothing.
-    pub fn edit_path(&self, key: &TaskKey) -> Result<String, AppError> {
+    pub fn edit_text(&self, key: &TaskKey) -> Result<TaskText, AppError> {
         let task = self.get_by_key(key)?;
-        match self.backend.location_of(task.uid)? {
-            Some(p) => Ok(p),
-            None => Err(BackendError::Unsupported {
+        self.backend.read_text(task.uid)?.ok_or_else(|| {
+            BackendError::Unsupported {
                 capability: "edit".to_string(),
             }
-            .into()),
+            .into()
+        })
+    }
+
+    pub fn save_edit(
+        &self,
+        key: &TaskKey,
+        original: TaskText,
+        edited: String,
+    ) -> Result<String, AppError> {
+        self.record_before_write(&self.location(&original.uid));
+        match self.backend.merge_text(original, edited)? {
+            TextMerge::Saved { path } => Ok(path),
+            TextMerge::Conflict(both) => Err(AppError::EditConflict {
+                key: key.clone(),
+                both,
+            }),
         }
     }
 
@@ -866,7 +950,8 @@ impl App {
     /// One key is a batch of one — same function, so the single and multi
     /// paths cannot drift apart.
     pub fn delete(&self, key: &TaskKey) -> Result<(), AppError> {
-        self.delete_many(std::slice::from_ref(key)).map(|_| ())
+        let report = self.delete_many(std::slice::from_ref(key))?;
+        report.error.map_or(Ok(()), Err)
     }
 
     /// The list view. One SQL query — never touches the backend (spec §3).
@@ -1022,7 +1107,7 @@ mod desktop_helpers_tests {
         let first = app.add("First").unwrap();
         let second = app.add("Second").unwrap();
 
-        let second_path = app.edit_path(&second.key).unwrap();
+        let second_path = app.edit_text(&second.key).unwrap().path;
         let raw = std::fs::read_to_string(&second_path).unwrap();
         let rewritten = raw.replace(&second.key.to_string(), &first.key.to_string());
         std::fs::write(&second_path, rewritten).unwrap();

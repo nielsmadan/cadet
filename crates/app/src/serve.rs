@@ -1,6 +1,7 @@
 use crate::reconcile::{App, AppError};
 use crate::write::{validate_blocked_entry, validate_due};
 use cadet_core::*;
+use std::collections::BTreeSet;
 
 const MALFORMED_LINKS: &str = "<malformed depends_on>";
 
@@ -11,6 +12,7 @@ pub struct ClientWrite {
     pub operation: Option<WriteOperation>,
     pub command: Option<TaskUid>,
     pub normalize_due_spelling: bool,
+    pub set: BTreeSet<String>,
 }
 
 fn has_link(links: &[String], wanted: &str) -> bool {
@@ -225,6 +227,7 @@ impl App {
             Some(revision(&current)),
             PutOptions {
                 normalize_due_spelling,
+                set: write.set,
                 operation,
             },
         )?;
@@ -315,6 +318,7 @@ impl App {
         if revision(&task) != expected {
             return Err(BackendError::RevisionMismatch.into());
         }
-        self.delete_tasks(&[task], command.as_ref())
+        let report = self.delete_tasks(&[task], command.as_ref())?;
+        report.error.map_or(Ok(()), Err)
     }
 }

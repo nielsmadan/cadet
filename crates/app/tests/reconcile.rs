@@ -2772,23 +2772,26 @@ fn a_stranded_state_sorts_last() {
     assert_eq!(keys, vec![b.to_string(), a.to_string()]);
 }
 
-/// `App::add_with` is the one caller that passes `normalize_due_spelling:
-/// true` unconditionally, and the slug-collision fallback is the only shape
-/// that can tell. `{slug}.md` already existing pushes the write onto
-/// `{slug}-{key}.md`, and that file carries a `due` the read path cannot read,
-/// so preserving would omit the `due` edit and the minted task's own date
-/// would never reach the file.
 #[test]
-fn add_writes_its_own_due_onto_a_colliding_file() {
+fn add_and_its_undo_leave_every_file_that_holds_a_name_it_could_use() {
     let f = fixture();
-    std::fs::write(f.vault_path.join("collide.md"), "an ordinary note\n").unwrap();
-    // Deliberately not a task — no `uid:` for `read_task` to find, so `add`
-    // lands on a plain note rather than splicing over a real task's identity.
-    std::fs::write(
-        f.vault_path.join("collide-P-1.md"),
-        "---\ntitle: a note of my own\ndue:\n  - 2026-01-05\n---\nbody\n",
-    )
-    .unwrap();
+    f.app.add("earlier").unwrap();
+    let notes = [
+        ("collide.md", "an ordinary note\n"),
+        (
+            "collide-P-2.md",
+            "---\ntitle: a note of my own\ndue:\n  - 2026-01-05\n---\nbody\n",
+        ),
+    ];
+    for (name, text) in notes {
+        std::fs::write(f.vault_path.join(name), text).unwrap();
+    }
+    let assert_notes_are_intact = || {
+        for (name, text) in notes {
+            let path = f.vault_path.join(name);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+        }
+    };
 
     let t = f
         .app
@@ -2799,13 +2802,19 @@ fn add_writes_its_own_due_onto_a_colliding_file() {
         })
         .unwrap();
 
-    assert_eq!(t.key.to_string(), "P-1");
-    let src = std::fs::read_to_string(f.vault_path.join("collide-P-1.md")).unwrap();
+    assert_eq!(t.key.to_string(), "P-2");
+    assert_notes_are_intact();
+    let src = std::fs::read_to_string(f.vault_path.join("collide-P-2-2.md")).unwrap();
     assert!(src.contains("\ndue: 2026-08-10\n"), "{src}");
     assert_eq!(
         f.app.get_by_key(&t.key).unwrap().due.as_deref(),
         Some("2026-08-10")
     );
+
+    f.app.undo().unwrap();
+    assert_notes_are_intact();
+    assert_eq!(markdown_file_count(&f), 3);
+    assert!(f.vault_path.join("earlier.md").exists());
 }
 
 /// Pins that `App::move_tasks` still passes the default options. The
@@ -4540,5 +4549,119 @@ fn delta_holds_back_rows_on_remote_key_space_exhaustion() {
             .unwrap()
             .uid,
         b1.uid
+    );
+}
+
+// The fixture's project with an index another connection can lock or break.
+fn with_a_shared_index(f: &Fixture) -> (App, rusqlite::Connection) {
+    let path = f.repo_dir.with_file_name("index.db");
+    let app = App::new(
+        Box::new(MarkdownBackend::new(f.vault_path.clone())),
+        SqliteIndex::open(&path).unwrap(),
+        Some(GitNet::new(f.repo_dir.clone(), f.vault_path.clone())),
+        "p".into(),
+    );
+    app.reconcile(0).unwrap();
+    (app, rusqlite::Connection::open(path).unwrap())
+}
+
+#[test]
+fn a_locked_index_stops_a_removal_before_the_file_is_gone() {
+    let f = fixture();
+    let first = f.app.add("first").unwrap();
+    f.app.add("second").unwrap();
+    let (app, other) = with_a_shared_index(&f);
+    let before = std::fs::read_to_string(f.vault_path.join("first.md")).unwrap();
+
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let error = app.delete(&first.key).unwrap_err();
+    other.execute_batch("ROLLBACK").unwrap();
+
+    assert!(error.to_string().contains("locked"), "{error}");
+    let after = std::fs::read_to_string(f.vault_path.join("first.md")).unwrap();
+    assert_eq!(after, before);
+    let report = app.reconcile(1_000).unwrap();
+    assert_eq!(report.pending_deletion, 0);
+    assert_eq!(app.list(true).unwrap().len(), 2);
+
+    app.delete(&first.key).unwrap();
+    app.undo().unwrap();
+    let restored = std::fs::read_to_string(f.vault_path.join("first.md")).unwrap();
+    assert_eq!(restored, before);
+}
+
+#[test]
+fn a_locked_index_stops_an_add_before_there_is_a_file() {
+    let f = fixture();
+    let (app, other) = with_a_shared_index(&f);
+
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let error = app.add("first").unwrap_err();
+    other.execute_batch("ROLLBACK").unwrap();
+
+    assert!(error.to_string().contains("locked"), "{error}");
+    assert_eq!(markdown_file_count(&f), 0);
+    assert_eq!(app.add("first").unwrap().key.number, 1);
+}
+
+#[test]
+fn a_key_is_not_given_out_again_when_the_index_missed_its_task() {
+    let f = fixture();
+    let (app, other) = with_a_shared_index(&f);
+    other
+        .execute_batch(
+            "CREATE TRIGGER stuck BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT, 'stuck'); END",
+        )
+        .unwrap();
+    let first = app.add("first").unwrap();
+    assert!(app.drain_warnings()[0].contains("could not be refreshed"));
+    other.execute_batch("DROP TRIGGER stuck").unwrap();
+
+    std::fs::remove_file(f.vault_path.join("first.md")).unwrap();
+    let second = app.add("second").unwrap();
+    assert_eq!(second.key.number, first.key.number + 1);
+}
+
+#[test]
+fn a_removal_that_fails_leaves_the_index_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let task = f.app.add("first").unwrap();
+    let (app, _) = with_a_shared_index(&f);
+    let mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&f.vault_path, mode).unwrap();
+    };
+
+    mode(0o555);
+    let error = app.delete(&task.key).unwrap_err();
+    mode(0o755);
+
+    assert!(error.to_string().starts_with("io: "), "{error}");
+    assert_eq!(app.list(true).unwrap()[0].key, task.key);
+}
+
+#[test]
+fn renumbering_changes_only_the_key_of_a_hand_written_task() {
+    let f = fixture();
+    plant_task_file(
+        &f,
+        "a.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F40",
+        1,
+        "First",
+        "2026-01-01T00:00:00Z",
+    );
+    let text = "---\nuid: 01ARZ3NDEKTSV4RRFFQ69G5F41\nkey: P-1\ntitle: >-\n  Two\n  lines\n\
+                state: todo\ncreated: 2026-02-01T00:00:00Z\nupdated: someday\npriority: High\n\
+                tags:\n- home\n- work\n---\nbody\n";
+    std::fs::write(f.vault_path.join("b.md"), text).unwrap();
+
+    f.app.reconcile(0).unwrap();
+    assert_eq!(f.app.reconcile(60_001).unwrap().renumbered, 1);
+    assert_eq!(
+        std::fs::read_to_string(f.vault_path.join("b.md")).unwrap(),
+        text.replace("key: P-1\n", "key: P-2\n")
+            .replace("- work\n", "- work\nrenumbered_from: P-1\n")
     );
 }

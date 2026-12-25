@@ -3,6 +3,7 @@ pub mod sqlite;
 mod sqlite_schema;
 
 use cadet_core::{Revision, Task, TaskUid, WriteOperation};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -34,6 +35,7 @@ pub struct WriteIntent {
     pub command: Option<TaskUid>,
     pub operation: Option<WriteOperation>,
     pub normalize_due_spelling: bool,
+    pub set: BTreeSet<String>,
 }
 
 #[derive(Debug, thiserror::Error)]

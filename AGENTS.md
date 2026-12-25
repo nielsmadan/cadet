@@ -61,7 +61,7 @@ every backend shares belongs there rather than duplicated per backend.
 ## The Markdown file contract
 
 Reading a task file never changes its bytes, and a write keeps the author's own text for
-every key Cadet does not own and for a `due` it does not set. The "Markdown read and write
+every key it is not about, whether or not Cadet can read the value. The "Markdown read and write
 contract" section of `docs/storage.md` states the contract in full; keep it true and keep it
 current when you change the backend.
 

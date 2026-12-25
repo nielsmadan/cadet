@@ -50,9 +50,17 @@ impl Frontmatter {
     /// Splitting itself ignores commas inside a quoted item.
     pub fn list(&self, key: &str) -> Vec<String> {
         match self.values.get(key) {
-            Some(Value::List(items)) => items.clone(),
+            Some(Value::List(items)) => items
+                .iter()
+                .map(|item| decode_quoted_string(item).unwrap_or_else(|| item.clone()))
+                .collect(),
             Some(Value::Scalar { raw, .. }) => {
-                let trimmed = raw.trim();
+                let uncommented = dependency_comment(raw);
+                let trimmed = if uncommented.ends_with(']') {
+                    uncommented
+                } else {
+                    raw.trim()
+                };
                 let inner = trimmed
                     .strip_prefix('[')
                     .and_then(|s| s.strip_suffix(']'))
@@ -269,11 +277,11 @@ fn split_line(line: &str) -> Option<(&str, &str)> {
 /// A keyed frontmatter entry's line span within the frontmatter block:
 /// the header line at `header_idx`, plus any indented continuation lines,
 /// running up to (but excluding) `end_idx`.
-struct Entry {
-    key: String,
+pub(crate) struct Entry {
+    pub(crate) key: String,
     header_value: String,
-    header_idx: usize,
-    end_idx: usize,
+    pub(crate) header_idx: usize,
+    pub(crate) end_idx: usize,
 }
 
 /// Walks the frontmatter block and groups each header line with the
@@ -301,7 +309,26 @@ fn dependency_entry_end<S: AsRef<str>>(block: &[(S, S)], start: usize) -> usize 
     end
 }
 
-fn parse_entries<S: AsRef<str>>(block: &[(S, S)]) -> Vec<Entry> {
+fn list_item(line: &str) -> bool {
+    line == "-" || line.starts_with("- ")
+}
+
+// YAML lets the items of a block list stand unindented under their key.
+fn value_end<S: AsRef<str>>(block: &[(S, S)], start: usize, may_be_list: bool) -> usize {
+    let mut end = start;
+    for (offset, (line, _)) in block[start..].iter().enumerate() {
+        let line = line.as_ref();
+        let continues = line.starts_with(char::is_whitespace) && !line.trim().is_empty();
+        if continues || (may_be_list && list_item(line)) {
+            end = start + offset + 1;
+        } else if !trivia(line) {
+            break;
+        }
+    }
+    end
+}
+
+pub(crate) fn parse_entries<S: AsRef<str>>(block: &[(S, S)]) -> Vec<Entry> {
     let mut entries = Vec::new();
     let mut i = 0;
     while i < block.len() {
@@ -311,9 +338,7 @@ fn parse_entries<S: AsRef<str>>(block: &[(S, S)]) -> Vec<Entry> {
             if dependency_key(k) {
                 end = dependency_entry_end(block, end);
             } else {
-                while end < block.len() && block[end].0.as_ref().starts_with(char::is_whitespace) {
-                    end += 1;
-                }
+                end = value_end(block, end, dependency_comment(v).is_empty());
             }
             entries.push(Entry {
                 key: k.to_string(),
@@ -450,16 +475,18 @@ pub fn parse_frontmatter(src: &str) -> Option<Frontmatter> {
     let mut dependency_keys = 0;
     for e in &entries {
         let continuation = &block[e.header_idx + 1..e.end_idx];
-        let value = if dependency_key(&e.key) {
-            let lines: Vec<_> = continuation
-                .iter()
-                .copied()
-                .filter(|(line, _)| !trivia(line))
-                .collect();
-            compute_value(dependency_comment(&e.header_value), &lines)
+        let lines: Vec<_> = continuation
+            .iter()
+            .copied()
+            .filter(|(line, _)| !trivia(line))
+            .collect();
+        let uncommented = dependency_comment(&e.header_value);
+        let header = if dependency_key(&e.key) || (uncommented.is_empty() && !lines.is_empty()) {
+            uncommented
         } else {
-            compute_value(&e.header_value, continuation)
+            &e.header_value
         };
+        let value = compute_value(header, &lines);
         if dependency_key(&e.key) {
             dependency_keys += 1;
             if e.key != "depends_on"

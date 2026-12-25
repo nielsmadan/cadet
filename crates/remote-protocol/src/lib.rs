@@ -1,6 +1,6 @@
 use cadet_core::{FieldValue, Priority, Task, TaskKey, TaskUid, WriteOperation};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod url;
 pub use url::{is_non_loopback_http, normalize_base_url};
@@ -282,6 +282,8 @@ pub struct PutTaskRequest {
     pub operation: Option<WriteOperationDto>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub normalize_due_spelling: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub set: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

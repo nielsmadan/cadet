@@ -919,6 +919,7 @@ dependencies = [
  "cadet-store-sqlite",
  "jiff 0.2.35",
  "proptest",
+ "rusqlite",
  "rustix",
  "tempfile",
  "thiserror 2.0.19",
