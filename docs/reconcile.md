@@ -33,8 +33,9 @@ Reconcile always passes the stored cursor, or `0` when there is none, so a delta
 backend answers a first scan with everything plus a cursor.
 
 A delta is authoritative: deletes are forgotten at once and upserts are applied without any
-waiting period. The rest of this page is mostly about the snapshot path, where absence and
-newness are ambiguous.
+waiting period. Complete snapshots from `local-db` and remote backends are authoritative too, so
+they replace the index at once without the large-drop guard or 60-second grace period. The rest of
+this page is mostly about Markdown snapshots, where absence and newness are ambiguous.
 
 If the snapshot matches the index exactly (same uid, path and revision for every entry, nothing
 pending, display cache current) reconcile returns without writing anything.

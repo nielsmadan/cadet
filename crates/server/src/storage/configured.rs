@@ -1,7 +1,7 @@
 use super::{BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, WriteIntent, Written};
 use cadet_app::{App, AppError, ClientWrite};
 use cadet_core::{BackendError, ProjectConfig, Revision, Task, TaskUid};
-use cadet_registry::{BackendKind, MissingStore, Project, Registry};
+use cadet_registry::{BackendKind, Project, Registry};
 use cadet_remote_protocol::{TaskDto, validate_project_id};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -142,7 +142,7 @@ impl Served<'_> {
     fn open(&self) -> Result<App, StorageError> {
         self.config()?;
         self.registry
-            .open_local_app(&self.project, self.lock, MissingStore::Refuse)
+            .open_local_app(&self.project, self.lock)
             .map_err(|err| app_error(&self.project.id, None, err))
     }
 
@@ -541,7 +541,8 @@ mod tests {
             let registry = load();
             let project = registry.find("work").unwrap();
             let lock = registry.lock_tasks(project, |_| {}).unwrap();
-            let app = registry.open_local_app(project, &lock, MissingStore::Create);
+            cadet_backend_local_db::LocalDbBackend::initialize(&project.place().unwrap()).unwrap();
+            let app = registry.open_local_app(project, &lock);
             app.unwrap().add("already here").unwrap();
         }
 
@@ -597,7 +598,8 @@ mod tests {
         let registry = load();
         let project = registry.find("work").unwrap();
         let lock = registry.lock_tasks(project, |_| {}).unwrap();
-        let app = registry.open_local_app(project, &lock, MissingStore::Create);
+        cadet_backend_local_db::LocalDbBackend::initialize(&project.place().unwrap()).unwrap();
+        let app = registry.open_local_app(project, &lock);
         let ours = app.unwrap().add("already here").unwrap();
         let logged_incomplete = Mutex::default();
         let served = || {
@@ -700,7 +702,11 @@ mod tests {
         let add = |title: &'static str| {
             let registry = load();
             let project = registry.find("work").unwrap();
-            let app = registry.open_local_app(project, &lock, MissingStore::Create);
+            if !project.place().unwrap().store.exists() {
+                cadet_backend_local_db::LocalDbBackend::initialize(&project.place().unwrap())
+                    .unwrap();
+            }
+            let app = registry.open_local_app(project, &lock);
             let task = app.unwrap().add(title).unwrap();
             (task.uid, task.key.to_string(), task.state)
         };
@@ -779,9 +785,7 @@ mod tests {
         let registry = Registry::load_existing(dir.path().to_path_buf()).unwrap();
         let project = registry.find("p").unwrap();
         let lock = registry.lock_tasks(project, |_| {}).unwrap();
-        let app = registry
-            .open_local_app(project, &lock, MissingStore::Create)
-            .unwrap();
+        let app = registry.open_local_app(project, &lock).unwrap();
         let t1 = app.add("first").unwrap();
         let t2 = app.add("second").unwrap();
         app.reconcile(1_000).unwrap();
@@ -872,9 +876,7 @@ mod tests {
         let registry = Registry::load_existing(dir.path().to_path_buf()).unwrap();
         let project = registry.find("p").unwrap();
         let lock = registry.lock_tasks(project, |_| {}).unwrap();
-        let app = registry
-            .open_local_app(project, &lock, MissingStore::Create)
-            .unwrap();
+        let app = registry.open_local_app(project, &lock).unwrap();
         app.add("first").unwrap();
         let ro = folder.join("ro");
         std::fs::create_dir(&ro).unwrap();

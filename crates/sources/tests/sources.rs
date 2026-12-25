@@ -1,5 +1,5 @@
 use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
-use cadet_registry::{CadetSource, MissingStore, Project, Registry};
+use cadet_registry::{CadetSource, Project, Registry};
 use cadet_server::http::{AppState, build_router};
 use cadet_server::storage::Storage;
 use cadet_server::storage::sqlite::SqliteStorage;
@@ -138,7 +138,7 @@ fn what_is_known_is_read_without_asking_the_source() {
         .unwrap()
         .unwrap();
     let lock = reg.lock_tasks(&project, |_| {}).unwrap();
-    let opened = open_project(&reg, &project, &lock, MissingStore::Create, None).unwrap();
+    let opened = open_project(&reg, &project, &lock, None).unwrap();
     opened.app.reconcile(2_000).unwrap();
     drop((opened, lock));
 
@@ -184,7 +184,7 @@ fn cached_tasks_open_without_a_token_the_project_lock_or_the_source() {
     assert!(open_cached(&reg, &project).unwrap().is_none());
 
     let lock = reg.lock_tasks(&project, |_| {}).unwrap();
-    let opened = open_project(&reg, &project, &lock, MissingStore::Create, None).unwrap();
+    let opened = open_project(&reg, &project, &lock, None).unwrap();
     opened.app.reconcile(2_000).unwrap();
     let added = opened.app.add("kept for later").unwrap();
     drop(server);

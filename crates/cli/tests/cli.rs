@@ -5466,3 +5466,373 @@ fn ls_and_show_json_omit_metadata_when_fresh_and_report_incomplete_warnings() {
         "{partial_val}"
     );
 }
+
+fn backup_sqlite(src: &std::path::Path, dst: &std::path::Path) {
+    let _ = std::fs::remove_file(dst);
+    let conn = rusqlite::Connection::open(src).unwrap();
+    conn.execute("VACUUM INTO ?1", [dst.to_str().unwrap()])
+        .unwrap();
+}
+
+fn restore_sqlite(backup: &std::path::Path, dst: &std::path::Path) {
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = std::path::PathBuf::from(format!("{}{}", dst.display(), suffix));
+        let _ = std::fs::remove_file(sidecar);
+    }
+    std::fs::copy(backup, dst).unwrap();
+}
+
+fn listed_keys(h: &Harness) -> Vec<String> {
+    let out = h
+        .cadet(&["ls", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let val: Value = serde_json::from_slice(&out).unwrap();
+    val["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["key"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn local_db_restore_from_backup_replaces_list_and_keeps_high_water() {
+    let h = harness();
+    h.cadet(&[
+        "project",
+        "add",
+        "scratch",
+        "--backend",
+        "local-db",
+        "--prefix",
+        "S",
+    ])
+    .assert()
+    .success();
+
+    for i in 1..=20 {
+        h.cadet(&["add", &format!("Task {i}")]).assert().success();
+    }
+    let expected_20: Vec<String> = (1..=20).map(|i| format!("S-{i}")).collect();
+    assert_eq!(listed_keys(&h), expected_20);
+
+    let db = h.home().join("projects/scratch.db");
+    let backup = h.root.path().join("backup.db");
+    backup_sqlite(&db, &backup);
+
+    for i in 21..=30 {
+        h.cadet(&["add", &format!("Extra {i}")]).assert().success();
+    }
+    let expected_30: Vec<String> = (1..=30).map(|i| format!("S-{i}")).collect();
+    assert_eq!(listed_keys(&h), expected_30);
+
+    restore_sqlite(&backup, &db);
+    assert_eq!(listed_keys(&h), expected_20);
+    h.cadet(&["show", "S-21"]).assert().failure();
+    h.cadet(&["show", "S-20"]).assert().success();
+
+    for i in 31..=40 {
+        h.cadet(&["add", &format!("After {i}")]).assert().success();
+    }
+    let mut expected_after = expected_20;
+    expected_after.extend((31..=40).map(|i| format!("S-{i}")));
+    assert_eq!(listed_keys(&h), expected_after);
+    h.cadet(&["show", "S-31"]).assert().success();
+    h.cadet(&["show", "S-40"]).assert().success();
+    h.cadet(&["show", "S-21"]).assert().failure();
+}
+
+#[test]
+fn local_db_slightly_older_backup_drops_removed_task_immediately() {
+    let h = harness();
+    h.cadet(&[
+        "project",
+        "add",
+        "scratch",
+        "--backend",
+        "local-db",
+        "--prefix",
+        "S",
+    ])
+    .assert()
+    .success();
+
+    for i in 1..=5 {
+        h.cadet(&["add", &format!("Task {i}")]).assert().success();
+    }
+    let db = h.home().join("projects/scratch.db");
+    let backup = h.root.path().join("backup.db");
+    backup_sqlite(&db, &backup);
+
+    h.cadet(&["add", "Task 6"]).assert().success();
+    assert_eq!(listed_keys(&h), ["S-1", "S-2", "S-3", "S-4", "S-5", "S-6"]);
+
+    restore_sqlite(&backup, &db);
+    assert_eq!(listed_keys(&h), ["S-1", "S-2", "S-3", "S-4", "S-5"]);
+    h.cadet(&["show", "S-6"]).assert().failure();
+}
+
+#[test]
+fn local_db_missing_blank_and_stand_in_refuse_with_path_and_recover() {
+    let h = harness();
+    h.cadet(&[
+        "project",
+        "add",
+        "scratch",
+        "--backend",
+        "local-db",
+        "--prefix",
+        "S",
+    ])
+    .assert()
+    .success();
+    h.cadet(&["add", "Kept task"]).assert().success();
+    assert_eq!(listed_keys(&h), ["S-1"]);
+
+    let db = h.home().join("projects/scratch.db");
+    let wal = h.home().join("projects/scratch.db-wal");
+    let shm = h.home().join("projects/scratch.db-shm");
+    let saved = h.root.path().join("saved.db");
+    backup_sqlite(&db, &saved);
+
+    // Missing file: error names path, exit != 0, nothing created.
+    std::fs::remove_file(&db).unwrap();
+    let _ = std::fs::remove_file(&wal);
+    let _ = std::fs::remove_file(&shm);
+    for args in [vec!["ls"], vec!["show", "S-1"], vec!["add", "Should fail"]] {
+        let out = h.cadet(&args).assert().failure().get_output().clone();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&db.display().to_string()), "{args:?}: {err}");
+        assert!(err.contains("is missing"), "{args:?}: {err}");
+        assert!(!db.exists(), "{args:?} must not create .db");
+        assert!(!wal.exists(), "{args:?} must not create -wal");
+        assert!(!shm.exists(), "{args:?} must not create -shm");
+    }
+
+    // Blank file: error names path, exit != 0, file stays 0 bytes.
+    std::fs::write(&db, "").unwrap();
+    for args in [vec!["ls"], vec!["show", "S-1"], vec!["add", "Should fail"]] {
+        let out = h.cadet(&args).assert().failure().get_output().clone();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&db.display().to_string()), "{args:?}: {err}");
+        assert!(err.contains("is empty"), "{args:?}: {err}");
+        assert_eq!(std::fs::metadata(&db).unwrap().len(), 0);
+    }
+
+    // Stand-in file (meta with stand_in = '1' and no store_id): error names path.
+    std::fs::remove_file(&db).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks (uid TEXT PRIMARY KEY, key_prefix TEXT NOT NULL, key_num INTEGER NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL, due TEXT, priority INTEGER NOT NULL, body TEXT NOT NULL, renumbered_from TEXT, possible_duplicate_of TEXT, seq INTEGER NOT NULL);
+             CREATE TABLE task_tags (uid TEXT NOT NULL, ord INTEGER NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (uid, ord));
+             CREATE TABLE task_dependencies (uid TEXT NOT NULL, ord INTEGER NOT NULL, prerequisite TEXT NOT NULL, PRIMARY KEY (uid, ord));
+             CREATE TABLE task_fields (uid TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (uid, name));
+             CREATE TABLE deleted (uid TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+             CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             INSERT INTO meta (k, v) VALUES ('change_seq', '0'), ('prune_floor', '-1'), ('stand_in', '1');",
+        )
+        .unwrap();
+    }
+    let out = h.cadet(&["ls"]).assert().failure().get_output().clone();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(&db.display().to_string()), "{err}");
+    assert!(err.contains("is empty"), "{err}");
+
+    // Putting the real file back restores everything.
+    restore_sqlite(&saved, &db);
+    assert_eq!(listed_keys(&h), ["S-1"]);
+    h.cadet(&["show", "S-1"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Kept task"));
+
+    // project rm works while missing or blank, deletes no db file, and project new starts empty.
+    std::fs::remove_file(&db).unwrap();
+    h.cadet(&["project", "rm", "scratch"]).assert().success();
+    h.cadet(&[
+        "project",
+        "add",
+        "scratch",
+        "--backend",
+        "local-db",
+        "--prefix",
+        "S",
+        "--force",
+    ])
+    .assert()
+    .success();
+    assert!(listed_keys(&h).is_empty());
+
+    std::fs::write(&db, "").unwrap();
+    h.cadet(&["ls"]).assert().failure();
+    h.cadet(&["project", "rm", "scratch"]).assert().success();
+    assert!(db.exists(), "project rm must not delete database file");
+    h.cadet(&[
+        "project",
+        "add",
+        "scratch",
+        "--backend",
+        "local-db",
+        "--prefix",
+        "S",
+        "--force",
+    ])
+    .assert()
+    .success();
+    assert!(listed_keys(&h).is_empty());
+}
+
+#[test]
+fn local_db_empty_new_and_v0_1_0_databases_keep_working() {
+    let h = harness();
+    h.cadet(&[
+        "project",
+        "add",
+        "empty",
+        "--backend",
+        "local-db",
+        "--prefix",
+        "E",
+    ])
+    .assert()
+    .success();
+    assert!(listed_keys(&h).is_empty());
+
+    // v0.1.0 project whose first command never ran (no .db file at all).
+    let no_file_dir = h.root.path().join("v010_no_file");
+    std::fs::create_dir_all(&no_file_dir).unwrap();
+    let no_file_db = no_file_dir.join("legacy.db");
+    std::fs::write(
+        no_file_dir.join("legacy.toml"),
+        "[project]\nid = \"legacy-missing\"\nprefix = \"LM\"\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\n",
+    )
+    .unwrap();
+    h.cadet(&["config", "set", "default", "legacy-missing"]);
+    {
+        let mut reg = cadet_registry::Registry::load_from(h.home().to_path_buf()).unwrap();
+        reg.upsert_project(cadet_registry::Project {
+            id: "legacy-missing".into(),
+            path: Some(no_file_db.clone()),
+            place: None,
+            backend: cadet_registry::BackendKind::LocalDb,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            source: None,
+            dirs: vec![],
+        });
+        reg.save().unwrap();
+    }
+    let out = h
+        .cadet(&["--project", "legacy-missing", "ls"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(&no_file_db.display().to_string()), "{err}");
+    assert!(err.contains("is missing"), "{err}");
+
+    // v0.1.0 database holding tasks, without task_dependencies or store_id.
+    let v010_dir = h.root.path().join("v010_with_tasks");
+    std::fs::create_dir_all(&v010_dir).unwrap();
+    let v010_db = v010_dir.join("old.db");
+    std::fs::write(
+        v010_dir.join("old.toml"),
+        "[project]\nid = \"v010\"\nprefix = \"OLD\"\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\n",
+    )
+    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&v010_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks (uid TEXT PRIMARY KEY, key_prefix TEXT NOT NULL, key_num INTEGER NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL, due TEXT, priority INTEGER NOT NULL, body TEXT NOT NULL, renumbered_from TEXT, possible_duplicate_of TEXT, seq INTEGER NOT NULL);
+             CREATE TABLE task_tags (uid TEXT NOT NULL, ord INTEGER NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (uid, ord));
+             CREATE TABLE task_fields (uid TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (uid, name));
+             CREATE TABLE deleted (uid TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+             CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             INSERT INTO meta (k, v) VALUES ('change_seq', '1'), ('prune_floor', '-1');
+             INSERT INTO tasks VALUES ('01J00000000000000000000001', 'OLD', 1, 'Legacy task', 'todo', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL, 1, '', NULL, NULL, 1);",
+        )
+        .unwrap();
+    }
+    {
+        let mut reg = cadet_registry::Registry::load_from(h.home().to_path_buf()).unwrap();
+        reg.upsert_project(cadet_registry::Project {
+            id: "v010".into(),
+            path: Some(v010_db),
+            place: None,
+            backend: cadet_registry::BackendKind::LocalDb,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            source: None,
+            dirs: vec![],
+        });
+        reg.save().unwrap();
+    }
+    h.cadet(&["--project", "v010", "ls"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("OLD-1").and(predicates::str::contains("Legacy task")));
+    h.cadet(&["--project", "v010", "add", "New task"])
+        .assert()
+        .success();
+    h.cadet(&["--project", "v010", "show", "OLD-2"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn local_db_changed_field_declaration_re_reads_cached_values() {
+    let h = harness();
+    h.cadet(&[
+        "project",
+        "add",
+        "scratch",
+        "--backend",
+        "local-db",
+        "--prefix",
+        "S",
+    ])
+    .assert()
+    .success();
+
+    let toml_path = h.home().join("projects/scratch.toml");
+    let mut toml_src = std::fs::read_to_string(&toml_path).unwrap();
+    toml_src.push_str("\n[[fields]]\nname = \"points\"\ntype = \"str\"\n");
+    std::fs::write(&toml_path, toml_src).unwrap();
+
+    h.cadet(&["add", "Scored", "--set", "points=5"])
+        .assert()
+        .success();
+    let out = h
+        .cadet(&["show", "S-1", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let val: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(val["task"]["fields"]["points"], Value::String("5".into()));
+
+    // Change declaration from str to int; the next read must re-read and coerce to integer 5.
+    let updated_toml = std::fs::read_to_string(&toml_path)
+        .unwrap()
+        .replace("type = \"str\"", "type = \"int\"");
+    std::fs::write(&toml_path, updated_toml).unwrap();
+
+    let out = h
+        .cadet(&["show", "S-1", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let val: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(val["task"]["fields"]["points"], Value::Number(5.into()));
+}

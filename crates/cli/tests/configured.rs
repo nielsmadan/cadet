@@ -671,7 +671,7 @@ fn a_stand_in_database_is_not_served_as_the_missing_one() {
     let uid = f.uid("WOR-1");
     let aside = f.dir.path().join("aside");
     std::fs::rename(f.store(), &aside).unwrap();
-    assert!(ok(&f.studio(), &["ls"]).contains("kept"));
+    refused(&f.studio(), &["ls"], "is missing");
 
     assert!(matches!(
         f.remote().scan(None),
@@ -872,8 +872,10 @@ fn a_stand_in_for_an_empty_database_is_not_served() {
     let away = f.dir.path().join("away.db");
     ok(&f.mac(), &["ls"]);
     std::fs::rename(&db, &away).unwrap();
-    ok(&f.studio(), &["ls"]);
-    assert!(db.exists());
+    refused(&f.studio(), &["ls"], "is missing");
+    assert!(!db.exists());
+    std::fs::write(&db, "").unwrap();
+    refused(&f.studio(), &["ls"], "is empty");
     let refusal = "the project's store is unavailable";
     refused(&f.mac(), &["add", "lost"], refusal);
     assert!(f.remote().scan(None).is_err());

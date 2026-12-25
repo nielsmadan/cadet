@@ -2,7 +2,7 @@ use crate::{OpenError, SourceError, credentials};
 use cadet_app::{App, AppError};
 use cadet_backend_remote::RemoteBackend;
 use cadet_core::{BackendError, TaskUid};
-use cadet_registry::{BackendKind, MissingStore, Project, Registry};
+use cadet_registry::{BackendKind, Project, Registry};
 use cadet_store_sqlite::SqliteIndex;
 use std::fs::File;
 
@@ -57,7 +57,6 @@ pub fn open_project(
     reg: &Registry,
     project: &Project,
     lock: &File,
-    missing: MissingStore,
     remote: Option<RemoteBackend>,
 ) -> Result<OpenedProject, OpenError> {
     if project.backend != BackendKind::Remote {
@@ -70,7 +69,7 @@ pub fn open_project(
             ));
         }
         return Ok(OpenedProject {
-            app: reg.open_local_app(project, lock, missing)?,
+            app: reg.open_local_app(project, lock)?,
             warnings: Vec::new(),
         });
     }

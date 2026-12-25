@@ -346,9 +346,22 @@ path to `<cadet home>/projects/<id>.db`.
 - Tables (`crates/backend-local-db/src/schema.rs`): `tasks`, `task_tags`, `task_fields`, `task_dependencies`,
   `deleted` (tombstones) and `meta` (`change_seq`, `prune_floor`, `store_id`, `stand_in`).
 - `store_id` identifies the database, so a different one at the same path is noticed even when it
-  is empty. A database created only because its path was opened is marked `stand_in` and gets no
-  id until it holds a task: the real file may be briefly missing. `cadet-server` answers `503`
-  while a stand-in replaces a database whose tasks are still cached.
+  is empty. A missing or empty database file (no `meta` table, or a `stand_in` without a `store_id`)
+  is refused by every command and by the desktop app with an error naming its path; only creating or
+  re-adding a project (`cadet project add`) creates the database file.
+  `cadet-server` answers `503` when the database file is missing or empty.
+- Complete snapshots from `local-db` are authoritative: restoring a backup replaces the local index
+  immediately without Markdown's large-drop guard or 60-second grace period, while keeping the
+  index's `high_water` mark so previously issued key numbers are not reused.
+- **Backing up and restoring a `local-db` database:**
+  - Back up with SQLite's own backup (`sqlite3 <path> ".backup <backup>"` or
+    `sqlite3 <path> "VACUUM INTO '<backup>'"`). Copying the `.db` file alone misses writes still in
+    `<path>-wal`.
+  - Before copying a backup into `<path>`, remove any leftover `<path>-wal` and `<path>-shm` files;
+    otherwise SQLite replays the old WAL onto the restored database and damages it.
+  - When the restored file was written by another Cadet home in between, delete `index.db` (and its
+    `-wal` and `-shm`) after putting the file in place so a cursor from the old history does not
+    skip changes.
 - `task_dependencies` stores ordered UID links alongside tasks. Existing databases gain an
   empty relation table when opened, and existing records have no prerequisites. The task
   revision includes nonempty prerequisite lists.
@@ -420,8 +433,10 @@ fully recovered for local backends ([reconcile.md](reconcile.md#gotchas)).
 When a project's registry entry points at another backend, path or URL, or a local-db file is
 replaced by a different database, the next command clears the project's rows, including cursors,
 the cached config, pending changes and key reservations, and reads the new store afresh. The high-water mark stays.
-An edit to the same store, or a store that is briefly unavailable, goes through the normal grace
-periods, and an index from before `sources` existed is kept.
+For Markdown, an edit to the same store, or a store that is briefly unavailable, goes through the
+normal grace periods, and an index from before `sources` existed is kept. For `local-db`, a missing
+or empty database file is refused immediately and a restored database replaces the index
+immediately.
 
 `SqliteIndex::clear` (behind `App::clear_index`) wipes every table for a project except
 `high_water`; `SqliteIndex::purge_project` removes every table including `high_water` and

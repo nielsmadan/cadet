@@ -63,26 +63,47 @@ impl LocalDbBackend {
     pub fn open_existing(place: &Place) -> Result<Self, BackendError> {
         let (conn, open) = Self::connect(place, false)?;
         if Self::is_blank(&conn)? {
-            return Err(Self::stand_in());
+            return Err(Self::empty_store(&place.store));
         }
         let backend = Self::from_connection(conn, place.config.clone(), Some(open), false, true)?;
         match backend.store_id()? {
             Some(_) => Ok(backend),
-            None => Err(Self::stand_in()),
+            None => Err(Self::empty_store(&place.store)),
         }
     }
 
     // SQLite opens by path, so it never creates the file itself, and the folders are checked
     // again once it has it open.
     fn connect(place: &Place, create: bool) -> Result<(Connection, OpenPlace), BackendError> {
-        let open = place.open().map_err(Self::lost)?;
+        let open = place.open().map_err(|e| {
+            if !create && e.kind() == std::io::ErrorKind::NotFound {
+                Self::missing_store(&place.store)
+            } else {
+                Self::lost(e)
+            }
+        })?;
         if create {
             open.create_store(&place.store).map_err(Self::io)?;
         }
         let flags = (OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)
             & !OpenFlags::SQLITE_OPEN_CREATE;
-        let conn = Connection::open_with_flags(&place.store, flags).map_err(Self::io)?;
-        open.check().map_err(Self::lost)?;
+        let conn = Connection::open_with_flags(&place.store, flags).map_err(|e| {
+            if !create
+                && std::fs::symlink_metadata(&place.store)
+                    .is_err_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+            {
+                Self::missing_store(&place.store)
+            } else {
+                BackendError::Io(format!("{}: {e}", place.store.display()))
+            }
+        })?;
+        open.check().map_err(|e| {
+            if !create && e.kind() == std::io::ErrorKind::NotFound {
+                Self::missing_store(&place.store)
+            } else {
+                Self::lost(e)
+            }
+        })?;
         Ok((conn, open))
     }
 
@@ -111,10 +132,18 @@ impl LocalDbBackend {
         tx.commit().map_err(Self::io)
     }
 
-    fn stand_in() -> BackendError {
-        BackendError::Unavailable(
-            "the project's database is missing and an empty one is in its place".into(),
-        )
+    fn missing_store(path: &Path) -> BackendError {
+        BackendError::Io(format!(
+            "database file {} is missing: put it back, or start empty with `cadet project rm <id>` and `cadet project add …`",
+            path.display()
+        ))
+    }
+
+    fn empty_store(path: &Path) -> BackendError {
+        BackendError::Io(format!(
+            "database file {} is empty: put it back, or start empty with `cadet project rm <id>` and `cadet project add …`",
+            path.display()
+        ))
     }
 
     fn is_blank(conn: &Connection) -> Result<bool, BackendError> {
@@ -422,6 +451,10 @@ fn parse_cursor(c: &Cursor) -> Option<i64> {
 }
 
 impl Backend for LocalDbBackend {
+    fn snapshots_are_complete_truth(&self) -> bool {
+        true
+    }
+
     fn store_id(&self) -> Result<Option<String>, BackendError> {
         self.conn
             .query_row("SELECT v FROM meta WHERE k = 'store_id'", [], |r| r.get(0))

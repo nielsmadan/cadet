@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
-use cadet_registry::{MissingStore, Registry};
+use cadet_backend_local_db::LocalDbBackend;
+use cadet_registry::Registry;
 use std::path::Path;
 
 const CONFIG: &str = "[project]\nid = \"work\"\nprefix = \"WORK\"\n\
@@ -34,9 +35,7 @@ fn a_markdown_project_keeps_using_the_folder_its_link_led_to() {
     let project = registry.find("work").unwrap();
     let lock = registry.lock_tasks(project, |_| {}).unwrap();
     point(&link, &second);
-    let app = registry
-        .open_local_app(project, &lock, MissingStore::Refuse)
-        .unwrap();
+    let app = registry.open_local_app(project, &lock).unwrap();
     app.add("note").unwrap();
     assert!(first.join("note.md").exists());
     assert_eq!(std::fs::read_dir(&second).unwrap().count(), 1);
@@ -58,40 +57,40 @@ fn titles(app: &cadet_app::App) -> Vec<String> {
 
 #[test]
 fn a_database_link_that_moves_leaves_its_new_target_untouched() {
-    for missing in [MissingStore::Create, MissingStore::Refuse] {
-        for target in ["absent", "blank", "another project's"] {
-            let dir = tempfile::tempdir().unwrap();
-            let [first, second, link] =
-                ["first.db", "second.db", "link.db"].map(|name| dir.path().join(name));
-            std::fs::write(dir.path().join("link.toml"), CONFIG).unwrap();
-            let opened = |registry: &Registry, missing, moves: &dyn Fn()| {
-                let project = registry.find("work").unwrap();
-                let lock = registry.lock_tasks(project, |_| {}).unwrap();
-                moves();
-                registry.open_local_app(project, &lock, missing)
-            };
-            let fill = |db: &Path, title: &str| {
-                point(&link, db);
-                let registry = registered(dir.path(), "local-db", &link);
-                let app = opened(&registry, MissingStore::Create, &|| {}).unwrap();
-                app.add(title).unwrap();
-            };
-            match target {
-                "blank" => std::fs::write(&second, "").unwrap(),
-                "another project's" => fill(&second, "theirs"),
-                _ => {}
-            }
-            let before = contents(&second);
-            fill(&first, "ours");
-
-            let registry = registered(dir.path(), "local-db", &link);
-            let app = opened(&registry, missing, &|| point(&link, &second)).unwrap();
-            app.add("more").unwrap();
-            assert_eq!(titles(&app), ["ours", "more"], "{missing:?}, {target}");
-            assert_eq!(contents(&second), before, "{missing:?}, {target}");
+    for target in ["absent", "blank", "another project's"] {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, link] =
+            ["first.db", "second.db", "link.db"].map(|name| dir.path().join(name));
+        std::fs::write(dir.path().join("link.toml"), CONFIG).unwrap();
+        let opened = |registry: &Registry, moves: &dyn Fn()| {
             let project = registry.find("work").unwrap();
-            assert!(registry.lock_tasks(project, |_| {}).is_err());
+            let lock = registry.lock_tasks(project, |_| {}).unwrap();
+            moves();
+            registry.open_local_app(project, &lock)
+        };
+        let fill = |db: &Path, title: &str| {
+            point(&link, db);
+            let registry = registered(dir.path(), "local-db", &link);
+            let project = registry.find("work").unwrap();
+            LocalDbBackend::initialize(&project.place().unwrap()).unwrap();
+            let app = opened(&registry, &|| {}).unwrap();
+            app.add(title).unwrap();
+        };
+        match target {
+            "blank" => std::fs::write(&second, "").unwrap(),
+            "another project's" => fill(&second, "theirs"),
+            _ => {}
         }
+        let before = contents(&second);
+        fill(&first, "ours");
+
+        let registry = registered(dir.path(), "local-db", &link);
+        let app = opened(&registry, &|| point(&link, &second)).unwrap();
+        app.add("more").unwrap();
+        assert_eq!(titles(&app), ["ours", "more"], "{target}");
+        assert_eq!(contents(&second), before, "{target}");
+        let project = registry.find("work").unwrap();
+        assert!(registry.lock_tasks(project, |_| {}).is_err());
     }
 }
 
@@ -109,58 +108,57 @@ fn two_directories(dir: &Path) -> [std::path::PathBuf; 3] {
 
 #[test]
 fn a_database_keeps_its_own_config_when_a_link_above_it_moves() {
-    for missing in [MissingStore::Create, MissingStore::Refuse] {
-        for renamed in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let [first, second, link] = two_directories(dir.path());
-            if renamed {
-                point(&first.join("work.db"), &first.join("data.db"));
-            }
-            let path = link.join("work.db");
-            for (folder, title) in [(&second, "theirs"), (&first, "ours")] {
-                point(&link, folder);
-                let registry = registered(dir.path(), "local-db", &path);
-                let project = registry.find("work").unwrap();
-                let lock = registry.lock_tasks(project, |_| {}).unwrap();
-                let app = registry.open_local_app(project, &lock, MissingStore::Create);
-                app.unwrap().add(title).unwrap();
-            }
-            let theirs = contents(&second.join("work.db"));
-
+    for renamed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, link] = two_directories(dir.path());
+        if renamed {
+            point(&first.join("work.db"), &first.join("data.db"));
+        }
+        let path = link.join("work.db");
+        for (folder, title) in [(&second, "theirs"), (&first, "ours")] {
+            point(&link, folder);
             let registry = registered(dir.path(), "local-db", &path);
             let project = registry.find("work").unwrap();
             let lock = registry.lock_tasks(project, |_| {}).unwrap();
-            point(&link, &second);
-            let app = registry.open_local_app(project, &lock, missing).unwrap();
-            app.reconcile(0).unwrap();
-            app.add("more").unwrap();
-            drop((app, lock));
-            assert!(registry.lock_tasks(project, |_| {}).is_err());
-            assert_eq!(contents(&second.join("work.db")), theirs);
-
-            point(&link, &first);
-            let registry = Registry::load_from(dir.path().to_path_buf()).unwrap();
-            let project = registry.find("work").unwrap();
-            let lock = registry.lock_tasks(project, |_| {}).unwrap();
-            let app = registry.open_local_app(project, &lock, missing).unwrap();
-            app.reconcile(0).unwrap();
-            let tasks = app.list(true).unwrap();
-            let stored: Vec<_> = tasks
-                .iter()
-                .map(|task| {
-                    (
-                        task.key.to_string(),
-                        task.state.as_str(),
-                        task.title.as_str(),
-                    )
-                })
-                .collect();
-            let expected = [("ONE-2", "todo", "ours"), ("ONE-3", "todo", "more")];
-            assert_eq!(
-                stored,
-                expected.map(|(key, state, title)| (key.into(), state, title))
-            );
+            LocalDbBackend::initialize(&project.place().unwrap()).unwrap();
+            let app = registry.open_local_app(project, &lock);
+            app.unwrap().add(title).unwrap();
         }
+        let theirs = contents(&second.join("work.db"));
+
+        let registry = registered(dir.path(), "local-db", &path);
+        let project = registry.find("work").unwrap();
+        let lock = registry.lock_tasks(project, |_| {}).unwrap();
+        point(&link, &second);
+        let app = registry.open_local_app(project, &lock).unwrap();
+        app.reconcile(0).unwrap();
+        app.add("more").unwrap();
+        drop((app, lock));
+        assert!(registry.lock_tasks(project, |_| {}).is_err());
+        assert_eq!(contents(&second.join("work.db")), theirs);
+
+        point(&link, &first);
+        let registry = Registry::load_from(dir.path().to_path_buf()).unwrap();
+        let project = registry.find("work").unwrap();
+        let lock = registry.lock_tasks(project, |_| {}).unwrap();
+        let app = registry.open_local_app(project, &lock).unwrap();
+        app.reconcile(0).unwrap();
+        let tasks = app.list(true).unwrap();
+        let stored: Vec<_> = tasks
+            .iter()
+            .map(|task| {
+                (
+                    task.key.to_string(),
+                    task.state.as_str(),
+                    task.title.as_str(),
+                )
+            })
+            .collect();
+        let expected = [("ONE-2", "todo", "ours"), ("ONE-3", "todo", "more")];
+        assert_eq!(
+            stored,
+            expected.map(|(key, state, title)| (key.into(), state, title))
+        );
     }
 }
 
@@ -173,10 +171,11 @@ fn a_missing_database_is_not_looked_for_where_a_link_above_it_moved_to() {
     let project = registry.find("work").unwrap();
     let lock = registry.lock_tasks(project, |_| {}).unwrap();
     point(&link, &second);
-    let open = |missing| registry.open_local_app(project, &lock, missing);
-    assert!(open(MissingStore::Refuse).is_err());
+    let open = || registry.open_local_app(project, &lock);
+    assert!(open().is_err());
     assert!(!first.join("work.db").exists());
-    let added = open(MissingStore::Create).unwrap().add("note").unwrap();
+    LocalDbBackend::initialize(&project.place().unwrap()).unwrap();
+    let added = open().unwrap().add("note").unwrap();
     assert_eq!(
         (added.key.to_string().as_str(), added.state.as_str()),
         ("ONE-1", "todo")
@@ -201,21 +200,19 @@ fn a_project_whose_config_changed_place_counts_as_moved() {
 
 #[test]
 fn a_database_replaced_by_a_link_is_refused_before_anything_is_written() {
-    for missing in [MissingStore::Create, MissingStore::Refuse] {
-        for target in [None, Some("")] {
-            let dir = tempfile::tempdir().unwrap();
-            let [db, other] = ["work.db", "other.db"].map(|name| dir.path().join(name));
-            std::fs::write(dir.path().join("work.toml"), CONFIG).unwrap();
-            if let Some(text) = target {
-                std::fs::write(&other, text).unwrap();
-            }
-            let registry = registered(dir.path(), "local-db", &db);
-            let project = registry.find("work").unwrap();
-            let lock = registry.lock_tasks(project, |_| {}).unwrap();
-            point(&db, &other);
-            assert!(registry.open_local_app(project, &lock, missing).is_err());
-            assert_eq!(contents(&other), target.map(|text| text.into()));
+    for target in [None, Some("")] {
+        let dir = tempfile::tempdir().unwrap();
+        let [db, other] = ["work.db", "other.db"].map(|name| dir.path().join(name));
+        std::fs::write(dir.path().join("work.toml"), CONFIG).unwrap();
+        if let Some(text) = target {
+            std::fs::write(&other, text).unwrap();
         }
+        let registry = registered(dir.path(), "local-db", &db);
+        let project = registry.find("work").unwrap();
+        let lock = registry.lock_tasks(project, |_| {}).unwrap();
+        point(&db, &other);
+        assert!(registry.open_local_app(project, &lock).is_err());
+        assert_eq!(contents(&other), target.map(|text| text.into()));
     }
 }
 
@@ -235,17 +232,18 @@ fn a_missing_database_is_created_where_its_link_leads_only_when_asked() {
         let registry = registered(dir.path(), "local-db", &link);
         let project = registry.find("work").unwrap();
         let lock = registry.lock_tasks(project, |_| {}).unwrap();
-        let open = |missing| registry.open_local_app(project, &lock, missing);
+        let open = || registry.open_local_app(project, &lock);
 
-        assert!(open(MissingStore::Refuse).is_err());
+        assert!(open().is_err());
         assert_eq!(contents(&db), before);
         point(&link, &second);
-        let app = open(MissingStore::Create).unwrap();
+        LocalDbBackend::initialize(&project.place().unwrap()).unwrap();
+        let app = open().unwrap();
         app.add("note").unwrap();
         assert_eq!(titles(&app), ["note"]);
         assert!(db.exists());
         assert!(!second.exists());
-        assert_eq!(titles(&open(MissingStore::Refuse).unwrap()), ["note"]);
+        assert_eq!(titles(&open().unwrap()), ["note"]);
     }
 }
 
@@ -261,9 +259,7 @@ fn stored(home: &Path) -> Vec<(String, String, String, String)> {
     let registry = Registry::load_from(home.to_path_buf()).unwrap();
     let project = registry.find("work").unwrap();
     let lock = registry.lock_tasks(project, |_| {}).unwrap();
-    let app = registry
-        .open_local_app(project, &lock, MissingStore::Refuse)
-        .unwrap();
+    let app = registry.open_local_app(project, &lock).unwrap();
     app.reconcile(0).unwrap();
     let tasks = app.list(true).unwrap().into_iter();
     tasks
@@ -273,59 +269,58 @@ fn stored(home: &Path) -> Vec<(String, String, String, String)> {
 
 #[test]
 fn a_database_is_not_written_with_the_config_of_a_replacement_directory() {
-    for missing in [MissingStore::Create, MissingStore::Refuse] {
-        for elsewhere in [false, true] {
-            for opened_first in [false, true] {
-                let case = format!("{missing:?}, {elsewhere}, {opened_first}");
-                let dir = tempfile::tempdir().unwrap();
-                let [first, second, _] = two_directories(dir.path());
-                let path = first.join("work.db");
-                let database = if elsewhere {
-                    let database = dir.path().join("data.db");
-                    for folder in [&first, &second] {
-                        point(&folder.join("work.db"), &database);
-                    }
-                    database
-                } else {
-                    path.clone()
-                };
-                let registry = registered(dir.path(), "local-db", &path);
-                let project = registry.find("work").unwrap();
-                let lock = registry.lock_tasks(project, |_| {}).unwrap();
-                let app = registry.open_local_app(project, &lock, MissingStore::Create);
-                app.unwrap().add("ours").unwrap();
-                drop(lock);
-                let before = stored(dir.path());
-                assert_eq!(before[0].1, "ONE-1", "{case}");
-
-                let registry = Registry::load_from(dir.path().to_path_buf()).unwrap();
-                let project = registry.find("work").unwrap();
-                let lock = registry.lock_tasks(project, |_| {}).unwrap();
-                let open = || registry.open_local_app(project, &lock, missing);
-                let (error, aside) = if opened_first {
-                    let app = open().unwrap();
-                    app.reconcile(0).unwrap();
-                    let aside = replace(&first, &second);
-                    (app.add("more").unwrap_err().to_string(), aside)
-                } else {
-                    let aside = replace(&first, &second);
-                    (open().err().unwrap().to_string(), aside)
-                };
-                assert!(
-                    error.contains("was moved or replaced while this command ran"),
-                    "{case}: {error}"
-                );
-                drop(lock);
-                assert!(registry.lock_tasks(project, |_| {}).is_err(), "{case}");
-                if !elsewhere {
-                    assert!(!first.join("work.db").exists(), "{case}");
+    for elsewhere in [false, true] {
+        for opened_first in [false, true] {
+            let case = format!("{elsewhere}, {opened_first}");
+            let dir = tempfile::tempdir().unwrap();
+            let [first, second, _] = two_directories(dir.path());
+            let path = first.join("work.db");
+            let database = if elsewhere {
+                let database = dir.path().join("data.db");
+                for folder in [&first, &second] {
+                    point(&folder.join("work.db"), &database);
                 }
+                database
+            } else {
+                path.clone()
+            };
+            let registry = registered(dir.path(), "local-db", &path);
+            let project = registry.find("work").unwrap();
+            let lock = registry.lock_tasks(project, |_| {}).unwrap();
+            LocalDbBackend::initialize(&project.place().unwrap()).unwrap();
+            let app = registry.open_local_app(project, &lock);
+            app.unwrap().add("ours").unwrap();
+            drop(lock);
+            let before = stored(dir.path());
+            assert_eq!(before[0].1, "ONE-1", "{case}");
 
-                std::fs::rename(&first, &second).unwrap();
-                std::fs::rename(&aside, &first).unwrap();
-                assert!(database.exists(), "{case}");
-                assert_eq!(stored(dir.path()), before, "{case}");
+            let registry = Registry::load_from(dir.path().to_path_buf()).unwrap();
+            let project = registry.find("work").unwrap();
+            let lock = registry.lock_tasks(project, |_| {}).unwrap();
+            let open = || registry.open_local_app(project, &lock);
+            let (error, aside) = if opened_first {
+                let app = open().unwrap();
+                app.reconcile(0).unwrap();
+                let aside = replace(&first, &second);
+                (app.add("more").unwrap_err().to_string(), aside)
+            } else {
+                let aside = replace(&first, &second);
+                (open().err().unwrap().to_string(), aside)
+            };
+            assert!(
+                error.contains("was moved or replaced while this command ran"),
+                "{case}: {error}"
+            );
+            drop(lock);
+            assert!(registry.lock_tasks(project, |_| {}).is_err(), "{case}");
+            if !elsewhere {
+                assert!(!first.join("work.db").exists(), "{case}");
             }
+
+            std::fs::rename(&first, &second).unwrap();
+            std::fs::rename(&aside, &first).unwrap();
+            assert!(database.exists(), "{case}");
+            assert_eq!(stored(dir.path()), before, "{case}");
         }
     }
 }
@@ -350,8 +345,9 @@ fn an_edited_config_applies_the_next_time_the_database_is_opened() {
     let registry = registered(dir.path(), "local-db", &first.join("work.db"));
     let project = registry.find("work").unwrap();
     let lock = registry.lock_tasks(project, |_| {}).unwrap();
+    LocalDbBackend::initialize(&project.place().unwrap()).unwrap();
     let add = |title: &str| {
-        let app = registry.open_local_app(project, &lock, MissingStore::Create);
+        let app = registry.open_local_app(project, &lock);
         app.unwrap().add(title).unwrap().state
     };
     assert_eq!(add("before"), "todo");
@@ -381,7 +377,10 @@ fn a_database_whose_name_differs_only_in_case_is_opened_as_the_filesystem_sees_i
         let name = format!("{name}.db");
         let place = cadet_registry::Place::select(&home, name.as_ref(), |_| other.clone());
         project.place = Some(place);
-        let app = registry.open_local_app(&project, &lock, MissingStore::Create);
+        if !project.place().unwrap().store.exists() {
+            LocalDbBackend::initialize(&project.place().unwrap()).unwrap();
+        }
+        let app = registry.open_local_app(&project, &lock);
         added.push(app.unwrap().add(prefix).unwrap());
     }
     let tasks: Vec<_> = added
