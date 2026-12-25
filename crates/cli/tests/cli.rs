@@ -5238,6 +5238,46 @@ fn edit_on_a_local_db_project_refuses_without_launching_an_editor() {
     );
 }
 
+#[test]
+fn edit_refuses_text_that_is_no_longer_a_task_and_keeps_copy() {
+    let h = project_harness();
+    h.cadet(&["add", "keep me"]).assert().success();
+    let task_file = std::fs::read_dir(&h.vault)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "md"))
+        .unwrap();
+    let before_bytes = std::fs::read(&task_file).unwrap();
+
+    let scratch = tempfile::tempdir().unwrap();
+    let editor = fake_editor(
+        scratch.path(),
+        "printf 'just some words, no frontmatter\\n' > \"$1\"",
+    );
+    h.cadet(&["edit", "T-1"])
+        .env("EDITOR", &editor)
+        .assert()
+        .failure()
+        .stderr(
+            predicates::str::contains("no longer a task").and(predicates::str::contains("edits/")),
+        );
+    assert_eq!(std::fs::read(&task_file).unwrap(), before_bytes);
+
+    let editor_unclosed = fake_editor(
+        scratch.path(),
+        "sed '0,/^---$/!{/^---$/d;}' \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"",
+    );
+    h.cadet(&["edit", "T-1"])
+        .env("EDITOR", &editor_unclosed)
+        .assert()
+        .failure()
+        .stderr(
+            predicates::str::contains("no longer a task").and(predicates::str::contains("edits/")),
+        );
+    assert_eq!(std::fs::read(&task_file).unwrap(), before_bytes);
+}
+
 fn body_of(e: &Env, key: &str, body: &str) {
     let f = std::fs::read_dir(&e.vault)
         .unwrap()

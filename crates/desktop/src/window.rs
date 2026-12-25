@@ -9397,4 +9397,79 @@ type = "list<string>"
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+
+    #[gpui::test]
+    fn external_editor_refuses_non_task_and_recovers_on_next_good_save(cx: &mut TestAppContext) {
+        let (dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Non-task guard".into(),
+                    body: "before bad save".into(),
+                    ..Default::default()
+                },
+                today_local(),
+            )
+            .unwrap();
+        let detail = svc.load_task_detail("md", &created.created.uid).unwrap();
+        let task_path = PathBuf::from(detail.file_path.unwrap());
+        let crlf_bytes = std::fs::read_to_string(&task_path)
+            .unwrap()
+            .replace('\n', "\r\n");
+        std::fs::write(&task_path, &crlf_bytes).unwrap();
+        let task_bytes_before = std::fs::read(&task_path).unwrap();
+
+        let record_file = dir.path().join("nontask-draft-path.txt");
+        let script = write_script_editor(
+            dir.path(),
+            "editor-nontask.sh",
+            &format!("printf '%s' \"$1\" > '{}'", record_file.display()),
+        );
+
+        let (view, handle, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| !w.model().snapshot.projects.is_empty())
+        });
+
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.set_external_editor_override(Some(Some(script.to_string_lossy().into_owned())));
+                w.open_external_editor(&created.created, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |_| record_file.exists());
+        let draft_path = PathBuf::from(std::fs::read_to_string(&record_file).unwrap());
+        let draft_str = draft_path.display().to_string();
+
+        let unclosed_frontmatter = crlf_bytes.replacen("\r\n---\r\n", "\r\n", 1);
+        std::fs::write(&draft_path, &unclosed_frontmatter).unwrap();
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model()
+                    .transient_toast
+                    .as_deref()
+                    .is_some_and(|m| m.contains("no longer a task") && m.contains(&draft_str))
+            })
+        });
+        assert_eq!(std::fs::read(&task_path).unwrap(), task_bytes_before);
+
+        let good_save = crlf_bytes.replace("before bad save", "after good save");
+        std::fs::write(&draft_path, &good_save).unwrap();
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            std::fs::read_to_string(&task_path)
+                .unwrap()
+                .contains("after good save")
+                && vcx.read(|cx| {
+                    view.read(cx).active_requests() == 0
+                        && view.read(cx).model().snapshot.projects[0].can_undo
+                })
+        });
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-z").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |_| {
+            std::fs::read(&task_path).unwrap() == task_bytes_before
+        });
+    }
 }

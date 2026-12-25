@@ -730,10 +730,21 @@ impl Backend for MarkdownBackend {
             task.map(|(task, _)| (task.uid, task.key))
         };
         match merge(&text, &current, &edited) {
-            Ok(merged) if current != text && identity(&merged) != identity(&current) => {
-                Ok(TextMerge::Conflict(vec!["the task's uid or key".into()]))
-            }
             Ok(merged) => {
+                let merged_id = identity(&merged);
+                if merged_id.is_none() {
+                    return Err(BackendError::Refused(
+                        "the text is no longer a task".to_string(),
+                    ));
+                }
+                if merged_id.as_ref().map(|(u, _)| u) != Some(&uid) {
+                    return Err(BackendError::Refused(
+                        "the text is no longer the same task (its uid changed)".to_string(),
+                    ));
+                }
+                if current != text && merged_id != identity(&current) {
+                    return Ok(TextMerge::Conflict(vec!["the task's uid or key".into()]));
+                }
                 if merged != current {
                     // `edit` writes through a link, like an editor that opened the file itself.
                     let file = std::fs::canonicalize(&path).map_err(Self::io)?;
