@@ -100,6 +100,18 @@ absolute. `cadet project rm` forgets a project, purges its local index entries, 
 its `[projects.<id>]` entry from `credentials.toml` if present; it never deletes task files or
 remote server data.
 
+`cadet project add <id> --force` registers an id or a place that is already in use:
+
+- At the place where the id is registered, it changes only what you name. `dirs` stays unless you
+  pass `--dir`. A remote project also keeps `remote_project` and `token_env` unless you pass
+  `--remote-project`, `--token-env` or `--token`.
+- At another place (another path, backend, server or remote project) it points the id there and
+  prints where it was. Nothing is changed or moved at the old place. Without `--force` this is
+  refused.
+- An existing `project.toml` keeps everything but its `id`, `name` and `prefix`. If Cadet cannot
+  read it, or it is not valid, the command stops, names the file with the line or the field, and
+  changes nothing.
+
 ## Sources
 
 A source is another machine's `cadet-server`. Add it once:
@@ -344,7 +356,10 @@ does not declare one; `cadet mv <key> <state>` works with any workflow
 A new project starts from the registry `[workflow]` if one is set, otherwise from the built-in
 template (`TEMPLATE` in `crates/cli/src/main.rs:254`: `todo`, `doing`, `blocked`, `done`).
 `cadet project add --force` on an existing config rewrites only `id`, `name` and `prefix` and
-keeps everything else in the file (`render_project_toml`, `crates/cli/src/project.rs:252`).
+keeps everything else in the file, comments included (`render_project_toml` in
+`crates/cli/src/project.rs`). Cadet replaces `project.toml` in one step and keeps its mode, so a
+command that dies while writing leaves the old text. A link to it stays, and the file it leads to
+is replaced.
 A Markdown folder already holding more than 50 `.md` files needs `--yes` or a confirmation at
 the prompt, since every task-shaped note in it becomes a task, and a folder the scan cannot
 read completely is refused.

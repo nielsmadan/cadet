@@ -266,6 +266,14 @@ impl Project {
         format!("{}:{place}", self.backend.as_str())
     }
 
+    pub fn is_at(&self, other: &Self) -> bool {
+        self.location() == other.location()
+            && match (self.place(), other.place()) {
+                (Some(one), Some(other)) => one.is_same(&other),
+                _ => true,
+            }
+    }
+
     pub fn config_display(&self) -> String {
         match self.backend {
             BackendKind::Remote => format!(
@@ -715,13 +723,7 @@ impl Registry {
             _ => now.find(id).cloned(),
         };
         let unmoved = match (&current, seen) {
-            (Some(now), Some(seen)) => {
-                now.location() == seen.location()
-                    && match (now.place(), seen.place()) {
-                        (Some(now), Some(seen)) => now.is_same(&seen),
-                        _ => true,
-                    }
-            }
+            (Some(now), Some(seen)) => now.is_at(seen),
             (now, seen) => now.is_none() && seen.is_none(),
         };
         if unmoved {

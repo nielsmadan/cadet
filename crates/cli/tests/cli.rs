@@ -2856,35 +2856,140 @@ fn force_overwrite_still_rewrites_id_name_and_prefix() {
     assert!(after.contains("estimate"), "{after}");
 }
 
-/// A file that is not even TOML is the ONLY case where there is nothing to
-/// preserve — `--force` falls back to a fresh template rather than refusing
-/// to proceed. Narrowly scoped on purpose: "not valid TOML" is a far smaller
-/// set than "not a valid config", and the sibling test above covers the
-/// difference. The content here must stay genuinely unparseable.
 #[test]
-fn force_overwrite_replaces_a_file_that_is_not_even_toml() {
-    let h = project_harness();
-    let path = h.vault.path().join("project.toml");
-    let broken = "this is not [ toml";
-    assert!(
-        broken.parse::<toml_edit::DocumentMut>().is_err(),
-        "this test is only meaningful for input that is not TOML"
-    );
-    std::fs::write(&path, broken).unwrap();
-    h.cadet(&[
-        "project",
-        "add",
-        "proj",
-        "--path",
-        h.vault.path().to_str().unwrap(),
-        "--prefix",
-        "T",
-        "--force",
-    ])
-    .assert()
-    .success();
-    let after = std::fs::read_to_string(&path).unwrap();
-    assert!(after.contains("[workflow]"), "{after}");
+fn force_stops_at_a_project_toml_it_cannot_read_and_changes_nothing() {
+    for backend in ["markdown", "local-db"] {
+        let h = harness();
+        let path = h.vault("proj.db");
+        let add = [
+            "project",
+            "add",
+            "proj",
+            "--backend",
+            backend,
+            "--path",
+            &path,
+        ];
+        h.cadet(&add).assert().success();
+        let config = match backend {
+            "markdown" => h.root.path().join("proj.db/project.toml"),
+            _ => h.root.path().join("proj.toml"),
+        };
+        let registry = std::fs::read(h.home().join("config.toml")).unwrap();
+        let good = std::fs::read_to_string(&config).unwrap();
+        let line = good.lines().count() + 3;
+        let one_quote_missing =
+            format!("{good}\n# ours\n[[fields]]\nname = \"size\ntype = \"int\"\n");
+        for (broken, reason) in [
+            (one_quote_missing.into_bytes(), format!("line {}", line + 1)),
+            (b"[project]\nname = \"\xff\"\n".to_vec(), "UTF-8".into()),
+            (
+                good.replace("prefix =", "prefx =").into_bytes(),
+                "prefix".into(),
+            ),
+        ] {
+            std::fs::write(&config, &broken).unwrap();
+            h.cadet(&add)
+                .args(["--prefix", "NEW", "--force"])
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains(config.to_str().unwrap()))
+                .stderr(predicates::str::contains(&reason));
+            assert_eq!(std::fs::read(&config).unwrap(), broken, "{backend}");
+            assert_eq!(
+                std::fs::read(h.home().join("config.toml")).unwrap(),
+                registry
+            );
+        }
+    }
+}
+
+#[test]
+fn registering_again_keeps_the_dirs_unless_new_ones_are_given() {
+    let h = harness();
+    let path = h.vault("alpha");
+    let code = h.root.path().join("code");
+    std::fs::create_dir(&code).unwrap();
+    let selected = || {
+        let out = h
+            .cadet(&["project", "which"])
+            .current_dir(&code)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for id in ["other", "alpha"] {
+        h.cadet(&["project", "add", id, "--path", &h.vault(id)])
+            .assert()
+            .success();
+    }
+    let dir = code.canonicalize().unwrap();
+    let dir = dir.to_str().unwrap();
+    h.cadet(&["project", "dirs", "alpha", "--add", dir])
+        .assert()
+        .success();
+    for change in [
+        &["--path", &path, "--name", "Renamed"][..],
+        &["--path", &h.vault("elsewhere")],
+        &["--path", &h.vault("alpha.db"), "--backend", "local-db"],
+    ] {
+        h.cadet(&["project", "add", "alpha", "--force"])
+            .args(change)
+            .assert()
+            .success();
+        assert!(selected().starts_with("alpha "), "{change:?}");
+    }
+    h.cadet(&["project", "add", "alpha", "--force"])
+        .args(["--path", &path, "--dir", &h.vault("new-code")])
+        .assert()
+        .success();
+    assert!(selected().starts_with("other "), "{}", selected());
+}
+
+#[test]
+fn an_id_in_use_is_pointed_at_another_place_only_with_force() {
+    let h = harness();
+    let old = h.vault("old");
+    h.cadet(&["project", "add", "alpha", "--path", &old])
+        .assert()
+        .success();
+    h.cadet(&["add", "stays here"]).assert().success();
+    let registry = std::fs::read(h.home().join("config.toml")).unwrap();
+    for (backend, name) in [("markdown", "new"), ("local-db", "new.db")] {
+        let new = h.vault(name);
+        let add = [
+            "project",
+            "add",
+            "alpha",
+            "--backend",
+            backend,
+            "--path",
+            &new,
+        ];
+        h.cadet(&add)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(format!("{old} (markdown)")))
+            .stderr(predicates::str::contains("--force"));
+        assert_eq!(
+            std::fs::read(h.home().join("config.toml")).unwrap(),
+            registry
+        );
+        assert!(!std::path::Path::new(&new).exists(), "{new}");
+
+        h.cadet(&add)
+            .arg("--force")
+            .assert()
+            .success()
+            .stdout(predicates::str::contains(format!(
+                "moved project `alpha` to {new} — it was at {old} (markdown)"
+            )));
+        assert!(std::path::Path::new(&old).join("stays-here.md").exists());
+        h.cadet(&["project", "add", "alpha", "--path", &old, "--force"])
+            .assert()
+            .success();
+        h.cadet(&["show", "1"]).assert().success();
+    }
 }
 
 /// The template's `[[fields]]` example is the only on-ramp to the headline

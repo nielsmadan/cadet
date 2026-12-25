@@ -235,4 +235,41 @@ mod tests {
         assert_eq!(place.read_config().unwrap(), "made");
         assert!(place.is_same(&Place::select(&home, "work.db".as_ref(), resolve)));
     }
+
+    #[test]
+    fn writing_the_config_keeps_its_mode_and_a_link_to_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [notes, shared] = ["notes", "shared"].map(|name| root.join(name));
+        for folder in [&notes, &shared] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let target = shared.join("work.toml");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        symlink("../shared/work.toml", notes.join("project.toml")).unwrap();
+        let place = Place::new(notes.clone(), notes.join("project.toml"));
+
+        place.write_config("new").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let mode = target.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert!(notes.join("project.toml").is_symlink());
+        for folder in [&notes, &shared] {
+            assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_config_write_that_fails_leaves_the_old_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("project.toml");
+        let place = Place::new(dir.path().into(), config.clone());
+        place.write_config("old").unwrap();
+        let blocked = format!(".project.toml.tmp.{}", std::process::id());
+        std::fs::create_dir(dir.path().join(blocked)).unwrap();
+        place.write_config("new").unwrap_err();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "old");
+    }
 }
