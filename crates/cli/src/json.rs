@@ -3,7 +3,7 @@ use cadet_store_sqlite::TaskSummary;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-const SCHEMA_VERSION: u8 = 1;
+pub(crate) const SCHEMA_VERSION: u8 = 1;
 
 #[derive(Serialize)]
 pub struct ListOutput {
@@ -37,8 +37,16 @@ impl ListOutput {
 }
 
 #[derive(Serialize)]
+pub struct MovedFromOutput {
+    pub project: String,
+    pub key: String,
+}
+
+#[derive(Serialize)]
 pub struct ShowOutput {
     schema_version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moved_from: Option<MovedFromOutput>,
     task: TaskOutput,
     #[serde(skip_serializing_if = "Option::is_none")]
     cached: Option<bool>,
@@ -52,11 +60,17 @@ impl ShowOutput {
     pub fn new(task: TaskOutput) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            moved_from: None,
             task,
             cached: None,
             as_of: None,
             warnings: Vec::new(),
         }
+    }
+
+    pub fn with_moved_from(mut self, project: String, key: String) -> Self {
+        self.moved_from = Some(MovedFromOutput { project, key });
+        self
     }
 
     pub fn with_meta(mut self, cached: bool, as_of: Option<String>, warnings: Vec<String>) -> Self {

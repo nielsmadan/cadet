@@ -279,7 +279,7 @@ fn split_line(line: &str) -> Option<(&str, &str)> {
 /// running up to (but excluding) `end_idx`.
 pub(crate) struct Entry {
     pub(crate) key: String,
-    header_value: String,
+    pub(crate) header_value: String,
     pub(crate) header_idx: usize,
     pub(crate) end_idx: usize,
 }
@@ -352,6 +352,175 @@ pub(crate) fn parse_entries<S: AsRef<str>>(block: &[(S, S)]) -> Vec<Entry> {
         }
     }
     entries
+}
+
+pub(crate) fn is_block_scalar_indicator(raw: &str) -> bool {
+    let trimmed = dependency_comment(raw).trim();
+    let Some(rest) = trimmed.strip_prefix(['|', '>']) else {
+        return false;
+    };
+    rest.chars().all(|c| matches!(c, '+' | '-' | '0'..='9'))
+}
+
+fn has_unquoted_mapping_colon(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b':' && (i + 1 == bytes.len() || bytes[i + 1] == b' ' || bytes[i + 1] == b'\t') {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_readable_one_line_scalar(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if is_block_scalar_indicator(trimmed) {
+        return false;
+    }
+    if trimmed.starts_with(['"', '\'']) {
+        return decode_quoted_string(trimmed).is_some();
+    }
+    true
+}
+
+fn is_readable_list_item(raw: &str, block_item: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return !block_item;
+    }
+    if is_block_scalar_indicator(trimmed) {
+        return false;
+    }
+    if trimmed.starts_with(['"', '\'']) {
+        return decode_quoted_string(trimmed).is_some();
+    }
+    if trimmed.starts_with(['[', '{']) || trimmed.contains(['[', ']', '{', '}']) {
+        return false;
+    }
+    if has_unquoted_mapping_colon(trimmed) {
+        return false;
+    }
+    true
+}
+
+fn balanced_inline_list_items(inner: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_double {
+            current.push(c);
+            if c == '\\' {
+                current.push(chars.next()?);
+            } else if c == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            current.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    current.push(chars.next().unwrap());
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_double = true;
+                current.push(c);
+            }
+            '\'' => {
+                in_single = true;
+                current.push(c);
+            }
+            ',' => out.push(std::mem::take(&mut current)),
+            '[' | ']' | '{' | '}' => return None,
+            _ => current.push(c),
+        }
+    }
+    if in_double || in_single {
+        return None;
+    }
+    out.push(current);
+    Some(out)
+}
+
+pub(crate) fn is_readable_list_entry(
+    header_value: &str,
+    continuation: &[(&str, &str)],
+    require_brackets_if_inline: bool,
+) -> bool {
+    let non_trivia: Vec<&str> = continuation
+        .iter()
+        .map(|(line, _)| *line)
+        .filter(|line| !trivia(line))
+        .collect();
+    let header_uncommented = dependency_comment(header_value).trim();
+    if non_trivia.is_empty() {
+        if header_uncommented.is_empty() {
+            return true;
+        }
+        if header_uncommented.starts_with('[') {
+            let Some(inner) = header_uncommented
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+            else {
+                return false;
+            };
+            if inner.trim().is_empty() {
+                return true;
+            }
+            let inner = inner.trim_end().strip_suffix(',').unwrap_or(inner);
+            let Some(items) = balanced_inline_list_items(inner) else {
+                return false;
+            };
+            return items
+                .iter()
+                .all(|item| !item.trim().is_empty() && is_readable_list_item(item, false));
+        }
+        if require_brackets_if_inline {
+            return false;
+        }
+        if header_uncommented.starts_with('{') || is_block_scalar_indicator(header_uncommented) {
+            return false;
+        }
+        let Some(items) = balanced_inline_list_items(header_uncommented) else {
+            return false;
+        };
+        return items.iter().all(|item| is_readable_list_item(item, false));
+    }
+
+    if !header_uncommented.is_empty() {
+        return false;
+    }
+    for line in non_trivia {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("- ") else {
+            return false;
+        };
+        let item = dependency_comment(rest).trim();
+        if item.is_empty() || !is_readable_list_item(item, true) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn is_trivia_line(line: &str) -> bool {
+    trivia(line)
+}
+
+pub(crate) fn unquote_key(raw: &str) -> String {
+    decode_quoted_string(raw).unwrap_or_else(|| raw.to_string())
 }
 
 pub(crate) fn has_ambiguous_keys(src: &str, keys: &[&str]) -> bool {

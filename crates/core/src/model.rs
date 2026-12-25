@@ -93,6 +93,85 @@ pub struct Task {
     pub body: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferRecord {
+    pub from_key: TaskKey,
+    pub uid: TaskUid,
+    pub to_project: String,
+    pub to_key: TaskKey,
+    pub transferred_at: jiff::Timestamp,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransferRecords {
+    pub records: Vec<TransferRecord>,
+    pub malformed: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferExtra {
+    pub name: String,
+    pub value: String,
+    pub reason: String,
+    pub frontmatter_key: Option<String>,
+    pub non_droppable: bool,
+    pub blocks_markdown_target: bool,
+}
+
+pub fn has_unsafe_transfer_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+}
+
+impl TransferRecord {
+    pub fn render_toml(&self) -> String {
+        let mut doc = toml_edit::DocumentMut::new();
+        doc["key"] = toml_edit::value(self.from_key.to_string());
+        doc["uid"] = toml_edit::value(self.uid.as_str());
+        doc["to_project"] = toml_edit::value(self.to_project.as_str());
+        doc["to_key"] = toml_edit::value(self.to_key.to_string());
+        doc["transferred_at"] = toml_edit::value(self.transferred_at.to_string());
+        doc.to_string()
+    }
+
+    pub fn parse_toml(src: &str) -> Result<Self, String> {
+        let doc: toml_edit::DocumentMut = src.parse().map_err(|e| format!("invalid toml: {e}"))?;
+        let req = |name: &str| -> Result<&str, String> {
+            let val = doc
+                .get(name)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("missing `{name}`"))?;
+            if has_unsafe_transfer_chars(val) {
+                return Err(format!(
+                    "`{name}` contains control or formatting characters"
+                ));
+            }
+            Ok(val)
+        };
+        let from_key_raw = req("key")?;
+        let from_key = TaskKey::parse(from_key_raw)
+            .ok_or_else(|| format!("invalid `key`: `{from_key_raw}`"))?;
+        let uid_raw = req("uid")?;
+        let uid = TaskUid::parse(uid_raw).ok_or_else(|| format!("invalid `uid`: `{uid_raw}`"))?;
+        let to_project = req("to_project")?.to_string();
+        let to_key_raw = req("to_key")?;
+        let to_key = TaskKey::parse(to_key_raw)
+            .ok_or_else(|| format!("invalid `to_key`: `{to_key_raw}`"))?;
+        let at_raw = req("transferred_at")?;
+        let transferred_at = at_raw
+            .parse()
+            .map_err(|e| format!("invalid `transferred_at`: {e}"))?;
+        Ok(Self {
+            from_key,
+            uid,
+            to_project,
+            to_key,
+            transferred_at,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

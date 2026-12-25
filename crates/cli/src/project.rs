@@ -926,6 +926,7 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
                 .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
         }
         ProjectCmd::Rm { id } if reg.split_source_id(&id).is_some() => {
+            check_no_open_transfers_for_project_rm(&reg.root, &id)?;
             cadet_sources::forget_project(&mut reg, &id, crate::announce_wait)
                 .map_err(|e| e.to_string())?;
             crate::output::write_stdout_line(&format!(
@@ -934,11 +935,13 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
             .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
         }
         ProjectCmd::Rm { id } => {
+            check_no_open_transfers_for_project_rm(&reg.root, &id)?;
             let lock = reg
                 .find(&id)
                 .map(|project| crate::lock_project(&reg, project))
                 .transpose()
                 .map_err(|e| e.to_string())?;
+            check_no_open_transfers_for_project_rm(&reg.root, &id)?;
             let removed_backend = reg.find(&id).map(|p| p.backend);
             if removed_backend.is_none() {
                 return Err(unknown_project(&reg, &id));
@@ -1028,6 +1031,41 @@ struct NewProject {
     force: bool,
     yes: bool,
     dirs: Vec<String>,
+}
+
+fn check_no_open_transfers_for_project_rm(root: &Path, id: &str) -> Result<(), String> {
+    let transfers_dir = root.join("transfers");
+    let (open, malformed) =
+        cadet_app::load_all_open_transfers(&transfers_dir).map_err(|e| e.to_string())?;
+    if let Some((path, reason)) = malformed.first() {
+        return Err(format!(
+            "cannot remove project `{id}` while transfer intent `{path}` is unreadable ({reason})"
+        ));
+    }
+    if let Some(intent) = open
+        .iter()
+        .find(|t| t.source_project == id || t.target_project == id)
+    {
+        if intent.stage == cadet_app::TransferStage::SourceRemoved {
+            return Err(format!(
+                "cannot remove project `{id}` while {}/{} has an unfinished transfer to `{}` — finish it with `{}`",
+                intent.source_project,
+                intent.source_key,
+                intent.target_project,
+                intent.resume_command(),
+            ));
+        }
+        return Err(format!(
+            "cannot remove project `{id}` while {}/{} has an unfinished transfer to `{}` — finish it with `{}`, cancel with `{}`, or if the target is gone use `{}`",
+            intent.source_project,
+            intent.source_key,
+            intent.target_project,
+            intent.resume_command(),
+            intent.cancel_command(),
+            intent.cancel_leave_copy_command(),
+        ));
+    }
+    Ok(())
 }
 
 fn unknown_project(reg: &Registry, id: &str) -> String {

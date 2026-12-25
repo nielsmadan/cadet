@@ -2,7 +2,7 @@ use crate::place::{OpenPlace, Place};
 use crate::schema;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldValue, Observed, Priority, ProjectConfig,
-    PutOptions, Revision, Snapshot, Task, TaskKey, TaskUid,
+    PutOptions, Revision, Snapshot, Task, TaskKey, TaskUid, TransferRecord, TransferRecords,
     fieldcodec::{coerce_stored_field, encode_field},
     revision,
 };
@@ -883,6 +883,146 @@ impl Backend for LocalDbBackend {
             deletes,
             cursor: Cursor(head.to_string().into_bytes()),
         })
+    }
+
+    fn record_transfer(&self, record: TransferRecord) -> Result<(), BackendError> {
+        let tx = self.begin()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO transfers
+             (key_prefix, key_num, uid, to_project, to_key, transferred_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                record.from_key.prefix,
+                i64::from(record.from_key.number),
+                record.uid.as_str(),
+                record.to_project,
+                record.to_key.to_string(),
+                record.transferred_at.to_string(),
+            ],
+        )
+        .map_err(Self::io)?;
+        self.commit(tx)?;
+        Ok(())
+    }
+
+    fn remove_transfer(&self, from_key: TaskKey, uid: TaskUid) -> Result<(), BackendError> {
+        let tx = self.begin()?;
+        tx.execute(
+            "DELETE FROM transfers WHERE key_prefix = ?1 AND key_num = ?2 AND uid = ?3",
+            params![from_key.prefix, i64::from(from_key.number), uid.as_str()],
+        )
+        .map_err(Self::io)?;
+        self.commit(tx)?;
+        Ok(())
+    }
+
+    fn list_transfers(&self) -> Result<TransferRecords, BackendError> {
+        self.check_place()?;
+        let has_table: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transfers')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Self::io)?;
+        if !has_table {
+            return Ok(TransferRecords::default());
+        }
+        let mut st = self
+            .conn
+            .prepare(
+                "SELECT key_prefix, key_num, uid, to_project, to_key, transferred_at
+                 FROM transfers
+                 ORDER BY key_prefix, key_num",
+            )
+            .map_err(Self::io)?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(Self::io)?;
+        let mut records = Vec::new();
+        let mut malformed = Vec::new();
+        for row in rows {
+            let (key_prefix, key_num, uid_raw, to_project, to_key_raw, at_raw) =
+                row.map_err(Self::io)?;
+            let label = format!("{key_prefix}-{key_num}");
+            if key_prefix.trim().is_empty() || cadet_core::has_unsafe_transfer_chars(&key_prefix) {
+                malformed.push((label, format!("invalid key prefix `{key_prefix}`")));
+                continue;
+            }
+            if to_project.trim().is_empty() || cadet_core::has_unsafe_transfer_chars(&to_project) {
+                malformed.push((label, format!("invalid to_project `{to_project}`")));
+                continue;
+            }
+            if cadet_core::has_unsafe_transfer_chars(&to_key_raw) {
+                malformed.push((label, format!("invalid to_key `{to_key_raw}`")));
+                continue;
+            }
+            let Ok(number) = u32::try_from(key_num) else {
+                malformed.push((label, format!("invalid key number `{key_num}`")));
+                continue;
+            };
+            let Some(uid) = TaskUid::parse(&uid_raw) else {
+                malformed.push((label, format!("invalid uid `{uid_raw}`")));
+                continue;
+            };
+            let Some(to_key) = TaskKey::parse(&to_key_raw) else {
+                malformed.push((label, format!("invalid to_key `{to_key_raw}`")));
+                continue;
+            };
+            let Ok(transferred_at) = at_raw.parse() else {
+                malformed.push((label, format!("invalid transferred_at `{at_raw}`")));
+                continue;
+            };
+            records.push(TransferRecord {
+                from_key: TaskKey::new(key_prefix, number),
+                uid,
+                to_project,
+                to_key,
+                transferred_at,
+            });
+        }
+        Ok(TransferRecords { records, malformed })
+    }
+
+    fn transfer_extras(
+        &self,
+        uid: TaskUid,
+    ) -> Result<Vec<cadet_core::TransferExtra>, BackendError> {
+        let cfg = self.config()?;
+        let mut st = self
+            .conn
+            .prepare("SELECT name, value FROM task_fields WHERE uid = ?1 ORDER BY name")
+            .map_err(Self::io)?;
+        let rows = st
+            .query_map(params![uid.as_str()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(Self::io)?;
+        let mut extras = Vec::new();
+        for row in rows {
+            let (name, value) = row.map_err(Self::io)?;
+            if !cfg.fields.iter().any(|d| d.name == name) {
+                extras.push(cadet_core::TransferExtra {
+                    name,
+                    value,
+                    reason: "undeclared field stored in source database".to_string(),
+                    frontmatter_key: None,
+                    non_droppable: false,
+                    blocks_markdown_target: false,
+                });
+            }
+        }
+        Ok(extras)
     }
 }
 

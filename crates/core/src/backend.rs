@@ -1,7 +1,7 @@
 use crate::canonical::Revision;
 use crate::config::ProjectConfig;
 use crate::identity::Snapshot;
-use crate::model::{Task, TaskKey, TaskUid};
+use crate::model::{Task, TaskKey, TaskUid, TransferExtra, TransferRecord, TransferRecords};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -101,6 +101,7 @@ pub struct PutOptions {
     // The keys the caller names, written even if the value on file already reads the same.
     pub set: BTreeSet<String>,
     pub operation: WriteOperation,
+    pub create_new: bool,
 }
 
 impl BackendError {
@@ -174,6 +175,10 @@ pub trait Backend {
         Ok(None)
     }
 
+    fn relative_location_of(&self, _uid: TaskUid) -> Result<Option<String>, BackendError> {
+        Ok(None)
+    }
+
     fn read_text(&self, _uid: TaskUid) -> Result<Option<TaskText>, BackendError> {
         Ok(None)
     }
@@ -211,6 +216,62 @@ pub trait Backend {
     // What a store on another machine said about writes that succeeded.
     fn drain_warnings(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    fn record_transfer(&self, _record: TransferRecord) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported {
+            capability: "recording transferred keys".into(),
+        })
+    }
+
+    fn remove_transfer(&self, _from_key: TaskKey, _uid: TaskUid) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    fn list_transfers(&self) -> Result<TransferRecords, BackendError> {
+        Ok(TransferRecords::default())
+    }
+
+    fn hint_path(&self, _uid: TaskUid, _rel_path: String) {}
+
+    fn supports_raw_markdown(&self) -> bool {
+        false
+    }
+
+    fn transfer_extras(&self, _uid: TaskUid) -> Result<Vec<TransferExtra>, BackendError> {
+        Ok(Vec::new())
+    }
+
+    fn preview_transferred_markdown(
+        &self,
+        _task: &Task,
+        _source_text: &str,
+        _dropped_fields: &[String],
+        _state_mapped: bool,
+    ) -> Result<Option<Task>, BackendError> {
+        Ok(None)
+    }
+
+    fn inspect_task_uid_at_path(
+        &self,
+        _path: &Path,
+    ) -> Result<Option<Option<TaskUid>>, BackendError> {
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_transferred_markdown(
+        &self,
+        _task: Task,
+        _source_text: String,
+        _dropped_fields: Vec<String>,
+        _state_mapped: bool,
+        _expected: Option<Revision>,
+        _create_new: bool,
+    ) -> Result<Revision, BackendError> {
+        Err(BackendError::Unsupported {
+            capability: "writing raw markdown transfer".into(),
+        })
     }
 }
 

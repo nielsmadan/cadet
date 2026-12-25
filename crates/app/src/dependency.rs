@@ -1,7 +1,7 @@
 use crate::{App, AppError};
 use cadet_core::{
     BackendError, ChangeSet, Dependency, DependencyGraph, ForeignTask, ProjectConfig, Snapshot,
-    Task, TaskKey, TaskUid,
+    Task, TaskKey, TaskUid, TransferRecord,
 };
 use cadet_store_sqlite::TaskSummary;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -29,6 +29,7 @@ pub struct ForeignProjectSnapshot {
     pub tasks: Vec<Task>,
     pub unsafe_uids: BTreeSet<String>,
     pub unidentified: Vec<(String, Vec<String>)>,
+    pub transfers: Vec<TransferRecord>,
 }
 
 impl ForeignProjectSnapshot {
@@ -420,6 +421,7 @@ impl App {
                                 tasks: Vec::new(),
                                 unsafe_uids: BTreeSet::new(),
                                 unidentified: Vec::new(),
+                                transfers: Vec::new(),
                             });
                         }
                         let toml_src =
@@ -439,6 +441,7 @@ impl App {
                             tasks,
                             unsafe_uids: BTreeSet::new(),
                             unidentified: Vec::new(),
+                            transfers: Vec::new(),
                         })
                     })()
                 } else {
@@ -1041,19 +1044,89 @@ impl App {
     }
 
     pub fn dependency_target(&self, key: &TaskKey) -> Result<TaskUid, AppError> {
+        self.dependency_target_inner(key, true)
+    }
+
+    pub fn dependency_target_for_remove(&self, key: &TaskKey) -> Result<TaskUid, AppError> {
+        self.dependency_target_inner(key, false)
+    }
+
+    fn dependency_target_inner(
+        &self,
+        key: &TaskKey,
+        require_live: bool,
+    ) -> Result<TaskUid, AppError> {
         match self.get_by_key(key) {
             Ok(task) if task.key == *key => Ok(task.uid),
             Ok(_) => Err(AppError::Dependency(format!(
                 "{key} is being renumbered; retry after reconciliation"
             ))),
-            Err(AppError::NoSuchKey(_))
+            Err(AppError::NoSuchKey(_)) => {
+                if require_live {
+                    if let Some(resolved) = self.resolve_transferred_key(key)? {
+                        return self.dependency_uid_from_transfer(&resolved);
+                    }
+                } else if let Some(rec) = self
+                    .backend
+                    .list_transfers()?
+                    .records
+                    .into_iter()
+                    .find(|r| r.from_key == *key)
+                {
+                    return Ok(rec.uid);
+                }
                 if !key
                     .prefix
-                    .eq_ignore_ascii_case(&self.backend.load_project()?.prefix) =>
-            {
-                self.foreign_dependency_target_by_key(key)
+                    .eq_ignore_ascii_case(&self.backend.load_project()?.prefix)
+                {
+                    return self.foreign_dependency_target_by_key(key, require_live);
+                }
+                Err(AppError::NoSuchKey(key.to_string()))
             }
             Err(error) => Err(error),
+        }
+    }
+
+    pub fn dependency_target_in_project_for_remove(
+        &self,
+        project_id: &str,
+        key: &TaskKey,
+    ) -> Result<TaskUid, AppError> {
+        self.dependency_target_in_project_inner(project_id, key, false)
+    }
+
+    fn dependency_uid_from_transfer(
+        &self,
+        resolved: &crate::transfer::ResolvedTransfer,
+    ) -> Result<TaskUid, AppError> {
+        match &resolved.destination {
+            crate::transfer::TransferDestination::Live { .. } => Ok(resolved.uid.clone()),
+            crate::transfer::TransferDestination::Remote { project, key } => {
+                Err(AppError::Dependency(format!(
+                    "{} was transferred to `{project}` ({key}): prerequisites must be in a local project on this machine",
+                    resolved.from_key
+                )))
+            }
+            crate::transfer::TransferDestination::DeletedAt { project, key } => {
+                Err(AppError::Dependency(format!(
+                    "{} was transferred to `{project}` ({key}), where it is no longer present",
+                    resolved.from_key
+                )))
+            }
+            crate::transfer::TransferDestination::Unreadable {
+                project,
+                key,
+                reason,
+            } => Err(AppError::Dependency(format!(
+                "{} was transferred to `{project}` ({key}), which cannot be read: {reason}",
+                resolved.from_key
+            ))),
+            crate::transfer::TransferDestination::RecordedOnly { project, key } => {
+                Err(AppError::Dependency(format!(
+                    "{} was transferred to `{project}` ({key}), which is not available on this machine",
+                    resolved.from_key
+                )))
+            }
         }
     }
 
@@ -1062,12 +1135,37 @@ impl App {
         project_id: &str,
         key: &TaskKey,
     ) -> Result<TaskUid, AppError> {
+        self.dependency_target_in_project_inner(project_id, key, true)
+    }
+
+    fn dependency_target_in_project_inner(
+        &self,
+        project_id: &str,
+        key: &TaskKey,
+        require_live: bool,
+    ) -> Result<TaskUid, AppError> {
         if project_id == self.project {
             return match self.get_by_key(key) {
                 Ok(task) if task.key == *key => Ok(task.uid),
                 Ok(_) => Err(AppError::Dependency(format!(
                     "{key} is being renumbered; retry after reconciliation"
                 ))),
+                Err(AppError::NoSuchKey(_)) => {
+                    if require_live {
+                        if let Some(resolved) = self.resolve_transferred_key(key)? {
+                            return self.dependency_uid_from_transfer(&resolved);
+                        }
+                    } else if let Some(rec) = self
+                        .backend
+                        .list_transfers()?
+                        .records
+                        .into_iter()
+                        .find(|r| r.from_key == *key)
+                    {
+                        return Ok(rec.uid);
+                    }
+                    Err(AppError::NoSuchKey(key.to_string()))
+                }
                 Err(error) => Err(error),
             };
         }
@@ -1109,6 +1207,13 @@ impl App {
         match matching.as_slice() {
             [task] => Ok(task.uid.clone()),
             [] => {
+                if let Some(rec) = snap.transfers.iter().find(|r| r.from_key == *key).cloned() {
+                    if !require_live {
+                        return Ok(rec.uid);
+                    }
+                    let followed = self.follow_transfer_record(rec)?;
+                    return self.dependency_uid_from_transfer(&followed);
+                }
                 let ci_hint = snap
                     .tasks
                     .iter()
@@ -1127,7 +1232,11 @@ impl App {
         }
     }
 
-    fn foreign_dependency_target_by_key(&self, key: &TaskKey) -> Result<TaskUid, AppError> {
+    fn foreign_dependency_target_by_key(
+        &self,
+        key: &TaskKey,
+        require_live: bool,
+    ) -> Result<TaskUid, AppError> {
         let Some(reader) = &self.foreign_reader else {
             return Err(AppError::Dependency(format!(
                 "{key} is outside this project; prerequisites must be in a local project on this machine"
@@ -1164,6 +1273,13 @@ impl App {
                         "{key} matches multiple tasks in `{}`; repair duplicate keys first",
                         only.id
                     )));
+                }
+                if let Some(rec) = snap.transfers.iter().find(|r| r.from_key == *key).cloned() {
+                    if !require_live {
+                        return Ok(rec.uid);
+                    }
+                    let followed = self.follow_transfer_record(rec)?;
+                    return self.dependency_uid_from_transfer(&followed);
                 }
                 let ci = snap
                     .tasks
@@ -1540,6 +1656,7 @@ mod source_tests {
                     tasks: target_tasks,
                     unsafe_uids: BTreeSet::new(),
                     unidentified: Vec::new(),
+                    transfers: Vec::new(),
                 },
             )]),
             other_calls: AtomicUsize::new(0),
@@ -1734,6 +1851,7 @@ mod source_tests {
                     tasks: vec![alf_task],
                     unsafe_uids: BTreeSet::new(),
                     unidentified: Vec::new(),
+                    transfers: Vec::new(),
                 },
             )]),
             other_calls: AtomicUsize::new(0),
@@ -1766,6 +1884,7 @@ mod source_tests {
                     tasks: vec![make_task(&alf_uid, "ALF", 1, "todo", Vec::new())],
                     unsafe_uids: BTreeSet::new(),
                     unidentified: Vec::new(),
+                    transfers: Vec::new(),
                 },
             )]),
             other_calls: AtomicUsize::new(0),
@@ -1858,6 +1977,7 @@ mod source_tests {
                     tasks: vec![bet_task],
                     unsafe_uids: BTreeSet::new(),
                     unidentified: Vec::new(),
+                    transfers: Vec::new(),
                 },
             )]),
             other_calls: AtomicUsize::new(0),
@@ -1914,6 +2034,7 @@ mod source_tests {
                     tasks: Vec::new(),
                     unsafe_uids: BTreeSet::new(),
                     unidentified: Vec::new(),
+                    transfers: Vec::new(),
                 },
             )]),
             other_calls: AtomicUsize::new(0),

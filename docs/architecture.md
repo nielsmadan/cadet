@@ -16,11 +16,13 @@ read model: deleting it and reconciling against the same backend restores everyt
 backend contains ([ADR 0001](decisions/0001-disposable-index.md)), apart from the key
 high-water mark ([reconcile.md](reconcile.md#gotchas)).
 
-Two pieces of local state are not rebuilt by reconciliation:
+Three pieces of local state are not rebuilt by reconciliation:
 
 - the registry (`config.toml`) and any stored remote tokens (`credentials.toml`), which tell a
   fresh installation where each backend lives and how to authenticate;
-- the git safety net of each Markdown project, whose undo history goes with it.
+- the git safety net of each Markdown project, whose undo history goes with it;
+- any open transfer intent files under `<cadet home>/transfers/` while a `cadet transfer` is in
+  progress or waiting to be resumed.
 
 The local-db and remote backends are themselves canonical storage, so their databases are not
 the same thing as the disposable index.
@@ -35,7 +37,7 @@ the same thing as the disposable index.
 | `backend-local-db` | Tasks in a SQLite file, with a change sequence that serves deltas | `core`, `rusqlite` |
 | `backend-remote` | Synchronous HTTP client (`ureq` + `rustls`/`ring`) talking to `cadet-server` | `core`, `remote-protocol`, `ureq`, `rustls` |
 | `store-sqlite` | The disposable read index shared by every project (`SqliteIndex`) | `core`, `rusqlite` |
-| `app` | `App`: reconciliation, the write path, deletion guards, offline cache reads, shorthand parsing, the git safety net | `core`, `store-sqlite`, `backend-markdown` |
+| `app` | `App`: reconciliation, the write path, cross-project transfer orchestration (`transfer.rs`), deletion guards, offline cache reads, shorthand parsing, the git safety net | `core`, `store-sqlite`, `backend-markdown` |
 | `registry` | `config.toml`, the project lock, and opening a local project as an `App`; shared by the CLI, server, and desktop app | `app`, `backend-markdown`, `backend-local-db`, `store-sqlite` |
 | `sources` | Other machines' projects: asking a source what it serves, the saved listing, `credentials.toml`, adding and removing sources, and opening any project as an `App` | `app`, `registry`, `backend-remote`, `store-sqlite` |
 | `cli` | The `cadet` binary: project selection, argument parsing, output | all client crates |
@@ -178,6 +180,13 @@ otherwise stays a thin caller of `App`. The server applies client writes through
      a warning, never an error, because the backend write has already landed and a retry would
      duplicate it. `App::begin_write` and `App::begin_create` note each write before it starts, so
      that `undo` can tell when one is missing from the history.
+   - `transfer` (`crates/app/src/transfer.rs`) never holds two project locks at once: it locks
+     the source to resolve keys and check other local projects are readable, locks the target to
+     check schema compatibility, then executes local moves in chunks of up to 20 tasks (each task
+     backed by an intent file in `<cadet home>/transfers/<uid>.json`, written and read back on the
+     target, then recorded in the source's transfer log and deleted with its read revision). While
+     an intent is open, every write path (CLI, server, and desktop) refuses to modify the source
+     task, and both `show` and `depends` follow recorded forwarding entries across hops.
    - `undo` plans first (`App::next_undo`), acts on the change with the expected id
      (`App::undo_change`), and then reconciles with immediate deletion
      (`App::reconcile_after_undo`).

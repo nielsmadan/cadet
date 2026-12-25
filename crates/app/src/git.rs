@@ -69,6 +69,8 @@ pub enum GitError {
         commit: String,
         repo: PathBuf,
     },
+    #[error("{detail}")]
+    TransferCannotUndo { detail: String },
 }
 
 fn were(paths: &[String]) -> String {
@@ -118,6 +120,7 @@ const SOURCE_FILE: &str = "cadet-source";
 const SNAPSHOT_HEADER: &str = "cadet-snapshot";
 const COMMAND_HEADER: &str = "cadet-command";
 const WRITE_HEADER: &str = "cadet-write";
+const TRANSFER_HEADER: &str = "cadet-transfer";
 const PENDING_FILE: &str = "cadet-pending";
 // What `git rev-parse --local-env-vars` lists, and the pathspec switches: a Git hook that runs
 // cadet sets some of them for its own repository.
@@ -152,6 +155,7 @@ enum Entry<'a> {
     Operation {
         command: Option<&'a TaskUid>,
         write: Option<&'a str>,
+        transfer: Option<&'a str>,
     },
 }
 
@@ -160,6 +164,7 @@ struct Commit {
     snapshot: bool,
     command: Option<String>,
     write: Option<String>,
+    transfer: Option<String>,
     at: i64,
     message: String,
 }
@@ -189,6 +194,7 @@ struct Operation {
     what: String,
     parent: Option<String>,
     command: Option<String>,
+    transfer: Option<String>,
     before: Files,
     after: Files,
 }
@@ -617,10 +623,32 @@ impl GitNet {
     // if the write left every file as it was.
     pub fn finish(
         &self,
+        write: StartedWrite,
+        message: &str,
+        paths: Result<Vec<String>, GitError>,
+        command: Option<&TaskUid>,
+    ) -> Result<Option<String>, GitError> {
+        self.finish_with(write, message, paths, command, None)
+    }
+
+    pub fn finish_transfer(
+        &self,
+        write: StartedWrite,
+        message: &str,
+        paths: Result<Vec<String>, GitError>,
+        command: Option<&TaskUid>,
+        transfer_notice: &str,
+    ) -> Result<Option<String>, GitError> {
+        self.finish_with(write, message, paths, command, Some(transfer_notice))
+    }
+
+    fn finish_with(
+        &self,
         mut write: StartedWrite,
         message: &str,
         paths: Result<Vec<String>, GitError>,
         command: Option<&TaskUid>,
+        transfer: Option<&str>,
     ) -> Result<Option<String>, GitError> {
         // A copy with the same uid can appear while a command runs and be written in place of the
         // file whose earlier state was recorded.
@@ -645,6 +673,7 @@ impl GitNet {
                 let entry = Entry::Operation {
                     command,
                     write: write.mark.as_ref().map(|mark| mark.id.as_str()),
+                    transfer,
                 };
                 self.record(entry, message, &paths?)
             });
@@ -785,11 +814,21 @@ impl GitNet {
         let parent = head.as_ref().map(|head| format!("parent {head}\n"));
         let header = match entry {
             Entry::Snapshot => format!("{SNAPSHOT_HEADER} 1\n"),
-            Entry::Operation { command, write } => {
+            Entry::Operation {
+                command,
+                write,
+                transfer,
+            } => {
                 let line = |header: &str, id: Option<&str>| {
-                    id.map(|id| format!("{header} {id}\n")).unwrap_or_default()
+                    id.map(|id| {
+                        let clean = id.replace(['\r', '\n', '\0'], " ");
+                        format!("{header} {clean}\n")
+                    })
+                    .unwrap_or_default()
                 };
-                line(COMMAND_HEADER, command.map(TaskUid::as_str)) + &line(WRITE_HEADER, write)
+                line(COMMAND_HEADER, command.map(TaskUid::as_str))
+                    + &line(WRITE_HEADER, write)
+                    + &line(TRANSFER_HEADER, transfer)
             }
         };
         let commit = format!(
@@ -941,6 +980,7 @@ impl GitNet {
             snapshot: header(SNAPSHOT_HEADER).is_some(),
             command: header(COMMAND_HEADER),
             write: header(WRITE_HEADER),
+            transfer: header(TRANSFER_HEADER),
             at: at.unwrap_or_default(),
             message: message.trim_end().to_owned(),
         })
@@ -971,6 +1011,7 @@ impl GitNet {
                     what: commit.message,
                     parent: commit.parent,
                     command: commit.command,
+                    transfer: commit.transfer,
                     before,
                     after,
                 };
@@ -1065,6 +1106,34 @@ impl GitNet {
         &self.work_tree
     }
 
+    pub(crate) fn tracked_in_head(&self, paths: &[String]) -> Result<Vec<String>, GitError> {
+        if paths.is_empty() || !self.repo_dir.join("HEAD").exists() {
+            return Ok(Vec::new());
+        }
+        self.ensure_init()?;
+        let Some(head) = self.head()? else {
+            return Ok(Vec::new());
+        };
+        let mut by_name: Vec<(String, String)> = Vec::new();
+        let mut wanted = Files::new();
+        for path in paths {
+            let full = self.spelled_as_work_tree(absolute(PathBuf::from(path)));
+            if let Ok(name) = self.name_in_tree(&full) {
+                wanted.insert(name.clone(), None);
+                by_name.push((name, path.clone()));
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let recorded = self.files_at(&head, &wanted)?;
+        Ok(by_name
+            .into_iter()
+            .filter(|(name, _)| recorded.get(name).is_some_and(Option::is_some))
+            .map(|(_, path)| path)
+            .collect())
+    }
+
     pub fn can_undo(&self) -> bool {
         if !self.repo_dir.join("HEAD").exists() {
             return false;
@@ -1072,8 +1141,11 @@ impl GitNet {
         let Ok(Some(head)) = self.head() else {
             return false;
         };
-        self.latest(&head, &[])
-            .is_ok_and(|latest| latest.operation.is_some_and(|last| last.parent.is_some()))
+        self.latest(&head, &[]).is_ok_and(|latest| {
+            latest
+                .operation
+                .is_some_and(|last| last.parent.is_some() && last.transfer.is_none())
+        })
     }
 
     /// Finds the last operation and checks that undoing it would lose nothing, without changing
@@ -1106,6 +1178,9 @@ impl GitNet {
         let (Some(head), Some(last)) = (head, latest.operation) else {
             return Err(self.nothing_to_undo());
         };
+        if let Some(detail) = last.transfer {
+            return Err(GitError::TransferCannotUndo { detail });
+        }
         let Some(mut to) = last.parent else {
             return Err(self.nothing_to_undo());
         };
@@ -1450,7 +1525,16 @@ mod tests {
             command: Option<&TaskUid>,
         ) -> Result<(), GitError> {
             let write = None;
-            self.record(Entry::Operation { command, write }, message, paths)?;
+            let transfer = None;
+            self.record(
+                Entry::Operation {
+                    command,
+                    write,
+                    transfer,
+                },
+                message,
+                paths,
+            )?;
             Ok(())
         }
 

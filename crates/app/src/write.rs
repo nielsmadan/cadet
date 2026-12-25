@@ -134,6 +134,24 @@ impl OpenWrite<'_> {
             Err(e) => self.app.warn_unrecorded("change saved", &e.to_string()),
         }
     }
+
+    pub(crate) fn record_transfer(
+        mut self,
+        message: &str,
+        paths: Result<Vec<String>, GitError>,
+        command: Option<&TaskUid>,
+        transfer_notice: &str,
+    ) {
+        let (Some(git), Some(write)) = (&self.app.git, self.write.take()) else {
+            self.app.note_write(LastWrite::NoHistory);
+            return;
+        };
+        match git.finish_transfer(write, message, paths, command, transfer_notice) {
+            Ok(Some(id)) => self.app.note_write(LastWrite::Recorded(id)),
+            Ok(None) => {}
+            Err(e) => self.app.warn_unrecorded("change saved", &e.to_string()),
+        }
+    }
 }
 
 impl Drop for OpenWrite<'_> {
@@ -422,6 +440,20 @@ impl App {
         }
     }
 
+    pub(crate) fn begin_transfer_write(
+        &self,
+        what: &str,
+        snapshot_paths: Result<Vec<String>, GitError>,
+    ) -> OpenWrite<'_> {
+        let git = self.git.as_ref();
+        OpenWrite {
+            app: self,
+            paths_known: false,
+            write: git.map(|git| git.begin(what, snapshot_paths, true)),
+            creates: None,
+        }
+    }
+
     // Adoptions and renumberings follow from what is in the folder and may come from any command,
     // `ls` included, so undo steps over them. If this fails, the next change to such a file
     // records it first.
@@ -437,7 +469,7 @@ impl App {
         }
     }
 
-    fn warn_unrecorded(&self, done: &str, reason: &str) {
+    pub(crate) fn warn_unrecorded(&self, done: &str, reason: &str) {
         self.unrecorded
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.note_write(LastWrite::Unrecorded);
@@ -558,6 +590,9 @@ impl App {
     }
 
     pub fn can_undo(&self) -> bool {
+        if self.check_no_open_transfer_for_project().is_err() {
+            return false;
+        }
         self.git.as_ref().is_some_and(crate::GitNet::can_undo)
     }
 
@@ -824,6 +859,7 @@ impl App {
                 normalize_due_spelling,
                 set,
                 operation,
+                ..Default::default()
             },
         )?;
         if operation == WriteOperation::Claim
@@ -911,6 +947,7 @@ impl App {
         let mut uids: Vec<(&TaskKey, TaskUid)> = Vec::new();
         for key in keys {
             let uid = self.uid_of(key)?;
+            self.check_no_open_transfer(&uid)?;
             if uids.iter().all(|(_, known)| *known != uid) {
                 if let Some(err) = self.unreadable_task_error(&uid)? {
                     return Err(err);
@@ -1034,6 +1071,9 @@ impl App {
         tasks: &[Task],
         command: Option<&TaskUid>,
     ) -> Result<DeletionReport, AppError> {
+        for task in tasks {
+            self.check_no_open_transfer(&task.uid)?;
+        }
         self.check_deletion_dependencies(tasks)?;
         let listed = self.listed_keys(tasks)?;
         // Resolved before the first delete: afterwards there is no file to locate.
@@ -1137,6 +1177,7 @@ impl App {
         original: TaskText,
         edited: String,
     ) -> Result<(), AppError> {
+        self.check_no_open_transfer(&original.uid)?;
         let message = format!("edit {key}");
         // The backend writes the file that was opened, and a copy with the same uid may come first.
         let paths = self.location(&original.uid).map(|mut paths| {
@@ -1269,6 +1310,7 @@ impl App {
     }
 
     fn plan_undo(&self, force: bool) -> Result<(&crate::GitNet, Undo), AppError> {
+        self.check_no_open_transfer_for_project()?;
         let Some(git) = &self.git else {
             return Err(BackendError::Unsupported {
                 capability: "undo".to_string(),

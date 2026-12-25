@@ -331,6 +331,7 @@ pub struct App {
     pub(crate) last_incomplete_paths: std::sync::Mutex<(Vec<String>, Vec<String>)>,
     pub(crate) held_writes: std::sync::Mutex<Vec<HeldWrite>>,
     pub(crate) foreign_reader: Option<std::sync::Arc<dyn crate::ForeignProjectReader>>,
+    pub(crate) transfers_dir: Option<std::path::PathBuf>,
 }
 
 impl App {
@@ -355,6 +356,7 @@ impl App {
             last_incomplete_paths: std::sync::Mutex::default(),
             held_writes: std::sync::Mutex::default(),
             foreign_reader: None,
+            transfers_dir: None,
         }
     }
 
@@ -363,6 +365,11 @@ impl App {
         reader: std::sync::Arc<dyn crate::ForeignProjectReader>,
     ) -> Self {
         self.foreign_reader = Some(reader);
+        self
+    }
+
+    pub fn with_transfers_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.transfers_dir = Some(dir);
         self
     }
 
@@ -468,10 +475,15 @@ impl App {
 
     pub(crate) fn last_key_number(&self) -> Result<u32, AppError> {
         let shown = self.index.shown_keys(&self.project)?.into_values().max();
+        let cfg = self.backend.load_project()?;
+        let transferred = self.max_transferred_key_number(&cfg.prefix)?;
+        let reserved = self.max_open_transfer_target_key_number(&cfg.prefix)?;
         Ok(self
             .index
             .high_water(&self.project)?
-            .max(shown.unwrap_or_default()))
+            .max(shown.unwrap_or_default())
+            .max(transferred)
+            .max(reserved))
     }
 
     // An older build does not know these numbers and may have given one away.
@@ -759,12 +771,16 @@ impl App {
             .into_iter()
             .map(|entry| (entry.task.uid.as_str().to_string(), entry))
             .collect();
+        let max_transferred = self
+            .max_transferred_key_number(prefix)?
+            .max(self.max_open_transfer_target_key_number(prefix)?);
         let max_key = parsed
             .values()
             .map(|t| &t.key)
             .chain(snap.unreadable_keys.iter())
             .filter(|k| k.prefix == prefix)
             .map(|k| k.number)
+            .chain((max_transferred > 0).then_some(max_transferred))
             .max();
         if let Some(max) = max_key {
             self.index.bump_high_water(&self.project, max)?;
@@ -1131,6 +1147,12 @@ impl App {
         snap_cursor: Option<Cursor>,
         now_ms: i64,
     ) -> Result<ReconcileReport, AppError> {
+        let max_transferred = self
+            .max_transferred_key_number(&cfg.prefix)?
+            .max(self.max_open_transfer_target_key_number(&cfg.prefix)?);
+        if max_transferred > 0 {
+            self.index.bump_high_water(&self.project, max_transferred)?;
+        }
         let view = self.index.view(&self.project)?;
         let cached_by_uid: std::collections::BTreeMap<String, CachedTask> = self
             .index
@@ -1290,6 +1312,12 @@ impl App {
         let cfg = self.backend.load_project()?;
         let cfg_toml = cfg.render_toml();
         let prefix = cfg.prefix.as_str();
+        let max_transferred = self
+            .max_transferred_key_number(prefix)?
+            .max(self.max_open_transfer_target_key_number(prefix)?);
+        if max_transferred > 0 {
+            self.index.bump_high_water(&self.project, max_transferred)?;
+        }
         let mut report = ReconcileReport {
             deleted: deletes.len(),
             ..Default::default()

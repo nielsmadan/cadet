@@ -1,6 +1,7 @@
 use crate::frontmatter::{
-    Frontmatter, has_ambiguous_keys, has_duplicate_uid, parse_frontmatter, render_list,
-    render_string, replace_body, splice,
+    Frontmatter, find_fences, has_ambiguous_keys, has_duplicate_uid, is_readable_list_entry,
+    is_readable_one_line_scalar, is_trivia_line, parse_entries, parse_frontmatter, render_list,
+    render_string, replace_body, splice, split_lines, unquote_key,
 };
 use crate::merge::merge;
 use crate::probe::{Probe, probe};
@@ -8,16 +9,17 @@ use crate::slug::slugify;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldDef, FieldType, FieldValue, Observed, Priority,
     ProjectConfig, PutOptions, Revision, Snapshot, StoredTask, Task, TaskKey, TaskText, TaskUid,
-    TextMerge, canonical_due_date, revision,
+    TextMerge, TransferExtra, TransferRecord, TransferRecords, canonical_due_date, revision,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub struct MarkdownBackend {
     root: PathBuf,
     config: OnceLock<ProjectConfig>,
+    path_cache: Mutex<HashMap<TaskUid, PathBuf>>,
 }
 
 /// Every `.md` under `root`, dot entries skipped, in unspecified order —
@@ -253,6 +255,7 @@ impl MarkdownBackend {
         Self {
             root,
             config: OnceLock::new(),
+            path_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -393,11 +396,34 @@ impl MarkdownBackend {
     /// their own project.
     /// Project config errors use a different variant and abort before this
     /// loop instead of being skipped as task-file errors.
-    fn path_for(&self, uid: &TaskUid) -> Result<Option<PathBuf>, BackendError> {
+    fn locate_task(&self, uid: &TaskUid) -> Result<Option<(PathBuf, Task)>, BackendError> {
         self.config()?;
+        let cached = self
+            .path_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uid)
+            .cloned();
+        if let Some(path) = cached {
+            if let Ok(Some(t)) = self.read_task(&path)
+                && &t.uid == uid
+            {
+                return Ok(Some((path, t)));
+            }
+            self.path_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uid);
+        }
         for p in self.markdown_files()? {
             match self.read_task(&p) {
-                Ok(Some(t)) if &t.uid == uid => return Ok(Some(p)),
+                Ok(Some(t)) if &t.uid == uid => {
+                    self.path_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(uid.clone(), p.clone());
+                    return Ok(Some((p, t)));
+                }
                 Ok(_) => {}
                 Err(BackendError::Malformed { .. }) | Err(BackendError::Io(_)) => {}
                 Err(e) => return Err(e),
@@ -406,7 +432,68 @@ impl MarkdownBackend {
         Ok(None)
     }
 
-    fn create(&self, task: &Task, contents: &str) -> Result<(), BackendError> {
+    fn path_for(&self, uid: &TaskUid) -> Result<Option<PathBuf>, BackendError> {
+        Ok(self.locate_task(uid)?.map(|(path, _)| path))
+    }
+
+    fn create(&self, task: &Task, contents: &str) -> Result<PathBuf, BackendError> {
+        self.create_with_linker(task, contents, |a, b| std::fs::hard_link(a, b))
+    }
+
+    fn create_with_linker(
+        &self,
+        task: &Task,
+        contents: &str,
+        link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<PathBuf, BackendError> {
+        let base = slugify(&task.title);
+        let tmp = self.root.join(format!(
+            ".{}.{}.{}.md.tmp",
+            task.key,
+            std::process::id(),
+            TaskUid::generate().as_str()
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| Self::io_write_path(&tmp, e))?;
+        if let Err(e) = file
+            .write_all(contents.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Self::io_write_path(&tmp, e));
+        }
+        drop(file);
+
+        let names = [format!("{base}.md"), format!("{base}-{}.md", task.key)]
+            .into_iter()
+            .chain((2u32..).map(|n| format!("{base}-{}-{n}.md", task.key)));
+        for name in names {
+            let path = self.root.join(name);
+            match link(&tmp, &path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Ok(path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if hard_link_unsupported(&e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return self.create_direct(task, contents);
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(Self::io_write_path(&path, e));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        Err(Self::io("no file name is left for this task"))
+    }
+
+    fn create_direct(&self, task: &Task, contents: &str) -> Result<PathBuf, BackendError> {
         let base = slugify(&task.title);
         let names = [format!("{base}.md"), format!("{base}-{}.md", task.key)]
             .into_iter()
@@ -422,10 +509,15 @@ impl MarkdownBackend {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(Self::io_write_path(&path, e)),
             };
-            return file.write_all(contents.as_bytes()).map_err(|e| {
+            if let Err(e) = file
+                .write_all(contents.as_bytes())
+                .and_then(|()| file.sync_all())
+            {
+                drop(file);
                 let _ = std::fs::remove_file(&path);
-                Self::io_write_path(&path, e)
-            });
+                return Err(Self::io_write_path(&path, e));
+            }
+            return Ok(path);
         }
         Err(Self::io("no file name is left for this task"))
     }
@@ -543,19 +635,17 @@ impl Backend for MarkdownBackend {
     }
 
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
-        match self.path_for(&uid)? {
-            Some(p) => self.read_task(&p),
-            None => Ok(None),
-        }
+        Ok(self.locate_task(&uid)?.map(|(_, task)| task))
     }
 
     // Skips what it cannot read, for the reason `path_for` gives.
     fn find_all(&self, uids: Vec<TaskUid>) -> Result<Vec<StoredTask>, BackendError> {
         self.config()?;
+        let wanted: std::collections::HashSet<TaskUid> = uids.into_iter().collect();
         let mut found = Vec::new();
         for path in self.markdown_files()? {
             match self.read_task(&path) {
-                Ok(Some(task)) if uids.contains(&task.uid) => found.push(StoredTask {
+                Ok(Some(task)) if wanted.contains(&task.uid) => found.push(StoredTask {
                     path: self.relative(&path),
                     task,
                 }),
@@ -572,7 +662,11 @@ impl Backend for MarkdownBackend {
         expected: Option<Revision>,
         options: PutOptions,
     ) -> Result<Revision, BackendError> {
-        let existing = self.path_for(&task.uid)?;
+        let existing = if options.create_new && expected.is_none() {
+            None
+        } else {
+            self.path_for(&task.uid)?
+        };
         let base = match &existing {
             Some(path) => std::fs::read_to_string(path).map_err(|e| Self::io_path(path, e))?,
             None => String::new(),
@@ -625,20 +719,30 @@ impl Backend for MarkdownBackend {
         // writes back to `existing` when a path is already known.
         match existing {
             Some(path) => Self::write_atomic(&path, &out)?,
-            None => self.create(&task, &out)?,
+            None => {
+                let created = self.create(&task, &out)?;
+                self.path_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(task.uid.clone(), created);
+            }
         }
         Ok(revision(&task))
     }
 
     fn delete(&self, uid: TaskUid, expected: Option<Revision>) -> Result<(), BackendError> {
-        let path = self.path_for(&uid)?.ok_or(BackendError::NotFound)?;
-        if let Some(want) = expected {
-            let current = self.read_task(&path)?.ok_or(BackendError::NotFound)?;
-            if revision(&current) != want {
-                return Err(BackendError::RevisionMismatch);
-            }
+        let (path, current) = self.locate_task(&uid)?.ok_or(BackendError::NotFound)?;
+        if let Some(want) = expected
+            && revision(&current) != want
+        {
+            return Err(BackendError::RevisionMismatch);
         }
-        std::fs::remove_file(&path).map_err(|e| Self::io_write_path(&path, e))
+        std::fs::remove_file(&path).map_err(|e| Self::io_write_path(&path, e))?;
+        self.path_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&uid);
+        Ok(())
     }
 
     fn adopt(
@@ -676,13 +780,22 @@ impl Backend for MarkdownBackend {
             None => return Err(BackendError::NotFound),
         }
         Self::write_atomic(&full, &spliced)?;
-        self.read_task(&full)?.ok_or(BackendError::NotFound)
+        let task = self.read_task(&full)?.ok_or(BackendError::NotFound)?;
+        self.path_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task.uid.clone(), full);
+        Ok(task)
     }
 
     fn location_of(&self, uid: TaskUid) -> Result<Option<String>, BackendError> {
         Ok(self
             .path_for(&uid)?
             .map(|p| p.to_string_lossy().into_owned()))
+    }
+
+    fn relative_location_of(&self, uid: TaskUid) -> Result<Option<String>, BackendError> {
+        Ok(self.path_for(&uid)?.map(|p| self.relative(&p)))
     }
 
     fn read_text(&self, uid: TaskUid) -> Result<Option<TaskText>, BackendError> {
@@ -846,6 +959,24 @@ impl Backend for MarkdownBackend {
                 Err(e) => return Err(e),
             }
         }
+        let mut fresh_cache: HashMap<TaskUid, Option<PathBuf>> = HashMap::new();
+        for o in &observed {
+            if let Some(uid) = &o.uid {
+                fresh_cache
+                    .entry(uid.clone())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert_with(|| Some(self.root.join(&o.path)));
+            }
+        }
+        {
+            let mut cache = self.path_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.clear();
+            for (uid, path) in fresh_cache {
+                if let Some(path) = path {
+                    cache.insert(uid, path);
+                }
+            }
+        }
         Ok(ChangeSet::Snapshot {
             snapshot: Snapshot {
                 complete,
@@ -860,6 +991,639 @@ impl Backend for MarkdownBackend {
             // full scan.
             cursor: None,
         })
+    }
+
+    fn record_transfer(&self, record: TransferRecord) -> Result<(), BackendError> {
+        let dir = self.root.join("transferred");
+        ensure_safe_transferred_dir(&dir, true)?;
+        let filename = transfer_filename(&record.from_key);
+        let target = dir.join(&filename);
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && !meta.file_type().is_file()
+        {
+            return Err(BackendError::Io(format!(
+                "{}: transfer record path is not a regular file",
+                target.display()
+            )));
+        }
+        let tmp = dir.join(format!(
+            ".{filename}.{}.{}.tmp",
+            std::process::id(),
+            TaskUid::generate().as_str()
+        ));
+        let content = record.render_toml();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| Self::io_write_path(&tmp, e))?;
+        file.write_all(content.as_bytes()).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            Self::io_write_path(&tmp, e)
+        })?;
+        file.sync_all().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            Self::io_write_path(&tmp, e)
+        })?;
+        drop(file);
+        std::fs::rename(&tmp, &target).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            Self::io_write_path(&target, e)
+        })
+    }
+
+    fn remove_transfer(&self, from_key: TaskKey, uid: TaskUid) -> Result<(), BackendError> {
+        let dir = self.root.join("transferred");
+        if !ensure_safe_transferred_dir(&dir, false)? {
+            return Ok(());
+        }
+        let target = dir.join(transfer_filename(&from_key));
+        let meta = match std::fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Self::io_path(&target, e)),
+        };
+        if !meta.file_type().is_file() {
+            return Err(BackendError::Io(format!(
+                "{}: transfer record path is not a regular file",
+                target.display()
+            )));
+        }
+        let raw = match std::fs::read_to_string(&target) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Self::io_path(&target, e)),
+        };
+        if let Ok(parsed) = TransferRecord::parse_toml(&raw)
+            && parsed.uid == uid
+        {
+            match std::fs::remove_file(&target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Self::io_write_path(&target, e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn list_transfers(&self) -> Result<TransferRecords, BackendError> {
+        let dir = self.root.join("transferred");
+        if !ensure_safe_transferred_dir(&dir, false)? {
+            return Ok(TransferRecords::default());
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(TransferRecords::default());
+            }
+            Err(e) => return Err(Self::io_path(&dir, e)),
+        };
+        let mut records = Vec::new();
+        let mut malformed = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| Self::io_path(&dir, e))?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "toml") {
+                continue;
+            }
+            let rel = self.relative(&path);
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(e) => {
+                    malformed.push((rel, first_line(&e.to_string())));
+                    continue;
+                }
+            };
+            if !ft.is_file() {
+                malformed.push((rel, "not a regular file".to_string()));
+                continue;
+            }
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    malformed.push((rel, first_line(&e.to_string())));
+                    continue;
+                }
+            };
+            match TransferRecord::parse_toml(&raw) {
+                Ok(record) => {
+                    let expected_name = transfer_filename(&record.from_key);
+                    if name_str != expected_name {
+                        malformed.push((
+                            rel,
+                            format!("filename does not match key `{}`", record.from_key),
+                        ));
+                    } else {
+                        records.push(record);
+                    }
+                }
+                Err(reason) => malformed.push((rel, first_line(&reason))),
+            }
+        }
+        records.sort_by(|a, b| a.from_key.cmp(&b.from_key).then_with(|| a.uid.cmp(&b.uid)));
+        malformed.sort();
+        Ok(TransferRecords { records, malformed })
+    }
+
+    fn hint_path(&self, uid: TaskUid, rel_path: String) {
+        let rel = Path::new(&rel_path);
+        if rel.is_absolute()
+            || rel.extension().is_none_or(|ext| ext != "md")
+            || rel.components().any(|c| match c {
+                std::path::Component::Normal(seg) => seg.to_string_lossy().starts_with('.'),
+                _ => true,
+            })
+        {
+            return;
+        }
+        self.path_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(uid, self.root.join(rel));
+    }
+
+    fn supports_raw_markdown(&self) -> bool {
+        true
+    }
+
+    fn transfer_extras(&self, uid: TaskUid) -> Result<Vec<TransferExtra>, BackendError> {
+        let Some(text) = self.read_text(uid)? else {
+            return Ok(Vec::new());
+        };
+        let cfg = self.config()?;
+        let Some(fm) = parse_frontmatter(&text.text) else {
+            return Ok(Vec::new());
+        };
+        let all_lines = split_lines(&text.text);
+        let Some((open_idx, close_idx)) = find_fences(&all_lines) else {
+            return Ok(Vec::new());
+        };
+        let block = &all_lines[open_idx + 1..close_idx];
+        let entries = parse_entries(block);
+
+        const BUILTIN_KEYS: [&str; 12] = [
+            "uid",
+            "key",
+            "title",
+            "state",
+            "created",
+            "updated",
+            "due",
+            "priority",
+            "tags",
+            "renumbered_from",
+            "possible_duplicate_of",
+            "depends_on",
+        ];
+
+        let mut key_counts: HashMap<String, usize> = HashMap::new();
+        let mut covered = vec![false; block.len()];
+        for entry in &entries {
+            let canonical = unquote_key(&entry.key);
+            *key_counts.entry(canonical).or_insert(0) += 1;
+            for slot in &mut covered[entry.header_idx..entry.end_idx] {
+                *slot = true;
+            }
+        }
+
+        let mut extras = Vec::new();
+        let mut reported: BTreeSet<String> = BTreeSet::new();
+
+        for (idx, (line, _)) in block.iter().enumerate() {
+            if !covered[idx] && !is_trivia_line(line) {
+                extras.push(TransferExtra {
+                    name: "frontmatter".to_string(),
+                    value: line.trim().to_string(),
+                    reason: "unparsed frontmatter line must be rewritten before moving to a non-Markdown target"
+                        .to_string(),
+                    frontmatter_key: None,
+                    non_droppable: true,
+                    blocks_markdown_target: false,
+                });
+                break;
+            }
+        }
+
+        for entry in &entries {
+            let canonical = unquote_key(&entry.key);
+            let count = key_counts.get(&canonical).copied().unwrap_or(0);
+            let is_quoted_key = entry.key != canonical;
+            let continuation = &block[entry.header_idx + 1..entry.end_idx];
+            let has_non_trivia_cont = continuation.iter().any(|(l, _)| !is_trivia_line(l));
+
+            if BUILTIN_KEYS.contains(&canonical.as_str()) {
+                if count > 1 || is_quoted_key {
+                    if reported.insert(canonical.clone()) {
+                        extras.push(TransferExtra {
+                            name: canonical.clone(),
+                            value: if count > 1 {
+                                "<duplicate>".to_string()
+                            } else {
+                                entry.key.clone()
+                            },
+                            reason: "duplicate or quoted built-in key in frontmatter — keep a single plain entry first"
+                                .to_string(),
+                            frontmatter_key: Some(canonical),
+                            non_droppable: true,
+                            blocks_markdown_target: true,
+                        });
+                    }
+                    continue;
+                }
+                match canonical.as_str() {
+                    "uid" | "key" | "title" | "state" | "due" => {
+                        if has_non_trivia_cont || !is_readable_one_line_scalar(&entry.header_value)
+                        {
+                            extras.push(TransferExtra {
+                                name: canonical,
+                                value: entry.header_value.clone(),
+                                reason: "must be rewritten on one line before moving to a non-Markdown target"
+                                    .to_string(),
+                                frontmatter_key: None,
+                                non_droppable: true,
+                                blocks_markdown_target: false,
+                            });
+                        }
+                    }
+                    "created" | "updated" => {
+                        let valid_ts = !has_non_trivia_cont
+                            && is_readable_one_line_scalar(&entry.header_value)
+                            && fm
+                                .get(&canonical)
+                                .is_some_and(|s| s.parse::<jiff::Timestamp>().is_ok());
+                        if !valid_ts {
+                            extras.push(TransferExtra {
+                                name: canonical,
+                                value: entry.header_value.clone(),
+                                reason: "must be rewritten as a date with time (RFC 3339 timestamp) before moving to a non-Markdown target"
+                                    .to_string(),
+                                frontmatter_key: None,
+                                non_droppable: true,
+                                blocks_markdown_target: false,
+                            });
+                        }
+                    }
+                    "tags" => {
+                        if !is_readable_list_entry(&entry.header_value, continuation, false) {
+                            extras.push(TransferExtra {
+                                name: canonical,
+                                value: entry.header_value.clone(),
+                                reason: "must be rewritten on one line or as a block list of one-line items before moving to a non-Markdown target"
+                                    .to_string(),
+                                frontmatter_key: None,
+                                non_droppable: true,
+                                blocks_markdown_target: false,
+                            });
+                        }
+                    }
+                    "depends_on" => {
+                        let deps = fm.dependencies();
+                        let valid_deps =
+                            is_readable_list_entry(&entry.header_value, continuation, true)
+                                && deps.iter().all(|d| {
+                                    d != "<malformed depends_on>" && TaskUid::parse(d).is_some()
+                                });
+                        if !valid_deps {
+                            extras.push(TransferExtra {
+                                name: canonical,
+                                value: entry.header_value.clone(),
+                                reason: "must be rewritten on one line or as a block list of task UIDs before moving to a non-Markdown target"
+                                    .to_string(),
+                                frontmatter_key: None,
+                                non_droppable: true,
+                                blocks_markdown_target: false,
+                            });
+                        }
+                    }
+                    "priority" => {
+                        let valid_prio = !has_non_trivia_cont
+                            && is_readable_one_line_scalar(&entry.header_value)
+                            && matches!(fm.get("priority"), Some("high" | "normal" | "low"));
+                        if !valid_prio {
+                            extras.push(TransferExtra {
+                                name: "priority".to_string(),
+                                value: fm
+                                    .get("priority")
+                                    .unwrap_or(&entry.header_value)
+                                    .to_string(),
+                                reason: "non-standard or multi-line priority is normalized to normal in target"
+                                    .to_string(),
+                                frontmatter_key: None,
+                                non_droppable: false,
+                                blocks_markdown_target: false,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if !reported.insert(canonical.clone()) {
+                continue;
+            }
+
+            if let Some(def) = cfg.fields.iter().find(|d| d.name == canonical) {
+                if count > 1 || is_quoted_key {
+                    extras.push(TransferExtra {
+                        name: canonical.clone(),
+                        value: "<duplicate>".to_string(),
+                        reason:
+                            "duplicate or quoted frontmatter key cannot be stored cleanly in target"
+                                .to_string(),
+                        frontmatter_key: None,
+                        non_droppable: false,
+                        blocks_markdown_target: false,
+                    });
+                    continue;
+                }
+                if matches!(def.ty, FieldType::ListStr) {
+                    if !is_readable_list_entry(&entry.header_value, continuation, false) {
+                        extras.push(TransferExtra {
+                            name: canonical.clone(),
+                            value: if entry.header_value.is_empty() {
+                                "<block>".to_string()
+                            } else {
+                                entry.header_value.clone()
+                            },
+                            reason: "multi-line or nested list value cannot be read completely for non-Markdown target"
+                                .to_string(),
+                            frontmatter_key: None,
+                            non_droppable: false,
+                            blocks_markdown_target: false,
+                        });
+                    }
+                } else if has_non_trivia_cont
+                    || !is_readable_one_line_scalar(&entry.header_value)
+                    || fm.get(&canonical).is_none()
+                {
+                    extras.push(TransferExtra {
+                        name: canonical.clone(),
+                        value: if entry.header_value.is_empty() {
+                            "<nested>".to_string()
+                        } else {
+                            entry.header_value.clone()
+                        },
+                        reason: "multi-line or non-scalar value cannot be read completely for non-Markdown target"
+                            .to_string(),
+                        frontmatter_key: None,
+                        non_droppable: false,
+                        blocks_markdown_target: false,
+                    });
+                }
+                continue;
+            }
+
+            let value = if count > 1 {
+                "<duplicate>".to_string()
+            } else if !has_non_trivia_cont && !entry.header_value.is_empty() {
+                entry.header_value.clone()
+            } else if let Some(raw) = fm.raw(&canonical) {
+                raw.to_string()
+            } else {
+                let list = fm.list(&canonical);
+                if !list.is_empty() {
+                    list.join(", ")
+                } else {
+                    "<nested>".to_string()
+                }
+            };
+            extras.push(TransferExtra {
+                name: canonical.clone(),
+                value,
+                reason: "undeclared frontmatter key cannot be stored in target".to_string(),
+                frontmatter_key: Some(canonical),
+                non_droppable: false,
+                blocks_markdown_target: false,
+            });
+        }
+
+        if frontmatter_has_comments(&text.text) {
+            extras.push(TransferExtra {
+                name: "frontmatter comments".to_string(),
+                value: "# ...".to_string(),
+                reason: "YAML frontmatter comments cannot be stored in target".to_string(),
+                frontmatter_key: None,
+                non_droppable: false,
+                blocks_markdown_target: false,
+            });
+        }
+        Ok(extras)
+    }
+
+    fn preview_transferred_markdown(
+        &self,
+        task: &Task,
+        source_text: &str,
+        dropped_fields: &[String],
+        state_mapped: bool,
+    ) -> Result<Option<Task>, BackendError> {
+        let out = render_transferred_markdown(task, source_text, dropped_fields, state_mapped);
+        let parsed = self.parse_task(&self.root.join("preview.md"), &out)?;
+        Ok(parsed.map(|(t, _)| t))
+    }
+
+    fn inspect_task_uid_at_path(
+        &self,
+        path: &Path,
+    ) -> Result<Option<Option<TaskUid>>, BackendError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => match self.read_task(path) {
+                Ok(Some(task)) => Ok(Some(Some(task.uid))),
+                Ok(None) | Err(_) => Ok(Some(None)),
+            },
+            Ok(_) => Ok(Some(None)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Ok(Some(None)),
+        }
+    }
+
+    fn write_transferred_markdown(
+        &self,
+        task: Task,
+        source_text: String,
+        dropped_fields: Vec<String>,
+        state_mapped: bool,
+        expected: Option<Revision>,
+        create_new: bool,
+    ) -> Result<Revision, BackendError> {
+        let existing = if create_new {
+            None
+        } else {
+            self.path_for(&task.uid)?
+        };
+        if let Some(exp) = expected {
+            match &existing {
+                Some(path) => {
+                    let current = self.read_task(path)?.ok_or(BackendError::NotFound)?;
+                    if revision(&current) != exp {
+                        return Err(BackendError::RevisionMismatch);
+                    }
+                }
+                None => return Err(BackendError::RevisionMismatch),
+            }
+        }
+        let out = render_transferred_markdown(&task, &source_text, &dropped_fields, state_mapped);
+        match existing {
+            Some(path) => Self::write_atomic(&path, &out)?,
+            None => {
+                let created = self.create(&task, &out)?;
+                self.path_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(task.uid.clone(), created);
+            }
+        }
+        Ok(revision(&task))
+    }
+}
+
+fn render_transferred_markdown(
+    task: &Task,
+    source_text: &str,
+    dropped_fields: &[String],
+    state_mapped: bool,
+) -> String {
+    let mut owned_edits: Vec<(String, Option<String>)> = vec![
+        ("key".to_string(), Some(task.key.to_string())),
+        ("updated".to_string(), Some(task.updated.to_string())),
+    ];
+    if state_mapped {
+        owned_edits.push(("state".to_string(), Some(render_state(&task.state))));
+    }
+    for name in dropped_fields {
+        owned_edits.push((name.clone(), None));
+    }
+    if let Some(fm) = parse_frontmatter(source_text) {
+        if fm.keys().any(|k| k == "renumbered_from") {
+            owned_edits.push(("renumbered_from".to_string(), None));
+        }
+        if fm.keys().any(|k| k == "possible_duplicate_of") {
+            owned_edits.push(("possible_duplicate_of".to_string(), None));
+        }
+    }
+    let edit_refs: Vec<(&str, Option<String>)> = owned_edits
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    splice(source_text, &edit_refs)
+}
+
+fn hard_link_unsupported(e: &std::io::Error) -> bool {
+    // ENOTSUP/EOPNOTSUPP map to ErrorKind::Unsupported; Linux FAT/exFAT also returns EPERM (1)
+    // after the temp file in the same directory already succeeded.
+    e.kind() == std::io::ErrorKind::Unsupported || (cfg!(unix) && e.raw_os_error() == Some(1))
+}
+
+fn ensure_safe_transferred_dir(dir: &Path, create: bool) -> Result<bool, BackendError> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(BackendError::Io(format!(
+                    "{}: `transferred` must be a regular directory, not a link or file",
+                    dir.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if create {
+                std::fs::create_dir(dir).map_err(|e| {
+                    BackendError::Io(format!("cannot write {}: {e}", dir.display()))
+                })?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        Err(e) => Err(BackendError::Io(format!(
+            "cannot read {}: {e}",
+            dir.display()
+        ))),
+    }
+}
+
+fn frontmatter_has_comments(raw: &str) -> bool {
+    let lines = split_lines(raw);
+    let Some((open, close)) = find_fences(&lines) else {
+        return false;
+    };
+    for (line, _) in &lines[open + 1..close] {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            return true;
+        }
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut prev_ws = false;
+        for ch in line.chars() {
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_double = false;
+                }
+                prev_ws = false;
+                continue;
+            }
+            if in_single {
+                if ch == '\'' {
+                    in_single = false;
+                }
+                prev_ws = false;
+                continue;
+            }
+            match ch {
+                '"' => {
+                    in_double = true;
+                    prev_ws = false;
+                }
+                '\'' => {
+                    in_single = true;
+                    prev_ws = false;
+                }
+                '#' if prev_ws => return true,
+                _ => prev_ws = ch.is_whitespace(),
+            }
+        }
+    }
+    false
+}
+
+fn first_line(s: &str) -> String {
+    s.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn transfer_filename(key: &TaskKey) -> String {
+    let safe = !key.prefix.is_empty()
+        && key.prefix != "."
+        && key.prefix != ".."
+        && key
+            .prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if safe {
+        format!("{}-{}.toml", key.prefix, key.number)
+    } else {
+        let hex: String = key
+            .prefix
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("hex-{hex}-{}.toml", key.number)
     }
 }
 
@@ -891,5 +1655,88 @@ mod tests {
         );
         assert!(!rendered.contains("project config"), "{rendered}");
         assert!(matches!(err, BackendError::Malformed { .. }));
+    }
+
+    fn sample_task(key_num: u32, title: &str) -> cadet_core::Task {
+        cadet_core::Task {
+            uid: cadet_core::TaskUid::generate(),
+            key: cadet_core::TaskKey::new("EX", key_num),
+            title: title.to_string(),
+            state: "todo".to_string(),
+            created: jiff::Timestamp::UNIX_EPOCH,
+            updated: jiff::Timestamp::UNIX_EPOCH,
+            due: None,
+            priority: cadet_core::Priority::Normal,
+            tags: Vec::new(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: Vec::new(),
+            fields: std::collections::BTreeMap::new(),
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn create_falls_back_to_create_new_when_hard_link_is_unsupported() {
+        let d = tempfile::tempdir().unwrap();
+        let backend = MarkdownBackend::new(d.path().to_path_buf());
+
+        // Pre-create the slug file to verify fallback never overwrites an existing file.
+        let existing = d.path().join("on-exfat.md");
+        std::fs::write(&existing, "pre-existing contents").unwrap();
+
+        let t1 = sample_task(1, "on exfat");
+        let created = backend
+            .create_with_linker(&t1, "new task 1", |_, _| {
+                Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+            })
+            .unwrap();
+        assert_eq!(created, d.path().join("on-exfat-EX-1.md"));
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "pre-existing contents"
+        );
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "new task 1");
+
+        // Also cover Linux FAT/exFAT EPERM (raw os error 1).
+        #[cfg(unix)]
+        {
+            let t2 = sample_task(2, "on fat");
+            let created2 = backend
+                .create_with_linker(&t2, "new task 2", |_, _| {
+                    Err(std::io::Error::from_raw_os_error(1))
+                })
+                .unwrap();
+            assert_eq!(created2, d.path().join("on-fat.md"));
+            assert_eq!(std::fs::read_to_string(&created2).unwrap(), "new task 2");
+        }
+
+        // No temporary files left behind.
+        let leftover_tmp: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "{leftover_tmp:?}");
+    }
+
+    #[test]
+    fn create_does_not_fall_back_on_unrelated_hard_link_error() {
+        let d = tempfile::tempdir().unwrap();
+        let backend = MarkdownBackend::new(d.path().to_path_buf());
+        let t = sample_task(1, "io failure");
+        let err = backend
+            .create_with_linker(&t, "content", |_, _| {
+                Err(std::io::Error::other("simulated disk error"))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated disk error"), "{err}");
+        assert!(!d.path().join("io-failure.md").exists());
+        let leftover_tmp: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "{leftover_tmp:?}");
     }
 }

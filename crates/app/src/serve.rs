@@ -249,6 +249,7 @@ impl App {
                 normalize_due_spelling,
                 set: write.set,
                 operation,
+                ..Default::default()
             },
         )?;
         self.finish_client_write(open, &next, &message, write.command.as_ref())

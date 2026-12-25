@@ -65,6 +65,7 @@ impl App {
     }
 
     pub(crate) fn read_to_change(&self, uid: &TaskUid) -> Result<Option<Task>, AppError> {
+        self.check_no_open_transfer(uid)?;
         if let Some(err) = self.unreadable_task_error(uid)? {
             return Err(err);
         }

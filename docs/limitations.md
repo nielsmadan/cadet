@@ -12,7 +12,7 @@ These items are current limitations, not implemented behavior.
 - `cadet doctor` reads stranded tasks from the same cached listing the ceiling holds back, so a held row in an undeclared state is reported as no stranded tasks at all and nothing points at `repair-state`.
 - `cadet doctor repair-state`, `cadet project state rm` and `cadet project state rename` refuse outright while any row is held back from the list or the scan is rejected, because each rewrites task state or the workflow around an enumeration that would be short. State repair is unavailable until the duplicate keys are resolved by hand, or the unreadable files are readable again.
 - The high-water mark only ever rises and lives in the index database, which clearing the cache (`App::clear_index`, which no command calls) deliberately keeps, so once it reaches the ceiling a project is repaired only by editing the files and deleting that database.
-- Deleting the index database loses the high-water mark, and the next snapshot recovers it only from the highest live key, so the number of a task deleted above every live key is handed out again to a new task.
+- Deleting the index database loses the high-water mark, and the next snapshot recovers it only from the highest live or transferred key, so the number of a plain deleted task above every live and transferred key is handed out again to a new task.
 - The renumber floor counts every key number a scan observes, including one under another project's prefix, so a single imported key at the ceiling reports this project's key space as exhausted while its own numbers are still free.
 
 ## Markdown scaling and recovery
@@ -20,7 +20,7 @@ These items are current limitations, not implemented behavior.
 - NFC path normalization and case-collision handling are incomplete.
 - Negative caching for files that are not tasks is not implemented.
 - `[tasks] match`, `include` and `exclude` in `project.toml` are parsed into `ProjectConfig` but never applied: every `.md` file whose frontmatter has a `state` key is a task.
-- `get`, `put` and `location_of` each find a task by walking and parsing the whole folder (`path_for` in `crates/backend-markdown/src/backend.rs`), so one write walks it several more times on top of the reconcile scan and the cache refresh.
+- `get`, `put` and `location_of` maintain an in-memory `path_cache` (verified on hit, populated by `scan` and `create`, and seeded from `index.db` during transfers), but on a cold cache miss `path_for` in `crates/backend-markdown/src/backend.rs` still walks and parses the folder.
 - Cloud-placeholder detection is macOS-only (`is_placeholder` in `crates/backend-markdown/src/probe.rs`). Elsewhere a placeholder is probed and read like any other file and never marks the snapshot incomplete.
 - A task file whose `uid` stops parsing is an adoption candidate in a complete snapshot, so after the grace period its old uid is deleted from the index and adoption stamps a new uid and key with no `renumbered_from` pointing back.
 - `cadet undo` starts afresh after an upgrade from a version that did not record a repository's folder, and after a project folder is renamed, replaced or restored from a backup. The earlier history stays under `<cadet home>/repos/`, but only `git` can read it back.
@@ -43,6 +43,9 @@ These items are current limitations, not implemented behavior.
 - Changing a project's `prefix` leaves every existing task on the old prefix, and `cadet set` and `cadet mv` then refuse each of them with a foreign-prefix error; nothing migrates the keys.
 - Homes that already share a prefix across two projects keep working, and attaching an existing remote project or registering a folder with an existing `project.toml` can bring a shared prefix along (`cadet doctor` reports shared prefixes; use `--project <id>` to disambiguate).
 - On a remote client, `ls --eligible` cannot see prerequisites in projects the server does not serve and keeps those tasks out of the eligible list, while `claim` sends the request to the server so the server decides against all projects there.
+- On a standalone server, the check before a deletion covers only the projects the source shows; a task in a project hidden by the source's filter can still lose its prerequisite.
+- `cadet transfer` currently moves tasks between local projects on this machine; moving to or from a remote project, or between two projects of a source from another machine, is refused.
+- An older Cadet's `undo` right after a transfer ignores the `cadet-transfer` marker and takes the moved task out of the target again (or restores a second copy in the source); move tasks back with `cadet transfer` before downgrading, or do not run `undo` there.
 - A second copy of a task UID in another local project is noticed only once Cadet has opened the project that holds it (Cadet does not scan every other project on every claim).
 - Offline or cached `show` and `ls` (e.g. an unreachable remote or `cadet-desktop` display) resolve same-source prerequisites from `index.db` (reporting unloaded peers as `not_loaded_yet`), while cached reads of local or standalone remote projects report foreign prerequisites as `missing`.
 
