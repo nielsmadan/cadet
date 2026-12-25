@@ -1,8 +1,11 @@
+mod shared;
+
 use assert_cmd::Command;
 use cadet_core::{IndexEntry, Priority, Task, TaskKey, TaskUid, revision};
 use cadet_store_sqlite::SqliteIndex;
 use predicates::prelude::PredicateBooleanExt;
 use serde_json::Value;
+use shared::last_change;
 use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -11,6 +14,11 @@ fn cadet(home: &std::path::Path) -> Command {
     let mut c = Command::cargo_bin("cadet").unwrap();
     c.env("CADET_HOME", home);
     c
+}
+
+fn undo(home: &std::path::Path) -> assert_cmd::assert::Assert {
+    let op = last_change(&cadet(home).arg("undo").output().unwrap());
+    cadet(home).args(["undo", "--op", &op]).assert().success()
 }
 
 struct Env {
@@ -500,10 +508,7 @@ fn rm_and_undo_at_the_key_ceiling_both_complete() {
         .success()
         .stdout(predicates::str::contains("PERS-1 removed"))
         .stderr(predicates::str::contains(KEY_EXHAUSTED));
-    cadet(&e.home)
-        .arg("undo")
-        .assert()
-        .success()
+    undo(&e.home)
         .stdout(predicates::str::contains("reverted"))
         .stderr(predicates::str::contains(KEY_EXHAUSTED));
     cadet(&e.home)
@@ -640,7 +645,7 @@ fn undo_reverts_the_last_change() {
     let e = env();
     cadet(&e.home).args(["add", "Keep me"]).assert().success();
     cadet(&e.home).args(["add", "Mistake"]).assert().success();
-    cadet(&e.home).arg("undo").assert().success();
+    undo(&e.home);
     cadet(&e.home)
         .arg("ls")
         .assert()
@@ -2383,7 +2388,7 @@ fn concurrent_markdown_adds_keep_their_keys_and_undo_independently() {
     }
 
     assert_eq!(commit_count(&h), 3);
-    h.cadet(&["undo"]).assert().success();
+    undo(h.home.path());
     let remaining = ls_json_tasks(&h, &[]);
     assert_eq!(remaining.len(), 2);
     assert!(remaining.iter().any(|t| t["title"] == "baseline"));
@@ -2393,7 +2398,7 @@ fn concurrent_markdown_adds_keep_their_keys_and_undo_independently() {
             .any(|t| t["key"] == *key && t["title"] == *title)
     }));
 
-    h.cadet(&["undo"]).assert().success();
+    undo(h.home.path());
     let remaining = ls_json_tasks(&h, &[]);
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0]["title"], "baseline");

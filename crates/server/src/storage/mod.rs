@@ -38,6 +38,13 @@ pub struct WriteIntent {
     pub set: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Written {
+    pub seq: i64,
+    // The change is saved, but missing from the project's undo history.
+    pub unrecorded: bool,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("bad request: {0}")]
@@ -97,14 +104,14 @@ pub trait Storage: Send + Sync + 'static {
         task: Task,
         expected: Option<Revision>,
         intent: WriteIntent,
-    ) -> BoxFuture<'_, Result<(Revision, i64), StorageError>>;
+    ) -> BoxFuture<'_, Result<(Revision, Written), StorageError>>;
     fn delete_task(
         &self,
         project_id: &str,
         uid: TaskUid,
         expected: Option<Revision>,
         command: Option<TaskUid>,
-    ) -> BoxFuture<'_, Result<i64, StorageError>>;
+    ) -> BoxFuture<'_, Result<Written, StorageError>>;
     fn scan(
         &self,
         project_id: &str,

@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+mod shared;
+
+use shared::last_change;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -50,6 +53,11 @@ impl Machine {
         let out = self.cadet(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", stderr(&out));
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn undo(&self) {
+        let op = last_change(&self.cadet(&["undo"]).output().unwrap());
+        self.ok(&["undo", "--op", &op]);
     }
 
     // In the script, `$cadet` is the binary under test and `$task` the task's own file.
@@ -135,7 +143,7 @@ fn a_claim_made_while_the_editor_is_open_is_kept() {
         .unwrap();
     assert!(!second.status.success());
 
-    m.ok(&["undo"]);
+    m.undo();
     let undone = m.task();
     assert!(undone.contains("\nowner: \"alice\"\n"), "{undone}");
     assert!(undone.ends_with("one\ntwo\nthree\n"), "{undone}");
@@ -216,7 +224,7 @@ fn an_edit_that_changes_nothing_says_so_and_records_nothing() {
     assert!(log.contains("T-1 was not changed"), "{log}");
     assert!(log.contains(&m.drafts()[0].display().to_string()), "{log}");
     assert_eq!(m.task(), before);
-    m.ok(&["undo"]);
+    m.undo();
     assert!(!m.task().contains("three"));
 }
 

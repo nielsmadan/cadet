@@ -216,8 +216,23 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<DoctorCmd>,
     },
-    /// Revert the last change
-    Undo,
+    /// Show the last change and take it back
+    ///
+    /// Covers everyone who writes to the project, so the last change may not be yours. At a
+    /// terminal, undo asks before it acts. Without one it changes nothing, names the change's id
+    /// and exits 1; `--op <id>` then takes back exactly that change.
+    ///
+    /// Undo refuses if the last change was not recorded, if a file was edited, moved or removed
+    /// since, or if a task would return to a state the project no longer has.
+    Undo {
+        /// Take back the change with this id without asking, if it is still the last one
+        #[arg(long, value_name = "ID")]
+        op: Option<String>,
+        /// Go ahead where undo would refuse: step over a change that was not recorded, replace
+        /// newer edits (they stay in the safety net's history), restore a removed state
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -569,6 +584,15 @@ pub(crate) fn print_warnings(app: &App) {
         if shown.insert((app.project().to_string(), w.clone())) {
             eprintln!("⚠ {}", terminal_safe(&w));
         }
+    }
+}
+
+// A command that fails or returns early still says which of its changes were not recorded.
+pub(crate) struct WarnAtExit<'a>(pub &'a App);
+
+impl Drop for WarnAtExit<'_> {
+    fn drop(&mut self) {
+        print_warnings(self.0);
     }
 }
 
@@ -1483,10 +1507,55 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // get one error: the env spelling used to fall through to "no default
     // project set", which is false whenever a default *is* set and sends the
     // user to fix the wrong thing.
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let selection = dirmatch::resolve(&reg, cli.project.as_deref(), &cwd)?;
+    let cwd = std::env::current_dir().ok();
+    let selection = dirmatch::resolve(&reg, cli.project.as_deref(), cwd.as_deref())?;
     let project = selection.project;
     run_in_project(&reg, project.clone(), command).map_err(|err| explain(&project, err))
+}
+
+// Long enough to be unique among the changes of one project.
+fn short_id(id: &str) -> &str {
+    id.get(..12).unwrap_or(id)
+}
+
+fn undo_line(change: &cadet_app::UndoneChange) -> String {
+    let at = change.at.to_zoned(jiff::tz::TimeZone::system());
+    let keys: Vec<String> = change.keys.iter().map(TaskKey::to_string).collect();
+    let tasks = match keys.as_slice() {
+        [] => String::new(),
+        [one] => format!(" (task {one})"),
+        many => format!(" (tasks {})", many.join(", ")),
+    };
+    terminal_safe(&format!(
+        "{}, {}: {}{tasks}",
+        short_id(&change.id),
+        at.strftime("%Y-%m-%d %H:%M:%S"),
+        change.changes.join("; "),
+    ))
+}
+
+// Every refusal that `--force` lifts names the command that does so and what it would take back.
+fn undo_refused(app: &App, error: AppError) -> Box<dyn std::error::Error> {
+    if let AppError::Git(cadet_app::GitError::NotLast { last, given }) = error {
+        return AppError::Git(cadet_app::GitError::NotLast {
+            last: short_id(&last).to_owned(),
+            given,
+        })
+        .into();
+    }
+    if !error.yields_to_force() {
+        return error.into();
+    }
+    let error = terminal_safe(&error.to_string());
+    match app.next_undo(true) {
+        Ok(next) => format!(
+            "{error}. `cadet undo --op {} --force` takes back {} all the same",
+            short_id(&next.id),
+            undo_line(&next)
+        ),
+        Err(e) => format!("{error}. No earlier change can be taken back either: {e}"),
+    }
+    .into()
 }
 
 fn run_in_project(
@@ -1557,7 +1626,7 @@ fn run_in_project(
                         .into(),
                 );
             }
-            Prepared::Other(Cmd::Undo) => {
+            Prepared::Other(Cmd::Undo { .. }) => {
                 return Err(
                     "this backend does not support undo — remote projects have no local git history"
                         .into(),
@@ -1569,6 +1638,7 @@ fn run_in_project(
 
     let lock = lock_project(reg, &project)?;
     let app = open_app_with_remote(reg, &project, &lock, prepared_remote)?;
+    let _warnings = WarnAtExit(&app);
     let now = jiff_now_ms();
     match prepared {
         Prepared::Other(Cmd::Ls {
@@ -1799,7 +1869,7 @@ fn run_in_project(
                 return Ok(());
             }
             let _lock = lock_project(reg, &project).map_err(|e| kept(&e))?;
-            let path = app.save_edit(&k, original, edited).map_err(|e| match e {
+            app.save_edit(&k, original, edited).map_err(|e| match e {
                 AppError::Backend(BackendError::NotFound) => {
                     kept(&format_args!("{k} is no longer there"))
                 }
@@ -1809,9 +1879,14 @@ fn run_in_project(
             // A fresh clock read: editing can take minutes, and the grace
             // periods reconcile applies are measured against it.
             let reconciled = app.reconcile(jiff_now_ms());
-            app.record_edit(&k, &path);
             print_warnings(&app);
-            report_reconcile(&reconciled?);
+            match reconciled {
+                Ok(report) => report_reconcile(&report),
+                Err(e) => eprintln!(
+                    "⚠ the edit is saved, but the task list could not be refreshed: {}",
+                    terminal_safe(&e.to_string())
+                ),
+            }
         }
         Cmd::Show { .. } => unreachable!("handled above"),
         Cmd::Done { keys, json } => {
@@ -1931,11 +2006,30 @@ fn run_in_project(
                 println!("scan rejected — see the warning above");
             }
         }
-        Cmd::Undo => {
-            app.undo()?;
-            // From here on the undo has happened. A failure would invite a retry, and that would
-            // undo the command before it as well.
-            let _ = std::io::Write::write_all(&mut std::io::stdout(), b"reverted\n");
+        Cmd::Undo { op, force } => {
+            let refused = |e| undo_refused(&app, e);
+            let (lock, op) = match op {
+                Some(op) => (lock, op),
+                None => {
+                    let next = app.next_undo(force).map_err(refused)?;
+                    // Others may write while the question stands; the id shows if they did.
+                    drop(lock);
+                    eprintln!("the last change is {}", undo_line(&next));
+                    if !prompt::is_interactive() {
+                        return Err(format!(
+                            "nothing was changed — `cadet undo --op {}{}` takes it back",
+                            short_id(&next.id),
+                            if force { " --force" } else { "" },
+                        )
+                        .into());
+                    }
+                    if !prompt::confirm("take it back?")? {
+                        return Err("nothing was changed".into());
+                    }
+                    (lock_project(reg, &project)?, next.id)
+                }
+            };
+            let undone = app.undo_change(Some(&op), force).map_err(refused)?;
             // `undo` removes the files its operation created, which is not the
             // kind of transient absence the reconcile grace period exists to
             // protect against. Reconcile immediately, treating any
@@ -1945,7 +2039,13 @@ fn run_in_project(
             // its own grace period untouched. `clear_index` would wipe that
             // unrelated task's tracking wholesale, dropping it from `list()`
             // without ever formally deleting it.
-            match app.reconcile_after_undo(now) {
+            let refreshed = app.reconcile_after_undo(now);
+            drop(lock);
+            // The undo has happened. A failure would invite a retry, and that would undo the
+            // command before it as well.
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), b"reverted\n");
+            eprintln!("took back {}", undo_line(&undone));
+            match refreshed {
                 Ok(report) if report.scan_rejected.is_some() => report_reconcile(&report),
                 Ok(_) => {}
                 Err(e) => eprintln!(

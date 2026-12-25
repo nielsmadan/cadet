@@ -284,3 +284,52 @@ fn projects_of_a_source_are_not_served_onward() {
     let refused = machine.rejected(&["--config", server.to_str().unwrap()]);
     assert!(refused.contains("studio/fleet"), "{refused}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_server_whose_launch_directory_was_removed_still_records_writes() {
+    use std::io::Write;
+    let machine = Machine::with_project();
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut child = machine
+        .command()
+        .env("PORT", address.port().to_string())
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .spawn()
+        .unwrap();
+    log_until_listening(&mut child);
+    std::fs::remove_dir(machine.path("cwd")).unwrap();
+    let send = |method: &str, path: &str, body: &str| {
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "{method} /v1/projects/notes/{path} HTTP/1.1\r\nHost: {address}\r\n\
+             Authorization: Bearer startup-test-token\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let head = machine.path("home/repos/notes.git/refs/heads/main");
+    let mut heads = Vec::new();
+    for number in 1..=2 {
+        let uid = format!("01J0000000000000000000000{number}");
+        let body = format!(
+            r#"{{"task":{{"uid":"{uid}","key":"NOT-{number}","title":"new","state":"todo","created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z","due":null,"priority":"normal","tags":[],"renumbered_from":null,"possible_duplicate_of":null,"depends_on":[],"fields":{{}},"body":""}},"expected_revision":null}}"#
+        );
+        send("POST", "next-key", r#"{"prefix":"NOT"}"#);
+        let answer = send("PUT", &format!("tasks/{uid}"), &body);
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(!answer.contains("x-cadet-unrecorded"), "{answer}");
+        heads.push(std::fs::read_to_string(&head).unwrap());
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_ne!(heads[0], heads[1], "the second write is not in the history");
+}

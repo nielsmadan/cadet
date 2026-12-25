@@ -235,7 +235,7 @@ impl Storage for FailingStorage {
         _task: Task,
         _expected: Option<Revision>,
         _intent: cadet_server::storage::WriteIntent,
-    ) -> BoxFuture<'_, Result<(Revision, i64), StorageError>> {
+    ) -> BoxFuture<'_, Result<(Revision, cadet_server::storage::Written), StorageError>> {
         Box::pin(async { Err(StorageError::Internal("secret".into())) })
     }
     fn delete_task(
@@ -244,7 +244,7 @@ impl Storage for FailingStorage {
         _uid: TaskUid,
         _expected: Option<Revision>,
         _command: Option<TaskUid>,
-    ) -> BoxFuture<'_, Result<i64, StorageError>> {
+    ) -> BoxFuture<'_, Result<cadet_server::storage::Written, StorageError>> {
         Box::pin(async { Err(StorageError::Internal("secret".into())) })
     }
     fn scan(

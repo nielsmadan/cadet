@@ -1,5 +1,5 @@
 use crate::reconcile::{App, AppError};
-use crate::write::{validate_blocked_entry, validate_due};
+use crate::write::{OpenWrite, validate_blocked_entry, validate_due};
 use cadet_core::*;
 use std::collections::BTreeSet;
 
@@ -150,6 +150,8 @@ impl App {
             ));
         }
         self.check_links_for_client(None, &task, &cfg)?;
+        let message = format!("add {}: {}", task.key, task.title);
+        let write = self.begin_create(&message, &task.uid);
         self.backend.put(
             task.clone(),
             None,
@@ -164,7 +166,7 @@ impl App {
                 task.key
             ));
         }
-        self.finish_client_write(&task, &format!("add {}: {}", task.key, task.title), command)
+        self.finish_client_write(write, &task, &message, command)
     }
 
     fn edit_for_client(&self, current: Task, write: ClientWrite) -> Result<Revision, AppError> {
@@ -221,7 +223,14 @@ impl App {
         if relinked {
             self.check_links_for_client(Some(&current), &next, &cfg)?;
         }
-        self.record_before_write(&self.location(&current.uid));
+        let message = if next.state != current.state {
+            format!("{} -> {}", next.key, next.state)
+        } else if relinked {
+            format!("update {} prerequisites", next.key)
+        } else {
+            format!("update {}", next.key)
+        };
+        let open = self.begin_write(&message, self.location(&current.uid));
         self.backend.put(
             next.clone(),
             Some(revision(&current)),
@@ -231,14 +240,7 @@ impl App {
                 operation,
             },
         )?;
-        let message = if next.state != current.state {
-            format!("{} -> {}", next.key, next.state)
-        } else if relinked {
-            format!("update {} prerequisites", next.key)
-        } else {
-            format!("update {}", next.key)
-        };
-        self.finish_client_write(&next, &message, write.command.as_ref())
+        self.finish_client_write(open, &next, &message, write.command.as_ref())
     }
 
     fn check_links_for_client(
@@ -288,12 +290,13 @@ impl App {
 
     fn finish_client_write(
         &self,
+        write: OpenWrite,
         task: &Task,
         message: &str,
         command: Option<&TaskUid>,
     ) -> Result<Revision, AppError> {
+        write.record(message, self.location(&task.uid), command);
         self.refresh_cache_or_warn();
-        self.commit_for_command_or_warn(message, &self.location(&task.uid), command);
         Ok(self
             .backend
             .get(task.uid.clone())

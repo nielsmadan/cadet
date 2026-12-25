@@ -1,5 +1,6 @@
 use super::{
-    BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, WriteIntent, sqlite_schema,
+    BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, WriteIntent, Written,
+    sqlite_schema,
 };
 use cadet_core::{
     FieldType, FieldValue, Priority, ProjectConfig, Revision, Task, TaskKey, TaskUid,
@@ -228,6 +229,14 @@ impl SqliteStorage {
                     .map_err(internal_err)?
             }
         }
+    }
+}
+
+// This store keeps no undo history, so nothing can be missing from one.
+fn written(seq: i64) -> Written {
+    Written {
+        seq,
+        unrecorded: false,
     }
 }
 
@@ -511,7 +520,7 @@ impl Storage for SqliteStorage {
         task: Task,
         expected: Option<Revision>,
         _intent: WriteIntent,
-    ) -> BoxFuture<'_, Result<(Revision, i64), StorageError>> {
+    ) -> BoxFuture<'_, Result<(Revision, Written), StorageError>> {
         let project_id = project_id.to_string();
         Box::pin(async move {
             self.with_writer(move |conn| {
@@ -651,7 +660,7 @@ impl Storage for SqliteStorage {
                 let stored_task = load_task_tx(&tx, &project_id, &task.uid, &cfg)?
                     .ok_or_else(|| StorageError::Internal("task missing after put".into()))?;
                 tx.commit().map_err(internal_err)?;
-                Ok((revision(&stored_task), new_seq))
+                Ok((revision(&stored_task), written(new_seq)))
             })
             .await
         })
@@ -663,7 +672,7 @@ impl Storage for SqliteStorage {
         uid: TaskUid,
         expected: Option<Revision>,
         _command: Option<TaskUid>,
-    ) -> BoxFuture<'_, Result<i64, StorageError>> {
+    ) -> BoxFuture<'_, Result<Written, StorageError>> {
         let project_id = project_id.to_string();
         let retention_secs = self.inner.tombstone_retention_secs;
         Box::pin(async move {
@@ -717,7 +726,7 @@ impl Storage for SqliteStorage {
                     prune_tombstones_tx(&tx, &project_id, now_secs, retention_secs)?;
                 }
                 tx.commit().map_err(internal_err)?;
-                Ok(new_seq)
+                Ok(written(new_seq))
             })
             .await
         })

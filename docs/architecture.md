@@ -138,12 +138,14 @@ otherwise stays a thin caller of `App`. The server applies client writes through
      edit and deletion check use a complete project snapshot before writing.
    - Writes go through `App` (`crates/app/src/write.rs`): validate in `core`, allocate keys
      via `Backend::allocate_key_number` when supported (else local `high_water`), then
-     `Backend::put` with the revision the task was read at, then refresh the display cache
-     (via incremental delta reconcile when a cursor exists, or `scan(None)` on Markdown), then
-     commit the written files to the git safety net. A failed cache refresh or commit becomes
+     `Backend::put` with the revision the task was read at, then commit the written files to the
+     git safety net, then refresh the display cache (via incremental delta reconcile when a
+     cursor exists, or `scan(None)` on Markdown). A failed cache refresh or commit becomes
      a warning, never an error, because the backend write has already landed and a retry would
-     duplicate it.
-   - `undo` resets the safety net and then reconciles with immediate deletion
+     duplicate it. `App::begin_write` and `App::begin_create` note each write before it starts, so
+     that `undo` can tell when one is missing from the history.
+   - `undo` plans first (`App::next_undo`), acts on the change with the expected id
+     (`App::undo_change`), and then reconciles with immediate deletion
      (`App::reconcile_after_undo`).
 
 For a Markdown project each command walks and probes every `.md` file under the project folder

@@ -2,6 +2,7 @@ mod cached;
 mod dependency;
 mod folder;
 pub mod git;
+mod pending;
 pub mod reconcile;
 pub mod serve;
 pub mod shorthand;

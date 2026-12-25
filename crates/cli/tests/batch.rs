@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+mod shared;
+
+use shared::last_change;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -57,6 +60,10 @@ impl Machine {
         String::from_utf8(out.stdout).unwrap()
     }
 
+    fn undo(&self) -> String {
+        self.ok(&["undo", "--op", &last_change(&self.run(&["undo"]))])
+    }
+
     fn files(&self) -> BTreeMap<PathBuf, String> {
         [self.path("tasks"), self.path("tasks/locked")]
             .iter()
@@ -101,7 +108,7 @@ fn undo_after_a_batch_that_stopped_halfway_reverts_what_it_did() {
         assert!(log.contains(&told), "{args:?}: {log}");
         assert_ne!(m.files(), before, "{args:?}");
 
-        assert_eq!(m.ok(&["undo"]), "reverted\n");
+        assert_eq!(m.undo(), "reverted\n");
         assert_eq!(m.files(), before, "{args:?}");
     }
 }
@@ -114,7 +121,7 @@ fn a_batch_that_fails_at_once_leaves_undo_where_it_was() {
     assert!(!out.status.success());
     assert_eq!(m.files(), before);
 
-    m.ok(&["undo"]);
+    m.undo();
     let last = std::fs::read_to_string(m.path("tasks/last.md")).unwrap();
     assert!(!last.contains("unrelated"), "{last}");
     assert!(m.path("tasks/first.md").exists());

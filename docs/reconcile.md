@@ -153,8 +153,8 @@ processes.
 
 - `cadet rm` deletes through the backend's write path and removes the task from the index at
   once. It never masquerades as inferred absence and never enters the deletion grace period.
-- `cadet undo` (Markdown projects only) restores the files the last recorded operation changed
-  ([storage.md](storage.md#git-safety-net)), then runs
+- `cadet undo` (Markdown projects only) shows the last recorded operation and, once confirmed,
+  restores the files it changed ([storage.md](storage.md#git-safety-net)). It then runs
   `App::reconcile_after_undo`: a uid seen absent for the first time is deleted immediately,
   while a uid already counting down keeps its own grace period.
 

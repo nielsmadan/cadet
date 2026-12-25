@@ -1,9 +1,10 @@
 use crate::folder::{Content, Folder, Found, Kind};
+use crate::pending::{Mark, Pending, PendingFile};
 use cadet_core::TaskUid;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +36,23 @@ pub enum GitError {
     #[error("undo cannot restore {path}: {reason} — nothing was changed")]
     Blocked { path: String, reason: String },
     #[error(
+        "the last change ({what}, {}) was not recorded, so it cannot be undone — nothing was changed",
+        shown_time(.at)
+    )]
+    Unrecorded { what: String, at: jiff::Timestamp },
+    #[error(
+        "{} changed, moved or removed since that change, so undoing it would lose the newer \
+         version — nothing was changed",
+        were(.0)
+    )]
+    ChangedSince(Vec<String>),
+    #[error("`{given}` is not the last change; that is {last} — nothing was changed")]
+    NotLast { given: String, last: String },
+    #[error("{0} is a link or inside a linked folder, which cadet's history cannot follow")]
+    Linked(String),
+    #[error("cannot find the file that was written: {0}")]
+    NoFile(String),
+    #[error(
         "the last command also created the first entry of this folder's history, so it cannot be \
          undone — nothing was changed"
     )]
@@ -50,6 +68,21 @@ pub enum GitError {
         commit: String,
         repo: PathBuf,
     },
+}
+
+fn were(paths: &[String]) -> String {
+    let was = if paths.len() == 1 { "was" } else { "were" };
+    format!("{} {was}", paths.join(", "))
+}
+
+pub(crate) fn shown_time(at: &jiff::Timestamp) -> String {
+    at.to_zoned(jiff::tz::TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+fn timestamp(seconds: i64) -> jiff::Timestamp {
+    jiff::Timestamp::from_second(seconds).unwrap_or_default()
 }
 
 /// Seeded into the repository's own `info/exclude` (never the vault) so
@@ -70,6 +103,7 @@ pub struct GitNet {
     work_tree: PathBuf,
     binding: Option<Binding>,
     unrelated_history: Option<PathBuf>,
+    pending: PendingFile,
 }
 
 // The project path as configured, and the folder it led to when the history was chosen.
@@ -82,20 +116,64 @@ const SOURCE_FILE: &str = "cadet-source";
 // Commit headers, which no task text can reach.
 const SNAPSHOT_HEADER: &str = "cadet-snapshot";
 const COMMAND_HEADER: &str = "cadet-command";
+const WRITE_HEADER: &str = "cadet-write";
+const PENDING_FILE: &str = "cadet-pending";
+// What `git rev-parse --local-env-vars` lists, and the pathspec switches: a Git hook that runs
+// cadet sets some of them for its own repository.
+const FOREIGN_VARIABLES: [&str; 21] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_GRAFT_FILE",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_NAMESPACE",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REFERENCE_BACKEND",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
 // Outranks a `.gitattributes` in the folder, so a recorded file keeps its exact bytes.
 const KEEP_BYTES: &str = "* -text -filter -ident -working-tree-encoding\n";
 
 enum Entry<'a> {
     Snapshot,
-    Operation(Option<&'a TaskUid>),
+    Operation {
+        command: Option<&'a TaskUid>,
+        write: Option<&'a str>,
+    },
 }
 
 struct Commit {
     parent: Option<String>,
     snapshot: bool,
     command: Option<String>,
+    write: Option<String>,
+    at: i64,
+    message: String,
 }
 
+impl Commit {
+    // For a mark whose place in the history is unknown.
+    fn is_newer_than(&self, mark: &Mark) -> bool {
+        match &self.write {
+            Some(write) => *write > mark.id,
+            None => self.at > mark.at,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
 struct Blob {
     mode: String,
     id: String,
@@ -105,9 +183,19 @@ struct Blob {
 type Files = BTreeMap<String, Option<Blob>>;
 
 struct Operation {
-    before: Option<String>,
+    id: String,
+    at: i64,
+    what: String,
+    parent: Option<String>,
     command: Option<String>,
-    files: Files,
+    before: Files,
+    after: Files,
+}
+
+// The first operation at or below some commit, and the unrecorded changes made after it.
+struct Latest {
+    operation: Option<Operation>,
+    unrecorded: Vec<Mark>,
 }
 
 // Staging here instead of in the repository's own index keeps a failed commit out of the next.
@@ -123,13 +211,46 @@ impl Drop for PrivateIndex {
 // Files read back in full, ready to be put in the project folder; `None` is a file to remove.
 type Contents = BTreeMap<String, Option<Content>>;
 
-// Everything an undo needs, read and checked before the first file changes.
-struct Undo {
+/// One recorded change, checked and ready to be undone.
+pub struct Undo {
+    pub id: String,
+    pub at: jiff::Timestamp,
+    /// What was recorded for each write of the change, newest first.
+    pub changes: Vec<String>,
     folder: Folder,
     restore: Contents,
-    recovery: Contents,
-    from: String,
+    current: Contents,
     to: String,
+    // What is left to remember once it is undone.
+    pending: Pending,
+}
+
+impl Undo {
+    pub fn is(&self, id: &str) -> bool {
+        id.len() >= SHORTEST_ID && self.id.starts_with(id)
+    }
+
+    /// Every file it restores or removes: its text after the undo and its text now.
+    pub(crate) fn files(&self) -> impl Iterator<Item = (Option<&[u8]>, Option<&[u8]>)> {
+        self.restore.iter().map(|(path, next)| {
+            let now = self.current.get(path);
+            (bytes_of(Some(next)), bytes_of(now))
+        })
+    }
+}
+
+fn bytes_of(content: Option<&Option<Content>>) -> Option<&[u8]> {
+    Some(content?.as_ref()?.bytes.as_slice())
+}
+
+const SHORTEST_ID: usize = 7;
+
+/// A change to task files between its first file and its commit.
+pub struct StartedWrite {
+    mark: Option<Mark>,
+    pending: Pending,
+    // Why the change cannot be recorded, known before it is made.
+    failed: Option<GitError>,
 }
 
 // A folder that takes over another's path is still a different folder.
@@ -165,8 +286,12 @@ fn has_history(repo_dir: &Path) -> bool {
 
 impl GitNet {
     pub fn new(repo_dir: PathBuf, work_tree: PathBuf) -> Self {
+        let repo_dir = absolute(repo_dir);
+        let mut elsewhere = repo_dir.clone().into_os_string();
+        elsewhere.push(".unrecorded");
         Self {
-            repo_dir: absolute(repo_dir),
+            pending: PendingFile::new(repo_dir.join(PENDING_FILE), elsewhere.into()),
+            repo_dir,
             work_tree: absolute(work_tree),
             binding: None,
             unrelated_history: None,
@@ -203,8 +328,17 @@ impl GitNet {
             let own = repos.join("by-source").join(format!("{name}.git"));
             (own, Some(primary))
         };
+        let repo_dir = absolute(repo_dir);
+        // A folder that cannot be told apart may still turn out to be the one with the history.
+        let marked = match (&source, &unrelated_history) {
+            (None, Some(primary)) => absolute(primary.clone()),
+            _ => repo_dir.clone(),
+        };
+        let elsewhere = absolute(repos.with_file_name("unrecorded"))
+            .join(marked.file_name().unwrap_or_default());
         Ok(Self {
-            repo_dir: absolute(repo_dir),
+            pending: PendingFile::new(marked.join(PENDING_FILE), elsewhere),
+            repo_dir,
             work_tree,
             binding: Some(Binding {
                 configured: configured.to_path_buf(),
@@ -248,14 +382,38 @@ impl GitNet {
         input: &str,
         args: &[&str],
     ) -> Result<Vec<u8>, GitError> {
+        let out = self.call(index, input, args)?;
+        if !out.status.success() {
+            return Err(failed_with(args, &out.stderr));
+        }
+        Ok(out.stdout)
+    }
+
+    // Every Git command starts here. The current directory may be gone, and it and the
+    // environment may belong to another repository.
+    fn command(&self, at: &Path) -> Command {
         let mut git = Command::new("git");
-        git.arg("-C")
-            .arg(&self.work_tree)
-            .arg("--git-dir")
+        for name in FOREIGN_VARIABLES {
+            git.env_remove(name);
+        }
+        git.arg("-C").arg(at);
+        git
+    }
+
+    fn call(
+        &self,
+        index: Option<&PrivateIndex>,
+        input: &str,
+        args: &[&str],
+    ) -> Result<Output, GitError> {
+        let mut git = self.command(&self.work_tree);
+        git.arg("--git-dir")
             .arg(&self.repo_dir)
             .arg("--work-tree")
             .arg(&self.work_tree)
             .arg("--literal-pathspecs")
+            // A file keeps the spelling it has on disk.
+            .args(["-c", "core.precomposeUnicode=false"])
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -263,10 +421,7 @@ impl GitNet {
         if let Some(index) = index {
             git.env("GIT_INDEX_FILE", &index.0);
         }
-        let failed = |stderr: String| GitError::Failed {
-            args: args.iter().map(|s| s.to_string()).collect(),
-            stderr,
-        };
+        let failed = |e: std::io::Error| failed_with(args, e.to_string().as_bytes());
         let mut child = git.spawn().map_err(|_| GitError::Unavailable)?;
         let stdin = child.stdin.take();
         // Git may answer before it has read everything, so writing and reading go side by side.
@@ -279,14 +434,11 @@ impl GitNet {
                 .unwrap_or_else(|_| Err(std::io::Error::other("could not write to git")));
             (sent, out)
         });
-        let out = out.map_err(|e| failed(e.to_string()))?;
-        if !out.status.success() {
-            return Err(failed(
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ));
+        let out = out.map_err(failed)?;
+        if out.status.success() {
+            sent.map_err(failed)?;
         }
-        sent.map_err(|e| failed(e.to_string()))?;
-        Ok(out.stdout)
+        Ok(out)
     }
 
     fn private_index(&self) -> PrivateIndex {
@@ -294,45 +446,23 @@ impl GitNet {
         PrivateIndex(self.repo_dir.join(name))
     }
 
+    // `None` is a history without commits. Git answers the same for one it cannot read, so that
+    // is told apart here.
     fn head(&self) -> Result<Option<String>, GitError> {
-        if !self.head_exists()? {
-            return Ok(None);
+        let args = ["rev-parse", "--verify", "-q", "HEAD"];
+        let out = self.call(None, "", &args)?;
+        if out.status.success() {
+            let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            return Ok(Some(id));
         }
-        Ok(Some(self.run(&["rev-parse", "HEAD"])?.trim().to_owned()))
-    }
-
-    /// True once HEAD resolves to a commit. False (not an error) on a repo
-    /// with zero commits, where HEAD is unborn.
-    ///
-    /// `git rev-parse --verify -q HEAD` exits non-zero with EMPTY stderr
-    /// both for a genuinely unborn HEAD and for a `refs/heads` directory
-    /// git can't read (verified empirically: `chmod 000` on `refs/heads`
-    /// produces byte-for-byte the same silent exit-1 as a fresh repo on
-    /// git 2.50.1 — git's files ref-backend appears to treat a failed
-    /// opendir the same as "no refs found" rather than erroring). So an
-    /// stderr-emptiness check cannot tell the two apart; check readability
-    /// of `refs/heads` ourselves first, before trusting git's silence.
-    fn head_exists(&self) -> Result<bool, GitError> {
-        match std::fs::read_dir(self.repo_dir.join("refs").join("heads")) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(GitError::Failed {
-                    args: vec!["refs/heads".into()],
-                    stderr: e.to_string(),
-                });
-            }
+        if out.status.code() != Some(1) {
+            return Err(failed_with(&args, &out.stderr));
         }
-
-        let out = Command::new("git")
-            .arg("--git-dir")
-            .arg(&self.repo_dir)
-            .arg("--work-tree")
-            .arg(&self.work_tree)
-            .args(["rev-parse", "--verify", "-q", "HEAD"])
-            .output()
-            .map_err(|_| GitError::Unavailable)?;
-        Ok(out.status.success())
+        if has_history(&self.repo_dir) {
+            let reason = format!("the history in {} is damaged", self.repo_dir.display());
+            return Err(failed_with(&args, reason.as_bytes()));
+        }
+        Ok(None)
     }
 
     // The project path must still lead to the work tree, and the work tree must still be the
@@ -380,16 +510,14 @@ impl GitNet {
         let just_created = !self.repo_dir.join("HEAD").exists();
         if just_created {
             std::fs::create_dir_all(&self.repo_dir).map_err(|_| GitError::Unavailable)?;
-            let out = Command::new("git")
+            let out = self
+                .command(&self.repo_dir)
                 .args(["init", "--bare", "--initial-branch=main"])
                 .arg(&self.repo_dir)
                 .output()
                 .map_err(|_| GitError::Unavailable)?;
             if !out.status.success() {
-                return Err(GitError::Failed {
-                    args: vec!["init".into()],
-                    stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-                });
+                return Err(failed_with(&["init"], &out.stderr));
             }
             // `git init --bare` seeds info/exclude with its own commented-out
             // sample. Replace it with cadet's own so a first commit never
@@ -418,67 +546,209 @@ impl GitNet {
         Ok(())
     }
 
-    /// Stages only `paths` — never `add --all`. The work tree is the user's
-    /// vault, which holds their own notes as well as cadet's task files; a
-    /// blanket add sweeps in whatever they edited between two cadet commands,
-    /// and `undo` then reverts their work along with cadet's. Cadet knows
-    /// exactly which file it wrote, so it says so.
-    pub fn commit(&self, message: &str, paths: &[String]) -> Result<(), GitError> {
-        self.record(Entry::Operation(None), message, paths)
+    /// Notes what is about to change before the first file does, and records the files as they
+    /// are. Without the second step a file cadet has never recorded would look newly created by
+    /// the write, and undoing the write would delete it.
+    pub fn begin(
+        &self,
+        what: &str,
+        paths: Result<Vec<String>, GitError>,
+        creates: bool,
+    ) -> StartedWrite {
+        let started = self.ensure_init().and_then(|()| self.head());
+        let (paths, no_paths) = match paths {
+            Ok(paths) => (paths, None),
+            Err(e) => (vec![], Some(e)),
+        };
+        // Without a history of this folder there is nothing an undo could wrongly take back.
+        let keeps_history = match &started {
+            Err(GitError::Unidentified(_) | GitError::FolderChanged(_)) => {
+                self.pending.has_repository()
+            }
+            _ => true,
+        };
+        if !keeps_history {
+            return StartedWrite {
+                mark: None,
+                pending: Pending::default(),
+                failed: started.err(),
+            };
+        }
+        let mut pending = self.left_behind();
+        let place = started
+            .as_ref()
+            .ok()
+            .map(|head| head.clone().unwrap_or_default());
+        if let Some(place) = &place {
+            pending.place(place);
+        }
+        let mark = Mark::new(what, place, &paths, creates || no_paths.is_some());
+        let marked = Pending {
+            writing: Some(mark.clone()),
+            ..pending.clone()
+        };
+        // If this fails, a change that is recorded needs no mark, and `finish` tries again for one
+        // that is not.
+        let _ = self.pending.save(&marked);
+        let recorded = started.and_then(|head| {
+            no_paths.map_or(Ok(()), Err)?;
+            self.record_on(head, Entry::Snapshot, "snapshot before write", &paths)
+        });
+        StartedWrite {
+            mark: Some(mark),
+            pending,
+            failed: recorded.err(),
+        }
     }
 
     // Commits in a row that name the same command are undone as one.
-    pub fn commit_for_command(
+    pub fn finish(
         &self,
+        mut write: StartedWrite,
         message: &str,
-        paths: &[String],
+        paths: Result<Vec<String>, GitError>,
         command: Option<&TaskUid>,
     ) -> Result<(), GitError> {
-        self.record(Entry::Operation(command), message, paths)
+        // A copy with the same uid can appear while a command runs and be written in place of the
+        // file whose earlier state was recorded.
+        let paths = paths.and_then(|paths| {
+            let mark = write.mark.as_ref();
+            match paths
+                .iter()
+                .find(|path| mark.is_some_and(|mark| !mark.covers(path)))
+            {
+                Some(path) => Err(GitError::NoFile(format!("{path} appeared meanwhile"))),
+                None => Ok(paths),
+            }
+        });
+        if let (Err(_), Some(mark)) = (&paths, &mut write.mark) {
+            mark.open_ended = true;
+        }
+        // Committing a write whose earlier state was not recorded would make undo delete the file.
+        let recorded = write.failed.map_or(Ok(()), Err).and_then(|()| {
+            let entry = Entry::Operation {
+                command,
+                write: write.mark.as_ref().map(|mark| mark.id.as_str()),
+            };
+            self.record(entry, message, &paths?)
+        });
+        match (recorded, write.mark) {
+            (Err(e), Some(mut mark)) if mark.may_have_happened() => {
+                mark.what = message.to_owned();
+                Err(match self.keep(write.pending, mark) {
+                    Ok(()) => e,
+                    Err(unmarked) => {
+                        failed_with(&["record"], format!("{e}; {unmarked}").as_bytes())
+                    }
+                })
+            }
+            (Err(e), None) => Err(e),
+            (_, Some(_)) => {
+                let _ = self.pending.save(&write.pending);
+                Ok(())
+            }
+            (Ok(()), None) => Ok(()),
+        }
     }
 
-    // Without this a file cadet has never recorded would look newly created by the write, and
-    // undoing the write would delete it.
-    pub fn record_before_write(&self, paths: &[String]) -> Result<(), GitError> {
-        self.record(Entry::Snapshot, "snapshot before write", paths)
+    // For a write that failed. True if it may have changed something all the same.
+    pub(crate) fn abandon(&self, write: StartedWrite, made_a_file: bool) -> Result<bool, GitError> {
+        match write.mark {
+            Some(mark) if made_a_file || mark.files_changed() => {
+                self.keep(write.pending, mark)?;
+                Ok(true)
+            }
+            Some(_) => {
+                let _ = self.pending.save(&write.pending);
+                Ok(false)
+            }
+            None => Ok(made_a_file),
+        }
+    }
+
+    fn keep(&self, mut pending: Pending, mark: Mark) -> Result<(), GitError> {
+        pending.add_unrecorded(mark);
+        self.pending.save(&pending).map_err(|e| {
+            let reason = format!(
+                "neither the change nor a note about it could be written: {e} — `undo` would take \
+                 back an older change"
+            );
+            failed_with(&["note"], reason.as_bytes())
+        })
+    }
+
+    // What earlier commands left, with a change that was cut off counted as unrecorded.
+    fn left_behind(&self) -> Pending {
+        let mut pending = self.pending.load();
+        if let Some(mark) = pending.writing.take()
+            && mark.may_have_happened()
+            && !self.is_recorded(&mark)
+        {
+            pending.add_unrecorded(mark);
+        }
+        pending
+    }
+
+    // A command can be killed after its commit and before it removes its mark.
+    fn is_recorded(&self, mark: &Mark) -> bool {
+        let mut next = self.head().ok().flatten();
+        while let Some(id) = next {
+            if mark.head.as_ref() == Some(&id) {
+                return false;
+            }
+            let Ok(commit) = self.read_commit(&id) else {
+                return false;
+            };
+            if commit.write.as_ref() == Some(&mark.id) {
+                return true;
+            }
+            if mark.head.is_none() && commit.at < mark.at {
+                return false;
+            }
+            next = commit.parent;
+        }
+        false
+    }
+
+    // Keeps files that something other than an operation rewrote, so that their text can be found
+    // in the history and stays out of the next operation.
+    pub(crate) fn record_rewritten(&self, names: &[String]) -> Result<(), GitError> {
+        let paths: Vec<String> = names
+            .iter()
+            .map(|name| self.work_tree.join(name).display().to_string())
+            .collect();
+        self.record(Entry::Snapshot, "snapshot after reconcile", &paths)
     }
 
     fn record(&self, entry: Entry, message: &str, paths: &[String]) -> Result<(), GitError> {
-        if paths.is_empty() {
+        self.ensure_init()?;
+        self.record_on(self.head()?, entry, message, paths)
+    }
+
+    /// Stages only `paths` — never the whole work tree, which is the user's vault and holds their
+    /// own notes as well as cadet's task files. `git add` is not used: it leaves out a file in a
+    /// nested repository without a word, and refuses one that is ignored.
+    fn record_on(
+        &self,
+        head: Option<String>,
+        entry: Entry,
+        message: &str,
+        paths: &[String],
+    ) -> Result<(), GitError> {
+        let operation = matches!(entry, Entry::Operation { .. });
+        if paths.is_empty() && operation {
+            return Err(GitError::NoFile("its path is unknown".into()));
+        }
+        let entries = self.index_entries(head.as_deref(), operation, paths)?;
+        if entries.is_empty() {
             return Ok(());
         }
-        self.ensure_init()?;
-        let head = self.head()?;
         let index = self.private_index();
         if let Some(head) = &head {
             self.run_with(Some(&index), "", &["read-tree", head])?;
         }
-        // `git add -- <path>` is a hard error when the pathspec matches
-        // nothing and git does not already track it, so a path that was never
-        // committed — because an earlier commit failed and was only warned
-        // about — would turn every later write into a warning too. Keep the
-        // paths git can actually act on: present on disk (an add or an edit),
-        // or absent but tracked (a deletion to stage).
-        let paths: Vec<String> = paths
-            .iter()
-            .map(|path| absolute(PathBuf::from(path)).display().to_string())
-            .filter(|path| {
-                Path::new(path).symlink_metadata().is_ok()
-                    || self
-                        .run_with(
-                            Some(&index),
-                            "",
-                            &["ls-files", "--error-unmatch", "--", path],
-                        )
-                        .is_ok()
-            })
-            .collect();
-        if paths.is_empty() {
-            return Ok(());
-        }
-        let mut add = vec!["add", "--"];
-        add.extend(paths.iter().map(String::as_str));
-        self.run_with(Some(&index), "", &add)?;
+        let update = ["update-index", "--add", "--replace", "-z", "--index-info"];
+        self.run_with(Some(&index), &entries, &update)?;
         let tree = self.run_with(Some(&index), "", &["write-tree"])?;
         if let Some(head) = &head
             && self.run(&["rev-parse", &format!("{head}^{{tree}}")])? == tree
@@ -493,8 +763,12 @@ impl GitNet {
         let parent = head.as_ref().map(|head| format!("parent {head}\n"));
         let header = match entry {
             Entry::Snapshot => format!("{SNAPSHOT_HEADER} 1\n"),
-            Entry::Operation(Some(id)) => format!("{COMMAND_HEADER} {}\n", id.as_str()),
-            Entry::Operation(None) => String::new(),
+            Entry::Operation { command, write } => {
+                let line = |header: &str, id: Option<&str>| {
+                    id.map(|id| format!("{header} {id}\n")).unwrap_or_default()
+                };
+                line(COMMAND_HEADER, command.map(TaskUid::as_str)) + &line(WRITE_HEADER, write)
+            }
         };
         let commit = format!(
             "tree {}\n{}author {who}\ncommitter {who}\n{header}\n{}\n",
@@ -511,6 +785,80 @@ impl GitNet {
         self.move_head(commit.trim(), head.as_deref().unwrap_or_default(), "commit")?;
         let _ = self.refresh_index(head.as_deref(), commit.trim());
         Ok(())
+    }
+
+    // One line for `git update-index --index-info` per file: how it is stored now.
+    fn index_entries(
+        &self,
+        head: Option<&str>,
+        operation: bool,
+        paths: &[String],
+    ) -> Result<String, GitError> {
+        let mut files = Vec::new();
+        let mut entries = String::new();
+        let mut absent = Files::new();
+        for path in paths {
+            let full = self.spelled_as_work_tree(absolute(PathBuf::from(path)));
+            let name = self.name_in_tree(&full)?;
+            match stored(&self.work_tree, &full, path)? {
+                Stored::Nothing => {
+                    absent.insert(name, None);
+                }
+                Stored::Link(_) if operation => return Err(GitError::Linked(path.clone())),
+                Stored::Link(target) => {
+                    let id = self.run_with(None, &target, &["hash-object", "-w", "--stdin"])?;
+                    entries += &format!("120000 {}\t{name}\0", id.trim());
+                }
+                Stored::File { executable } => files.push((full, name, executable)),
+            }
+        }
+        if !files.is_empty() {
+            let wanted: String = files.iter().map(|(full, ..)| quoted(full)).collect();
+            let hash = ["hash-object", "-w", "--no-filters", "--stdin-paths"];
+            let ids = self.run_with(None, &wanted, &hash)?;
+            let ids: Vec<&str> = ids.lines().collect();
+            if ids.len() != files.len() {
+                return Err(failed_with(&hash, b"not every file was read"));
+            }
+            for ((_, name, executable), id) in files.iter().zip(ids) {
+                let mode = if *executable { "100755" } else { "100644" };
+                entries += &format!("{mode} {id}\t{name}\0");
+            }
+        }
+        if !absent.is_empty() {
+            let recorded = head
+                .map(|head| self.files_at(head, &absent))
+                .transpose()?
+                .unwrap_or(absent);
+            for (name, blob) in recorded {
+                match blob {
+                    Some(blob) => entries += &format!("0 {}\t{name}\0", blob.id),
+                    None if operation => return Err(GitError::NoFile(name)),
+                    None => {}
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    // The project path may lead through a link that the work tree's own path has resolved.
+    fn spelled_as_work_tree(&self, path: PathBuf) -> PathBuf {
+        if path.starts_with(&self.work_tree) {
+            return path;
+        }
+        let resolved = path
+            .parent()
+            .and_then(|folder| folder.canonicalize().ok())
+            .zip(path.file_name())
+            .map(|(folder, name)| folder.join(name));
+        resolved.unwrap_or(path)
+    }
+
+    fn name_in_tree(&self, path: &Path) -> Result<String, GitError> {
+        let outside = || GitError::NoFile(format!("{} is outside the project", path.display()));
+        let name = path.strip_prefix(&self.work_tree).map_err(|_| outside())?;
+        let parts: Option<Vec<&str>> = name.iter().map(|part| part.to_str()).collect();
+        parts.map(|parts| parts.join("/")).ok_or_else(outside)
     }
 
     fn move_head(&self, to: &str, from: &str, why: &str) -> Result<(), GitError> {
@@ -558,42 +906,83 @@ impl GitNet {
 
     fn read_commit(&self, id: &str) -> Result<Commit, GitError> {
         let raw = self.run(&["cat-file", "commit", id])?;
+        let (headers, message) = raw.split_once("\n\n").unwrap_or((&raw, ""));
         let header = |name: &str| {
-            raw.lines()
-                .take_while(|line| !line.is_empty())
+            headers
+                .lines()
                 .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
                 .map(str::to_owned)
         };
+        let at = header("committer").and_then(|who| who.rsplit(' ').nth(1)?.parse().ok());
         Ok(Commit {
             parent: header("parent"),
             snapshot: header(SNAPSHOT_HEADER).is_some(),
             command: header(COMMAND_HEADER),
+            write: header(WRITE_HEADER),
+            at: at.unwrap_or_default(),
+            message: message.trim_end().to_owned(),
         })
     }
 
-    fn last_operation(&self, from: &str) -> Result<Option<Operation>, GitError> {
-        let mut id = from.to_owned();
-        loop {
+    fn latest(&self, from: &str, marks: &[Mark]) -> Result<Latest, GitError> {
+        let mut unrecorded: Vec<Mark> = Vec::new();
+        let mut next = Some(from.to_owned());
+        while let Some(id) = next {
             let commit = self.read_commit(&id)?;
-            if !commit.snapshot {
-                let files = match &commit.parent {
-                    Some(before) => self.files_before(before, &id)?,
-                    None => Files::new(),
-                };
-                return Ok(Some(Operation {
-                    before: commit.parent,
-                    command: commit.command,
-                    files,
-                }));
+            let made_here = marks.iter().filter(|mark| match &mark.head {
+                Some(head) => *head == id,
+                None => !commit.is_newer_than(mark),
+            });
+            for mark in made_here {
+                if !unrecorded.contains(mark) {
+                    unrecorded.push(mark.clone());
+                }
             }
-            let Some(before) = commit.parent else {
-                return Ok(None);
-            };
-            id = before;
+            if !commit.snapshot {
+                let (before, after) = match &commit.parent {
+                    Some(parent) => self.files_changed(parent, &id)?,
+                    None => Default::default(),
+                };
+                let operation = Operation {
+                    id,
+                    at: commit.at,
+                    what: commit.message,
+                    parent: commit.parent,
+                    command: commit.command,
+                    before,
+                    after,
+                };
+                return Ok(Latest {
+                    operation: Some(operation),
+                    unrecorded,
+                });
+            }
+            next = commit.parent;
         }
+        Ok(Latest {
+            operation: None,
+            unrecorded: marks.to_vec(),
+        })
     }
 
-    fn files_before(&self, before: &str, after: &str) -> Result<Files, GitError> {
+    // Leaves a mark without a place if its commit is no longer part of the history.
+    fn placed(&self, marks: &[Mark], head: &str) -> Result<Vec<Mark>, GitError> {
+        marks
+            .iter()
+            .map(|mark| {
+                let mut mark = mark.clone();
+                if let Some(place) = mark.head.take_if(|place| !place.is_empty()) {
+                    let args = ["merge-base", "--is-ancestor", &place, head];
+                    if self.call(None, "", &args)?.status.success() {
+                        mark.head = Some(place);
+                    }
+                }
+                Ok(mark)
+            })
+            .collect()
+    }
+
+    fn files_changed(&self, before: &str, after: &str) -> Result<(Files, Files), GitError> {
         let changes = self.run(&[
             "diff-tree",
             "-r",
@@ -605,18 +994,29 @@ impl GitNet {
             after,
         ])?;
         let changes: Vec<&str> = changes.split_terminator('\0').collect();
+        let blob = |mode: &str, id: &str| {
+            let exists = mode.bytes().any(|digit| digit != b'0');
+            exists.then(|| Blob {
+                mode: mode.to_owned(),
+                id: id.to_owned(),
+            })
+        };
         Ok(changes
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|[change, path]| {
-                let mut words = change.trim_start_matches(':').split(' ');
-                let mode = words.next().unwrap_or_default().to_owned();
-                let id = words.nth(1).unwrap_or_default().to_owned();
-                let existed = mode.bytes().any(|digit| digit != b'0');
-                (path.to_string(), existed.then_some(Blob { mode, id }))
+            .filter_map(|[change, path]| {
+                let words: Vec<&str> = change.trim_start_matches(':').split(' ').collect();
+                let [old_mode, new_mode, old, new, ..] = words[..] else {
+                    return None;
+                };
+                let path = path.to_string();
+                Some((
+                    (path.clone(), blob(old_mode, old)),
+                    (path, blob(new_mode, new)),
+                ))
             })
-            .collect())
+            .unzip())
     }
 
     fn files_at(&self, commit: &str, wanted: &Files) -> Result<Files, GitError> {
@@ -650,80 +1050,136 @@ impl GitNet {
         let Ok(Some(head)) = self.head() else {
             return false;
         };
-        matches!(
-            self.last_operation(&head),
-            Ok(Some(Operation {
-                before: Some(_),
-                ..
-            }))
-        )
+        self.latest(&head, &[])
+            .is_ok_and(|latest| latest.operation.is_some_and(|last| last.parent.is_some()))
     }
 
-    /// Reverts the files the last operation wrote, and no others. Snapshots
-    /// are not operations, so they are stepped over. Uncommitted edits to
-    /// those files are committed first and stay reachable in the reflog.
-    pub fn undo(&self) -> Result<(), GitError> {
-        self.apply(&self.plan_undo()?)
-    }
-
-    fn plan_undo(&self) -> Result<Undo, GitError> {
+    /// Finds the last operation and checks that undoing it would lose nothing, without changing
+    /// a task file. `force` accepts a change that was not recorded and files that were edited
+    /// since; those edits are committed first and stay reachable in the reflog.
+    pub fn plan_undo(&self, force: bool) -> Result<Undo, GitError> {
         self.ensure_init()?;
         let folder = self.open_folder()?;
-        let Some(head) = self.head()? else {
-            return Err(self.nothing_to_undo());
+        let mut pending = self.left_behind();
+        let head = self.head()?;
+        let marks = match &head {
+            Some(head) => self.placed(&pending.unrecorded, head)?,
+            None => pending.unrecorded.clone(),
         };
-        let Some(Operation {
-            before: Some(mut before),
-            command,
-            mut files,
-        }) = self.last_operation(&head)?
-        else {
-            return Err(self.nothing_to_undo());
+        let latest = match &head {
+            Some(head) => self.latest(head, &marks)?,
+            None => Latest {
+                operation: None,
+                unrecorded: marks.clone(),
+            },
         };
-        while command.is_some()
-            && let Some(older) = self.last_operation(&before)?
-            && older.command == command
+        if let Some(mark) = latest.unrecorded.iter().max_by_key(|mark| &mark.id)
+            && !force
         {
-            files.extend(older.files);
-            before = older.before.ok_or(GitError::StartsHistory)?;
+            return Err(GitError::Unrecorded {
+                what: mark.what.clone(),
+                at: timestamp(mark.at),
+            });
         }
-        check_undo(&folder, &files, &self.files_at(&head, &files)?)?;
+        let (Some(head), Some(last)) = (head, latest.operation) else {
+            return Err(self.nothing_to_undo());
+        };
+        let Some(mut to) = last.parent else {
+            return Err(self.nothing_to_undo());
+        };
+        let crossed = |mark: &Mark| latest.unrecorded.iter().any(|other| other.id == mark.id);
+        let below: Vec<Mark> = marks.into_iter().filter(|mark| !crossed(mark)).collect();
+        let (mut before, mut after) = (last.before, last.after);
+        let mut changes = vec![last.what];
+        while last.command.is_some()
+            && let older = self.latest(&to, &below)?
+            && older.unrecorded.is_empty()
+            && let Some(older) = older.operation
+            && older.command == last.command
+            // Otherwise something else changed a file between the two writes.
+            && older.after.iter().all(|(path, left)| before.get(path).is_none_or(|b| b == left))
+        {
+            before.extend(older.before);
+            for (path, blob) in older.after {
+                after.entry(path).or_insert(blob);
+            }
+            changes.push(older.what);
+            to = older.parent.ok_or(GitError::StartsHistory)?;
+        }
+        check_undo(&folder, &before, &self.files_at(&head, &before)?)?;
 
-        let paths: Vec<String> = files
+        let current = read_current(&folder, before.keys())?;
+        let changed: Vec<String> = self
+            .read_back(&after)?
+            .into_iter()
+            .filter(|(path, written)| current.get(path) != Some(written))
+            .map(|(path, _)| path)
+            .collect();
+        if !changed.is_empty() && !force {
+            return Err(GitError::ChangedSince(changed));
+        }
+        let restore = self.read_back(&before)?;
+        pending.unrecorded.retain(|mark| !crossed(mark));
+        Ok(Undo {
+            id: last.id,
+            at: timestamp(last.at),
+            changes,
+            folder,
+            restore,
+            current,
+            to,
+            pending,
+        })
+    }
+
+    pub fn carry_out(&self, undo: &Undo) -> Result<(), GitError> {
+        let paths: Vec<String> = undo
+            .current
             .keys()
             .map(|path| self.work_tree.join(path).display().to_string())
             .collect();
         self.record(Entry::Snapshot, "snapshot before undo", &paths)?;
-        let head = self.head()?.unwrap_or(head);
-        let recovery = self.read_back(&self.files_at(&head, &files)?)?;
-        let restore = self.read_back(&files)?;
+        let Some(head) = self.head()? else {
+            return Err(self.nothing_to_undo());
+        };
+        let wanted = undo.current.keys().map(|path| (path.clone(), None));
+        let recorded = self.read_back(&self.files_at(&head, &wanted.collect())?)?;
+        if recorded != undo.current {
+            let changed = recorded
+                .into_iter()
+                .filter(|(path, content)| undo.current.get(path) != Some(content));
+            return Err(GitError::ChangedSince(
+                changed.map(|(path, _)| path).collect(),
+            ));
+        }
         self.check_folder()?;
-        Ok(Undo {
-            folder,
-            restore,
-            recovery,
-            from: head,
-            to: before,
-        })
+        self.apply(undo, &head)
     }
 
     // Files change only through the open folder, never through its path, which may lead
     // elsewhere by now.
-    fn apply(&self, undo: &Undo) -> Result<(), GitError> {
-        let undone = put(&undo.folder, &undo.restore)
-            .and_then(|()| self.move_head(&undo.to, &undo.from, "undo"));
+    fn apply(&self, undo: &Undo, head: &str) -> Result<(), GitError> {
+        let mut done = Contents::new();
+        let undone = put(&undo.folder, &undo.restore, &undo.current, &mut done)
+            .and_then(|()| self.move_head(&undo.to, head, "undo"));
         if let Err(cause) = undone {
-            return Err(match put_all_possible(&undo.folder, &undo.recovery) {
+            let recovery = done
+                .keys()
+                .filter_map(|path| Some((path.clone(), undo.current.get(path)?.clone())))
+                .collect();
+            return Err(match put_all_possible(&undo.folder, &recovery, &done) {
                 Ok(()) => cause,
                 Err(recovery) => GitError::NotRecovered {
                     cause: Box::new(cause),
                     recovery: Box::new(recovery),
-                    commit: undo.from.clone(),
+                    commit: head.to_owned(),
                     repo: self.repo_dir.clone(),
                 },
             });
         }
-        let _ = self.refresh_index(Some(&undo.from), &undo.to);
+        // A mark left here only makes the next undo ask for `--force` once more.
+        let _ = self.pending.save(&undo.pending);
+        let _ = self.refresh_index(Some(head), &undo.to);
         Ok(())
     }
 
@@ -779,10 +1235,22 @@ fn put_one(folder: &Folder, path: &str, content: Option<&Content>) -> Result<(),
         Some(content) => ("restore", folder.write(Path::new(path), content)),
         None => ("remove", folder.remove(Path::new(path))),
     };
-    done.map_err(|e| GitError::Failed {
-        args: vec![what.into(), path.into()],
-        stderr: e.to_string(),
-    })
+    done.map_err(|e| failed_with(&[what, path], e.to_string().as_bytes()))
+}
+
+fn read_current<'a>(
+    folder: &Folder,
+    paths: impl Iterator<Item = &'a String>,
+) -> Result<Contents, GitError> {
+    paths
+        .map(|path| match folder.read(Path::new(path)) {
+            Ok(content) => Ok((path.clone(), content)),
+            Err(e) => Err(GitError::Blocked {
+                path: path.clone(),
+                reason: e.to_string(),
+            }),
+        })
+        .collect()
 }
 
 // Restores before it removes, so that a failure leaves too much instead of too little.
@@ -796,14 +1264,119 @@ fn ordered(contents: &Contents) -> impl Iterator<Item = (&str, Option<&Content>)
     of(true).chain(of(false))
 }
 
-fn put(folder: &Folder, contents: &Contents) -> Result<(), GitError> {
-    ordered(contents).try_for_each(|(path, content)| put_one(folder, path, content))
+// Looks at each file once more right before it changes it: another program may have saved it.
+fn put_if_unchanged(
+    folder: &Folder,
+    path: &str,
+    content: Option<&Content>,
+    expected: &Contents,
+) -> Result<(), GitError> {
+    let now = folder
+        .read(Path::new(path))
+        .map_err(|e| failed_with(&["read", path], e.to_string().as_bytes()))?;
+    if Some(&now) != expected.get(path) {
+        return Err(GitError::ChangedSince(vec![path.to_owned()]));
+    }
+    put_one(folder, path, content)
 }
 
-fn put_all_possible(folder: &Folder, contents: &Contents) -> Result<(), GitError> {
+// Putting a file back where nothing is any more loses nothing.
+fn put_back(
+    folder: &Folder,
+    path: &str,
+    content: Option<&Content>,
+    expected: &Contents,
+) -> Result<(), GitError> {
+    match folder.read(Path::new(path)) {
+        Ok(None) => put_one(folder, path, content),
+        _ => put_if_unchanged(folder, path, content, expected),
+    }
+}
+
+fn put(
+    folder: &Folder,
+    contents: &Contents,
+    expected: &Contents,
+    done: &mut Contents,
+) -> Result<(), GitError> {
+    ordered(contents).try_for_each(|(path, content)| {
+        put_if_unchanged(folder, path, content, expected)?;
+        done.insert(path.to_owned(), content.cloned());
+        Ok(())
+    })
+}
+
+fn put_all_possible(
+    folder: &Folder,
+    contents: &Contents,
+    expected: &Contents,
+) -> Result<(), GitError> {
     ordered(contents)
-        .map(|(path, content)| put_one(folder, path, content))
+        .map(|(path, content)| put_back(folder, path, content, expected))
         .fold(Ok(()), Result::and)
+}
+
+fn failed_with(args: &[&str], stderr: &[u8]) -> GitError {
+    GitError::Failed {
+        args: args.iter().map(|arg| arg.to_string()).collect(),
+        stderr: String::from_utf8_lossy(stderr).trim().to_string(),
+    }
+}
+
+enum Stored {
+    Nothing,
+    File { executable: bool },
+    Link(String),
+}
+
+fn stored(root: &Path, path: &Path, shown: &str) -> Result<Stored, GitError> {
+    let failed = |e: std::io::Error| failed_with(&["read", shown], e.to_string().as_bytes());
+    let about = |path: &Path| match path.symlink_metadata() {
+        Ok(about) => Ok(Some(about)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => Ok(None),
+        Err(e) => Err(failed(e)),
+    };
+    for folder in path
+        .ancestors()
+        .skip(1)
+        .take_while(|folder| *folder != root)
+    {
+        if about(folder)?.is_some_and(|about| about.is_symlink()) {
+            return Err(GitError::Linked(shown.to_owned()));
+        }
+    }
+    let Some(about) = about(path)? else {
+        return Ok(Stored::Nothing);
+    };
+    if about.is_symlink() {
+        let target = std::fs::read_link(path).map_err(failed)?;
+        let target = target
+            .to_str()
+            .ok_or_else(|| GitError::Linked(shown.to_owned()))?;
+        return Ok(Stored::Link(target.to_owned()));
+    }
+    if about.is_dir() {
+        return Err(GitError::NoFile(format!("{shown} is a folder")));
+    }
+    #[cfg(unix)]
+    let executable = std::os::unix::fs::MetadataExt::mode(&about) & 0o100 != 0;
+    #[cfg(not(unix))]
+    let executable = false;
+    Ok(Stored::File { executable })
+}
+
+// Git reads one path per line and unquotes one that starts with a quotation mark.
+fn quoted(path: &Path) -> String {
+    let mut line = String::from("\"");
+    for byte in path.as_os_str().as_encoded_bytes() {
+        match byte {
+            b'"' | b'\\' => line.extend(['\\', char::from(*byte)]),
+            b' '..=b'~' => line.push(char::from(*byte)),
+            _ => line += &format!("\\{byte:03o}"),
+        }
+    }
+    line + "\"\n"
 }
 
 // Everything that can be known to fail is found here, before the first file changes.
@@ -836,6 +1409,30 @@ fn check_undo(folder: &Folder, files: &Files, recorded: &Files) -> Result<(), Gi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl GitNet {
+        fn record_before_write(&self, paths: &[String]) -> Result<(), GitError> {
+            self.record(Entry::Snapshot, "snapshot before write", paths)
+        }
+
+        fn commit(&self, message: &str, paths: &[String]) -> Result<(), GitError> {
+            self.commit_for_command(message, paths, None)
+        }
+
+        fn commit_for_command(
+            &self,
+            message: &str,
+            paths: &[String],
+            command: Option<&TaskUid>,
+        ) -> Result<(), GitError> {
+            let write = None;
+            self.record(Entry::Operation { command, write }, message, paths)
+        }
+
+        fn undo(&self) -> Result<(), GitError> {
+            self.carry_out(&self.plan_undo(false)?)
+        }
+    }
 
     fn setup() -> (tempfile::TempDir, tempfile::TempDir, GitNet) {
         let repo = tempfile::tempdir().unwrap();
@@ -910,6 +1507,64 @@ mod tests {
             .unwrap();
     }
 
+    // Versions from before the marks commit without one and never look at the file.
+    #[test]
+    fn a_mark_holds_its_place_while_an_older_version_records_and_undoes() {
+        for undone in [0, 2] {
+            let (_repo, tree, g) = setup();
+            let [ours, theirs] = ["ours.md", "theirs.md"].map(|name| tree.path().join(name));
+            let named = |path: &Path| vec![path.display().to_string()];
+            for text in ["one\n", "two\n", "three\n"] {
+                std::fs::write(&theirs, text).unwrap();
+                g.commit(text, &named(&theirs)).unwrap();
+            }
+            std::fs::write(&ours, "before\n").unwrap();
+            drop(g.begin("cut off", Ok(named(&ours)), false));
+            std::fs::write(&ours, "after\n").unwrap();
+
+            let head = g.head().unwrap().unwrap();
+            for _ in 0..undone {
+                let to = g.run(&["rev-parse", "HEAD~1"]).unwrap();
+                let from = g.head().unwrap().unwrap();
+                g.move_head(to.trim(), &from, "undo").unwrap();
+            }
+            assert_eq!(g.head().unwrap().unwrap() == head, undone == 0);
+            if undone > 0 {
+                // Only the time in whole seconds still tells where the mark belongs.
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+            }
+            let before = std::fs::read_to_string(&theirs).unwrap();
+            g.record_before_write(&named(&theirs)).unwrap();
+            std::fs::write(&theirs, "by the older version\n").unwrap();
+            g.commit("older version", &named(&theirs)).unwrap();
+
+            g.undo().unwrap();
+            assert_eq!(std::fs::read_to_string(&theirs).unwrap(), before);
+            let refused = g.undo();
+            assert!(
+                matches!(&refused, Err(GitError::Unrecorded { what, .. }) if what == "cut off"),
+                "{refused:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&ours).unwrap(), "after\n");
+        }
+    }
+
+    #[test]
+    fn a_write_whose_file_cannot_be_named_counts_as_unrecorded() {
+        let (_repo, tree, g) = setup();
+        let f = tree.path().join("a.md");
+        let named = vec![f.display().to_string()];
+        for text in ["one\n", "two\n"] {
+            std::fs::write(&f, text).unwrap();
+            g.commit(text, &named).unwrap();
+        }
+        let unknown = || Err(GitError::NoFile("the folder cannot be read".into()));
+        let write = g.begin("lost", unknown(), false);
+        assert!(g.finish(write, "lost", unknown(), None).is_err());
+        assert!(matches!(g.undo(), Err(GitError::Unrecorded { .. })));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "two\n");
+    }
+
     #[test]
     fn init_puts_no_git_directory_in_the_work_tree() {
         let (_repo, tree, _g) = setup();
@@ -960,13 +1615,14 @@ mod tests {
             std::fs::remove_file(tree.join("sub/removed.md")).unwrap();
             g.commit("change", &paths).unwrap();
 
-            let undo = g.plan_undo().unwrap();
+            let undo = g.plan_undo(false).unwrap();
             std::fs::rename(&tree, &aside).unwrap();
             std::fs::rename(&other, &tree).unwrap();
             if fails {
                 std::fs::write(dir.path().join("repo/refs/heads/main.lock"), "").unwrap();
             }
-            assert_eq!(g.apply(&undo).is_err(), fails);
+            let head = g.head().unwrap().unwrap();
+            assert_eq!(g.apply(&undo, &head).is_err(), fails);
 
             let read = |folder: &Path| {
                 names.map(|name| std::fs::read_to_string(folder.join(name)).unwrap_or_default())
@@ -1035,6 +1691,40 @@ mod tests {
         assert_eq!(read(), is(["first\n", "before\n", "before\n"]));
         g.undo().unwrap();
         assert_eq!(read(), is(["before\n", "before\n", "before\n"]));
+    }
+
+    #[test]
+    fn a_hand_edit_between_two_writes_of_one_command_is_kept() {
+        let (_repo, tree, g) = setup();
+        let path = tree.path().join("a.md");
+        let command = TaskUid::generate();
+        std::fs::write(&path, "before\n").unwrap();
+        write_for(&g, "one", &path, "first\n", Some(&command));
+        std::fs::write(&path, "first\nby hand\n").unwrap();
+        write_for(&g, "two", &path, "second\nby hand\n", Some(&command));
+
+        g.undo().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nby hand\n");
+        assert!(matches!(g.undo(), Err(GitError::ChangedSince(_))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nby hand\n");
+    }
+
+    #[test]
+    fn a_write_to_another_file_than_the_noted_one_counts_as_unrecorded() {
+        let (_repo, tree, g) = setup();
+        let [noted, copy] = ["b.md", "a.md"].map(|name| tree.path().join(name));
+        let named = |path: &Path| Ok(vec![path.display().to_string()]);
+        for path in [&noted, &copy] {
+            std::fs::write(path, "before\n").unwrap();
+        }
+        write(&g, "older", &noted, "older\n");
+
+        let started = g.begin("set", named(&noted), false);
+        std::fs::write(&copy, "changed\n").unwrap();
+        assert!(g.finish(started, "set", named(&copy), None).is_err());
+        assert!(matches!(g.undo(), Err(GitError::Unrecorded { .. })));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "changed\n");
+        assert_eq!(std::fs::read_to_string(&noted).unwrap(), "older\n");
     }
 
     #[test]
@@ -1134,7 +1824,7 @@ mod tests {
     }
 
     #[test]
-    fn undo_preserves_an_uncommitted_edit() {
+    fn a_forced_undo_keeps_a_newer_edit_in_the_history() {
         let (repo, tree, g) = setup();
         let f = tree.path().join("a.md");
 
@@ -1150,7 +1840,9 @@ mod tests {
         // explicitly committed.
         std::fs::write(&f, "uncommitted\n").unwrap();
 
-        g.undo().unwrap();
+        assert!(matches!(g.undo(), Err(GitError::ChangedSince(files)) if files == ["a.md"]));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "uncommitted\n");
+        g.carry_out(&g.plan_undo(true).unwrap()).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(&f).unwrap(),

@@ -24,12 +24,17 @@ These items are current limitations, not implemented behavior.
 - Cloud-placeholder detection is macOS-only (`is_placeholder` in `crates/backend-markdown/src/probe.rs`). Elsewhere a placeholder is probed and read like any other file and never marks the snapshot incomplete.
 - A task file whose `uid` stops parsing is an adoption candidate in a complete snapshot, so after the grace period its old uid is deleted from the index and adoption stamps a new uid and key with no `renumbered_from` pointing back.
 - `cadet undo` starts afresh after an upgrade from a version that did not record a repository's folder, and after a project folder is renamed, replaced or restored from a backup. The earlier history stays under `<cadet home>/repos/`, but only `git` can read it back.
-- Adopting a note and renumbering a key are not recorded as operations, so `cadet undo` straight after one reverts the command before it. The rewritten file is recorded the next time a command changes it.
+- Adopting a note and renumbering a key cannot be undone: `cadet undo` steps over them and shows the change before them. The text from before the rewrite is not kept; the rewritten file is recorded as a snapshot.
 - `Cmd+Z` in `cadet-desktop` reverts the last operation that Cadet recorded in the project without asking, also when the CLI or another program made it.
 - The Git safety repository does not yet perform the planned 90-day history squash.
 - Opening a task in an external editor from `cadet-desktop` opens the task's own file, so an editor that saves over a change made meanwhile loses that change. `cadet edit` merges the two.
 - `cadet undo` after `cadet edit` restores the file as it was just before the save, and the text of an edit that was refused stays in `<cadet home>/edits/` until someone deletes it.
-- A task file that is a symbolic link is only partly supported: `cadet edit` writes to the file it leads to, but the safety net records the link alone, so `cadet undo` does not revert that edit and reverts the command before it. Every other write replaces the link with a regular file.
+- A task file that is a symbolic link is only partly supported: `cadet edit` writes to the file it leads to, which the safety net cannot record. The command warns, and `cadet undo` refuses at that point unless given `--force`. Every other write replaces the link with a regular file.
+- `cadet undo` does not restore `project.toml`. After `cadet project state rename` or `rm` it refuses to put tasks back into a state that is gone, unless given `--force`. Declare the state again first to undo the move.
+- A `cadet add` that was killed counts as not recorded even if it created no file, so `cadet undo` refuses at that point unless given `--force`.
+- After going back to the previous build, `cadet undo` refuses a change to a file whose name is spelled in decomposed Unicode (NFD). The current build undoes it.
+- With `core.autocrlf=true` in the Git configuration, `cadet undo` refuses a change that an older build recorded in a history without `info/attributes`, because the recorded line endings differ from the file.
+- If the project folder is replaced by another one while a command writes, the change is noted for the folder the command started with, not for the new one.
 - Quarantine and `doctor` cover only part of the planned malformed/conflict states.
 
 ## Configuration and commands

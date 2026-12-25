@@ -36,6 +36,7 @@ command-line tools such as `git` and `gh` keep files a user edits by hand.
 | `credentials.toml` | Remote bearer tokens (Unix mode `0600`) | No, if you store remote tokens here instead of env vars |
 | `server.toml` | Which projects `cadet-server` serves ([server.md](server.md#serving-configured-projects)) | No, if you use it |
 | `index.db` | The index and offline read cache for all projects ([storage.md](storage.md#index)) | Yes, but the key high-water mark goes with it for local backends ([reconcile.md](reconcile.md#gotchas)) |
+| `unrecorded/` | Notes about changes the git safety net could not record, while its repository cannot be written to ([storage.md](storage.md#changes-that-were-not-recorded)) | Yes, but `undo` may then take back an older change |
 | `repos/<id>.git`, `repos/by-source/` | Git safety net per Markdown project folder ([storage.md](storage.md#git-safety-net)) | Yes, but `undo` history goes with it |
 | `projects/<id>.db`, `projects/<id>.toml` | Default location of a local-db project | No: this is the project's data |
 | `desktop.toml` | Desktop UI preferences (optional) | No, if you want to keep UI settings |

@@ -5,15 +5,15 @@ use cadet_core::{
 use cadet_remote_protocol::{
     COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
     NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest,
-    PutTaskResponse, ScanResponse, TaskDto, UnownedResponse, UpdateProjectConfigRequest,
-    WriteOperationDto, validate_project_id,
+    PutTaskResponse, ScanResponse, TaskDto, UNRECORDED_HEADER, UnownedResponse,
+    UpdateProjectConfigRequest, WriteOperationDto, validate_project_id,
 };
 pub use cadet_remote_protocol::{is_non_loopback_http, normalize_base_url};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use ureq::Agent;
 use ureq::Body;
@@ -48,6 +48,7 @@ pub struct RemoteBackend {
     config_cache: Arc<RwLock<Option<CachedConfig>>>,
     checks_operations: Arc<AtomicBool>,
     command: Option<TaskUid>,
+    warnings: Arc<Mutex<Vec<String>>>,
 }
 
 impl fmt::Debug for RemoteServer {
@@ -110,6 +111,7 @@ impl RemoteServer {
             config_cache: Arc::new(RwLock::new(None)),
             checks_operations: Arc::new(AtomicBool::new(false)),
             command: None,
+            warnings: Arc::default(),
         })
     }
 
@@ -235,6 +237,18 @@ impl RemoteServer {
 }
 
 impl RemoteBackend {
+    fn note_unrecorded(&self, answer: &Response<Body>) {
+        if !answer.headers().contains_key(UNRECORDED_HEADER) {
+            return;
+        }
+        let warning = "change saved, but the server could not record it in its safety net — \
+                       `undo` there cannot take this change back";
+        let mut warnings = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
+        if !warnings.iter().any(|earlier| earlier == warning) {
+            warnings.push(warning.into());
+        }
+    }
+
     pub fn new(
         base_url: impl AsRef<str>,
         project_id: impl Into<String>,
@@ -582,6 +596,7 @@ impl Backend for RemoteBackend {
             return Err(self.classify_error_status(status, &bytes, false));
         }
 
+        self.note_unrecorded(&resp);
         let payload: PutTaskResponse = self.server.read_json(resp)?;
         Ok(Revision::from_raw(payload.revision))
     }
@@ -608,7 +623,13 @@ impl Backend for RemoteBackend {
             let bytes = read_error_body(&mut resp);
             return Err(self.classify_error_status(status, &bytes, false));
         }
+        self.note_unrecorded(&resp);
         Ok(())
+    }
+
+    fn drain_warnings(&self) -> Vec<String> {
+        let mut warnings = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *warnings)
     }
 
     fn adopt(

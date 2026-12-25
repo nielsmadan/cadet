@@ -293,6 +293,11 @@ server's machine reverts neighbouring writes with the same value together; anoth
 splits them. Without the header, or with any other value, each request is its own undo step. The
 CLI sends a new value for each command. Library users opt in with `RemoteBackend::for_command`.
 
+`X-Cadet-Unrecorded: 1` on the answer to a `PUT` or `DELETE` says that the change is saved but could
+not be recorded, so `cadet undo` on the server's machine cannot take it back
+([storage.md](storage.md#changes-that-were-not-recorded)). The server logs the reason. The CLI prints a
+warning; clients from before this header ignore it.
+
 Error responses use JSON `{"code": "<snake_case>", "message": "..."}` (`ErrorResponse` in
 `crates/remote-protocol/src/lib.rs`).
 

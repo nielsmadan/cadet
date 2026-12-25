@@ -1,4 +1,4 @@
-use cadet_app::GitNet;
+use cadet_app::{GitError, GitNet};
 use cadet_core::TaskUid;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,9 +33,13 @@ impl Net {
     fn change(&self, names: &[&str], change: impl Fn(&Path)) {
         let paths: Vec<PathBuf> = names.iter().map(|name| self.tree.join(name)).collect();
         let named: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-        self.git.record_before_write(&named).unwrap();
+        let write = self.git.begin("change", Ok(named.clone()), false);
         paths.iter().for_each(|path| change(path));
-        self.git.commit("change", &named).unwrap();
+        self.git.finish(write, "change", Ok(named), None).unwrap();
+    }
+
+    fn undo(&self) -> Result<(), GitError> {
+        self.git.carry_out(&self.git.plan_undo(false)?)
     }
 
     fn raw(&self, args: &[&str]) -> String {
@@ -69,7 +73,7 @@ impl Net {
 
     fn refuses_and_changes_nothing(&self) {
         let (before, head) = (self.everything(), self.raw(&["rev-parse", "HEAD"]));
-        let error = self.git.undo().unwrap_err();
+        let error = self.undo().unwrap_err();
         assert_eq!(self.everything(), before, "{error}");
         assert_eq!(self.raw(&["rev-parse", "HEAD"]), head, "{error}");
     }
@@ -94,7 +98,7 @@ fn undo_refuses_when_a_file_stands_where_a_folder_was() {
     n.refuses_and_changes_nothing();
 
     remove(&n.tree.join("sub"));
-    n.git.undo().unwrap();
+    n.undo().unwrap();
     let read = |name: &str| std::fs::read_to_string(n.tree.join(name)).unwrap();
     assert_eq!([read("a.md"), read("sub/deep/b.md")], ["a\n", "b\n"]);
 }
@@ -167,7 +171,7 @@ fn an_undo_that_fails_halfway_puts_every_file_back() {
     flag("uchg");
     n.refuses_and_changes_nothing();
     flag("nouchg");
-    n.git.undo().unwrap();
+    n.undo().unwrap();
     let left = n.everything().into_iter().map(|(_, text)| text.unwrap());
     assert_eq!(left.collect::<Vec<_>>(), ["a\n", "b\n"]);
 }
@@ -181,12 +185,13 @@ fn a_failed_snapshot_is_not_swept_into_the_next_commit() {
     let lock = n.repo.join("refs/heads/main.lock");
     std::fs::write(&lock, "").unwrap();
     let b = [n.tree.join("b.md").display().to_string()];
-    assert!(n.git.record_before_write(&b).is_err());
+    let write = n.git.begin("change", Ok(b.to_vec()), false);
+    assert!(n.git.finish(write, "change", Ok(b.to_vec()), None).is_ok());
     remove(&lock);
 
     n.change(&["a.md"], |path| std::fs::write(path, "again\n").unwrap());
     assert_eq!(n.raw(&["ls-tree", "-r", "--name-only", "HEAD"]), "a.md\n");
-    n.git.undo().unwrap();
+    n.undo().unwrap();
     let texts = n.everything().into_iter().map(|(_, text)| text.unwrap());
     assert_eq!(texts.collect::<Vec<_>>(), ["changed\n", "b\n"]);
 }
@@ -203,7 +208,7 @@ fn work_staged_by_hand_stays_staged_and_out_of_cadets_commits() {
 
     n.change(&["a.md"], |path| std::fs::write(path, "again\n").unwrap());
     assert_eq!(staged(), "A\tmine.md\n");
-    n.git.undo().unwrap();
+    n.undo().unwrap();
     assert_eq!(staged(), "A\tmine.md\n");
     assert_eq!(
         std::fs::read_to_string(n.tree.join("mine.md")).unwrap(),
@@ -217,10 +222,10 @@ fn the_history_passes_gits_own_checks() {
     n.write("a.md", "a\n");
     n.change(&["a.md"], rewrite);
     n.change(&["a.md"], remove);
-    n.git.undo().unwrap();
+    n.undo().unwrap();
     n.raw(&["fsck", "--strict", "--no-dangling"]);
     n.raw(&["gc", "--quiet"]);
-    n.git.undo().unwrap();
+    n.undo().unwrap();
     assert_eq!(std::fs::read_to_string(n.tree.join("a.md")).unwrap(), "a\n");
 }
 
@@ -241,7 +246,7 @@ fn undo_restores_links_and_executable_files_as_they_were() {
     });
     assert!(!executable());
 
-    n.git.undo().unwrap();
+    n.undo().unwrap();
     assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("target.md"));
     assert_eq!(std::fs::read_to_string(&script).unwrap(), "run\n");
     assert!(executable());
@@ -257,7 +262,7 @@ fn undo_restores_more_files_than_fit_in_one_pipe() {
     }
     let before = n.everything();
     n.change(&names, rewrite);
-    n.git.undo().unwrap();
+    n.undo().unwrap();
     assert_eq!(n.everything(), before);
 }
 
@@ -274,7 +279,7 @@ fn undo_deletes_nothing_when_the_earlier_text_cannot_be_read_back() {
     n.refuses_and_changes_nothing();
 
     std::fs::rename(&kept, &object).unwrap();
-    n.git.undo().unwrap();
+    n.undo().unwrap();
     let texts = n.everything().into_iter().map(|(_, text)| text.unwrap());
     assert_eq!(texts.collect::<Vec<_>>(), ["a\n"]);
 }
@@ -297,9 +302,9 @@ fn content_staged_by_hand_survives_cadets_changes_to_the_same_file() {
     assert_eq!(staged(), by_hand);
     n.change(&["a.md", "b.md", "new.md"], remove);
     assert_eq!(staged(), by_hand);
-    n.git.undo().unwrap();
+    n.undo().unwrap();
     assert_eq!(staged(), by_hand);
-    n.git.undo().unwrap();
+    n.undo().unwrap();
     assert_eq!(staged(), by_hand);
     let texts = n.everything().into_iter().map(|(_, text)| text.unwrap());
     assert_eq!(texts.collect::<Vec<_>>(), ["in the folder\n"; 3]);
@@ -312,7 +317,7 @@ fn cadets_own_changes_leave_nothing_staged() {
     n.change(&["a.md"], rewrite);
     n.change(&["b.md"], rewrite);
     n.change(&["a.md"], remove);
-    n.git.undo().unwrap();
+    n.undo().unwrap();
     assert_eq!(n.raw(&["status", "--porcelain"]), "");
 }
 
@@ -323,16 +328,16 @@ fn a_batch_that_started_the_history_is_undone_whole_or_not_at_all() {
     let command = TaskUid::generate();
     let create = |name: &str| {
         let paths = [n.tree.join(name).display().to_string()];
-        n.git.record_before_write(&paths).unwrap();
+        let write = n.git.begin("add", Ok(paths.to_vec()), true);
         n.write(name, "created\n");
         n.git
-            .commit_for_command("add", &paths, Some(&command))
+            .finish(write, "add", Ok(paths.to_vec()), Some(&command))
             .unwrap();
     };
     create("one.md");
     create("two.md");
     n.refuses_and_changes_nothing();
     n.change(&["mine.md"], rewrite);
-    n.git.undo().unwrap();
+    n.undo().unwrap();
     n.refuses_and_changes_nothing();
 }
