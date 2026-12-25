@@ -9,6 +9,12 @@ const SCHEMA_VERSION: u8 = 1;
 pub struct ListOutput {
     schema_version: u8,
     tasks: Vec<TaskSummaryOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cached: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    as_of: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 impl ListOutput {
@@ -16,7 +22,17 @@ impl ListOutput {
         Self {
             schema_version: SCHEMA_VERSION,
             tasks,
+            cached: None,
+            as_of: None,
+            warnings: Vec::new(),
         }
+    }
+
+    pub fn with_meta(mut self, cached: bool, as_of: Option<String>, warnings: Vec<String>) -> Self {
+        self.cached = cached.then_some(true);
+        self.as_of = if cached { as_of } else { None };
+        self.warnings = warnings;
+        self
     }
 }
 
@@ -24,6 +40,12 @@ impl ListOutput {
 pub struct ShowOutput {
     schema_version: u8,
     task: TaskOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cached: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    as_of: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 impl ShowOutput {
@@ -31,7 +53,17 @@ impl ShowOutput {
         Self {
             schema_version: SCHEMA_VERSION,
             task,
+            cached: None,
+            as_of: None,
+            warnings: Vec::new(),
         }
+    }
+
+    pub fn with_meta(mut self, cached: bool, as_of: Option<String>, warnings: Vec<String>) -> Self {
+        self.cached = cached.then_some(true);
+        self.as_of = if cached { as_of } else { None };
+        self.warnings = warnings;
+        self
     }
 }
 
@@ -210,4 +242,51 @@ fn fields(values: &BTreeMap<String, FieldValue>) -> BTreeMap<String, JsonFieldVa
             (name.clone(), value)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_list_output_omits_optional_metadata_fields() {
+        let json = serde_json::to_string(&ListOutput::new(Vec::new())).unwrap();
+        assert_eq!(json, r#"{"schema_version":1,"tasks":[]}"#);
+    }
+
+    #[test]
+    fn cached_list_output_includes_cached_and_as_of_when_present() {
+        let json = serde_json::to_string(&ListOutput::new(Vec::new()).with_meta(
+            true,
+            Some("2026-12-25T06:52:00Z".into()),
+            Vec::new(),
+        ))
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"schema_version":1,"tasks":[],"cached":true,"as_of":"2026-12-25T06:52:00Z"}"#
+        );
+
+        let without_as_of =
+            serde_json::to_string(&ListOutput::new(Vec::new()).with_meta(true, None, Vec::new()))
+                .unwrap();
+        assert_eq!(
+            without_as_of,
+            r#"{"schema_version":1,"tasks":[],"cached":true}"#
+        );
+    }
+
+    #[test]
+    fn partial_list_output_includes_warnings_without_cached() {
+        let json = serde_json::to_string(&ListOutput::new(Vec::new()).with_meta(
+            false,
+            Some("2026-12-25T06:52:00Z".into()),
+            vec!["scan incomplete: could not read bad.md".into()],
+        ))
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"schema_version":1,"tasks":[],"warnings":["scan incomplete: could not read bad.md"]}"#
+        );
+    }
 }

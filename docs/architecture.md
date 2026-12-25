@@ -135,11 +135,18 @@ otherwise stays a thin caller of `App`. The server applies client writes through
    included, so any command can adopt notes, renumber keys or confirm deletions.
 7. The command runs:
    - `ls` reads the index's display cache. `show` and `edit` read the task from the backend.
-     For remote projects, when the server is unreachable (`BackendError::Unavailable`), `ls`
-     (including `--state`, `--field`, `--all-projects`, `--json`) and `show` (including
-     numeric/prefix lookup, body, fields, dependencies, `--json`) warn on stderr and serve
-     from `index.db`; writes, `--unowned`, and `--eligible` fail fast, and auth/config/TLS
-     errors never fall back to cache.
+     For remote projects:
+     - **When the cache is served:** `ls` (including `--state`, `--field`, `--all-projects`,
+       `--json`) and `show` (including numeric/prefix lookup, body, fields, dependencies,
+       `--json`) serve `index.db` without holding the project lock (`open_cached` inside a
+       single SQLite read transaction) when the server is unreachable (`BackendError::Unavailable`),
+       when a cached read times out after 15 s, or when the local project lock is busy for more
+       than 2 s while a cache exists.
+     - **What it says:** text and JSON exit 0; stderr warns with the reason and the cache age when
+       known; JSON adds `cached: true`, `as_of` (RFC 3339, omitted if unknown), and `warnings`
+       for incomplete scans or partial `--all-projects` lists (omitted when fresh and complete).
+     - **What never uses it:** writes, `--unowned`, and `--eligible` fail fast, and
+       auth/config/TLS errors never fall back to cache.
      Prerequisite display and eligibility use a fresh project snapshot when needed (reusing
      the reconciled `index.db` full-task cache on authoritative cursor backends). Cadet
      computes direct waits and invalid graph paths from UID edges and configured terminal

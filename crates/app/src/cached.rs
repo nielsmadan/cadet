@@ -78,6 +78,13 @@ impl App {
         Self::new(Box::new(OnlyCached), index, None, project)
     }
 
+    pub fn read_together<T, E>(&self, read: impl FnOnce() -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<cadet_store_sqlite::IndexError>,
+    {
+        self.index.read_together(read)
+    }
+
     pub fn cached_list(&self) -> Result<CachedList, AppError> {
         self.index.read_together(|| {
             let config = self.load_cached_project()?;

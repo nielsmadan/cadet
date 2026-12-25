@@ -49,6 +49,7 @@ pub struct RemoteBackend {
     checks_operations: Arc<AtomicBool>,
     command: Option<TaskUid>,
     warnings: Arc<Mutex<Vec<String>>>,
+    read_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for RemoteServer {
@@ -133,6 +134,7 @@ impl RemoteServer {
             checks_operations: Arc::new(AtomicBool::new(false)),
             command: None,
             warnings: Arc::default(),
+            read_timeout: None,
         })
     }
 
@@ -300,6 +302,11 @@ impl RemoteBackend {
         }
     }
 
+    pub fn with_cached_read_timeout(mut self) -> Self {
+        self.read_timeout = Some(LISTING_TIMEOUT);
+        self
+    }
+
     pub fn project_exists(&self) -> Result<bool, BackendError> {
         let url = self.config_endpoint();
         let mut resp = self
@@ -400,6 +407,17 @@ impl RemoteBackend {
         Ok(payload.version)
     }
 
+    fn send_read(
+        &self,
+        req: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+    ) -> Result<Response<Body>, BackendError> {
+        match self.read_timeout {
+            Some(limit) => req.config().timeout_global(Some(limit)).build().call(),
+            None => req.call(),
+        }
+        .map_err(|err| self.server.map_transport_error(err))
+    }
+
     fn fetch_project_config(&self) -> Result<(String, i64, ProjectConfig), BackendError> {
         let cached_version = self
             .config_cache
@@ -424,10 +442,7 @@ impl RemoteBackend {
         if let Some(version) = if_none_match_version {
             req = req.header("If-None-Match", format!("\"{version}\""));
         }
-
-        let mut resp = req
-            .call()
-            .map_err(|err| self.server.map_transport_error(err))?;
+        let mut resp = self.send_read(req)?;
         let status = resp.status().as_u16();
         match status {
             304 => {
@@ -534,13 +549,12 @@ impl Backend for RemoteBackend {
 
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
         let url = self.task_url(&uid);
-        let mut resp = self
+        let req = self
             .server
             .agent
             .get(&url)
-            .header("Authorization", self.server.bearer_header())
-            .call()
-            .map_err(|err| self.server.map_transport_error(err))?;
+            .header("Authorization", self.server.bearer_header());
+        let mut resp = self.send_read(req)?;
 
         let status = resp.status().as_u16();
         if status == 404 {
@@ -694,9 +708,7 @@ impl Backend for RemoteBackend {
             req = req.query("since", s);
         }
 
-        let mut resp = req
-            .call()
-            .map_err(|err| self.server.map_transport_error(err))?;
+        let mut resp = self.send_read(req)?;
         let status = resp.status().as_u16();
         if !(200..=299).contains(&status) {
             let bytes = read_error_body(&mut resp);

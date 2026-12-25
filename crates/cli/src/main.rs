@@ -393,14 +393,6 @@ fn explain(project: &Project, err: Box<dyn std::error::Error>) -> Box<dyn std::e
     }
 }
 
-fn open_app(
-    reg: &Registry,
-    p: &Project,
-    lock: &std::fs::File,
-) -> Result<App, Box<dyn std::error::Error>> {
-    open_app_with_remote(reg, p, lock, None)
-}
-
 pub(crate) fn open_app_with_remote(
     reg: &Registry,
     p: &Project,
@@ -445,47 +437,115 @@ pub(crate) fn local_time(ms: i64) -> String {
         .unwrap_or_else(|_| "an unknown time".into())
 }
 
-fn cached_as_of(app: &App) -> String {
-    match app.last_sync_ms() {
-        Ok(Some(ms)) => format!("as of {}", local_time(ms)),
-        _ => "from an earlier sync".into(),
-    }
+const CACHED_READ_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+enum ReadAccess {
+    Locked(std::fs::File, bool),
+    Cached { app: Box<App> },
 }
 
-fn nothing_cached(
+fn lock_for_read(
+    reg: &Registry,
     project: &Project,
-    reason: &str,
-    err: Box<dyn std::error::Error>,
-) -> Box<dyn std::error::Error> {
-    match (&project.source, err.downcast_ref::<AppError>()) {
-        (Some(source), Some(AppError::NoCachedProject { .. })) => {
-            format!("source `{source}` is unreachable ({reason}), and {err}").into()
+    allow_offline: bool,
+) -> Result<ReadAccess, Box<dyn std::error::Error>> {
+    if allow_offline
+        && let Some(app) = cadet_sources::open_cached(reg, project)?
+        && app.load_cached_project().is_ok()
+    {
+        match reg.lock_tasks_for(project, CACHED_READ_LOCK_WAIT, |_| {}) {
+            Ok(lock) => return Ok(ReadAccess::Locked(lock, true)),
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                return Ok(ReadAccess::Cached { app: Box::new(app) });
+            }
+            Err(err) => return Err(err.into()),
         }
-        _ => err,
+    }
+    Ok(ReadAccess::Locked(lock_project(reg, project)?, false))
+}
+
+fn open_app_for_read(
+    reg: &Registry,
+    project: &Project,
+    lock: &std::fs::File,
+    has_cache: bool,
+    prepared_remote: Option<RemoteBackend>,
+) -> Result<App, Box<dyn std::error::Error>> {
+    let remote = match (
+        prepared_remote,
+        project.backend == BackendKind::Remote && has_cache,
+    ) {
+        (Some(remote), true) => Some(remote.with_cached_read_timeout()),
+        (Some(remote), false) => Some(remote),
+        (None, true) => {
+            let opened = cadet_sources::open_remote(reg, project)?;
+            print_notes(&opened.warnings);
+            Some(opened.backend.with_cached_read_timeout())
+        }
+        (None, false) => None,
+    };
+    open_app_with_remote(reg, project, lock, remote)
+}
+
+fn rfc3339_ms(ms: i64) -> Option<String> {
+    jiff::Timestamp::from_millisecond(ms)
+        .ok()
+        .map(|at| at.to_string())
+}
+
+fn format_as_of(ms: Option<i64>) -> String {
+    match ms {
+        Some(ms) => format!("as of {}", local_time(ms)),
+        None => "from an earlier sync".into(),
     }
 }
 
-fn warn_offline(project: &Project, app: &App, all_projects: bool, err: &str) {
-    let err = terminal_safe(err);
-    match (&project.source, all_projects) {
-        (Some(source), _) => eprintln!(
-            "⚠ source `{source}` is unreachable ({err}); showing `{}` {}",
+enum OfflineReason<'a> {
+    Unreachable(&'a str),
+    BusyLock,
+}
+
+fn warn_offline_at(
+    project: &Project,
+    as_of_ms: Option<i64>,
+    all_projects: bool,
+    reason: OfflineReason<'_>,
+) {
+    let as_of = format_as_of(as_of_ms);
+    match (reason, &project.source, all_projects) {
+        (OfflineReason::BusyLock, Some(source), _) => eprintln!(
+            "⚠ source `{source}`: project `{}` is in use by another Cadet command; showing `{}` {as_of}",
+            project.id, project.id,
+        ),
+        (OfflineReason::BusyLock, None, _) => eprintln!(
+            "⚠ project `{}` is in use by another Cadet command; showing cached data ({as_of})",
             project.id,
-            cached_as_of(app)
         ),
-        (None, true) => eprintln!(
-            "⚠ project `{}`: remote server unreachable ({err}); showing cached data",
-            project.id
-        ),
-        (None, false) => {
-            eprintln!("⚠ remote server unreachable ({err}); showing cached data")
+        (OfflineReason::Unreachable(err), Some(source), _) => {
+            let err = terminal_safe(err);
+            eprintln!(
+                "⚠ source `{source}` is unreachable ({err}); showing `{}` {as_of}",
+                project.id,
+            );
+        }
+        (OfflineReason::Unreachable(err), None, true) => {
+            let err = terminal_safe(err);
+            eprintln!(
+                "⚠ project `{}`: remote server unreachable ({err}); showing cached data ({as_of})",
+                project.id
+            );
+        }
+        (OfflineReason::Unreachable(err), None, false) => {
+            let err = terminal_safe(err);
+            eprintln!("⚠ remote server unreachable ({err}); showing cached data ({as_of})");
         }
     }
 }
 
-fn report_reconcile(report: &cadet_app::ReconcileReport) {
-    for line in cadet_app::format_incomplete_warnings(report) {
-        eprintln!("⚠ {}", terminal_safe(&line));
+fn report_reconcile(report: &cadet_app::ReconcileReport) -> Vec<String> {
+    let incomplete = cadet_app::format_incomplete_warnings(report);
+    for line in &incomplete {
+        eprintln!("⚠ {}", terminal_safe(line));
     }
     if report.pending_adoption > 0 {
         eprintln!(
@@ -493,6 +553,7 @@ fn report_reconcile(report: &cadet_app::ReconcileReport) {
             report.pending_adoption
         );
     }
+    incomplete
 }
 
 /// `$EDITOR`, split on whitespace so `EDITOR="code --wait"` works. Falls back
@@ -654,15 +715,32 @@ struct ListOptions {
     eligible: bool,
 }
 
+fn nothing_cached(
+    project: &Project,
+    reason: &str,
+    err: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    match (&project.source, err.downcast_ref::<AppError>()) {
+        (Some(source), Some(AppError::NoCachedProject { .. })) => {
+            format!("source `{source}` is unreachable ({reason}), and {err}").into()
+        }
+        _ => err,
+    }
+}
+
 struct ListedTasks {
     rows: Vec<TaskSummary>,
     dependencies: BTreeMap<String, Vec<Dependency>>,
+    cached: bool,
+    as_of_ms: Option<i64>,
+    warnings: Vec<String>,
 }
 
 fn filtered_tasks(
     app: &App,
     options: &ListOptions,
     filter: &TaskFilter,
+    warnings: Vec<String>,
 ) -> Result<ListedTasks, cadet_app::AppError> {
     let mut tasks = app.list_filtered(options.all, filter)?;
     if options.unowned {
@@ -673,6 +751,9 @@ fn filtered_tasks(
     Ok(ListedTasks {
         rows: tasks,
         dependencies,
+        cached: false,
+        as_of_ms: None,
+        warnings,
     })
 }
 
@@ -779,12 +860,12 @@ fn list_project(
                 options,
                 today,
                 all_projects,
-                &e.to_string(),
+                OfflineReason::Unreachable(&e.to_string()),
             );
         }
         Err(e) => return Err(reconcile_error(project, e)),
     };
-    report_reconcile(&report);
+    let warnings = report_reconcile(&report);
     if options.unowned || options.eligible {
         let res = require_complete_ownership_scan(&report);
         if all_projects {
@@ -803,17 +884,22 @@ fn list_project(
                 options,
                 today,
                 all_projects,
-                &e.to_string(),
+                OfflineReason::Unreachable(&e.to_string()),
             );
         }
         Err(e) if all_projects => return Err(format!("project `{}`: {e}", project.id).into()),
         Err(e) => return Err(e),
     };
-    match filtered_tasks(app, options, &filter) {
+    match filtered_tasks(app, options, &filter, warnings) {
         Ok(tasks) => Ok(tasks),
-        Err(e) if allow_offline && e.is_unavailable() => {
-            list_project_offline(project, app, options, today, all_projects, &e.to_string())
-        }
+        Err(e) if allow_offline && e.is_unavailable() => list_project_offline(
+            project,
+            app,
+            options,
+            today,
+            all_projects,
+            OfflineReason::Unreachable(&e.to_string()),
+        ),
         Err(e) => Err(e.into()),
     }
 }
@@ -824,11 +910,16 @@ fn list_project_offline(
     options: &ListOptions,
     today: jiff::civil::Date,
     all_projects: bool,
-    reason: &str,
+    reason: OfflineReason<'_>,
 ) -> Result<ListedTasks, Box<dyn std::error::Error>> {
-    let tasks = list_cached(project, app, options, today)
-        .map_err(|err| nothing_cached(project, reason, err))?;
-    warn_offline(project, app, all_projects, reason);
+    let reason_text = match reason {
+        OfflineReason::Unreachable(s) => s,
+        OfflineReason::BusyLock => "project is in use by another Cadet command",
+    };
+    let mut tasks = list_cached(project, app, options, today)
+        .map_err(|err| nothing_cached(project, reason_text, err))?;
+    tasks.cached = true;
+    warn_offline_at(project, tasks.as_of_ms, all_projects, reason);
     Ok(tasks)
 }
 
@@ -838,12 +929,21 @@ fn list_cached(
     options: &ListOptions,
     today: jiff::civil::Date,
 ) -> Result<ListedTasks, Box<dyn std::error::Error>> {
-    let cfg = app.load_cached_project()?;
-    let config_display = project.config_display();
-    let filter = list_filter_with_config(options, today, Some((&cfg, &config_display)))?;
-    let mut rows = app.list_cached_filtered(options.all, &filter)?;
-    let dependencies = app.cached_list_dependencies(&mut rows)?;
-    Ok(ListedTasks { rows, dependencies })
+    app.read_together(|| {
+        let cfg = app.load_cached_project()?;
+        let config_display = project.config_display();
+        let filter = list_filter_with_config(options, today, Some((&cfg, &config_display)))?;
+        let mut rows = app.list_cached_filtered(options.all, &filter)?;
+        let dependencies = app.cached_list_dependencies(&mut rows)?;
+        let as_of_ms = app.last_sync_ms()?;
+        Ok(ListedTasks {
+            rows,
+            dependencies,
+            cached: false,
+            as_of_ms,
+            warnings: Vec::new(),
+        })
+    })
 }
 
 fn show_task(
@@ -857,11 +957,17 @@ fn show_task(
     let report = match app.reconcile(now) {
         Ok(r) => r,
         Err(e) if allow_offline && e.is_unavailable() => {
-            return show_task_cached(project, app, raw_key, json, &e.to_string());
+            return show_task_cached(
+                project,
+                app,
+                raw_key,
+                json,
+                OfflineReason::Unreachable(&e.to_string()),
+            );
         }
         Err(e) => return Err(reconcile_error(project, e)),
     };
-    report_reconcile(&report);
+    let warnings = report_reconcile(&report);
     print_warnings(app);
     let online = (|| -> Result<(Task, Vec<Dependency>), Box<dyn std::error::Error>> {
         let k = parse_key(app, raw_key)?;
@@ -873,10 +979,16 @@ fn show_task(
         Ok((t, dependencies))
     })();
     match online {
-        Ok((t, dependencies)) => print_show(&project.id, &t, &dependencies, json),
-        Err(e) if allow_offline && is_unavailable_err(&*e) => {
-            show_task_cached(project, app, raw_key, json, &e.to_string())
+        Ok((t, dependencies)) => {
+            print_show(&project.id, &t, &dependencies, json, false, None, warnings)
         }
+        Err(e) if allow_offline && is_unavailable_err(&*e) => show_task_cached(
+            project,
+            app,
+            raw_key,
+            json,
+            OfflineReason::Unreachable(&e.to_string()),
+        ),
         Err(e) => Err(e),
     }
 }
@@ -886,16 +998,32 @@ fn show_task_cached(
     app: &App,
     raw_key: &str,
     json: bool,
-    reason: &str,
+    reason: OfflineReason<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Check cached config first so a never-synced project reports NoCachedProject instead of NoSuchKey.
-    app.load_cached_project()
-        .map_err(|err| nothing_cached(project, reason, err.into()))?;
-    let k = parse_key_cached(app, raw_key)?;
-    let t = app.get_cached_by_key(&k)?;
-    let dependencies = app.cached_task_dependencies(&t)?;
-    warn_offline(project, app, false, reason);
-    print_show(&project.id, &t, &dependencies, json)
+    let reason_text = match reason {
+        OfflineReason::Unreachable(s) => s,
+        OfflineReason::BusyLock => "project is in use by another Cadet command",
+    };
+    let (t, dependencies, as_of_ms) = app.read_together(|| {
+        // Check cached config first so a never-synced project reports NoCachedProject instead of NoSuchKey.
+        app.load_cached_project()
+            .map_err(|err| nothing_cached(project, reason_text, err.into()))?;
+        let k = parse_key_cached(app, raw_key)?;
+        let t = app.get_cached_by_key(&k)?;
+        let dependencies = app.cached_task_dependencies(&t)?;
+        let as_of_ms = app.last_sync_ms()?;
+        Ok::<_, Box<dyn std::error::Error>>((t, dependencies, as_of_ms))
+    })?;
+    warn_offline_at(project, as_of_ms, false, reason);
+    print_show(
+        &project.id,
+        &t,
+        &dependencies,
+        json,
+        true,
+        as_of_ms.and_then(rfc3339_ms),
+        Vec::new(),
+    )
 }
 
 fn print_show(
@@ -903,15 +1031,17 @@ fn print_show(
     t: &Task,
     dependencies: &[Dependency],
     json: bool,
+    cached: bool,
+    as_of: Option<String>,
+    warnings: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if json {
         println!(
             "{}",
-            serde_json::to_string(&json::ShowOutput::new(json::TaskOutput::from_task(
-                project_id,
-                t,
-                dependencies,
-            )))?
+            serde_json::to_string(
+                &json::ShowOutput::new(json::TaskOutput::from_task(project_id, t, dependencies,))
+                    .with_meta(cached, as_of, warnings)
+            )?
         );
         return Ok(());
     }
@@ -1008,6 +1138,45 @@ fn dependency_label(dependency: &Dependency) -> String {
     }
 }
 
+fn print_list(
+    project_id: &str,
+    tasks: &ListedTasks,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json {
+        let items = tasks
+            .rows
+            .iter()
+            .map(|task| {
+                json::TaskSummaryOutput::from_summary(
+                    project_id,
+                    task,
+                    tasks
+                        .dependencies
+                        .get(&task.uid)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        let as_of = tasks.as_of_ms.and_then(rfc3339_ms);
+        println!(
+            "{}",
+            serde_json::to_string(&json::ListOutput::new(items).with_meta(
+                tasks.cached,
+                as_of,
+                tasks.warnings.clone(),
+            ))?
+        );
+    } else {
+        if tasks.rows.is_empty() {
+            println!("no tasks");
+        }
+        print_task_rows(tasks);
+    }
+    Ok(())
+}
+
 fn print_task_rows(tasks: &ListedTasks) {
     for (row, task) in task_rows(&tasks.rows).into_iter().zip(&tasks.rows) {
         println!("{row}");
@@ -1019,15 +1188,23 @@ fn print_task_rows(tasks: &ListedTasks) {
     }
 }
 
+fn push_source_warning(warnings: &mut Vec<String>, message: String) {
+    eprintln!("⚠ {}", terminal_safe(&message));
+    warnings.push(message);
+}
+
 fn list_sources(
     reg: &Registry,
     options: &ListOptions,
     today: jiff::civil::Date,
     now: i64,
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<(String, ListedTasks)>, Box<dyn std::error::Error>> {
-    let warn = |message: String| eprintln!("⚠ {}", terminal_safe(&message));
     if let Some(error) = &reg.sources_error {
-        warn(format!("{error}; tasks of every source are left out"));
+        push_source_warning(
+            warnings,
+            format!("{error}; tasks of every source are left out"),
+        );
     }
     if reg.sources.is_empty() {
         return Ok(Vec::new());
@@ -1044,18 +1221,21 @@ fn list_sources(
                     let project = &known.project;
                     match list_source_project(reg, project, options, today, now) {
                         Ok(tasks) => groups.push((project.id.clone(), tasks)),
-                        Err(err) => warn(format!(
-                            "source `{}`: tasks of `{}` are left out: {err}",
-                            source.name, project.id
-                        )),
+                        Err(err) => push_source_warning(
+                            warnings,
+                            format!(
+                                "source `{}`: tasks of `{}` are left out: {err}",
+                                source.name, project.id
+                            ),
+                        ),
                     }
                 }
             }
             Err(err @ SourceError::Unreachable(_)) if !options.unowned && !options.eligible => {
-                warn(format!("{err}; showing its cached tasks"));
-                groups.extend(cached_source_tasks(reg, &source, options, today));
+                push_source_warning(warnings, format!("{err}; showing its cached tasks"));
+                groups.extend(cached_source_tasks(reg, &source, options, today, warnings));
             }
-            Err(err) => warn(format!("{err}; its tasks are left out")),
+            Err(err) => push_source_warning(warnings, format!("{err}; its tasks are left out")),
         }
     }
     Ok(groups)
@@ -1068,9 +1248,18 @@ fn list_source_project(
     today: jiff::civil::Date,
     now: i64,
 ) -> Result<ListedTasks, Box<dyn std::error::Error>> {
-    let lock = lock_project(reg, project)?;
-    let app = open_app(reg, project, &lock)?;
-    list_project(project, &app, options, today, now, true).map_err(|err| explain(project, err))
+    let allow_offline = !options.unowned && !options.eligible;
+    match lock_for_read(reg, project, allow_offline)? {
+        ReadAccess::Locked(lock, has_cache) => {
+            let app = open_app_for_read(reg, project, &lock, has_cache, None)?;
+            list_project(project, &app, options, today, now, true)
+                .map_err(|err| explain(project, err))
+        }
+        ReadAccess::Cached { app } => {
+            list_project_offline(project, &app, options, today, true, OfflineReason::BusyLock)
+                .map_err(|err| explain(project, err))
+        }
+    }
 }
 
 // The source has just failed to answer, so asking it again for each project would only add waiting.
@@ -1079,15 +1268,18 @@ fn cached_source_tasks(
     source: &KnownSource,
     options: &ListOptions,
     today: jiff::civil::Date,
+    warnings: &mut Vec<String>,
 ) -> Vec<(String, ListedTasks)> {
     if source.projects.is_empty() {
         eprintln!("  no project of `{}` has been seen yet", source.name);
     }
     let cached = |project: &Project| -> Result<_, Box<dyn std::error::Error>> {
-        let lock = lock_project(reg, project)?;
-        let app = open_app(reg, project, &lock)?;
-        let tasks = list_cached(project, &app, options, today)?;
-        Ok((tasks, cached_as_of(&app)))
+        let app = cadet_sources::open_cached(reg, project)?
+            .ok_or_else(|| AppError::NoCachedProject(project.id.clone()))?;
+        let mut tasks = list_cached(project, &app, options, today)?;
+        tasks.cached = true;
+        let as_of = format_as_of(tasks.as_of_ms);
+        Ok((tasks, as_of))
     };
     source
         .projects
@@ -1100,6 +1292,7 @@ fn cached_source_tasks(
                     Some((id.clone(), tasks))
                 }
                 Err(err) => {
+                    warnings.push(format!("`{id}` is left out: {err}"));
                     eprintln!("  `{id}` is left out: {}", terminal_safe(&err.to_string()));
                     None
                 }
@@ -1116,16 +1309,51 @@ fn list_all_projects(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let today = today(now)?;
     let mut groups = Vec::new();
+    let allow_offline = !options.unowned && !options.eligible;
     for project in &reg.projects {
-        let lock = lock_project(reg, project)?;
-        let app = open_app(reg, project, &lock)?;
-        groups.push((
-            project.id.clone(),
-            list_project(project, &app, options, today, now, true)?,
-        ));
+        let tasks = match lock_for_read(
+            reg,
+            project,
+            project.backend == BackendKind::Remote && allow_offline,
+        )? {
+            ReadAccess::Locked(lock, has_cache) => {
+                let app = open_app_for_read(reg, project, &lock, has_cache, None)?;
+                list_project(project, &app, options, today, now, true)?
+            }
+            ReadAccess::Cached { app } => {
+                list_project_offline(project, &app, options, today, true, OfflineReason::BusyLock)?
+            }
+        };
+        groups.push((project.id.clone(), tasks));
     }
-    groups.extend(list_sources(reg, options, today, now)?);
+    let mut warnings = Vec::new();
+    groups.extend(list_sources(reg, options, today, now, &mut warnings)?);
     if json {
+        let any_cached = groups.iter().any(|(_, tasks)| tasks.cached);
+        let all_cached_have_as_of = groups
+            .iter()
+            .filter(|(_, tasks)| tasks.cached)
+            .all(|(_, tasks)| tasks.as_of_ms.is_some());
+        let as_of = if all_cached_have_as_of {
+            groups
+                .iter()
+                .filter(|(_, tasks)| tasks.cached)
+                .filter_map(|(_, tasks)| tasks.as_of_ms)
+                .min()
+                .and_then(rfc3339_ms)
+        } else {
+            None
+        };
+        for (project, tasks) in &groups {
+            if tasks.cached {
+                let notice = match tasks.as_of_ms.and_then(rfc3339_ms) {
+                    Some(ts) => format!("`{project}`: cached data as of {ts}"),
+                    None => format!("`{project}`: cached data from an earlier sync"),
+                };
+                warnings.push(notice);
+            }
+            warnings.extend(tasks.warnings.iter().cloned());
+        }
         let tasks = groups
             .iter()
             .flat_map(|(project, tasks)| {
@@ -1142,7 +1370,12 @@ fn list_all_projects(
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string(&json::ListOutput::new(tasks))?);
+        println!(
+            "{}",
+            serde_json::to_string(
+                &json::ListOutput::new(tasks).with_meta(any_cached, as_of, warnings)
+            )?
+        );
         return Ok(());
     }
     let mut printed = false;
@@ -1595,10 +1828,66 @@ fn run_in_project(
         }
     }
 
-    let lock = lock_project(reg, &project)?;
-    let app = open_app_with_remote(reg, &project, &lock, prepared_remote)?;
-    let _warnings = WarnAtExit(&app);
+    let allow_offline_read = project.backend == BackendKind::Remote
+        && matches!(
+            &prepared,
+            Prepared::Other(
+                Cmd::Ls {
+                    unowned: false,
+                    eligible: false,
+                    ..
+                } | Cmd::Show { .. }
+            )
+        );
     let now = jiff_now_ms();
+    let (lock, has_cache) = match lock_for_read(reg, &project, allow_offline_read)? {
+        ReadAccess::Locked(lock, has_cache) => (lock, has_cache),
+        ReadAccess::Cached { app } => match prepared {
+            Prepared::Other(Cmd::Ls {
+                all_projects: _,
+                all,
+                states,
+                tags,
+                priority,
+                due,
+                due_before,
+                due_after,
+                fields,
+                unowned,
+                eligible,
+                json,
+            }) => {
+                let options = ListOptions {
+                    all,
+                    states,
+                    tags,
+                    priority,
+                    due,
+                    due_before,
+                    due_after,
+                    fields,
+                    unowned,
+                    eligible,
+                };
+                let tasks = list_project_offline(
+                    &project,
+                    &app,
+                    &options,
+                    today(now)?,
+                    false,
+                    OfflineReason::BusyLock,
+                )?;
+                print_list(&project.id, &tasks, json)?;
+                return Ok(());
+            }
+            Prepared::Other(Cmd::Show { key, json }) => {
+                return show_task_cached(&project, &app, &key, json, OfflineReason::BusyLock);
+            }
+            _ => unreachable!("allow_offline_read only matches Ls and Show"),
+        },
+    };
+    let app = open_app_for_read(reg, &project, &lock, has_cache, prepared_remote)?;
+    let _warnings = WarnAtExit(&app);
     match prepared {
         Prepared::Other(Cmd::Ls {
             all_projects: _,
@@ -1627,29 +1916,7 @@ fn run_in_project(
                 eligible,
             };
             let tasks = list_project(&project, &app, &options, today(now)?, now, false)?;
-            if json {
-                let tasks = tasks
-                    .rows
-                    .iter()
-                    .map(|task| {
-                        json::TaskSummaryOutput::from_summary(
-                            &project.id,
-                            task,
-                            tasks
-                                .dependencies
-                                .get(&task.uid)
-                                .map(Vec::as_slice)
-                                .unwrap_or_default(),
-                        )
-                    })
-                    .collect();
-                println!("{}", serde_json::to_string(&json::ListOutput::new(tasks))?);
-            } else {
-                if tasks.rows.is_empty() {
-                    println!("no tasks");
-                }
-                print_task_rows(&tasks);
-            }
+            print_list(&project.id, &tasks, json)?;
             return Ok(());
         }
         Prepared::Other(Cmd::Show { key, json }) => {
@@ -1849,7 +2116,9 @@ fn run_in_project(
             let reconciled = app.reconcile(jiff_now_ms());
             print_warnings(&app);
             match reconciled {
-                Ok(report) => report_reconcile(&report),
+                Ok(report) => {
+                    report_reconcile(&report);
+                }
                 Err(e) => eprintln!(
                     "⚠ the edit is saved, but the task list could not be refreshed: {}",
                     terminal_safe(&e.to_string())
@@ -2033,7 +2302,9 @@ fn run_in_project(
             let _ = std::io::Write::write_all(&mut std::io::stdout(), b"reverted\n");
             eprintln!("took back {}", undo_line(&undone));
             match refreshed {
-                Ok(report) if report.scan_rejected.is_some() => report_reconcile(&report),
+                Ok(report) if report.scan_rejected.is_some() => {
+                    report_reconcile(&report);
+                }
                 Ok(_) => {}
                 Err(e) => eprintln!(
                     "⚠ the undo is done, but the task list could not be refreshed: {}",
