@@ -57,6 +57,5 @@ COPY --from=builder /src/target/release/cadet-server /usr/local/bin/cadet-server
 
 ENV CADET_SERVER_DB=/data/cadet.db
 EXPOSE 8080
-VOLUME ["/data"]
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
