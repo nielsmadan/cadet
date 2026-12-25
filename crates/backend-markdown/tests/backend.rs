@@ -1655,13 +1655,13 @@ fn merge_text_refuses_non_task_and_changed_uid_with_and_without_concurrent_chang
     std::fs::write(&original.path, &concurrent).unwrap();
     let concurrent_bytes = std::fs::read(&original.path).unwrap();
 
-    let err = b
+    let merge_res = b
         .merge_text(
             original.clone(),
             "just some words, no frontmatter\n".to_string(),
         )
-        .unwrap_err();
-    assert!(matches!(err, BackendError::Refused(_)), "{err:?}");
+        .unwrap();
+    assert!(matches!(merge_res, TextMerge::Conflict(_)), "{merge_res:?}");
     assert_eq!(std::fs::read(&original.path).unwrap(), concurrent_bytes);
 
     let err = b.merge_text(original.clone(), changed_uid).unwrap_err();
