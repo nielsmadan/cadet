@@ -361,10 +361,12 @@ path to `<cadet home>/projects/<id>.db`.
     Remove any leftover `<path>-wal` and `<path>-shm` files first, then copy the backup to
     `<path>` as the last step; otherwise SQLite replays the old WAL onto the restored database and
     damages it.
-  - Delete `index.db` (with `-wal` and `-shm`) after a restore whenever the database was written to
-    since the backup was taken or by another home; if in doubt, delete it. `index.db` belongs to
-    all projects of the home, so for all of them a number that was shown and is no longer in a
-    project's store can then be given out again.
+  - Cadet notices an ordinary restore by itself. Delete `index.db` (with its `-wal` and `-shm`)
+    only when the restored file has a history this home has not followed: another Cadet home wrote
+    to it, or it was backed up from a different state than the one restored before it (back up,
+    write, back up again, restore the first, write, restore the second). `ls` can otherwise show
+    tasks the file does not have. `index.db` belongs to all projects of the home, so a number that
+    was shown and is no longer in a project's store can then be given out again.
 - `task_dependencies` stores ordered UID links alongside tasks. Existing databases gain an
   empty relation table when opened, and existing records have no prerequisites. The task
   revision includes nonempty prerequisite lists.
