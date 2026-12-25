@@ -1,5 +1,6 @@
 mod cached;
 mod dependency;
+mod draft;
 mod files;
 mod folder;
 pub mod git;
@@ -11,6 +12,7 @@ pub mod write;
 pub use cached::{CachedDetail, CachedList};
 pub use cadet_core::RejectReason;
 pub use dependency::TaskEligibility;
+pub use draft::Draft;
 pub use git::*;
 pub use reconcile::*;
 pub use serve::ClientWrite;

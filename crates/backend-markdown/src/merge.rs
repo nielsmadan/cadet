@@ -174,8 +174,20 @@ fn merge_text(base: &str, current: &str, edited: &str, eol: &str) -> Option<Stri
     if edited == base {
         return Some(current.to_string());
     }
-    let (base, current, edited) = (tokens(base), tokens(current), tokens(edited));
-    let (theirs, mine) = (change(&base, &current), change(&base, &edited));
+    let (base_t, current_t, edited_t) = (tokens(base), tokens(current), tokens(edited));
+    let (theirs, mine) = (change(&base_t, &current_t), change(&base_t, &edited_t));
+    if mine.start == mine.end
+        && ((theirs.start == mine.start && theirs.new.starts_with(mine.new))
+            || (theirs.end == mine.end && theirs.new.ends_with(mine.new)))
+    {
+        return Some(current.to_string());
+    }
+    if theirs.start == theirs.end
+        && ((mine.start == theirs.start && mine.new.starts_with(theirs.new))
+            || (mine.end == theirs.end && mine.new.ends_with(theirs.new)))
+    {
+        return Some(edited.to_string());
+    }
     let (first, second) = if theirs.end <= mine.start {
         (theirs, mine)
     } else if mine.end <= theirs.start {
@@ -184,17 +196,17 @@ fn merge_text(base: &str, current: &str, edited: &str, eol: &str) -> Option<Stri
         return None;
     };
     let mut out: Vec<&str> = [
-        &base[..first.start],
+        &base_t[..first.start],
         first.new,
-        &base[first.end..second.start],
+        &base_t[first.end..second.start],
     ]
     .concat();
-    let next = second.new.first().or(base.get(second.end));
+    let next = second.new.first().or(base_t.get(second.end));
     if out.last().is_some_and(|t| *t != "\n") && next.is_some_and(|t| *t != "\n") {
         out.push(eol);
     }
     out.extend(second.new);
-    out.extend(&base[second.end..]);
+    out.extend(&base_t[second.end..]);
     Some(out.concat())
 }
 
@@ -443,6 +455,20 @@ mod tests {
             .unwrap(),
             crlf.replace("updated: 1", "updated: 2\r\nowner: a")
                 .replace("one", "ONE")
+        );
+    }
+
+    #[test]
+    fn pure_insertion_already_in_current_is_not_duplicated() {
+        let edited = BASE.replace("one\n", "one\ninserted\n");
+        assert_eq!(merge(BASE, &edited, &edited).unwrap(), edited);
+
+        let with_other_change = edited
+            .replace("state: todo", "state: doing")
+            .replace("three", "THREE");
+        assert_eq!(
+            merge(BASE, &with_other_change, &edited).unwrap(),
+            with_other_change
         );
     }
 }
