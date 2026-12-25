@@ -789,7 +789,6 @@ fn lock_file(
 const HEAD_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const WAITER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const QUEUE_STALL_GRACE: Duration = Duration::from_millis(500);
-const STALL_RECHECK_PAUSE: Duration = Duration::from_millis(50);
 static NEXT_TICKET_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct QueueTicket {
@@ -874,7 +873,7 @@ impl Drop for QueueTicket {
         let _ = std::fs::remove_file(&self.path);
         drop(self.file.take());
         if std::fs::remove_dir(&self.queue_dir).is_err() {
-            let _ = sweep_dead_tickets(&self.queue_dir);
+            let _ = sweep_dead_entries(&self.queue_dir);
             let _ = std::fs::remove_dir(&self.queue_dir);
         }
     }
@@ -918,24 +917,36 @@ fn list_queue_entries(queue_dir: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-fn sweep_dead_tickets(queue_dir: &Path) -> io::Result<()> {
-    for name in list_queue_entries(queue_dir)? {
-        let _ = try_remove_dead_ticket(&queue_dir.join(name))?;
+fn sweep_dead_entries(queue_dir: &Path) -> io::Result<()> {
+    let entries = match std::fs::read_dir(queue_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(".tmp-") || !name.starts_with('.') {
+            let _ = try_remove_dead_ticket(&entry.path())?;
+        }
     }
     Ok(())
 }
 
 fn has_live_waiters(queue_dir: &Path) -> io::Result<bool> {
     let names = list_queue_entries(queue_dir)?;
-    if names.is_empty() {
-        return Ok(false);
-    }
     for name in names {
         if !try_remove_dead_ticket(&queue_dir.join(name))? {
             return Ok(true);
         }
     }
-    let _ = std::fs::remove_dir(queue_dir);
+    if std::fs::remove_dir(queue_dir).is_err() {
+        let _ = sweep_dead_entries(queue_dir);
+        let _ = std::fs::remove_dir(queue_dir);
+    }
     Ok(false)
 }
 
@@ -965,6 +976,7 @@ fn lock_file_polling(
 struct StallTracker {
     head: String,
     since: Instant,
+    first_free: Option<Instant>,
 }
 
 fn scan_ahead(queue_dir: &Path, own_name: &str) -> io::Result<(bool, Vec<String>)> {
@@ -986,16 +998,28 @@ fn try_pass_stalled_waiters(
     file: &std::fs::File,
     queue_dir: &Path,
     ahead: &[String],
-    deadline: Instant,
+    tracker: &mut StallTracker,
 ) -> io::Result<bool> {
-    match file.try_lock() {
-        Ok(()) => {
-            let _ = file.unlock();
-            let pause = deadline
-                .saturating_duration_since(Instant::now())
-                .min(STALL_RECHECK_PAUSE);
-            if !pause.is_zero() {
-                std::thread::sleep(pause);
+    match tracker.first_free {
+        None => {
+            let grace =
+                QUEUE_STALL_GRACE.saturating_mul(u32::try_from(ahead.len()).unwrap_or(u32::MAX));
+            if tracker.since.elapsed() < grace {
+                return Ok(false);
+            }
+            match file.try_lock() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    tracker.first_free = Some(Instant::now());
+                }
+                Err(TryLockError::WouldBlock) => tracker.since = Instant::now(),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+            Ok(false)
+        }
+        Some(first_free) => {
+            if first_free.elapsed() < QUEUE_STALL_GRACE {
+                return Ok(false);
             }
             match file.try_lock() {
                 Ok(()) => {
@@ -1005,12 +1029,14 @@ fn try_pass_stalled_waiters(
                     }
                     Ok(true)
                 }
-                Err(TryLockError::WouldBlock) => Ok(false),
+                Err(TryLockError::WouldBlock) => {
+                    tracker.since = Instant::now();
+                    tracker.first_free = None;
+                    Ok(false)
+                }
                 Err(TryLockError::Error(error)) => Err(error),
             }
         }
-        Err(TryLockError::WouldBlock) => Ok(false),
-        Err(TryLockError::Error(error)) => Err(error),
     }
 }
 
@@ -1106,21 +1132,18 @@ fn lock_file_for(
                 _ => stall.insert(StallTracker {
                     head: head.clone(),
                     since: Instant::now(),
+                    first_free: None,
                 }),
             };
-            let grace =
-                QUEUE_STALL_GRACE.saturating_mul(u32::try_from(ahead.len()).unwrap_or(u32::MAX));
-            if tracker.since.elapsed() >= grace {
-                match try_pass_stalled_waiters(&file, &queue_dir, &ahead, deadline) {
-                    Ok(true) => {
-                        drop(ticket);
-                        return Ok(Some(file));
-                    }
-                    Ok(false) => tracker.since = Instant::now(),
-                    Err(error) => {
-                        drop(ticket);
-                        return Err(error);
-                    }
+            match try_pass_stalled_waiters(&file, &queue_dir, &ahead, tracker) {
+                Ok(true) => {
+                    drop(ticket);
+                    return Ok(Some(file));
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    drop(ticket);
+                    return Err(error);
                 }
             }
             WAITER_POLL_INTERVAL

@@ -497,3 +497,65 @@ fn concurrent_tmp_and_queue_dir_removal_retries_without_falling_back() {
     drop(main_lock);
     waiter.join().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn briefly_stopped_head_keeps_its_place() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = queue_dir(home.path(), "p");
+    let out = home.path().join("order.txt");
+    let main_lock = lock_project_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+
+    let mut c1 = spawn_helper(home.path(), "p", &out, "1");
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 1);
+
+    let stop_status = Command::new("/bin/kill")
+        .arg("-STOP")
+        .arg(c1.id().to_string())
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(stop_status.success());
+
+    let mut c2 = spawn_helper(home.path(), "p", &out, "2");
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 2);
+
+    drop(main_lock);
+    std::thread::sleep(Duration::from_millis(200));
+
+    let cont_status = Command::new("/bin/kill")
+        .arg("-CONT")
+        .arg(c1.id().to_string())
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(cont_status.success());
+
+    assert!(c1.wait().unwrap().success());
+    assert!(c2.wait().unwrap().success());
+    assert_eq!(read_lines(&out), vec!["1", "2"]);
+}
+
+#[test]
+fn leftover_tmp_file_is_swept_on_next_contended_use() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = queue_dir(home.path(), "p");
+    std::fs::create_dir_all(&queue).unwrap();
+    std::fs::write(queue.join(".tmp-stale-dead"), "").unwrap();
+
+    let main_lock = lock_project_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+    let h = home.path().to_path_buf();
+    let waiter = std::thread::spawn(move || {
+        lock_project_for(&h, "p", Duration::from_secs(5), |_| {}).unwrap();
+    });
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 1);
+    drop(main_lock);
+    waiter.join().unwrap();
+
+    let entries: Vec<_> = std::fs::read_dir(home.path().join("locks"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    let expected = blake3::hash(b"p").to_hex().to_string();
+    assert_eq!(entries, vec![expected]);
+}
