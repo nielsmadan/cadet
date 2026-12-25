@@ -176,11 +176,17 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
 
 - For a Markdown project in a shared Cadet home, task commands take a per-project file
   lock under `<cadet home>/locks/` before reconciliation and hold it through the write and
-  Git commit. When another command holds the lock, Cadet reports the wait on stderr and
-  gives up after ten seconds. Retry once the other command finishes. Concurrent adds each return the key
-  of their own task. Interactive add prompts and `--body-file` reads (including `-` from standard
-  input) finish before locking, and `cadet edit` releases
-  the lock while the editor runs.
+  Git commit. When another command holds the lock (or waiters are already queued), Cadet
+  reports the wait on stderr, enters a per-lock FIFO queue under `<cadet home>/locks/<name>.queue/`
+  where each waiter holds an OS lock on its own ticket file, and gives up after ten seconds.
+  A dead waiter's lock is released by the OS and its ticket is removed by the next waiter; a
+  stopped or stalled head waiter is passed after 500 ms (removing its ticket so later waiters do
+  not pause again, and re-queuing it at the end if it resumes). If the queue directory cannot
+  be written, Cadet falls back to polling the lock file directly; if the system clock is set
+  back, ticket order by name is momentarily out of order while mutual exclusion still holds.
+  Concurrent adds each return the key of their own task. Interactive add prompts and
+  `--body-file` reads (including `-` from standard input) finish before locking, and
+  `cadet edit` releases the lock while the editor runs.
 - `cadet edit` without `--body-file`, and "Open in External Editor" in `cadet-desktop`, open a copy of the task's file, `<cadet home>/edits/<uid>-<id>/<file name>`, readable
   only by its owner, with `.original` beside it holding the merge base. When `cadet edit` exits, or
   when `cadet-desktop` sees a saved, non-empty change in the copy, Cadet takes the lock and merges

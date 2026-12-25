@@ -1,0 +1,499 @@
+use cadet_registry::lock_project_for;
+use std::fs::{File, TryLockError};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn queue_dir(home: &Path, project_id: &str) -> std::path::PathBuf {
+    let name = blake3::hash(project_id.as_bytes()).to_hex();
+    home.join("locks").join(format!("{name}.queue"))
+}
+
+fn live_ticket_count(queue: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(queue) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .count()
+}
+
+fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !cond() {
+        assert!(
+            Instant::now() < deadline,
+            "condition not met within {timeout:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn append_line(path: &Path, line: &str) {
+    let mut f = File::options()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+
+fn read_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn helper_entry() {
+    let Ok(mode) = std::env::var("CADET_LOCK_HELPER_MODE") else {
+        return;
+    };
+    let home = std::path::PathBuf::from(std::env::var("CADET_LOCK_HELPER_HOME").unwrap());
+    let project = std::env::var("CADET_LOCK_HELPER_PROJECT").unwrap();
+    let out = std::path::PathBuf::from(std::env::var("CADET_LOCK_HELPER_OUT").unwrap());
+    let id = std::env::var("CADET_LOCK_HELPER_ID").unwrap();
+    if mode == "acquire_and_append" {
+        let _lock = lock_project_for(&home, &project, Duration::from_secs(10), |_| {}).unwrap();
+        append_line(&out, &id);
+    }
+}
+
+fn spawn_helper(home: &Path, project: &str, out: &Path, id: &str) -> std::process::Child {
+    let exe = std::env::current_exe().unwrap();
+    Command::new(exe)
+        .arg("--exact")
+        .arg("helper_entry")
+        .arg("--nocapture")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env("CADET_LOCK_HELPER_MODE", "acquire_and_append")
+        .env("CADET_LOCK_HELPER_HOME", home)
+        .env("CADET_LOCK_HELPER_PROJECT", project)
+        .env("CADET_LOCK_HELPER_OUT", out)
+        .env("CADET_LOCK_HELPER_ID", id)
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn thread_waiters_get_turns_in_arrival_order_and_exclude_each_other() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = queue_dir(home.path(), "p");
+    let main_lock = lock_project_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let active = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+
+    for i in 0..5 {
+        let h_path = home.path().to_path_buf();
+        let order = Arc::clone(&order);
+        let active = Arc::clone(&active);
+        handles.push(std::thread::spawn(move || {
+            let _lock = lock_project_for(&h_path, "p", Duration::from_secs(10), |_| {}).unwrap();
+            assert_eq!(
+                active.fetch_add(1, Ordering::SeqCst),
+                0,
+                "two threads held lock simultaneously"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            order.lock().unwrap().push(i);
+            active.fetch_sub(1, Ordering::SeqCst);
+        }));
+        wait_until(Duration::from_secs(5), || {
+            live_ticket_count(&queue) == i + 1
+        });
+    }
+
+    drop(main_lock);
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3, 4]);
+    assert_eq!(live_ticket_count(&queue), 0);
+}
+
+#[test]
+fn process_waiters_get_turns_in_arrival_order() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = queue_dir(home.path(), "p");
+    let out = home.path().join("order.txt");
+    let main_lock = lock_project_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+
+    let mut children = Vec::new();
+    for i in 0..5 {
+        children.push(spawn_helper(home.path(), "p", &out, &i.to_string()));
+        wait_until(Duration::from_secs(5), || {
+            live_ticket_count(&queue) == i + 1
+        });
+    }
+
+    drop(main_lock);
+    for mut c in children {
+        assert!(c.wait().unwrap().success());
+    }
+
+    assert_eq!(read_lines(&out), vec!["0", "1", "2", "3", "4"]);
+}
+
+#[test]
+fn returning_holder_stands_behind_existing_waiters() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = queue_dir(home.path(), "p");
+    let main_lock = lock_project_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+
+    let h_a = home.path().to_path_buf();
+    let o_a = Arc::clone(&order);
+    let a = std::thread::spawn(move || {
+        let lock = lock_project_for(&h_a, "p", Duration::from_secs(5), |_| {}).unwrap();
+        o_a.lock().unwrap().push("A1");
+        drop(lock);
+        let _lock2 = lock_project_for(&h_a, "p", Duration::from_secs(5), |_| {}).unwrap();
+        o_a.lock().unwrap().push("A2");
+    });
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 1);
+
+    let h_b = home.path().to_path_buf();
+    let o_b = Arc::clone(&order);
+    let b = std::thread::spawn(move || {
+        let _lock = lock_project_for(&h_b, "p", Duration::from_secs(5), |_| {}).unwrap();
+        o_b.lock().unwrap().push("B1");
+    });
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 2);
+
+    drop(main_lock);
+    a.join().unwrap();
+    b.join().unwrap();
+
+    assert_eq!(*order.lock().unwrap(), vec!["A1", "B1", "A2"]);
+}
+
+#[test]
+fn sigkill_waiter_does_not_block_next_waiter() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = queue_dir(home.path(), "p");
+    let out = home.path().join("order.txt");
+    let main_lock = lock_project_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+
+    let mut c1 = spawn_helper(home.path(), "p", &out, "1");
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 1);
+
+    let mut c2 = spawn_helper(home.path(), "p", &out, "2");
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 2);
+
+    c1.kill().unwrap();
+    let _ = c1.wait().unwrap();
+
+    drop(main_lock);
+    assert!(c2.wait().unwrap().success());
+    assert_eq!(read_lines(&out), vec!["2"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn stopped_waiter_is_passed_in_bounded_time() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = queue_dir(home.path(), "p");
+    let out = home.path().join("order.txt");
+    let main_lock = lock_project_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+
+    let mut c1 = spawn_helper(home.path(), "p", &out, "1");
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 1);
+
+    let stop_status = Command::new("/bin/kill")
+        .arg("-STOP")
+        .arg(c1.id().to_string())
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(stop_status.success());
+
+    let mut c2 = spawn_helper(home.path(), "p", &out, "2");
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 2);
+
+    let mut c3 = spawn_helper(home.path(), "p", &out, "3");
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 3);
+
+    drop(main_lock);
+    wait_until(Duration::from_secs(5), || c2.try_wait().unwrap().is_some());
+    assert!(c2.wait().unwrap().success());
+    wait_until(Duration::from_secs(5), || c3.try_wait().unwrap().is_some());
+    assert!(c3.wait().unwrap().success());
+
+    let cont_status = Command::new("/bin/kill")
+        .arg("-CONT")
+        .arg(c1.id().to_string())
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(cont_status.success());
+    assert!(c1.wait().unwrap().success());
+
+    assert_eq!(read_lines(&out), vec!["2", "3", "1"]);
+}
+
+#[test]
+fn timed_out_waiter_leaves_queue_immediately() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = queue_dir(home.path(), "p");
+    let main_lock = lock_project_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+
+    let h1 = home.path().to_path_buf();
+    let t1 =
+        std::thread::spawn(move || lock_project_for(&h1, "p", Duration::from_millis(80), |_| {}));
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 1);
+
+    let h2 = home.path().to_path_buf();
+    let t2 = std::thread::spawn(move || {
+        lock_project_for(&h2, "p", Duration::from_secs(5), |_| {}).unwrap();
+    });
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 2);
+
+    let err = t1.join().unwrap().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(live_ticket_count(&queue), 1);
+
+    drop(main_lock);
+    t2.join().unwrap();
+}
+
+#[test]
+fn locks_dir_is_clean_after_concurrent_churn_and_timeouts() {
+    let home = tempfile::tempdir().unwrap();
+    let mut handles = Vec::new();
+    for t in 0..8 {
+        let h = home.path().to_path_buf();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..25 {
+                let limit = if (t + i) % 7 == 0 {
+                    Duration::from_millis(5)
+                } else {
+                    Duration::from_secs(5)
+                };
+                if let Ok(_lock) = lock_project_for(&h, "p", limit, |_| {}) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let entries: Vec<_> = std::fs::read_dir(home.path().join("locks"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    let expected = blake3::hash(b"p").to_hex().to_string();
+    assert_eq!(entries, vec![expected]);
+}
+
+#[test]
+fn old_style_waiter_beside_queue_never_holds_lock_simultaneously() {
+    let home = tempfile::tempdir().unwrap();
+    let lock_name = blake3::hash(b"p").to_hex().to_string();
+    let lock_path = home.path().join("locks").join(&lock_name);
+    let counter_path = home.path().join("counter");
+    std::fs::write(&counter_path, "0").unwrap();
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let total = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+
+    for _ in 0..4 {
+        let h = home.path().to_path_buf();
+        let c = counter_path.clone();
+        let a = Arc::clone(&active);
+        let tot = Arc::clone(&total);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..15 {
+                let _lock = lock_project_for(&h, "p", Duration::from_secs(10), |_| {}).unwrap();
+                assert_eq!(a.fetch_add(1, Ordering::SeqCst), 0);
+                let n: usize = std::fs::read_to_string(&c).unwrap().trim().parse().unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+                std::fs::write(&c, (n + 1).to_string()).unwrap();
+                tot.fetch_add(1, Ordering::SeqCst);
+                a.fetch_sub(1, Ordering::SeqCst);
+            }
+        }));
+    }
+
+    for _ in 0..2 {
+        let lp = lock_path.clone();
+        let c = counter_path.clone();
+        let a = Arc::clone(&active);
+        let tot = Arc::clone(&total);
+        let d = Arc::clone(&done);
+        handles.push(std::thread::spawn(move || {
+            while !d.load(Ordering::Relaxed) {
+                let Ok(file) = File::options()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&lp)
+                else {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                match file.try_lock() {
+                    Ok(()) => {
+                        assert_eq!(a.fetch_add(1, Ordering::SeqCst), 0);
+                        let n: usize = std::fs::read_to_string(&c).unwrap().trim().parse().unwrap();
+                        std::thread::sleep(Duration::from_millis(2));
+                        std::fs::write(&c, (n + 1).to_string()).unwrap();
+                        tot.fetch_add(1, Ordering::SeqCst);
+                        a.fetch_sub(1, Ordering::SeqCst);
+                        drop(file);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(TryLockError::Error(e)) => panic!("unexpected error: {e}"),
+                }
+            }
+        }));
+    }
+
+    for h in handles.drain(..4) {
+        h.join().unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let final_count: usize = std::fs::read_to_string(&counter_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(final_count, total.load(Ordering::SeqCst));
+    assert!(final_count >= 60);
+}
+
+#[test]
+fn counter_file_shows_no_lost_updates_under_load() {
+    let home = tempfile::tempdir().unwrap();
+    let counter_path = home.path().join("counter");
+    std::fs::write(&counter_path, "0").unwrap();
+
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let h = home.path().to_path_buf();
+        let c = counter_path.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..10 {
+                let _lock = lock_project_for(&h, "p", Duration::from_secs(10), |_| {}).unwrap();
+                let n: usize = std::fs::read_to_string(&c).unwrap().trim().parse().unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+                std::fs::write(&c, (n + 1).to_string()).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let final_count: usize = std::fs::read_to_string(&counter_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(final_count, 100);
+}
+
+#[test]
+fn falls_back_to_polling_when_queue_dir_is_unwritable_and_respects_zero_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let locks = home.path().join("locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    let queue = queue_dir(home.path(), "p");
+    // Block queue directory creation by placing a regular file at its path.
+    std::fs::write(&queue, "not a dir").unwrap();
+
+    let lock = lock_project_for(home.path(), "p", Duration::from_secs(1), |_| {}).unwrap();
+    let err = lock_project_for(home.path(), "p", Duration::ZERO, |_| {}).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    drop(lock);
+
+    let _lock2 = lock_project_for(home.path(), "p", Duration::ZERO, |_| {}).unwrap();
+}
+
+#[test]
+fn on_wait_fires_once_when_queued_and_never_when_uncontended() {
+    let home = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    let lock = lock_project_for(home.path(), "p", Duration::from_secs(2), |_| {
+        c.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let h = home.path().to_path_buf();
+    let c2 = Arc::clone(&calls);
+    let t = std::thread::spawn(move || {
+        lock_project_for(&h, "p", Duration::from_secs(2), |_| {
+            c2.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+    });
+    wait_until(Duration::from_secs(2), || calls.load(Ordering::SeqCst) == 1);
+    drop(lock);
+    t.join().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn concurrent_tmp_and_queue_dir_removal_retries_without_falling_back() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = queue_dir(home.path(), "p");
+    let main_lock = lock_project_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_racer = Arc::clone(&stop);
+    let q_racer = queue.clone();
+    let racer = std::thread::spawn(move || {
+        let mut tmp_removed = 0;
+        let mut dir_removed = 0;
+        while !stop_racer.load(Ordering::Relaxed) && (tmp_removed < 2 || dir_removed < 2) {
+            if tmp_removed < 2
+                && let Ok(entries) = std::fs::read_dir(&q_racer)
+            {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with(".tmp-")
+                        && std::fs::remove_file(entry.path()).is_ok()
+                    {
+                        tmp_removed += 1;
+                    }
+                }
+            }
+            if dir_removed < 2 && std::fs::remove_dir(&q_racer).is_ok() {
+                dir_removed += 1;
+            }
+        }
+    });
+
+    let h = home.path().to_path_buf();
+    let waiter = std::thread::spawn(move || {
+        lock_project_for(&h, "p", Duration::from_secs(5), |_| {}).unwrap();
+    });
+
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 1);
+    stop.store(true, Ordering::Relaxed);
+    racer.join().unwrap();
+    drop(main_lock);
+    waiter.join().unwrap();
+}
