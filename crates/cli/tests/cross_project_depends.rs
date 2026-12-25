@@ -755,14 +755,24 @@ fn project_id_with_slash_resolves_by_last_slash() {
 #[test]
 fn local_db_without_task_dependencies_table_is_readable_for_delete_and_links() {
     let h = Home::new();
-    h.add_markdown("alf", "ALF");
+    let alf_dir = h.add_markdown("alf", "ALF");
     let beta_db = h.add_local_db("beta", "BET");
+    add_owner_and_shipped(&alf_dir.join("project.toml"), false);
     h.ok(Some("alf"), &["add", "Alpha task"]);
+    h.ok(Some("alf"), &["add", "Alpha deletable"]);
     h.ok(Some("beta"), &["add", "Beta task"]);
 
     let conn = rusqlite::Connection::open(&beta_db).unwrap();
     conn.execute_batch("DROP TABLE task_dependencies").unwrap();
     drop(conn);
 
-    h.ok(Some("alf"), &["rm", "ALF-1"]);
+    h.ok(Some("alf"), &["rm", "ALF-2"]);
+    h.ok(Some("alf"), &["depends", "add", "ALF-1", "BET-1"]);
+    let shown = h.show("alf", "ALF-1");
+    assert_eq!(shown["waits"][0]["project"], "beta");
+    assert_eq!(shown["waits"][0]["reason"], "unfinished");
+    assert!(h.eligible_keys("alf").is_empty());
+
+    h.ok(Some("beta"), &["done", "BET-1"]);
+    assert_eq!(h.eligible_keys("alf"), vec!["ALF-1"]);
 }

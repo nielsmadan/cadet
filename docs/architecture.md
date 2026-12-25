@@ -161,7 +161,13 @@ otherwise stays a thin caller of `App`. The server applies client writes through
      Cadet computes direct waits
      and invalid graph paths from UID edges and each owning project's configured terminal
      states; `--eligible` filters waits out of the list. The scan is shared across the list,
-     and claim rechecks prerequisites under the project's own lock. A dependency edit and
+     and claim rechecks prerequisites under the project's own lock. Within a remote source
+     (`crates/sources`), CLI `show`, `ls --eligible`, and `depends add` read sibling projects
+     of the same source fresh (fetching the server's project list once and each needed neighbour
+     at most once per command), while `cadet-desktop` and offline cached reads resolve
+     same-source prerequisites from `index.db` without extra network requests; on `claim` and
+     `rm`, the client lets unknown or unreadable neighbours pass to the server so the server
+     decides against all projects there. A dependency edit and
      deletion check use complete snapshots before writing, and `done` / `mv` report newly
      unblocked tasks of their own project only.
    - Writes go through `App` (`crates/app/src/write.rs`): validate in `core`, allocate keys

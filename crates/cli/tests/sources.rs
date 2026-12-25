@@ -18,7 +18,13 @@ struct Server {
 
 impl Server {
     fn start(home: PathBuf, listener: TcpListener) -> Self {
-        let storage = Arc::new(ConfiguredStorage::open(home, None).unwrap());
+        Self::start_with(
+            Arc::new(ConfiguredStorage::open(home, None).unwrap()),
+            listener,
+        )
+    }
+
+    fn start_with(storage: Arc<dyn cadet_server::storage::Storage>, listener: TcpListener) -> Self {
         listener.set_nonblocking(true).unwrap();
         let served = listener.try_clone().unwrap();
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -1025,4 +1031,659 @@ fn source_add_and_edit_body_file_on_markdown_and_local_db_projects() {
             assert!(err.contains(&format!("{key} was not changed")), "{err}");
         }
     }
+}
+
+#[test]
+fn cross_project_links_within_source_and_same_prefix_in_two_sources() {
+    let m1 = Machines::studio_only();
+    let s1_home = m1.studio();
+    let s1_a = m1.dir.path().join("s1_a");
+    let s1_b = m1.dir.path().join("s1_b");
+    let s1_c = m1.dir.path().join("s1_c");
+    ok(
+        &s1_home,
+        &[
+            "project",
+            "add",
+            "alpha",
+            "--backend",
+            "markdown",
+            "--path",
+            s1_a.to_str().unwrap(),
+            "--prefix",
+            "ALF",
+        ],
+    );
+    ok(
+        &s1_home,
+        &[
+            "project",
+            "add",
+            "beta",
+            "--backend",
+            "markdown",
+            "--path",
+            s1_b.to_str().unwrap(),
+            "--prefix",
+            "BET",
+        ],
+    );
+    ok(
+        &s1_home,
+        &[
+            "project",
+            "add",
+            "secret",
+            "--backend",
+            "markdown",
+            "--path",
+            s1_c.to_str().unwrap(),
+            "--prefix",
+            "SEC",
+        ],
+    );
+    let cfg_p = s1_a.join("project.toml");
+    let mut cfg = std::fs::read_to_string(&cfg_p).unwrap();
+    cfg.push_str("\n[[fields]]\nname = \"owner\"\ntype = \"string\"\nrequired = false\n");
+    std::fs::write(&cfg_p, cfg).unwrap();
+    ok(&s1_home, &["--project", "alpha", "add", "Alpha 1"]);
+    ok(&s1_home, &["--project", "alpha", "add", "Alpha 2"]);
+    ok(&s1_home, &["--project", "beta", "add", "Beta 1"]);
+    ok(&s1_home, &["--project", "secret", "add", "Secret 1"]);
+    ok(
+        &s1_home,
+        &["--project", "alpha", "depends", "add", "ALF-2", "SEC-1"],
+    );
+
+    let storage1 = ConfiguredStorage::open(
+        s1_home.clone(),
+        Some(&["alpha".to_string(), "beta".to_string()]),
+    )
+    .unwrap();
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url1 = format!("http://{}", l1.local_addr().unwrap());
+    let _server1 = Server::start_with(Arc::new(storage1), l1);
+
+    let m2 = Machines::studio_only();
+    let s2_home = m2.studio();
+    let s2_b = m2.dir.path().join("s2_b");
+    ok(
+        &s2_home,
+        &[
+            "project",
+            "add",
+            "beta",
+            "--backend",
+            "markdown",
+            "--path",
+            s2_b.to_str().unwrap(),
+            "--prefix",
+            "BET",
+        ],
+    );
+    ok(&s2_home, &["--project", "beta", "add", "Other Beta 1"]);
+    let storage2 = ConfiguredStorage::open(s2_home, Some(&["beta".to_string()])).unwrap();
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url2 = format!("http://{}", l2.local_addr().unwrap());
+    let _server2 = Server::start_with(Arc::new(storage2), l2);
+
+    cadet(&m1.mac())
+        .args(["source", "add", "s1", "--url", &url1, "--token-stdin"])
+        .write_stdin(TOKEN)
+        .assert()
+        .success();
+    cadet(&m1.mac())
+        .args(["source", "add", "s2", "--url", &url2, "--token-stdin"])
+        .write_stdin(TOKEN)
+        .assert()
+        .success();
+
+    ok(
+        &m1.mac(),
+        &["--project", "s1/alpha", "depends", "add", "ALF-1", "BET-1"],
+    );
+    let shown = serde_json::from_str::<Value>(&ok(
+        &m1.mac(),
+        &["--project", "s1/alpha", "show", "ALF-1", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(shown["task"]["waits"][0]["project"], "s1/beta");
+    assert_eq!(shown["task"]["waits"][0]["reason"], "unfinished");
+
+    let alf1_uid = shown["task"]["uid"].as_str().unwrap().to_string();
+    let claim_unfinished = cadet(&m1.mac())
+        .args([
+            "--project",
+            "s1/alpha",
+            "claim",
+            "ALF-1",
+            "--uid",
+            &alf1_uid,
+            "--owner",
+            "bob",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ])
+        .output()
+        .unwrap();
+    assert!(!claim_unfinished.status.success());
+
+    let shown2 = serde_json::from_str::<Value>(&ok(
+        &m1.mac(),
+        &["--project", "s1/alpha", "show", "ALF-2", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(shown2["task"]["waits"][0]["reason"], "not_found_in_source");
+    let alf2_uid = shown2["task"]["uid"].as_str().unwrap().to_string();
+    let claim_unserved = cadet(&m1.mac())
+        .args([
+            "--project",
+            "s1/alpha",
+            "claim",
+            "ALF-2",
+            "--uid",
+            &alf2_uid,
+            "--owner",
+            "bob",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ])
+        .output()
+        .unwrap();
+    assert!(!claim_unserved.status.success());
+    let err2 = String::from_utf8_lossy(&claim_unserved.stderr);
+    assert!(err2.contains("unfinished"), "{err2}");
+    assert!(!err2.contains("secret"), "{err2}");
+
+    ok(&s1_home, &["--project", "beta", "done", "BET-1"]);
+    ok(
+        &m1.mac(),
+        &[
+            "--project",
+            "s1/alpha",
+            "claim",
+            "ALF-1",
+            "--uid",
+            &alf1_uid,
+            "--owner",
+            "bob",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ],
+    );
+}
+
+#[test]
+fn source_ls_eligible_counts_requests_with_ten_links_into_one_neighbour() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let m = Machines::studio_only();
+    let home = m.studio();
+    let alf_dir = m.dir.path().join("cnt_alf");
+    let bet_dir = m.dir.path().join("cnt_bet");
+    let gam_dir = m.dir.path().join("cnt_gam");
+    ok(
+        &home,
+        &[
+            "project",
+            "add",
+            "alf",
+            "--backend",
+            "markdown",
+            "--path",
+            alf_dir.to_str().unwrap(),
+            "--prefix",
+            "ALF",
+        ],
+    );
+    ok(
+        &home,
+        &[
+            "project",
+            "add",
+            "bet",
+            "--backend",
+            "markdown",
+            "--path",
+            bet_dir.to_str().unwrap(),
+            "--prefix",
+            "BET",
+        ],
+    );
+    ok(
+        &home,
+        &[
+            "project",
+            "add",
+            "gam",
+            "--backend",
+            "markdown",
+            "--path",
+            gam_dir.to_str().unwrap(),
+            "--prefix",
+            "GAM",
+        ],
+    );
+
+    for i in 1..=10 {
+        ok(&home, &["--project", "alf", "add", &format!("Alpha {i}")]);
+        ok(&home, &["--project", "bet", "add", &format!("Beta {i}")]);
+        ok(&home, &["--project", "bet", "done", &format!("BET-{i}")]);
+        ok(
+            &home,
+            &[
+                "--project",
+                "alf",
+                "depends",
+                "add",
+                &format!("ALF-{i}"),
+                &format!("BET-{i}"),
+            ],
+        );
+    }
+
+    let storage: Arc<dyn cadet_server::storage::Storage> = Arc::new(
+        ConfiguredStorage::open(home, Some(&["alf".into(), "bet".into(), "gam".into()])).unwrap(),
+    );
+    let list_projects_hits = Arc::new(AtomicUsize::new(0));
+    let bet_cfg_hits = Arc::new(AtomicUsize::new(0));
+    let bet_tasks_hits = Arc::new(AtomicUsize::new(0));
+    let gam_cfg_hits = Arc::new(AtomicUsize::new(0));
+    let gam_scan_hits = Arc::new(AtomicUsize::new(0));
+
+    let lp = list_projects_hits.clone();
+    let bc = bet_cfg_hits.clone();
+    let bt = bet_tasks_hits.clone();
+    let gc = gam_cfg_hits.clone();
+    let gs = gam_scan_hits.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (shutdown, stopped) = oneshot::channel();
+    let thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let router = build_router(AppState::new(storage, TOKEN.into(), 2 * 1024 * 1024)).layer(
+                axum::middleware::from_fn(
+                    move |req: axum::http::Request<axum::body::Body>,
+                          next: axum::middleware::Next| {
+                        let lp = lp.clone();
+                        let bc = bc.clone();
+                        let bt = bt.clone();
+                        let gc = gc.clone();
+                        let gs = gs.clone();
+                        async move {
+                            let path = req.uri().path().to_string();
+                            if path == "/v1/projects" {
+                                lp.fetch_add(1, Ordering::SeqCst);
+                            } else if path == "/v1/projects/bet/config" {
+                                bc.fetch_add(1, Ordering::SeqCst);
+                            } else if path == "/v1/projects/bet/scan" {
+                                bt.fetch_add(1, Ordering::SeqCst);
+                            } else if path == "/v1/projects/gam/config" {
+                                gc.fetch_add(1, Ordering::SeqCst);
+                            } else if path == "/v1/projects/gam/scan" {
+                                gs.fetch_add(1, Ordering::SeqCst);
+                            }
+                            next.run(req).await
+                        }
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            ready_tx.send(()).unwrap();
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+    });
+    ready_rx.recv().unwrap();
+
+    cadet(&m.mac())
+        .args(["source", "add", "cnt", "--url", &url, "--token-stdin"])
+        .write_stdin(TOKEN)
+        .assert()
+        .success();
+
+    ok(&m.mac(), &["--project", "cnt/bet", "ls"]);
+
+    list_projects_hits.store(0, Ordering::SeqCst);
+    bet_cfg_hits.store(0, Ordering::SeqCst);
+    bet_tasks_hits.store(0, Ordering::SeqCst);
+    gam_cfg_hits.store(0, Ordering::SeqCst);
+    gam_scan_hits.store(0, Ordering::SeqCst);
+
+    let out = ok(
+        &m.mac(),
+        &["--project", "cnt/alf", "ls", "--eligible", "--json"],
+    );
+    let val: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(val["tasks"].as_array().unwrap().len(), 10);
+    assert_eq!(list_projects_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(bet_cfg_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(bet_tasks_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(gam_cfg_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(gam_scan_hits.load(Ordering::SeqCst), 0);
+
+    let _ = shutdown.send(());
+    let _ = thread.join();
+}
+
+#[test]
+fn source_missing_neighbour_folder_reports_unreadable_and_claim_goes_to_server() {
+    let m = Machines::studio_only();
+    let home = m.studio();
+    let alf_dir = m.dir.path().join("unr_alf");
+    let bet_dir = m.dir.path().join("unr_bet");
+    ok(
+        &home,
+        &[
+            "project",
+            "add",
+            "alf",
+            "--backend",
+            "markdown",
+            "--path",
+            alf_dir.to_str().unwrap(),
+            "--prefix",
+            "ALF",
+        ],
+    );
+    ok(
+        &home,
+        &[
+            "project",
+            "add",
+            "bet",
+            "--backend",
+            "markdown",
+            "--path",
+            bet_dir.to_str().unwrap(),
+            "--prefix",
+            "BET",
+        ],
+    );
+    let cfg_p = alf_dir.join("project.toml");
+    let mut cfg = std::fs::read_to_string(&cfg_p).unwrap();
+    cfg.push_str("\n[[fields]]\nname = \"owner\"\ntype = \"string\"\nrequired = false\n");
+    std::fs::write(&cfg_p, cfg).unwrap();
+
+    ok(&home, &["--project", "alf", "add", "Alpha 1"]);
+    ok(&home, &["--project", "bet", "add", "Beta 1"]);
+    ok(
+        &home,
+        &["--project", "alf", "depends", "add", "ALF-1", "BET-1"],
+    );
+
+    let storage = ConfiguredStorage::open(home, Some(&["alf".into(), "bet".into()])).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let _server = Server::start_with(Arc::new(storage), listener);
+
+    cadet(&m.mac())
+        .args(["source", "add", "unr", "--url", &url, "--token-stdin"])
+        .write_stdin(TOKEN)
+        .assert()
+        .success();
+
+    let shown = serde_json::from_str::<Value>(&ok(
+        &m.mac(),
+        &["--project", "unr/alf", "show", "ALF-1", "--json"],
+    ))
+    .unwrap();
+    let uid = shown["task"]["uid"].as_str().unwrap().to_string();
+    ok(&m.mac(), &["--project", "unr/bet", "ls"]);
+
+    std::fs::remove_dir_all(&bet_dir).unwrap();
+    let shown_after = serde_json::from_str::<Value>(&ok(
+        &m.mac(),
+        &["--project", "unr/alf", "show", "ALF-1", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(
+        shown_after["task"]["waits"][0]["reason"],
+        "unreadable_project"
+    );
+    assert_eq!(shown_after["task"]["waits"][0]["project"], "unr/bet");
+
+    let claim = cadet(&m.mac())
+        .args([
+            "--project",
+            "unr/alf",
+            "claim",
+            "ALF-1",
+            "--uid",
+            &uid,
+            "--owner",
+            "bob",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ])
+        .output()
+        .unwrap();
+    assert!(!claim.status.success());
+    let err = String::from_utf8_lossy(&claim.stderr);
+    assert!(
+        err.contains("unreadable_project") && !err.contains("unr/alf") && err.contains("bet"),
+        "{err}"
+    );
+}
+
+#[test]
+fn source_against_standalone_server_keeps_working() {
+    let db = tempfile::NamedTempFile::new().unwrap();
+    let storage =
+        Arc::new(cadet_server::storage::sqlite::SqliteStorage::open(db.path(), 3600).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let _server = Server::start_with(storage, listener);
+
+    cadet_backend_remote::RemoteServer::new(&url, TOKEN)
+        .unwrap()
+        .project("default")
+        .unwrap()
+        .create_project("[project]\nid = \"default\"\nname = \"Default\"\nprefix = \"DEF\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n")
+        .unwrap();
+
+    let m = Machines::studio_only();
+    let home = m.mac();
+    cadet(&home)
+        .args(["source", "add", "old", "--url", &url, "--token-stdin"])
+        .write_stdin(TOKEN)
+        .assert()
+        .success();
+    ok(
+        &home,
+        &["--project", "old/default", "add", "Standalone server task"],
+    );
+    let ls_out = ok(&home, &["--project", "old/default", "ls", "--eligible"]);
+    assert!(ls_out.contains("Standalone server task"), "{ls_out}");
+}
+
+#[test]
+fn source_standalone_server_refuses_delete_until_link_removed() {
+    let db = tempfile::NamedTempFile::new().unwrap();
+    let storage =
+        Arc::new(cadet_server::storage::sqlite::SqliteStorage::open(db.path(), 3600).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let _server = Server::start_with(storage, listener);
+
+    let remote = cadet_backend_remote::RemoteServer::new(&url, TOKEN).unwrap();
+    remote
+        .project("alf")
+        .unwrap()
+        .create_project("[project]\nid = \"alf\"\nname = \"Alf\"\nprefix = \"ALF\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n")
+        .unwrap();
+    remote
+        .project("bet")
+        .unwrap()
+        .create_project("[project]\nid = \"bet\"\nname = \"Bet\"\nprefix = \"BET\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n")
+        .unwrap();
+
+    let m = Machines::studio_only();
+    let home = m.mac();
+    cadet(&home)
+        .args(["source", "add", "std", "--url", &url, "--token-stdin"])
+        .write_stdin(TOKEN)
+        .assert()
+        .success();
+    ok(&home, &["--project", "std/alf", "add", "Alpha 1"]);
+    ok(&home, &["--project", "std/bet", "add", "Beta 1"]);
+    ok(
+        &home,
+        &["--project", "std/alf", "depends", "add", "ALF-1", "BET-1"],
+    );
+
+    let rm_refused = cadet(&home)
+        .args(["--project", "std/bet", "rm", "BET-1"])
+        .output()
+        .unwrap();
+    assert!(!rm_refused.status.success());
+    let err = String::from_utf8_lossy(&rm_refused.stderr);
+    assert!(err.contains("ALF-1") && err.contains("std/alf"), "{err}");
+
+    ok(
+        &home,
+        &[
+            "--project",
+            "std/alf",
+            "depends",
+            "remove",
+            "ALF-1",
+            "BET-1",
+        ],
+    );
+    ok(&home, &["--project", "std/bet", "rm", "BET-1"]);
+}
+
+#[test]
+fn source_broken_file_in_neighbour_marks_incomplete_snapshot_and_blocks_claim() {
+    let mut m = Machines::new();
+    m.add_project(&m.studio(), "alf", "markdown");
+    m.add_project(&m.studio(), "bet", "markdown");
+    m.start();
+    m.add_source("std", &[]);
+    ok(&m.mac(), &["--project", "std/alf", "add", "Alpha 1"]);
+    ok(&m.mac(), &["--project", "std/bet", "add", "Beta 1"]);
+    ok(&m.mac(), &["--project", "std/bet", "done", "BET-1"]);
+    ok(
+        &m.mac(),
+        &["--project", "std/alf", "depends", "add", "ALF-1", "BET-1"],
+    );
+
+    // Damage a task file in neighbour `bet` on the server so it cannot be opened.
+    ok(&m.mac(), &["--project", "std/bet", "add", "Beta 2"]);
+    ok(&m.mac(), &["--project", "std/bet", "ls"]);
+    let damaged = m.path("bet").join("beta-2.md");
+    assert!(damaged.is_file());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&damaged, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    let ls_out = ok(
+        &m.mac(),
+        &["--project", "std/alf", "ls", "--eligible", "--json"],
+    );
+    let ls_val: Value = serde_json::from_str(&ls_out).unwrap();
+    assert!(ls_val["tasks"].as_array().unwrap().is_empty(), "{ls_out}");
+
+    let show_out = ok(
+        &m.mac(),
+        &["--project", "std/alf", "show", "ALF-1", "--json"],
+    );
+    let show_val: Value = serde_json::from_str(&show_out).unwrap();
+    let uid = show_val["task"]["uid"].as_str().unwrap().to_string();
+    assert_eq!(
+        show_val["task"]["depends_on"][0]["reason"],
+        "incomplete_snapshot"
+    );
+
+    let claim = cadet(&m.mac())
+        .args([
+            "--project",
+            "std/alf",
+            "claim",
+            "ALF-1",
+            "--uid",
+            &uid,
+            "--owner",
+            "bob",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ])
+        .output()
+        .unwrap();
+    assert!(!claim.status.success());
+    let claim_err = String::from_utf8_lossy(&claim.stderr);
+    assert!(claim_err.contains("incomplete_snapshot"), "{claim_err}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&damaged, std::fs::Permissions::from_mode(0o644));
+    }
+}
+
+#[test]
+fn source_renamed_project_on_server_resolves_links_without_stale_index_blocking() {
+    let mut m = Machines::new();
+    m.add_project(&m.studio(), "alf", "markdown");
+    m.add_project(&m.studio(), "bet", "markdown");
+    m.start();
+    m.add_source("std", &[]);
+    ok(&m.mac(), &["--project", "std/alf", "add", "Alpha 1"]);
+    ok(&m.mac(), &["--project", "std/alf", "add", "Alpha 2"]);
+    ok(&m.mac(), &["--project", "std/bet", "add", "Beta 1"]);
+    ok(&m.mac(), &["--project", "std/bet", "done", "BET-1"]);
+    ok(&m.mac(), &["--project", "std/alf", "done", "ALF-1"]);
+    ok(
+        &m.mac(),
+        &["--project", "std/alf", "depends", "add", "ALF-2", "ALF-1"],
+    );
+    ok(
+        &m.mac(),
+        &["--project", "std/alf", "depends", "add", "ALF-2", "BET-1"],
+    );
+    // Warm up index.db with `std/bet` tasks.
+    ok(&m.mac(), &["--project", "std/bet", "ls"]);
+
+    // Rename `bet` -> `bet2` on the server config while `std/bet` rows remain in client's index.db.
+    let listener = m.stop_keeping_port();
+    let cfg_path = m.studio().join("config.toml");
+    let cfg = std::fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace("[projects.bet]", "[projects.bet2]");
+    std::fs::write(&cfg_path, cfg).unwrap();
+    m.start_on(listener);
+
+    let ls_out = ok(
+        &m.mac(),
+        &["--project", "std/alf", "ls", "--eligible", "--json"],
+    );
+    let ls_val: Value = serde_json::from_str(&ls_out).unwrap();
+    let keys: Vec<&str> = ls_val["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["key"].as_str())
+        .collect();
+    assert!(keys.contains(&"ALF-2"), "{ls_out}");
 }

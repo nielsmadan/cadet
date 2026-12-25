@@ -31,9 +31,31 @@ pub struct ForeignProjectSnapshot {
     pub unidentified: Vec<(String, Vec<String>)>,
 }
 
+impl ForeignProjectSnapshot {
+    pub fn incomplete_suffix(&self) -> String {
+        if self.incomplete_paths.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", crate::format_path_list(&self.incomplete_paths))
+        }
+    }
+}
+
 pub trait ForeignProjectReader: Send + Sync {
     fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError>;
+    fn other_project_ids(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+        self.other_projects()
+    }
     fn read_project_fresh(&self, project_id: &str) -> Result<ForeignProjectSnapshot, AppError>;
+    fn source_name(&self) -> Option<&str> {
+        None
+    }
+    fn cached_source_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+        Ok(Vec::new())
+    }
+    fn is_allowed_in_source(&self, _project_id: &str) -> bool {
+        true
+    }
 }
 
 pub(crate) struct ForeignResolution {
@@ -235,9 +257,30 @@ impl App {
         snapshot: &mut DependencySnapshot,
         root_links: &[String],
     ) {
+        self.populate_foreign_with(snapshot, root_links, false);
+    }
+
+    pub(crate) fn populate_foreign_cached(
+        &self,
+        snapshot: &mut DependencySnapshot,
+        root_links: &[String],
+    ) {
+        self.populate_foreign_with(snapshot, root_links, true);
+    }
+
+    fn populate_foreign_with(
+        &self,
+        snapshot: &mut DependencySnapshot,
+        root_links: &[String],
+        cached_only: bool,
+    ) {
         let Some(reader) = &self.foreign_reader else {
             return;
         };
+        let source_name = reader.source_name();
+        if cached_only && source_name.is_none() {
+            return;
+        }
         struct ForeignWalk<'a> {
             local_map: BTreeMap<&'a str, &'a Task>,
             visited_local: BTreeSet<String>,
@@ -291,10 +334,20 @@ impl App {
         if walk.queue.is_empty() && walk.pending_local_dups.is_empty() {
             return;
         }
-        let other_uids = self
-            .index
-            .other_project_uids(&self.project)
-            .unwrap_or_default();
+        let source_prefix = source_name.map(|s| format!("{s}/"));
+        let mut other_uids = match self.index.other_project_uids(&self.project) {
+            Ok(map) => map,
+            Err(e) => {
+                snapshot.foreign.missing_reason = "unreadable_project";
+                snapshot.foreign.unreadable_details.push(e.to_string());
+                return;
+            }
+        };
+        if let Some(sp) = &source_prefix {
+            for hints in other_uids.values_mut() {
+                hints.retain(|p| p.starts_with(sp));
+            }
+        }
         let mut initial_dups: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for uid in walk.pending_local_dups.drain(..) {
             if let Some(hints) = other_uids.get(&uid)
@@ -306,7 +359,11 @@ impl App {
         if walk.queue.is_empty() && initial_dups.is_empty() {
             return;
         }
-        let others = match reader.other_projects() {
+        let others = match if cached_only {
+            reader.cached_source_projects()
+        } else {
+            reader.other_project_ids()
+        } {
             Ok(list) => list,
             Err(e) => {
                 snapshot.foreign.missing_reason = "unreadable_project";
@@ -316,8 +373,26 @@ impl App {
         };
         let local_others: Vec<ForeignProjectInfo> = others
             .into_iter()
-            .filter(|p| p.is_local && p.id != self.project)
+            .filter(|p| {
+                if source_name.is_some() {
+                    p.id != self.project
+                } else {
+                    p.is_local && p.id != self.project
+                }
+            })
             .collect();
+        if cached_only {
+            let any_unloaded = local_others
+                .iter()
+                .any(|p| !self.index.has_synced_project(&p.id).unwrap_or(false));
+            snapshot.foreign.missing_reason = if any_unloaded {
+                "not_loaded_yet"
+            } else {
+                "not_found_in_source"
+            };
+        } else if source_name.is_some() {
+            snapshot.foreign.missing_reason = "not_found_in_source";
+        }
         let served_map: BTreeMap<&str, bool> = local_others
             .iter()
             .map(|p| (p.id.as_str(), p.is_served))
@@ -328,19 +403,48 @@ impl App {
             }
         }
         let mut loaded: BTreeMap<String, Result<ForeignProjectSnapshot, String>> = BTreeMap::new();
-        let mut scanned_all = false;
+        let mut scanned_all = cached_only;
         let mut recorded_task_uids: BTreeSet<String> = BTreeSet::new();
         let mut retried_hints: BTreeSet<String> = BTreeSet::new();
 
         let load_one = |loaded: &mut BTreeMap<String, Result<ForeignProjectSnapshot, String>>,
                         project_id: &str| {
             if !loaded.contains_key(project_id) {
-                loaded.insert(
-                    project_id.to_string(),
-                    reader
-                        .read_project_fresh(project_id)
-                        .map_err(|e| e.to_string()),
-                );
+                let res = if cached_only {
+                    (|| -> Result<ForeignProjectSnapshot, AppError> {
+                        if !self.index.has_synced_project(project_id)? {
+                            return Ok(ForeignProjectSnapshot {
+                                complete: true,
+                                incomplete_paths: Vec::new(),
+                                terminal: Vec::new(),
+                                tasks: Vec::new(),
+                                unsafe_uids: BTreeSet::new(),
+                                unidentified: Vec::new(),
+                            });
+                        }
+                        let toml_src =
+                            self.index
+                                .cached_project_config(project_id)?
+                                .ok_or_else(|| {
+                                    BackendError::Io(format!(
+                                        "missing cached config for `{project_id}`"
+                                    ))
+                                })?;
+                        let cfg = ProjectConfig::parse(&toml_src)?;
+                        let tasks = self.index.list_cached_tasks(project_id)?;
+                        Ok(ForeignProjectSnapshot {
+                            complete: true,
+                            incomplete_paths: Vec::new(),
+                            terminal: cfg.workflow.terminal,
+                            tasks,
+                            unsafe_uids: BTreeSet::new(),
+                            unidentified: Vec::new(),
+                        })
+                    })()
+                } else {
+                    reader.read_project_fresh(project_id)
+                };
+                loaded.insert(project_id.to_string(), res.map_err(|e| e.to_string()));
             }
         };
 
@@ -366,8 +470,8 @@ impl App {
                                 .insert(uid.clone(), (proj, "incomplete_snapshot"));
                             if is_served {
                                 let detail = format!(
-                                    "project `{hint_id}` has incomplete files ({})",
-                                    crate::format_path_list(&snap.incomplete_paths)
+                                    "project `{hint_id}` has incomplete files{}",
+                                    snap.incomplete_suffix()
                                 );
                                 if !foreign.unreadable_details.contains(&detail) {
                                     foreign.unreadable_details.push(detail);
@@ -405,17 +509,31 @@ impl App {
         while let Some(uid) = walk.queue.pop_front() {
             let mut found_in: Vec<String> = Vec::new();
             let mut hinted_errors: Vec<(Option<String>, &'static str, Option<String>)> = Vec::new();
+            let mut unlisted_hinted_errors: Vec<(Option<String>, &'static str, Option<String>)> =
+                Vec::new();
 
             let hints = other_uids.get(&uid).map(Vec::as_slice).unwrap_or(&[]);
             for hint_id in hints {
                 if !served_map.contains_key(hint_id.as_str()) {
+                    if !cached_only && source_name.is_some() && reader.is_allowed_in_source(hint_id)
+                    {
+                        unlisted_hinted_errors.push((
+                            Some(hint_id.clone()),
+                            "unreadable_project",
+                            Some(format!("project `{hint_id}` is not listed by source")),
+                        ));
+                    }
                     continue;
                 }
                 load_one(&mut loaded, hint_id);
                 let mut found_here = false;
                 if let Some(Ok(snap)) = loaded.get(hint_id) {
                     found_here = snap.tasks.iter().any(|t| t.uid.as_str() == uid);
-                    if !found_here && snap.complete && retried_hints.insert(hint_id.clone()) {
+                    if !cached_only
+                        && !found_here
+                        && snap.complete
+                        && retried_hints.insert(hint_id.clone())
+                    {
                         // Moving-picture rule: re-read once more if index hinted this project.
                         loaded.insert(
                             hint_id.clone(),
@@ -438,8 +556,8 @@ impl App {
                             let proj = is_served.then(|| hint_id.clone());
                             let detail = is_served.then(|| {
                                 format!(
-                                    "project `{hint_id}` has incomplete files ({})",
-                                    crate::format_path_list(&snap.incomplete_paths)
+                                    "project `{hint_id}` has incomplete files{}",
+                                    snap.incomplete_suffix()
                                 )
                             });
                             hinted_errors.push((proj, "incomplete_snapshot", detail));
@@ -496,6 +614,18 @@ impl App {
                 }
                 continue;
             }
+            if found_in.is_empty() && !unlisted_hinted_errors.is_empty() {
+                let (proj, reason, _) = unlisted_hinted_errors[0].clone();
+                snapshot.foreign.errors.insert(uid, (proj, reason));
+                for (_, _, detail) in unlisted_hinted_errors {
+                    if let Some(detail) = detail
+                        && !snapshot.foreign.unreadable_details.contains(&detail)
+                    {
+                        snapshot.foreign.unreadable_details.push(detail);
+                    }
+                }
+                continue;
+            }
             if let Some(proj_id) = found_in.into_iter().next() {
                 let is_served = served_map.get(proj_id.as_str()).copied().unwrap_or(true);
                 if let Some(Ok(snap)) = loaded.get(&proj_id) {
@@ -506,8 +636,8 @@ impl App {
                         );
                         if is_served {
                             let detail = format!(
-                                "project `{proj_id}` has incomplete files ({})",
-                                crate::format_path_list(&snap.incomplete_paths)
+                                "project `{proj_id}` has incomplete files{}",
+                                snap.incomplete_suffix()
                             );
                             if !snapshot.foreign.unreadable_details.contains(&detail) {
                                 snapshot.foreign.unreadable_details.push(detail);
@@ -567,8 +697,8 @@ impl App {
                         bad_reason.get_or_insert("incomplete_snapshot");
                         if is_served {
                             let detail = format!(
-                                "project `{proj_id}` has incomplete files ({})",
-                                crate::format_path_list(&snap.incomplete_paths)
+                                "project `{proj_id}` has incomplete files{}",
+                                snap.incomplete_suffix()
                             );
                             if !snapshot.foreign.unreadable_details.contains(&detail) {
                                 snapshot.foreign.unreadable_details.push(detail);
@@ -793,7 +923,12 @@ impl App {
         if tasks.iter().all(|task| task.depends_on.is_empty()) {
             return Ok(BTreeMap::new());
         }
-        let snapshot = self.cached_dependency_snapshot()?;
+        let mut snapshot = self.cached_dependency_snapshot()?;
+        let all_links: Vec<String> = tasks
+            .iter()
+            .flat_map(|t| t.depends_on.iter().cloned())
+            .collect();
+        self.populate_foreign_cached(&mut snapshot, &all_links);
         let cfg = self.load_cached_project()?;
         Ok(Self::list_dependencies_with(tasks, false, &snapshot, &cfg))
     }
@@ -827,7 +962,8 @@ impl App {
         if task.depends_on.is_empty() {
             return Ok(Vec::new());
         }
-        let snapshot = self.cached_dependency_snapshot()?;
+        let mut snapshot = self.cached_dependency_snapshot()?;
+        self.populate_foreign_cached(&mut snapshot, &task.depends_on);
         let cfg = self.load_cached_project()?;
         Ok(Self::task_dependencies_with(task, &snapshot, &cfg))
     }
@@ -859,10 +995,16 @@ impl App {
         for dependency in deps {
             if let Some(reason) = dependency.reason {
                 if allow_missing_for_remote
-                    && (reason == "missing"
-                        || (reason == "invalid_dependency"
-                            && graph.is_terminal(&dependency.uid)
-                            && graph.invalid_only_due_to_missing(&dependency.uid)))
+                    && (matches!(
+                        reason,
+                        "missing"
+                            | "not_loaded_yet"
+                            | "not_found_in_source"
+                            | "unreadable_project"
+                            | "incomplete_snapshot"
+                    ) || (reason == "invalid_dependency"
+                        && graph.is_terminal(&dependency.uid)
+                        && graph.invalid_only_due_to_missing(&dependency.uid)))
                 {
                     continue;
                 }
@@ -934,22 +1076,33 @@ impl App {
                 "cannot resolve {project_id}/{key} from this project"
             )));
         };
-        let others = reader.other_projects()?;
-        let Some(info) = others.into_iter().find(|p| p.id == project_id) else {
+        let others = reader.other_project_ids()?;
+        let Some(info) = others.into_iter().find(|p| {
+            p.id == project_id
+                || reader.source_name().is_some_and(|src| {
+                    !project_id.contains('/') && p.id == format!("{src}/{project_id}")
+                })
+        }) else {
+            if let Some(src) = reader.source_name() {
+                return Err(AppError::Dependency(format!(
+                    "project `{project_id}` is not among the projects source `{src}` shows"
+                )));
+            }
             return Err(AppError::Dependency(format!(
                 "unknown project `{project_id}`"
             )));
         };
-        if !info.is_local {
+        if reader.source_name().is_none() && !info.is_local {
             return Err(AppError::Dependency(format!(
                 "cannot depend on `{project_id}`: prerequisites must be in a local project on this machine"
             )));
         }
-        let snap = reader.read_project_fresh(project_id)?;
+        let resolved_id = info.id;
+        let snap = reader.read_project_fresh(&resolved_id)?;
         if !snap.complete {
             return Err(AppError::Dependency(format!(
-                "cannot resolve {project_id}/{key}: project `{project_id}` has incomplete files ({})",
-                crate::format_path_list(&snap.incomplete_paths)
+                "cannot resolve {resolved_id}/{key}: project `{resolved_id}` has incomplete files{}",
+                snap.incomplete_suffix()
             )));
         }
         let matching: Vec<&Task> = snap.tasks.iter().filter(|t| t.key == *key).collect();
@@ -962,14 +1115,14 @@ impl App {
                     .find(|t| {
                         t.key.number == key.number && t.key.prefix.eq_ignore_ascii_case(&key.prefix)
                     })
-                    .map(|t| format!("; did you mean {project_id}/{}?", t.key))
+                    .map(|t| format!("; did you mean {resolved_id}/{}?", t.key))
                     .unwrap_or_default();
                 Err(AppError::Dependency(format!(
-                    "no task with key {project_id}/{key}{ci_hint}"
+                    "no task with key {resolved_id}/{key}{ci_hint}"
                 )))
             }
             _ => Err(AppError::Dependency(format!(
-                "{project_id}/{key} matches multiple tasks; repair duplicate keys first"
+                "{resolved_id}/{key} matches multiple tasks; repair duplicate keys first"
             ))),
         }
     }
@@ -981,10 +1134,11 @@ impl App {
             )));
         };
         let others = reader.other_projects()?;
+        let is_source = reader.source_name().is_some();
         let local_matches: Vec<&ForeignProjectInfo> = others
             .iter()
             .filter(|p| {
-                p.is_local
+                (is_source || p.is_local)
                     && p.id != self.project
                     && p.prefix
                         .as_deref()
@@ -996,9 +1150,9 @@ impl App {
                 let snap = reader.read_project_fresh(&only.id)?;
                 if !snap.complete {
                     return Err(AppError::Dependency(format!(
-                        "cannot resolve {key}: project `{}` has incomplete files ({})",
+                        "cannot resolve {key}: project `{}` has incomplete files{}",
                         only.id,
-                        crate::format_path_list(&snap.incomplete_paths)
+                        snap.incomplete_suffix()
                     )));
                 }
                 let exact: Vec<&Task> = snap.tasks.iter().filter(|t| t.key == *key).collect();
@@ -1025,6 +1179,11 @@ impl App {
                 )))
             }
             [] => {
+                if let Some(src) = reader.source_name() {
+                    return Err(AppError::Dependency(format!(
+                        "{key} does not match any project source `{src}` shows"
+                    )));
+                }
                 if let Some(remote) = others.iter().find(|p| {
                     !p.is_local
                         && p.prefix
@@ -1041,6 +1200,14 @@ impl App {
                 )))
             }
             many => {
+                if reader.source_name().is_some() {
+                    let names: Vec<String> =
+                        many.iter().map(|p| format!("{}/{key}", p.id)).collect();
+                    return Err(AppError::Dependency(format!(
+                        "{key} matches multiple projects ({}) — pass <source>/<project>/{key}",
+                        names.join(", ")
+                    )));
+                }
                 let names: Vec<&str> = many.iter().map(|p| p.id.as_str()).collect();
                 Err(AppError::Dependency(format!(
                     "{key} matches multiple projects ({}) — pass <project>/{key}",
@@ -1190,9 +1357,12 @@ impl App {
                 }
             }
         }
-        if let Some(reader) = &self.foreign_reader {
+        let is_remote = self.backend.is_remote();
+        if (!is_remote || !self.backend.rechecks_claims())
+            && let Some(reader) = &self.foreign_reader
+        {
             for info in reader.other_projects()? {
-                if !info.is_local || info.id == self.project {
+                if (!is_remote && !info.is_local) || info.id == self.project {
                     continue;
                 }
                 let snap = match reader.read_project_fresh(&info.id) {
@@ -1212,9 +1382,9 @@ impl App {
                 if !snap.complete {
                     if info.is_served {
                         return Err(AppError::Dependency(format!(
-                            "cannot check references from project `{}` ({})",
+                            "cannot check references from project `{}`{}",
                             info.id,
-                            crate::format_path_list(&snap.incomplete_paths)
+                            snap.incomplete_suffix()
                         )));
                     }
                     return Err(AppError::Dependency(
@@ -1258,5 +1428,510 @@ impl App {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    use cadet_backend_markdown::MarkdownBackend;
+    use cadet_core::{Backend, Priority};
+    use cadet_store_sqlite::SqliteIndex;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingReader {
+        source: Option<String>,
+        peers: Vec<ForeignProjectInfo>,
+        snaps: BTreeMap<String, ForeignProjectSnapshot>,
+        other_calls: AtomicUsize,
+        read_calls: AtomicUsize,
+    }
+
+    impl ForeignProjectReader for CountingReader {
+        fn source_name(&self) -> Option<&str> {
+            self.source.as_deref()
+        }
+
+        fn cached_source_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+            Ok(self.peers.clone())
+        }
+
+        fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+            self.other_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.peers.clone())
+        }
+
+        fn read_project_fresh(&self, project_id: &str) -> Result<ForeignProjectSnapshot, AppError> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            self.snaps
+                .get(project_id)
+                .cloned()
+                .ok_or_else(|| BackendError::Io(format!("unreachable {project_id}")).into())
+        }
+    }
+
+    fn make_task(uid: &TaskUid, prefix: &str, num: u32, state: &str, deps: Vec<String>) -> Task {
+        Task {
+            uid: uid.clone(),
+            key: TaskKey {
+                prefix: prefix.into(),
+                number: num,
+            },
+            title: format!("Task {num}"),
+            state: state.into(),
+            priority: Priority::Normal,
+            tags: Vec::new(),
+            due: None,
+            created: jiff::Timestamp::UNIX_EPOCH,
+            updated: jiff::Timestamp::UNIX_EPOCH,
+            depends_on: deps,
+            fields: BTreeMap::new(),
+            body: String::new(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+        }
+    }
+
+    #[test]
+    fn list_eligibility_with_ten_links_into_one_neighbour_reads_it_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let alf_dir = dir.path().join("alf");
+        std::fs::create_dir_all(&alf_dir).unwrap();
+        std::fs::write(
+            alf_dir.join("project.toml"),
+            "[project]\nid = \"studio/alf\"\nname = \"Alf\"\nprefix = \"ALF\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+        let backend = MarkdownBackend::new(alf_dir);
+        let target_uids: Vec<TaskUid> = (0..10).map(|_| TaskUid::generate()).collect();
+        let target_tasks: Vec<Task> = target_uids
+            .iter()
+            .enumerate()
+            .map(|(i, u)| make_task(u, "BET", (i + 1) as u32, "done", Vec::new()))
+            .collect();
+
+        for (i, tu) in target_uids.iter().enumerate() {
+            let t = make_task(
+                &TaskUid::generate(),
+                "ALF",
+                (i + 1) as u32,
+                "todo",
+                vec![tu.as_str().to_string()],
+            );
+            backend.put(t, None, Default::default()).unwrap();
+        }
+
+        let reader = Arc::new(CountingReader {
+            source: Some("studio".into()),
+            peers: vec![ForeignProjectInfo {
+                id: "studio/bet".into(),
+                prefix: Some("BET".into()),
+                is_local: false,
+                is_served: true,
+            }],
+            snaps: BTreeMap::from([(
+                "studio/bet".into(),
+                ForeignProjectSnapshot {
+                    complete: true,
+                    incomplete_paths: Vec::new(),
+                    terminal: vec!["done".into()],
+                    tasks: target_tasks,
+                    unsafe_uids: BTreeSet::new(),
+                    unidentified: Vec::new(),
+                },
+            )]),
+            other_calls: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+        });
+
+        let app = App::new(Box::new(backend), index, None, "studio/alf".into())
+            .with_foreign_reader(reader.clone());
+        app.reconcile(0).unwrap();
+        let local_summaries = app.list(true).unwrap();
+        let elig = app.list_eligibility(&local_summaries).unwrap();
+        assert_eq!(elig.len(), 10);
+        assert!(elig.values().all(|e| e.is_eligible));
+        assert_eq!(reader.other_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(reader.read_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cached_source_resolution_uses_index_without_network_and_distinguishes_unloaded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+
+        let bet_uid = TaskUid::generate();
+        let other_uid = TaskUid::generate();
+        let missing_uid = TaskUid::generate();
+        let bet_task = make_task(&bet_uid, "BET", 1, "shipped", Vec::new());
+        let other_task = make_task(&other_uid, "OTH", 1, "done", Vec::new());
+
+        index.cache_tasks("studio/bet", &[bet_task]).unwrap();
+        index.record_sync("studio/bet", 1000).unwrap();
+        index
+            .cache_project_config(
+                "studio/bet",
+                "[project]\nid = \"studio/bet\"\nprefix = \"BET\"\n\n[workflow]\nstates = [\"todo\", \"shipped\"]\ninitial = \"todo\"\nterminal = [\"shipped\"]\n",
+            )
+            .unwrap();
+        index.cache_tasks("other/bet", &[other_task]).unwrap();
+        index
+            .cache_project_config(
+                "other/bet",
+                "[project]\nid = \"other/bet\"\nprefix = \"OTH\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+            )
+            .unwrap();
+
+        let local_task = make_task(
+            &TaskUid::generate(),
+            "ALF",
+            1,
+            "todo",
+            vec![
+                bet_uid.as_str().to_string(),
+                other_uid.as_str().to_string(),
+                missing_uid.as_str().to_string(),
+            ],
+        );
+        index
+            .cache_tasks("studio/alf", std::slice::from_ref(&local_task))
+            .unwrap();
+        index
+            .cache_project_config(
+                "studio/alf",
+                "[project]\nid = \"studio/alf\"\nprefix = \"ALF\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+            )
+            .unwrap();
+        index.record_sync("studio/alf", 1000).unwrap();
+
+        let reader = Arc::new(CountingReader {
+            source: Some("studio".into()),
+            peers: vec![
+                ForeignProjectInfo {
+                    id: "studio/bet".into(),
+                    prefix: Some("BET".into()),
+                    is_local: false,
+                    is_served: true,
+                },
+                ForeignProjectInfo {
+                    id: "studio/gam".into(),
+                    prefix: Some("GAM".into()),
+                    is_local: false,
+                    is_served: true,
+                },
+            ],
+            snaps: BTreeMap::new(),
+            other_calls: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+        });
+
+        let app =
+            App::only_cached_remote(index, "studio/alf".into()).with_foreign_reader(reader.clone());
+        let deps = app.cached_task_dependencies(&local_task).unwrap();
+        assert_eq!(deps[0].project.as_deref(), Some("studio/bet"));
+        assert_eq!(deps[0].reason, None);
+        assert_eq!(deps[1].reason, Some("not_loaded_yet"));
+        assert_eq!(deps[2].reason, Some("not_loaded_yet"));
+        assert_eq!(reader.other_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(reader.read_calls.load(Ordering::SeqCst), 0);
+    }
+
+    struct RemoteNoRecheckBackend(MarkdownBackend);
+
+    impl Backend for RemoteNoRecheckBackend {
+        fn load_project(&self) -> Result<cadet_core::ProjectConfig, BackendError> {
+            self.0.load_project()
+        }
+        fn save_project(&self, cfg: cadet_core::ProjectConfig) -> Result<(), BackendError> {
+            self.0.save_project(cfg)
+        }
+        fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
+            self.0.get(uid)
+        }
+        fn put(
+            &self,
+            task: Task,
+            expected: Option<cadet_core::Revision>,
+            options: cadet_core::PutOptions,
+        ) -> Result<cadet_core::Revision, BackendError> {
+            self.0.put(task, expected, options)
+        }
+        fn delete(
+            &self,
+            uid: TaskUid,
+            expected: Option<cadet_core::Revision>,
+        ) -> Result<(), BackendError> {
+            self.0.delete(uid, expected)
+        }
+        fn adopt(
+            &self,
+            path: String,
+            uid: TaskUid,
+            key: TaskKey,
+            now: jiff::Timestamp,
+        ) -> Result<Task, BackendError> {
+            self.0.adopt(path, uid, key, now)
+        }
+        fn scan(
+            &self,
+            since: Option<cadet_core::Cursor>,
+        ) -> Result<cadet_core::ChangeSet, BackendError> {
+            self.0.scan(since)
+        }
+        fn has_authoritative_snapshots(&self) -> bool {
+            true
+        }
+        fn is_remote(&self) -> bool {
+            true
+        }
+        fn rechecks_claims(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn check_deletion_dependencies_checks_source_peers_when_server_does_not_recheck_claims() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bet_dir = dir.path().join("bet");
+        std::fs::create_dir_all(&bet_dir).unwrap();
+        std::fs::write(
+            bet_dir.join("project.toml"),
+            "[project]\nid = \"studio/bet\"\nname = \"Bet\"\nprefix = \"BET\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+        let backend = RemoteNoRecheckBackend(MarkdownBackend::new(bet_dir.clone()));
+        let bet_task = make_task(&TaskUid::generate(), "BET", 1, "todo", Vec::new());
+        backend
+            .put(bet_task.clone(), None, Default::default())
+            .unwrap();
+        index.record_sync("studio/bet", 1000).unwrap();
+
+        let alf_uid = TaskUid::generate();
+        let alf_task = make_task(
+            &alf_uid,
+            "ALF",
+            1,
+            "todo",
+            vec![bet_task.uid.as_str().to_string()],
+        );
+        let reader_refusing = Arc::new(CountingReader {
+            source: Some("studio".into()),
+            peers: vec![ForeignProjectInfo {
+                id: "studio/alf".into(),
+                prefix: Some("ALF".into()),
+                is_local: false,
+                is_served: true,
+            }],
+            snaps: BTreeMap::from([(
+                "studio/alf".into(),
+                ForeignProjectSnapshot {
+                    complete: true,
+                    incomplete_paths: Vec::new(),
+                    terminal: vec!["done".into()],
+                    tasks: vec![alf_task],
+                    unsafe_uids: BTreeSet::new(),
+                    unidentified: Vec::new(),
+                },
+            )]),
+            other_calls: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+        });
+        let app_refusing = App::new(Box::new(backend), index, None, "studio/bet".into())
+            .with_foreign_reader(reader_refusing);
+        let err = app_refusing
+            .check_deletion_dependencies(std::slice::from_ref(&bet_task))
+            .unwrap_err();
+        assert!(
+            matches!(err, AppError::Dependency(ref msg) if msg.contains("ALF-1") && msg.contains("studio/alf")),
+            "{err}"
+        );
+
+        let reader_unlinked = Arc::new(CountingReader {
+            source: Some("studio".into()),
+            peers: vec![ForeignProjectInfo {
+                id: "studio/alf".into(),
+                prefix: Some("ALF".into()),
+                is_local: false,
+                is_served: true,
+            }],
+            snaps: BTreeMap::from([(
+                "studio/alf".into(),
+                ForeignProjectSnapshot {
+                    complete: true,
+                    incomplete_paths: Vec::new(),
+                    terminal: vec!["done".into()],
+                    tasks: vec![make_task(&alf_uid, "ALF", 1, "todo", Vec::new())],
+                    unsafe_uids: BTreeSet::new(),
+                    unidentified: Vec::new(),
+                },
+            )]),
+            other_calls: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+        });
+        let app_ok = App::new(
+            Box::new(RemoteNoRecheckBackend(MarkdownBackend::new(bet_dir))),
+            SqliteIndex::open(&dir.path().join("index.db")).unwrap(),
+            None,
+            "studio/bet".into(),
+        )
+        .with_foreign_reader(reader_unlinked);
+        app_ok.check_deletion_dependencies(&[bet_task]).unwrap();
+    }
+
+    #[test]
+    fn renamed_source_project_ignores_stale_unlisted_index_rows_for_local_dup_and_listed_prereq() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let alf_dir = dir.path().join("alf");
+        std::fs::create_dir_all(&alf_dir).unwrap();
+        std::fs::write(
+            alf_dir.join("project.toml"),
+            "[project]\nid = \"studio/alf\"\nname = \"Alf\"\nprefix = \"ALF\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+        let backend = MarkdownBackend::new(alf_dir);
+
+        let bet_uid = TaskUid::generate();
+        let old_only_uid = TaskUid::generate();
+        let local_prereq = make_task(&TaskUid::generate(), "ALF", 1, "done", Vec::new());
+        backend
+            .put(local_prereq.clone(), None, Default::default())
+            .unwrap();
+        let main_task = make_task(
+            &TaskUid::generate(),
+            "ALF",
+            2,
+            "todo",
+            vec![
+                local_prereq.uid.as_str().to_string(),
+                bet_uid.as_str().to_string(),
+            ],
+        );
+        backend
+            .put(main_task.clone(), None, Default::default())
+            .unwrap();
+        let fallback_task = make_task(
+            &TaskUid::generate(),
+            "ALF",
+            3,
+            "todo",
+            vec![old_only_uid.as_str().to_string()],
+        );
+        backend
+            .put(fallback_task.clone(), None, Default::default())
+            .unwrap();
+
+        // Stale unlisted project studio/oldbet holds local_prereq, bet_uid, and old_only_uid.
+        index
+            .cache_tasks(
+                "studio/oldbet",
+                &[
+                    make_task(&local_prereq.uid, "OLD", 1, "todo", Vec::new()),
+                    make_task(&bet_uid, "OLD", 2, "todo", Vec::new()),
+                    make_task(&old_only_uid, "OLD", 3, "todo", Vec::new()),
+                ],
+            )
+            .unwrap();
+        // Listed renamed project studio/bet2 holds bet_uid as done.
+        let bet_task = make_task(&bet_uid, "BET", 1, "done", Vec::new());
+        index
+            .cache_tasks("studio/bet2", std::slice::from_ref(&bet_task))
+            .unwrap();
+
+        let reader = Arc::new(CountingReader {
+            source: Some("studio".into()),
+            peers: vec![ForeignProjectInfo {
+                id: "studio/bet2".into(),
+                prefix: Some("BET".into()),
+                is_local: false,
+                is_served: true,
+            }],
+            snaps: BTreeMap::from([(
+                "studio/bet2".into(),
+                ForeignProjectSnapshot {
+                    complete: true,
+                    incomplete_paths: Vec::new(),
+                    terminal: vec!["done".into()],
+                    tasks: vec![bet_task],
+                    unsafe_uids: BTreeSet::new(),
+                    unidentified: Vec::new(),
+                },
+            )]),
+            other_calls: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+        });
+
+        let app = App::new(Box::new(backend), index, None, "studio/alf".into())
+            .with_foreign_reader(reader);
+        app.reconcile(1000).unwrap();
+        let tasks = app.list(true).unwrap();
+        let listed = app.list_eligibility(&tasks).unwrap();
+        let main_elig = &listed[main_task.uid.as_str()];
+        assert!(
+            main_elig.is_eligible,
+            "stale unlisted studio/oldbet must not block local_prereq or listed studio/bet2: {:?}",
+            main_elig.waits
+        );
+        let fallback_elig = &listed[fallback_task.uid.as_str()];
+        assert!(!fallback_elig.is_eligible);
+        assert_eq!(fallback_elig.waits[0].reason, Some("unreadable_project"));
+        assert_eq!(
+            fallback_elig.waits[0].project.as_deref(),
+            Some("studio/oldbet")
+        );
+    }
+
+    #[test]
+    fn incomplete_foreign_snapshot_without_paths_omits_empty_brackets() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let alf_dir = dir.path().join("alf");
+        std::fs::create_dir_all(&alf_dir).unwrap();
+        std::fs::write(
+            alf_dir.join("project.toml"),
+            "[project]\nid = \"studio/alf\"\nname = \"Alf\"\nprefix = \"ALF\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+        let backend = MarkdownBackend::new(alf_dir);
+
+        let reader = Arc::new(CountingReader {
+            source: Some("studio".into()),
+            peers: vec![ForeignProjectInfo {
+                id: "studio/bet".into(),
+                prefix: Some("BET".into()),
+                is_local: false,
+                is_served: true,
+            }],
+            snaps: BTreeMap::from([(
+                "studio/bet".into(),
+                ForeignProjectSnapshot {
+                    complete: false,
+                    incomplete_paths: Vec::new(),
+                    terminal: vec!["done".into()],
+                    tasks: Vec::new(),
+                    unsafe_uids: BTreeSet::new(),
+                    unidentified: Vec::new(),
+                },
+            )]),
+            other_calls: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+        });
+
+        let app = App::new(Box::new(backend), index, None, "studio/alf".into())
+            .with_foreign_reader(reader);
+        let err = app
+            .dependency_target(&TaskKey {
+                prefix: "BET".into(),
+                number: 1,
+            })
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("has incomplete files") && !msg.contains("()"),
+            "{msg}"
+        );
     }
 }

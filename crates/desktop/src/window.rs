@@ -3142,12 +3142,7 @@ impl CadetWindow {
             let tasks = &outcome.snapshot.tasks;
             !is_warning && !tasks.iter().any(|row| row.summary.uid == *uid)
         });
-        if self
-            .model
-            .apply_project_snapshot(generation, outcome.snapshot)
-        {
-            self.sync_watcher_project(project_id);
-            self.schedule_grace_timer(window, cx);
+        if self.apply_snapshot_and_refresh_dependents(generation, outcome.snapshot, window, cx) {
             self.sync_detail_can_undo_from_snapshot(project_id);
         }
         match open_task_is_gone {
@@ -3789,9 +3784,8 @@ impl CadetWindow {
                 result,
             } => match result {
                 Ok(snapshot) => {
-                    if self.model.apply_project_snapshot(generation, snapshot) {
-                        self.sync_watcher_project(&project_id);
-                        self.schedule_grace_timer(window, cx);
+                    if self.apply_snapshot_and_refresh_dependents(generation, snapshot, window, cx)
+                    {
                         self.sync_detail_can_undo_from_snapshot(&project_id);
                         if self.detail_editor.is_some()
                             && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
@@ -3808,6 +3802,11 @@ impl CadetWindow {
                     self.schedule_grace_timer(window, cx);
                 }
             },
+            WorkerEvent::EligibilityRefreshed { project_id, result } => {
+                if let Ok(elig_map) = result {
+                    self.apply_cached_eligibility(&project_id, &elig_map, cx);
+                }
+            }
             WorkerEvent::DetailLoaded {
                 project_id,
                 uid,
@@ -4181,12 +4180,12 @@ impl CadetWindow {
                 result,
             } => match result {
                 Ok(outcome) => {
-                    if self
-                        .model
-                        .apply_project_snapshot(generation, outcome.snapshot)
-                    {
-                        self.sync_watcher_project(&project_id);
-                        self.schedule_grace_timer(window, cx);
+                    if self.apply_snapshot_and_refresh_dependents(
+                        generation,
+                        outcome.snapshot,
+                        window,
+                        cx,
+                    ) {
                         self.sync_detail_can_undo_from_snapshot(&project_id);
                     }
                     self.show_toast(outcome.message, false, cx);
@@ -4370,6 +4369,123 @@ impl CadetWindow {
         cx.notify();
     }
 
+    fn project_task_states(&self, project_id: &str) -> std::collections::BTreeMap<String, String> {
+        self.model
+            .project_snapshot(project_id)
+            .map(|snap| {
+                snap.tasks
+                    .iter()
+                    .map(|t| (t.summary.uid.clone(), t.summary.state.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn refresh_dependents_if_changed(
+        &mut self,
+        project_id: &str,
+        prev_states: &std::collections::BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(changed_snap) = self.model.project_snapshot(project_id) else {
+            return;
+        };
+        let curr_states: std::collections::BTreeMap<String, String> = changed_snap
+            .tasks
+            .iter()
+            .map(|t| (t.summary.uid.clone(), t.summary.state.clone()))
+            .collect();
+        if &curr_states == prev_states {
+            return;
+        }
+        let changed_source = changed_snap.project.source.clone();
+        let mut uids: HashSet<String> = prev_states.keys().cloned().collect();
+        uids.extend(curr_states.keys().cloned());
+        let dependents: Vec<(String, Option<String>)> = self
+            .model
+            .snapshot
+            .projects
+            .iter()
+            .filter(|snap| snap.project.id != project_id && snap.project.source == changed_source)
+            .filter(|snap| {
+                snap.tasks.iter().any(|row| {
+                    row.summary.depends_on.iter().any(|raw| {
+                        cadet_core::TaskUid::parse(raw).is_some_and(|u| uids.contains(u.as_str()))
+                    })
+                })
+            })
+            .map(|snap| (snap.project.id.clone(), snap.project.source.clone()))
+            .collect();
+        let today = self.today();
+        for (dep_id, dep_source) in dependents {
+            let cmd = if dep_source.is_some() {
+                WorkerCommand::RefreshCachedEligibility { project_id: dep_id }
+            } else {
+                let generation = self.model.next_project_gen(&dep_id);
+                WorkerCommand::RefreshProject {
+                    project_id: dep_id,
+                    generation,
+                    today,
+                }
+            };
+            self.send_worker(cmd);
+        }
+        cx.notify();
+    }
+
+    fn apply_cached_eligibility(
+        &mut self,
+        project_id: &str,
+        elig_map: &std::collections::BTreeMap<String, crate::service::CachedTaskEligibility>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snap) = self
+            .model
+            .snapshot
+            .projects
+            .iter_mut()
+            .find(|p| p.project.id == project_id)
+        else {
+            return;
+        };
+        let mut any_updated = false;
+        for row in &mut snap.tasks {
+            if let Some(entry) = elig_map.get(&row.summary.uid)
+                && entry.depends_on == row.summary.depends_on
+            {
+                row.waits = entry.eligibility.waits.clone();
+                row.is_eligible = entry.eligibility.is_eligible;
+                row.eligibility_unknown = entry.eligibility.eligibility_unknown;
+                any_updated = true;
+            }
+        }
+        if any_updated
+            && self.detail_editor.is_some()
+            && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
+        {
+            self.redraw_active_detail(cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_snapshot_and_refresh_dependents(
+        &mut self,
+        generation: u64,
+        snapshot: ProjectSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let project_id = snapshot.project.id.clone();
+        let prev_states = self.project_task_states(&project_id);
+        if !self.model.apply_project_snapshot(generation, snapshot) {
+            return false;
+        }
+        self.sync_watcher_project(&project_id);
+        self.schedule_grace_timer(window, cx);
+        self.refresh_dependents_if_changed(&project_id, &prev_states, cx);
+        true
+    }
+
     fn show_own_change(
         &mut self,
         generation: u64,
@@ -4377,12 +4493,7 @@ impl CadetWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let project_id = snapshot.project.id.clone();
-        if !self.model.apply_project_snapshot(generation, snapshot) {
-            return;
-        }
-        self.sync_watcher_project(&project_id);
-        self.schedule_grace_timer(window, cx);
+        self.apply_snapshot_and_refresh_dependents(generation, snapshot, window, cx);
     }
 
     fn ask_new_sources(&mut self, cx: &mut Context<Self>) {
@@ -9504,6 +9615,640 @@ type = "list<string>"
         vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-z").unwrap());
         wait_until(&mut vcx, Duration::from_secs(5), |_| {
             std::fs::read(&task_path).unwrap() == task_bytes_before
+        });
+    }
+
+    fn make_remote_row(
+        project_id: &str,
+        project_name: &str,
+        prefix: &str,
+        uid: &str,
+        num: u32,
+        state: &str,
+        deps: Vec<String>,
+    ) -> crate::service::TaskRow {
+        crate::service::TaskRow {
+            project_id: project_id.into(),
+            project_name: project_name.into(),
+            project_prefix: prefix.into(),
+            backend: cadet_registry::BackendKind::Remote,
+            summary: cadet_store_sqlite::TaskSummary {
+                uid: uid.into(),
+                key: cadet_core::TaskKey::new(prefix, num),
+                title: format!("{project_name} {num}"),
+                state: state.into(),
+                due: None,
+                priority: cadet_core::Priority::Normal,
+                tags: Vec::new(),
+                depends_on: deps,
+                fields: std::collections::BTreeMap::new(),
+                updated: None,
+            },
+            waits: Vec::new(),
+            is_eligible: true,
+            eligibility_unknown: false,
+            is_terminal: state == "done",
+            is_overdue: false,
+            is_due_today: false,
+        }
+    }
+
+    fn remote_project_cfg(id: &str, prefix: &str) -> cadet_core::ProjectConfig {
+        cadet_core::ProjectConfig::parse(&format!(
+            "[project]\nid = \"{id}\"\nprefix = \"{prefix}\"\n\n[workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+        ))
+        .unwrap()
+    }
+
+    fn seed_cached_source_pair(
+        home: &Path,
+        alf_tasks: &[(&str, u32, &str, Vec<String>)],
+        bet_tasks: &[(&str, u32, &str, Vec<String>)],
+    ) {
+        std::fs::create_dir_all(home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "[sources.studio]\ntype = \"cadet\"\nurl = \"http://127.0.0.1:1\"\n",
+        )
+        .unwrap();
+        let reg = Registry::load_from(home.to_path_buf()).unwrap();
+        let index = cadet_store_sqlite::SqliteIndex::open(&reg.index_path()).unwrap();
+        index
+            .record_listing(
+                "studio",
+                "http://127.0.0.1:1",
+                &["alf".into(), "bet".into()],
+                1000,
+            )
+            .unwrap();
+        let cache_one = |proj_id: &str,
+                         remote_name: &str,
+                         prefix: &str,
+                         rows: &[(&str, u32, &str, Vec<String>)]| {
+            let proj = reg.source_project("studio", remote_name).unwrap();
+            index.bind_source(proj_id, &proj.location(), None).unwrap();
+            index
+                    .cache_project_config(
+                        proj_id,
+                        &format!(
+                            "[project]\nid = \"{proj_id}\"\nprefix = \"{prefix}\"\n\n[workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+                        ),
+                    )
+                    .unwrap();
+            let tasks: Vec<cadet_core::Task> = rows
+                .iter()
+                .map(|(uid, num, state, deps)| cadet_core::Task {
+                    uid: cadet_core::TaskUid::parse(uid).unwrap(),
+                    key: cadet_core::TaskKey::new(prefix, *num),
+                    title: format!("{prefix} {num}"),
+                    state: (*state).into(),
+                    priority: cadet_core::Priority::Normal,
+                    tags: Vec::new(),
+                    due: None,
+                    depends_on: deps.clone(),
+                    created: jiff::Timestamp::UNIX_EPOCH,
+                    updated: jiff::Timestamp::UNIX_EPOCH,
+                    fields: std::collections::BTreeMap::new(),
+                    possible_duplicate_of: None,
+                    renumbered_from: None,
+                    body: String::new(),
+                })
+                .collect();
+            index.cache_upsert_tasks(proj_id, &tasks).unwrap();
+            index.record_sync(proj_id, 1000).unwrap();
+            index.record_snapshot(proj_id, "cached-hash").unwrap();
+            assert!(cadet_sources::open_cached(&reg, &proj).unwrap().is_some());
+        };
+        cache_one("studio/alf", "alf", "ALF", alf_tasks);
+        cache_one("studio/bet", "bet", "BET", bet_tasks);
+    }
+
+    fn remote_snapshot(
+        id: &str,
+        remote_name: &str,
+        prefix: &str,
+        tasks: Vec<crate::service::TaskRow>,
+        problem: Option<crate::remote::RemoteProblem>,
+    ) -> ProjectSnapshot {
+        ProjectSnapshot {
+            project: Project {
+                id: id.into(),
+                backend: BackendKind::Remote,
+                path: None,
+                place: None,
+                url: Some("http://127.0.0.1:1".into()),
+                source: Some("studio".into()),
+                token_env: None,
+                remote_project: Some(remote_name.into()),
+                dirs: Vec::new(),
+            },
+            config: Some(remote_project_cfg(id, prefix)),
+            tasks,
+            warnings: Vec::new(),
+            error: None,
+            pending_adoption: 0,
+            earliest_pending_since_ms: None,
+            can_undo: false,
+            reconciled_clean: true,
+            known_paths: HashSet::new(),
+            remote: Some(crate::remote::RemoteState {
+                synced_ms: Some(1000),
+                listed: true,
+                problem,
+            }),
+        }
+    }
+
+    #[gpui::test]
+    fn source_project_loaded_refreshes_dependent_waits_and_detail_without_dropping_in_flight_or_listed(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().to_path_buf();
+        let alf_uid1 = cadet_core::TaskUid::generate().as_str().to_string();
+        let alf_uid2 = cadet_core::TaskUid::generate().as_str().to_string();
+        let bet_uid1 = cadet_core::TaskUid::generate().as_str().to_string();
+        let bet_uid2 = cadet_core::TaskUid::generate().as_str().to_string();
+
+        seed_cached_source_pair(
+            &home,
+            &[
+                (&alf_uid1, 1, "doing", Vec::new()),
+                (
+                    &alf_uid2,
+                    2,
+                    "todo",
+                    vec![bet_uid1.clone(), bet_uid2.clone()],
+                ),
+            ],
+            &[
+                (&bet_uid1, 1, "done", Vec::new()),
+                (&bet_uid2, 2, "todo", Vec::new()),
+            ],
+        );
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| w.model.snapshot.projects.len() == 2)
+        });
+
+        let mut t2 = make_remote_row(
+            "studio/alf",
+            "Alpha",
+            "ALF",
+            &alf_uid2,
+            2,
+            "todo",
+            vec![bet_uid1.clone(), bet_uid2.clone()],
+        );
+        t2.is_eligible = false;
+        let wait1 = cadet_core::Dependency {
+            uid: bet_uid1.clone(),
+            project: Some("studio/bet".into()),
+            key: Some("BET-1".into()),
+            title: Some("BET 1".into()),
+            state: Some("todo".into()),
+            reason: Some("unfinished"),
+        };
+        let wait2 = cadet_core::Dependency {
+            uid: bet_uid2.clone(),
+            project: Some("studio/bet".into()),
+            key: Some("BET-2".into()),
+            title: Some("BET 2".into()),
+            state: Some("todo".into()),
+            reason: Some("unfinished"),
+        };
+        t2.waits = vec![wait1.clone(), wait2.clone()];
+
+        let mut alf_snap = remote_snapshot(
+            "studio/alf",
+            "alf",
+            "ALF",
+            vec![
+                make_remote_row(
+                    "studio/alf",
+                    "Alpha",
+                    "ALF",
+                    &alf_uid1,
+                    1,
+                    "doing",
+                    Vec::new(),
+                ),
+                t2,
+            ],
+            Some(crate::remote::RemoteProblem {
+                kind: crate::remote::ProblemKind::Unreachable,
+                detail: "offline".into(),
+            }),
+        );
+        let bet_before = remote_snapshot(
+            "studio/bet",
+            "bet",
+            "BET",
+            vec![
+                make_remote_row(
+                    "studio/bet",
+                    "Beta",
+                    "BET",
+                    &bet_uid1,
+                    1,
+                    "todo",
+                    Vec::new(),
+                ),
+                make_remote_row(
+                    "studio/bet",
+                    "Beta",
+                    "BET",
+                    &bet_uid2,
+                    2,
+                    "todo",
+                    Vec::new(),
+                ),
+            ],
+            None,
+        );
+        let bet_after = remote_snapshot(
+            "studio/bet",
+            "bet",
+            "BET",
+            vec![
+                make_remote_row(
+                    "studio/bet",
+                    "Beta",
+                    "BET",
+                    &bet_uid1,
+                    1,
+                    "done",
+                    Vec::new(),
+                ),
+                make_remote_row(
+                    "studio/bet",
+                    "Beta",
+                    "BET",
+                    &bet_uid2,
+                    2,
+                    "todo",
+                    Vec::new(),
+                ),
+            ],
+            None,
+        );
+
+        let gen_alf = vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.model.snapshot.projects = vec![alf_snap.clone(), bet_before.clone()];
+                let ga = w.model.next_project_gen("studio/alf");
+                assert!(w.model.apply_project_snapshot(ga, alf_snap.clone()));
+                let gb_init = w.model.next_project_gen("studio/bet");
+                assert!(w.model.apply_project_snapshot(gb_init, bet_before));
+
+                w.model.route = Route::Detail(TaskRef {
+                    project_id: "studio/alf".into(),
+                    uid: alf_uid2.clone(),
+                    key: cadet_core::TaskKey::new("ALF", 2),
+                });
+                let detail_task = cadet_core::Task {
+                    uid: cadet_core::TaskUid::parse(&alf_uid2).unwrap(),
+                    key: cadet_core::TaskKey::new("ALF", 2),
+                    title: "ALF 2".into(),
+                    state: "todo".into(),
+                    priority: cadet_core::Priority::Normal,
+                    tags: Vec::new(),
+                    due: None,
+                    depends_on: vec![bet_uid1.clone(), bet_uid2.clone()],
+                    created: jiff::Timestamp::UNIX_EPOCH,
+                    updated: jiff::Timestamp::UNIX_EPOCH,
+                    fields: std::collections::BTreeMap::new(),
+                    possible_duplicate_of: None,
+                    renumbered_from: None,
+                    body: String::new(),
+                };
+                let detail = crate::service::TaskDetailData {
+                    project: alf_snap.project.clone(),
+                    config: remote_project_cfg("studio/alf", "ALF"),
+                    revision: cadet_core::revision(&detail_task),
+                    task: detail_task,
+                    dependencies: vec![wait1, wait2],
+                    file_path: None,
+                    can_undo: false,
+                };
+                w.detail_editor = Some(DetailEditorState::new(detail, window, cx));
+
+                let gb = w.model.next_project_gen("studio/bet");
+                w.handle_worker_event(
+                    WorkerEvent::ProjectLoaded {
+                        project_id: "studio/bet".into(),
+                        generation: gb,
+                        result: Ok(bet_after),
+                    },
+                    window,
+                    cx,
+                );
+                ga
+            })
+        });
+
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| {
+                let snap = w.model.project_snapshot("studio/alf").unwrap();
+                let row_done = snap.tasks[1].waits.len() == 1
+                    && snap.tasks[1].waits[0].uid == bet_uid2
+                    && !snap.tasks[1].is_eligible;
+                let detail_done = w.detail_editor.as_ref().is_some_and(|e| {
+                    e.detail.dependencies.len() == 2
+                        && e.detail.dependencies[0].uid == bet_uid1
+                        && e.detail.dependencies[0].reason.is_none()
+                        && e.detail.dependencies[0].state.as_deref() == Some("done")
+                        && e.detail.dependencies[1].uid == bet_uid2
+                        && e.detail.dependencies[1].reason == Some("unfinished")
+                        && e.detail.dependencies[1].state.as_deref() == Some("todo")
+                });
+                row_done && detail_done
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let snap = w.model.project_snapshot("studio/alf").unwrap();
+                assert!(snap.remote.as_ref().unwrap().listed);
+                assert!(snap.remote.as_ref().unwrap().problem.is_some());
+                assert_eq!(snap.tasks[0].summary.state, "doing");
+
+                // Stale EligibilityRefreshed computed for older depends_on must be skipped.
+                let stale = std::collections::BTreeMap::from([(
+                    alf_uid2.clone(),
+                    crate::service::CachedTaskEligibility {
+                        depends_on: vec![bet_uid1.clone()],
+                        eligibility: cadet_app::TaskEligibility {
+                            waits: Vec::new(),
+                            is_eligible: true,
+                            eligibility_unknown: false,
+                        },
+                    },
+                )]);
+                w.handle_worker_event(
+                    WorkerEvent::EligibilityRefreshed {
+                        project_id: "studio/alf".into(),
+                        result: Ok(stale),
+                    },
+                    window,
+                    cx,
+                );
+                let after_stale = w.model.project_snapshot("studio/alf").unwrap();
+                assert!(!after_stale.tasks[1].is_eligible);
+                assert_eq!(after_stale.tasks[1].waits.len(), 1);
+            })
+        });
+
+        alf_snap.tasks[0].summary.state = "done".into();
+        vcx.update(|_, cx| {
+            view.update(cx, |w, _| {
+                assert!(w.model.apply_project_snapshot(gen_alf, alf_snap));
+                assert_eq!(
+                    w.model.project_snapshot("studio/alf").unwrap().tasks[0]
+                        .summary
+                        .state,
+                    "done"
+                );
+            })
+        });
+        let _ = handle;
+    }
+
+    #[gpui::test]
+    fn source_first_load_of_neighbour_clears_not_loaded_yet_on_dependent(cx: &mut TestAppContext) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().to_path_buf();
+        let alf_uid = cadet_core::TaskUid::generate().as_str().to_string();
+        let bet_uid = cadet_core::TaskUid::generate().as_str().to_string();
+
+        seed_cached_source_pair(
+            &home,
+            &[(&alf_uid, 1, "todo", vec![bet_uid.clone()])],
+            &[(&bet_uid, 1, "done", Vec::new())],
+        );
+
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| w.model.snapshot.projects.len() == 2)
+        });
+
+        let mut alf_row = make_remote_row(
+            "studio/alf",
+            "Alpha",
+            "ALF",
+            &alf_uid,
+            1,
+            "todo",
+            vec![bet_uid.clone()],
+        );
+        alf_row.is_eligible = false;
+        alf_row.waits = vec![cadet_core::Dependency {
+            uid: bet_uid.clone(),
+            project: Some("studio/bet".into()),
+            key: None,
+            title: None,
+            state: None,
+            reason: Some("not_loaded_yet"),
+        }];
+        let alf_snap = remote_snapshot("studio/alf", "alf", "ALF", vec![alf_row], None);
+        let bet_empty = remote_snapshot("studio/bet", "bet", "BET", Vec::new(), None);
+        let bet_snap = remote_snapshot(
+            "studio/bet",
+            "bet",
+            "BET",
+            vec![make_remote_row(
+                "studio/bet",
+                "Beta",
+                "BET",
+                &bet_uid,
+                1,
+                "done",
+                Vec::new(),
+            )],
+            None,
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.model.snapshot.projects = vec![alf_snap.clone(), bet_empty.clone()];
+                let ga = w.model.next_project_gen("studio/alf");
+                assert!(w.model.apply_project_snapshot(ga, alf_snap));
+                let gb_init = w.model.next_project_gen("studio/bet");
+                assert!(w.model.apply_project_snapshot(gb_init, bet_empty));
+
+                // First load of studio/bet (prev_states is empty).
+                let gb = w.model.next_project_gen("studio/bet");
+                w.handle_worker_event(
+                    WorkerEvent::ProjectLoaded {
+                        project_id: "studio/bet".into(),
+                        generation: gb,
+                        result: Ok(bet_snap),
+                    },
+                    window,
+                    cx,
+                );
+            })
+        });
+
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| {
+                let snap = w.model.project_snapshot("studio/alf").unwrap();
+                snap.tasks[0].is_eligible && snap.tasks[0].waits.is_empty()
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn local_project_loaded_refreshes_mutually_linked_dependent_and_comes_to_rest(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let today = jiff::civil::date(2026, 12, 25);
+        let md1 = svc
+            .create_task(
+                "md",
+                crate::service::CreateDraft {
+                    title: "MD 1".into(),
+                    ..Default::default()
+                },
+                today,
+            )
+            .unwrap();
+        let db1 = svc
+            .create_task(
+                "db",
+                crate::service::CreateDraft {
+                    title: "DB 1".into(),
+                    ..Default::default()
+                },
+                today,
+            )
+            .unwrap();
+        let db2 = svc
+            .create_task(
+                "db",
+                crate::service::CreateDraft {
+                    title: "DB 2".into(),
+                    ..Default::default()
+                },
+                today,
+            )
+            .unwrap();
+        svc.add_dependency("md", &md1.created.uid, "DB-1", today)
+            .unwrap();
+        svc.add_dependency("db", &db2.created.uid, "MD-1", today)
+            .unwrap();
+
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        let md_before = svc.load_project("md", today).unwrap();
+        let db_before = svc.load_project("db", today).unwrap();
+        assert!(!md_before.tasks[0].is_eligible);
+
+        svc.complete_task("db", &db1.created.uid, today).unwrap();
+        let db_after = svc.load_project("db", today).unwrap();
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.model.snapshot.projects.push(md_before.clone());
+                w.model.snapshot.projects.push(db_before.clone());
+                let gm = w.model.next_project_gen("md");
+                assert!(w.model.apply_project_snapshot(gm, md_before));
+                let gd_init = w.model.next_project_gen("db");
+                assert!(w.model.apply_project_snapshot(gd_init, db_before));
+
+                let gd = w.model.next_project_gen("db");
+                w.handle_worker_event(
+                    WorkerEvent::ProjectLoaded {
+                        project_id: "db".into(),
+                        generation: gd,
+                        result: Ok(db_after),
+                    },
+                    window,
+                    cx,
+                );
+            })
+        });
+
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| {
+                let snap = w.model.project_snapshot("md").unwrap();
+                snap.tasks[0].is_eligible && snap.tasks[0].waits.is_empty()
+            })
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            view.read_with(cx, |w, _| {
+                let snap = w.model.project_snapshot("md").unwrap();
+                assert!(snap.tasks[0].is_eligible);
+                assert!(snap.tasks[0].waits.is_empty());
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn undo_refreshes_dependent_project_waits(cx: &mut TestAppContext) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let today = jiff::civil::date(2026, 12, 25);
+        let md1 = svc
+            .create_task(
+                "md",
+                crate::service::CreateDraft {
+                    title: "MD 1".into(),
+                    ..Default::default()
+                },
+                today,
+            )
+            .unwrap();
+        let db1 = svc
+            .create_task(
+                "db",
+                crate::service::CreateDraft {
+                    title: "DB 1".into(),
+                    ..Default::default()
+                },
+                today,
+            )
+            .unwrap();
+        svc.add_dependency("db", &db1.created.uid, "MD-1", today)
+            .unwrap();
+        svc.complete_task("md", &md1.created.uid, today).unwrap();
+
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| {
+                w.model
+                    .project_snapshot("db")
+                    .is_some_and(|s| s.tasks.len() == 1 && s.tasks[0].is_eligible)
+            })
+        });
+
+        let UndoAnswer::Done(outcome) = svc.undo_project("md", None, today).unwrap() else {
+            panic!("expected undo outcome");
+        };
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let gm = w.model.next_project_gen("md");
+                w.handle_worker_event(
+                    WorkerEvent::ProjectUndone {
+                        project_id: "md".into(),
+                        generation: gm,
+                        result: Ok(UndoAnswer::Done(outcome)),
+                    },
+                    window,
+                    cx,
+                );
+            })
+        });
+
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| {
+                let snap = w.model.project_snapshot("db").unwrap();
+                !snap.tasks[0].is_eligible && snap.tasks[0].waits.len() == 1
+            })
         });
     }
 }

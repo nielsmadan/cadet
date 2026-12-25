@@ -643,6 +643,40 @@ impl CadetService {
         }
     }
 
+    pub fn load_cached_eligibility(
+        &self,
+        project_id: &str,
+    ) -> Result<BTreeMap<String, CachedTaskEligibility>, ServiceError> {
+        let (reg, project) = self.find_project(project_id)?;
+        let Some(app) = cadet_sources::open_cached(&reg, &project)
+            .map_err(|err| ServiceError::Message(err.to_string()))?
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let list = app
+            .cached_list()
+            .map_err(|err| ServiceError::Message(err.to_string()))?;
+        let depends_by_uid: BTreeMap<String, Vec<String>> = list
+            .tasks
+            .into_iter()
+            .map(|t| (t.uid, t.depends_on))
+            .collect();
+        Ok(list
+            .eligibility
+            .into_iter()
+            .map(|(uid, eligibility)| {
+                let depends_on = depends_by_uid.get(&uid).cloned().unwrap_or_default();
+                (
+                    uid,
+                    CachedTaskEligibility {
+                        depends_on,
+                        eligibility,
+                    },
+                )
+            })
+            .collect())
+    }
+
     pub fn load_project(
         &self,
         project_id: &str,
@@ -1013,7 +1047,20 @@ impl CadetService {
             || (!add && before.depends_on.iter().any(|link| link == target))
         {
             target.to_string()
-        } else if let Some(target_key) = TaskKey::parse(target) {
+        } else if let Some((proj_id, key_str)) = target.trim().rsplit_once('/') {
+            let target_key = TaskKey::parse(key_str.trim()).ok_or_else(|| {
+                opened.error(
+                    Step::Read,
+                    AppError::Dependency(format!("`{}` is not a task key", target.trim())),
+                )
+            })?;
+            opened
+                .app
+                .dependency_target_in_project(proj_id.trim(), &target_key)
+                .map_err(|err| opened.error(Step::Read, err))?
+                .as_str()
+                .to_string()
+        } else if let Some(target_key) = TaskKey::parse(target.trim()) {
             opened
                 .app
                 .dependency_target(&target_key)
@@ -1884,6 +1931,9 @@ pub enum WorkerCommand {
         generation: u64,
         today: jiff::civil::Date,
     },
+    RefreshCachedEligibility {
+        project_id: String,
+    },
     // `cached` reads the last known state and never waits for a source.
     LoadDetail {
         project_id: String,
@@ -1990,6 +2040,12 @@ pub enum WorkerCommand {
 }
 
 #[derive(Debug, Clone)]
+pub struct CachedTaskEligibility {
+    pub depends_on: Vec<String>,
+    pub eligibility: cadet_app::TaskEligibility,
+}
+
+#[derive(Debug, Clone)]
 pub enum WorkerEvent {
     WorkspaceLoaded {
         generation: u64,
@@ -1999,6 +2055,10 @@ pub enum WorkerEvent {
         project_id: String,
         generation: u64,
         result: Result<ProjectSnapshot, ServiceError>,
+    },
+    EligibilityRefreshed {
+        project_id: String,
+        result: Result<BTreeMap<String, CachedTaskEligibility>, ServiceError>,
     },
     DetailLoaded {
         project_id: String,
@@ -2128,6 +2188,12 @@ pub(crate) fn execute_command(
             project_id,
             generation,
         },
+        WorkerCommand::RefreshCachedEligibility { project_id } => {
+            WorkerEvent::EligibilityRefreshed {
+                result: service.load_cached_eligibility(&project_id),
+                project_id,
+            }
+        }
         WorkerCommand::LoadDetail {
             project_id,
             uid,
@@ -3472,5 +3538,70 @@ mod tests {
         assert_eq!(snap.error, None);
         assert!(snap.tasks.is_empty());
         assert!(snap.config.is_none());
+    }
+
+    #[test]
+    fn add_dependency_accepts_foreign_key_and_qualified_project_key() {
+        let (_dir, home, _md_dir, _db_path) = seed_workspace(std_workflow(), "", None);
+        let svc = CadetService::new(home);
+
+        let md1 = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Alpha".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        let db1 = svc
+            .create_task(
+                "db",
+                CreateDraft {
+                    title: "Beta 1".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        let db2 = svc
+            .create_task(
+                "db",
+                CreateDraft {
+                    title: "Beta 2".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+
+        let out1 = svc
+            .add_dependency("md", &md1.created.uid, "DB-1", today())
+            .unwrap();
+        let row1 = out1
+            .snapshot
+            .tasks
+            .iter()
+            .find(|t| t.summary.uid == md1.created.uid)
+            .unwrap();
+        assert_eq!(row1.waits[0].project.as_deref(), Some("db"));
+        assert_eq!(row1.waits[0].key.as_deref(), Some("DB-1"));
+
+        let out2 = svc
+            .add_dependency("md", &md1.created.uid, "db/DB-2", today())
+            .unwrap();
+        let row2 = out2
+            .snapshot
+            .tasks
+            .iter()
+            .find(|t| t.summary.uid == md1.created.uid)
+            .unwrap();
+        assert!(
+            row2.waits
+                .iter()
+                .any(|w| w.uid == db2.created.uid && w.project.as_deref() == Some("db"))
+        );
+        let _ = db1;
     }
 }
