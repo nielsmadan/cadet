@@ -36,7 +36,7 @@ cadet done DEMO-2
 cadet undo        # shows the last change and asks before taking it back
 ```
 
-`[bug]` in a title becomes a tag, and the text after ` | ` becomes the task body. Tasks get keys
+`[bug]` in a title becomes a tag when preceded by the start of the title, whitespace, or another tag and followed by the end of the title, whitespace, or another tag (so `[bug][frontend] text` makes two tags, while `Fix arr[i] overflow` keeps its brackets). The text after ` | ` becomes the task body; scripts passing untrusted titles can pass `--literal` to disable shorthand. Tasks get keys
 such as `DEMO-1`; a command also accepts the bare number and, except for `rm`, the start of a
 title (see [Naming a task](docs/configuration.md#naming-a-task)). The first project added becomes
 the default; `cadet project use <id>` changes it, `--project <id>` picks one for a single
