@@ -646,17 +646,35 @@ impl CadetService {
     pub fn load_cached_eligibility(
         &self,
         project_id: &str,
-    ) -> Result<BTreeMap<String, cadet_app::TaskEligibility>, ServiceError> {
+    ) -> Result<BTreeMap<String, CachedTaskEligibility>, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
         let Some(app) = cadet_sources::open_cached(&reg, &project)
             .map_err(|err| ServiceError::Message(err.to_string()))?
         else {
             return Ok(BTreeMap::new());
         };
-        Ok(app
+        let list = app
             .cached_list()
-            .map_err(|err| ServiceError::Message(err.to_string()))?
-            .eligibility)
+            .map_err(|err| ServiceError::Message(err.to_string()))?;
+        let depends_by_uid: BTreeMap<String, Vec<String>> = list
+            .tasks
+            .into_iter()
+            .map(|t| (t.uid, t.depends_on))
+            .collect();
+        Ok(list
+            .eligibility
+            .into_iter()
+            .map(|(uid, eligibility)| {
+                let depends_on = depends_by_uid.get(&uid).cloned().unwrap_or_default();
+                (
+                    uid,
+                    CachedTaskEligibility {
+                        depends_on,
+                        eligibility,
+                    },
+                )
+            })
+            .collect())
     }
 
     pub fn load_project(
@@ -2022,6 +2040,12 @@ pub enum WorkerCommand {
 }
 
 #[derive(Debug, Clone)]
+pub struct CachedTaskEligibility {
+    pub depends_on: Vec<String>,
+    pub eligibility: cadet_app::TaskEligibility,
+}
+
+#[derive(Debug, Clone)]
 pub enum WorkerEvent {
     WorkspaceLoaded {
         generation: u64,
@@ -2034,7 +2058,7 @@ pub enum WorkerEvent {
     },
     EligibilityRefreshed {
         project_id: String,
-        result: Result<BTreeMap<String, cadet_app::TaskEligibility>, ServiceError>,
+        result: Result<BTreeMap<String, CachedTaskEligibility>, ServiceError>,
     },
     DetailLoaded {
         project_id: String,

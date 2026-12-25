@@ -1378,7 +1378,6 @@ fn source_ls_eligible_counts_requests_with_ten_links_into_one_neighbour() {
     assert_eq!(bet_tasks_hits.load(Ordering::SeqCst), 1);
     assert_eq!(gam_cfg_hits.load(Ordering::SeqCst), 0);
     assert_eq!(gam_scan_hits.load(Ordering::SeqCst), 0);
-    assert_eq!(gam_cfg_hits.load(Ordering::SeqCst), 0);
 
     let _ = shutdown.send(());
     let _ = thread.join();
