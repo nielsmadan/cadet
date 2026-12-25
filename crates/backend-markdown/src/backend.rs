@@ -1,6 +1,6 @@
 use crate::frontmatter::{
-    Frontmatter, has_ambiguous_keys, parse_frontmatter, render_list, render_string, replace_body,
-    splice,
+    Frontmatter, has_ambiguous_keys, has_duplicate_uid, parse_frontmatter, render_list,
+    render_string, replace_body, splice,
 };
 use crate::merge::merge;
 use crate::probe::{Probe, probe};
@@ -650,7 +650,7 @@ impl Backend for MarkdownBackend {
     ) -> Result<Task, BackendError> {
         let full = self.root.join(&path);
         let raw = std::fs::read_to_string(&full).map_err(|e| Self::io_path(&full, e))?;
-        if has_ambiguous_keys(&raw, &["uid"]) {
+        if has_duplicate_uid(&raw) {
             return Err(BackendError::Malformed {
                 path: full.display().to_string(),
                 reason: "file has more than one `uid:` line — keep one".into(),

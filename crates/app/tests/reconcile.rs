@@ -4797,6 +4797,33 @@ fn duplicate_uid_note_is_held_without_mutating_disk() {
     assert_eq!(std::fs::read_to_string(&dup).unwrap(), raw);
 }
 
+#[test]
+fn quoted_uid_note_is_adopted_and_stays_the_same_task() {
+    let f = fixture();
+    f.app.add("healthy").unwrap();
+    let quoted = f.vault_path.join("quoted.md");
+    let raw = "---\n\"uid\": abc\ntitle: Quoted\nstate: todo\n---\nbody\n";
+    std::fs::write(&quoted, raw).unwrap();
+
+    let r0 = f.app.reconcile(0).unwrap();
+    assert_eq!(r0.pending_adoption, 1);
+
+    let r1 = f.app.reconcile(60_001).unwrap();
+    assert_eq!(r1.adopted, 1);
+    assert!(r1.held_writes.is_empty());
+
+    let listed = f.app.list(true).unwrap();
+    let task = listed.iter().find(|t| t.title == "Quoted").unwrap().clone();
+
+    let r2 = f.app.reconcile(120_002).unwrap();
+    assert_eq!(r2.adopted, 0);
+    assert!(r2.held_writes.is_empty());
+    let listed2 = f.app.list(true).unwrap();
+    let task2 = listed2.iter().find(|t| t.title == "Quoted").unwrap();
+    assert_eq!(task2.uid, task.uid);
+    assert_eq!(task2.key, task.key);
+}
+
 #[cfg(unix)]
 #[test]
 fn unwritable_duplicate_key_file_is_held_during_renumber() {
