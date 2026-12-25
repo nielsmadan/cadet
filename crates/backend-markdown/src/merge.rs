@@ -45,17 +45,39 @@ fn parse(src: &str) -> Option<Doc<'_>> {
     })
 }
 
-pub(crate) fn merge(base: &str, current: &str, edited: &str) -> Result<String, Vec<String>> {
-    if current == base || current == edited {
-        return Ok(edited.to_string());
+fn convert_eol(text: &str, eol: &str) -> String {
+    if eol == "\r\n" {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text.replace("\r\n", "\n")
     }
-    if edited == base {
-        return Ok(current.to_string());
+}
+
+pub(crate) fn merge(
+    base_src: &str,
+    current_src: &str,
+    edited_src: &str,
+) -> Result<String, Vec<String>> {
+    if current_src == base_src || current_src == edited_src {
+        return Ok(edited_src.to_string());
     }
-    let (Some(base), Some(current), Some(edited)) = (parse(base), parse(current), parse(edited))
+    if edited_src == base_src {
+        return Ok(current_src.to_string());
+    }
+    let (Some(mut base), Some(current), Some(mut edited)) =
+        (parse(base_src), parse(current_src), parse(edited_src))
     else {
         return Err(vec!["the frontmatter".into()]);
     };
+    let file_eol = current.open.1;
+    let base_norm = (base.open.1 != file_eol).then(|| convert_eol(base_src, file_eol));
+    let edited_norm = (edited.open.1 != file_eol).then(|| convert_eol(edited_src, file_eol));
+    if let Some(norm) = base_norm.as_deref() {
+        base = parse(norm).ok_or_else(|| vec!["the frontmatter".into()])?;
+    }
+    if let Some(norm) = edited_norm.as_deref() {
+        edited = parse(norm).ok_or_else(|| vec!["the frontmatter".into()])?;
+    }
 
     let mut conflicts = Vec::new();
     let keys: BTreeSet<&String> = [&base, &current, &edited]
@@ -135,7 +157,6 @@ fn render_header(layout: &Doc, mut merged: BTreeMap<&str, Option<&Lines>>) -> St
     out
 }
 
-// Line breaks are tokens of their own, so appending does not change a last line that has none.
 #[derive(Clone, Copy, Debug)]
 struct Line<'a> {
     text: &'a str,
@@ -319,21 +340,21 @@ fn merge_text(base: &str, current: &str, edited: &str, eol: &str) -> Option<Stri
     let mut pos = 0;
     let mut ti = 0;
     let mut mi = 0;
-    let mut end_eol: Option<bool> = None;
 
     while ti < theirs.len() && mi < mine.len() {
         let t = theirs[ti];
         let m = mine[mi];
-        if t.start == m.start && t.end == m.end && t.new == m.new {
+        if t.start == m.start
+            && t.end == m.end
+            && (t.new == m.new
+                || ((t.new.is_empty() || m.new.is_empty())
+                    && base_l[t.start..t.end]
+                        .iter()
+                        .all(|l| l.text.trim().is_empty())))
+        {
+            let chosen = if t.new.is_empty() { m.new } else { t.new };
             out.extend_from_slice(&base_l[pos..t.start]);
-            out.extend_from_slice(t.new);
-            if t.end == base_l.len() && !t.new.is_empty() {
-                end_eol = Some(if current_eol == base_eol {
-                    edited_eol
-                } else {
-                    current_eol
-                });
-            }
+            out.extend_from_slice(chosen);
             pos = t.end;
             ti += 1;
             mi += 1;
@@ -350,17 +371,11 @@ fn merge_text(base: &str, current: &str, edited: &str, eol: &str) -> Option<Stri
         } else if t.end <= m.start {
             out.extend_from_slice(&base_l[pos..t.start]);
             out.extend_from_slice(t.new);
-            if t.end == base_l.len() && !t.new.is_empty() {
-                end_eol = Some(current_eol);
-            }
             pos = t.end;
             ti += 1;
         } else if m.end <= t.start {
             out.extend_from_slice(&base_l[pos..m.start]);
             out.extend_from_slice(m.new);
-            if m.end == base_l.len() && !m.new.is_empty() {
-                end_eol = Some(edited_eol);
-            }
             pos = m.end;
             mi += 1;
         } else {
@@ -372,9 +387,6 @@ fn merge_text(base: &str, current: &str, edited: &str, eol: &str) -> Option<Stri
         let t = theirs[ti];
         out.extend_from_slice(&base_l[pos..t.start]);
         out.extend_from_slice(t.new);
-        if t.end == base_l.len() && !t.new.is_empty() {
-            end_eol = Some(current_eol);
-        }
         pos = t.end;
         ti += 1;
     }
@@ -382,25 +394,21 @@ fn merge_text(base: &str, current: &str, edited: &str, eol: &str) -> Option<Stri
         let m = mine[mi];
         out.extend_from_slice(&base_l[pos..m.start]);
         out.extend_from_slice(m.new);
-        if m.end == base_l.len() && !m.new.is_empty() {
-            end_eol = Some(edited_eol);
-        }
         pos = m.end;
         mi += 1;
     }
     if pos < base_l.len() {
         out.extend_from_slice(&base_l[pos..]);
-        end_eol = None;
     }
 
     if out.is_empty() {
         return Some(String::new());
     }
-    let trailing_eol = end_eol.unwrap_or(if current_eol == base_eol {
+    let trailing_eol = if current_eol == base_eol {
         edited_eol
     } else {
         current_eol
-    });
+    };
     let mut rendered = String::with_capacity(base.len().max(current.len()).max(edited.len()));
     for (i, line) in out.iter().enumerate() {
         rendered.push_str(line.text);
@@ -555,6 +563,44 @@ mod tests {
         for (theirs, mine) in [(note, removed), (removed, note)] {
             assert_eq!(merge_text(base, theirs, mine, "\n").as_deref(), Some(note));
         }
+    }
+
+    #[test]
+    fn deleting_a_non_blank_line_against_a_change_conflicts() {
+        let (base, changed, deleted) = (
+            "para one\nold note\npara two\n",
+            "para one\nnew note\npara two\n",
+            "para one\npara two\n",
+        );
+        for (theirs, mine) in [(changed, deleted), (deleted, changed)] {
+            assert_eq!(merge_text(base, theirs, mine, "\n"), None);
+        }
+    }
+
+    #[test]
+    fn two_saves_with_different_line_endings_keep_file_ending_and_mixed_untouched_lines() {
+        for (file_eol, editor_eol) in [("\r\n", "\n"), ("\n", "\r\n")] {
+            let base1 = BASE.replace('\n', file_eol);
+            let current1 = base1.replace("one", "ONE");
+            let save1 = BASE.replace('\n', editor_eol).replace("two", "TWO");
+            let merged1 = merge(&base1, &current1, &save1).unwrap();
+            let expected1 = base1.replace("one", "ONE").replace("two", "TWO");
+            assert_eq!(merged1, expected1);
+
+            let save2 = save1.replace("three", "THREE");
+            let merged2 = merge(&save1, &merged1, &save2).unwrap();
+            let expected2 = expected1.replace("three", "THREE");
+            assert_eq!(merged2, expected2);
+        }
+
+        let mixed = "---\r\nkey: T-1\r\nstate: todo\r\n---\r\n\r\nfirst\nsecond\r\nthird\r\n";
+        let current = mixed.replace("first\n", "FIRST\n");
+        let edited = mixed.replace("third\r\n", "THIRD\r\n");
+        let merged = merge(mixed, &current, &edited).unwrap();
+        assert_eq!(
+            merged,
+            "---\r\nkey: T-1\r\nstate: todo\r\n---\r\n\r\nFIRST\nsecond\r\nTHIRD\r\n"
+        );
     }
 
     struct Random(u64);
