@@ -16,7 +16,7 @@ pub(crate) struct Mark {
     files: BTreeMap<String, String>,
     // The files alone cannot show whether the change happened: it makes a new one, or the paths
     // are unknown.
-    open_ended: bool,
+    pub open_ended: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +81,10 @@ impl Mark {
         self.files
             .iter()
             .any(|(path, before)| fingerprint(path) != *before)
+    }
+
+    pub fn covers(&self, path: &str) -> bool {
+        self.open_ended || self.files.contains_key(path)
     }
 
     pub fn may_have_happened(&self) -> bool {

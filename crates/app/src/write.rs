@@ -959,7 +959,16 @@ impl App {
             [one] => format!("remove {one}"),
             many => format!("remove {} task(s)", many.len()),
         };
-        let removed = paths.map(|paths| paths[..keys.len()].concat());
+        let removed = paths.and_then(|paths| {
+            let removed = paths[..keys.len()].concat();
+            match removed
+                .iter()
+                .find(|path| std::path::Path::new(path).exists())
+            {
+                Some(path) => Err(GitError::NoFile(format!("{path} is still there"))),
+                None => Ok(removed),
+            }
+        });
         write.record(&message, removed, command);
         self.refresh_cache_or_warn();
         Ok(DeletionReport { keys, error })
@@ -1015,7 +1024,14 @@ impl App {
         edited: String,
     ) -> Result<(), AppError> {
         let message = format!("edit {key}");
-        let write = self.begin_write(&message, self.location(&original.uid));
+        // The backend writes the file that was opened, and a copy with the same uid may come first.
+        let paths = self.location(&original.uid).map(|mut paths| {
+            if self.git.is_some() && !paths.contains(&original.path) {
+                paths.push(original.path.clone());
+            }
+            paths
+        });
+        let write = self.begin_write(&message, paths);
         match self.backend.merge_text(original, edited)? {
             TextMerge::Saved { path } => {
                 write.record(&message, Ok(vec![path]), None);

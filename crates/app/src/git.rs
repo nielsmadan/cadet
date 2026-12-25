@@ -120,7 +120,7 @@ const WRITE_HEADER: &str = "cadet-write";
 const PENDING_FILE: &str = "cadet-pending";
 // What `git rev-parse --local-env-vars` lists, and the pathspec switches: a Git hook that runs
 // cadet sets some of them for its own repository.
-const FOREIGN_VARIABLES: [&str; 20] = [
+const FOREIGN_VARIABLES: [&str; 21] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
     "GIT_CONFIG",
@@ -138,6 +138,7 @@ const FOREIGN_VARIABLES: [&str; 20] = [
     "GIT_NO_REPLACE_OBJECTS",
     "GIT_OBJECT_DIRECTORY",
     "GIT_PREFIX",
+    "GIT_REFERENCE_BACKEND",
     "GIT_REPLACE_REF_BASE",
     "GIT_SHALLOW_FILE",
     "GIT_WORK_TREE",
@@ -172,7 +173,7 @@ impl Commit {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Blob {
     mode: String,
     id: String,
@@ -454,7 +455,7 @@ impl GitNet {
             let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             return Ok(Some(id));
         }
-        if out.status.code() != Some(1) || !out.stderr.is_empty() {
+        if out.status.code() != Some(1) {
             return Err(failed_with(&args, &out.stderr));
         }
         if has_history(&self.repo_dir) {
@@ -603,11 +604,26 @@ impl GitNet {
     // Commits in a row that name the same command are undone as one.
     pub fn finish(
         &self,
-        write: StartedWrite,
+        mut write: StartedWrite,
         message: &str,
         paths: Result<Vec<String>, GitError>,
         command: Option<&TaskUid>,
     ) -> Result<(), GitError> {
+        // A copy with the same uid can appear while a command runs and be written in place of the
+        // file whose earlier state was recorded.
+        let paths = paths.and_then(|paths| {
+            let mark = write.mark.as_ref();
+            match paths
+                .iter()
+                .find(|path| mark.is_some_and(|mark| !mark.covers(path)))
+            {
+                Some(path) => Err(GitError::NoFile(format!("{path} appeared meanwhile"))),
+                None => Ok(paths),
+            }
+        });
+        if let (Err(_), Some(mark)) = (&paths, &mut write.mark) {
+            mark.open_ended = true;
+        }
         // Committing a write whose earlier state was not recorded would make undo delete the file.
         let recorded = write.failed.map_or(Ok(()), Err).and_then(|()| {
             let entry = Entry::Operation {
@@ -1080,6 +1096,8 @@ impl GitNet {
             && older.unrecorded.is_empty()
             && let Some(older) = older.operation
             && older.command == last.command
+            // Otherwise something else changed a file between the two writes.
+            && older.after.iter().all(|(path, left)| before.get(path).is_none_or(|b| b == left))
         {
             before.extend(older.before);
             for (path, blob) in older.after {
@@ -1673,6 +1691,40 @@ mod tests {
         assert_eq!(read(), is(["first\n", "before\n", "before\n"]));
         g.undo().unwrap();
         assert_eq!(read(), is(["before\n", "before\n", "before\n"]));
+    }
+
+    #[test]
+    fn a_hand_edit_between_two_writes_of_one_command_is_kept() {
+        let (_repo, tree, g) = setup();
+        let path = tree.path().join("a.md");
+        let command = TaskUid::generate();
+        std::fs::write(&path, "before\n").unwrap();
+        write_for(&g, "one", &path, "first\n", Some(&command));
+        std::fs::write(&path, "first\nby hand\n").unwrap();
+        write_for(&g, "two", &path, "second\nby hand\n", Some(&command));
+
+        g.undo().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nby hand\n");
+        assert!(matches!(g.undo(), Err(GitError::ChangedSince(_))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nby hand\n");
+    }
+
+    #[test]
+    fn a_write_to_another_file_than_the_noted_one_counts_as_unrecorded() {
+        let (_repo, tree, g) = setup();
+        let [noted, copy] = ["b.md", "a.md"].map(|name| tree.path().join(name));
+        let named = |path: &Path| Ok(vec![path.display().to_string()]);
+        for path in [&noted, &copy] {
+            std::fs::write(path, "before\n").unwrap();
+        }
+        write(&g, "older", &noted, "older\n");
+
+        let started = g.begin("set", named(&noted), false);
+        std::fs::write(&copy, "changed\n").unwrap();
+        assert!(g.finish(started, "set", named(&copy), None).is_err());
+        assert!(matches!(g.undo(), Err(GitError::Unrecorded { .. })));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "changed\n");
+        assert_eq!(std::fs::read_to_string(&noted).unwrap(), "older\n");
     }
 
     #[test]

@@ -261,8 +261,8 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   replace the question or `--op`. Newer text in the files it restores is committed first and stays
   reachable in the repository's reflog.
 - A command sent to `cadet-server` writes one commit per task. Undo reverts neighbouring commits of
-  one command together. A write by anyone else in between splits the command into separate undo
-  steps.
+  one command together. A write by anyone else in between, or a hand edit to a file that the command
+  writes twice, splits the command into separate undo steps.
 - Before changing anything, undo checks every file it will touch and the folders above them. It
   refuses if a file Cadet does not track, a folder or a link is in the way, or if a folder cannot
   be written to. It also reads back everything it will write. If a write still fails, it puts the
@@ -275,7 +275,8 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
 ### Changes that were not recorded
 
 A change can reach the task files but not the history: the command was killed in between, Git
-failed, or the task's file is a symbolic link. Undo must not then take back the older change before
+failed, the task's file is a symbolic link, or a sync program added a copy with the same `uid` while
+the command ran and the copy was written instead. Undo must not then take back the older change before
 it. So before a command changes the first task file, it writes a note to `cadet-pending` in the
 repository (`crates/app/src/pending.rs`), and removes it after the commit. The note holds the
 command's message, the last commit, and a hash of each file.

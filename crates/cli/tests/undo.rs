@@ -127,7 +127,10 @@ impl Machine {
                 real = real.display(),
             ),
         );
-        let editor = self.script("editor", "printf 'edited\\n' >> \"$1\"");
+        let editor = self.path("editor");
+        if !editor.exists() {
+            self.script("editor", "printf 'edited\\n' >> \"$1\"");
+        }
         let path = std::env::join_paths(
             std::iter::once(git.parent().unwrap().to_path_buf())
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -355,6 +358,7 @@ fn an_ignored_task_is_recorded_and_the_projects_own_repository_stays_as_it_is() 
             .env("GIT_WORK_TREE", &tasks)
             .env("GIT_INDEX_FILE", tasks.join(".git/index"))
             .env("GIT_OBJECT_DIRECTORY", tasks.join(".git/objects"))
+            .env("GIT_REFERENCE_BACKEND", "reftable")
             .output()
             .unwrap()
     };
@@ -460,6 +464,111 @@ fn an_edit_is_recorded_when_the_index_was_deleted_meanwhile() {
     assert!(told.contains("edit T-1"), "{told}");
     assert_eq!(m.note("mine.md"), before);
     assert!(m.path("tasks/meanwhile.md").exists());
+}
+
+// As a sync program does while the editor is open. The copy sorts before the task's own file.
+fn edit_with_a_copy_appearing(m: &Machine) -> Command {
+    let copy = m.path("tasks/mine (conflicted copy).md");
+    let mine = m.path("tasks/mine.md");
+    let editor = m.script(
+        "editor",
+        &format!(
+            "cp '{}' '{}'; printf 'edited\\n' >> \"$1\"",
+            mine.display(),
+            copy.display()
+        ),
+    );
+    let mut edit = m.cadet(&["edit", "T-1"]);
+    edit.env("EDITOR", &editor).env("VISUAL", &editor);
+    edit
+}
+
+#[test]
+fn undo_of_an_edit_keeps_a_hand_edit_when_a_copy_of_the_task_appeared() {
+    let m = Machine::new();
+    let by_hand = m.note("mine.md") + "by hand\n";
+    std::fs::write(m.path("tasks/mine.md"), &by_hand).unwrap();
+    let out = edit_with_a_copy_appearing(&m).output().unwrap();
+    assert!(out.status.success(), "{}", log(&out));
+    assert_eq!(m.note("mine.md"), by_hand.clone() + "edited\n");
+
+    let told = m.undo(&[]);
+    assert!(told.contains("edit T-1"), "{told}");
+    assert_eq!(m.note("mine.md"), by_hand);
+}
+
+#[test]
+fn undo_of_an_edit_keeps_a_task_that_was_never_recorded_when_a_copy_appeared() {
+    let m = Machine::new();
+    let before = m.note("mine.md");
+    std::fs::remove_dir_all(m.path("home/repos/work.git")).unwrap();
+    let out = edit_with_a_copy_appearing(&m).output().unwrap();
+    assert!(out.status.success(), "{}", log(&out));
+
+    let told = m.undo(&[]);
+    assert!(told.contains("edit T-1"), "{told}");
+    assert_eq!(m.note("mine.md"), before);
+}
+
+#[test]
+fn an_edit_killed_after_a_copy_appeared_is_never_skipped_by_undo() {
+    for at in 1.. {
+        let m = Machine::new();
+        let before = m.note("mine.md");
+        edit_with_a_copy_appearing(&m);
+        let (_, reached) = m.with_git_call(&["edit", "T-1"], at, "kill -9 $PPID; exit 1");
+        if !reached {
+            assert!(at > 5);
+            return;
+        }
+        if m.note("mine.md") != before {
+            let shown = log(&m.run(&["undo"]));
+            assert!(shown.contains("edit T-1"), "call {at}: {shown}");
+        }
+    }
+}
+
+#[test]
+fn a_copy_that_appears_while_a_command_runs_never_makes_undo_take_back_another_change() {
+    let commands: [&[&str]; 3] = [
+        &["set", "T-1", "body=changed"],
+        &["done", "T-1"],
+        &["rm", "T-1"],
+    ];
+    let appears_at_every_call = |args: &[&str]| {
+        for at in 1.. {
+            let m = Machine::new();
+            let [mine, copy] = ["mine.md", "mine (conflicted copy).md"]
+                .map(|name| m.path("tasks").join(name).display().to_string());
+            let (out, reached) = m.with_git_call(args, at, &format!("cp '{mine}' '{copy}'"));
+            if !reached {
+                assert!(at > 5);
+                return;
+            }
+            assert!(out.status.success(), "{args:?}, call {at}: {}", log(&out));
+            let shown = log(&m.run(&["undo"]));
+            assert!(shown.contains("T-1"), "{args:?}, call {at}: {shown}");
+        }
+    };
+    std::thread::scope(|scope| {
+        for args in commands {
+            scope.spawn(move || appears_at_every_call(args));
+        }
+    });
+}
+
+#[test]
+fn a_history_starts_and_is_used_while_git_traces() {
+    let m = Machine::new();
+    std::fs::remove_dir_all(m.path("home/repos/work.git")).unwrap();
+    let before = m.note("mine.md");
+    let traced = |args: &[&str]| m.cadet(args).env("GIT_TRACE", "1").output().unwrap();
+    let out = traced(&["set", "T-1", "body=changed"]);
+    assert!(out.status.success(), "{}", log(&out));
+    let op = last_change(&traced(&["undo"]));
+    let out = traced(&["undo", "--op", &op]);
+    assert!(out.status.success(), "{}", log(&out));
+    assert_eq!(m.note("mine.md"), before);
 }
 
 #[test]
