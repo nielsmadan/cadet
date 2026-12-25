@@ -563,7 +563,7 @@ fn an_undo_whose_link_moves_late_still_lists_the_folder_it_changed() {
     for args in [
         &["set", "first", "title=changed"][..],
         &["add", "third"],
-        &["rm", "first"],
+        &["rm", "1"],
     ] {
         for returns_at_once in [true, false] {
             let m = linked();
@@ -625,7 +625,7 @@ fn an_undo_whose_folder_is_replaced_late_caches_neither_folder() {
 #[test]
 fn a_failed_undo_puts_files_back_only_in_its_own_folder() {
     let m = linked();
-    m.ok(&["rm", "first"]);
+    m.ok(&["rm", "1"]);
     let (notes, recorded) = (files(&m.path("old")), histories(&m));
     let theirs = files(&m.path("new"));
     let swap = |from: &str, to: &str| format!("mv '{}' '{}'", m.folder(from), m.folder(to));
@@ -743,7 +743,7 @@ fn a_write_whose_link_moves_while_git_runs_lists_the_folder_it_changed() {
     let tasks = listed(&m);
     let theirs = files(&m.path("new"));
     let link = format!("ln -sfn '{}' '{}'", m.folder("new"), m.folder("link"));
-    let set = with_git(&m, &["rm", "first"], "*hash-object*commit*", &link);
+    let set = with_git(&m, &["rm", "1"], "*hash-object*commit*", &link);
     assert!(set.status.success());
     assert_eq!(files(&m.path("new")), theirs);
     point_at(&m, "old");

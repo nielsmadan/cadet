@@ -439,6 +439,10 @@ impl App {
             .ok_or_else(|| AppError::NoSuchKey(key.to_string()))
     }
 
+    pub fn has_key(&self, key: &TaskKey) -> Result<bool, AppError> {
+        Ok(self.index.find_by_key(&self.project, key)?.is_some())
+    }
+
     pub fn can_undo(&self) -> bool {
         self.git.as_ref().is_some_and(crate::GitNet::can_undo)
     }

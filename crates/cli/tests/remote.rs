@@ -546,6 +546,19 @@ fn offline_reads_fall_back_and_writes_fail_fast() {
         .stderr(predicate::str::contains("showing cached data"))
         .stdout(predicate::str::contains("REM-1"));
 
+    for (named, message) in [
+        ("", "a task argument is empty"),
+        ("7", "no task with key REM-7"),
+        ("REM-1:", "starts like a key but is not one"),
+        ("rem-1", "did you mean REM-1?"),
+    ] {
+        cadet(home.path())
+            .args(["--project", "remote", "show", named])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(message));
+    }
+
     cadet(home.path())
         .args(["--project", "remote", "show", "Beta"])
         .assert()
@@ -1230,4 +1243,42 @@ fn remote_project_state_ls_set_default_and_conflict() {
 
     let _ = shutdown_tx.send(());
     let _ = conflict_thread.join();
+}
+
+#[test]
+fn a_remote_task_is_removed_only_by_its_exact_key_or_number() {
+    let server = LiveServer::start();
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| cadet(home.path()).args(args).assert();
+    run(&[
+        "project",
+        "add",
+        "work",
+        "--backend",
+        "remote",
+        "--url",
+        &server.base_url,
+        "--prefix",
+        "WRK",
+        "--token",
+        TEST_TOKEN,
+    ])
+    .success();
+    run(&["add", "2 of a kind"]).success();
+
+    for (named, message) in [
+        ("", "a task argument is empty"),
+        ("2", "no task with key WRK-2"),
+        ("2 of", "it is the start of the title of WRK-1"),
+        ("WRK-", "starts like a key but is not one"),
+        ("wrk-1", "did you mean WRK-1?"),
+    ] {
+        run(&["rm", named])
+            .code(1)
+            .stderr(predicate::str::contains(message));
+        run(&["ls"])
+            .success()
+            .stdout(predicate::str::contains("WRK-1"));
+    }
+    run(&["rm", "1"]).success().stdout("WRK-1 removed\n");
 }
