@@ -721,7 +721,7 @@ impl App {
         };
         let cfg = self.backend.load_project()?;
         let cfg_toml = cfg.render_toml();
-        if self.backend.has_authoritative_snapshots() && snap.complete {
+        if self.backend.snapshots_are_complete_truth() && snap.complete {
             return self.apply_authoritative_snapshot(
                 &cfg,
                 &cfg_toml,

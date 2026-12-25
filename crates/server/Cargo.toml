@@ -29,4 +29,5 @@ tracing-subscriber.workspace = true
 ulid.workspace = true
 
 [dev-dependencies]
+cadet-backend-local-db = { path = "../backend-local-db" }
 tempfile = "3"

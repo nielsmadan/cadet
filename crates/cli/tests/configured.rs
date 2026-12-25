@@ -588,15 +588,22 @@ fn a_database_swapped_in_at_the_same_path_is_read_afresh() {
 }
 
 #[test]
-fn a_briefly_missing_database_keeps_the_usual_deletion_grace() {
+fn a_briefly_missing_database_is_refused_without_losing_tasks() {
     let f = Fixture::new("local-db");
     ok(&f.studio(), &["add", "first"]);
     ok(&f.studio(), &["add", "second"]);
     let before = ok(&f.studio(), &["ls"]);
+    assert_eq!(ok(&f.mac(), &["ls"]), before);
     let aside = f.dir.path().join("aside");
     std::fs::rename(f.store(), &aside).unwrap();
 
-    assert_eq!(ok(&f.studio(), &["ls"]), before);
+    refused(&f.studio(), &["ls"], "is missing");
+    assert!(!f.store().exists());
+    assert!(matches!(
+        f.remote().scan(None),
+        Err(BackendError::ProjectUnavailable(_))
+    ));
+    assert_eq!(ok(&f.mac(), &["ls"]), before);
     std::fs::rename(&aside, f.store()).unwrap();
     assert_eq!(ok(&f.studio(), &["ls"]), before);
     assert_eq!(ok(&f.mac(), &["ls"]), before);
@@ -671,7 +678,7 @@ fn a_stand_in_database_is_not_served_as_the_missing_one() {
     let uid = f.uid("WOR-1");
     let aside = f.dir.path().join("aside");
     std::fs::rename(f.store(), &aside).unwrap();
-    assert!(ok(&f.studio(), &["ls"]).contains("kept"));
+    refused(&f.studio(), &["ls"], "is missing");
 
     assert!(matches!(
         f.remote().scan(None),
@@ -872,8 +879,10 @@ fn a_stand_in_for_an_empty_database_is_not_served() {
     let away = f.dir.path().join("away.db");
     ok(&f.mac(), &["ls"]);
     std::fs::rename(&db, &away).unwrap();
-    ok(&f.studio(), &["ls"]);
-    assert!(db.exists());
+    refused(&f.studio(), &["ls"], "is missing");
+    assert!(!db.exists());
+    std::fs::write(&db, "").unwrap();
+    refused(&f.studio(), &["ls"], "is empty");
     let refusal = "the project's store is unavailable";
     refused(&f.mac(), &["add", "lost"], refusal);
     assert!(f.remote().scan(None).is_err());

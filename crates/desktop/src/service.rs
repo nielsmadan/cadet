@@ -6,9 +6,7 @@ use cadet_core::{
     BackendError, Dependency, FieldValue, Priority, ProjectConfig, Revision, Task, TaskKey,
     TaskText, TaskUid, canonical_due_date, resolve_due, resolve_due_for_new_task, revision,
 };
-use cadet_registry::{
-    BackendKind, CadetSource, MissingStore, Project, Registry, load_project_config,
-};
+use cadet_registry::{BackendKind, CadetSource, Project, Registry, load_project_config};
 use cadet_sources::{SourceError, credentials, known_sources, open_cached, open_project};
 use cadet_store_sqlite::TaskSummary;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1225,14 +1223,14 @@ impl CadetService {
             _ => Some(load_project_config(project)?.0),
         };
         let opened =
-            open_project(reg, project, &lock, MissingStore::Create, None).map_err(|err| {
-                match RemoteProblem::from_open(project, &err) {
+            open_project(reg, project, &lock, None).map_err(
+                |err| match RemoteProblem::from_open(project, &err) {
                     Some(problem) if project.backend == BackendKind::Remote => {
                         ServiceError::remote(problem)
                     }
                     _ => ServiceError::Message(err.to_string()),
-                }
-            })?;
+                },
+            )?;
         Ok(Opened {
             app: opened.app,
             project: project.clone(),
@@ -1423,7 +1421,7 @@ impl CadetService {
             Ok((cfg, _)) => cfg,
             Err(err) => return error_snapshot(project, None, err.to_string()),
         };
-        let app = match reg.open_local_app(project, &lock, MissingStore::Create) {
+        let app = match reg.open_local_app(project, &lock) {
             Ok(app) => app,
             Err(err) => return error_snapshot(project, Some(cfg), err.to_string()),
         };
@@ -2346,9 +2344,10 @@ mod tests {
         global_due: Option<&str>,
     ) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let cadet_home = dir.path().join("cadet");
-        let md_dir = dir.path().join("md");
-        let db_path = dir.path().join("local.db");
+        let root = dir.path().canonicalize().unwrap();
+        let cadet_home = root.join("cadet");
+        let md_dir = root.join("md");
+        let db_path = root.join("local.db");
         std::fs::create_dir_all(&md_dir).unwrap();
         write_project_toml(
             &md_dir.join("project.toml"),
@@ -2364,6 +2363,11 @@ mod tests {
             "states = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]",
             "",
         );
+        cadet_backend_local_db::LocalDbBackend::initialize(&cadet_backend_local_db::Place::new(
+            db_path.clone(),
+            db_path.with_extension("toml"),
+        ))
+        .unwrap();
 
         let mut reg = Registry::load_from(cadet_home.clone()).unwrap();
         reg.upsert_project(Project {
@@ -3326,5 +3330,118 @@ mod tests {
                 .body
                 .contains("saved despite ro dir")
         );
+    }
+
+    #[test]
+    fn local_db_service_restore_and_missing_blank_stand_in() {
+        let (dir, home, _md_dir, db_path) = seed_workspace(std_workflow(), "", None);
+        let svc = CadetService::new(home);
+
+        for i in 1..=20 {
+            svc.create_task(
+                "db",
+                CreateDraft {
+                    title: format!("Task {i}"),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        }
+        let backup = dir.path().join("backup.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+                .unwrap();
+        }
+
+        for i in 21..=30 {
+            svc.create_task(
+                "db",
+                CreateDraft {
+                    title: format!("Extra {i}"),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        }
+        let snap = svc.load_workspace(today());
+        let db_snap = snap.projects.iter().find(|p| p.project.id == "db").unwrap();
+        assert_eq!(db_snap.tasks.len(), 30);
+
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", db_path.display(), suffix));
+        }
+        std::fs::copy(&backup, &db_path).unwrap();
+
+        let snap = svc.load_workspace(today());
+        let db_snap = snap.projects.iter().find(|p| p.project.id == "db").unwrap();
+        assert_eq!(db_snap.error, None);
+        assert_eq!(db_snap.tasks.len(), 20);
+
+        let after = svc
+            .create_task(
+                "db",
+                CreateDraft {
+                    title: "After 31".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        assert_eq!(after.created.key.to_string(), "DB-31");
+
+        // Missing file reports error naming path and creates nothing.
+        std::fs::remove_file(&db_path).unwrap();
+        let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+        let shm = PathBuf::from(format!("{}-shm", db_path.display()));
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(&shm);
+
+        let snap = svc.load_workspace(today());
+        let db_snap = snap.projects.iter().find(|p| p.project.id == "db").unwrap();
+        let err = db_snap.error.as_deref().unwrap();
+        assert!(err.contains(&db_path.display().to_string()), "{err}");
+        assert!(err.contains("is missing"), "{err}");
+        assert!(!db_path.exists());
+        assert!(!wal.exists());
+        assert!(!shm.exists());
+
+        // Blank file reports error naming path.
+        std::fs::write(&db_path, "").unwrap();
+        let snap = svc.load_workspace(today());
+        let db_snap = snap.projects.iter().find(|p| p.project.id == "db").unwrap();
+        let err = db_snap.error.as_deref().unwrap();
+        assert!(err.contains(&db_path.display().to_string()), "{err}");
+        assert!(err.contains("is empty"), "{err}");
+
+        // Stand-in file reports error naming path.
+        std::fs::remove_file(&db_path).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tasks (uid TEXT PRIMARY KEY, key_prefix TEXT NOT NULL, key_num INTEGER NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL, due TEXT, priority INTEGER NOT NULL, body TEXT NOT NULL, renumbered_from TEXT, possible_duplicate_of TEXT, seq INTEGER NOT NULL);
+                 CREATE TABLE task_tags (uid TEXT NOT NULL, ord INTEGER NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (uid, ord));
+                 CREATE TABLE task_dependencies (uid TEXT NOT NULL, ord INTEGER NOT NULL, prerequisite TEXT NOT NULL, PRIMARY KEY (uid, ord));
+                 CREATE TABLE task_fields (uid TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (uid, name));
+                 CREATE TABLE deleted (uid TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+                 INSERT INTO meta (k, v) VALUES ('change_seq', '0'), ('prune_floor', '-1'), ('stand_in', '1');",
+            )
+            .unwrap();
+        }
+        let snap = svc.load_workspace(today());
+        let db_snap = snap.projects.iter().find(|p| p.project.id == "db").unwrap();
+        let err = db_snap.error.as_deref().unwrap();
+        assert!(err.contains(&db_path.display().to_string()), "{err}");
+        assert!(err.contains("is empty"), "{err}");
+
+        // Putting the backup back restores everything.
+        std::fs::copy(&backup, &db_path).unwrap();
+        let snap = svc.load_workspace(today());
+        let db_snap = snap.projects.iter().find(|p| p.project.id == "db").unwrap();
+        assert_eq!(db_snap.error, None);
+        assert_eq!(db_snap.tasks.len(), 20);
     }
 }

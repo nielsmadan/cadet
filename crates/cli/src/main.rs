@@ -18,7 +18,7 @@ use cadet_core::{
     Backend, BackendError, Dependency, DueBucket, FieldType, FieldValue, Priority, ProjectConfig,
     Task, TaskFilter, TaskKey, TaskUid,
 };
-use cadet_registry::{BackendKind, MissingStore, Project, Registry};
+use cadet_registry::{BackendKind, Project, Registry};
 use cadet_sources::{KnownSource, SourceError};
 use cadet_store_sqlite::TaskSummary;
 use clap::{Parser, Subcommand};
@@ -463,7 +463,7 @@ pub(crate) fn open_app_with_remote(
     remote: Option<RemoteBackend>,
     stderr: &mut Vec<String>,
 ) -> Result<App, Box<dyn std::error::Error>> {
-    let opened = cadet_sources::open_project(reg, p, lock, MissingStore::Create, remote)?;
+    let opened = cadet_sources::open_project(reg, p, lock, remote)?;
     collect_notes(&opened.warnings, stderr);
     Ok(opened.app)
 }
@@ -1973,7 +1973,7 @@ fn run_accept_missing(
 
     let inspection = {
         let lock = reg.lock_tasks(project, |_| {})?;
-        let app = reg.open_local_app(project, &lock, MissingStore::Refuse)?;
+        let app = reg.open_local_app(project, &lock)?;
         app.inspect_missing()?
     };
 
@@ -2068,7 +2068,7 @@ fn run_accept_missing(
         inspection.missing.iter().map(|m| m.uid.clone()).collect();
     let removed = {
         let lock = reg.lock_tasks(project, |_| {})?;
-        let app = reg.open_local_app(project, &lock, MissingStore::Refuse)?;
+        let app = reg.open_local_app(project, &lock)?;
         app.accept_missing(&accepted_uids, jiff_now_ms())?
     };
 

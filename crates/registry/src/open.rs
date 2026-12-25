@@ -24,19 +24,8 @@ pub fn load_project_config(project: &Project) -> Result<(ProjectConfig, PathBuf)
     Ok((cfg, config_path))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MissingStore {
-    Create,
-    Refuse,
-}
-
 impl Registry {
-    pub fn open_local_app(
-        &self,
-        project: &Project,
-        lock: &File,
-        missing: MissingStore,
-    ) -> Result<App, AppError> {
+    pub fn open_local_app(&self, project: &Project, lock: &File) -> Result<App, AppError> {
         let path = project.path.as_deref().ok_or_else(|| {
             BackendError::Io(format!(
                 "{} project `{}` is missing `path`",
@@ -67,10 +56,7 @@ impl Registry {
             }
             // No work tree, so nothing for git to hold.
             BackendKind::LocalDb => {
-                let backend = match missing {
-                    MissingStore::Create => LocalDbBackend::open_at(&place)?,
-                    MissingStore::Refuse => LocalDbBackend::open_existing(&place)?,
-                };
+                let backend = LocalDbBackend::open_existing(&place)?;
                 self.open_app(project, lock, Box::new(backend), None)
             }
             BackendKind::Remote => Err(BackendError::Unsupported {

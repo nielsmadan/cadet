@@ -192,6 +192,10 @@ pub trait Backend {
         false
     }
 
+    fn snapshots_are_complete_truth(&self) -> bool {
+        self.has_authoritative_snapshots()
+    }
+
     fn rechecks_claims(&self) -> bool {
         true
     }
