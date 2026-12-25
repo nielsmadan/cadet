@@ -1647,14 +1647,14 @@ impl CadetWindow {
 
     // Whether the open task is about to get another revision from this window itself.
     fn awaits_change_of_page(&self) -> bool {
-        let Route::Detail(open) = &self.model.route else {
-            return false;
-        };
-        !self.pending_detail_saves.is_empty()
-            || self
-                .unanswered_changes
-                .iter()
-                .any(|(project, uid)| *project == open.project_id && *uid == open.uid)
+        matches!(self.model.route, Route::Detail(_))
+            && (!self.pending_detail_saves.is_empty()
+                || self.unanswered_changes.iter().any(|t| self.is_page_of(t)))
+    }
+
+    fn is_page_of(&self, (project, uid): &(String, String)) -> bool {
+        matches!(&self.model.route, Route::Detail(open)
+            if *project == open.project_id && *uid == open.uid)
     }
 
     // What had to wait for the answers to earlier changes. Returns why it was not sent.
@@ -3229,7 +3229,17 @@ impl CadetWindow {
             }
             None => None,
         };
-        if let Some(task) = event.changed_task()
+        let is_page_save = matches!(
+            event,
+            WorkerEvent::TaskUpdated {
+                detail_generation: Some(_),
+                ..
+            }
+        );
+        let changed_task = event.changed_task();
+        let page_change_failed = failure.is_some()
+            && (is_page_save || changed_task.as_ref().is_some_and(|t| self.is_page_of(t)));
+        if let Some(task) = changed_task
             && let Some(at) = self
                 .unanswered_changes
                 .iter()
@@ -3517,7 +3527,6 @@ impl CadetWindow {
                                 });
                                 editor.keep_mine_after_load = false;
                             }
-                            self.refresh_active_detail(false, cx);
                             self.show_toast(
                                 "Task was modified externally; reload or keep your edits."
                                     .to_string(),
@@ -3750,6 +3759,10 @@ impl CadetWindow {
             self.scroll_selection_into_view();
         }
         let not_sent = self.continue_detail_save(window, cx);
+        if page_change_failed {
+            // What was read before this answer was left out, and only a success explains it.
+            self.refresh_active_detail(false, cx);
+        }
         if let Some(leaving) = self.leaving.as_mut() {
             leaving.failure = leaving.failure.take().or(failure).or(not_sent);
             self.continue_leaving(window, cx);
@@ -7812,6 +7825,79 @@ type = "list<string>"
                 assert_eq!(editor.base_revision, revision);
             });
         });
+    }
+
+    #[gpui::test]
+    fn keep_mine_goes_on_after_an_own_change_failed(cx: &mut TestAppContext) {
+        let (_dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let draft = CreateDraft {
+            title: "as it was".into(),
+            ..Default::default()
+        };
+        let task = svc.create_task("md", draft, test_today()).unwrap().created;
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.push_detail(task.clone(), window, cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().is_some() && w.active_requests() == 0
+            })
+        });
+        let theirs = TaskChanges {
+            body: Some("theirs".into()),
+            ..Default::default()
+        };
+        svc.change_task("md", &task.uid, theirs, &TagChange::default(), test_today())
+            .unwrap();
+        let read = svc.load_task_detail("md", &task.uid).unwrap();
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let title = editor.title_input.clone();
+                title.update(cx, |title, cx| title.set_value("mine", window, cx));
+                editor.title_dirty = true;
+                editor.conflict = Some(ExternalConflict {
+                    latest_detail: None,
+                });
+                w.unanswered_changes
+                    .push((task.project_id.clone(), task.uid.clone()));
+                w.keep_mine_detail_edits(window, cx);
+                let generation = w.model.next_detail_gen();
+                let project_generation = w.model.next_project_gen("md");
+                for event in [
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation,
+                        cached: false,
+                        result: Ok(read),
+                    },
+                    WorkerEvent::TaskMoved {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation: project_generation,
+                        result: Err(ServiceError::Message("refused".into())),
+                    },
+                ] {
+                    w.handle_worker_event(event, window, cx);
+                }
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.active_requests() == 0)
+        });
+
+        let stored = svc.load_task_detail("md", &task.uid).unwrap().task;
+        assert_eq!(
+            (stored.title.as_str(), stored.body.trim()),
+            ("mine", "theirs")
+        );
     }
 
     #[gpui::test]

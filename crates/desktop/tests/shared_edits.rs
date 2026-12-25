@@ -312,3 +312,22 @@ fn a_body_typed_while_another_program_wrote_one_does_not_replace_it(cx: &mut Tes
         );
     }
 }
+
+#[gpui::test]
+fn what_someone_else_wrote_shows_after_an_own_change_was_refused(cx: &mut TestAppContext) {
+    let mut shared = Shared::open(cx);
+    let task = shared.open_task(OWN);
+    shared.settle();
+    shared.type_body("typed");
+    shared.tag_elsewhere(OWN, &task, "theirs");
+
+    let (page, moved) = (task.clone(), task.clone());
+    shared.desk.act(move |w, window, cx| {
+        w.push_detail(page, window, cx);
+        w.request_move_task(moved, "no such state".into(), cx);
+    });
+    shared.settle();
+
+    assert!(shared.is_in_conflict());
+    assert_eq!(shared.typed_body(), "typed");
+}
