@@ -45,7 +45,7 @@ These items are current limitations, not implemented behavior.
 
 - `dirs` patterns cannot select a source's project; use `--project`, `CADET_PROJECT` or `cadet project use`.
 - `cadet-desktop` edits a source's name only by removing the source and adding it again, and has no form for a `[projects.<id>]` entry with `backend = "remote"`; change those with the CLI or in `config.toml`.
-- Quitting `cadet-desktop` from its Dock icon, or by logging out, does not ask about unsaved text, which is then lost. Changes already sent get up to 2 seconds for a source and 15 seconds for local projects. `Cmd+Q`, `Cmd+W` and the close button ask.
+- Quitting `cadet-desktop` from its Dock icon, or by logging out, does not ask about unsaved text, which is then lost. Changes already sent get up to 2 seconds for a source and 15 seconds for local projects. `Cmd+Q`, `Cmd+W` and the close button ask. Closing the Preferences window drops what was typed in its source form without asking.
 - Nothing on a server announces changes, so `cadet-desktop` shows a change made there up to 60 seconds later.
 
 ## Backend parity

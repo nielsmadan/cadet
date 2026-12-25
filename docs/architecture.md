@@ -95,13 +95,16 @@ otherwise stays a thin caller of `App`. The server applies client writes through
   a source that is gone. In that case the commands waiting for it are answered with the
   error; none is sent again by itself.
 - **Closing the desktop window or quitting asks about what would be lost.** Unsaved text in the
-  window or the New Task form can be saved, dropped or kept open, and a change without an answer is
-  shown until it has one or the person leaves anyway (`crates/desktop/src/views/leave.rs`,
+  window, the New Task form or the source form in Preferences can be saved, dropped or kept open.
+  A change without an answer, adding or removing a source included, is shown until it has one or
+  the person leaves anyway (`crates/desktop/src/views/leave.rs`,
   `CadetWindow::may_leave`). When macOS ends the app without that question, changes already sent get
   up to 2 seconds for a source and 15 seconds for the local projects (`CadetWorker::finish`).
 - **A priority, due date or tag change in the desktop is one worker command** (`ChangeTask`): it
   loads the task, applies what was added and removed to it, writes, and starts again if someone else
-  was faster. A body keeps the revision it was typed on, so an older one never replaces a newer one.
+  was faster. A body keeps the revision it was typed on, so an older one never replaces a newer one. Its
+  save waits until the window's own earlier changes to the task are answered, so the app does not
+  conflict with itself (`CadetWindow::continue_detail_save`).
 - **`Cmd+Z` in the desktop takes back only what the app wrote itself.** `CadetService` notes the
   project and the operation id of each write (`App::last_write`) before the window hears of it, so an
   answer that a refresh overtakes still counts. Undo names that id. If something else was recorded

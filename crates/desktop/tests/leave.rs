@@ -3,15 +3,20 @@ mod support;
 
 use cadet_app::TaskChanges;
 use cadet_core::FieldValue;
-use cadet_desktop::service::{CadetService, CreateDraft, TaskRef};
+use cadet_desktop::service::{CadetService, CreateDraft, TagChange, TaskRef};
 use cadet_desktop::shortcuts::WindowCommand;
 use cadet_desktop::state::NavTarget;
 use cadet_desktop::views::detail::CustomFieldEditor;
 use cadet_desktop::views::leave::{Leave, LeaveStep};
-use gpui::{Focusable as _, Modifiers, TestAppContext, point, px};
+use gpui::{Focusable as _, Modifiers, TestAppContext, VisualContext as _, point, px};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use support::desk::{Desk, WORK, draft, form, today};
-use support::{Machines, Mode};
+use support::preferences::Preferences;
+use support::{Machines, Mode, TOKEN};
 
 const OWN: &str = "own";
 const CLOSE: &str = "secondary-w";
@@ -146,6 +151,21 @@ impl App {
             .unwrap();
     }
 
+    fn has_source(&self) -> bool {
+        let workspace = self.service.load_workspace(today());
+        workspace.sources.iter().any(|s| s.name == "studio")
+    }
+
+    fn request_tag(&mut self, task: &TaskRef, tag: &str) {
+        let tags = TagChange {
+            add: vec![tag.into()],
+            remove: Vec::new(),
+        };
+        let task = task.clone();
+        self.desk
+            .act(|w, _, cx| w.request_tag_change(task, tags, cx));
+    }
+
     fn step(&self) -> Option<LeaveStep> {
         self.desk.view.read_with(&self.desk.cx, |w, cx| {
             w.leave_dialog()
@@ -154,7 +174,8 @@ impl App {
     }
 
     fn has_window(&self) -> bool {
-        !self.desk.cx.windows().is_empty()
+        let main = self.desk.cx.window_handle();
+        self.desk.cx.windows().contains(&main)
     }
 
     fn wait_closed(&mut self) {
@@ -526,4 +547,205 @@ fn a_form_stays_until_its_task_is_created_or_refused(cx: &mut TestAppContext) {
     app.machines.set_mode(Mode::Reject);
     app.desk.wait("the refusal", |w| w.active_requests() == 0);
     assert_eq!(app.new_task_title(), "typed task");
+}
+
+#[gpui::test]
+fn the_app_quits_after_a_source_was_removed(cx: &mut TestAppContext) {
+    let mut app = App::with_source(cx);
+    app.machines.set_mode(Mode::Held);
+    app.desk.act(|w, _, cx| {
+        w.request_refresh_project(WORK, cx);
+        w.request_remove_source("studio".into(), cx);
+    });
+
+    app.desk.keys(QUIT);
+    app.wait_step("the wait", |step| matches!(step, LeaveStep::Waiting { .. }));
+    app.machines.set_mode(Mode::Serve);
+    app.wait_closed();
+
+    assert!(!app.has_source());
+}
+
+#[gpui::test]
+fn the_app_quits_after_a_source_was_connected(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.machines.set_mode(Mode::Held);
+    let form = form(&app.machines);
+    app.desk.act(|w, _, cx| {
+        w.request_save_source(form, cx);
+    });
+
+    app.desk.keys(QUIT);
+    app.wait_step("the wait", |step| matches!(step, LeaveStep::Waiting { .. }));
+    app.machines.set_mode(Mode::Serve);
+    app.wait_closed();
+
+    assert!(app.has_source());
+}
+
+#[gpui::test]
+fn a_source_that_was_cancelled_does_not_hold_up_quitting(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.machines.set_mode(Mode::Held);
+    let form = form(&app.machines);
+    let connecting = Rc::new(RefCell::new(None));
+    let sent = Rc::clone(&connecting);
+    app.desk
+        .act(move |w, _, cx| *sent.borrow_mut() = Some(w.request_save_source(form, cx)));
+    let requests = Arc::clone(&app.machines.requests);
+    app.desk
+        .wait("the request", |_| requests.load(Ordering::SeqCst) > 0);
+    assert!(connecting.borrow().as_ref().unwrap().cancel());
+
+    app.desk.keys(QUIT);
+    assert!(!app.has_window());
+}
+
+#[gpui::test]
+fn a_source_typed_in_preferences_is_saved_before_the_app_quits(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    let mut prefs = Preferences::open(&mut app.desk, cx, WindowCommand::AddSource);
+    prefs.type_text("studio");
+
+    prefs.keys(QUIT);
+    app.desk.cx.run_until_parked();
+    assert_eq!(app.step(), Some(LeaveStep::Unsaved));
+    app.desk.keys("enter");
+    let step = app.wait_step("the refusal", |step| {
+        matches!(step, LeaveStep::Failed { .. })
+    });
+    assert_eq!(
+        step.details(Leave::Quit),
+        [
+            "The source in Preferences was not saved: Enter the address of its server.",
+            "Your text is still in the window.",
+        ]
+    );
+    app.desk.keys("escape");
+
+    prefs.keys("tab");
+    prefs.type_text(&app.machines.url());
+    prefs.keys("tab tab");
+    prefs.type_text(TOKEN);
+    prefs.keys(QUIT);
+    app.desk.cx.run_until_parked();
+    app.desk.keys("enter");
+    app.wait_closed();
+
+    assert!(app.has_source());
+}
+
+#[gpui::test]
+fn a_source_the_server_rejects_stays_in_preferences(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    let mut prefs = Preferences::open(&mut app.desk, cx, WindowCommand::AddSource);
+    prefs.type_text("studio");
+    prefs.keys("tab");
+    prefs.type_text(&app.machines.url());
+    prefs.keys("tab tab");
+    prefs.type_text("not-the-token");
+
+    app.desk.keys(QUIT);
+    app.desk.keys("enter");
+    app.wait_step("the refusal", |step| {
+        matches!(
+            step,
+            LeaveStep::Failed {
+                text_kept: true,
+                ..
+            }
+        )
+    });
+    assert_eq!(
+        prefs.form_error().unwrap(),
+        "The server rejected this token."
+    );
+}
+
+#[gpui::test]
+fn preferences_opened_on_a_source_hold_nothing_up_until_something_is_typed(
+    cx: &mut TestAppContext,
+) {
+    let mut app = App::with_source(cx);
+    let mut prefs = Preferences::open(&mut app.desk, cx, WindowCommand::AddSource);
+    let view = prefs.view.clone();
+    prefs.cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.open_source("studio", window, cx));
+    });
+    assert!(prefs.is_editing());
+
+    prefs.type_text("new token");
+    app.desk.keys(QUIT);
+    assert_eq!(app.step(), Some(LeaveStep::Unsaved));
+    app.desk.keys("escape");
+    prefs.keys("secondary-a backspace");
+    app.desk.keys(QUIT);
+    assert!(!app.has_window());
+}
+
+#[gpui::test]
+fn text_saved_after_other_changes_waits_for_their_answers(cx: &mut TestAppContext) {
+    let mut app = App::with_source(cx);
+    let task = app.desk.task(WORK, "on the studio");
+    app.desk.open_task(&task);
+    app.desk.wait("the page", |w| w.active_requests() == 0);
+    app.desk.type_title("typed title");
+    app.type_body("typed body");
+    app.machines.set_mode(Mode::Held);
+    app.request_tag(&task, "mine");
+    let moved = task.clone();
+    app.desk
+        .act(|w, _, cx| w.request_move_task(moved, "doing".into(), cx));
+
+    app.desk.keys(CLOSE);
+    app.desk.keys("enter");
+    app.machines.set_mode(Mode::Serve);
+    app.wait_closed();
+
+    let stored = app.service.load_task_detail(WORK, &task.uid).unwrap().task;
+    assert_eq!(
+        (stored.title.as_str(), stored.body.trim()),
+        ("typed title", "typed body")
+    );
+    assert_eq!(
+        (stored.tags, stored.state.as_str()),
+        (vec!["mine".to_string()], "doing")
+    );
+}
+
+#[gpui::test]
+fn text_that_waited_is_kept_when_someone_else_changed_the_task_meanwhile(cx: &mut TestAppContext) {
+    let mut app = App::with_source(cx);
+    let task = app.desk.task(WORK, "on the studio");
+    app.desk.open_task(&task);
+    app.desk.wait("the page", |w| w.active_requests() == 0);
+    app.type_body("typed body");
+    app.write_elsewhere(WORK, &task, |c| c.body = Some("theirs".into()));
+    app.machines.set_mode(Mode::Held);
+    app.request_tag(&task, "mine");
+
+    app.desk.keys(CLOSE);
+    app.desk.keys("enter");
+    app.machines.set_mode(Mode::Serve);
+    app.wait_step("the conflict", |step| {
+        matches!(
+            step,
+            LeaveStep::Failed {
+                text_kept: true,
+                ..
+            }
+        )
+    });
+
+    let stored = app.service.load_task_detail(WORK, &task.uid).unwrap().task;
+    assert_eq!(stored.body.trim(), "theirs");
+    app.desk.keys("escape");
+    app.desk
+        .act(|w, window, cx| w.keep_mine_detail_edits(window, cx));
+    app.desk.wait("the save", |w| !w.detail_has_unsaved_edits());
+    let stored = app.service.load_task_detail(WORK, &task.uid).unwrap().task;
+    assert_eq!(
+        (stored.body.trim(), stored.tags),
+        ("typed body", vec!["mine".to_string()])
+    );
 }

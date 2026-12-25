@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -51,6 +51,7 @@ use crate::views::list::{
     ListViewProps, banner_box, render_list_view, render_remote_notice, selected_child_index,
 };
 use crate::views::sidebar::render_sidebar;
+use crate::views::sources::SourcesView;
 use crate::views::triage::{
     CloseDialogFn, DeleteConfirmView, TriageContext, open_delete_confirm, open_due_picker,
     open_priority_picker, open_state_picker, open_tag_picker,
@@ -505,8 +506,11 @@ pub struct CadetWindow {
     toast_task: Option<Task<()>>,
     active_requests: usize,
     pending_undos: HashSet<String>,
-    // By project, how many.
-    unanswered_writes: HashMap<String, usize>,
+    // The project of each, none for a change to a source.
+    unanswered_writes: Vec<Option<String>>,
+    // Changes to single tasks among them, apart from the saves of the open page.
+    unanswered_changes: Vec<(String, String)>,
+    source_saves: VecDeque<SaveClaim>,
     undo_question: Option<(Entity<UndoDialog>, CloseDialogFn)>,
     leaving: Option<Leaving>,
     was_active: bool,
@@ -516,7 +520,7 @@ pub struct CadetWindow {
     _subscriptions: Vec<Subscription>,
 }
 
-// `update_in` would take the window that drew the view last, and Preferences draws it too.
+// `update_in` and `defer_in` take the window that drew the view last, and Preferences draws it too.
 fn update_here<R>(
     weak: &WeakEntity<CadetWindow>,
     cx: &mut AsyncWindowContext,
@@ -754,7 +758,9 @@ impl CadetWindow {
             toast_task: None,
             active_requests: 0,
             pending_undos: HashSet::new(),
-            unanswered_writes: HashMap::new(),
+            unanswered_writes: Vec::new(),
+            unanswered_changes: Vec::new(),
+            source_saves: VecDeque::new(),
             undo_question: None,
             leaving: None,
             was_active,
@@ -1558,7 +1564,7 @@ impl CadetWindow {
         if self.refuse_detail_change(cx) {
             return;
         }
-        if !self.pending_detail_saves.is_empty() {
+        if self.awaits_change_of_page() {
             if let Some(editor) = self.detail_editor.as_mut() {
                 editor.keep_mine_after_load = true;
             }
@@ -1608,7 +1614,7 @@ impl CadetWindow {
         let Route::Detail(task_ref) = self.model.route.clone() else {
             return;
         };
-        if !self.pending_detail_saves.is_empty() {
+        if self.awaits_change_of_page() {
             match self.queued_detail_save.as_mut() {
                 Some((queued_changes, queued_pending)) => {
                     if changes.title.is_some() {
@@ -1642,6 +1648,44 @@ impl CadetWindow {
             project_generation,
         });
         cx.notify();
+    }
+
+    // Whether the open task is about to get another revision from this window itself.
+    fn awaits_change_of_page(&self) -> bool {
+        let Route::Detail(open) = &self.model.route else {
+            return false;
+        };
+        !self.pending_detail_saves.is_empty()
+            || self
+                .unanswered_changes
+                .iter()
+                .any(|(project, uid)| *project == open.project_id && *uid == open.uid)
+    }
+
+    // What had to wait for the answers to earlier changes. Returns why it was not sent.
+    fn continue_detail_save(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if self.awaits_change_of_page() {
+            return None;
+        }
+        let editor = self.detail_editor.as_mut()?;
+        let latest = editor.conflict.as_ref().map(|c| c.latest_detail.is_some());
+        if let Some((changes, pending)) = self.queued_detail_save.take() {
+            if latest.is_some() {
+                let reason = "Task was modified externally; reload or keep your edits.";
+                self.show_toast(reason, true, cx);
+                return Some(reason.into());
+            }
+            let revision = editor.base_revision.clone();
+            self.send_detail_update(changes, pending, revision, cx);
+        } else if editor.keep_mine_after_load && latest != Some(false) {
+            editor.keep_mine_after_load = false;
+            self.keep_mine_detail_edits(window, cx);
+        }
+        None
     }
 
     // After its project was read, the cache already holds the newest copy of the task.
@@ -1851,10 +1895,13 @@ impl CadetWindow {
 
     pub fn request_save_source(&mut self, form: SourceForm, cx: &mut Context<Self>) -> SaveClaim {
         let claim = SaveClaim::default();
-        self.send_worker(WorkerCommand::SaveSource {
+        let status = self.send_worker(WorkerCommand::SaveSource {
             form,
             claim: claim.clone(),
         });
+        if status == WorkerEnqueue::Enqueued {
+            self.source_saves.push_back(claim.clone());
+        }
         cx.notify();
         claim
     }
@@ -2292,7 +2339,10 @@ impl CadetWindow {
         } else {
             return true;
         }
-        cx.defer_in(window, Self::continue_leaving);
+        let weak = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| this.continue_leaving(window, cx));
+        });
         false
     }
 
@@ -2316,7 +2366,7 @@ impl CadetWindow {
         }
     }
 
-    // Text in the open task or the create form that no save on its way carries.
+    // Text in the open task or a form that no save on its way carries.
     fn has_unsent_text(&self, cx: &App) -> bool {
         let mut saves: Vec<_> = self.pending_detail_saves.iter().collect();
         saves.sort_by_key(|(generation, _)| **generation);
@@ -2330,7 +2380,7 @@ impl CadetWindow {
             .detail_editor
             .as_ref()
             .is_some_and(|editor| editor.has_unsent_edits(&sent, cx));
-        in_task || self.unsent_create_form(cx).is_some()
+        in_task || self.unsent_create_form(cx).is_some() || self.unsent_source_form(cx).is_some()
     }
 
     fn unsent_create_form(&self, cx: &App) -> Option<Entity<QuickCreateView>> {
@@ -2347,7 +2397,18 @@ impl CadetWindow {
     }
 
     fn changes_on_their_way(&self) -> usize {
-        self.unanswered_writes.values().sum::<usize>() + self.unsent_changes()
+        let cancelled = self.source_saves.iter().filter(|c| c.is_cancelled());
+        let unanswered = self
+            .unanswered_writes
+            .len()
+            .saturating_sub(cancelled.count());
+        unanswered + self.unsent_changes()
+    }
+
+    fn unsent_source_form(&self, cx: &App) -> Option<Entity<SourcesView>> {
+        self.settings_view()
+            .map(|view| view.read(cx).sources_view().clone())
+            .filter(|view| view.read(cx).has_text(cx))
     }
 
     fn continue_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2455,14 +2516,31 @@ impl CadetWindow {
             self.fail_leaving(reason, window, cx);
             return;
         }
-        let Some(form) = self.unsent_create_form(cx) else {
+        let source = self.unsent_source_form(cx);
+        let form = self.unsent_create_form(cx);
+        if source.is_none() && form.is_none() {
             self.continue_leaving(window, cx);
             return;
-        };
-        // The form hands the new task to this window, which must not be in use then. It hears of
-        // a refusal later still.
+        }
+        // A form hands what it holds to this window, which must not be in use then. The one for a
+        // task hears of a refusal later still.
         let weak = cx.weak_entity();
         window.defer(cx, move |window, cx| {
+            if let Some(source) = source {
+                source.update(cx, |view, cx| view.submit(false, cx));
+                let refusal = source
+                    .read(cx)
+                    .refusal()
+                    .map(|reason| format!("The source in Preferences was not saved: {reason}"));
+                if let Some(reason) = refusal {
+                    let _ = weak.update(cx, |this, cx| this.fail_leaving(reason, window, cx));
+                    return;
+                }
+            }
+            let Some(form) = form else {
+                let _ = weak.update(cx, |this, cx| this.continue_leaving(window, cx));
+                return;
+            };
             form.update(cx, |form, cx| form.submit(window, cx));
             window.defer(cx, move |window, cx| {
                 let refusal = form.read(cx).refusal().map(String::from);
@@ -2626,7 +2704,7 @@ impl CadetWindow {
         let concerns = |id: &String| in_smart_view || Some(id.as_str()) == project_id;
         let message = if self.pending_undos.iter().any(concerns) {
             "The last undo is still running."
-        } else if self.unanswered_writes.keys().any(concerns) {
+        } else if self.unanswered_writes.iter().flatten().any(concerns) {
             "Your last change is still being saved. Undo it once that is done."
         } else {
             return false;
@@ -3272,17 +3350,30 @@ impl CadetWindow {
             .filter(|id| self.model.project_snapshot(id).is_some());
         let selected = self.model.selected_task().cloned();
         let failure = match event.write_result() {
-            Some((project_id, result)) => {
-                if let Some(count) = self.unanswered_writes.get_mut(project_id) {
-                    *count -= 1;
-                    if *count == 0 {
-                        self.unanswered_writes.remove(project_id);
-                    }
+            Some(result) => {
+                let project_id = event.written_project();
+                let mut unanswered = self.unanswered_writes.iter();
+                if let Some(at) = unanswered.position(|id| id.as_deref() == project_id) {
+                    self.unanswered_writes.remove(at);
                 }
-                result.err().map(ToString::to_string)
+                result.err()
             }
             None => None,
         };
+        if let Some(task) = event.changed_task()
+            && let Some(at) = self
+                .unanswered_changes
+                .iter()
+                .position(|unanswered| *unanswered == task)
+        {
+            self.unanswered_changes.remove(at);
+        }
+        if matches!(
+            event,
+            WorkerEvent::SourceSaved { .. } | WorkerEvent::SourceSaveCancelled { .. }
+        ) {
+            self.source_saves.pop_front();
+        }
         match event {
             WorkerEvent::SourceWarning { name, message } => {
                 if let Some(state) = self.model.source_state_mut(&name)
@@ -3396,6 +3487,7 @@ impl CadetWindow {
                             e.matches(&detail.project.id, detail.task.uid.as_str())
                         });
                         let mut run_keep_mine = false;
+                        let awaits_change = self.awaits_change_of_page();
                         if matches_editor {
                             if let Some(editor) = self.detail_editor.as_mut() {
                                 // The cache may be older than the version the conflict is with.
@@ -3405,13 +3497,12 @@ impl CadetWindow {
                                 }
                                 if force_reload {
                                     editor.apply_reload(detail, window, cx);
-                                } else {
+                                } else if !(awaits_change && editor.is_dirty()) {
+                                    // What was read may be a change of this window whose answer
+                                    // is still to come, and which that answer then explains.
                                     editor.apply_background_detail(detail, window, cx);
                                 }
-                                if !cached
-                                    && editor.keep_mine_after_load
-                                    && self.pending_detail_saves.is_empty()
-                                {
+                                if !cached && editor.keep_mine_after_load && !awaits_change {
                                     editor.keep_mine_after_load = false;
                                     run_keep_mine = true;
                                 }
@@ -3509,8 +3600,6 @@ impl CadetWindow {
                         let applied = self
                             .model
                             .apply_detail(target_detail_gen, outcome.detail.clone());
-                        let mut next_queued = None;
-                        let mut run_keep_mine = false;
                         if let Some(editor) = self.detail_editor.as_mut()
                             && editor.matches(&project_id, &uid)
                         {
@@ -3527,16 +3616,6 @@ impl CadetWindow {
                                 {
                                     self.model.active_detail = Some(outcome.detail);
                                 }
-                                if self.pending_detail_saves.is_empty()
-                                    && let Some((queued_changes, queued_pending)) =
-                                        self.queued_detail_save.take()
-                                {
-                                    next_queued = Some((
-                                        queued_changes,
-                                        queued_pending,
-                                        editor.base_revision.clone(),
-                                    ));
-                                }
                             } else {
                                 editor.apply_external_mutation_detail(
                                     outcome.detail.clone(),
@@ -3550,18 +3629,6 @@ impl CadetWindow {
                                     self.model.active_detail = Some(outcome.detail);
                                 }
                             }
-                            if next_queued.is_none()
-                                && self.pending_detail_saves.is_empty()
-                                && editor.keep_mine_after_load
-                            {
-                                editor.keep_mine_after_load = false;
-                                run_keep_mine = true;
-                            }
-                        }
-                        if let Some((queued_changes, queued_pending, rev)) = next_queued {
-                            self.send_detail_update(queued_changes, queued_pending, rev, cx);
-                        } else if run_keep_mine {
-                            self.keep_mine_detail_edits(window, cx);
                         }
                     }
                     Err(ServiceError::RevisionConflict {
@@ -3791,8 +3858,9 @@ impl CadetWindow {
         if !is_same && self.model.unconfirmed_since().is_none() {
             self.scroll_selection_into_view();
         }
+        let not_sent = self.continue_detail_save(window, cx);
         if let Some(leaving) = self.leaving.as_mut() {
-            leaving.failure = leaving.failure.take().or(failure);
+            leaving.failure = leaving.failure.take().or(failure).or(not_sent);
             self.continue_leaving(window, cx);
         }
         cx.notify();
@@ -3862,16 +3930,13 @@ impl CadetWindow {
     }
 
     fn send_worker(&mut self, cmd: WorkerCommand) -> WorkerEnqueue {
-        let written = cmd
-            .project_id()
-            .filter(|_| cmd.is_write())
-            .map(String::from);
+        let written = cmd.is_write().then(|| cmd.project_id().map(String::from));
+        let changed_task = cmd.changed_task();
         let status = self.worker.send_command(cmd);
         if status == WorkerEnqueue::Enqueued {
             self.active_requests += 1;
-            if let Some(project_id) = written {
-                *self.unanswered_writes.entry(project_id).or_default() += 1;
-            }
+            self.unanswered_writes.extend(written);
+            self.unanswered_changes.extend(changed_task);
         }
         status
     }
@@ -7689,7 +7754,7 @@ type = "list<string>"
                     error,
                     ..
                 } => {
-                    assert_eq!(*items, vec!["a".to_string()]);
+                    assert_eq!(*items, vec!["a".to_string(), "b".to_string()]);
                     assert_eq!(input.read(cx).value().as_ref(), "b");
                     assert_eq!(error.as_deref(), Some("disk error"));
                 }
@@ -7706,6 +7771,25 @@ type = "list<string>"
 
         vcx.update(|window, cx| {
             view.update(cx, |w, cx| {
+                let editor = w.detail_editor.as_mut().unwrap();
+                let field = editor.custom_fields.get_mut("items").unwrap();
+                field.mark_cleared(true, window, cx);
+                let mut clearing = PendingDetailSave::default();
+                clearing
+                    .list_commits
+                    .insert("items".into(), (Vec::new(), Some(String::new()), true));
+                editor.rollback_failed_save(&clearing, "disk error", window, cx);
+                assert!(matches!(
+                    &editor.custom_fields["items"],
+                    CustomFieldEditor::List { items, cleared: false, .. } if *items == ["a"]
+                ));
+            });
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.pending_detail_saves
+                    .insert(998, PendingDetailSave::default());
                 w.queued_detail_save = Some((TaskChanges::default(), PendingDetailSave::default()));
                 w.handle_worker_event(
                     WorkerEvent::TaskUpdated {
@@ -7736,6 +7820,7 @@ type = "list<string>"
 
         vcx.update(|window, cx| {
             view.update(cx, |w, cx| {
+                w.pending_detail_saves.clear();
                 w.queued_detail_save = None;
                 let stale_snap = w.model().project_snapshot("md").unwrap().clone();
                 let _ = w.model.next_project_gen("md");
@@ -7777,6 +7862,72 @@ type = "list<string>"
                 );
                 assert_eq!(w.model().route, Route::List);
                 assert!(w.focus_handle.is_focused(window));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn an_own_change_that_is_read_before_its_answer_is_no_conflict(cx: &mut TestAppContext) {
+        let (_dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let draft = CreateDraft {
+            title: "Tagged while typing".into(),
+            ..Default::default()
+        };
+        let task = svc.create_task("md", draft, test_today()).unwrap().created;
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.push_detail(task.clone(), window, cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().is_some() && w.active_requests() == 0
+            })
+        });
+
+        let tags = TagChange {
+            add: vec!["mine".into()],
+            remove: Vec::new(),
+        };
+        let outcome = svc
+            .change_task("md", &task.uid, TaskChanges::default(), &tags, test_today())
+            .unwrap();
+        let revision = outcome.detail.revision.clone();
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.detail_editor.as_mut().unwrap().title_dirty = true;
+                w.unanswered_changes
+                    .push((task.project_id.clone(), task.uid.clone()));
+                let generation = w.model.next_detail_gen();
+                w.handle_worker_event(
+                    WorkerEvent::DetailLoaded {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        generation,
+                        cached: false,
+                        result: Ok(outcome.detail.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                let project_generation = w.model.next_project_gen("md");
+                w.handle_worker_event(
+                    WorkerEvent::TaskUpdated {
+                        project_id: "md".into(),
+                        uid: task.uid.clone(),
+                        detail_generation: None,
+                        project_generation,
+                        result: Ok(outcome),
+                    },
+                    window,
+                    cx,
+                );
+                let editor = w.detail_editor().unwrap();
+                assert!(editor.conflict.is_none());
+                assert_eq!(editor.base_revision, revision);
             });
         });
     }
