@@ -559,6 +559,13 @@ fn spawn(
 
 impl CadetWorker {
     pub fn new(cadet_home: PathBuf) -> Self {
+        Self::with_local_thread(cadet_home, Shared::run_local)
+    }
+
+    fn with_local_thread(
+        cadet_home: PathBuf,
+        run: impl FnOnce(&Shared, &Queue) + Send + 'static,
+    ) -> Self {
         let (events, events_rx) = async_channel::unbounded();
         let shared = Arc::new(Shared {
             service: CadetService::new(cadet_home),
@@ -569,7 +576,7 @@ impl CadetWorker {
         let local = Arc::new(Queue::default());
         let handle = spawn("cadet-worker", {
             let (shared, local) = (Arc::clone(&shared), Arc::clone(&local));
-            move || shared.run_local(&local)
+            move || run(&shared, &local)
         })
         .expect("failed to spawn cadet-worker thread");
         Self {
@@ -701,5 +708,37 @@ mod tests {
             Some(WorkerCommand::RefreshWorkspace { generation: 3, .. })
         ));
         assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn worker_drop_skips_queued_background_refreshes() {
+        let home = tempfile::tempdir().unwrap();
+        let worker = CadetWorker::with_local_thread(home.path().into(), |shared, queue| {
+            let first = queue.next().expect("a refresh to hold");
+            queue.wait_while(Duration::MAX, |state| !state.closing);
+            shared.send(shared.execute(first));
+            shared.run_local(queue);
+        });
+        let events = worker.events();
+        for project_id in ["held", "queued"] {
+            assert!(worker.send(WorkerCommand::RefreshProject {
+                project_id: project_id.into(),
+                generation: 1,
+                today: today(),
+            }));
+        }
+        worker
+            .local
+            .wait_while(Duration::MAX, |state| !state.running);
+
+        drop(worker);
+
+        let refreshed: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| match event {
+                WorkerEvent::ProjectLoaded { project_id, .. } => project_id,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(refreshed, ["held"]);
     }
 }
