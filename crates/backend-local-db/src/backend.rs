@@ -140,7 +140,7 @@ impl LocalDbBackend {
         let display = path.display();
         let quoted = Self::shell_quote(path);
         BackendError::Io(format!(
-            "database file {display} is missing: put it back, or start empty with `cadet project rm <id>` and `cadet project add <id> --backend local-db --path {quoted} --force`"
+            "database file {display} is missing: put it back, or start empty with `cadet project add <id> --backend local-db --path {quoted} --force`"
         ))
     }
 
@@ -148,7 +148,7 @@ impl LocalDbBackend {
         let display = path.display();
         let quoted = Self::shell_quote(path);
         BackendError::Io(format!(
-            "database file {display} is empty: put it back, or start empty with `cadet project rm <id>` and `cadet project add <id> --backend local-db --path {quoted} --force`"
+            "database file {display} is empty: put it back, or start empty with `cadet project add <id> --backend local-db --path {quoted} --force`"
         ))
     }
 

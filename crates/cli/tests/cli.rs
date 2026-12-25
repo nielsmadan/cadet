@@ -5651,29 +5651,63 @@ fn local_db_missing_blank_and_stand_in_refuse_with_path_and_recover() {
         .success()
         .stdout(predicates::str::contains("Kept task"));
 
-    // project rm works while missing or blank, deletes no db file, and the exact commands in the
-    // error message start empty for missing, blank, and stand-in (default path and custom path).
+    // project rm works while missing or blank, deletes no db file; and the exact command in the
+    // error message starts empty while keeping high_water and registered dirs.
+    std::fs::remove_file(&db).unwrap();
+    h.cadet(&["project", "rm", "scratch"]).assert().success();
+    h.cadet(&[
+        "project",
+        "add",
+        "scratch",
+        "--backend",
+        "local-db",
+        "--prefix",
+        "S",
+        "--force",
+    ])
+    .assert()
+    .success();
+
     let run_suggested_recovery = |h: &Harness, id: &str, err: &str| {
         let (_, rest) = err.split_once("start empty with `").unwrap();
-        let (rm_cmd, rest) = rest.split_once("` and `").unwrap();
         let (add_cmd, _) = rest.split_once('`').unwrap();
         let bin = assert_cmd::cargo::cargo_bin("cadet");
         let bin_quoted = format!("'{}'", bin.to_string_lossy().replace('\'', "'\\''"));
-        for cmd in [rm_cmd, add_cmd] {
-            let line = cmd.replace("<id>", id);
-            let shell_cmd = format!(
-                "{bin_quoted}{}",
-                line.strip_prefix("cadet")
-                    .expect("command starts with cadet")
-            );
-            let status = std::process::Command::new("sh")
-                .args(["-c", &shell_cmd])
-                .env("CADET_HOME", h.home())
-                .status()
-                .unwrap();
-            assert!(status.success(), "{shell_cmd}");
-        }
+        let line = add_cmd.replace("<id>", id);
+        let shell_cmd = format!(
+            "{bin_quoted}{}",
+            line.strip_prefix("cadet")
+                .expect("command starts with cadet")
+        );
+        let status = std::process::Command::new("sh")
+            .args(["-c", &shell_cmd])
+            .env("CADET_HOME", h.home())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{shell_cmd}");
     };
+
+    let scratch_dir = h.root.path().join("scratch_work_dir");
+    let custom_dir = h.root.path().join("custom_work_dir");
+    std::fs::create_dir_all(&scratch_dir).unwrap();
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    h.cadet(&[
+        "project",
+        "add",
+        "scratch",
+        "--backend",
+        "local-db",
+        "--prefix",
+        "S",
+        "--dir",
+        scratch_dir.to_str().unwrap(),
+        "--force",
+    ])
+    .assert()
+    .success();
+    h.cadet(&["--project", "scratch", "add", "First S"])
+        .assert()
+        .success();
 
     let custom_db = h.root.path().join("my 'custom' dir/tasks.db");
     h.cadet(&[
@@ -5686,12 +5720,20 @@ fn local_db_missing_blank_and_stand_in_refuse_with_path_and_recover() {
         custom_db.to_str().unwrap(),
         "--prefix",
         "C",
+        "--dir",
+        custom_dir.to_str().unwrap(),
     ])
     .assert()
     .success();
+    h.cadet(&["--project", "custom", "add", "First C"])
+        .assert()
+        .success();
 
-    for (id, db_path) in [("scratch", &db), ("custom", &custom_db)] {
-        for kind in ["missing", "blank", "stand_in"] {
+    for (id, prefix, db_path, reg_dir) in [
+        ("scratch", "S", &db, &scratch_dir),
+        ("custom", "C", &custom_db, &custom_dir),
+    ] {
+        for (expected_num, kind) in (2..).zip(["missing", "blank", "stand_in"]) {
             match kind {
                 "missing" => {
                     let _ = std::fs::remove_file(db_path);
@@ -5734,6 +5776,31 @@ fn local_db_missing_blank_and_stand_in_refuse_with_path_and_recover() {
             assert!(
                 ls_val["tasks"].as_array().unwrap().is_empty(),
                 "{id}/{kind}"
+            );
+            let add_out = h
+                .cadet(&["--project", id, "add", &format!("Next {kind}")])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let add_str = String::from_utf8_lossy(&add_out);
+            assert!(
+                add_str.contains(&format!("{prefix}-{expected_num}")),
+                "{id}/{kind}: {add_str}"
+            );
+
+            let dirs_out = h
+                .cadet(&["project", "dirs", id])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            let dirs_str = String::from_utf8_lossy(&dirs_out);
+            assert!(
+                dirs_str.contains(&reg_dir.display().to_string()),
+                "{id}/{kind}: {dirs_str}"
             );
         }
     }
