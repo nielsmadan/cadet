@@ -1457,6 +1457,18 @@ impl SqliteIndex {
         Ok(Some(v.remove(0)))
     }
 
+    pub fn projects_holding_uid(
+        &self,
+        uid: &str,
+        exclude_project: &str,
+    ) -> Result<Vec<String>, IndexError> {
+        let mut st = self.conn.prepare(
+            "SELECT project FROM tasks WHERE uid = ?1 AND project != ?2 ORDER BY project",
+        )?;
+        let rows = st.query_map(params![uid, exclude_project], |r| r.get(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Removes a single uid from every table that names it — the narrow, uid-scoped
     /// counterpart to `clear` (which is project-wide). For when the caller
     /// already knows, with certainty, that this exact task is gone (an

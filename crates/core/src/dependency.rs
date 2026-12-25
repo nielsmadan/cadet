@@ -4,18 +4,32 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dependency {
     pub uid: String,
+    pub project: Option<String>,
     pub key: Option<String>,
     pub title: Option<String>,
     pub state: Option<String>,
     pub reason: Option<&'static str>,
 }
 
-pub struct DependencyGraph<'a> {
-    tasks: BTreeMap<String, &'a Task>,
-    ambiguous: BTreeSet<String>,
-    unsafe_uids: &'a BTreeSet<String>,
-    invalid: BTreeMap<String, &'static str>,
+pub struct ForeignTask<'a> {
+    pub project: &'a str,
+    pub task: &'a Task,
+    pub terminal: &'a [String],
+}
+
+struct GraphNode<'a> {
+    project: Option<&'a str>,
+    task: &'a Task,
     terminal: &'a [String],
+}
+
+pub struct DependencyGraph<'a> {
+    tasks: BTreeMap<String, GraphNode<'a>>,
+    ambiguous: BTreeSet<String>,
+    unsafe_uids: BTreeSet<String>,
+    foreign_errors: BTreeMap<String, (Option<String>, &'static str)>,
+    missing_reason: &'static str,
+    invalid: BTreeMap<String, &'static str>,
 }
 
 fn canonical_uid(raw: &str) -> Option<String> {
@@ -28,20 +42,59 @@ impl<'a> DependencyGraph<'a> {
         terminal: &'a [String],
         unsafe_uids: &'a BTreeSet<String>,
     ) -> Self {
+        Self::with_foreign(
+            tasks,
+            terminal,
+            unsafe_uids,
+            std::iter::empty(),
+            std::iter::empty(),
+            BTreeMap::new(),
+            "missing",
+        )
+    }
+
+    pub fn with_foreign(
+        tasks: impl Iterator<Item = &'a Task>,
+        terminal: &'a [String],
+        unsafe_uids: &'a BTreeSet<String>,
+        foreign_tasks: impl Iterator<Item = ForeignTask<'a>>,
+        foreign_unsafe_uids: impl Iterator<Item = &'a str>,
+        foreign_errors: BTreeMap<String, (Option<String>, &'static str)>,
+        missing_reason: &'static str,
+    ) -> Self {
         let mut by_uid = BTreeMap::new();
         let mut ambiguous = BTreeSet::new();
         for task in tasks {
             let uid = task.uid.as_str().to_string();
-            if by_uid.insert(uid.clone(), task).is_some() {
+            let node = GraphNode {
+                project: None,
+                task,
+                terminal,
+            };
+            if by_uid.insert(uid.clone(), node).is_some() {
                 ambiguous.insert(uid);
             }
         }
+        for foreign in foreign_tasks {
+            let uid = foreign.task.uid.as_str().to_string();
+            let node = GraphNode {
+                project: Some(foreign.project),
+                task: foreign.task,
+                terminal: foreign.terminal,
+            };
+            if by_uid.insert(uid.clone(), node).is_some() {
+                ambiguous.insert(uid);
+            }
+        }
+        let mut combined_unsafe = unsafe_uids.clone();
+        combined_unsafe.extend(foreign_unsafe_uids.map(str::to_string));
         let mut graph = Self {
             tasks: by_uid,
             ambiguous,
-            unsafe_uids,
+            unsafe_uids: combined_unsafe,
+            foreign_errors,
+            missing_reason,
             invalid: BTreeMap::new(),
-            terminal,
         };
         graph.invalid = graph.invalid_graph();
         graph
@@ -51,16 +104,19 @@ impl<'a> DependencyGraph<'a> {
         let mut remaining = BTreeMap::new();
         let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut invalid = BTreeMap::new();
-        for (uid, task) in &self.tasks {
-            remaining.insert(uid.clone(), task.depends_on.len());
+        for (uid, node) in &self.tasks {
+            remaining.insert(uid.clone(), node.task.depends_on.len());
             if self.ambiguous.contains(uid) {
                 invalid.insert(uid.clone(), "ambiguous_uid");
             } else if self.unsafe_uids.contains(uid) {
                 invalid.insert(uid.clone(), "invalid_dependency");
             }
-            for raw in &task.depends_on {
+            for raw in &node.task.depends_on {
                 match canonical_uid(raw) {
-                    Some(target) if self.tasks.contains_key(&target) => {
+                    Some(target)
+                        if self.tasks.contains_key(&target)
+                            && !self.foreign_errors.contains_key(&target) =>
+                    {
                         dependents.entry(target).or_default().push(uid.clone());
                     }
                     _ => {
@@ -104,7 +160,7 @@ impl<'a> DependencyGraph<'a> {
         self.tasks
             .get(uid)
             .filter(|_| !self.ambiguous.contains(uid))
-            .map(|task| task.depends_on.as_slice())
+            .map(|node| node.task.depends_on.as_slice())
     }
 
     pub fn contains(&self, uid: &str) -> bool {
@@ -117,25 +173,75 @@ impl<'a> DependencyGraph<'a> {
         self.invalid.get(uid).copied()
     }
 
+    pub fn is_terminal(&self, uid: &str) -> bool {
+        self.tasks
+            .get(uid)
+            .is_some_and(|node| node.terminal.contains(&node.task.state))
+    }
+
+    pub fn invalid_only_due_to_missing(&self, uid: &str) -> bool {
+        let mut visiting = BTreeSet::new();
+        self.check_only_missing(uid, &mut visiting)
+    }
+
+    fn check_only_missing(&self, uid: &str, visiting: &mut BTreeSet<String>) -> bool {
+        let Some(node) = self.tasks.get(uid) else {
+            return !self.foreign_errors.contains_key(uid) && self.missing_reason == "missing";
+        };
+        if self.ambiguous.contains(uid) || self.unsafe_uids.contains(uid) {
+            return false;
+        }
+        if !visiting.insert(uid.to_string()) {
+            return false;
+        }
+        let ok = node.task.depends_on.iter().all(|raw| {
+            let Some(target) = canonical_uid(raw) else {
+                return false;
+            };
+            if self.foreign_errors.contains_key(&target) {
+                return false;
+            }
+            match self.tasks.get(&target) {
+                None => self.missing_reason == "missing",
+                Some(_) => self.check_only_missing(&target, visiting),
+            }
+        });
+        visiting.remove(uid);
+        ok
+    }
+
     pub fn direct(&self, links: &[String]) -> Vec<Dependency> {
         links
             .iter()
             .map(|raw| {
                 let uid = canonical_uid(raw);
-                let task = uid.as_ref().and_then(|uid| self.tasks.get(uid));
-                let reason = match (&uid, task) {
+                if let Some(uid_str) = uid.as_deref()
+                    && let Some((project, reason)) = self.foreign_errors.get(uid_str)
+                {
+                    return Dependency {
+                        uid: uid_str.to_string(),
+                        project: project.clone(),
+                        key: None,
+                        title: None,
+                        state: None,
+                        reason: Some(reason),
+                    };
+                }
+                let node = uid.as_ref().and_then(|uid| self.tasks.get(uid));
+                let reason = match (&uid, node) {
                     (None, _) => Some("invalid_uid"),
-                    (Some(_), None) => Some("missing"),
-                    (Some(uid), Some(task)) => self
-                        .invalid_reason(uid)
-                        .or_else(|| (!self.terminal.contains(&task.state)).then_some("unfinished")),
+                    (Some(_), None) => Some(self.missing_reason),
+                    (Some(uid), Some(node)) => self.invalid_reason(uid).or_else(|| {
+                        (!node.terminal.contains(&node.task.state)).then_some("unfinished")
+                    }),
                 };
-                let task = task.filter(|t| !self.ambiguous.contains(t.uid.as_str()));
+                let visible = node.filter(|n| !self.ambiguous.contains(n.task.uid.as_str()));
                 Dependency {
                     uid: uid.unwrap_or_else(|| raw.clone()),
-                    key: task.map(|t| t.key.to_string()),
-                    title: task.map(|t| t.title.clone()),
-                    state: task.map(|t| t.state.clone()),
+                    project: visible.and_then(|n| n.project.map(str::to_string)),
+                    key: visible.map(|n| n.task.key.to_string()),
+                    title: visible.map(|n| n.task.title.clone()),
+                    state: visible.map(|n| n.task.state.clone()),
                     reason,
                 }
             })

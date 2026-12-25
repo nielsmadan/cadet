@@ -598,6 +598,11 @@ impl App {
                 snapshot.incomplete_suffix()
             )));
         }
+        if add {
+            let mut needed = task.depends_on.clone();
+            needed.push(target.to_string());
+            self.populate_foreign(&mut snapshot, &needed);
+        }
         let terminal = &cfg.workflow.terminal;
         if !snapshot.graph(terminal).contains(task.uid.as_str()) {
             return Err(AppError::Dependency(format!(

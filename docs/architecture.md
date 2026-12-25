@@ -152,11 +152,15 @@ otherwise stays a thin caller of `App`. The server applies client writes through
      - **What never uses it:** writes, `--unowned`, and `--eligible` fail fast, and
        auth/config/TLS errors never fall back to cache.
      Prerequisite display and eligibility use a fresh project snapshot when needed (reusing
-     the reconciled `index.db` full-task cache on authoritative cursor backends). Cadet
-     computes direct waits and invalid graph paths from UID edges and configured terminal
+     the reconciled `index.db` full-task cache on authoritative cursor backends). For links
+     pointing outside the current project, Cadet uses `index.db` as a hint and reads only the
+     target local project(s) fresh without acquiring a second project lock (and without
+     migrating, creating files, or writing to the other project). Cadet computes direct waits
+     and invalid graph paths from UID edges and each owning project's configured terminal
      states; `--eligible` filters waits out of the list. The scan is shared across the list,
-     and claim rechecks prerequisites under the same project lock as ownership. A dependency
-     edit and deletion check use a complete project snapshot before writing.
+     and claim rechecks prerequisites under the project's own lock. A dependency edit and
+     deletion check use complete snapshots before writing, and `done` / `mv` report newly
+     unblocked tasks of their own project only.
    - Writes go through `App` (`crates/app/src/write.rs`): validate in `core`, allocate keys
      via `Backend::allocate_key_number` when supported (else local `high_water`), then
      `Backend::put` with the revision the task was read at, then commit the written files to the

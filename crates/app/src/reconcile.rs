@@ -330,6 +330,7 @@ pub struct App {
     pub(crate) incomplete_paths: std::sync::Mutex<(Vec<String>, Vec<String>)>,
     pub(crate) last_incomplete_paths: std::sync::Mutex<(Vec<String>, Vec<String>)>,
     pub(crate) held_writes: std::sync::Mutex<Vec<HeldWrite>>,
+    pub(crate) foreign_reader: Option<std::sync::Arc<dyn crate::ForeignProjectReader>>,
 }
 
 impl App {
@@ -353,7 +354,16 @@ impl App {
             incomplete_paths: std::sync::Mutex::default(),
             last_incomplete_paths: std::sync::Mutex::default(),
             held_writes: std::sync::Mutex::default(),
+            foreign_reader: None,
         }
+    }
+
+    pub fn with_foreign_reader(
+        mut self,
+        reader: std::sync::Arc<dyn crate::ForeignProjectReader>,
+    ) -> Self {
+        self.foreign_reader = Some(reader);
+        self
     }
 
     pub fn drain_incomplete_paths(&self) -> (Vec<String>, Vec<String>) {

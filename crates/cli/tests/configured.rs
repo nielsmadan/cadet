@@ -1594,3 +1594,421 @@ fn write_whose_client_left_while_waiting_for_lock_is_not_started() {
     assert_eq!(after.title, "stay untouched");
     assert_eq!(revision(&after), rev);
 }
+
+#[test]
+fn unserved_project_dependency_hides_details_on_list_and_blocks_claim_on_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_home = dir.path().join("server");
+    let client_home = dir.path().join("client");
+    let served_dir = dir.path().join("served");
+    let unserved_dir = dir.path().join("unserved");
+
+    ok(
+        &server_home,
+        &[
+            "project",
+            "add",
+            "served",
+            "--backend",
+            "markdown",
+            "--path",
+            served_dir.to_str().unwrap(),
+            "--prefix",
+            "SRV",
+        ],
+    );
+    ok(
+        &server_home,
+        &[
+            "project",
+            "add",
+            "unserved",
+            "--backend",
+            "markdown",
+            "--path",
+            unserved_dir.to_str().unwrap(),
+            "--prefix",
+            "UNS",
+        ],
+    );
+    for p in [&served_dir, &unserved_dir] {
+        let cfg_p = p.join("project.toml");
+        let mut cfg = std::fs::read_to_string(&cfg_p).unwrap();
+        cfg.push_str("\n[[fields]]\nname = \"owner\"\ntype = \"string\"\nrequired = false\n");
+        std::fs::write(&cfg_p, cfg).unwrap();
+    }
+
+    ok(
+        &server_home,
+        &["--project", "unserved", "add", "Secret unserved title"],
+    );
+    ok(&server_home, &["--project", "served", "add", "Served task"]);
+    ok(
+        &server_home,
+        &["--project", "served", "depends", "add", "SRV-1", "UNS-1"],
+    );
+
+    let storage =
+        ConfiguredStorage::open(server_home.clone(), Some(&["served".to_string()])).unwrap();
+    let server = Server::start(Arc::new(storage));
+
+    ok(
+        &client_home,
+        &[
+            "project",
+            "add",
+            "served",
+            "--backend",
+            "remote",
+            "--url",
+            &server.url,
+            "--token",
+            TOKEN,
+        ],
+    );
+
+    let shown = ok(
+        &client_home,
+        &["--project", "served", "show", "SRV-1", "--json"],
+    );
+    let val: Value = serde_json::from_str(&shown).unwrap();
+    let wait = &val["task"]["waits"][0];
+    assert!(wait["reason"].as_str().is_some());
+    assert!(wait["key"].is_null());
+    assert!(wait["title"].is_null());
+    assert!(wait["state"].is_null());
+    assert!(wait["project"].is_null());
+
+    let uid = val["task"]["uid"].as_str().unwrap();
+    let claim_out = cadet(&client_home)
+        .args([
+            "--project",
+            "served",
+            "claim",
+            "SRV-1",
+            "--uid",
+            uid,
+            "--owner",
+            "bob",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ])
+        .output()
+        .unwrap();
+    assert!(!claim_out.status.success());
+    let err = String::from_utf8_lossy(&claim_out.stderr);
+    assert!(err.contains("unfinished"), "{err}");
+    assert!(!err.contains("unserved"), "{err}");
+    assert!(!err.contains("UNS-1"), "{err}");
+    assert!(!err.contains("Secret unserved title"), "{err}");
+
+    ok(
+        &server_home,
+        &["--project", "unserved", "mv", "UNS-1", "done"],
+    );
+    ok(
+        &client_home,
+        &[
+            "--project",
+            "served",
+            "claim",
+            "SRV-1",
+            "--uid",
+            uid,
+            "--owner",
+            "bob",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ],
+    );
+}
+
+#[test]
+fn delete_refused_for_unserved_dependent_without_leaking_details() {
+    let server_home_dir = tempfile::TempDir::new().unwrap();
+    let client_home_dir = tempfile::TempDir::new().unwrap();
+    let server_home = server_home_dir.path().to_path_buf();
+    let client_home = client_home_dir.path().to_path_buf();
+    let served_dir = server_home.join("served-md");
+    let unserved_dir = server_home.join("unserved-md");
+
+    ok(
+        &server_home,
+        &[
+            "project",
+            "add",
+            "served",
+            "--backend",
+            "markdown",
+            "--path",
+            served_dir.to_str().unwrap(),
+            "--prefix",
+            "SRV",
+        ],
+    );
+    ok(
+        &server_home,
+        &[
+            "project",
+            "add",
+            "unserved",
+            "--backend",
+            "markdown",
+            "--path",
+            unserved_dir.to_str().unwrap(),
+            "--prefix",
+            "UNS",
+        ],
+    );
+    ok(
+        &server_home,
+        &["--project", "served", "add", "Served prerequisite"],
+    );
+    ok(
+        &server_home,
+        &["--project", "unserved", "add", "Secret unserved dependent"],
+    );
+    ok(
+        &server_home,
+        &["--project", "unserved", "depends", "add", "UNS-1", "SRV-1"],
+    );
+
+    let storage =
+        ConfiguredStorage::open(server_home.clone(), Some(&["served".to_string()])).unwrap();
+    let server = Server::start(Arc::new(storage));
+
+    ok(
+        &client_home,
+        &[
+            "project",
+            "add",
+            "served",
+            "--backend",
+            "remote",
+            "--url",
+            &server.url,
+            "--token",
+            TOKEN,
+        ],
+    );
+
+    let out = cadet(&client_home)
+        .args(["--project", "served", "rm", "SRV-1"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("cannot delete SRV-1"), "{err}");
+    assert!(!err.contains("unserved"), "{err}");
+    assert!(!err.contains("UNS-1"), "{err}");
+}
+
+#[test]
+fn client_cannot_link_to_unserved_project() {
+    let server_home_dir = tempfile::TempDir::new().unwrap();
+    let client_home_dir = tempfile::TempDir::new().unwrap();
+    let server_home = server_home_dir.path().to_path_buf();
+    let client_home = client_home_dir.path().to_path_buf();
+    let served_dir = server_home.join("served-md");
+    let unserved_dir = server_home.join("unserved-md");
+
+    ok(
+        &server_home,
+        &[
+            "project",
+            "add",
+            "served",
+            "--backend",
+            "markdown",
+            "--path",
+            served_dir.to_str().unwrap(),
+            "--prefix",
+            "SRV",
+        ],
+    );
+    ok(
+        &server_home,
+        &[
+            "project",
+            "add",
+            "unserved",
+            "--backend",
+            "markdown",
+            "--path",
+            unserved_dir.to_str().unwrap(),
+            "--prefix",
+            "UNS",
+        ],
+    );
+    ok(&server_home, &["--project", "served", "add", "Served task"]);
+    ok(
+        &server_home,
+        &["--project", "unserved", "add", "Secret unserved task"],
+    );
+    let unserved_uid = serde_json::from_str::<Value>(&ok(
+        &server_home,
+        &["--project", "unserved", "show", "UNS-1", "--json"],
+    ))
+    .unwrap()["task"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let storage =
+        ConfiguredStorage::open(server_home.clone(), Some(&["served".to_string()])).unwrap();
+    let server = Server::start(Arc::new(storage));
+
+    ok(
+        &client_home,
+        &[
+            "project",
+            "add",
+            "served",
+            "--backend",
+            "remote",
+            "--url",
+            &server.url,
+            "--token",
+            TOKEN,
+        ],
+    );
+
+    let out = cadet(&client_home)
+        .args([
+            "--project",
+            "served",
+            "depends",
+            "add",
+            "SRV-1",
+            &unserved_uid,
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("missing prerequisite") || err.contains("does not match"),
+        "{err}"
+    );
+    assert!(!err.contains("unserved"), "{err}");
+    assert!(!err.contains("UNS-1"), "{err}");
+}
+
+#[test]
+fn claim_passes_through_when_served_prereq_waits_for_unserved_prereq() {
+    let server_home_dir = tempfile::TempDir::new().unwrap();
+    let client_home_dir = tempfile::TempDir::new().unwrap();
+    let server_home = server_home_dir.path().to_path_buf();
+    let client_home = client_home_dir.path().to_path_buf();
+    let served_dir = server_home.join("served-md");
+    let unserved_dir = server_home.join("unserved-md");
+
+    ok(
+        &server_home,
+        &[
+            "project",
+            "add",
+            "served",
+            "--backend",
+            "markdown",
+            "--path",
+            served_dir.to_str().unwrap(),
+            "--prefix",
+            "SRV",
+        ],
+    );
+    ok(
+        &server_home,
+        &[
+            "project",
+            "add",
+            "unserved",
+            "--backend",
+            "markdown",
+            "--path",
+            unserved_dir.to_str().unwrap(),
+            "--prefix",
+            "UNS",
+        ],
+    );
+    let cfg_p = served_dir.join("project.toml");
+    let mut cfg = std::fs::read_to_string(&cfg_p).unwrap();
+    cfg.push_str("\n[[fields]]\nname = \"owner\"\ntype = \"string\"\nrequired = false\n");
+    std::fs::write(&cfg_p, cfg).unwrap();
+
+    ok(
+        &server_home,
+        &["--project", "unserved", "add", "Unserved prereq"],
+    );
+    ok(
+        &server_home,
+        &["--project", "served", "add", "Served middle"],
+    );
+    ok(&server_home, &["--project", "served", "add", "Served leaf"]);
+    ok(
+        &server_home,
+        &["--project", "served", "depends", "add", "SRV-1", "UNS-1"],
+    );
+    ok(
+        &server_home,
+        &["--project", "served", "depends", "add", "SRV-2", "SRV-1"],
+    );
+    ok(
+        &server_home,
+        &["--project", "served", "mv", "SRV-1", "done"],
+    );
+    ok(
+        &server_home,
+        &["--project", "unserved", "mv", "UNS-1", "done"],
+    );
+
+    let storage =
+        ConfiguredStorage::open(server_home.clone(), Some(&["served".to_string()])).unwrap();
+    let server = Server::start(Arc::new(storage));
+
+    ok(
+        &client_home,
+        &[
+            "project",
+            "add",
+            "served",
+            "--backend",
+            "remote",
+            "--url",
+            &server.url,
+            "--token",
+            TOKEN,
+        ],
+    );
+
+    let shown = ok(
+        &client_home,
+        &["--project", "served", "show", "SRV-2", "--json"],
+    );
+    let uid = serde_json::from_str::<Value>(&shown).unwrap()["task"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    ok(
+        &client_home,
+        &[
+            "--project",
+            "served",
+            "claim",
+            "SRV-2",
+            "--uid",
+            &uid,
+            "--owner",
+            "bob",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ],
+    );
+}

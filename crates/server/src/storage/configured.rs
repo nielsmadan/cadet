@@ -118,6 +118,7 @@ struct Served<'a> {
     registry: Registry,
     project: Project,
     lock: &'a File,
+    served: &'a std::collections::BTreeSet<String>,
     logged_incomplete: &'a Mutex<BTreeMap<String, Vec<String>>>,
 }
 
@@ -142,7 +143,7 @@ impl Served<'_> {
     fn open(&self) -> Result<App, StorageError> {
         self.config()?;
         self.registry
-            .open_local_app(&self.project, self.lock)
+            .open_local_app_with_served(&self.project, self.lock, Some(self.served))
             .map_err(|err| app_error(&self.project.id, None, err))
     }
 
@@ -313,6 +314,7 @@ impl ConfiguredStorage {
             registry,
             project,
             lock: &lock,
+            served: &self.served,
             logged_incomplete: &self.logged_incomplete,
         })
     }
@@ -548,12 +550,14 @@ mod tests {
 
         let lock = cadet_registry::lock_project(dir.path(), "work", |_| {}).unwrap();
         let logged_incomplete = Mutex::default();
+        let served_ids = std::collections::BTreeSet::new();
         let served = || {
             let registry = load();
             Served {
                 project: registry.find("work").unwrap().clone(),
                 registry,
                 lock: &lock,
+                served: &served_ids,
                 logged_incomplete: &logged_incomplete,
             }
         };
@@ -602,12 +606,14 @@ mod tests {
         let app = registry.open_local_app(project, &lock);
         let ours = app.unwrap().add("already here").unwrap();
         let logged_incomplete = Mutex::default();
+        let served_ids = std::collections::BTreeSet::new();
         let served = || {
             let registry = load();
             Served {
                 project: registry.find("work").unwrap().clone(),
                 registry,
                 lock: &lock,
+                served: &served_ids,
                 logged_incomplete: &logged_incomplete,
             }
         };
@@ -690,12 +696,14 @@ mod tests {
             }
         }
         let logged_incomplete = Mutex::default();
+        let served_ids = std::collections::BTreeSet::new();
         let request = |project: Option<cadet_registry::Project>| {
             let registry = load();
             Served {
                 project: project.unwrap_or_else(|| registry.find("work").unwrap().clone()),
                 registry,
                 lock: &lock,
+                served: &served_ids,
                 logged_incomplete: &logged_incomplete,
             }
         };
@@ -954,5 +962,112 @@ mod tests {
             .unwrap();
         assert_eq!(logged_third.len(), 1);
         assert!(logged_third[0].contains("dup.md"));
+    }
+
+    #[tokio::test]
+    async fn claim_checks_unserved_project_without_leaking_its_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let served_dir = dir.path().join("served");
+        let unserved_dir = dir.path().join("unserved");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&served_dir).unwrap();
+        std::fs::create_dir_all(&unserved_dir).unwrap();
+
+        let cfg = |id: &str, prefix: &str| {
+            format!(
+                "[project]\nid = \"{id}\"\nprefix = \"{prefix}\"\n[workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n[[fields]]\nname = \"owner\"\ntype = \"string\"\nrequired = false\n"
+            )
+        };
+        std::fs::write(served_dir.join("project.toml"), cfg("served", "SRV")).unwrap();
+        std::fs::write(unserved_dir.join("project.toml"), cfg("unserved", "UNS")).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[projects.served]\nbackend = \"markdown\"\npath = \"{}\"\n[projects.unserved]\nbackend = \"markdown\"\npath = \"{}\"\n",
+                served_dir.display(),
+                unserved_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let uns_uid = TaskUid::generate();
+        let srv_uid = TaskUid::generate();
+        std::fs::write(
+            unserved_dir.join("uns.md"),
+            format!(
+                "---\nuid: {}\nkey: UNS-1\ntitle: Secret unserved title\nstate: todo\n---\n",
+                uns_uid.as_str()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            served_dir.join("srv.md"),
+            format!(
+                "---\nuid: {}\nkey: SRV-1\ntitle: Served task\nstate: todo\ndepends_on: [\"{}\"]\n---\n",
+                srv_uid.as_str(),
+                uns_uid.as_str()
+            ),
+        )
+        .unwrap();
+
+        let storage = ConfiguredStorage::open(home, Some(&["served".to_string()])).unwrap();
+        storage.scan("served", None).await.unwrap();
+        let current = storage
+            .get_task("served", srv_uid.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let rev = cadet_core::revision(&current);
+
+        let mut claim = current.clone();
+        claim.state = "doing".into();
+        claim
+            .fields
+            .insert("owner".into(), cadet_core::FieldValue::Str("bob".into()));
+        let err = storage
+            .put_task(
+                "served",
+                claim.clone(),
+                Some(rev.clone()),
+                WriteIntent {
+                    command: None,
+                    operation: Some(cadet_core::WriteOperation::Claim),
+                    normalize_due_spelling: false,
+                    set: std::collections::BTreeSet::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("SRV-1"), "{err}");
+        assert!(err.contains(uns_uid.as_str()), "{err}");
+        assert!(err.contains("unfinished"), "{err}");
+        assert!(!err.contains("unserved"), "{err}");
+        assert!(!err.contains("UNS-1"), "{err}");
+        assert!(!err.contains("Secret unserved title"), "{err}");
+
+        std::fs::write(
+            unserved_dir.join("uns.md"),
+            format!(
+                "---\nuid: {}\nkey: UNS-1\ntitle: Secret unserved title\nstate: done\n---\n",
+                uns_uid.as_str()
+            ),
+        )
+        .unwrap();
+        storage
+            .put_task(
+                "served",
+                claim,
+                Some(rev),
+                WriteIntent {
+                    command: None,
+                    operation: Some(cadet_core::WriteOperation::Claim),
+                    normalize_due_spelling: false,
+                    set: std::collections::BTreeSet::new(),
+                },
+            )
+            .await
+            .unwrap();
     }
 }

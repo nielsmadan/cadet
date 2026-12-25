@@ -144,7 +144,10 @@ fn exercise(local: bool) {
     let root_before = f.show("FLEET-1");
     f.fail(&["depends", "add", "FLEET-1", "FLEET-3"], "cycle");
     f.fail(&["depends", "add", "FLEET-1", "FLEET-1"], "itself");
-    f.fail(&["depends", "add", "FLEET-1", "OTHER-1"], "same project");
+    f.fail(
+        &["depends", "add", "FLEET-1", "OTHER-1"],
+        "does not match any project in this home",
+    );
     f.fail(&["depends", "add", "FLEET-1", "FLEET-999"], "FLEET-999");
     f.fail(&["rm", "FLEET-5", "FLEET-1"], "cannot delete FLEET-1");
     assert_eq!(f.show("FLEET-1"), root_before);
