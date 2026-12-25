@@ -1,6 +1,6 @@
 use crate::git::{GitError, StartedWrite, Undo};
 use crate::reconcile::{App, AppError};
-use cadet_backend_markdown::parse_frontmatter;
+use cadet_backend_markdown::{Frontmatter, parse_frontmatter};
 use cadet_core::*;
 use cadet_store_sqlite::{SnapshotCommit, TaskSummary};
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,10 +114,14 @@ impl OpenWrite<'_> {
         paths: Result<Vec<String>, GitError>,
         command: Option<&TaskUid>,
     ) {
-        if let (Some(git), Some(write)) = (&self.app.git, self.write.take())
-            && let Err(e) = git.finish(write, message, paths, command)
-        {
-            self.app.warn_unrecorded("change saved", &e.to_string());
+        let (Some(git), Some(write)) = (&self.app.git, self.write.take()) else {
+            self.app.note_write(LastWrite::NoHistory);
+            return;
+        };
+        match git.finish(write, message, paths, command) {
+            Ok(Some(id)) => self.app.note_write(LastWrite::Recorded(id)),
+            Ok(None) => {}
+            Err(e) => self.app.warn_unrecorded("change saved", &e.to_string()),
         }
     }
 }
@@ -143,6 +147,37 @@ impl Drop for OpenWrite<'_> {
     }
 }
 
+/// What became of the last change an [`App`] made to a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastWrite {
+    /// The id undo knows it by.
+    Recorded(String),
+    Unrecorded,
+    /// The backend has no undo.
+    NoHistory,
+}
+
+/// What undo does to one task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoneTask {
+    pub key: TaskKey,
+    pub title: String,
+    pub effect: UndoEffect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoEffect {
+    /// The change had created the task.
+    Removed,
+    /// The change had deleted the task.
+    Restored,
+    /// The values it goes back to, by name. One that it did not have is empty.
+    Changed {
+        values: Vec<(String, String)>,
+        body: bool,
+    },
+}
+
 /// The change that undo would take back, or has taken back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoneChange {
@@ -151,6 +186,40 @@ pub struct UndoneChange {
     /// What was recorded for each write of the change, newest first.
     pub changes: Vec<String>,
     pub keys: Vec<TaskKey>,
+    pub tasks: Vec<UndoneTask>,
+    /// Files whose newer version is lost with it. Only `force` allows that.
+    pub overwrites: Vec<String>,
+}
+
+fn undone_task((next, now): (Option<&[u8]>, Option<&[u8]>)) -> Option<UndoneTask> {
+    let front = |text: Option<&[u8]>| parse_frontmatter(std::str::from_utf8(text?).ok()?);
+    let (next, now) = (front(next), front(now));
+    let shown = next.as_ref().or(now.as_ref())?;
+    let value = |front: &Frontmatter, name: &str| match front.get(name) {
+        Some(value) => value.to_owned(),
+        None => front.list(name).join(", "),
+    };
+    let effect = match (&next, &now) {
+        (None, _) => UndoEffect::Removed,
+        (_, None) => UndoEffect::Restored,
+        (Some(next), Some(now)) => {
+            let names: BTreeSet<&str> = next.keys().chain(now.keys()).collect();
+            let values = names
+                .into_iter()
+                .filter(|name| *name != "updated" && value(next, name) != value(now, name))
+                .map(|name| (name.to_owned(), value(next, name)))
+                .collect();
+            UndoEffect::Changed {
+                values,
+                body: next.body != now.body,
+            }
+        }
+    };
+    Some(UndoneTask {
+        key: TaskKey::parse(shown.get("key")?)?,
+        title: shown.get("title").unwrap_or_default().to_owned(),
+        effect,
+    })
 }
 
 fn front_value(text: Option<&[u8]>, name: &str) -> Option<String> {
@@ -171,6 +240,8 @@ fn described(undo: &Undo) -> UndoneChange {
         at: undo.at,
         changes: undo.changes.clone(),
         keys,
+        tasks: undo.files().filter_map(undone_task).collect(),
+        overwrites: undo.overwrites.clone(),
     }
 }
 
@@ -342,6 +413,7 @@ impl App {
     fn warn_unrecorded(&self, done: &str, reason: &str) {
         self.unrecorded
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.note_write(LastWrite::Unrecorded);
         self.warn(format!(
             "{done}, but the safety net could not record it: {reason} — `undo` cannot take this \
              change back"
@@ -352,6 +424,16 @@ impl App {
     /// backend that has none.
     pub fn left_unrecorded(&self) -> bool {
         self.unrecorded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn note_write(&self, write: LastWrite) {
+        *self.last_write.lock().unwrap_or_else(|e| e.into_inner()) = Some(write);
+    }
+
+    /// `None` as long as this `App` has changed no task.
+    pub fn last_write(&self) -> Option<LastWrite> {
+        let last = self.last_write.lock().unwrap_or_else(|e| e.into_inner());
+        last.clone()
     }
 
     pub(crate) fn locations(&self, tasks: &[Task]) -> Result<Vec<String>, GitError> {

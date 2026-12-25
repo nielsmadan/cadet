@@ -217,6 +217,8 @@ pub struct Undo {
     pub at: jiff::Timestamp,
     /// What was recorded for each write of the change, newest first.
     pub changes: Vec<String>,
+    /// Files whose newer version it would replace, relative to the project folder.
+    pub overwrites: Vec<String>,
     folder: Folder,
     restore: Contents,
     current: Contents,
@@ -601,14 +603,15 @@ impl GitNet {
         }
     }
 
-    // Commits in a row that name the same command are undone as one.
+    // Commits in a row that name the same command are undone as one. Returns the commit, or `None`
+    // if the write left every file as it was.
     pub fn finish(
         &self,
         mut write: StartedWrite,
         message: &str,
         paths: Result<Vec<String>, GitError>,
         command: Option<&TaskUid>,
-    ) -> Result<(), GitError> {
+    ) -> Result<Option<String>, GitError> {
         // A copy with the same uid can appear while a command runs and be written in place of the
         // file whose earlier state was recorded.
         let paths = paths.and_then(|paths| {
@@ -625,13 +628,16 @@ impl GitNet {
             mark.open_ended = true;
         }
         // Committing a write whose earlier state was not recorded would make undo delete the file.
-        let recorded = write.failed.map_or(Ok(()), Err).and_then(|()| {
-            let entry = Entry::Operation {
-                command,
-                write: write.mark.as_ref().map(|mark| mark.id.as_str()),
-            };
-            self.record(entry, message, &paths?)
-        });
+        let recorded = write
+            .failed
+            .map_or(Ok(None), Err)
+            .and_then(|_: Option<String>| {
+                let entry = Entry::Operation {
+                    command,
+                    write: write.mark.as_ref().map(|mark| mark.id.as_str()),
+                };
+                self.record(entry, message, &paths?)
+            });
         match (recorded, write.mark) {
             (Err(e), Some(mut mark)) if mark.may_have_happened() => {
                 mark.what = message.to_owned();
@@ -643,11 +649,11 @@ impl GitNet {
                 })
             }
             (Err(e), None) => Err(e),
-            (_, Some(_)) => {
+            (recorded, Some(_)) => {
                 let _ = self.pending.save(&write.pending);
-                Ok(())
+                Ok(recorded.unwrap_or_default())
             }
-            (Ok(()), None) => Ok(()),
+            (Ok(commit), None) => Ok(commit),
         }
     }
 
@@ -717,10 +723,16 @@ impl GitNet {
             .iter()
             .map(|name| self.work_tree.join(name).display().to_string())
             .collect();
-        self.record(Entry::Snapshot, "snapshot after reconcile", &paths)
+        self.record(Entry::Snapshot, "snapshot after reconcile", &paths)?;
+        Ok(())
     }
 
-    fn record(&self, entry: Entry, message: &str, paths: &[String]) -> Result<(), GitError> {
+    fn record(
+        &self,
+        entry: Entry,
+        message: &str,
+        paths: &[String],
+    ) -> Result<Option<String>, GitError> {
         self.ensure_init()?;
         self.record_on(self.head()?, entry, message, paths)
     }
@@ -734,14 +746,14 @@ impl GitNet {
         entry: Entry,
         message: &str,
         paths: &[String],
-    ) -> Result<(), GitError> {
+    ) -> Result<Option<String>, GitError> {
         let operation = matches!(entry, Entry::Operation { .. });
         if paths.is_empty() && operation {
             return Err(GitError::NoFile("its path is unknown".into()));
         }
         let entries = self.index_entries(head.as_deref(), operation, paths)?;
         if entries.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let index = self.private_index();
         if let Some(head) = &head {
@@ -753,7 +765,7 @@ impl GitNet {
         if let Some(head) = &head
             && self.run(&["rev-parse", &format!("{head}^{{tree}}")])? == tree
         {
-            return Ok(());
+            return Ok(None);
         }
 
         let who = format!(
@@ -784,7 +796,7 @@ impl GitNet {
         self.check_folder()?;
         self.move_head(commit.trim(), head.as_deref().unwrap_or_default(), "commit")?;
         let _ = self.refresh_index(head.as_deref(), commit.trim());
-        Ok(())
+        Ok(Some(commit.trim().to_owned()))
     }
 
     // One line for `git update-index --index-info` per file: how it is stored now.
@@ -1124,6 +1136,7 @@ impl GitNet {
             id: last.id,
             at: timestamp(last.at),
             changes,
+            overwrites: changed,
             folder,
             restore,
             current,
@@ -1412,7 +1425,8 @@ mod tests {
 
     impl GitNet {
         fn record_before_write(&self, paths: &[String]) -> Result<(), GitError> {
-            self.record(Entry::Snapshot, "snapshot before write", paths)
+            self.record(Entry::Snapshot, "snapshot before write", paths)?;
+            Ok(())
         }
 
         fn commit(&self, message: &str, paths: &[String]) -> Result<(), GitError> {
@@ -1426,7 +1440,8 @@ mod tests {
             command: Option<&TaskUid>,
         ) -> Result<(), GitError> {
             let write = None;
-            self.record(Entry::Operation { command, write }, message, paths)
+            self.record(Entry::Operation { command, write }, message, paths)?;
+            Ok(())
         }
 
         fn undo(&self) -> Result<(), GitError> {

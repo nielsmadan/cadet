@@ -1,6 +1,7 @@
 use crate::remote::{ProblemKind, RemoteProblem};
 use crate::service::{
-    CadetService, ServiceError, WorkerCommand, WorkerEvent, WorkspaceSnapshot, execute_command,
+    CadetService, ServiceError, UndoAnswer, WorkerCommand, WorkerEvent, WorkspaceSnapshot,
+    execute_command,
 };
 use crate::state::OwnChange;
 use cadet_core::State;
@@ -34,7 +35,7 @@ enum Lane {
 }
 
 impl WorkerCommand {
-    fn project_id(&self) -> Option<&str> {
+    pub(crate) fn project_id(&self) -> Option<&str> {
         match self {
             Self::RefreshProject { project_id, .. }
             | Self::LoadDetail { project_id, .. }
@@ -252,7 +253,7 @@ impl WorkerEvent {
             } => vec![own(project_id, uid, None)],
             Self::ProjectUndone {
                 project_id,
-                result: Ok(outcome),
+                result: Ok(UndoAnswer::Done(outcome)),
                 ..
             } => {
                 let changed = outcome.changed.iter();
@@ -277,19 +278,38 @@ impl WorkerEvent {
         }
     }
 
-    // What came of a change: `None` for the answer to anything else.
-    pub(crate) fn write_result(&self) -> Option<Result<(), &ServiceError>> {
-        Some(match self {
-            Self::TaskCreated { result, .. } => result.as_ref().map(drop),
-            Self::TaskUpdated { result, .. } | Self::DependencyChanged { result, .. } => {
-                result.as_ref().map(drop)
+    // The project of a change and what came of it: `None` for the answer to anything else.
+    pub(crate) fn write_result(&self) -> Option<(&str, Result<(), &ServiceError>)> {
+        fn told<'a, T>(
+            project_id: &'a str,
+            result: &'a Result<T, ServiceError>,
+        ) -> Option<(&'a str, Result<(), &'a ServiceError>)> {
+            Some((project_id, result.as_ref().map(drop)))
+        }
+        match self {
+            Self::TaskCreated {
+                project_id, result, ..
+            } => told(project_id, result),
+            Self::TaskUpdated {
+                project_id, result, ..
             }
-            Self::TaskMoved { result, .. } => result.as_ref().map(drop),
-            Self::TaskDeleted { result, .. } => result.as_ref().map(drop),
-            Self::ProjectUndone { result, .. } => result.as_ref().map(drop),
-            Self::PendingAdopted { result, .. } => result.as_ref().map(drop),
-            _ => return None,
-        })
+            | Self::DependencyChanged {
+                project_id, result, ..
+            } => told(project_id, result),
+            Self::TaskMoved {
+                project_id, result, ..
+            } => told(project_id, result),
+            Self::TaskDeleted {
+                project_id, result, ..
+            } => told(project_id, result),
+            Self::ProjectUndone {
+                project_id, result, ..
+            } => told(project_id, result),
+            Self::PendingAdopted {
+                project_id, result, ..
+            } => told(project_id, result),
+            _ => None,
+        }
     }
 
     fn problem_mut(&mut self) -> Option<&mut RemoteProblem> {
@@ -680,6 +700,10 @@ impl CadetWorker {
             abandoned: false,
             finished: false,
         }
+    }
+
+    pub fn last_changed_project(&self) -> Option<String> {
+        self.shared.service.last_changed_project()
     }
 
     pub fn events(&self) -> async_channel::Receiver<WorkerEvent> {
