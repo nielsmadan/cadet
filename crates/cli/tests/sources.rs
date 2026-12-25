@@ -1295,11 +1295,13 @@ fn source_ls_eligible_counts_requests_with_ten_links_into_one_neighbour() {
     let bet_cfg_hits = Arc::new(AtomicUsize::new(0));
     let bet_tasks_hits = Arc::new(AtomicUsize::new(0));
     let gam_cfg_hits = Arc::new(AtomicUsize::new(0));
+    let gam_scan_hits = Arc::new(AtomicUsize::new(0));
 
     let lp = list_projects_hits.clone();
     let bc = bet_cfg_hits.clone();
     let bt = bet_tasks_hits.clone();
     let gc = gam_cfg_hits.clone();
+    let gs = gam_scan_hits.clone();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1321,16 +1323,19 @@ fn source_ls_eligible_counts_requests_with_ten_links_into_one_neighbour() {
                         let bc = bc.clone();
                         let bt = bt.clone();
                         let gc = gc.clone();
+                        let gs = gs.clone();
                         async move {
                             let path = req.uri().path().to_string();
                             if path == "/v1/projects" {
                                 lp.fetch_add(1, Ordering::SeqCst);
-                            } else if path == "/v1/projects/bet/project" {
+                            } else if path == "/v1/projects/bet/config" {
                                 bc.fetch_add(1, Ordering::SeqCst);
-                            } else if path == "/v1/projects/bet/tasks" {
+                            } else if path == "/v1/projects/bet/scan" {
                                 bt.fetch_add(1, Ordering::SeqCst);
-                            } else if path == "/v1/projects/gam/project" {
+                            } else if path == "/v1/projects/gam/config" {
                                 gc.fetch_add(1, Ordering::SeqCst);
+                            } else if path == "/v1/projects/gam/scan" {
+                                gs.fetch_add(1, Ordering::SeqCst);
                             }
                             next.run(req).await
                         }
@@ -1354,10 +1359,13 @@ fn source_ls_eligible_counts_requests_with_ten_links_into_one_neighbour() {
         .assert()
         .success();
 
+    ok(&m.mac(), &["--project", "cnt/bet", "ls"]);
+
     list_projects_hits.store(0, Ordering::SeqCst);
     bet_cfg_hits.store(0, Ordering::SeqCst);
     bet_tasks_hits.store(0, Ordering::SeqCst);
     gam_cfg_hits.store(0, Ordering::SeqCst);
+    gam_scan_hits.store(0, Ordering::SeqCst);
 
     let out = ok(
         &m.mac(),
@@ -1368,6 +1376,8 @@ fn source_ls_eligible_counts_requests_with_ten_links_into_one_neighbour() {
     assert_eq!(list_projects_hits.load(Ordering::SeqCst), 1);
     assert_eq!(bet_cfg_hits.load(Ordering::SeqCst), 1);
     assert_eq!(bet_tasks_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(gam_cfg_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(gam_scan_hits.load(Ordering::SeqCst), 0);
     assert_eq!(gam_cfg_hits.load(Ordering::SeqCst), 0);
 
     let _ = shutdown.send(());
@@ -1477,13 +1487,20 @@ fn source_missing_neighbour_folder_reports_unreadable_and_claim_goes_to_server()
 }
 
 #[test]
-fn source_against_older_standalone_server_keeps_working() {
+fn source_against_standalone_server_keeps_working() {
     let db = tempfile::NamedTempFile::new().unwrap();
     let storage =
         Arc::new(cadet_server::storage::sqlite::SqliteStorage::open(db.path(), 3600).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let _server = Server::start_with(storage, listener);
+
+    cadet_backend_remote::RemoteServer::new(&url, TOKEN)
+        .unwrap()
+        .project("default")
+        .unwrap()
+        .create_project("[project]\nid = \"default\"\nname = \"Default\"\nprefix = \"DEF\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n")
+        .unwrap();
 
     let m = Machines::studio_only();
     let home = m.mac();
@@ -1494,8 +1511,8 @@ fn source_against_older_standalone_server_keeps_working() {
         .success();
     ok(
         &home,
-        &["--project", "old/default", "add", "Old server task"],
+        &["--project", "old/default", "add", "Standalone server task"],
     );
     let ls_out = ok(&home, &["--project", "old/default", "ls", "--eligible"]);
-    assert!(ls_out.contains("Old server task"), "{ls_out}");
+    assert!(ls_out.contains("Standalone server task"), "{ls_out}");
 }

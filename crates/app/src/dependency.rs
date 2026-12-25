@@ -1117,7 +1117,7 @@ impl App {
                 "{key} is outside this project; prerequisites must be in a local project on this machine"
             )));
         };
-        let others = reader.other_project_ids()?;
+        let others = reader.other_projects()?;
         let is_source = reader.source_name().is_some();
         let local_matches: Vec<&ForeignProjectInfo> = others
             .iter()

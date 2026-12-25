@@ -46,7 +46,7 @@ impl WorkerCommand {
     pub(crate) fn project_id(&self) -> Option<&str> {
         match self {
             Self::RefreshProject { project_id, .. }
-            | Self::RefreshCachedProject { project_id, .. }
+            | Self::RefreshCachedEligibility { project_id }
             | Self::LoadDetail { project_id, .. }
             | Self::CreateTask { project_id, .. }
             | Self::UpdateTask { project_id, .. }
@@ -123,14 +123,13 @@ impl WorkerCommand {
                 project_id,
                 generation,
                 ..
-            }
-            | Self::RefreshCachedProject {
-                project_id,
-                generation,
-                ..
             } => WorkerEvent::ProjectLoaded {
                 project_id,
                 generation,
+                result: Err(err()),
+            },
+            Self::RefreshCachedEligibility { project_id } => WorkerEvent::EligibilityRefreshed {
+                project_id,
                 result: Err(err()),
             },
             Self::LoadDetail {
@@ -341,6 +340,7 @@ impl WorkerEvent {
             | Self::ProjectUndone { .. }
             | Self::WorkspaceLoaded { .. }
             | Self::ProjectLoaded { .. }
+            | Self::EligibilityRefreshed { .. }
             | Self::DetailLoaded { .. }
             | Self::SourceWarning { .. }
             | Self::SourceRefreshed { .. }
@@ -578,7 +578,7 @@ impl Shared {
     fn route(&self, cmd: &WorkerCommand) -> Lane {
         match cmd {
             WorkerCommand::RefreshWorkspace { .. }
-            | WorkerCommand::RefreshCachedProject { .. }
+            | WorkerCommand::RefreshCachedEligibility { .. }
             | WorkerCommand::LoadDetail { cached: true, .. } => Lane::Local,
             WorkerCommand::SaveSource { .. } | WorkerCommand::RemoveSource(_) => Lane::Settings,
             WorkerCommand::RefreshSource { name, .. } => Lane::Listing(name.clone()),

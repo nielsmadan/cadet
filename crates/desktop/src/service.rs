@@ -643,13 +643,20 @@ impl CadetService {
         }
     }
 
-    pub fn load_cached_project(
+    pub fn load_cached_eligibility(
         &self,
         project_id: &str,
-        today: jiff::civil::Date,
-    ) -> Result<ProjectSnapshot, ServiceError> {
+    ) -> Result<BTreeMap<String, cadet_app::TaskEligibility>, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
-        Ok(cached_snapshot(&reg, &project, false, today))
+        let Some(app) = cadet_sources::open_cached(&reg, &project)
+            .map_err(|err| ServiceError::Message(err.to_string()))?
+        else {
+            return Ok(BTreeMap::new());
+        };
+        Ok(app
+            .cached_list()
+            .map_err(|err| ServiceError::Message(err.to_string()))?
+            .eligibility)
     }
 
     pub fn load_project(
@@ -1906,10 +1913,8 @@ pub enum WorkerCommand {
         generation: u64,
         today: jiff::civil::Date,
     },
-    RefreshCachedProject {
+    RefreshCachedEligibility {
         project_id: String,
-        generation: u64,
-        today: jiff::civil::Date,
     },
     // `cached` reads the last known state and never waits for a source.
     LoadDetail {
@@ -2026,6 +2031,10 @@ pub enum WorkerEvent {
         project_id: String,
         generation: u64,
         result: Result<ProjectSnapshot, ServiceError>,
+    },
+    EligibilityRefreshed {
+        project_id: String,
+        result: Result<BTreeMap<String, cadet_app::TaskEligibility>, ServiceError>,
     },
     DetailLoaded {
         project_id: String,
@@ -2155,15 +2164,12 @@ pub(crate) fn execute_command(
             project_id,
             generation,
         },
-        WorkerCommand::RefreshCachedProject {
-            project_id,
-            generation,
-            today,
-        } => WorkerEvent::ProjectLoaded {
-            result: service.load_cached_project(&project_id, today),
-            project_id,
-            generation,
-        },
+        WorkerCommand::RefreshCachedEligibility { project_id } => {
+            WorkerEvent::EligibilityRefreshed {
+                result: service.load_cached_eligibility(&project_id),
+                project_id,
+            }
+        }
         WorkerCommand::LoadDetail {
             project_id,
             uid,
