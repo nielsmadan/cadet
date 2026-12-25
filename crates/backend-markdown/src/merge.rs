@@ -136,14 +136,46 @@ fn render_header(layout: &Doc, mut merged: BTreeMap<&str, Option<&Lines>>) -> St
 }
 
 // Line breaks are tokens of their own, so appending does not change a last line that has none.
-fn tokens(text: &str) -> Vec<&str> {
-    text.split_inclusive('\n')
-        .flat_map(|line| match line.strip_suffix('\n') {
-            Some("") => vec!["\n"],
-            Some(content) => vec![content, "\n"],
-            None => vec![line],
+#[derive(Clone, Copy, Debug)]
+struct Line<'a> {
+    text: &'a str,
+    eol: &'a str,
+}
+
+impl PartialEq for Line<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for Line<'_> {}
+
+fn split_merge_lines(text: &str) -> (Vec<Line<'_>>, bool) {
+    if text.is_empty() {
+        return (Vec::new(), false);
+    }
+    let lines = text
+        .split_inclusive('\n')
+        .map(|chunk| {
+            if let Some(stripped) = chunk.strip_suffix("\r\n") {
+                Line {
+                    text: stripped,
+                    eol: "\r\n",
+                }
+            } else if let Some(stripped) = chunk.strip_suffix('\n') {
+                Line {
+                    text: stripped,
+                    eol: "\n",
+                }
+            } else {
+                Line {
+                    text: chunk,
+                    eol: "",
+                }
+            }
         })
-        .collect()
+        .collect();
+    (lines, text.ends_with('\n'))
 }
 
 const MAX_DIFF_DISTANCE: usize = 2048;
@@ -152,10 +184,10 @@ const MAX_DIFF_DISTANCE: usize = 2048;
 struct Change<'a> {
     start: usize,
     end: usize,
-    new: &'a [&'a str],
+    new: &'a [Line<'a>],
 }
 
-fn diff_hunks<'a>(base: &[&str], side: &'a [&'a str]) -> Vec<Change<'a>> {
+fn diff_hunks<'a>(base: &[Line<'_>], side: &'a [Line<'a>]) -> Vec<Change<'a>> {
     let prefix = base.iter().zip(side).take_while(|(a, b)| a == b).count();
     let kept = base[prefix..]
         .iter()
@@ -270,16 +302,6 @@ fn diff_hunks<'a>(base: &[&str], side: &'a [&'a str]) -> Vec<Change<'a>> {
     hunks
 }
 
-fn push_tokens<'a>(out: &mut Vec<&'a str>, slice: &[&'a str], eol: &'a str) {
-    if let Some(&first) = slice.first()
-        && out.last().is_some_and(|t| *t != "\n")
-        && first != "\n"
-    {
-        out.push(eol);
-    }
-    out.extend_from_slice(slice);
-}
-
 fn merge_text(base: &str, current: &str, edited: &str, eol: &str) -> Option<String> {
     if current == base || current == edited {
         return Some(edited.to_string());
@@ -287,21 +309,31 @@ fn merge_text(base: &str, current: &str, edited: &str, eol: &str) -> Option<Stri
     if edited == base {
         return Some(current.to_string());
     }
-    let (base_t, current_t, edited_t) = (tokens(base), tokens(current), tokens(edited));
-    let theirs = diff_hunks(&base_t, &current_t);
-    let mine = diff_hunks(&base_t, &edited_t);
+    let (base_l, base_eol) = split_merge_lines(base);
+    let (current_l, current_eol) = split_merge_lines(current);
+    let (edited_l, edited_eol) = split_merge_lines(edited);
+    let theirs = diff_hunks(&base_l, &current_l);
+    let mine = diff_hunks(&base_l, &edited_l);
 
-    let mut out: Vec<&str> = Vec::with_capacity(base_t.len());
+    let mut out: Vec<Line<'_>> = Vec::with_capacity(base_l.len());
     let mut pos = 0;
     let mut ti = 0;
     let mut mi = 0;
+    let mut end_eol: Option<bool> = None;
 
     while ti < theirs.len() && mi < mine.len() {
         let t = theirs[ti];
         let m = mine[mi];
         if t.start == m.start && t.end == m.end && t.new == m.new {
-            push_tokens(&mut out, &base_t[pos..t.start], eol);
-            push_tokens(&mut out, t.new, eol);
+            out.extend_from_slice(&base_l[pos..t.start]);
+            out.extend_from_slice(t.new);
+            if t.end == base_l.len() && !t.new.is_empty() {
+                end_eol = Some(if current_eol == base_eol {
+                    edited_eol
+                } else {
+                    current_eol
+                });
+            }
             pos = t.end;
             ti += 1;
             mi += 1;
@@ -316,13 +348,19 @@ fn merge_text(base: &str, current: &str, edited: &str, eol: &str) -> Option<Stri
         {
             ti += 1;
         } else if t.end <= m.start {
-            push_tokens(&mut out, &base_t[pos..t.start], eol);
-            push_tokens(&mut out, t.new, eol);
+            out.extend_from_slice(&base_l[pos..t.start]);
+            out.extend_from_slice(t.new);
+            if t.end == base_l.len() && !t.new.is_empty() {
+                end_eol = Some(current_eol);
+            }
             pos = t.end;
             ti += 1;
         } else if m.end <= t.start {
-            push_tokens(&mut out, &base_t[pos..m.start], eol);
-            push_tokens(&mut out, m.new, eol);
+            out.extend_from_slice(&base_l[pos..m.start]);
+            out.extend_from_slice(m.new);
+            if m.end == base_l.len() && !m.new.is_empty() {
+                end_eol = Some(edited_eol);
+            }
             pos = m.end;
             mi += 1;
         } else {
@@ -332,20 +370,46 @@ fn merge_text(base: &str, current: &str, edited: &str, eol: &str) -> Option<Stri
 
     while ti < theirs.len() {
         let t = theirs[ti];
-        push_tokens(&mut out, &base_t[pos..t.start], eol);
-        push_tokens(&mut out, t.new, eol);
+        out.extend_from_slice(&base_l[pos..t.start]);
+        out.extend_from_slice(t.new);
+        if t.end == base_l.len() && !t.new.is_empty() {
+            end_eol = Some(current_eol);
+        }
         pos = t.end;
         ti += 1;
     }
     while mi < mine.len() {
         let m = mine[mi];
-        push_tokens(&mut out, &base_t[pos..m.start], eol);
-        push_tokens(&mut out, m.new, eol);
+        out.extend_from_slice(&base_l[pos..m.start]);
+        out.extend_from_slice(m.new);
+        if m.end == base_l.len() && !m.new.is_empty() {
+            end_eol = Some(edited_eol);
+        }
         pos = m.end;
         mi += 1;
     }
-    push_tokens(&mut out, &base_t[pos..], eol);
-    Some(out.concat())
+    if pos < base_l.len() {
+        out.extend_from_slice(&base_l[pos..]);
+        end_eol = None;
+    }
+
+    if out.is_empty() {
+        return Some(String::new());
+    }
+    let trailing_eol = end_eol.unwrap_or(if current_eol == base_eol {
+        edited_eol
+    } else {
+        current_eol
+    });
+    let mut rendered = String::with_capacity(base.len().max(current.len()).max(edited.len()));
+    for (i, line) in out.iter().enumerate() {
+        rendered.push_str(line.text);
+        let is_last = i + 1 == out.len();
+        if !is_last || trailing_eol {
+            rendered.push_str(if line.eol.is_empty() { eol } else { line.eol });
+        }
+    }
+    Some(rendered)
 }
 
 #[cfg(test)]
@@ -725,6 +789,15 @@ mod tests {
     }
 
     #[test]
+    fn blank_lines_and_repeated_lines_keep_exact_count() {
+        let base = "\n\n\n\ntext\ntext\n- [ ] x\ntext\n- [ ] x\n\n\n\ntext\ntext\ntext\ntext\n";
+        let theirs = "\ni1_1\np1_2\n\n\ntext\ntext\n- [ ] x\ntext\n- [ ] x\n\n\n\ntext\ni1_12\np1_13\ntext\ntext\ntext\n";
+        let mine = "\n\n\n\np2_4\ntext\ntext\ni2_5\n- [ ] x\nw2_7\n- [ ] x\ni2_8\n\n\n\ntext\ntext\ntext\np2_15\ntext\n";
+        let exp = "\ni1_1\np1_2\n\n\np2_4\ntext\ntext\ni2_5\n- [ ] x\nw2_7\n- [ ] x\ni2_8\n\n\n\ntext\ni1_12\np1_13\ntext\ntext\np2_15\ntext\n";
+        assert_eq!(merge_text(base, theirs, mine, "\n").as_deref(), Some(exp));
+    }
+
+    #[test]
     fn property_separate_marked_lines_and_unchanged_side() {
         let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
         let mut next_u64 = || {
@@ -734,52 +807,107 @@ mod tests {
             rng_state
         };
 
-        for case in 0..200 {
-            let n = 12 + (next_u64() as usize % 15);
-            let base_lines: Vec<String> = (0..n).map(|i| format!("base_{case}_{i}")).collect();
-            let base = format!("{}\n", base_lines.join("\n"));
+        let pool = ["- [ ] x", "", "text", "- note"];
+        for case in 0..300 {
+            let n = 6 + (next_u64() as usize % 14);
+            let repeated = case % 2 == 1;
+            let base_lines: Vec<String> = (0..n)
+                .map(|i| {
+                    if repeated {
+                        pool[next_u64() as usize % pool.len()].to_string()
+                    } else {
+                        format!("base_{case}_{i}")
+                    }
+                })
+                .collect();
 
-            let mut theirs_lines = base_lines.clone();
-            let mut mine_lines = base_lines.clone();
+            let mut theirs_lines = Vec::new();
+            let mut mine_lines = Vec::new();
             let mut expected_marks = Vec::new();
-            for i in 0..n {
-                match next_u64() % 5 {
+            let mut i = 0;
+            while i < n {
+                let l = &base_lines[i];
+                match next_u64() % 7 {
                     0 => {
-                        let m = format!("T_MARK_{i}");
-                        theirs_lines[i] = m.clone();
-                        expected_marks.push((i, m));
+                        let m = format!("T_REP_{i}");
+                        theirs_lines.push(m.clone());
+                        mine_lines.push(l.clone());
+                        expected_marks.push(m);
+                        i += 1;
+                        if i < n {
+                            theirs_lines.push(base_lines[i].clone());
+                            mine_lines.push(base_lines[i].clone());
+                            i += 1;
+                        }
                     }
                     1 => {
-                        let m = format!("M_MARK_{i}");
-                        mine_lines[i] = m.clone();
-                        expected_marks.push((i, m));
+                        let m = format!("M_INS_{i}");
+                        theirs_lines.push(l.clone());
+                        mine_lines.push(l.clone());
+                        mine_lines.push(m.clone());
+                        expected_marks.push(m);
+                        i += 1;
+                        if i < n {
+                            theirs_lines.push(base_lines[i].clone());
+                            mine_lines.push(base_lines[i].clone());
+                            i += 1;
+                        }
                     }
-                    _ => {}
+                    2 => {
+                        mine_lines.push(l.clone());
+                        i += 1;
+                        if i < n {
+                            theirs_lines.push(base_lines[i].clone());
+                            mine_lines.push(base_lines[i].clone());
+                            i += 1;
+                        }
+                    }
+                    3 => {
+                        theirs_lines.push(l.clone());
+                        i += 1;
+                        if i < n {
+                            theirs_lines.push(base_lines[i].clone());
+                            mine_lines.push(base_lines[i].clone());
+                            i += 1;
+                        }
+                    }
+                    _ => {
+                        theirs_lines.push(l.clone());
+                        mine_lines.push(l.clone());
+                        i += 1;
+                    }
                 }
             }
-            let theirs = format!("{}\n", theirs_lines.join("\n"));
-            let mine = format!("{}\n", mine_lines.join("\n"));
+            let eol = if case % 3 == 0 { "\r\n" } else { "\n" };
+            let theirs = format!("{}{eol}", theirs_lines.join(eol));
+            let mine = format!("{}{eol}", mine_lines.join(eol));
+            let base_eol = format!("{}{eol}", base_lines.join(eol));
 
             assert_eq!(
-                merge_text(&base, &theirs, &base, "\n").as_deref(),
+                merge_text(&base_eol, &theirs, &base_eol, eol).as_deref(),
                 Some(theirs.as_str())
             );
             assert_eq!(
-                merge_text(&base, &base, &mine, "\n").as_deref(),
+                merge_text(&base_eol, &base_eol, &mine, eol).as_deref(),
                 Some(mine.as_str())
             );
 
-            let merged = merge_text(&base, &theirs, &mine, "\n").unwrap();
-            let mut last_pos = 0;
-            for (_, mark) in &expected_marks {
-                assert_eq!(
-                    merged.lines().filter(|l| *l == mark).count(),
-                    1,
-                    "mark {mark} in {merged}"
-                );
-                let pos = merged.find(mark).unwrap();
-                assert!(pos >= last_pos, "out of order for {mark}");
-                last_pos = pos + mark.len();
+            if !repeated {
+                let merged = merge_text(&base_eol, &theirs, &mine, eol).unwrap();
+                let mut last_pos = 0;
+                for mark in &expected_marks {
+                    assert_eq!(
+                        merged
+                            .lines()
+                            .filter(|l| l.trim_end_matches('\r') == mark)
+                            .count(),
+                        1,
+                        "mark {mark} in {merged}"
+                    );
+                    let pos = merged.find(mark).unwrap();
+                    assert!(pos >= last_pos, "out of order for {mark}");
+                    last_pos = pos + mark.len();
+                }
             }
         }
     }
