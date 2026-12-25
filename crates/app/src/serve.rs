@@ -223,12 +223,13 @@ impl App {
         if relinked {
             self.check_links_for_client(Some(&current), &next, &cfg)?;
         }
+        let key = self.listed_key(&current)?;
         let message = if next.state != current.state {
-            format!("{} -> {}", next.key, next.state)
+            format!("{key} -> {}", next.state)
         } else if relinked {
-            format!("update {} prerequisites", next.key)
+            format!("update {key} prerequisites")
         } else {
-            format!("update {}", next.key)
+            format!("update {key}")
         };
         let open = self.begin_write(&message, self.location(&current.uid));
         self.backend.put(

@@ -1,4 +1,3 @@
-use crate::files::only_file;
 use crate::git::{GitError, StartedWrite, Undo};
 use crate::reconcile::{App, AppError};
 use cadet_backend_markdown::{Frontmatter, parse_frontmatter};
@@ -194,7 +193,10 @@ pub struct UndoneChange {
     pub newer_version: u64,
 }
 
-fn undone_task((next, now): (Option<&[u8]>, Option<&[u8]>)) -> Option<UndoneTask> {
+fn undone_task(
+    (next, now): (Option<&[u8]>, Option<&[u8]>),
+    waiting: &BTreeMap<TaskUid, TaskKey>,
+) -> Option<UndoneTask> {
     let front = |text: Option<&[u8]>| parse_frontmatter(std::str::from_utf8(text?).ok()?);
     let (next, now) = (front(next), front(now));
     let shown = next.as_ref().or(now.as_ref())?;
@@ -219,7 +221,7 @@ fn undone_task((next, now): (Option<&[u8]>, Option<&[u8]>)) -> Option<UndoneTask
         }
     };
     Some(UndoneTask {
-        key: TaskKey::parse(shown.get("key")?)?,
+        key: key_in(shown, waiting)?,
         title: shown.get("title").unwrap_or_default().to_owned(),
         effect,
     })
@@ -230,11 +232,18 @@ fn front_value(text: Option<&[u8]>, name: &str) -> Option<String> {
     front.get(name).map(str::to_owned)
 }
 
-fn described(undo: &Undo) -> UndoneChange {
+fn key_in(front: &Frontmatter, waiting: &BTreeMap<TaskUid, TaskKey>) -> Option<TaskKey> {
+    let listed = front.get("uid").and_then(TaskUid::parse);
+    let listed = listed.and_then(|uid| waiting.get(&uid).cloned());
+    listed.or_else(|| TaskKey::parse(front.get("key")?))
+}
+
+fn described(undo: &Undo, waiting: &BTreeMap<TaskUid, TaskKey>) -> UndoneChange {
     let mut keys: Vec<TaskKey> = undo
         .files()
-        .flat_map(|(next, now)| [front_value(now, "key"), front_value(next, "key")])
-        .filter_map(|key| TaskKey::parse(&key?))
+        .flat_map(|(next, now)| [now, next])
+        .filter_map(|text| parse_frontmatter(std::str::from_utf8(text?).ok()?))
+        .filter_map(|front| key_in(&front, waiting))
         .collect();
     keys.sort();
     keys.dedup();
@@ -243,7 +252,10 @@ fn described(undo: &Undo) -> UndoneChange {
         at: undo.at,
         changes: undo.changes.clone(),
         keys,
-        tasks: undo.files().filter_map(undone_task).collect(),
+        tasks: undo
+            .files()
+            .filter_map(|file| undone_task(file, waiting))
+            .collect(),
         overwrites: undo.overwrites.clone(),
         newer_version: undo.newer_version(),
     }
@@ -254,20 +266,19 @@ pub struct DeletionReport {
     pub error: Option<AppError>,
 }
 
-fn listed(tasks: &[Task]) -> String {
-    let keys: Vec<String> = tasks.iter().map(|task| task.key.to_string()).collect();
+fn joined(keys: &[TaskKey]) -> String {
+    let keys: Vec<String> = keys.iter().map(TaskKey::to_string).collect();
     keys.join(", ")
 }
 
-fn partial(did: &'static str, tasks: &[Task], done: usize, cause: AppError) -> AppError {
-    if done == 0 || done == tasks.len() {
+fn partial(did: &'static str, keys: &[TaskKey], done: usize, cause: AppError) -> AppError {
+    if done == 0 || done == keys.len() {
         return cause;
     }
-    let keys = |tasks: &[Task]| tasks.iter().map(|t| t.key.clone()).collect();
     AppError::Partial {
         did,
-        done: keys(&tasks[..done]),
-        left: keys(&tasks[done..]),
+        done: keys[..done].to_vec(),
+        left: keys[done..].to_vec(),
         cause: Box::new(cause),
     }
 }
@@ -761,10 +772,11 @@ impl App {
 
         validate_task(&task, cfg)?;
         validate_blocked_entry(cfg, Some(&previous_state), &task.state, &task.fields)?;
+        let key = self.listed_key(&task)?;
         let message = if state_changed {
-            format!("{} -> {}", task.key, task.state)
+            format!("{key} -> {}", task.state)
         } else {
-            format!("update {}", task.key)
+            format!("update {key}")
         };
         let write = self.begin_write(&message, self.location(&task.uid));
         self.backend.put(
@@ -793,7 +805,7 @@ impl App {
 
     pub fn check_can_move(&self, keys: &[TaskKey], to_state: &str) -> Result<(), AppError> {
         let cfg = self.backend.load_project()?;
-        for (_, task) in self.resolve_batch(keys)? {
+        for task in self.resolve_batch(keys)? {
             validate_blocked_entry(&cfg, Some(&task.state), to_state, &task.fields)?;
         }
         Ok(())
@@ -816,13 +828,13 @@ impl App {
         if !cfg.workflow.states.iter().any(|s| s == to_state) {
             return Err(CoreError::UnknownState(to_state.to_string()).into());
         }
-        let tasks = self.resolve_batch(keys)?.into_iter().map(|(_, task)| task);
-        let tasks: Vec<Task> = tasks.collect();
+        let tasks = self.resolve_batch(keys)?;
         for task in &tasks {
             validate_blocked_entry(&cfg, Some(&task.state), to_state, &task.fields)?;
         }
         let tasks: Vec<Task> = tasks.into_iter().filter(|t| t.state != to_state).collect();
-        let what = format!("move {} -> {to_state}", listed(&tasks));
+        let keys = self.listed_keys(&tasks)?;
+        let what = format!("move {} -> {to_state}", joined(&keys));
         let write = self.begin_write(&what, self.locations(&tasks));
         let now = Self::now();
         let mut moved = 0;
@@ -838,7 +850,7 @@ impl App {
                 ..Default::default()
             };
             if let Err(e) = self.backend.put(next, Some(revision(task)), options) {
-                error = Some(partial("moved", &tasks, moved, e.into()));
+                error = Some(partial("moved", &keys, moved, e.into()));
                 break;
             }
             moved += 1;
@@ -857,9 +869,7 @@ impl App {
     /// Resolves every key before any of them is written, so a typo in the
     /// last key of a batch does not leave the first three already applied.
     /// Deduplicates by uid: naming one task twice must not write it twice.
-    /// Each comes with the key it was named by, which a task waiting to be
-    /// renumbered does not have in its file yet.
-    fn resolve_batch(&self, keys: &[TaskKey]) -> Result<Vec<(TaskKey, Task)>, AppError> {
+    fn resolve_batch(&self, keys: &[TaskKey]) -> Result<Vec<Task>, AppError> {
         let mut uids: Vec<(&TaskKey, TaskUid)> = Vec::new();
         for key in keys {
             let uid = self.uid_of(key)?;
@@ -870,8 +880,7 @@ impl App {
         let mut stored = self.stored(uids.iter().map(|(_, uid)| uid.clone()).collect())?;
         let tasks = uids.into_iter().map(|(key, uid)| {
             let files = stored.remove(&uid);
-            let task = only_file(files.ok_or_else(|| AppError::NoSuchKey(key.to_string()))?)?;
-            Ok((key.clone(), task))
+            self.only_file(files.ok_or_else(|| AppError::NoSuchKey(key.to_string()))?)
         });
         tasks.collect()
     }
@@ -886,7 +895,8 @@ impl App {
         reconciled: bool,
     ) -> Result<StateChangeReport, AppError> {
         let cfg = self.backend.load_project()?;
-        let (named, tasks): (Vec<_>, Vec<_>) = self.resolve_batch(keys)?.into_iter().unzip();
+        let tasks = self.resolve_batch(keys)?;
+        let keys = self.listed_keys(&tasks)?;
         for task in &tasks {
             check_transition(&cfg.workflow, &task.state, "done")?;
         }
@@ -896,7 +906,7 @@ impl App {
         } else {
             None
         };
-        let what = format!("{} -> done", listed(&tasks));
+        let what = format!("{} -> done", joined(&keys));
         let write = self.begin_write(&what, self.locations(&tasks));
         let now = Self::now();
         let mut completed = Vec::new();
@@ -914,14 +924,14 @@ impl App {
                 if completed.is_empty() {
                     return Err(failure.into());
                 }
-                error = Some(partial("done", &tasks, completed.len(), failure.into()));
+                error = Some(partial("done", &keys, completed.len(), failure.into()));
                 break;
             }
             completed.push(next);
         }
-        let message = match completed.as_slice() {
+        let message = match &keys[..completed.len()] {
             [] => None,
-            [one] => Some(format!("{} -> done", one.key)),
+            [one] => Some(format!("{one} -> done")),
             many => Some(format!("done {} task(s)", many.len())),
         };
         if let Some(message) = message {
@@ -933,7 +943,7 @@ impl App {
         } else {
             Some(Vec::new())
         };
-        let completed = completed.into_iter().zip(named);
+        let completed = completed.into_iter().zip(keys);
         Ok(StateChangeReport {
             tasks: completed.map(|(task, key)| Task { key, ..task }).collect(),
             unblocked,
@@ -975,12 +985,7 @@ impl App {
 
     /// `cadet rm`, for any number of keys. Ten keys leave one commit.
     pub fn delete_many(&self, keys: &[TaskKey]) -> Result<DeletionReport, AppError> {
-        let (named, tasks): (Vec<_>, Vec<_>) = self.resolve_batch(keys)?.into_iter().unzip();
-        let report = self.delete_tasks(&tasks, None)?;
-        Ok(DeletionReport {
-            keys: named.into_iter().take(report.keys.len()).collect(),
-            error: report.error,
-        })
+        self.delete_tasks(&self.resolve_batch(keys)?, None)
     }
 
     pub(crate) fn delete_tasks(
@@ -989,17 +994,18 @@ impl App {
         command: Option<&TaskUid>,
     ) -> Result<DeletionReport, AppError> {
         self.check_deletion_dependencies(tasks)?;
+        let listed = self.listed_keys(tasks)?;
         // Resolved before the first delete: afterwards there is no file to locate.
         let paths = tasks.iter().map(|task| self.location(&task.uid));
         let paths: Result<Vec<Vec<String>>, GitError> = paths.collect();
         let named = paths.as_ref().map(|paths| paths.concat());
         let write = self.begin_write(
-            &format!("remove {}", listed(tasks)),
+            &format!("remove {}", joined(&listed)),
             named.map_err(|e| GitError::NoFile(e.to_string())),
         );
         let mut keys = Vec::new();
         let mut error = None;
-        for task in tasks {
+        for (task, key) in tasks.iter().zip(&listed) {
             // An explicit `cadet rm` is certain, not inferred — the file's
             // absence is never going to be resolved by a sync tool catching
             // up. Retire the identity outright instead of leaving it in
@@ -1012,15 +1018,14 @@ impl App {
             match self.delete_and_forget(task) {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => self.warn(format!(
-                    "{} was removed, but the task list could not be updated: {e}",
-                    task.key
+                    "{key} was removed, but the task list could not be updated: {e}"
                 )),
                 Err(e) => {
-                    error = Some(partial("removed", tasks, keys.len(), e));
+                    error = Some(partial("removed", &listed, keys.len(), e));
                     break;
                 }
             }
-            keys.push(task.key.clone());
+            keys.push(key.clone());
         }
         let message = match keys.as_slice() {
             [] => return error.map_or(Ok(DeletionReport { keys, error: None }), Err),
@@ -1201,7 +1206,7 @@ impl App {
 
     /// What `undo` would take back now. An error if it would refuse.
     pub fn next_undo(&self, force: bool) -> Result<UndoneChange, AppError> {
-        Ok(described(&self.plan_undo(force)?.1))
+        Ok(described(&self.plan_undo(force)?.1, &self.waiting_keys()?))
     }
 
     /// Undoes the last change, and only if it is still the one with this `id`.
@@ -1216,9 +1221,10 @@ impl App {
             }
             .into());
         }
+        let change = described(&undo, &self.waiting_keys()?);
         git.carry_out(&undo)?;
         self.clear_cached_dependency_snapshot();
-        Ok(described(&undo))
+        Ok(change)
     }
 
     fn plan_undo(&self, force: bool) -> Result<(&crate::GitNet, Undo), AppError> {

@@ -802,14 +802,8 @@ impl App {
         let shown = self.free_shown_keys(&parsed, prefix)?;
         let resolved = self.resolve_duplicates(&mut parsed, prefix, &shown)?;
         self.report_unsettled(&resolved);
-        let renumbered = self.apply_renumbers(
-            now_ms,
-            snap.complete,
-            &resolved,
-            &parsed,
-            &mut entries,
-            &mut report,
-        )?;
+        let renumbered =
+            self.apply_renumbers(now_ms, &snap, &resolved, &parsed, &mut entries, &mut report)?;
         self.keep_shown_keys(&resolved, &renumbered, snap.complete)?;
         rewritten.extend(renumbered);
         self.record_rewritten(&rewritten);
@@ -1429,7 +1423,7 @@ impl App {
     fn apply_renumbers(
         &self,
         now_ms: i64,
-        complete: bool,
+        snap: &Snapshot,
         resolved: &DuplicateResolution,
         parsed: &std::collections::BTreeMap<String, Task>,
         entries: &mut [IndexEntry],
@@ -1449,7 +1443,11 @@ impl App {
             let Some(task) = parsed.get(&change.path) else {
                 continue;
             };
-            let ready = complete
+            // `put` finds the file by uid, so with a copy around it could write the wrong one.
+            let files = snap.observed.iter();
+            let in_one_file = files.filter(|o| o.uid.as_ref() == Some(&task.uid)).count() == 1;
+            let ready = snap.complete
+                && in_one_file
                 && waiting.get(&change.path).is_some_and(|(rev, since)| {
                     rev == &change.on_disk && now_ms - since >= GRACE_MS
                 });
