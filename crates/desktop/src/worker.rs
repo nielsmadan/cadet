@@ -2,6 +2,8 @@ use crate::remote::{ProblemKind, RemoteProblem};
 use crate::service::{
     CadetService, ServiceError, WorkerCommand, WorkerEvent, WorkspaceSnapshot, execute_command,
 };
+use crate::state::OwnChange;
+use cadet_core::State;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -210,6 +212,65 @@ impl WorkerCommand {
 }
 
 impl WorkerEvent {
+    // The tasks that this answer says the window has changed itself.
+    pub(crate) fn own_changes(&self) -> Vec<OwnChange> {
+        let own = |project_id: &String, uid: &String, kept_state: Option<&State>| OwnChange {
+            project_id: project_id.clone(),
+            uid: uid.clone(),
+            kept_state: kept_state.cloned(),
+        };
+        match self {
+            Self::TaskUpdated {
+                project_id,
+                uid,
+                result: Ok(outcome),
+                ..
+            }
+            | Self::DependencyChanged {
+                project_id,
+                uid,
+                result: Ok(outcome),
+                ..
+            } => vec![own(project_id, uid, Some(&outcome.detail.task.state))],
+            Self::TaskMoved {
+                project_id,
+                uid,
+                result: Ok(_),
+                ..
+            }
+            | Self::TaskDeleted {
+                project_id,
+                uid,
+                result: Ok(_),
+                ..
+            } => vec![own(project_id, uid, None)],
+            Self::ProjectUndone {
+                project_id,
+                result: Ok(outcome),
+                ..
+            } => {
+                let changed = outcome.changed.iter();
+                changed.map(|uid| own(project_id, uid, None)).collect()
+            }
+            Self::TaskUpdated { .. }
+            | Self::DependencyChanged { .. }
+            | Self::TaskMoved { .. }
+            | Self::TaskDeleted { .. }
+            | Self::ProjectUndone { .. }
+            | Self::WorkspaceLoaded { .. }
+            | Self::ProjectLoaded { .. }
+            | Self::DetailLoaded { .. }
+            | Self::SourceWarning { .. }
+            | Self::SourceRefreshed { .. }
+            | Self::SourceSaved { .. }
+            | Self::SourceRemoved { .. }
+            | Self::TriageDetailLoaded { .. }
+            | Self::TaskCreated { .. }
+            | Self::PendingAdopted { .. }
+            | Self::EditorPathResolved { .. } => Vec::new(),
+        }
+    }
+
     fn problem_mut(&mut self) -> Option<&mut RemoteProblem> {
         let err = match self {
             Self::ProjectLoaded { result, .. } => match result {

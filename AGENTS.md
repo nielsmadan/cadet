@@ -58,6 +58,28 @@ specific thing that would otherwise have happened.
 `crates/core/src/conformance.rs` holds the suite both backends must satisfy. Behaviour that
 every backend shares belongs there rather than duplicated per backend.
 
+## Code that writes data
+
+Most data-loss bugs found so far broke one of these rules.
+
+- A write changes only what the command asked for. A value that is unchanged or could not be
+  read keeps its text, and only the values the command sets are checked.
+- Send a change to a list, a file or a whole task as what to add and what to remove, applied to
+  the value read again under the lock. Where that is not possible, send the revision the person
+  saw. Never fetch a new revision only to make an old copy pass.
+- Every write to a task file is recorded for undo, or says that it was not: the CLI on stderr, a
+  server in its log and its answer. If a step after the write fails, record what was written, then
+  report the failure.
+- Only `NotFound` means that something is not there. Any other error names its path and stops
+  the write. Do not use `.ok()`, `unwrap_or_default()` or `Err(_)` on the result of I/O, Git, SQL
+  or a parse in code that goes on to write.
+  The safety net is the exception: its errors never stop a task write. The command warns, and undo
+  treats the change as not recorded.
+- Ask people first. Then lock, read again, write, unlock, and print last. No lock is held while
+  waiting for a prompt, an editor or a pipe.
+- Once a write has landed, a later problem is a warning beside the success. If it is not known
+  whether the write landed, say so.
+
 ## The Markdown file contract
 
 Reading a task file never changes its bytes, and a write keeps the author's own text for

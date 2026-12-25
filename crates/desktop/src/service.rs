@@ -11,7 +11,7 @@ use cadet_registry::{
 };
 use cadet_sources::{SourceError, credentials, known_sources, open_cached, open_project};
 use cadet_store_sqlite::TaskSummary;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,12 @@ pub struct TaskRef {
     pub project_id: String,
     pub uid: String,
     pub key: TaskKey,
+}
+
+impl TaskRef {
+    pub fn is_same_task(&self, other: &TaskRef) -> bool {
+        self.project_id == other.project_id && self.uid == other.uid
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -185,6 +191,13 @@ pub struct UpdateOutcome {
     pub detail: TaskDetailData,
     pub pre_revision: Revision,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UndoOutcome {
+    pub snapshot: ProjectSnapshot,
+    // The tasks from before the undo that it changed or removed, by UID.
+    pub changed: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -869,7 +882,7 @@ impl CadetService {
         &self,
         project_id: &str,
         today: jiff::civil::Date,
-    ) -> Result<ProjectSnapshot, ServiceError> {
+    ) -> Result<UndoOutcome, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
         if project.backend == BackendKind::Remote {
             return Err(ServiceError::Message(
@@ -877,11 +890,23 @@ impl CadetService {
             ));
         }
         let mut opened = self.open_in(&reg, &project)?;
+        let before = opened.app.list(true).unwrap_or_default();
         opened.app.undo()?;
         opened.keep_warnings();
         let report = opened.app.reconcile_after_undo(now_ms())?;
         let cfg = opened.config()?;
-        Ok(opened.snapshot(cfg, &report, today))
+        let snapshot = opened.snapshot(cfg, &report, today);
+        let after: HashMap<_, _> = snapshot
+            .tasks
+            .iter()
+            .map(|row| (&row.summary.uid, &row.summary))
+            .collect();
+        let changed = before
+            .into_iter()
+            .filter(|task| after.get(&task.uid) != Some(&task))
+            .map(|task| task.uid)
+            .collect();
+        Ok(UndoOutcome { snapshot, changed })
     }
 
     pub fn adopt_pending(
@@ -1542,7 +1567,7 @@ pub enum WorkerEvent {
     ProjectUndone {
         project_id: String,
         generation: u64,
-        result: Result<ProjectSnapshot, ServiceError>,
+        result: Result<UndoOutcome, ServiceError>,
     },
     PendingAdopted {
         project_id: String,
@@ -1960,7 +1985,7 @@ mod tests {
             .unwrap();
         assert_eq!(after_del.tasks.len(), 1);
 
-        let undone = svc.undo_project("md", today()).unwrap();
+        let undone = svc.undo_project("md", today()).unwrap().snapshot;
         assert_eq!(undone.tasks.len(), 2);
         assert!(
             undone
@@ -2025,7 +2050,7 @@ mod tests {
         assert_eq!(second.snapshot.tasks.len(), 2);
         assert!(second.snapshot.can_undo);
 
-        let after_undo = svc.undo_project("md", today()).unwrap();
+        let after_undo = svc.undo_project("md", today()).unwrap().snapshot;
         assert_eq!(after_undo.tasks.len(), 1);
         assert_eq!(after_undo.tasks[0].summary.uid, first.created.uid);
         assert_eq!(after_undo.earliest_pending_since_ms, None);

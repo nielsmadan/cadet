@@ -26,8 +26,8 @@ use crate::prefs::{
 };
 use crate::remote::{RemoteProblem, SourceForm};
 use crate::service::{
-    CadetWorker, CreateDraft, ServiceError, SourceLoad, TaskRef, WorkerCommand, WorkerEnqueue,
-    WorkerEvent, now_ms, project_display_name, today_local,
+    CadetWorker, CreateDraft, ProjectSnapshot, ServiceError, SourceLoad, TaskRef, WorkerCommand,
+    WorkerEnqueue, WorkerEvent, now_ms, project_display_name, today_local,
 };
 use crate::shortcuts::{
     AppAction, CTX_APP, CTX_DETAIL, CTX_LIST, CommandContext, DetailAction, GlobalAction,
@@ -454,6 +454,7 @@ pub struct CadetWindow {
     search_input: Entity<InputState>,
     list_scroll_handle: ScrollHandle,
     _app_context_guard: Option<ActiveContextGuard>,
+    route_context: &'static str,
     route_context_guard: Option<ActiveContextGuard>,
     triage_request_seq: u64,
     pending_triage_updates: HashMap<u64, PendingTriageUpdate>,
@@ -474,6 +475,7 @@ pub struct CadetWindow {
     toast: Option<ToastState>,
     toast_task: Option<Task<()>>,
     active_requests: usize,
+    pending_undos: HashSet<String>,
     was_active: bool,
     sidebar_drag: Option<(f32, f32)>,
     today_override: Option<jiff::civil::Date>,
@@ -632,7 +634,7 @@ impl CadetWindow {
                 }
                 InputEvent::Change => {
                     this.model.filter.query = state.read(cx).value().to_string();
-                    this.model.reconcile_selection();
+                    this.model.restart_selection();
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -676,6 +678,7 @@ impl CadetWindow {
             search_input,
             list_scroll_handle: ScrollHandle::new(),
             _app_context_guard,
+            route_context: CTX_LIST,
             route_context_guard,
             triage_request_seq: 0,
             pending_triage_updates: HashMap::new(),
@@ -696,6 +699,7 @@ impl CadetWindow {
             toast: None,
             toast_task: None,
             active_requests: 0,
+            pending_undos: HashSet::new(),
             was_active,
             sidebar_drag: None,
             today_override: None,
@@ -778,11 +782,10 @@ impl CadetWindow {
             self.show_toast("Save or discard unsaved edits before leaving.", true, cx);
             return;
         }
-        self.model.nav = nav.clone();
         if self.model.route != Route::List {
             self.pop_detail_internal(window, cx);
         }
-        self.model.reconcile_selection();
+        self.model.show_nav(nav.clone());
         self.scroll_selection_into_view();
         self.prefs.last_nav = Some(format_nav_target(&nav));
         self.save_prefs(cx);
@@ -797,7 +800,7 @@ impl CadetWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.model.selected_task = Some(task_ref.clone());
+        self.model.select(task_ref.clone());
         self.scroll_selection_into_view();
         if open_detail {
             self.push_detail(task_ref, window, cx);
@@ -868,11 +871,23 @@ impl CadetWindow {
     }
 
     fn pop_detail_internal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.pop_detail();
+        self.forget_settled_departure();
+        self.page_closed(window, cx);
+    }
+
+    // An undo on its way may still bring the task of the closed page back.
+    fn forget_settled_departure(&mut self) {
+        if self.model.route == Route::List && self.pending_undos.is_empty() {
+            self.model.forget_own_departure();
+        }
+    }
+
+    fn page_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.detail_editor = None;
         self.pending_detail_saves.clear();
         self.queued_detail_save = None;
         self.detail_force_reload_gen = None;
-        self.model.pop_detail();
         self.swap_route_context(CTX_LIST, window, cx);
         if self.model.removed_project.is_some() {
             self.load_workspace(cx);
@@ -1627,7 +1642,13 @@ impl CadetWindow {
     }
 
     // Explicitly deactivate the previous mutually exclusive guard before activating the next.
-    fn swap_route_context(&mut self, next_ctx: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn swap_route_context(
+        &mut self,
+        next_ctx: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.route_context = next_ctx;
         if let Some(guard) = self.route_context_guard.take() {
             guard.deactivate(cx);
         }
@@ -1697,13 +1718,13 @@ impl CadetWindow {
 
     pub fn toggle_eligible_filter(&mut self, cx: &mut Context<Self>) {
         self.model.filter.eligible_only = !self.model.filter.eligible_only;
-        self.model.reconcile_selection();
+        self.model.restart_selection();
         cx.notify();
     }
 
     pub fn toggle_show_terminal_filter(&mut self, cx: &mut Context<Self>) {
         self.model.filter.show_terminal = !self.model.filter.show_terminal;
-        self.model.reconcile_selection();
+        self.model.restart_selection();
         cx.notify();
     }
 
@@ -1714,7 +1735,7 @@ impl CadetWindow {
             Some(Priority::Normal) => Some(Priority::Low),
             Some(Priority::Low) => None,
         };
-        self.model.reconcile_selection();
+        self.model.restart_selection();
         cx.notify();
     }
 
@@ -1726,7 +1747,7 @@ impl CadetWindow {
                 .position(|t| t == cur)
                 .and_then(|idx| available.get(idx + 1).cloned()),
         };
-        self.model.reconcile_selection();
+        self.model.restart_selection();
         cx.notify();
     }
 
@@ -1734,7 +1755,7 @@ impl CadetWindow {
         self.model.filter.clear();
         self.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.model.reconcile_selection();
+        self.model.restart_selection();
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -2295,13 +2316,20 @@ impl CadetWindow {
             self.show_toast("Undo is only supported for Markdown projects.", false, cx);
             return;
         }
+        if self.pending_undos.contains(&project_id) {
+            self.show_toast("The last undo is still running.", false, cx);
+            return;
+        }
         let generation = self.model.next_project_gen(&project_id);
         let today = self.today();
-        self.send_worker(WorkerCommand::UndoProject {
-            project_id,
+        let status = self.send_worker(WorkerCommand::UndoProject {
+            project_id: project_id.clone(),
             generation,
             today,
         });
+        if status == WorkerEnqueue::Enqueued {
+            self.pending_undos.insert(project_id);
+        }
         cx.notify();
     }
 
@@ -2683,12 +2711,24 @@ impl CadetWindow {
         }
     }
 
+    fn refuse_unconfirmed_task(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(gone) = self.model.unconfirmed_since() else {
+            return false;
+        };
+        let message = format!("{gone} is no longer in this list. Select a task first.");
+        self.show_toast(message, true, cx);
+        true
+    }
+
     fn handle_list_action(
         &mut self,
         action: ListAction,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if action.changes_task() && self.refuse_unconfirmed_task(cx) {
+            return;
+        }
         match action {
             ListAction::NextTask => {
                 self.model.select_next();
@@ -2701,7 +2741,7 @@ impl CadetWindow {
                 cx.notify();
             }
             ListAction::OpenDetail => {
-                if let (Some(task_ref), Some(w)) = (self.model.selected_task.clone(), window) {
+                if let (Some(task_ref), Some(w)) = (self.model.selected_task().cloned(), window) {
                     self.push_detail(task_ref, w, cx);
                 }
             }
@@ -2726,7 +2766,7 @@ impl CadetWindow {
                 }
             }
             ListAction::MarkDone => {
-                if let Some(task_ref) = self.model.selected_task.clone() {
+                if let Some(task_ref) = self.model.selected_task().cloned() {
                     self.request_complete_task(task_ref, cx);
                 }
             }
@@ -2810,6 +2850,11 @@ impl CadetWindow {
         if answers_request {
             self.active_requests = self.active_requests.saturating_sub(1);
         }
+        if let WorkerEvent::ProjectUndone { project_id, .. } = &event {
+            self.pending_undos.remove(project_id);
+        }
+        self.model.note_own_changes(event.own_changes());
+        let selected = self.model.selected_task().cloned();
         match event {
             WorkerEvent::SourceWarning { name, message } => {
                 if let Some(state) = self.model.source_state_mut(&name)
@@ -3000,7 +3045,7 @@ impl CadetWindow {
                                     && r.summary.uid == outcome.created.uid
                             })
                         {
-                            self.model.selected_task = Some(outcome.created);
+                            self.model.select(outcome.created);
                         }
                         self.scroll_selection_into_view();
                         self.sync_watcher_project(&project_id);
@@ -3061,14 +3106,7 @@ impl CadetWindow {
                         if let Some(msg) = triage_toast {
                             self.show_toast(msg, false, cx);
                         }
-                        if self
-                            .model
-                            .apply_project_snapshot(project_generation, outcome.snapshot)
-                        {
-                            self.model.last_mutated_project = Some(project_id.clone());
-                            self.sync_watcher_project(&project_id);
-                            self.schedule_grace_timer(window, cx);
-                        }
+                        self.show_own_change(project_generation, outcome.snapshot, window, cx);
                         self.sync_snapshot_can_undo(&project_id, outcome.detail.can_undo);
                         let target_detail_gen = detail_generation.unwrap_or(self.model.detail_gen);
                         let applied = self
@@ -3184,14 +3222,13 @@ impl CadetWindow {
                 result,
             } => match result {
                 Ok(outcome) => {
-                    if self
-                        .model
-                        .apply_project_snapshot(generation, outcome.snapshot)
-                    {
-                        self.model.last_mutated_project = Some(project_id.clone());
-                        self.sync_watcher_project(&project_id);
-                        self.schedule_grace_timer(window, cx);
-                    }
+                    let moved = outcome
+                        .snapshot
+                        .tasks
+                        .iter()
+                        .find(|row| row.summary.uid == uid)
+                        .map(|row| format!("{} {}", row.summary.key, row.summary.state));
+                    self.show_own_change(generation, outcome.snapshot, window, cx);
                     self.sync_detail_can_undo_from_snapshot(&project_id);
                     if let Some(detail) = outcome.detail
                         && let Some(editor) = self.detail_editor.as_mut()
@@ -3208,14 +3245,14 @@ impl CadetWindow {
                             self.model.active_detail = Some(detail);
                         }
                     }
-                    if !outcome.unblocked.is_empty() {
-                        let keys = outcome
-                            .unblocked
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        self.show_toast(format!("Unblocked {keys}"), false, cx);
+                    let unblocked = (!outcome.unblocked.is_empty()).then(|| {
+                        let keys: Vec<_> =
+                            outcome.unblocked.iter().map(ToString::to_string).collect();
+                        format!("Unblocked {}", keys.join(", "))
+                    });
+                    let said: Vec<_> = moved.into_iter().chain(unblocked).collect();
+                    if !said.is_empty() {
+                        self.show_toast(said.join(". "), false, cx);
                     }
                 }
                 Err(err) => self.show_toast(err.to_string(), true, cx),
@@ -3235,11 +3272,7 @@ impl CadetWindow {
                             view.close_dialog(window, cx);
                         });
                     }
-                    if self.model.apply_project_snapshot(generation, snapshot) {
-                        self.model.last_mutated_project = Some(project_id.clone());
-                        self.sync_watcher_project(&project_id);
-                        self.schedule_grace_timer(window, cx);
-                    }
+                    self.show_own_change(generation, snapshot, window, cx);
                     self.sync_detail_can_undo_from_snapshot(&project_id);
                     if matches!(
                         &self.model.route,
@@ -3283,14 +3316,7 @@ impl CadetWindow {
                 result,
             } => match result {
                 Ok(outcome) => {
-                    if self
-                        .model
-                        .apply_project_snapshot(project_generation, outcome.snapshot)
-                    {
-                        self.model.last_mutated_project = Some(project_id.clone());
-                        self.sync_watcher_project(&project_id);
-                        self.schedule_grace_timer(window, cx);
-                    }
+                    self.show_own_change(project_generation, outcome.snapshot, window, cx);
                     self.sync_snapshot_can_undo(&project_id, outcome.detail.can_undo);
                     let applied = self
                         .model
@@ -3318,8 +3344,11 @@ impl CadetWindow {
                 generation,
                 result,
             } => match result {
-                Ok(snapshot) => {
-                    if self.model.apply_project_snapshot(generation, snapshot) {
+                Ok(outcome) => {
+                    if self
+                        .model
+                        .apply_project_snapshot(generation, outcome.snapshot)
+                    {
                         self.sync_watcher_project(&project_id);
                         self.schedule_grace_timer(window, cx);
                         self.sync_detail_can_undo_from_snapshot(&project_id);
@@ -3372,7 +3401,36 @@ impl CadetWindow {
                 Err(err) => self.show_toast(err.to_string(), true, cx),
             },
         }
+        if self.model.route == Route::List && self.route_context != CTX_LIST {
+            self.page_closed(window, cx);
+            self.scroll_selection_into_view();
+            self.focus_handle.focus(window, cx);
+        }
+        self.forget_settled_departure();
+        let is_same = match (self.model.selected_task(), &selected) {
+            (Some(now), Some(before)) => now.is_same_task(before),
+            (now, before) => now.is_none() && before.is_none(),
+        };
+        if !is_same && self.model.unconfirmed_since().is_none() {
+            self.scroll_selection_into_view();
+        }
         cx.notify();
+    }
+
+    fn show_own_change(
+        &mut self,
+        generation: u64,
+        snapshot: ProjectSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project_id = snapshot.project.id.clone();
+        if !self.model.apply_project_snapshot(generation, snapshot) {
+            return;
+        }
+        self.model.last_mutated_project = Some(project_id.clone());
+        self.sync_watcher_project(&project_id);
+        self.schedule_grace_timer(window, cx);
     }
 
     fn ask_new_sources(&mut self, cx: &mut Context<Self>) {
@@ -3412,7 +3470,8 @@ impl CadetWindow {
             }
             ServiceError::TaskGone => {
                 self.show_toast("This task is no longer on its server.", true, cx);
-                self.pop_detail_internal(window, cx);
+                self.model.pop_gone_detail();
+                self.page_closed(window, cx);
                 self.scroll_selection_into_view();
                 self.focus_handle.focus(window, cx);
             }
@@ -4146,13 +4205,7 @@ mod tests {
             NavTarget::Project("md".into())
         );
         assert_eq!(
-            view.read_with(&vcx, |w, _| w
-                .model()
-                .selected_task
-                .as_ref()
-                .unwrap()
-                .key
-                .clone()),
+            view.read_with(&vcx, |w, _| w.model().selected_task().unwrap().key.clone()),
             TaskKey::new("MD", 1)
         );
 
@@ -4163,13 +4216,7 @@ mod tests {
             NavTarget::Project("db".into())
         );
         assert_eq!(
-            view.read_with(&vcx, |w, _| w
-                .model()
-                .selected_task
-                .as_ref()
-                .unwrap()
-                .key
-                .clone()),
+            view.read_with(&vcx, |w, _| w.model().selected_task().unwrap().key.clone()),
             TaskKey::new("DB", 1)
         );
 
@@ -4180,7 +4227,8 @@ mod tests {
             NavTarget::Smart(SmartView::Active)
         );
 
-        let before_detail = view.read_with(&vcx, |w, _| w.model().selected_task.clone().unwrap());
+        let before_detail =
+            view.read_with(&vcx, |w, _| w.model().selected_task().cloned().unwrap());
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
         assert_eq!(
@@ -4190,7 +4238,7 @@ mod tests {
         vcx.simulate_keystrokes("j k");
         vcx.run_until_parked();
         assert_eq!(
-            view.read_with(&vcx, |w, _| w.model().selected_task.clone()),
+            view.read_with(&vcx, |w, _| w.model().selected_task().cloned()),
             Some(before_detail.clone())
         );
 
@@ -4201,7 +4249,7 @@ mod tests {
             Route::List
         );
         assert_eq!(
-            view.read_with(&vcx, |w, _| w.model().selected_task.clone()),
+            view.read_with(&vcx, |w, _| w.model().selected_task().cloned()),
             Some(before_detail)
         );
     }
@@ -4264,25 +4312,13 @@ mod tests {
         vcx.simulate_keystrokes("j");
         vcx.run_until_parked();
         assert_eq!(
-            view.read_with(&vcx, |w, _| w
-                .model()
-                .selected_task
-                .as_ref()
-                .unwrap()
-                .key
-                .clone()),
+            view.read_with(&vcx, |w, _| w.model().selected_task().unwrap().key.clone()),
             TaskKey::new("MD", 2)
         );
         vcx.simulate_keystrokes("k");
         vcx.run_until_parked();
         assert_eq!(
-            view.read_with(&vcx, |w, _| w
-                .model()
-                .selected_task
-                .as_ref()
-                .unwrap()
-                .key
-                .clone()),
+            view.read_with(&vcx, |w, _| w.model().selected_task().unwrap().key.clone()),
             TaskKey::new("MD", 1)
         );
 
@@ -4437,25 +4473,13 @@ mod tests {
         vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
         vcx.run_until_parked();
         assert_eq!(
-            view.read_with(&vcx, |w, _| w
-                .model()
-                .selected_task
-                .as_ref()
-                .unwrap()
-                .key
-                .clone()),
+            view.read_with(&vcx, |w, _| w.model().selected_task().unwrap().key.clone()),
             TaskKey::new("MD", 2)
         );
         vcx.simulate_keystrokes("k");
         vcx.run_until_parked();
         assert_eq!(
-            view.read_with(&vcx, |w, _| w
-                .model()
-                .selected_task
-                .as_ref()
-                .unwrap()
-                .key
-                .clone()),
+            view.read_with(&vcx, |w, _| w.model().selected_task().unwrap().key.clone()),
             TaskKey::new("MD", 1)
         );
     }
@@ -4764,7 +4788,7 @@ mod tests {
         let mut model = AppModel::new(home.clone(), ThemeMode::Dark);
         model.apply_workspace_snapshot(1, svc.load_workspace(test_today()));
         model.nav = NavTarget::Project("md".into());
-        model.selected_task = Some(third.created.clone());
+        model.select(third.created.clone());
         assert_eq!(selected_child_index(&model), Some(4));
 
         model.toggle_group("project:md:todo");
@@ -4938,13 +4962,7 @@ mod tests {
         vcx.simulate_keystrokes("g 1");
         vcx.run_until_parked();
         assert_eq!(
-            view.read_with(&vcx, |w, _| w
-                .model()
-                .selected_task
-                .as_ref()
-                .unwrap()
-                .uid
-                .clone()),
+            view.read_with(&vcx, |w, _| w.model().selected_task().unwrap().uid.clone()),
             prereq.created.uid
         );
 
@@ -5156,13 +5174,7 @@ type = "list<string>"
         vcx.simulate_keystrokes("g 1 j");
         vcx.run_until_parked();
         assert_eq!(
-            view.read_with(&vcx, |w, _| w
-                .model()
-                .selected_task
-                .as_ref()
-                .unwrap()
-                .uid
-                .clone()),
+            view.read_with(&vcx, |w, _| w.model().selected_task().unwrap().uid.clone()),
             second.created.uid
         );
 
@@ -5217,13 +5229,7 @@ type = "list<string>"
             Route::List
         );
         assert_eq!(
-            view.read_with(&vcx, |w, _| w
-                .model()
-                .selected_task
-                .as_ref()
-                .unwrap()
-                .uid
-                .clone()),
+            view.read_with(&vcx, |w, _| w.model().selected_task().unwrap().uid.clone()),
             second.created.uid
         );
 
@@ -5755,6 +5761,110 @@ type = "list<string>"
     }
 
     #[gpui::test]
+    fn a_task_that_leaves_off_screen_scrolls_to_the_next_one(cx: &mut TestAppContext) {
+        for keys in ["x", "shift-cmd-backspace enter"] {
+            let (view, mut vcx, _dir) = long_list(cx);
+            let scroll = scroll_to_bottom(&view, &mut vcx);
+
+            for key in keys.split(' ') {
+                vcx.simulate_keystrokes(key);
+                vcx.run_until_parked();
+            }
+            wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+                view.read_with(vcx, |w, _| w.active_requests() == 0)
+            });
+
+            assert!(scroll.offset().y > px(-100.), "{keys}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_refresh_that_overtakes_the_answer_scrolls_to_the_next_one_too(cx: &mut TestAppContext) {
+        let (view, mut vcx, _dir) = long_list(cx);
+        let scroll = scroll_to_bottom(&view, &mut vcx);
+
+        view.update(&mut vcx, |w, cx| {
+            let task = w.model.selected_task().cloned().unwrap();
+            let project_id = task.project_id.clone();
+            w.request_complete_task(task, cx);
+            w.request_refresh_project(&project_id, cx);
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.active_requests() == 0)
+        });
+
+        assert!(scroll.offset().y > px(-100.));
+    }
+
+    #[gpui::test]
+    fn ticking_a_row_far_from_the_selected_one_does_not_scroll(cx: &mut TestAppContext) {
+        let (view, mut vcx, _dir) = long_list(cx);
+        let scroll = scroll_to_bottom(&view, &mut vcx);
+        let before = scroll.offset().y;
+
+        view.update(&mut vcx, |w, cx| {
+            let rows = w.model.flat_visible_tasks();
+            let last = AppModel::task_ref(rows.last().unwrap());
+            w.request_complete_task(last, cx);
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.active_requests() == 0)
+        });
+
+        assert!(scroll.offset().y < before + px(100.));
+    }
+
+    #[gpui::test]
+    fn a_page_that_is_gone_leaves_the_selection_of_the_list_alone(cx: &mut TestAppContext) {
+        let (view, mut vcx, _dir) = long_list(cx);
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let rows = w.model.flat_visible_tasks();
+                let opened = AppModel::task_ref(rows.last().unwrap());
+                let selected = w.model.selected_task().cloned().unwrap();
+                w.push_detail(opened.clone(), window, cx);
+
+                w.model.pop_gone_detail();
+
+                assert_eq!(w.model.selected_task(), Some(&selected));
+                assert_eq!(w.model.unconfirmed_since(), Some(&opened.key));
+            });
+        });
+    }
+
+    // 80 tasks with the first one selected.
+    fn long_list(
+        cx: &mut TestAppContext,
+    ) -> (Entity<CadetWindow>, VisualTestContext, tempfile::TempDir) {
+        let (dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        for n in 1..=80 {
+            let draft = CreateDraft {
+                title: format!("task {n}"),
+                ..Default::default()
+            };
+            svc.create_task("db", draft, test_today()).unwrap();
+        }
+        let (view, _, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 80
+            })
+        });
+        vcx.update(|window, cx| view.focus_handle(cx).focus(window, cx));
+        (view, vcx, dir)
+    }
+
+    fn scroll_to_bottom(view: &Entity<CadetWindow>, vcx: &mut VisualTestContext) -> ScrollHandle {
+        let scroll = view.read_with(vcx, |w, _| w.list_scroll_handle.clone());
+        scroll.scroll_to_bottom();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert!(scroll.offset().y < px(-1000.));
+        scroll
+    }
+
+    #[gpui::test]
     fn detail_pickers_target_detail_task_after_terminal_transition(cx: &mut TestAppContext) {
         let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
         let svc = CadetService::new(home.clone());
@@ -5806,7 +5916,7 @@ type = "list<string>"
                 && view.read_with(vcx, |w, _| {
                     w.detail_editor()
                         .is_some_and(|e| e.detail.task.state == "done")
-                        && w.model().selected_task.as_ref().map(|r| r.uid.as_str())
+                        && w.model().selected_task().map(|r| r.uid.as_str())
                             == Some(second.created.uid.as_str())
                 })
         });
@@ -6407,7 +6517,7 @@ type = "list<string>"
         let (view, handle, mut vcx) = open_test_window(home, cx);
         wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
             view.read_with(vcx, |w, _| {
-                w.model().workspace_loaded && w.model().selected_task.is_some()
+                w.model().workspace_loaded && w.model().selected_task().is_some()
             })
         });
 
@@ -6905,7 +7015,7 @@ type = "list<string>"
         let (view, handle, mut vcx) = open_test_window(home.clone(), cx);
         wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
             view.read_with(vcx, |w, _| {
-                w.model().workspace_loaded && w.model().selected_task.is_some()
+                w.model().workspace_loaded && w.model().selected_task().is_some()
             })
         });
         vcx.update(|window, cx| {
@@ -6984,7 +7094,7 @@ type = "list<string>"
         });
 
         view.read_with(&vcx, |w, _| {
-            let sel = w.model().selected_task.as_ref().unwrap();
+            let sel = w.model().selected_task().unwrap();
             assert_eq!(sel.project_id, "md");
             assert_eq!(sel.uid, md_two.summary.uid);
             assert!(
@@ -7247,7 +7357,10 @@ type = "list<string>"
                     WorkerEvent::ProjectUndone {
                         project_id: "md".into(),
                         generation: 0,
-                        result: Ok(stale_snap.clone()),
+                        result: Ok(crate::service::UndoOutcome {
+                            snapshot: stale_snap.clone(),
+                            changed: Vec::new(),
+                        }),
                     },
                     window,
                     cx,
