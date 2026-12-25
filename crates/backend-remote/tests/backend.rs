@@ -356,15 +356,7 @@ fn failure_classification_covers_offline_auth_proxy_redirects_and_bad_delta() {
         Err(BackendError::TokenRejected)
     ));
 
-    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
-    let closed_port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let offline = RemoteBackend::new(
-        format!("http://127.0.0.1:{closed_port}"),
-        "auth-check",
-        TEST_TOKEN,
-    )
-    .unwrap();
+    let offline = RemoteBackend::new("http://127.0.0.1:1", "auth-check", TEST_TOKEN).unwrap();
     assert!(matches!(
         offline.load_project(),
         Err(BackendError::Unavailable(_))

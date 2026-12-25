@@ -219,9 +219,7 @@ fn failures_are_told_apart() {
         "/v1/projects",
         get(|| async { StatusCode::INTERNAL_SERVER_ERROR.into_response() }),
     ));
-    let gone = Server::start(Router::new());
-    let gone_url = gone.url();
-    drop(gone);
+    let gone_url = "http://127.0.0.1:2";
     for name in ["good", "rejects"] {
         add(&mut reg, name, &good.url(), 1);
     }
@@ -239,7 +237,7 @@ fn failures_are_told_apart() {
         "[sources.good]\nurl = \"{0}\"\ntoken = \"{TOKEN}\"\n\n[sources.rejects]\nurl = \"{0}\"\ntoken = \"wrong-token\"\n",
         good.url()
     );
-    for url in [&web.url(), &broken.url(), &gone_url] {
+    for url in [&web.url(), &broken.url(), gone_url] {
         credentials.push_str(&format!("\n[servers.\"{url}\"]\ntoken = \"{TOKEN}\"\n"));
     }
     std::fs::write(home.path().join("credentials.toml"), credentials).unwrap();
