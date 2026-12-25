@@ -34,6 +34,12 @@ pub struct ForeignProjectSnapshot {
 pub trait ForeignProjectReader: Send + Sync {
     fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError>;
     fn read_project_fresh(&self, project_id: &str) -> Result<ForeignProjectSnapshot, AppError>;
+    fn source_name(&self) -> Option<&str> {
+        None
+    }
+    fn cached_source_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+        Ok(Vec::new())
+    }
 }
 
 pub(crate) struct ForeignResolution {
@@ -291,10 +297,20 @@ impl App {
         if walk.queue.is_empty() && walk.pending_local_dups.is_empty() {
             return;
         }
-        let other_uids = self
+        let source_name = reader.source_name();
+        let source_prefix = source_name.map(|s| format!("{s}/"));
+        if source_name.is_some() {
+            snapshot.foreign.missing_reason = "not_found_in_source";
+        }
+        let mut other_uids = self
             .index
             .other_project_uids(&self.project)
             .unwrap_or_default();
+        if let Some(sp) = &source_prefix {
+            for hints in other_uids.values_mut() {
+                hints.retain(|p| p.starts_with(sp));
+            }
+        }
         let mut initial_dups: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for uid in walk.pending_local_dups.drain(..) {
             if let Some(hints) = other_uids.get(&uid)
@@ -316,7 +332,13 @@ impl App {
         };
         let local_others: Vec<ForeignProjectInfo> = others
             .into_iter()
-            .filter(|p| p.is_local && p.id != self.project)
+            .filter(|p| {
+                if source_name.is_some() {
+                    p.id != self.project
+                } else {
+                    p.is_local && p.id != self.project
+                }
+            })
             .collect();
         let served_map: BTreeMap<&str, bool> = local_others
             .iter()
@@ -584,6 +606,193 @@ impl App {
         }
     }
 
+    pub(crate) fn populate_foreign_cached(
+        &self,
+        snapshot: &mut DependencySnapshot,
+        root_links: &[String],
+    ) {
+        let Some(reader) = &self.foreign_reader else {
+            return;
+        };
+        let Some(source_name) = reader.source_name() else {
+            return;
+        };
+        let source_prefix = format!("{source_name}/");
+
+        let local_map: BTreeMap<&str, &Task> =
+            snapshot.tasks.iter().map(|t| (t.uid.as_str(), t)).collect();
+        let mut visited_local: BTreeSet<String> = BTreeSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut queued: BTreeSet<String> = BTreeSet::new();
+        let mut pending_local_dups: Vec<String> = Vec::new();
+        let expand = |links: &[String],
+                      visited_local: &mut BTreeSet<String>,
+                      queue: &mut VecDeque<String>,
+                      queued: &mut BTreeSet<String>,
+                      pending_local_dups: &mut Vec<String>| {
+            let mut stack = Vec::new();
+            for raw in links {
+                if let Some(uid) = TaskUid::parse(raw) {
+                    let s = uid.as_str().to_string();
+                    if local_map.contains_key(s.as_str()) {
+                        if visited_local.insert(s.clone()) {
+                            pending_local_dups.push(s.clone());
+                            stack.push(s);
+                        }
+                    } else if queued.insert(s.clone()) {
+                        queue.push_back(s);
+                    }
+                }
+            }
+            while let Some(local_uid) = stack.pop() {
+                if let Some(task) = local_map.get(local_uid.as_str()) {
+                    for dep in &task.depends_on {
+                        if let Some(uid) = TaskUid::parse(dep) {
+                            let s = uid.as_str().to_string();
+                            if local_map.contains_key(s.as_str()) {
+                                if visited_local.insert(s.clone()) {
+                                    pending_local_dups.push(s.clone());
+                                    stack.push(s);
+                                }
+                            } else if queued.insert(s.clone()) {
+                                queue.push_back(s);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        expand(
+            root_links,
+            &mut visited_local,
+            &mut queue,
+            &mut queued,
+            &mut pending_local_dups,
+        );
+        if queue.is_empty() && pending_local_dups.is_empty() {
+            return;
+        }
+        let mut other_uids = self
+            .index
+            .other_project_uids(&self.project)
+            .unwrap_or_default();
+        for hints in other_uids.values_mut() {
+            hints.retain(|p| p.starts_with(&source_prefix));
+        }
+        let peers = reader.cached_source_projects().unwrap_or_default();
+        let any_unloaded = peers.iter().filter(|p| p.id != self.project).any(|p| {
+            self.index
+                .cached_project_config(&p.id)
+                .ok()
+                .flatten()
+                .is_none()
+        });
+        type CachedPeerMap = BTreeMap<String, Option<(Vec<Task>, Vec<String>)>>;
+        let mut loaded: CachedPeerMap = BTreeMap::new();
+        let load_cached = |loaded: &mut CachedPeerMap, project_id: &str| {
+            if !loaded.contains_key(project_id) {
+                let entry = (|| {
+                    let toml_src = self
+                        .index
+                        .cached_project_config(project_id)
+                        .ok()
+                        .flatten()?;
+                    let cfg = ProjectConfig::parse(&toml_src).ok()?;
+                    let tasks = self.index.list_cached_tasks(project_id).ok()?;
+                    Some((tasks, cfg.workflow.terminal))
+                })();
+                loaded.insert(project_id.to_string(), entry);
+            }
+        };
+
+        for local_uid in pending_local_dups.drain(..) {
+            if let Some(hints) = other_uids.get(&local_uid) {
+                for hint_id in hints {
+                    load_cached(&mut loaded, hint_id);
+                    if let Some(Some((tasks, terminal))) = loaded.get(hint_id)
+                        && let Some(task) = tasks.iter().find(|t| t.uid.as_str() == local_uid)
+                    {
+                        snapshot.foreign.tasks.push((
+                            hint_id.clone(),
+                            task.clone(),
+                            terminal.clone(),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut recorded_task_uids: BTreeSet<String> = BTreeSet::new();
+        while let Some(uid) = queue.pop_front() {
+            let mut found_in: Vec<String> = Vec::new();
+            if let Some(hints) = other_uids.get(&uid) {
+                for hint_id in hints {
+                    load_cached(&mut loaded, hint_id);
+                    if let Some(Some((tasks, _))) = loaded.get(hint_id)
+                        && tasks.iter().any(|t| t.uid.as_str() == uid)
+                    {
+                        found_in.push(hint_id.clone());
+                    }
+                }
+            }
+            if found_in.len() > 1 {
+                snapshot.foreign.errors.insert(uid, (None, "ambiguous_uid"));
+                continue;
+            }
+            if let Some(proj_id) = found_in.into_iter().next() {
+                if let Some(Some((tasks, terminal))) = loaded.get(&proj_id) {
+                    let matching: Vec<&Task> =
+                        tasks.iter().filter(|t| t.uid.as_str() == uid).collect();
+                    if matching.len() > 1 {
+                        snapshot.foreign.errors.insert(uid, (None, "ambiguous_uid"));
+                        continue;
+                    }
+                    if let Some(task) = matching.into_iter().next()
+                        && recorded_task_uids.insert(uid.clone())
+                    {
+                        snapshot
+                            .foreign
+                            .tasks
+                            .push((proj_id, task.clone(), terminal.clone()));
+                        expand(
+                            &task.depends_on,
+                            &mut visited_local,
+                            &mut queue,
+                            &mut queued,
+                            &mut pending_local_dups,
+                        );
+                        for local_uid in pending_local_dups.drain(..) {
+                            if let Some(hints) = other_uids.get(&local_uid) {
+                                for hint_id in hints {
+                                    load_cached(&mut loaded, hint_id);
+                                    if let Some(Some((tasks, terminal))) = loaded.get(hint_id)
+                                        && let Some(t) =
+                                            tasks.iter().find(|t| t.uid.as_str() == local_uid)
+                                    {
+                                        snapshot.foreign.tasks.push((
+                                            hint_id.clone(),
+                                            t.clone(),
+                                            terminal.clone(),
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let reason = if any_unloaded {
+                "not_loaded_yet"
+            } else {
+                "not_found_in_source"
+            };
+            snapshot.foreign.errors.insert(uid, (None, reason));
+        }
+    }
+
     pub fn list_eligibility(
         &self,
         tasks: &[TaskSummary],
@@ -793,7 +1002,12 @@ impl App {
         if tasks.iter().all(|task| task.depends_on.is_empty()) {
             return Ok(BTreeMap::new());
         }
-        let snapshot = self.cached_dependency_snapshot()?;
+        let mut snapshot = self.cached_dependency_snapshot()?;
+        let all_links: Vec<String> = tasks
+            .iter()
+            .flat_map(|t| t.depends_on.iter().cloned())
+            .collect();
+        self.populate_foreign_cached(&mut snapshot, &all_links);
         let cfg = self.load_cached_project()?;
         Ok(Self::list_dependencies_with(tasks, false, &snapshot, &cfg))
     }
@@ -827,7 +1041,8 @@ impl App {
         if task.depends_on.is_empty() {
             return Ok(Vec::new());
         }
-        let snapshot = self.cached_dependency_snapshot()?;
+        let mut snapshot = self.cached_dependency_snapshot()?;
+        self.populate_foreign_cached(&mut snapshot, &task.depends_on);
         let cfg = self.load_cached_project()?;
         Ok(Self::task_dependencies_with(task, &snapshot, &cfg))
     }
@@ -859,10 +1074,16 @@ impl App {
         for dependency in deps {
             if let Some(reason) = dependency.reason {
                 if allow_missing_for_remote
-                    && (reason == "missing"
-                        || (reason == "invalid_dependency"
-                            && graph.is_terminal(&dependency.uid)
-                            && graph.invalid_only_due_to_missing(&dependency.uid)))
+                    && (matches!(
+                        reason,
+                        "missing"
+                            | "not_loaded_yet"
+                            | "not_found_in_source"
+                            | "unreadable_project"
+                            | "incomplete_snapshot"
+                    ) || (reason == "invalid_dependency"
+                        && graph.is_terminal(&dependency.uid)
+                        && graph.invalid_only_due_to_missing(&dependency.uid)))
                 {
                     continue;
                 }
@@ -935,20 +1156,31 @@ impl App {
             )));
         };
         let others = reader.other_projects()?;
-        let Some(info) = others.into_iter().find(|p| p.id == project_id) else {
+        let Some(info) = others.into_iter().find(|p| {
+            p.id == project_id
+                || reader.source_name().is_some_and(|src| {
+                    !project_id.contains('/') && p.id == format!("{src}/{project_id}")
+                })
+        }) else {
+            if let Some(src) = reader.source_name() {
+                return Err(AppError::Dependency(format!(
+                    "project `{project_id}` is not among the projects source `{src}` shows"
+                )));
+            }
             return Err(AppError::Dependency(format!(
                 "unknown project `{project_id}`"
             )));
         };
-        if !info.is_local {
+        if reader.source_name().is_none() && !info.is_local {
             return Err(AppError::Dependency(format!(
                 "cannot depend on `{project_id}`: prerequisites must be in a local project on this machine"
             )));
         }
-        let snap = reader.read_project_fresh(project_id)?;
+        let resolved_id = info.id;
+        let snap = reader.read_project_fresh(&resolved_id)?;
         if !snap.complete {
             return Err(AppError::Dependency(format!(
-                "cannot resolve {project_id}/{key}: project `{project_id}` has incomplete files ({})",
+                "cannot resolve {resolved_id}/{key}: project `{resolved_id}` has incomplete files ({})",
                 crate::format_path_list(&snap.incomplete_paths)
             )));
         }
@@ -962,14 +1194,14 @@ impl App {
                     .find(|t| {
                         t.key.number == key.number && t.key.prefix.eq_ignore_ascii_case(&key.prefix)
                     })
-                    .map(|t| format!("; did you mean {project_id}/{}?", t.key))
+                    .map(|t| format!("; did you mean {resolved_id}/{}?", t.key))
                     .unwrap_or_default();
                 Err(AppError::Dependency(format!(
-                    "no task with key {project_id}/{key}{ci_hint}"
+                    "no task with key {resolved_id}/{key}{ci_hint}"
                 )))
             }
             _ => Err(AppError::Dependency(format!(
-                "{project_id}/{key} matches multiple tasks; repair duplicate keys first"
+                "{resolved_id}/{key} matches multiple tasks; repair duplicate keys first"
             ))),
         }
     }
@@ -981,10 +1213,11 @@ impl App {
             )));
         };
         let others = reader.other_projects()?;
+        let is_source = reader.source_name().is_some();
         let local_matches: Vec<&ForeignProjectInfo> = others
             .iter()
             .filter(|p| {
-                p.is_local
+                (is_source || p.is_local)
                     && p.id != self.project
                     && p.prefix
                         .as_deref()
@@ -1025,6 +1258,11 @@ impl App {
                 )))
             }
             [] => {
+                if let Some(src) = reader.source_name() {
+                    return Err(AppError::Dependency(format!(
+                        "{key} does not match any project source `{src}` shows"
+                    )));
+                }
                 if let Some(remote) = others.iter().find(|p| {
                     !p.is_local
                         && p.prefix
@@ -1041,6 +1279,14 @@ impl App {
                 )))
             }
             many => {
+                if reader.source_name().is_some() {
+                    let names: Vec<String> =
+                        many.iter().map(|p| format!("{}/{key}", p.id)).collect();
+                    return Err(AppError::Dependency(format!(
+                        "{key} matches multiple projects ({}) — pass <source>/<project>/{key}",
+                        names.join(", ")
+                    )));
+                }
                 let names: Vec<&str> = many.iter().map(|p| p.id.as_str()).collect();
                 Err(AppError::Dependency(format!(
                     "{key} matches multiple projects ({}) — pass <project>/{key}",
@@ -1190,7 +1436,9 @@ impl App {
                 }
             }
         }
-        if let Some(reader) = &self.foreign_reader {
+        if !self.backend.is_remote()
+            && let Some(reader) = &self.foreign_reader
+        {
             for info in reader.other_projects()? {
                 if !info.is_local || info.id == self.project {
                     continue;
@@ -1258,5 +1506,212 @@ impl App {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    use cadet_backend_markdown::MarkdownBackend;
+    use cadet_core::{Backend, Priority};
+    use cadet_store_sqlite::SqliteIndex;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingReader {
+        source: Option<String>,
+        peers: Vec<ForeignProjectInfo>,
+        snaps: BTreeMap<String, ForeignProjectSnapshot>,
+        other_calls: AtomicUsize,
+        read_calls: AtomicUsize,
+    }
+
+    impl ForeignProjectReader for CountingReader {
+        fn source_name(&self) -> Option<&str> {
+            self.source.as_deref()
+        }
+
+        fn cached_source_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+            Ok(self.peers.clone())
+        }
+
+        fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+            self.other_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.peers.clone())
+        }
+
+        fn read_project_fresh(&self, project_id: &str) -> Result<ForeignProjectSnapshot, AppError> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            self.snaps
+                .get(project_id)
+                .cloned()
+                .ok_or_else(|| BackendError::Io(format!("unreachable {project_id}")).into())
+        }
+    }
+
+    fn make_task(uid: &TaskUid, prefix: &str, num: u32, state: &str, deps: Vec<String>) -> Task {
+        Task {
+            uid: uid.clone(),
+            key: TaskKey {
+                prefix: prefix.into(),
+                number: num,
+            },
+            title: format!("Task {num}"),
+            state: state.into(),
+            priority: Priority::Normal,
+            tags: Vec::new(),
+            due: None,
+            created: jiff::Timestamp::UNIX_EPOCH,
+            updated: jiff::Timestamp::UNIX_EPOCH,
+            depends_on: deps,
+            fields: BTreeMap::new(),
+            body: String::new(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+        }
+    }
+
+    #[test]
+    fn list_eligibility_with_ten_links_into_one_neighbour_reads_it_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let alf_dir = dir.path().join("alf");
+        std::fs::create_dir_all(&alf_dir).unwrap();
+        std::fs::write(
+            alf_dir.join("project.toml"),
+            "[project]\nid = \"studio/alf\"\nname = \"Alf\"\nprefix = \"ALF\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+        let backend = MarkdownBackend::new(alf_dir);
+        let target_uids: Vec<TaskUid> = (0..10).map(|_| TaskUid::generate()).collect();
+        let target_tasks: Vec<Task> = target_uids
+            .iter()
+            .enumerate()
+            .map(|(i, u)| make_task(u, "BET", (i + 1) as u32, "done", Vec::new()))
+            .collect();
+
+        for (i, tu) in target_uids.iter().enumerate() {
+            let t = make_task(
+                &TaskUid::generate(),
+                "ALF",
+                (i + 1) as u32,
+                "todo",
+                vec![tu.as_str().to_string()],
+            );
+            backend.put(t, None, Default::default()).unwrap();
+        }
+
+        let reader = Arc::new(CountingReader {
+            source: Some("studio".into()),
+            peers: vec![ForeignProjectInfo {
+                id: "studio/bet".into(),
+                prefix: Some("BET".into()),
+                is_local: false,
+                is_served: true,
+            }],
+            snaps: BTreeMap::from([(
+                "studio/bet".into(),
+                ForeignProjectSnapshot {
+                    complete: true,
+                    incomplete_paths: Vec::new(),
+                    terminal: vec!["done".into()],
+                    tasks: target_tasks,
+                    unsafe_uids: BTreeSet::new(),
+                    unidentified: Vec::new(),
+                },
+            )]),
+            other_calls: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+        });
+
+        let app = App::new(Box::new(backend), index, None, "studio/alf".into())
+            .with_foreign_reader(reader.clone());
+        app.reconcile(0).unwrap();
+        let local_summaries = app.list(true).unwrap();
+        let elig = app.list_eligibility(&local_summaries).unwrap();
+        assert_eq!(elig.len(), 10);
+        assert!(elig.values().all(|e| e.is_eligible));
+        assert_eq!(reader.other_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(reader.read_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cached_source_resolution_uses_index_without_network_and_distinguishes_unloaded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+
+        let bet_uid = TaskUid::generate();
+        let other_uid = TaskUid::generate();
+        let missing_uid = TaskUid::generate();
+        let bet_task = make_task(&bet_uid, "BET", 1, "shipped", Vec::new());
+        let other_task = make_task(&other_uid, "OTH", 1, "done", Vec::new());
+
+        index.cache_tasks("studio/bet", &[bet_task]).unwrap();
+        index
+            .cache_project_config(
+                "studio/bet",
+                "[project]\nid = \"studio/bet\"\nprefix = \"BET\"\n\n[workflow]\nstates = [\"todo\", \"shipped\"]\ninitial = \"todo\"\nterminal = [\"shipped\"]\n",
+            )
+            .unwrap();
+        index.cache_tasks("other/bet", &[other_task]).unwrap();
+        index
+            .cache_project_config(
+                "other/bet",
+                "[project]\nid = \"other/bet\"\nprefix = \"OTH\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+            )
+            .unwrap();
+
+        let local_task = make_task(
+            &TaskUid::generate(),
+            "ALF",
+            1,
+            "todo",
+            vec![
+                bet_uid.as_str().to_string(),
+                other_uid.as_str().to_string(),
+                missing_uid.as_str().to_string(),
+            ],
+        );
+        index
+            .cache_tasks("studio/alf", std::slice::from_ref(&local_task))
+            .unwrap();
+        index
+            .cache_project_config(
+                "studio/alf",
+                "[project]\nid = \"studio/alf\"\nprefix = \"ALF\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+            )
+            .unwrap();
+        index.record_sync("studio/alf", 1000).unwrap();
+
+        let reader = Arc::new(CountingReader {
+            source: Some("studio".into()),
+            peers: vec![
+                ForeignProjectInfo {
+                    id: "studio/bet".into(),
+                    prefix: Some("BET".into()),
+                    is_local: false,
+                    is_served: true,
+                },
+                ForeignProjectInfo {
+                    id: "studio/gam".into(),
+                    prefix: Some("GAM".into()),
+                    is_local: false,
+                    is_served: true,
+                },
+            ],
+            snaps: BTreeMap::new(),
+            other_calls: AtomicUsize::new(0),
+            read_calls: AtomicUsize::new(0),
+        });
+
+        let app =
+            App::only_cached_remote(index, "studio/alf".into()).with_foreign_reader(reader.clone());
+        let deps = app.cached_task_dependencies(&local_task).unwrap();
+        assert_eq!(deps[0].project.as_deref(), Some("studio/bet"));
+        assert_eq!(deps[0].reason, None);
+        assert_eq!(deps[1].reason, Some("not_loaded_yet"));
+        assert_eq!(deps[2].reason, Some("not_loaded_yet"));
+        assert_eq!(reader.other_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(reader.read_calls.load(Ordering::SeqCst), 0);
     }
 }

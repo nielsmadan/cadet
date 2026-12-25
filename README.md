@@ -103,8 +103,8 @@ invalid links. Their existing versioned JSON envelopes include `depends_on` and 
 arrays on each task. Each entry has `uid`, `key`, `title`, `state` and `reason` (plus `project`
 when the prerequisite lives in another project); unresolved metadata is `null`. `reason` is
 `null` for a satisfied prerequisite. Waits are entries with an `unfinished`, `missing`,
-`invalid_uid`, `ambiguous_uid`, `invalid_dependency`, `cycle`, `incomplete_snapshot` or
-`unreadable_project` reason. Invalid links reachable through a prerequisite withhold the
+`invalid_uid`, `ambiguous_uid`, `invalid_dependency`, `cycle`, `incomplete_snapshot`,
+`not_loaded_yet`, `not_found_in_source` or `unreadable_project` reason. Invalid links reachable through a prerequisite withhold the
 dependent even if that prerequisite is terminal. A missing target can be removed by its UID
 shown in `waits`. Use `cadet edit` to correct a malformed Markdown prerequisite field.
 

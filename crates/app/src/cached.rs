@@ -99,7 +99,12 @@ impl App {
         self.index.read_together(|| {
             let config = self.load_cached_project()?;
             let tasks = self.list_cached_filtered(true, &TaskFilter::default())?;
-            let snapshot = self.cached_dependency_snapshot()?;
+            let mut snapshot = self.cached_dependency_snapshot()?;
+            let all_links: Vec<String> = tasks
+                .iter()
+                .flat_map(|t| t.depends_on.iter().cloned())
+                .collect();
+            self.populate_foreign_cached(&mut snapshot, &all_links);
             Ok(CachedList {
                 eligibility: Self::eligibility_with(&tasks, &snapshot, &config),
                 tasks,

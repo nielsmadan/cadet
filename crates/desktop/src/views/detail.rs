@@ -2834,17 +2834,22 @@ fn render_prerequisite_row(
             .map(|s| state_status_category(s, false, Some(&editor.detail.config)))
             .unwrap_or(StatusCategory::Blocked),
     };
-    let key_text = dep.key.clone().unwrap_or_else(|| {
+    let raw_key = dep.key.clone().unwrap_or_else(|| {
         if dep.uid.len() > 10 {
             format!("{}…", &dep.uid[..10])
         } else {
             dep.uid.clone()
         }
     });
-    let title_text = dep
-        .title
-        .clone()
-        .unwrap_or_else(|| "Missing task".to_string());
+    let key_text = match &dep.project {
+        Some(proj) => format!("{proj}/{raw_key}"),
+        None => raw_key,
+    };
+    let title_text = dep.title.clone().unwrap_or_else(|| match dep.reason {
+        Some("not_loaded_yet") => "Not loaded yet".to_string(),
+        Some("not_found_in_source") => "Not found in source".to_string(),
+        _ => "Missing task".to_string(),
+    });
     let nav_ref = is_navigable_prerequisite(dep, project_tasks);
     let weak_nav = weak.clone();
     let target_rm = dep.uid.clone();
@@ -3392,7 +3397,10 @@ impl PrerequisitePickerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by key or title…"));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter by key or title, or enter KEY / project/KEY…")
+        });
         let sub = cx.subscribe_in(
             &input,
             window,
@@ -3439,16 +3447,31 @@ impl PrerequisitePickerView {
             .collect()
     }
 
+    fn foreign_key_input(&self) -> Option<String> {
+        let raw = self.query.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let valid = cadet_core::TaskKey::parse(raw).is_some()
+            || raw.rsplit_once('/').is_some_and(|(p, k)| {
+                !p.trim().is_empty() && cadet_core::TaskKey::parse(k.trim()).is_some()
+            });
+        valid.then(|| raw.to_string())
+    }
+
     fn confirm_selected(&self, window: &mut Window, cx: &mut Context<Self>) {
         let filtered = self.filtered();
-        let Some(row) = filtered.get(self.selected) else {
+        let target = if let Some(row) = filtered.get(self.selected) {
+            row.summary.uid.clone()
+        } else if let Some(foreign) = self.foreign_key_input() {
+            foreign
+        } else {
             return;
         };
-        let target_uid = row.summary.uid.clone();
         if let Some(close) = self.close.borrow().clone() {
             close(window, cx);
         }
-        (self.on_pick)(target_uid, window, cx);
+        (self.on_pick)(target, window, cx);
     }
 
     fn confirm_uid(&self, target_uid: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -3516,13 +3539,43 @@ impl Render for PrerequisitePickerView {
                     .overflow_y_scroll()
                     .gap(px(2.))
                     .when(len == 0, |el| {
-                        el.child(
-                            div()
-                                .py(px(12.))
-                                .text_size(px(12.))
-                                .text_color(palette.text_muted)
-                                .child("No matching tasks available."),
-                        )
+                        if let Some(foreign_key) = self.foreign_key_input() {
+                            let weak_click = cx.weak_entity();
+                            let target = foreign_key.clone();
+                            el.child(
+                                h_flex()
+                                    .id("prereq-opt-foreign")
+                                    .h(px(32.))
+                                    .w_full()
+                                    .px(px(8.))
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .bg(palette.surface_selected)
+                                    .hover(|s| s.bg(palette.surface_hover))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = weak_click.update(cx, |this, cx| {
+                                            this.confirm_uid(target.clone(), window, cx);
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .font_family(palette.mono_font)
+                                            .text_size(px(11.))
+                                            .text_color(palette.text_secondary)
+                                            .child(format!("Add {foreign_key}")),
+                                    ),
+                            )
+                        } else {
+                            el.child(
+                                div()
+                                    .py(px(12.))
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child("No matching tasks available."),
+                            )
+                        }
                     })
                     .children(filtered.into_iter().enumerate().map(|(idx, row)| {
                         let is_selected = idx == self.selected;

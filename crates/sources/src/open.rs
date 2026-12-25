@@ -1,10 +1,13 @@
 use crate::{OpenError, SourceError, credentials};
-use cadet_app::{App, AppError};
-use cadet_backend_remote::RemoteBackend;
-use cadet_core::{BackendError, TaskUid};
-use cadet_registry::{BackendKind, Project, Registry};
+use cadet_app::{App, AppError, ForeignProjectInfo, ForeignProjectReader, ForeignProjectSnapshot};
+use cadet_backend_remote::{RemoteBackend, RemoteServer};
+use cadet_core::{Backend, BackendError, ChangeSet, TaskUid};
+use cadet_registry::{BackendKind, Project, Registry, parse_project_config};
 use cadet_store_sqlite::SqliteIndex;
+use std::collections::BTreeSet;
 use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub struct OpenedRemote {
     pub backend: RemoteBackend,
@@ -51,7 +54,13 @@ pub fn open_cached(reg: &Registry, project: &Project) -> Result<Option<App>, Ope
         return Ok(None);
     }
     let app = if project.backend == cadet_registry::BackendKind::Remote {
-        App::only_cached_remote(index, project.id.clone())
+        let app = App::only_cached_remote(index, project.id.clone());
+        match project.source.as_deref() {
+            Some(src) => {
+                app.with_foreign_reader(Arc::new(SourceForeignReader::new(reg, src, None)))
+            }
+            None => app,
+        }
     } else {
         App::only_cached(index, project.id.clone())
     };
@@ -85,9 +94,180 @@ pub fn open_project(
         },
         None => open_remote(reg, project)?,
     };
+    let server = backend.server().clone();
     let backend = backend.for_command(TaskUid::generate());
-    Ok(OpenedProject {
-        app: reg.open_app(project, lock, Box::new(backend), None)?,
-        warnings,
-    })
+    let app = reg.open_app(project, lock, Box::new(backend), None)?;
+    let app = match project.source.as_deref() {
+        Some(src) => {
+            app.with_foreign_reader(Arc::new(SourceForeignReader::new(reg, src, Some(server))))
+        }
+        None => app,
+    };
+    Ok(OpenedProject { app, warnings })
+}
+
+struct SourceForeignReader {
+    source_name: String,
+    index_path: PathBuf,
+    allowlist: Option<Vec<String>>,
+    server: Option<RemoteServer>,
+}
+
+impl SourceForeignReader {
+    fn new(reg: &Registry, source_name: &str, server: Option<RemoteServer>) -> Self {
+        let allowlist = reg
+            .source(source_name)
+            .ok()
+            .and_then(|s| s.projects.clone());
+        Self {
+            source_name: source_name.to_string(),
+            index_path: reg.index_path(),
+            allowlist,
+            server,
+        }
+    }
+
+    fn allowed(&self, remote_id: &str) -> bool {
+        self.allowlist
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|p| p == remote_id))
+    }
+
+    fn cached_prefix(index: Option<&SqliteIndex>, full_id: &str) -> Option<String> {
+        let toml_src = index?.cached_project_config(full_id).ok().flatten()?;
+        parse_project_config(&toml_src, Path::new("project.toml"))
+            .ok()
+            .map(|c| c.prefix)
+    }
+}
+
+impl ForeignProjectReader for SourceForeignReader {
+    fn source_name(&self) -> Option<&str> {
+        Some(&self.source_name)
+    }
+
+    fn cached_source_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+        let index = if self.index_path.exists() {
+            Some(SqliteIndex::open(&self.index_path)?)
+        } else {
+            None
+        };
+        let mut ids: BTreeSet<String> = BTreeSet::new();
+        if let Some(idx) = &index {
+            for id in idx.source_project_ids(&self.source_name)? {
+                let remote_id = id
+                    .strip_prefix(&format!("{}/", self.source_name))
+                    .unwrap_or(&id);
+                if self.allowed(remote_id) {
+                    ids.insert(id);
+                }
+            }
+        }
+        if let Some(list) = &self.allowlist {
+            for remote_id in list {
+                ids.insert(format!("{}/{remote_id}", self.source_name));
+            }
+        }
+        Ok(ids
+            .into_iter()
+            .map(|id| ForeignProjectInfo {
+                prefix: Self::cached_prefix(index.as_ref(), &id),
+                id,
+                is_local: false,
+                is_served: true,
+            })
+            .collect())
+    }
+
+    fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+        let Some(server) = &self.server else {
+            return self.cached_source_projects();
+        };
+        let index = if self.index_path.exists() {
+            Some(SqliteIndex::open(&self.index_path)?)
+        } else {
+            None
+        };
+        let remote_ids = server.project_ids()?;
+        let mut out = Vec::new();
+        for remote_id in remote_ids {
+            if !self.allowed(&remote_id) {
+                continue;
+            }
+            let full_id = format!("{}/{remote_id}", self.source_name);
+            let prefix = match Self::cached_prefix(index.as_ref(), &full_id) {
+                Some(p) => Some(p),
+                None => server
+                    .project(&remote_id)?
+                    .load_project()
+                    .ok()
+                    .map(|c| c.prefix),
+            };
+            out.push(ForeignProjectInfo {
+                id: full_id,
+                prefix,
+                is_local: false,
+                is_served: true,
+            });
+        }
+        Ok(out)
+    }
+
+    fn read_project_fresh(&self, project_id: &str) -> Result<ForeignProjectSnapshot, AppError> {
+        let server = self
+            .server
+            .as_ref()
+            .ok_or_else(|| BackendError::Io(format!("no server connection for `{project_id}`")))?;
+        let remote_id = project_id
+            .strip_prefix(&format!("{}/", self.source_name))
+            .ok_or_else(|| {
+                BackendError::Io(format!(
+                    "project `{project_id}` does not belong to source `{}`",
+                    self.source_name
+                ))
+            })?;
+        if !self.allowed(remote_id) {
+            return Err(BackendError::Io(format!(
+                "project `{project_id}` is not among the projects source `{}` shows",
+                self.source_name
+            ))
+            .into());
+        }
+        let backend = server.project(remote_id)?;
+        let cfg = backend.load_project()?;
+        let ChangeSet::Snapshot {
+            snapshot, tasks, ..
+        } = backend.scan(None)?
+        else {
+            return Err(AppError::Dependency(
+                "expected a complete project snapshot".into(),
+            ));
+        };
+        let unsafe_uids = snapshot
+            .observed
+            .iter()
+            .filter(|o| o.unsafe_dependency_target)
+            .filter_map(|o| o.uid.as_ref().map(|uid| uid.as_str().to_string()))
+            .collect();
+        let complete = snapshot.unreadable.is_empty() && snapshot.unmaterialised.is_empty();
+        let incomplete_paths = snapshot
+            .unreadable
+            .into_iter()
+            .chain(snapshot.unmaterialised)
+            .collect();
+        let unidentified = snapshot
+            .observed
+            .into_iter()
+            .filter(|o| o.uid.is_none() && !o.unidentified_dependencies.is_empty())
+            .map(|o| (o.path, o.unidentified_dependencies))
+            .collect();
+        Ok(ForeignProjectSnapshot {
+            complete,
+            incomplete_paths,
+            terminal: cfg.workflow.terminal,
+            tasks: tasks.into_values().collect(),
+            unsafe_uids,
+            unidentified,
+        })
+    }
 }

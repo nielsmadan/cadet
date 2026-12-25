@@ -18,7 +18,13 @@ struct Server {
 
 impl Server {
     fn start(home: PathBuf, listener: TcpListener) -> Self {
-        let storage = Arc::new(ConfiguredStorage::open(home, None).unwrap());
+        Self::start_with(
+            Arc::new(ConfiguredStorage::open(home, None).unwrap()),
+            listener,
+        )
+    }
+
+    fn start_with(storage: Arc<dyn cadet_server::storage::Storage>, listener: TcpListener) -> Self {
         listener.set_nonblocking(true).unwrap();
         let served = listener.try_clone().unwrap();
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -1025,4 +1031,182 @@ fn source_add_and_edit_body_file_on_markdown_and_local_db_projects() {
             assert!(err.contains(&format!("{key} was not changed")), "{err}");
         }
     }
+}
+
+#[test]
+fn cross_project_links_within_source_and_same_prefix_in_two_sources() {
+    let m1 = Machines::studio_only();
+    let s1_home = m1.studio();
+    let s1_a = m1.dir.path().join("s1_a");
+    let s1_b = m1.dir.path().join("s1_b");
+    let s1_c = m1.dir.path().join("s1_c");
+    ok(
+        &s1_home,
+        &[
+            "project",
+            "add",
+            "alpha",
+            "--backend",
+            "markdown",
+            "--path",
+            s1_a.to_str().unwrap(),
+            "--prefix",
+            "ALF",
+        ],
+    );
+    ok(
+        &s1_home,
+        &[
+            "project",
+            "add",
+            "beta",
+            "--backend",
+            "markdown",
+            "--path",
+            s1_b.to_str().unwrap(),
+            "--prefix",
+            "BET",
+        ],
+    );
+    ok(
+        &s1_home,
+        &[
+            "project",
+            "add",
+            "secret",
+            "--backend",
+            "markdown",
+            "--path",
+            s1_c.to_str().unwrap(),
+            "--prefix",
+            "SEC",
+        ],
+    );
+    let cfg_p = s1_a.join("project.toml");
+    let mut cfg = std::fs::read_to_string(&cfg_p).unwrap();
+    cfg.push_str("\n[[fields]]\nname = \"owner\"\ntype = \"string\"\nrequired = false\n");
+    std::fs::write(&cfg_p, cfg).unwrap();
+    ok(&s1_home, &["--project", "alpha", "add", "Alpha 1"]);
+    ok(&s1_home, &["--project", "alpha", "add", "Alpha 2"]);
+    ok(&s1_home, &["--project", "beta", "add", "Beta 1"]);
+    ok(&s1_home, &["--project", "secret", "add", "Secret 1"]);
+    ok(
+        &s1_home,
+        &["--project", "alpha", "depends", "add", "ALF-2", "SEC-1"],
+    );
+
+    let storage1 = ConfiguredStorage::open(
+        s1_home.clone(),
+        Some(&["alpha".to_string(), "beta".to_string()]),
+    )
+    .unwrap();
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url1 = format!("http://{}", l1.local_addr().unwrap());
+    let _server1 = Server::start_with(Arc::new(storage1), l1);
+
+    let m2 = Machines::studio_only();
+    let s2_home = m2.studio();
+    let s2_b = m2.dir.path().join("s2_b");
+    ok(
+        &s2_home,
+        &[
+            "project",
+            "add",
+            "beta",
+            "--backend",
+            "markdown",
+            "--path",
+            s2_b.to_str().unwrap(),
+            "--prefix",
+            "BET",
+        ],
+    );
+    ok(&s2_home, &["--project", "beta", "add", "Other Beta 1"]);
+    let storage2 = ConfiguredStorage::open(s2_home, Some(&["beta".to_string()])).unwrap();
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url2 = format!("http://{}", l2.local_addr().unwrap());
+    let _server2 = Server::start_with(Arc::new(storage2), l2);
+
+    ok(&m1.mac(), &["source", "add", "s1", &url1, "--token", TOKEN]);
+    ok(&m1.mac(), &["source", "add", "s2", &url2, "--token", TOKEN]);
+
+    ok(
+        &m1.mac(),
+        &["--project", "s1/alpha", "depends", "add", "ALF-1", "BET-1"],
+    );
+    let shown = serde_json::from_str::<Value>(&ok(
+        &m1.mac(),
+        &["--project", "s1/alpha", "show", "ALF-1", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(shown["task"]["waits"][0]["project"], "s1/beta");
+    assert_eq!(shown["task"]["waits"][0]["reason"], "unfinished");
+
+    let alf1_uid = shown["task"]["uid"].as_str().unwrap().to_string();
+    let claim_unfinished = cadet(&m1.mac())
+        .args([
+            "--project",
+            "s1/alpha",
+            "claim",
+            "ALF-1",
+            "--uid",
+            &alf1_uid,
+            "--owner",
+            "bob",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ])
+        .output()
+        .unwrap();
+    assert!(!claim_unfinished.status.success());
+
+    let shown2 = serde_json::from_str::<Value>(&ok(
+        &m1.mac(),
+        &["--project", "s1/alpha", "show", "ALF-2", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(shown2["task"]["waits"][0]["reason"], "not_found_in_source");
+    let alf2_uid = shown2["task"]["uid"].as_str().unwrap().to_string();
+    let claim_unserved = cadet(&m1.mac())
+        .args([
+            "--project",
+            "s1/alpha",
+            "claim",
+            "ALF-2",
+            "--uid",
+            &alf2_uid,
+            "--owner",
+            "bob",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ])
+        .output()
+        .unwrap();
+    assert!(!claim_unserved.status.success());
+    let err2 = String::from_utf8_lossy(&claim_unserved.stderr);
+    assert!(err2.contains("unfinished"), "{err2}");
+    assert!(!err2.contains("secret"), "{err2}");
+
+    ok(&s1_home, &["--project", "beta", "done", "BET-1"]);
+    ok(
+        &m1.mac(),
+        &[
+            "--project",
+            "s1/alpha",
+            "claim",
+            "ALF-1",
+            "--uid",
+            &alf1_uid,
+            "--owner",
+            "bob",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ],
+    );
 }

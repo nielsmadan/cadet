@@ -282,6 +282,10 @@ impl RemoteBackend {
         RemoteServer::new(base_url, token)?.project(project_id)
     }
 
+    pub fn server(&self) -> &RemoteServer {
+        &self.server
+    }
+
     // Runs `then` once, when the server has accepted the token. A note it returns becomes a warning.
     pub fn on_accepted(
         mut self,

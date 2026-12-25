@@ -185,6 +185,17 @@ impl<'a> DependencyGraph<'a> {
         self.check_only_missing(uid, &mut visiting, &mut memo)
     }
 
+    fn is_remote_unknown_reason(reason: &str) -> bool {
+        matches!(
+            reason,
+            "missing"
+                | "not_loaded_yet"
+                | "not_found_in_source"
+                | "unreadable_project"
+                | "incomplete_snapshot"
+        )
+    }
+
     fn check_only_missing(
         &self,
         uid: &str,
@@ -195,7 +206,10 @@ impl<'a> DependencyGraph<'a> {
             return cached;
         }
         let Some(node) = self.tasks.get(uid) else {
-            return !self.foreign_errors.contains_key(uid) && self.missing_reason == "missing";
+            return self.foreign_errors.get(uid).map_or_else(
+                || Self::is_remote_unknown_reason(self.missing_reason),
+                |(_, r)| Self::is_remote_unknown_reason(r),
+            );
         };
         if self.ambiguous.contains(uid) || self.unsafe_uids.contains(uid) {
             memo.insert(uid.to_string(), false);
@@ -208,11 +222,11 @@ impl<'a> DependencyGraph<'a> {
             let Some(target) = canonical_uid(raw) else {
                 return false;
             };
-            if self.foreign_errors.contains_key(&target) {
-                return false;
+            if let Some((_, reason)) = self.foreign_errors.get(&target) {
+                return Self::is_remote_unknown_reason(reason);
             }
             match self.tasks.get(&target) {
-                None => self.missing_reason == "missing",
+                None => Self::is_remote_unknown_reason(self.missing_reason),
                 Some(_) => self.check_only_missing(&target, visiting, memo),
             }
         });
