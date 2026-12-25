@@ -196,7 +196,8 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   folder, so a new folder at the same path, or one restored from a backup, starts its own history
   and the earlier one is kept. On a filesystem that reports no creation time, or reports it as
   1 January 1970 as macOS does when it is missing, changes are saved but not recorded, with a
-  warning, and undo is refused. Any existing repository is left as it is.
+  warning, and undo is refused. An existing repository only gets the note described under
+  [Changes that were not recorded](#changes-that-were-not-recorded).
 - A command resolves the project path once, when it reads the registry. The configuration, the task
   files, the index, the work tree and the history all come from that one folder, even if a link in
   the path moves while the command runs. The next command follows the link to its new folder.
@@ -204,7 +205,8 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   folder, including putting files back after a failure. If the folder is moved or replaced
   meanwhile, the changes stay in the original one. Cadet then warns and clears the project's cached
   tasks, so that the next command reads them again.
-- Once undo has restored the files and moved the history, it succeeds and prints `reverted`. If the
+- Once undo has restored the files and moved the history, it succeeds and prints `reverted` on
+  stdout, and the change it took back on stderr. If the
   task list cannot be refreshed after that, it only warns, because running `cadet undo` again would
   undo the command before it too. An undo that fails prints an error and exits with a failure.
 - Undo needs macOS, Linux or another Unix system. Elsewhere it is refused.
@@ -232,13 +234,32 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   write`, unless the repository already holds that content. So the first change to a note Cadet
   has never recorded can be undone. If that snapshot fails, the write is left out of the history,
   with a warning.
+- Adopting a note and renumbering a key can happen in any command, `cadet ls` included. Cadet
+  commits the rewritten files as `snapshot after reconcile`, or warns if it cannot. Undo steps over
+  it, and `git show <commit>:<file>` brings the text back.
+- A task is recorded wherever it lies in the project folder: also in a Git repository nested in it,
+  and when a `.gitignore` or an exclude list covers it. Its text is then in the safety net although
+  the project's own repository leaves it out. Cadet never reads or changes that repository or its
+  index, also when one of its hooks runs `cadet`: the variables with which a hook points Git at a
+  repository do not reach the safety net.
 - Each commit is staged separately from the repository's own index, so a commit that fails leaves
   nothing behind for the next one, and anything staged there by hand stays as it was, even for a
   file Cadet changes. Snapshots and command IDs are marked in commit headers, never in the
   message, which can hold task titles.
-- `cadet undo` restores the files changed by the last commit that is not a snapshot, byte for byte,
-  and moves the history back to just before it. Other files stay as they are. Uncommitted edits
-  to the files it restores are committed first and stay reachable in the reflog.
+- `cadet undo` first shows the last commit that is not a snapshot: its id, time, message and task
+  keys. At a terminal it asks before it acts, without holding the project lock. Without a terminal
+  it changes nothing, names the id and exits with 1. `cadet undo --op <id>` acts without asking,
+  and only if that is still the last change. The history covers everyone who writes to the project
+  on this machine, so the last change may be another person's or agent's.
+- Undo then restores the files of that commit byte for byte and moves the history back to just
+  before it. Other files stay as they are. It refuses, and changes nothing, in three cases:
+  - the last change was not recorded ([below](#changes-that-were-not-recorded));
+  - a file it would restore was changed, moved or removed since;
+  - a task would return to a state that `project.toml` no longer lists, as after
+    `cadet project state rename`. The workflow itself is not part of the history.
+- `--force` goes ahead in these cases. The message names the command to run, with the id. It does not
+  replace the question or `--op`. Newer text in the files it restores is committed first and stays
+  reachable in the repository's reflog.
 - A command sent to `cadet-server` writes one commit per task. Undo reverts neighbouring commits of
   one command together. A write by anyone else in between splits the command into separate undo
   steps.
@@ -250,6 +271,26 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
 - A failed commit (no `git`, a broken repository) is a warning; the task write still stands.
 - The safety net is a recovery aid, not the canonical task store, and never justifies rewriting
   unrelated files.
+
+### Changes that were not recorded
+
+A change can reach the task files but not the history: the command was killed in between, Git
+failed, or the task's file is a symbolic link. Undo must not then take back the older change before
+it. So before a command changes the first task file, it writes a note to `cadet-pending` in the
+repository (`crates/app/src/pending.rs`), and removes it after the commit. The note holds the
+command's message, the last commit, and a hash of each file.
+
+- Every write and undo holds the project lock, so a note that a command finds there was left by one
+  that ended early, never by one that is still running. If the files it names are as they were, or
+  its commit is in the history, the command drops it. Otherwise the change counts as not recorded.
+  An `add` that was killed always counts as not recorded, because its file has no known name.
+- A change that was not recorded stops undo only at its place in the history. Later changes are
+  undone as usual. `cadet undo --force` steps over it, takes back the change before it and forgets the
+  note. The change that was not recorded stays in the files.
+- When a commit fails, the warning says that undo cannot take the change back. `cadet-server` logs
+  it and tells the client ([server.md](server.md#http-api)).
+- If the repository cannot be written to, the note goes to `<cadet home>/unrecorded/`.
+- Cadet versions from before these notes ignore them. What they record meanwhile is undone as usual.
 
 ## Local-db backend
 

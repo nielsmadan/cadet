@@ -8,6 +8,9 @@ pub use url::{is_non_loopback_http, normalize_base_url};
 // Requests sent by one client command carry the same value, so the server can undo them together.
 pub const COMMAND_HEADER: &str = "x-cadet-command";
 
+// On the answer to a write that is saved but missing from the server's undo history.
+pub const UNRECORDED_HEADER: &str = "x-cadet-unrecorded";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {

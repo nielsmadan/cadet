@@ -9,6 +9,8 @@ cadet-core = { path = "../core" }
 cadet-backend-markdown = { path = "../backend-markdown" }
 cadet-store-sqlite = { path = "../store-sqlite" }
 jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]

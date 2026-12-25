@@ -2373,21 +2373,27 @@ fn a_write_whose_earlier_state_was_not_recorded_is_left_out_of_undo() {
     let f = fixture();
     f.app.add("first").unwrap();
     let task = f.app.add("second").unwrap();
-    f.app.set_state(&task.key, "doing").unwrap();
     let path = f.vault_path.join("second.md");
-    let paths = [path.display().to_string()];
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text + "by hand\n").unwrap();
     // Lets git stage the file and write the commit, then stops the branch from moving to it.
     let lock = f.repo_dir.join("refs/heads/main.lock");
-    std::fs::write(&path, "edited by hand\n").unwrap();
     std::fs::write(&lock, "").unwrap();
-    f.app.record_before_write(&paths);
-    std::fs::remove_file(&lock).unwrap();
     let before = commit_count(&f.repo_dir, &f.vault_path);
+    f.app.set_state(&task.key, "doing").unwrap();
+    std::fs::remove_file(&lock).unwrap();
 
-    f.app.record_edit(&task.key, &paths[0]);
     assert_eq!(commit_count(&f.repo_dir, &f.vault_path), before);
     let warnings = f.app.drain_warnings();
     assert!(warnings[0].contains("could not record it"), "{warnings:?}");
+    assert!(f.app.left_unrecorded());
+    let refused = f.app.undo().unwrap_err().to_string();
+    assert!(
+        refused.contains(&format!("{} -> doing", task.key)),
+        "{refused}"
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.ends_with("by hand\n"));
 }
 
 #[test]
@@ -4663,5 +4669,40 @@ fn renumbering_changes_only_the_key_of_a_hand_written_task() {
         std::fs::read_to_string(f.vault_path.join("b.md")).unwrap(),
         text.replace("key: P-1\n", "key: P-2\n")
             .replace("- work\n", "- work\nrenumbered_from: P-1\n")
+    );
+}
+
+#[test]
+fn undo_steps_over_a_renumbering_and_keeps_it_in_the_history() {
+    let f = fixture();
+    for title in ["first", "second"] {
+        f.app.add(title).unwrap();
+    }
+    for (n, title) in [(1, "mine"), (2, "theirs")] {
+        std::fs::write(
+            f.vault_path.join(format!("{title}.md")),
+            format!(
+                "---\nuid: 01ARZ3NDEKTSV4RRFFQ69G5F0{n}\nkey: P-9\ntitle: {title}\nstate: todo\ncreated: 2026-01-0{n}T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\n---\n"
+            ),
+        )
+        .unwrap();
+    }
+    let now = jiff::Timestamp::now().as_millisecond();
+    f.app.reconcile(now).unwrap();
+    assert_eq!(f.app.reconcile(now + 60_001).unwrap().renumbered, 1);
+    let renumbered = std::fs::read_to_string(f.vault_path.join("theirs.md")).unwrap();
+    let recorded = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(&f.repo_dir)
+        .args(["show", "HEAD:theirs.md"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&recorded.stdout), renumbered);
+
+    f.app.undo().unwrap();
+    assert!(!f.vault_path.join("second.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(f.vault_path.join("theirs.md")).unwrap(),
+        renumbered
     );
 }

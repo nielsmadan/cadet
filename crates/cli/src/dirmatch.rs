@@ -143,7 +143,7 @@ fn specificity(pattern: &Path) -> (usize, usize) {
 pub fn resolve(
     reg: &Registry,
     project_flag: Option<&str>,
-    cwd: &Path,
+    cwd: Option<&Path>,
 ) -> Result<Selection, String> {
     let requested = match project_flag {
         Some(id) => Some((id.to_string(), "", Source::Flag)),
@@ -163,7 +163,7 @@ pub fn resolve(
         .projects
         .iter()
         .flat_map(|p| p.dirs.iter().map(move |d| (p, d)))
-        .filter(|(_, d)| matches(d, cwd))
+        .filter(|(_, d)| cwd.is_some_and(|cwd| matches(d, cwd)))
         .map(|(p, d)| (p, d, specificity(d)))
         .collect();
     hits.sort_by_key(|hit| std::cmp::Reverse(hit.2));
@@ -187,6 +187,16 @@ pub fn resolve(
             project: (*best).clone(),
             source: Source::Dir((*pattern).clone()),
         });
+    }
+
+    // The directory may have belonged to another project, and the default would get its changes.
+    if cwd.is_none() && reg.default.is_some() {
+        return Err(
+            "the current directory cannot be read (was it removed?), so cadet cannot tell which \
+             project it belongs to and will not fall back to the default project — change to an \
+             existing directory or pass --project"
+                .into(),
+        );
     }
 
     let default = match &reg.default {

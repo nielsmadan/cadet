@@ -1,4 +1,6 @@
+use crate::git::{GitError, StartedWrite, Undo};
 use crate::reconcile::{App, AppError};
+use cadet_backend_markdown::parse_frontmatter;
 use cadet_core::*;
 use cadet_store_sqlite::{SnapshotCommit, TaskSummary};
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,9 +97,91 @@ pub(crate) fn validate_due(due: &Option<String>) -> Result<(), CoreError> {
     Ok(())
 }
 
+pub(crate) struct OpenWrite<'a> {
+    app: &'a App,
+    write: Option<StartedWrite>,
+    paths_known: bool,
+    creates: Option<TaskUid>,
+}
+
+impl OpenWrite<'_> {
+    /// Commits what was written. The backend write is already durable, and git is a local safety
+    /// net on top of it, so a failure here is a warning: an error would make a caller repeat a
+    /// change that has happened.
+    pub(crate) fn record(
+        mut self,
+        message: &str,
+        paths: Result<Vec<String>, GitError>,
+        command: Option<&TaskUid>,
+    ) {
+        if let (Some(git), Some(write)) = (&self.app.git, self.write.take())
+            && let Err(e) = git.finish(write, message, paths, command)
+        {
+            self.app.warn_unrecorded("change saved", &e.to_string());
+        }
+    }
+}
+
+impl Drop for OpenWrite<'_> {
+    fn drop(&mut self) {
+        let (Some(git), Some(write)) = (&self.app.git, self.write.take()) else {
+            return;
+        };
+        let made_a_file = match &self.creates {
+            Some(uid) => !matches!(self.app.backend.location_of(uid.clone()), Ok(None)),
+            None => !self.paths_known,
+        };
+        match git.abandon(write, made_a_file) {
+            Ok(false) => {}
+            Ok(true) => self
+                .app
+                .warn_unrecorded("a file may have changed", "the write failed"),
+            Err(e) => self
+                .app
+                .warn_unrecorded("a file may have changed", &e.to_string()),
+        }
+    }
+}
+
+/// The change that undo would take back, or has taken back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoneChange {
+    pub id: String,
+    pub at: jiff::Timestamp,
+    /// What was recorded for each write of the change, newest first.
+    pub changes: Vec<String>,
+    pub keys: Vec<TaskKey>,
+}
+
+fn front_value(text: Option<&[u8]>, name: &str) -> Option<String> {
+    let front = parse_frontmatter(std::str::from_utf8(text?).ok()?)?;
+    front.get(name).map(str::to_owned)
+}
+
+fn described(undo: &Undo) -> UndoneChange {
+    let mut keys: Vec<TaskKey> = undo
+        .files()
+        .flat_map(|(next, now)| [front_value(now, "key"), front_value(next, "key")])
+        .filter_map(|key| TaskKey::parse(&key?))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    UndoneChange {
+        id: undo.id.clone(),
+        at: undo.at,
+        changes: undo.changes.clone(),
+        keys,
+    }
+}
+
 pub struct DeletionReport {
     pub keys: Vec<TaskKey>,
     pub error: Option<AppError>,
+}
+
+fn listed(tasks: &[Task]) -> String {
+    let keys: Vec<String> = tasks.iter().map(|task| task.key.to_string()).collect();
+    keys.join(", ")
 }
 
 fn partial(did: &'static str, tasks: &[Task], done: usize, cause: AppError) -> AppError {
@@ -214,73 +298,79 @@ impl App {
         }
     }
 
-    /// The backend write and index update that precede this call are already
-    /// durable — git is a local safety net on top of them, not the source of
-    /// truth. A commit failure here (a broken repo, a permissions glitch)
-    /// must not make an already-successful write look like it failed: that
-    /// would make a caller (or a user hitting Ctrl-C and retrying) create a
-    /// duplicate or try to delete something already gone. The change stays on
-    /// disk either way; only the safety-net record of it is missing.
-    ///
-    /// `paths` names exactly the files cadet wrote. A backend with no
-    /// filesystem reports none, and then there is nothing to commit.
-    pub(crate) fn commit_or_warn(&self, message: &str, paths: &[String]) {
-        self.commit_for_command_or_warn(message, paths, None);
+    // Marks a change to task files before the first of them changes. Dropping what this returns
+    // without `record` means the write failed.
+    pub(crate) fn begin_write(
+        &self,
+        what: &str,
+        paths: Result<Vec<String>, GitError>,
+    ) -> OpenWrite<'_> {
+        let git = self.git.as_ref();
+        OpenWrite {
+            app: self,
+            paths_known: paths.is_ok(),
+            write: git.map(|git| git.begin(what, paths, false)),
+            creates: None,
+        }
     }
 
-    pub(crate) fn commit_for_command_or_warn(
-        &self,
-        message: &str,
-        paths: &[String],
-        command: Option<&TaskUid>,
-    ) {
-        // No work tree, no safety net. Not a warning: a backend that stores
-        // tasks in a database has nothing for git to hold, and saying so on
-        // every write would be noise about a permanent property.
-        let Some(git) = &self.git else { return };
-        // Committing a write whose earlier state was not recorded would make undo delete the file.
-        let unrecorded = self
-            .snapshot_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let committed = match unrecorded {
-            Some(e) => Err(e),
-            None => git
-                .commit_for_command(message, paths, command)
-                .map_err(|e| e.to_string()),
-        };
-        if let Err(e) = committed {
+    pub(crate) fn begin_create(&self, what: &str, uid: &TaskUid) -> OpenWrite<'_> {
+        let git = self.git.as_ref();
+        OpenWrite {
+            app: self,
+            paths_known: true,
+            write: git.map(|git| git.begin(what, Ok(vec![]), true)),
+            creates: Some(uid.clone()),
+        }
+    }
+
+    // Adoptions and renumberings follow from what is in the folder and may come from any command,
+    // `ls` included, so undo steps over them. If this fails, the next change to such a file
+    // records it first.
+    pub(crate) fn record_rewritten(&self, names: &[String]) {
+        if let Some(git) = &self.git
+            && !names.is_empty()
+            && let Err(e) = git.record_rewritten(names)
+        {
             self.warn(format!(
-                "change saved, but the safety net could not record it: {e}"
+                "the safety net could not record what was written to {}: {e}",
+                names.join(", ")
             ));
         }
     }
 
-    pub fn record_before_write(&self, paths: &[String]) {
-        let Some(git) = &self.git else { return };
-        *self
-            .snapshot_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) =
-            git.record_before_write(paths).err().map(|e| e.to_string());
+    fn warn_unrecorded(&self, done: &str, reason: &str) {
+        self.unrecorded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.warn(format!(
+            "{done}, but the safety net could not record it: {reason} — `undo` cannot take this \
+             change back"
+        ));
     }
 
-    pub(crate) fn locations(&self, tasks: &[Task]) -> Vec<String> {
+    /// Whether something this `App` wrote is missing from the undo history. Always false for a
+    /// backend that has none.
+    pub fn left_unrecorded(&self) -> bool {
+        self.unrecorded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn locations(&self, tasks: &[Task]) -> Result<Vec<String>, GitError> {
+        let paths: Result<Vec<_>, _> = tasks.iter().map(|t| self.location(&t.uid)).collect();
+        Ok(paths?.concat())
+    }
+
+    /// The file the backend stores this task in, for the safety net. Empty without one.
+    pub(crate) fn location(&self, uid: &TaskUid) -> Result<Vec<String>, GitError> {
         if self.git.is_none() {
-            return vec![];
+            return Ok(vec![]);
         }
-        tasks.iter().flat_map(|t| self.location(&t.uid)).collect()
-    }
-
-    /// The file the backend stores this task in, as a one-element pathspec for
-    /// the safety net. Empty when the backend is not filesystem backed, or
-    /// when the location can no longer be resolved — a safety-net gap is
-    /// never worth failing a write that already succeeded.
-    pub(crate) fn location(&self, uid: &TaskUid) -> Vec<String> {
         match self.backend.location_of(uid.clone()) {
-            Ok(Some(p)) => vec![p],
-            _ => vec![],
+            Ok(Some(path)) => Ok(vec![path]),
+            Ok(None) => Err(GitError::NoFile(format!(
+                "no file has the uid {}",
+                uid.as_str()
+            ))),
+            Err(e) => Err(GitError::NoFile(e.to_string())),
         }
     }
 
@@ -320,6 +410,8 @@ impl App {
         validate_blocked_entry(&cfg, None, &task.state, &task.fields)?;
         // Before the write, or a number whose recording fails is given out again.
         self.index.bump_high_water(&self.project, next)?;
+        let message = format!("add {}: {}", task.key, task.title);
+        let write = self.begin_create(&message, &task.uid);
         self.backend.put(
             task.clone(),
             None,
@@ -328,9 +420,8 @@ impl App {
                 ..Default::default()
             },
         )?;
+        write.record(&message, self.location(&task.uid), None);
         self.refresh_cache_or_warn();
-        let paths = self.location(&task.uid);
-        self.commit_or_warn(&format!("add {}: {}", task.key, task.title), &paths);
         Ok(task)
     }
 
@@ -422,14 +513,12 @@ impl App {
             }
         }
         task.updated = Self::now();
-        self.record_before_write(&self.location(&task.uid));
+        let message = format!("update {} prerequisites", task.key);
+        let write = self.begin_write(&message, self.location(&task.uid));
         self.backend
             .put(task.clone(), Some(expected), PutOptions::default())?;
+        write.record(&message, self.location(&task.uid), None);
         self.refresh_cache_or_warn();
-        self.commit_or_warn(
-            &format!("update {} prerequisites", task.key),
-            &self.location(&task.uid),
-        );
         Ok(task)
     }
 
@@ -615,7 +704,12 @@ impl App {
 
         validate_task(&task, cfg)?;
         validate_blocked_entry(cfg, Some(&previous_state), &task.state, &task.fields)?;
-        self.record_before_write(&self.location(&task.uid));
+        let message = if state_changed {
+            format!("{} -> {}", task.key, task.state)
+        } else {
+            format!("update {}", task.key)
+        };
+        let write = self.begin_write(&message, self.location(&task.uid));
         self.backend.put(
             task.clone(),
             Some(expected),
@@ -635,14 +729,8 @@ impl App {
                 task.key
             ));
         }
+        write.record(&message, self.location(&task.uid), None);
         self.refresh_cache_or_warn();
-        let message = if state_changed {
-            format!("{} -> {}", task.key, task.state)
-        } else {
-            format!("update {}", task.key)
-        };
-        let paths = self.location(&task.uid);
-        self.commit_or_warn(&message, &paths);
         Ok(task)
     }
 
@@ -679,9 +767,9 @@ impl App {
             validate_blocked_entry(&cfg, Some(&task.state), to_state, &task.fields)?;
         }
         let tasks: Vec<Task> = tasks.into_iter().filter(|t| t.state != to_state).collect();
-        self.record_before_write(&self.locations(&tasks));
+        let what = format!("move {} -> {to_state}", listed(&tasks));
+        let write = self.begin_write(&what, self.locations(&tasks));
         let now = Self::now();
-        let mut paths = Vec::new();
         let mut moved = 0;
         let mut error = None;
         for task in &tasks {
@@ -698,24 +786,17 @@ impl App {
                 error = Some(partial("moved", &tasks, moved, e.into()));
                 break;
             }
-            paths.extend(self.location(&task.uid));
             moved += 1;
         }
         if moved > 0 {
-            self.finish_batch(&format!("move {moved} task(s) -> {to_state}"), &paths);
+            let message = format!("move {moved} task(s) -> {to_state}");
+            write.record(&message, self.locations(&tasks[..moved]), None);
+            self.refresh_cache_or_warn();
         }
         match error {
             Some(error) => Err(error),
             None => Ok(moved),
         }
-    }
-
-    /// The tail every batch write shares: refresh the cache once, commit once.
-    /// Pairing these by hand at each call site is how one of them gets left
-    /// out, or run per task and turned into N commits in the user's vault.
-    fn finish_batch(&self, message: &str, paths: &[String]) {
-        self.refresh_cache_or_warn();
-        self.commit_or_warn(message, paths);
     }
 
     /// Resolves every key before any of them is written, so a typo in the
@@ -753,9 +834,9 @@ impl App {
         } else {
             None
         };
-        self.record_before_write(&self.locations(&tasks));
+        let what = format!("{} -> done", listed(&tasks));
+        let write = self.begin_write(&what, self.locations(&tasks));
         let now = Self::now();
-        let mut paths = Vec::new();
         let mut completed = Vec::new();
         let mut error = None;
         for task in &tasks {
@@ -774,13 +855,16 @@ impl App {
                 error = Some(partial("done", &tasks, completed.len(), failure.into()));
                 break;
             }
-            paths.extend(self.location(&task.uid));
             completed.push(next);
         }
-        match completed.as_slice() {
-            [] => {}
-            [one] => self.finish_batch(&format!("{} -> done", one.key), &paths),
-            many => self.finish_batch(&format!("done {} task(s)", many.len()), &paths),
+        let message = match completed.as_slice() {
+            [] => None,
+            [one] => Some(format!("{} -> done", one.key)),
+            many => Some(format!("done {} task(s)", many.len())),
+        };
+        if let Some(message) = message {
+            write.record(&message, self.locations(&completed), None);
+            self.refresh_cache_or_warn();
         }
         let unblocked = if terminal {
             self.newly_unblocked(before, &completed, &cfg.workflow.terminal)
@@ -837,14 +921,17 @@ impl App {
         command: Option<&TaskUid>,
     ) -> Result<DeletionReport, AppError> {
         self.check_deletion_dependencies(tasks)?;
-        self.record_before_write(&self.locations(tasks));
-        let mut paths = Vec::new();
+        // Resolved before the first delete: afterwards there is no file to locate.
+        let paths = tasks.iter().map(|task| self.location(&task.uid));
+        let paths: Result<Vec<Vec<String>>, GitError> = paths.collect();
+        let named = paths.as_ref().map(|paths| paths.concat());
+        let write = self.begin_write(
+            &format!("remove {}", listed(tasks)),
+            named.map_err(|e| GitError::NoFile(e.to_string())),
+        );
         let mut keys = Vec::new();
         let mut error = None;
         for task in tasks {
-            // Resolved before the delete: afterwards there is no file to
-            // locate, and the safety net would never record the removal.
-            let location = self.location(&task.uid);
             // An explicit `cadet rm` is certain, not inferred — the file's
             // absence is never going to be resolved by a sync tool catching
             // up. Retire the identity outright instead of leaving it in
@@ -865,7 +952,6 @@ impl App {
                     break;
                 }
             }
-            paths.extend(location);
             keys.push(task.key.clone());
         }
         let message = match keys.as_slice() {
@@ -873,8 +959,9 @@ impl App {
             [one] => format!("remove {one}"),
             many => format!("remove {} task(s)", many.len()),
         };
+        let removed = paths.map(|paths| paths[..keys.len()].concat());
+        write.record(&message, removed, command);
         self.refresh_cache_or_warn();
-        self.commit_for_command_or_warn(&message, &paths, command);
         Ok(DeletionReport { keys, error })
     }
 
@@ -926,25 +1013,19 @@ impl App {
         key: &TaskKey,
         original: TaskText,
         edited: String,
-    ) -> Result<String, AppError> {
-        self.record_before_write(&self.location(&original.uid));
+    ) -> Result<(), AppError> {
+        let message = format!("edit {key}");
+        let write = self.begin_write(&message, self.location(&original.uid));
         match self.backend.merge_text(original, edited)? {
-            TextMerge::Saved { path } => Ok(path),
+            TextMerge::Saved { path } => {
+                write.record(&message, Ok(vec![path]), None);
+                Ok(())
+            }
             TextMerge::Conflict(both) => Err(AppError::EditConflict {
                 key: key.clone(),
                 both,
             }),
         }
-    }
-
-    /// Records a hand edit in the safety net. `GitNet::commit` no-ops on an
-    /// empty diff, so an editor the user quit without saving leaves nothing
-    /// behind.
-    pub fn record_edit(&self, key: &TaskKey, path: &str) {
-        self.commit_or_warn(
-            &format!("edit {key}"),
-            std::slice::from_ref(&path.to_string()),
-        );
     }
 
     /// One key is a batch of one — same function, so the single and multi
@@ -1030,16 +1111,64 @@ impl App {
     /// before any other work: a message about an empty repository would name
     /// the wrong cause when the truth is that this backend has nothing for
     /// git to hold at all.
-    pub fn undo(&self) -> Result<(), AppError> {
+    pub fn undo(&self) -> Result<UndoneChange, AppError> {
+        self.undo_change(None, false)
+    }
+
+    /// What `undo` would take back now. An error if it would refuse.
+    pub fn next_undo(&self, force: bool) -> Result<UndoneChange, AppError> {
+        Ok(described(&self.plan_undo(force)?.1))
+    }
+
+    /// Undoes the last change, and only if it is still the one with this `id`.
+    pub fn undo_change(&self, id: Option<&str>, force: bool) -> Result<UndoneChange, AppError> {
+        let (git, undo) = self.plan_undo(force)?;
+        if let Some(id) = id
+            && !undo.is(id)
+        {
+            return Err(GitError::NotLast {
+                given: id.to_owned(),
+                last: undo.id,
+            }
+            .into());
+        }
+        git.carry_out(&undo)?;
+        self.clear_cached_dependency_snapshot();
+        Ok(described(&undo))
+    }
+
+    fn plan_undo(&self, force: bool) -> Result<(&crate::GitNet, Undo), AppError> {
         let Some(git) = &self.git else {
             return Err(BackendError::Unsupported {
                 capability: "undo".to_string(),
             }
             .into());
         };
-        git.undo()?;
-        self.clear_cached_dependency_snapshot();
-        Ok(())
+        let undo = git.plan_undo(force)?;
+        if !force {
+            self.check_restored_states(&undo)?;
+        }
+        Ok((git, undo))
+    }
+
+    // `project state rename` and `rm` change the workflow, which is not in the history.
+    fn check_restored_states(&self, undo: &Undo) -> Result<(), AppError> {
+        let declared = self.backend.load_project()?.workflow.states;
+        let mut stranded = undo.files().filter_map(|(next, _)| {
+            let state = front_value(next, "state")?;
+            let key = TaskKey::parse(&front_value(next, "key")?)?;
+            (!declared.contains(&state)).then_some((key, state))
+        });
+        let Some((key, state)) = stranded.next() else {
+            return Ok(());
+        };
+        let others = stranded.filter(|(_, other)| *other == state);
+        Err(AppError::UndeclaredState {
+            tasks: std::iter::once(key)
+                .chain(others.map(|(key, _)| key))
+                .collect(),
+            state,
+        })
     }
 }
 

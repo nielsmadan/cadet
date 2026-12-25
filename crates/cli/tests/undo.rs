@@ -1,0 +1,537 @@
+#![cfg(unix)]
+
+mod shared;
+
+use shared::last_change;
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+struct Machine {
+    dir: tempfile::TempDir,
+}
+
+fn log(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+impl Machine {
+    fn new() -> Self {
+        let m = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        let tasks = m.path("tasks").display().to_string();
+        m.ok(&["project", "add", "work", "--path", &tasks, "--prefix", "T"]);
+        for title in ["mine", "theirs"] {
+            m.ok(&["add", title]);
+        }
+        m
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn cadet(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cadet"));
+        cmd.env("CADET_HOME", self.path("home"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env_remove("CADET_PROJECT")
+            .current_dir(self.dir.path())
+            .args(args);
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.cadet(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(out.status.success(), "{args:?}: {}", log(&out));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn refused(&self, args: &[&str], message: &str) {
+        let before = self.notes();
+        let out = self.run(args);
+        assert_eq!(self.notes(), before, "{args:?}: {}", log(&out));
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", log(&out));
+        assert!(log(&out).contains(message), "{args:?}: {}", log(&out));
+    }
+
+    // Undoes the last change the way a script does. Returns what cadet said it was.
+    fn undo(&self, force: &[&str]) -> String {
+        let before = self.notes();
+        let shown = self.run(&[&["undo"], force].concat());
+        assert_eq!(self.notes(), before, "{}", log(&shown));
+        let op = last_change(&shown);
+        assert_eq!(
+            self.ok(&[&["undo", "--op", &op], force].concat()),
+            "reverted\n"
+        );
+        log(&shown)
+    }
+
+    fn notes(&self) -> BTreeMap<PathBuf, String> {
+        notes_in(&self.path("tasks"))
+    }
+
+    fn note(&self, name: &str) -> String {
+        std::fs::read_to_string(self.path("tasks").join(name)).unwrap()
+    }
+
+    fn history(&self) -> Vec<String> {
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(self.path("home/repos/work.git"))
+            .args(["log", "--format=%s"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn script(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.path(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    // With a `git` that counts its calls and does something else at call number `at`.
+    // Returns the output and whether the command got that far.
+    fn with_git_call(&self, args: &[&str], at: usize, instead: &str) -> (Output, bool) {
+        let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|folder| folder.join("git"))
+            .find(|git| git.is_file())
+            .unwrap();
+        let (count, reached) = (self.path("calls"), self.path("reached"));
+        let _ = std::fs::remove_file(&count);
+        let _ = std::fs::remove_file(&reached);
+        let git = self.script(
+            "bin/git",
+            &format!(
+                "echo >> '{count}'\n\
+                 real='{real}'\n\
+                 if [ $(wc -l < '{count}') -eq {at} ]; then : > '{reached}'; {instead}; fi\n\
+                 exec \"$real\" \"$@\"",
+                count = count.display(),
+                reached = reached.display(),
+                real = real.display(),
+            ),
+        );
+        let editor = self.script("editor", "printf 'edited\\n' >> \"$1\"");
+        let path = std::env::join_paths(
+            std::iter::once(git.parent().unwrap().to_path_buf())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let out = self
+            .cadet(args)
+            .env("PATH", path)
+            .env("EDITOR", &editor)
+            .env("VISUAL", &editor)
+            .output()
+            .unwrap();
+        (out, reached.exists())
+    }
+}
+
+fn notes_in(folder: &Path) -> BTreeMap<PathBuf, String> {
+    std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .map(|path| (path.clone(), std::fs::read_to_string(&path).unwrap()))
+        .collect()
+}
+
+// Before every try another task is added, which only a wrong undo would take back.
+fn interrupted_everywhere(args: &[&str], instead: &str) {
+    let m = Machine::new();
+    let mut at = 1;
+    loop {
+        let context = |out: &Output| format!("{args:?}, call {at}, {instead}: {}", log(out));
+        m.ok(&["add", &format!("unrelated {at}")]);
+        let before = m.notes();
+        let (out, reached) = m.with_git_call(args, at, instead);
+        let after = m.notes();
+
+        let undo = m.run(&["undo"]);
+        assert_eq!(m.notes(), after, "{}", context(&undo));
+        let shown = log(&undo);
+        if after != before {
+            if shown.contains("was not recorded") {
+                assert!(
+                    !out.status.success() || log(&out).contains("could not record it"),
+                    "{}",
+                    context(&out)
+                );
+            } else {
+                m.ok(&["undo", "--op", &last_change(&undo)]);
+                assert_eq!(m.notes(), before, "{}: {shown}", context(&out));
+            }
+        } else if args[0] != "add" {
+            assert!(shown.contains("add T-"), "{}: {shown}", context(&out));
+        }
+        if !reached {
+            assert!(at > 5, "the command calls git more often than that");
+            return;
+        }
+        // The next round starts from the text this one started from.
+        for path in after.keys().filter(|path| !before.contains_key(*path)) {
+            let _ = std::fs::remove_file(path);
+        }
+        for (path, text) in &before {
+            std::fs::write(path, text).unwrap();
+        }
+        m.ok(&["ls"]);
+        at += 1;
+    }
+}
+
+const COMMANDS: [&[&str]; 5] = [
+    &["set", "T-1", "body=changed"],
+    &["add", "new"],
+    &["rm", "T-1"],
+    &["done", "T-1", "T-2"],
+    &["edit", "T-1"],
+];
+
+fn all_commands_interrupted(instead: &str) {
+    std::thread::scope(|scope| {
+        for args in COMMANDS {
+            scope.spawn(move || interrupted_everywhere(args, instead));
+        }
+    });
+}
+
+#[test]
+fn a_command_killed_before_any_git_call_never_makes_undo_take_back_another_change() {
+    all_commands_interrupted("kill -9 $PPID; exit 1");
+}
+
+#[test]
+fn a_command_killed_after_any_git_call_never_makes_undo_take_back_another_change() {
+    all_commands_interrupted("\"$real\" \"$@\"; kill -9 $PPID; exit 1");
+}
+
+#[test]
+fn a_git_call_that_fails_never_makes_undo_take_back_another_change() {
+    all_commands_interrupted("echo broken >&2; exit 1");
+}
+
+#[test]
+fn a_claim_stands_when_another_agent_undoes() {
+    let m = Machine::new();
+    m.ok(&["set", "T-1", "body=mine"]);
+    let mine = last_change(&m.run(&["undo"]));
+    m.ok(&["mv", "T-2", "doing"]);
+    let claim = "T-2 -> doing (task T-2)";
+    m.refused(&["undo"], claim);
+    m.refused(&["undo", "--op", &mine], "is not the last change");
+    m.refused(&["undo", "--force"], claim);
+    assert!(m.note("theirs.md").contains("state: doing"));
+
+    let told = m.undo(&[]);
+    assert!(told.contains(claim), "{told}");
+    assert!(m.note("theirs.md").contains("state: todo"));
+    let out = m.run(&["undo", "--op", &mine]);
+    assert!(
+        log(&out).contains("took back") && log(&out).contains("(task T-1)"),
+        "{}",
+        log(&out)
+    );
+}
+
+#[test]
+fn undo_leaves_a_file_that_changed_since() {
+    let m = Machine::new();
+    m.ok(&["done", "T-1", "T-2"]);
+    let recorded = m.note("mine.md");
+    let path = m.path("tasks/mine.md");
+    let by_hand = recorded.clone() + "by hand\n";
+    std::fs::write(&path, &by_hand).unwrap();
+    m.refused(&["undo"], "mine.md was changed, moved or removed since");
+
+    std::fs::write(&path, &recorded).unwrap();
+    std::fs::rename(&path, m.path("tasks/renamed.md")).unwrap();
+    m.refused(&["undo"], "mine.md was changed, moved or removed since");
+
+    std::fs::rename(m.path("tasks/renamed.md"), &path).unwrap();
+    std::fs::write(&path, &by_hand).unwrap();
+    m.undo(&["--force"]);
+    assert!(m.note("mine.md").contains("state: todo"));
+    assert!(m.note("theirs.md").contains("state: todo"));
+}
+
+#[test]
+fn a_task_that_cadet_cannot_follow_stops_undo_only_where_it_was_changed() {
+    let m = Machine::new();
+    std::fs::rename(m.path("tasks/mine.md"), m.path("elsewhere.md")).unwrap();
+    std::os::unix::fs::symlink(m.path("elsewhere.md"), m.path("tasks/mine.md")).unwrap();
+    m.ok(&["set", "T-2", "body=before"]);
+    let before = m.note("theirs.md");
+
+    let editor = m.script("editor", "printf 'edited\\n' >> \"$1\"");
+    let edit = || {
+        let mut cmd = m.cadet(&["edit", "T-1"]);
+        cmd.env("EDITOR", &editor).env("VISUAL", &editor);
+        cmd.output().unwrap()
+    };
+    let out = edit();
+    assert!(out.status.success(), "{}", log(&out));
+    assert!(log(&out).contains("could not record it"), "{}", log(&out));
+    assert!(m.note("mine.md").contains("edited"));
+    m.refused(&["undo"], "edit T-1");
+
+    m.ok(&["set", "T-2", "body=after"]);
+    m.undo(&[]);
+    assert_eq!(m.note("theirs.md"), before);
+    m.refused(&["undo"], "was not recorded");
+    m.undo(&["--force"]);
+    assert!(!m.note("theirs.md").contains("before"));
+    assert!(m.note("mine.md").contains("edited"));
+    let told = m.undo(&[]);
+    assert!(told.contains("add T-2"), "{told}");
+}
+
+fn git(at: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(at)
+        .args(["-c", "user.name=t", "-c", "user.email=t@localhost"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {}", log(&out));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn a_task_in_a_nested_repository_is_recorded() {
+    let m = Machine::new();
+    let nested = m.path("tasks/nested");
+    std::fs::create_dir(&nested).unwrap();
+    git(&nested, &["init", "-q"]);
+    std::fs::rename(m.path("tasks/mine.md"), nested.join("mine.md")).unwrap();
+    git(&nested, &["add", "mine.md"]);
+    git(&nested, &["commit", "-qm", "theirs"]);
+    let before = m.note("nested/mine.md");
+
+    m.ok(&["set", "T-1", "body=changed"]);
+    assert!(m.note("nested/mine.md").contains("changed"));
+    m.undo(&[]);
+    assert_eq!(m.note("nested/mine.md"), before);
+    assert_eq!(git(&nested, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn an_ignored_task_is_recorded_and_the_projects_own_repository_stays_as_it_is() {
+    let m = Machine::new();
+    let tasks = m.path("tasks");
+    std::fs::write(tasks.join(".gitignore"), "mine.md\n").unwrap();
+    git(&tasks, &["init", "-q"]);
+    git(&tasks, &["add", "."]);
+    git(&tasks, &["commit", "-qm", "all but one"]);
+    let own = |name: &str| std::fs::read(tasks.join(".git").join(name)).unwrap();
+    let objects = || git(&tasks, &["count-objects", "-v"]);
+    let state = || (own("index"), own("HEAD"), own("logs/HEAD"), objects());
+    let (before, untouched) = (m.note("mine.md"), state());
+
+    // What a hook of the project's own repository hands to the commands it runs.
+    let from_a_hook = |args: &[&str]| {
+        m.cadet(args)
+            .env("GIT_DIR", tasks.join(".git"))
+            .env("GIT_WORK_TREE", &tasks)
+            .env("GIT_INDEX_FILE", tasks.join(".git/index"))
+            .env("GIT_OBJECT_DIRECTORY", tasks.join(".git/objects"))
+            .output()
+            .unwrap()
+    };
+    let out = from_a_hook(&["set", "T-1", "body=changed"]);
+    assert!(out.status.success(), "{}", log(&out));
+    assert_eq!(log(&out), "");
+    assert_eq!(state(), untouched);
+    assert_eq!(m.history()[0], "update T-1");
+    let op = last_change(&from_a_hook(&["undo"]));
+    let out = from_a_hook(&["undo", "--op", &op]);
+    assert!(out.status.success(), "{}", log(&out));
+    assert_eq!(m.note("mine.md"), before);
+    assert_eq!(state(), untouched);
+}
+
+// Runs in a directory that is gone by the time cadet starts.
+fn from_a_removed_directory(m: &Machine, args: &[&str]) -> Output {
+    let gone = m.path("gone");
+    std::fs::create_dir(&gone).unwrap();
+    Command::new("/bin/sh")
+        .args(["-c", "rmdir \"$PWD\" && exec \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_cadet"))
+        .args(args)
+        .env("CADET_HOME", m.path("home"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env_remove("CADET_PROJECT")
+        .current_dir(&gone)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_write_from_a_removed_directory_is_recorded() {
+    let m = Machine::new();
+    let before = m.notes();
+    let set = ["--project", "work", "set", "T-1", "body=changed"];
+    let out = from_a_removed_directory(&m, &set);
+    assert!(out.status.success(), "{}", log(&out));
+    assert_eq!(log(&out), "");
+    let told = m.undo(&[]);
+    assert!(told.contains("update T-1"), "{told}");
+    assert_eq!(m.notes(), before);
+}
+
+#[test]
+fn a_removed_directory_never_means_the_default_project() {
+    let m = Machine::new();
+    let config = m.path("tasks/project.toml");
+    let (notes, workflow) = (m.notes(), std::fs::read(&config).unwrap());
+    for args in [
+        &["add", "stray"][..],
+        &["ls"],
+        &["project", "state", "add", "stray"],
+        &["project", "which"],
+    ] {
+        let out = from_a_removed_directory(&m, args);
+        assert_eq!(m.notes(), notes, "{args:?}");
+        assert_eq!(std::fs::read(&config).unwrap(), workflow, "{args:?}");
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let told = log(&out);
+        assert!(
+            told.contains("the current directory cannot be read"),
+            "{told}"
+        );
+    }
+}
+
+#[test]
+fn undo_after_a_state_was_renamed_leaves_no_task_in_a_state_that_is_gone() {
+    let m = Machine::new();
+    m.ok(&["project", "state", "rename", "todo", "later", "work"]);
+    m.refused(
+        &["undo"],
+        "in the state `todo`, which this project does not have",
+    );
+    let told = log(&m.run(&["undo"]));
+    assert!(told.contains("T-1, T-2"), "{told}");
+    m.ok(&["project", "state", "add", "todo", "work"]);
+    m.undo(&[]);
+    assert!(m.note("mine.md").contains("state: todo"));
+}
+
+#[test]
+fn an_edit_is_recorded_when_the_index_was_deleted_meanwhile() {
+    let m = Machine::new();
+    let index = m.path("home/index.db");
+    let editor = m.script(
+        "editor",
+        &format!(
+            "'{}' add meanwhile >/dev/null; rm -f '{}'*; printf 'edited\\n' >> \"$1\"",
+            env!("CARGO_BIN_EXE_cadet"),
+            index.display()
+        ),
+    );
+    let before = m.note("mine.md");
+    let mut edit = m.cadet(&["edit", "T-1"]);
+    edit.env("EDITOR", &editor).env("VISUAL", &editor);
+    let out = edit.output().unwrap();
+    assert!(out.status.success(), "{}", log(&out));
+    assert_eq!(m.note("mine.md"), before.clone() + "edited\n");
+    let told = m.undo(&[]);
+    assert!(told.contains("edit T-1"), "{told}");
+    assert_eq!(m.note("mine.md"), before);
+    assert!(m.path("tasks/meanwhile.md").exists());
+}
+
+#[test]
+fn undo_steps_over_an_adoption() {
+    let m = Machine::new();
+    let loose = "---\ntitle: Loose\nstate: todo\n---\nby hand\n";
+    std::fs::write(m.path("tasks/loose.md"), loose).unwrap();
+    m.ok(&["adopt"]);
+    let adopted = m.note("loose.md");
+    assert!(adopted.contains("uid: "), "{adopted}");
+    assert_eq!(m.history()[0], "snapshot after reconcile");
+
+    let told = m.undo(&[]);
+    assert!(told.contains("add T-2"), "{told}");
+    assert_eq!(m.note("loose.md"), adopted);
+}
+
+#[test]
+fn undo_asks_at_a_terminal() {
+    let m = Machine::new();
+    let answer = |answer: &str| {
+        let script = m.path("ask.exp");
+        std::fs::write(
+            &script,
+            format!(
+                "set timeout 20\n\
+                 spawn $env(CADET_BIN) undo\n\
+                 expect \"take it back?\"\n\
+                 send \"{answer}\\r\"\n\
+                 expect eof\n\
+                 lassign [wait] _ _ _ code\n\
+                 exit $code\n"
+            ),
+        )
+        .unwrap();
+        Command::new("/usr/bin/expect")
+            .arg(&script)
+            .env("CADET_BIN", env!("CARGO_BIN_EXE_cadet"))
+            .env("CADET_HOME", m.path("home"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env_remove("CADET_PROJECT")
+            .output()
+            .unwrap()
+    };
+    if !Path::new("/usr/bin/expect").exists() {
+        return;
+    }
+    let before = m.notes();
+    let no = answer("n");
+    let shown = String::from_utf8_lossy(&no.stdout).into_owned();
+    assert!(shown.contains("add T-2: theirs (task T-2)"), "{shown}");
+    assert_eq!(no.status.code(), Some(1), "{shown}");
+    assert_eq!(m.notes(), before);
+
+    let yes = answer("y");
+    let shown = String::from_utf8_lossy(&yes.stdout).into_owned();
+    assert!(yes.status.success(), "{shown}");
+    assert!(shown.contains("reverted"), "{shown}");
+    assert!(!m.path("tasks/theirs.md").exists());
+}
+
+#[test]
+fn an_adoption_that_cannot_be_recorded_says_so() {
+    let m = Machine::new();
+    let loose = "---\ntitle: Loose\nstate: todo\n---\nby hand\n";
+    std::fs::write(m.path("tasks/loose.md"), loose).unwrap();
+    // Stops the branch from moving to the new commit.
+    std::fs::write(m.path("home/repos/work.git/refs/heads/main.lock"), "").unwrap();
+    let out = m.run(&["adopt"]);
+    assert!(out.status.success(), "{}", log(&out));
+    assert!(m.note("loose.md").contains("uid: "));
+    let told = "could not record what was written to loose.md";
+    assert!(log(&out).contains(told), "{}", log(&out));
+}

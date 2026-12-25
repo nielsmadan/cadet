@@ -7,7 +7,7 @@ pub(crate) enum Kind {
     Link,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Content {
     pub kind: Kind,
     pub bytes: Vec<u8>,
@@ -104,6 +104,14 @@ mod unix {
             }
         }
 
+        // `None` if nothing is there.
+        pub fn read(&self, path: &Path) -> io::Result<Option<Content>> {
+            match self.parent_of(path)? {
+                Some(parent) => read_at(&parent, name_of(path)?),
+                None => Ok(None),
+            }
+        }
+
         // Whether a file can be created where `path` is, or in the nearest folder above it.
         pub fn try_writing(&self, path: &Path) -> io::Result<()> {
             let (folder, _) = self.descend(path)?;
@@ -122,7 +130,8 @@ mod unix {
                 parent = open_folder(&parent, Path::new(part))?;
             }
             let name = name_of(path)?;
-            if holds(&parent, name, content) {
+            // A file that already matches is left alone, so its modification time stays as it was.
+            if read_at(&parent, name).is_ok_and(|found| found.as_ref() == Some(content)) {
                 return Ok(());
             }
             let new = temporary();
@@ -159,22 +168,31 @@ mod unix {
         Ok(rustix::fs::openat(folder, name, flags, Mode::from_raw_mode(mode))?.into())
     }
 
-    // A file that already matches is left alone, so its modification time stays as it was.
-    fn holds(folder: &File, name: &OsStr, content: &Content) -> bool {
-        let Kind::File { executable } = content.kind else {
-            return false;
+    fn read_at(folder: &File, name: &OsStr) -> io::Result<Option<Content>> {
+        let about = match rustix::fs::statat(folder, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => return Ok(None),
+            about => about?,
         };
+        if FileType::from_raw_mode(about.st_mode) == FileType::Symlink {
+            let target = rustix::fs::readlinkat(folder, name, Vec::new())?;
+            return Ok(Some(Content {
+                kind: Kind::Link,
+                bytes: target.into_bytes(),
+            }));
+        }
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let Ok(file) = rustix::fs::openat(folder, name, flags, Mode::empty()) else {
-            return false;
-        };
-        let mut file = File::from(file);
-        let same_kind = file.metadata().is_ok_and(|about| {
-            let mode = std::os::unix::fs::MetadataExt::mode(&about);
-            about.is_file() && (mode & 0o100 != 0) == executable
-        });
+        let mut file = File::from(rustix::fs::openat(folder, name, flags, Mode::empty())?);
+        let about = file.metadata()?;
+        if !about.is_file() {
+            return Err(io::Error::other("not a regular file"));
+        }
+        let executable = std::os::unix::fs::MetadataExt::mode(&about) & 0o100 != 0;
         let mut bytes = vec![];
-        same_kind && file.read_to_end(&mut bytes).is_ok() && bytes == content.bytes
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(Content {
+            kind: Kind::File { executable },
+            bytes,
+        }))
     }
 }
 
@@ -196,6 +214,10 @@ impl Folder {
     }
 
     pub fn find(&self, _: &std::path::Path) -> io::Result<Found> {
+        match *self {}
+    }
+
+    pub fn read(&self, _: &std::path::Path) -> io::Result<Option<Content>> {
         match *self {}
     }
 

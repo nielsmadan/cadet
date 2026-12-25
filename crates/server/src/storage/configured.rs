@@ -1,4 +1,4 @@
-use super::{BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, WriteIntent};
+use super::{BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, WriteIntent, Written};
 use cadet_app::{App, AppError, ClientWrite};
 use cadet_core::{BackendError, ProjectConfig, Revision, Task, TaskUid};
 use cadet_registry::{BackendKind, MissingStore, Project, Registry};
@@ -170,13 +170,17 @@ impl Served<'_> {
     }
 
     // The write has landed, so nothing after it may turn the answer into a failure.
-    fn change_seq_after_write(&self, app: &App) -> i64 {
-        match self.snapshot(app) {
+    fn written(&self, app: &App) -> Written {
+        let seq = match self.snapshot(app) {
             Ok((_, _, seq)) => seq,
             Err(err) => {
                 tracing::warn!(project = %self.project.id, error = %err, "change not recorded");
                 app.change_seq().unwrap_or_default()
             }
+        };
+        Written {
+            seq,
+            unrecorded: app.left_unrecorded(),
         }
     }
 
@@ -362,7 +366,7 @@ impl Storage for ConfiguredStorage {
         task: Task,
         expected: Option<Revision>,
         intent: WriteIntent,
-    ) -> BoxFuture<'_, Result<(Revision, i64), StorageError>> {
+    ) -> BoxFuture<'_, Result<(Revision, Written), StorageError>> {
         self.on_project(project_id, move |served| {
             let uid = task.uid.clone();
             served.with_reconciled(Some(&uid), |app| {
@@ -374,7 +378,7 @@ impl Storage for ConfiguredStorage {
                     normalize_due_spelling: intent.normalize_due_spelling,
                     set: intent.set,
                 })?;
-                Ok((revision, served.change_seq_after_write(app)))
+                Ok((revision, served.written(app)))
             })
         })
     }
@@ -385,11 +389,11 @@ impl Storage for ConfiguredStorage {
         uid: TaskUid,
         expected: Option<Revision>,
         command: Option<TaskUid>,
-    ) -> BoxFuture<'_, Result<i64, StorageError>> {
+    ) -> BoxFuture<'_, Result<Written, StorageError>> {
         self.on_project(project_id, move |served| {
             served.with_reconciled(Some(&uid), |app| {
                 app.delete_for_client(&uid, expected, command)?;
-                Ok(served.change_seq_after_write(app))
+                Ok(served.written(app))
             })
         })
     }

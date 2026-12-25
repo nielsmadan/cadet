@@ -222,7 +222,7 @@ async fn assert_contract_task_crud_and_undeclared_fields(s: &dyn Storage) {
         .put_task("crud", task.clone(), None, WriteIntent::default())
         .await
         .unwrap();
-    assert_eq!(seq1, 1);
+    assert_eq!(seq1.seq, 1);
     assert_eq!(rev, revision(&task));
     assert_eq!(
         s.get_task("crud", task.uid.clone()).await.unwrap(),
@@ -1081,7 +1081,7 @@ async fn concurrent_wal_writers_and_readers_stay_consistent() {
                     .put_task("wal", t.clone(), None, WriteIntent::default())
                     .await
                     .unwrap();
-                seqs.lock().await.push(seq1);
+                seqs.lock().await.push(seq1.seq);
 
                 t.title = format!("w{w}-i{i}-v2");
                 t.tags = vec![format!("writer:{w}"), format!("item:{i}"), "rev:2".into()];
@@ -1094,11 +1094,11 @@ async fn concurrent_wal_writers_and_readers_stay_consistent() {
                     .put_task("wal", t.clone(), None, WriteIntent::default())
                     .await
                     .unwrap();
-                seqs.lock().await.push(seq2);
+                seqs.lock().await.push(seq2.seq);
 
                 if i % 3 == 0 {
                     let seq3 = s.delete_task("wal", t.uid, None, None).await.unwrap();
-                    seqs.lock().await.push(seq3);
+                    seqs.lock().await.push(seq3.seq);
                 }
             }
         }));

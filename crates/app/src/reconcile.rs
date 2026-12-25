@@ -116,6 +116,11 @@ pub enum AppError {
     #[error(transparent)]
     Git(#[from] crate::git::GitError),
     #[error(
+        "undo would put {} in the state `{state}`, which this project does not have — nothing was \
+         changed", keys(.tasks)
+    )]
+    UndeclaredState { tasks: Vec<TaskKey>, state: String },
+    #[error(
         "project `{project}` has no task key numbers left: the next key would have to be above {exhausted}, the largest a key number can be"
     )]
     KeySpaceExhausted { project: String, exhausted: u32 },
@@ -148,6 +153,15 @@ fn keys(keys: &[TaskKey]) -> String {
 }
 
 impl AppError {
+    /// Whether `force` makes undo go ahead all the same.
+    pub fn yields_to_force(&self) -> bool {
+        use crate::git::GitError::{ChangedSince, Unrecorded};
+        matches!(
+            self,
+            Self::UndeclaredState { .. } | Self::Git(ChangedSince(_) | Unrecorded { .. })
+        )
+    }
+
     pub fn is_unavailable(&self) -> bool {
         matches!(self, Self::Backend(BackendError::Unavailable(_)))
     }
@@ -166,7 +180,7 @@ pub struct App {
     /// caller (the CLI) drains this and decides how to show it.
     pub(crate) warnings: std::sync::Mutex<Vec<String>>,
     pub(crate) cache_complete: std::sync::atomic::AtomicBool,
-    pub(crate) snapshot_error: std::sync::Mutex<Option<String>>,
+    pub(crate) unrecorded: std::sync::atomic::AtomicBool,
     pub(crate) cached_dependency_snapshot:
         std::sync::Mutex<Option<(Snapshot, std::collections::BTreeMap<String, Task>)>>,
 }
@@ -185,7 +199,7 @@ impl App {
             project,
             warnings: std::sync::Mutex::new(Vec::new()),
             cache_complete: std::sync::atomic::AtomicBool::new(false),
-            snapshot_error: std::sync::Mutex::new(None),
+            unrecorded: std::sync::atomic::AtomicBool::new(false),
             cached_dependency_snapshot: std::sync::Mutex::new(None),
         }
     }
@@ -356,7 +370,9 @@ impl App {
     /// for a caller (the CLI) to poll after a write.
     pub fn drain_warnings(&self) -> Vec<String> {
         let mut w = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut w)
+        let mut warnings = std::mem::take(&mut *w);
+        warnings.extend(self.backend.drain_warnings());
+        warnings
     }
 
     pub fn reconcile(&self, now_ms: i64) -> Result<ReconcileReport, AppError> {
@@ -553,7 +569,7 @@ impl App {
             ..Default::default()
         };
         let mut adoption_held = false;
-        let mut wrote_files = false;
+        let mut rewritten: Vec<String> = Vec::new();
         if let Some(Outcome::ScanRejected { reason }) = outcomes
             .iter()
             .find(|o| matches!(o, Outcome::ScanRejected { .. }))
@@ -599,7 +615,7 @@ impl App {
                         }
                         None => {
                             let ok = self.adopt(path, now_ms, &mut entries, &mut parsed, None)?;
-                            wrote_files |= ok;
+                            rewritten.extend(ok.then(|| path.clone()));
                             ok
                         }
                     };
@@ -674,7 +690,7 @@ impl App {
                     // this the copy carries no breadcrumb at all.
                     let adopted =
                         self.adopt(path, now_ms, &mut entries, &mut parsed, Some(source))?;
-                    wrote_files |= adopted;
+                    rewritten.extend(adopted.then(|| path.clone()));
                     if !adopted {
                         adoption_held = true;
                         report.held_adoptions += 1;
@@ -713,14 +729,15 @@ impl App {
 
         let resolved = self.resolve_duplicates(&mut parsed, prefix)?;
         self.report_unsettled(&resolved);
-        self.apply_renumbers(
+        rewritten.extend(self.apply_renumbers(
             now_ms,
             snap.complete,
             &resolved,
             &parsed,
             &mut entries,
             &mut report,
-        )?;
+        )?);
+        self.record_rewritten(&rewritten);
 
         let entries_changed = !entries_match(&view.entries, &entries);
         // `apply` replaces `entries` wholesale, so any uid it just dropped
@@ -787,8 +804,7 @@ impl App {
                 cursor,
             },
         )?;
-        if !wrote_files
-            && report.renumbered == 0
+        if rewritten.is_empty()
             && report.scan_rejected.is_none()
             && let Some((snap, tasks)) = raw_snapshot
         {
@@ -1341,7 +1357,8 @@ impl App {
         parsed: &std::collections::BTreeMap<String, Task>,
         entries: &mut [IndexEntry],
         report: &mut ReconcileReport,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<String>, AppError> {
+        let mut rewritten = Vec::new();
         let waiting = self.index.pending_renumbers(&self.project)?;
         for path in &resolved.settled {
             if waiting.contains_key(path) {
@@ -1349,7 +1366,7 @@ impl App {
             }
         }
         if resolved.changes.is_empty() {
-            return Ok(());
+            return Ok(rewritten);
         }
         for change in &resolved.changes {
             let Some(task) = parsed.get(&change.path) else {
@@ -1379,6 +1396,7 @@ impl App {
                 Some(change.on_disk.clone()),
                 PutOptions::default(),
             )?;
+            rewritten.push(change.path.clone());
             self.index
                 .bump_high_water(&self.project, change.to.number)?;
             self.index
@@ -1388,7 +1406,7 @@ impl App {
                 e.revision = written;
             }
         }
-        Ok(())
+        Ok(rewritten)
     }
 
     /// Everything that may enter `cache_tasks`, assembled the same way from

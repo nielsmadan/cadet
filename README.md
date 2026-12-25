@@ -33,7 +33,7 @@ cadet add "Write the release notes"
 cadet ls
 cadet mv DEMO-1 doing
 cadet done DEMO-2
-cadet undo
+cadet undo        # shows the last change and asks before taking it back
 ```
 
 `[bug]` in a title becomes a tag, and the text after ` | ` becomes the task body. Tasks get keys

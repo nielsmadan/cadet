@@ -1,7 +1,10 @@
 #![cfg(unix)]
 
+mod shared;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
+use shared::last_change;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -38,6 +41,19 @@ impl Machine {
     fn ok(&self, args: &[&str]) -> String {
         let out = self.cadet().args(args).assert().success();
         String::from_utf8(out.get_output().stdout.clone()).unwrap()
+    }
+
+    fn undo(&self) {
+        self.ok(&["undo", "--op", &self.last_change()]);
+    }
+
+    fn last_change(&self) -> String {
+        last_change(&self.cadet().arg("undo").output().unwrap())
+    }
+
+    fn undo_by_force(&self) {
+        self.refused(&["undo"], "--force");
+        self.ok(&["undo", "--force", "--op", &self.last_change()]);
     }
 
     fn refused(&self, args: &[&str], message: &str) {
@@ -180,12 +196,12 @@ fn undo_in_a_new_folder_never_restores_the_old_folders_text() {
     m.refused(&["undo"], "earlier history is kept in");
     assert_eq!(m.note("new"), added);
     m.ok(&["set", "note", "body=new folder"]);
-    m.ok(&["undo"]);
+    m.undo();
     assert_eq!(m.note("new"), added);
     assert_eq!(m.history(&old_repo), old_history);
 
     m.move_back_to("old");
-    m.ok(&["undo"]);
+    m.undo();
     assert!(!m.note("old").contains("old folder"));
 }
 
@@ -214,7 +230,7 @@ fn history_from_before_folders_were_recorded_is_kept_but_not_replayed() {
     m.ok(&["set", "1", "body=first"]);
     let first = m.note("old");
     m.ok(&["set", "1", "body=second"]);
-    m.ok(&["undo"]);
+    m.undo();
     assert_eq!(m.note("old"), first);
     assert_eq!(m.history(&repo), history);
 }
@@ -280,13 +296,16 @@ fn the_first_write_to_an_unrecorded_note_can_be_undone() {
                 std::fs::write(&path, format!("{text}by hand  \r\n")).unwrap();
             }
 
-            m.ok(&["undo"]);
+            match args[0] {
+                "project" => m.undo_by_force(),
+                _ => m.undo(),
+            }
             let restored = by_hand(before);
             assert_eq!(notes(), restored, "{args:?}, edited first: {edited_first}");
             assert_eq!(m.uids(), uids, "{args:?}, edited first: {edited_first}");
 
             if edited_first {
-                m.ok(&["undo"]);
+                m.undo_by_force();
                 assert!(!m.ok(&["show", "1"]).contains("alpha changed"));
                 let others = |mut notes: Vec<(String, String)>| {
                     notes.retain(|(name, _)| name != "alpha.md");
@@ -326,7 +345,7 @@ fn undo_follows_the_folder_a_linked_project_path_points_at() {
     assert_eq!(m.ok(&["ls"]).lines().count(), 1);
 
     point_at("old");
-    m.ok(&["undo"]);
+    m.undo();
     assert_eq!((m.note("old"), m.note("new")), (added, new));
 }
 
@@ -383,13 +402,13 @@ fn a_new_folder_at_the_same_path_does_not_get_the_old_ones_history() {
         m.refused(&["undo"], "earlier history is kept in");
         assert_eq!(m.note("old"), first);
         m.ok(&["set", "note", "body=second folder"]);
-        m.ok(&["undo"]);
+        m.undo();
         assert_eq!(m.note("old"), first);
         assert_eq!(m.history(&repo), history);
 
         std::fs::rename(m.path("old"), m.path("second")).unwrap();
         std::fs::rename(m.path("retired"), m.path("old")).unwrap();
-        m.ok(&["undo"]);
+        m.undo();
         assert!(!m.note("old").contains("first folder"));
     }
 }
@@ -407,7 +426,11 @@ fn a_folder_without_a_creation_time_is_written_to_but_never_recorded() {
         let folder = std::fs::File::open(m.path(name)).unwrap();
         folder.set_times(times).unwrap();
     };
-    let repos = || files_under(&m.path("home/repos"));
+    let repos = || {
+        let mut files = files_under(&m.path("home/repos"));
+        files.retain(|path| !path.ends_with("cadet-pending"));
+        files
+    };
     let unrecorded = |args: &[&str]| {
         let reason = predicate::str::contains("reports no creation time");
         let saved = predicate::str::contains("change saved, but");
@@ -428,7 +451,8 @@ fn a_folder_without_a_creation_time_is_written_to_but_never_recorded() {
     assert_eq!(repos(), before);
 
     set_created("old", created);
-    m.ok(&["undo"]);
+    m.refused(&["undo"], "was not recorded");
+    m.undo_by_force();
     assert!(!m.note("old").contains("recorded"));
 
     m.ok(&["project", "add", "fresh", "--path", &m.folder("fresh")]);
@@ -464,7 +488,12 @@ fn a_link_moved_while_git_runs_stops_the_undo_and_the_recording() {
     let (before, recorded) = (notes(), histories());
     let point_at = |name: &str| format!("ln -sfn '{}' '{}'", m.folder(name), m.folder("link"));
 
-    let undo = with_git(&m, &["undo"], "*cat-file*--batch*", &point_at("new"));
+    let undo = with_git(
+        &m,
+        &["undo", "--op", &m.last_change()],
+        "*cat-file*--batch*",
+        &point_at("new"),
+    );
     let log = String::from_utf8(undo.stderr).unwrap();
     assert!(!undo.status.success());
     assert!(log.contains("cannot confirm that"), "{log}");
@@ -545,7 +574,12 @@ fn an_undo_whose_link_moves_late_still_lists_the_folder_it_changed() {
             assert_ne!(listed(&m), tasks, "{args:?}");
 
             let link = format!("ln -sfn '{}' '{}'", m.folder("new"), m.folder("link"));
-            let undo = with_git(&m, &["undo"], "*update-ref*undo*", &link);
+            let undo = with_git(
+                &m,
+                &["undo", "--op", &m.last_change()],
+                "*update-ref*undo*",
+                &link,
+            );
             let log = String::from_utf8(undo.stderr).unwrap();
             assert!(undo.status.success(), "{args:?}: {log}");
             assert_eq!(undo.stdout, b"reverted\n");
@@ -573,7 +607,7 @@ fn an_undo_whose_folder_is_replaced_late_caches_neither_folder() {
     let swap = |from: &str, to: &str| format!("mv '{}' '{}'", m.folder(from), m.folder(to));
     let undo = with_git(
         &m,
-        &["undo"],
+        &["undo", "--op", &m.last_change()],
         "*update-ref*undo*",
         &format!("{}; {}", swap("old", "aside"), swap("new", "old")),
     );
@@ -630,7 +664,14 @@ fn an_undo_that_cannot_refresh_the_list_still_succeeds() {
             go.display()
         );
         let undo = std::thread::scope(|scope| {
-            let undo = scope.spawn(|| with_git(&m, &["undo"], "*update-ref*undo*", &then));
+            let undo = scope.spawn(|| {
+                with_git(
+                    &m,
+                    &["undo", "--op", &m.last_change()],
+                    "*update-ref*undo*",
+                    &then,
+                )
+            });
             while !ready.exists() && !undo.is_finished() {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -711,7 +752,12 @@ fn a_write_whose_link_moves_while_git_runs_lists_the_folder_it_changed() {
 
 // Runs undo with a `git` that fails once the files are restored, at the step that ends the undo.
 fn undo_with_broken_git(m: &Machine, on_write: &str) -> String {
-    let out = with_git(m, &["undo"], "*update-ref*undo*", on_write);
+    let out = with_git(
+        m,
+        &["undo", "--op", &m.last_change()],
+        "*update-ref*undo*",
+        on_write,
+    );
     assert!(!out.status.success());
     String::from_utf8(out.stderr).unwrap()
 }
@@ -747,7 +793,7 @@ fn a_failed_undo_puts_the_files_back_or_says_that_it_could_not() {
         m.ok(&["add", title]);
     }
     m.ok(&["rm", "1", "2"]);
-    m.ok(&["undo"]);
+    m.undo();
     m.ok(&["set", "2", "body=changed"]);
     let repo = m.path("home/repos/work.git");
     let (before, history) = (files(&m.path("old")), m.history(&repo));
@@ -790,8 +836,9 @@ fn undo_works_from_a_folder_inside_the_project() {
         std::fs::create_dir(&inside).unwrap();
         let before = m.note("old");
         m.cadet().args(args).current_dir(&inside).assert().success();
+        let op = m.last_change();
         m.cadet()
-            .arg("undo")
+            .args(["undo", "--op", &op])
             .current_dir(&inside)
             .assert()
             .success();
@@ -816,9 +863,9 @@ fn notes_already_in_a_newly_chosen_folder_survive_undo() {
     m.ok(&["set", "10", "body=changed"]);
     let once = files(&m.path("new"));
     m.ok(&["set", "11", "body=changed"]);
-    m.ok(&["undo"]);
+    m.undo();
     assert_eq!(files(&m.path("new")), once);
-    m.ok(&["undo"]);
+    m.undo();
     assert_eq!(files(&m.path("new")), before);
 }
 

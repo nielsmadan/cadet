@@ -309,8 +309,8 @@ impl WorkflowFile {
 }
 
 fn read_workflow(reg: &Registry, id: Option<&str>) -> Result<WorkflowFile, String> {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let project = crate::dirmatch::resolve(reg, id, &cwd)?.project;
+    let cwd = std::env::current_dir().ok();
+    let project = crate::dirmatch::resolve(reg, id, cwd.as_deref())?.project;
     let lock = crate::lock_project(reg, &project).map_err(|e| e.to_string())?;
     let (src, source) = match project.backend {
         BackendKind::Remote => {
@@ -452,6 +452,7 @@ fn tasks_in(reg: &Registry, f: &WorkflowFile, state: &str) -> Result<Vec<TaskKey
 
 fn move_them(reg: &Registry, f: &WorkflowFile, keys: &[TaskKey], to: &str) -> Result<(), String> {
     let app = open_workflow_app(reg, f)?;
+    let _warnings = crate::WarnAtExit(&app);
     let moved = app.move_tasks(keys, to).map_err(|e| e.to_string())?;
     crate::print_warnings(&app);
     println!("moved {moved} task(s) to `{to}`");
@@ -894,10 +895,10 @@ fn dirs_cmd(reg: &mut Registry, id: &str, add: &[String], rm: &[String]) -> Resu
 }
 
 fn which(reg: &Registry) -> Result<(), String> {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cwd = std::env::current_dir().ok();
     // The same resolver the real commands use, so this cannot report one
     // thing while `cadet add` does another.
-    let sel = crate::dirmatch::resolve(reg, None, &cwd)?;
+    let sel = crate::dirmatch::resolve(reg, None, cwd.as_deref())?;
     println!("{}  ({})", sel.project.id, sel.source.describe());
     Ok(())
 }

@@ -182,6 +182,11 @@ pub trait Backend {
     fn store_id(&self) -> Result<Option<String>, BackendError> {
         Ok(None)
     }
+
+    // What a store on another machine said about writes that succeeded.
+    fn drain_warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

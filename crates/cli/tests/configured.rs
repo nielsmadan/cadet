@@ -1,3 +1,5 @@
+mod shared;
+
 use assert_cmd::Command;
 use cadet_backend_remote::RemoteBackend;
 use cadet_core::{
@@ -10,6 +12,7 @@ use cadet_server::storage::sqlite::SqliteStorage;
 use cadet_server::storage::{Storage, StorageError};
 use predicates::prelude::*;
 use serde_json::{Value, json};
+use shared::last_change;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, mpsc};
 use tokio::sync::oneshot;
@@ -72,6 +75,14 @@ fn cadet(home: &Path) -> Command {
 fn ok(home: &Path, args: &[&str]) -> String {
     let out = cadet(home).args(args).assert().success();
     String::from_utf8(out.get_output().stdout.clone()).unwrap()
+}
+
+fn undo(home: &Path, force: &[&str]) {
+    let shown = cadet(home).arg("undo").args(force).output().unwrap();
+    ok(
+        home,
+        &[&["undo", "--op", &last_change(&shown)], force].concat(),
+    );
 }
 
 fn refused(home: &Path, args: &[&str], message: &str) {
@@ -787,14 +798,14 @@ fn one_undo_on_the_studio_reverts_one_remote_command() {
             std::fs::write(f.store().join("one.md"), &by_hand).unwrap();
             std::fs::write(f.store().join("mine.md"), "not a task\n").unwrap();
 
-            ok(&f.studio(), &["undo"]);
+            undo(&f.studio(), &[]);
             assert_eq!(written(), before, "{args:?}, edited first: {edited_first}");
             assert_eq!(["WOR-2", "WOR-3"].map(uid), uids, "{args:?}");
             assert_eq!(read("one.md").unwrap(), by_hand, "{args:?}");
             assert_eq!(read("mine.md").unwrap(), b"not a task\n");
 
             if edited_first {
-                ok(&f.studio(), &["undo"]);
+                undo(&f.studio(), &["--force"]);
                 assert_eq!(read("one.md"), one, "{args:?}");
             } else {
                 refused(&f.studio(), &["undo"], "earlier history is kept in");
@@ -829,7 +840,7 @@ fn library_writes_are_undone_one_by_one_unless_they_name_a_command() {
             .put(next, Some(expected), PutOptions::default())
             .unwrap();
     };
-    let undo = || ok(&f.studio(), &["undo"]);
+    let undo = || undo(&f.studio(), &[]);
 
     let backend = f.remote();
     start(&backend, "WOR-1");
@@ -1454,4 +1465,36 @@ fn a_client_can_only_name_fields_that_a_command_can_set() {
         .put(read.clone(), Some(revision(&read)), options)
         .unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+}
+
+#[test]
+fn a_client_hears_that_the_server_could_not_record_its_write() {
+    let f = Fixture::new("markdown");
+    for title in ["one", "two"] {
+        ok(&f.studio(), &["add", title]);
+    }
+    // Stops the branch from moving to the new commit.
+    let lock = f.studio().join("repos/work.git/refs/heads/main.lock");
+    for args in [
+        &["set", "WOR-1", "body=changed"][..],
+        &["add", "three"],
+        &["rm", "WOR-2"],
+    ] {
+        std::fs::write(&lock, "").unwrap();
+        cadet(&f.mac())
+            .args(args)
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("the server could not record it"));
+        std::fs::remove_file(&lock).unwrap();
+        refused(&f.studio(), &["undo"], "was not recorded");
+    }
+    cadet(&f.mac())
+        .args(["set", "WOR-1", "body=again"])
+        .assert()
+        .success()
+        .stderr("");
+    undo(&f.studio(), &[]);
+    let one = std::fs::read_to_string(f.store().join("one.md")).unwrap();
+    assert!(one.contains("changed"), "{one}");
 }

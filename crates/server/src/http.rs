@@ -1,10 +1,10 @@
 use crate::auth;
-use crate::storage::{ProjectRecord, ScanResult, Storage, StorageError, WriteIntent};
+use crate::storage::{ProjectRecord, ScanResult, Storage, StorageError, WriteIntent, Written};
 use axum::body::HttpBody;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::http::header::{CONTENT_LENGTH, ETAG, IF_NONE_MATCH};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
@@ -12,7 +12,7 @@ use cadet_core::{Revision, Task, TaskUid, WriteOperation, revision};
 use cadet_remote_protocol::{
     COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
     HealthResponse, NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto,
-    PutTaskRequest, PutTaskResponse, ScanResponse, TaskDto, UnownedResponse,
+    PutTaskRequest, PutTaskResponse, ScanResponse, TaskDto, UNRECORDED_HEADER, UnownedResponse,
     UpdateProjectConfigRequest,
 };
 use serde::Deserialize;
@@ -377,7 +377,7 @@ async fn put_task(
     Path((project_id, raw_uid)): Path<(String, String)>,
     headers: HeaderMap,
     JsonBody(body): JsonBody<PutTaskRequest>,
-) -> Result<Json<PutTaskResponse>, ApiError> {
+) -> Result<(HeaderMap, Json<PutTaskResponse>), ApiError> {
     let path_uid = parse_uid(&raw_uid)?;
     let task = Task::try_from(body.task)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, msg))?;
@@ -399,14 +399,15 @@ async fn put_task(
         normalize_due_spelling: body.normalize_due_spelling,
         set: body.set,
     };
-    let (rev, seq) = state
+    let (rev, written) = state
         .storage
         .put_task(&project_id, task, expected, intent)
         .await?;
-    Ok(Json(PutTaskResponse {
+    let answer = PutTaskResponse {
         revision: rev.as_str().to_string(),
-        seq,
-    }))
+        seq: written.seq,
+    };
+    Ok((headers_for(written), Json(answer)))
 }
 
 async fn delete_task(
@@ -414,7 +415,7 @@ async fn delete_task(
     Path((project_id, raw_uid)): Path<(String, String)>,
     headers: HeaderMap,
     query: Result<Query<DeleteTaskQuery>, QueryRejection>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     let uid = parse_uid(&raw_uid)?;
     let Query(query) = query.map_err(|e| {
         ApiError::new(
@@ -427,11 +428,11 @@ async fn delete_task(
         .expected_revision
         .filter(|s| !s.trim().is_empty())
         .map(Revision::from_raw);
-    state
+    let written = state
         .storage
         .delete_task(&project_id, uid, expected, command_of(&headers))
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok((StatusCode::NO_CONTENT, headers_for(written)))
 }
 
 async fn unowned_tasks(
@@ -451,6 +452,19 @@ fn project_summary(p: ProjectRecord) -> ProjectSummaryDto {
         config_version: p.config_version,
         change_seq: p.change_seq,
     }
+}
+
+fn headers_for(written: Written) -> HeaderMap {
+    written
+        .unrecorded
+        .then(|| {
+            (
+                HeaderName::from_static(UNRECORDED_HEADER),
+                HeaderValue::from_static("1"),
+            )
+        })
+        .into_iter()
+        .collect()
 }
 
 fn command_of(headers: &HeaderMap) -> Option<TaskUid> {

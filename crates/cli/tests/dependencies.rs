@@ -1,4 +1,7 @@
+mod shared;
+
 use serde_json::Value;
+use shared::last_change;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -49,6 +52,10 @@ impl Fixture {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn undo(&self) {
+        self.ok(&["undo", "--op", &last_change(&self.run(&["undo"]))]);
     }
 
     fn fail(&self, args: &[&str], message: &str) {
@@ -248,7 +255,7 @@ fn markdown_relation_writes_preserve_unrelated_bytes_and_undo() {
     assert!(updated.ends_with("\n body with trailing spaces  \n"));
     f.fail(&["depends", "add", "FLEET-2", "FLEET-2"], "itself");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
-    f.ok(&["undo"]);
+    f.undo();
     assert_eq!(f.show("FLEET-2")["depends_on"], serde_json::json!([]));
 }
 
