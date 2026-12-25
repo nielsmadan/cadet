@@ -57,6 +57,13 @@ impl PendingDetailSave {
             || !self.enum_values.is_empty()
     }
 
+    fn covers_field(&self, name: &str) -> bool {
+        self.input_texts.contains_key(name)
+            || self.list_commits.contains_key(name)
+            || self.bool_values.contains_key(name)
+            || self.enum_values.contains_key(name)
+    }
+
     pub fn merge(&mut self, next: Self) {
         if next.title.is_some() {
             self.title = next.title;
@@ -159,6 +166,34 @@ impl CustomFieldEditor {
             | CustomFieldEditor::Bool { error, .. }
             | CustomFieldEditor::Enum { error, .. }
             | CustomFieldEditor::List { error, .. } => *error = err,
+        }
+    }
+
+    fn is_sent_by(&self, name: &str, save: &PendingDetailSave, cx: &App) -> bool {
+        match self {
+            Self::Input { input, .. } => {
+                save.input_texts.get(name).map(String::as_str) == Some(&*input.read(cx).value())
+            }
+            Self::Text { textarea, .. } => {
+                save.input_texts.get(name).map(String::as_str) == Some(&*textarea.read(cx).value())
+            }
+            Self::Bool { value, .. } => save.bool_values.get(name) == Some(value),
+            Self::Enum { value, .. } => save.enum_values.get(name) == Some(value),
+            Self::List {
+                items,
+                input,
+                cleared,
+                ..
+            } => {
+                save.list_commits
+                    .get(name)
+                    .is_some_and(|(sent_items, sent_input, sent_cleared)| {
+                        items == sent_items
+                            && cleared == sent_cleared
+                            && input.read(cx).value().trim()
+                                == sent_input.as_deref().unwrap_or("").trim()
+                    })
+            }
         }
     }
 
@@ -613,6 +648,18 @@ impl DetailEditorState {
             || self.custom_fields.values().any(CustomFieldEditor::is_dirty)
     }
 
+    // Edits that none of the saves on their way carry as they are now.
+    pub fn has_unsent_edits(&self, sent: &[&PendingDetailSave], cx: &App) -> bool {
+        let last_title = sent.iter().rev().find_map(|save| save.title.as_deref());
+        let last_body = sent.iter().rev().find_map(|save| save.body.as_deref());
+        self.is_title_unsent(last_title, cx)
+            || self.is_body_unsent(last_body, cx)
+            || self.custom_fields.iter().any(|(name, editor)| {
+                let last = sent.iter().rev().find(|save| save.covers_field(name));
+                editor.is_dirty() && !last.is_some_and(|save| editor.is_sent_by(name, save, cx))
+            })
+    }
+
     pub fn has_focused_input(&self, window: &Window, cx: &App) -> bool {
         self.title_input
             .read(cx)
@@ -730,17 +777,27 @@ impl DetailEditorState {
         }
     }
 
+    // `written` is the task as Cadet saved it, `detail` how it was read back afterwards.
     pub fn apply_saved_detail(
         &mut self,
         detail: TaskDetailData,
+        written: &Task,
         saved: &PendingDetailSave,
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.base_revision = detail.revision.clone();
-        self.detail = detail;
-        self.conflict = None;
+        // The old revision stays, so that saving over the other change is refused until the
+        // user has chosen.
+        let is_overtaken = self.is_overtaken_by(&detail.task, written, saved, cx);
+        self.conflict = is_overtaken.then(|| ExternalConflict {
+            latest_detail: Some(detail.clone()),
+        });
+        if !is_overtaken {
+            self.base_revision = detail.revision.clone();
+        }
+        let before = std::mem::replace(&mut self.detail, detail).task;
         self.keep_mine_after_load = false;
+        self.refresh_untouched(&before, saved, window, cx);
         if let Some(ref sent_title) = saved.title {
             let cur = self.title_input.read(cx).value().to_string();
             if cur == *sent_title {
@@ -909,6 +966,66 @@ impl DetailEditorState {
         }
     }
 
+    // Whether somebody else changed what the user has typed over: the value Cadet has just
+    // written where the input was saved, and the one the editor showed where it was not.
+    fn is_overtaken_by(
+        &self,
+        latest: &Task,
+        written: &Task,
+        saved: &PendingDetailSave,
+        cx: &App,
+    ) -> bool {
+        let shown = &self.detail.task;
+        let title_base = saved.title.as_ref().map_or(shown, |_| written);
+        let body_base = saved.body.as_ref().map_or(shown, |_| written);
+        self.is_title_unsent(saved.title.as_deref(), cx)
+            && latest.title.trim() != title_base.title.trim()
+            || self.is_body_unsent(saved.body.as_deref(), cx) && latest.body != body_base.body
+            || self.custom_fields.iter().any(|(name, editor)| {
+                let is_saved = saved.covers_field(name);
+                let base = if is_saved { written } else { shown };
+                editor.is_dirty()
+                    && !(is_saved && editor.is_sent_by(name, saved, cx))
+                    && latest.fields.get(name) != base.fields.get(name)
+            })
+    }
+
+    fn is_title_unsent(&self, sent: Option<&str>, cx: &App) -> bool {
+        self.title_dirty && sent != Some(&*self.title_input.read(cx).value())
+    }
+
+    fn is_body_unsent(&self, sent: Option<&str>, cx: &App) -> bool {
+        self.body_dirty && sent != Some(&*self.body_textarea.read(cx).value())
+    }
+
+    // Shows what others have changed in the inputs the user has not typed in.
+    fn refresh_untouched(
+        &mut self,
+        before: &Task,
+        saved: &PendingDetailSave,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let task = &self.detail.task;
+        if !self.title_dirty && saved.title.is_none() && task.title != before.title {
+            let title = task.title.clone();
+            self.title_input
+                .update(cx, |state, cx| state.set_value(title, window, cx));
+        }
+        if !self.body_dirty && saved.body.is_none() && task.body != before.body {
+            let body = task.body.clone();
+            self.body_textarea
+                .update(cx, |state, cx| state.set_value(body, window, cx));
+        }
+        for (name, editor) in &mut self.custom_fields {
+            let latest = task.fields.get(name);
+            if !editor.is_dirty() && !saved.covers_field(name) && latest != before.fields.get(name)
+            {
+                editor.reset_from_value(latest, window, cx);
+            }
+        }
+    }
+
     pub fn rollback_failed_save(
         &mut self,
         failed: &PendingDetailSave,
@@ -951,7 +1068,7 @@ impl DetailEditorState {
                 editor.set_error(Some(err.to_string()));
             }
         }
-        for (field_name, (sent_items, sent_input, sent_cleared)) in &failed.list_commits {
+        for (field_name, (sent_items, _, sent_cleared)) in &failed.list_commits {
             let disk_val = self.detail.task.fields.get(field_name);
             if let Some(CustomFieldEditor::List {
                 items,
@@ -971,13 +1088,7 @@ impl DetailEditorState {
                 };
                 *items_dirty = false;
                 *cleared = false;
-                if let Some(sent_in) = sent_input {
-                    let cur_in = input.read(cx).value().to_string();
-                    if cur_in == *sent_in {
-                        input.update(cx, |state, cx| state.set_value("", window, cx));
-                        *input_dirty = false;
-                    }
-                }
+                *input_dirty = !input.read(cx).value().trim().is_empty();
                 *error = Some(err.to_string());
             }
         }
@@ -998,15 +1109,8 @@ impl DetailEditorState {
         }
         let base_matches = expected_base.is_some_and(|rev| rev == &self.base_revision);
         if self.conflict.is_none() && base_matches {
-            self.detail.dependencies = detail.dependencies;
-            self.detail.task.depends_on = detail.task.depends_on;
-            self.detail.task.state = detail.task.state;
-            self.detail.task.priority = detail.task.priority;
-            self.detail.task.due = detail.task.due;
-            self.detail.task.tags = detail.task.tags;
-            self.detail.task.updated = detail.task.updated;
-            self.detail.can_undo = detail.can_undo;
-            self.base_revision = detail.revision;
+            let shown = self.detail.task.clone();
+            self.apply_saved_detail(detail, &shown, &PendingDetailSave::default(), window, cx);
         } else {
             self.conflict = Some(ExternalConflict {
                 latest_detail: Some(detail),

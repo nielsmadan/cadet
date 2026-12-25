@@ -25,7 +25,8 @@ use crate::views::glyphs::{
     format_due_label, kbd_hint, priority_icon, priority_label, project_monogram,
     state_status_category, status_glyph, svg_icon,
 };
-use crate::views::triage::{CloseSlot, OwnedDialogSpec, open_owned_dialog};
+use crate::views::leave::{Leave, LeaveAnswer, LeaveDialog, LeaveStep, open_leave_dialog};
+use crate::views::triage::{CloseDialogFn, CloseSlot, OwnedDialogSpec, open_guarded_dialog};
 
 #[derive(Debug, Clone)]
 pub struct CreateProjectOption {
@@ -144,6 +145,16 @@ impl RequiredFieldEditor {
         }
     }
 
+    fn has_text(&self, cx: &App) -> bool {
+        match self {
+            Self::Input { input, .. } | Self::List { input, .. } => {
+                !input.read(cx).value().trim().is_empty()
+            }
+            Self::Text { textarea, .. } => !textarea.read(cx).value().trim().is_empty(),
+            Self::Bool { .. } | Self::Enum { .. } => false,
+        }
+    }
+
     fn clear(&mut self, window: &mut Window, cx: &mut App) {
         match self {
             Self::Input { input, error, .. } => {
@@ -193,7 +204,8 @@ pub fn open_quick_create_modal(
     let render_view = view.clone();
     let palette = view.read(cx).palette;
 
-    let (dialog_id, close_fn) = open_owned_dialog(
+    let guarded = view.downgrade();
+    let (dialog_id, close_fn) = open_guarded_dialog(
         view.read(cx).registry.clone(),
         OwnedDialogSpec {
             title: "New Task".to_string(),
@@ -210,6 +222,19 @@ pub fn open_quick_create_modal(
             }),
             on_dismiss: Some(Rc::new(on_dismiss)),
         },
+        Rc::new(move |window, cx| {
+            let holds_text = |view: &Entity<QuickCreateView>| {
+                let view = view.read(cx);
+                view.is_submitting || view.has_text(cx)
+            };
+            let Some(view) = guarded.upgrade().filter(holds_text) else {
+                return true;
+            };
+            window.defer(cx, move |window, cx| {
+                view.update(cx, |view, cx| view.cancel(window, cx));
+            });
+            false
+        }),
         window,
         cx,
     );
@@ -245,6 +270,7 @@ pub struct QuickCreateView {
     is_submitting: bool,
     form_error: Option<String>,
     status_notice: Option<String>,
+    question: Option<(Entity<LeaveDialog>, CloseDialogFn)>,
     _core_subscriptions: Vec<Subscription>,
     _field_subscriptions: Vec<Subscription>,
 }
@@ -410,6 +436,7 @@ impl QuickCreateView {
             is_submitting: false,
             form_error: None,
             status_notice: None,
+            question: None,
             _core_subscriptions: core_subscriptions,
             _field_subscriptions: Vec::new(),
         };
@@ -437,6 +464,27 @@ impl QuickCreateView {
 
     pub fn tag_input(&self) -> &Entity<InputState> {
         &self.tag_input
+    }
+
+    // Whether closing the form would lose something the user typed.
+    pub fn has_text(&self, cx: &App) -> bool {
+        let is_filled = |input: &Entity<InputState>| !input.read(cx).value().trim().is_empty();
+        [&self.title_input, &self.due_input, &self.tag_input]
+            .into_iter()
+            .any(is_filled)
+            || !self.body_textarea.read(cx).value().trim().is_empty()
+            || !self.selected_tags.is_empty()
+            || self.required_fields.iter().any(|field| field.has_text(cx))
+    }
+
+    // Why the last submit was not accepted, or `None` while it is on its way.
+    pub fn refusal(&self) -> Option<&str> {
+        (!self.is_submitting).then(|| {
+            [&self.title_error, &self.form_error, &self.tag_error]
+                .into_iter()
+                .find_map(Option::as_deref)
+                .unwrap_or("The new task is not complete yet.")
+        })
     }
 
     pub fn selected_project_id(&self) -> &str {
@@ -576,6 +624,7 @@ impl QuickCreateView {
 
     pub fn handle_create_success_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.is_submitting = false;
+        self.close_question(window, cx);
         self.close_modal(window, cx);
     }
 
@@ -586,6 +635,7 @@ impl QuickCreateView {
         cx: &mut Context<Self>,
     ) {
         self.is_submitting = false;
+        self.close_question(window, cx);
         self.form_error = None;
         self.title_error = None;
         self.tag_error = None;
@@ -985,8 +1035,55 @@ impl QuickCreateView {
         (self.on_submit)(project.id, draft, self.create_more, window, cx);
     }
 
+    // Asks first when the form holds something the user typed. Stays while a task is being created,
+    // because the text is needed again if that fails.
     pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_modal(window, cx);
+        if self.is_submitting {
+            return;
+        }
+        if !self.has_text(cx) {
+            self.close_modal(window, cx);
+            return;
+        }
+        if self.question.is_some() {
+            return;
+        }
+        let (weak_answer, weak_dismiss) = (cx.weak_entity(), cx.weak_entity());
+        self.question = Some(open_leave_dialog(
+            self.registry.clone(),
+            self.palette,
+            (Leave::NewTask, LeaveStep::Unsaved),
+            move |answer, window, cx| {
+                let _ = weak_answer.update(cx, |this, cx| this.answer(answer, window, cx));
+            },
+            Rc::new(move |cx| {
+                let weak = weak_dismiss.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, _| this.question = None);
+                });
+            }),
+            window,
+            cx,
+        ));
+    }
+
+    pub fn question(&self) -> Option<&Entity<LeaveDialog>> {
+        self.question.as_ref().map(|(view, _)| view)
+    }
+
+    fn answer(&mut self, answer: LeaveAnswer, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_question(window, cx);
+        match answer {
+            LeaveAnswer::Stay => {}
+            LeaveAnswer::Save => self.submit(window, cx),
+            LeaveAnswer::LeaveAnyway => self.close_modal(window, cx),
+        }
+    }
+
+    fn close_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, close)) = self.question.take() {
+            close(window, cx);
+        }
     }
 
     fn close_modal(&self, window: &mut Window, cx: &mut App) {

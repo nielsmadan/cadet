@@ -6,12 +6,13 @@ use crate::state::OwnChange;
 use cadet_core::State;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const REMOVAL_WAIT: Duration = Duration::from_secs(45);
 const CLOSING_WAIT: Duration = Duration::from_secs(2);
+const LOCAL_CLOSING_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerEnqueue {
@@ -37,9 +38,9 @@ impl WorkerCommand {
         match self {
             Self::RefreshProject { project_id, .. }
             | Self::LoadDetail { project_id, .. }
-            | Self::LoadTriageDetail { project_id, .. }
             | Self::CreateTask { project_id, .. }
             | Self::UpdateTask { project_id, .. }
+            | Self::ChangeTask { project_id, .. }
             | Self::MoveTask { project_id, .. }
             | Self::CompleteTask { project_id, .. }
             | Self::DeleteTask { project_id, .. }
@@ -50,21 +51,24 @@ impl WorkerCommand {
             | Self::ResolveEditorPath { project_id, .. } => Some(project_id),
             Self::RefreshWorkspace { .. }
             | Self::RefreshSource { .. }
-            | Self::SaveSource(_)
+            | Self::SaveSource { .. }
             | Self::RemoveSource(_) => None,
         }
     }
 
-    fn is_write(&self) -> bool {
+    pub(crate) fn is_write(&self) -> bool {
         matches!(
             self,
             Self::CreateTask { .. }
                 | Self::UpdateTask { .. }
+                | Self::ChangeTask { .. }
                 | Self::MoveTask { .. }
                 | Self::CompleteTask { .. }
                 | Self::DeleteTask { .. }
                 | Self::AddDependency { .. }
                 | Self::RemoveDependency { .. }
+                | Self::UndoProject { .. }
+                | Self::AdoptPending { .. }
         )
     }
 
@@ -96,16 +100,6 @@ impl WorkerCommand {
                 cached,
                 result: Err(err()),
             },
-            Self::LoadTriageDetail {
-                project_id,
-                uid,
-                request_id,
-            } => WorkerEvent::TriageDetailLoaded {
-                project_id,
-                uid,
-                request_id,
-                result: Err(err()),
-            },
             Self::CreateTask {
                 project_id,
                 generation,
@@ -125,6 +119,18 @@ impl WorkerCommand {
                 project_id,
                 uid,
                 detail_generation,
+                project_generation,
+                result: Err(err()),
+            },
+            Self::ChangeTask {
+                project_id,
+                uid,
+                project_generation,
+                ..
+            } => WorkerEvent::TaskUpdated {
+                project_id,
+                uid,
+                detail_generation: None,
                 project_generation,
                 result: Err(err()),
             },
@@ -204,7 +210,7 @@ impl WorkerCommand {
                 uid,
                 result: Err(err()),
             },
-            Self::RefreshWorkspace { .. } | Self::SaveSource(_) | Self::RemoveSource(_) => {
+            Self::RefreshWorkspace { .. } | Self::SaveSource { .. } | Self::RemoveSource(_) => {
                 return None;
             }
         })
@@ -264,11 +270,26 @@ impl WorkerEvent {
             | Self::SourceRefreshed { .. }
             | Self::SourceSaved { .. }
             | Self::SourceRemoved { .. }
-            | Self::TriageDetailLoaded { .. }
+            | Self::SourceSaveCancelled { .. }
             | Self::TaskCreated { .. }
             | Self::PendingAdopted { .. }
             | Self::EditorPathResolved { .. } => Vec::new(),
         }
+    }
+
+    // What came of a change: `None` for the answer to anything else.
+    pub(crate) fn write_result(&self) -> Option<Result<(), &ServiceError>> {
+        Some(match self {
+            Self::TaskCreated { result, .. } => result.as_ref().map(drop),
+            Self::TaskUpdated { result, .. } | Self::DependencyChanged { result, .. } => {
+                result.as_ref().map(drop)
+            }
+            Self::TaskMoved { result, .. } => result.as_ref().map(drop),
+            Self::TaskDeleted { result, .. } => result.as_ref().map(drop),
+            Self::ProjectUndone { result, .. } => result.as_ref().map(drop),
+            Self::PendingAdopted { result, .. } => result.as_ref().map(drop),
+            _ => return None,
+        })
     }
 
     fn problem_mut(&mut self) -> Option<&mut RemoteProblem> {
@@ -277,9 +298,7 @@ impl WorkerEvent {
                 Ok(snapshot) => return snapshot.remote.as_mut()?.problem.as_mut(),
                 Err(err) => err,
             },
-            Self::DetailLoaded { result, .. } | Self::TriageDetailLoaded { result, .. } => {
-                result.as_mut().err()?
-            }
+            Self::DetailLoaded { result, .. } => result.as_mut().err()?,
             Self::TaskCreated { result, .. } => result.as_mut().err()?,
             Self::TaskUpdated { result, .. } | Self::DependencyChanged { result, .. } => {
                 result.as_mut().err()?
@@ -350,8 +369,12 @@ impl WorkerQueue {
         std::iter::from_fn(|| self.pop()).collect()
     }
 
+    fn waiting_writes(&self) -> usize {
+        self.priority.iter().filter(|cmd| cmd.is_write()).count()
+    }
+
     fn has_writes(&self) -> bool {
-        self.writing || self.priority.iter().any(WorkerCommand::is_write)
+        self.writing || self.waiting_writes() > 0
     }
 }
 
@@ -427,7 +450,7 @@ impl Shared {
         match cmd {
             WorkerCommand::RefreshWorkspace { .. }
             | WorkerCommand::LoadDetail { cached: true, .. } => Lane::Local,
-            WorkerCommand::SaveSource(_) | WorkerCommand::RemoveSource(_) => Lane::Settings,
+            WorkerCommand::SaveSource { .. } | WorkerCommand::RemoveSource(_) => Lane::Settings,
             WorkerCommand::RefreshSource { name, .. } => Lane::Listing(name.clone()),
             cmd => cmd
                 .project_id()
@@ -609,6 +632,10 @@ pub struct CadetWorker {
     local: Arc<Queue>,
     events_rx: async_channel::Receiver<WorkerEvent>,
     handle: Option<JoinHandle<()>>,
+    // Disconnects when the local thread ends, also after a panic.
+    ended: mpsc::Receiver<()>,
+    abandoned: bool,
+    finished: bool,
 }
 
 fn spawn(
@@ -635,9 +662,13 @@ impl CadetWorker {
             lanes: Mutex::default(),
         });
         let local = Arc::new(Queue::default());
+        let (alive, ended) = mpsc::channel();
         let handle = spawn("cadet-worker", {
             let (shared, local) = (Arc::clone(&shared), Arc::clone(&local));
-            move || run(&shared, &local)
+            move || {
+                let _alive = alive;
+                run(&shared, &local);
+            }
         })
         .expect("failed to spawn cadet-worker thread");
         Self {
@@ -645,6 +676,9 @@ impl CadetWorker {
             local,
             events_rx,
             handle: Some(handle),
+            ended,
+            abandoned: false,
+            finished: false,
         }
     }
 
@@ -690,29 +724,58 @@ impl CadetWorker {
         queue
     }
 
-    // Gives changes on their way to a source a moment to arrive, and never waits longer.
-    pub fn finish_writes(&self) {
-        let deadline = Instant::now() + CLOSING_WAIT;
-        let queues: Vec<_> = self.shared.lanes().values().cloned().collect();
-        for queue in queues {
-            queue.wait_while(
-                deadline.saturating_duration_since(Instant::now()),
-                WorkerQueue::has_writes,
-            );
+    fn queues(&self) -> Vec<Arc<Queue>> {
+        let lanes = self.shared.lanes();
+        lanes.values().chain([&self.local]).cloned().collect()
+    }
+
+    // Changes that no thread has started on. Any other unanswered one may already be saved.
+    pub fn waiting_writes(&self) -> usize {
+        let queues = self.queues();
+        queues.iter().map(|q| q.lock().waiting_writes()).sum()
+    }
+
+    // Drops the changes that are still waiting, and lets the worker end without the rest.
+    pub fn abandon_writes(&mut self) {
+        self.abandoned = true;
+        for queue in self.queues() {
+            queue.close();
+            queue.take_all();
+        }
+    }
+
+    // Changes on their way get a moment to arrive. Nothing here waits without a limit.
+    pub fn finish(&mut self) {
+        if std::mem::replace(&mut self.finished, true) {
+            return;
+        }
+        for queue in self.queues() {
+            queue.close();
+        }
+        let (remote_wait, local_wait) = if self.abandoned {
+            (Duration::ZERO, Duration::ZERO)
+        } else {
+            (CLOSING_WAIT, LOCAL_CLOSING_WAIT)
+        };
+        let deadline = Instant::now() + remote_wait;
+        let lanes: Vec<_> = self.shared.lanes().values().cloned().collect();
+        for queue in lanes {
+            let left = deadline.saturating_duration_since(Instant::now());
+            queue.wait_while(left, WorkerQueue::has_writes);
+        }
+        self.local.wait_while(local_wait, WorkerQueue::has_writes);
+        let still_runs = Err(mpsc::RecvTimeoutError::Timeout);
+        if self.ended.recv_timeout(CLOSING_WAIT) != still_runs
+            && let Some(handle) = self.handle.take()
+        {
+            let _ = handle.join();
         }
     }
 }
 
 impl Drop for CadetWorker {
     fn drop(&mut self) {
-        for queue in self.shared.lanes().values() {
-            queue.close();
-        }
-        self.local.close();
-        self.finish_writes();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.finish();
     }
 }
 

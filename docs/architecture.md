@@ -93,9 +93,17 @@ otherwise stays a thin caller of `App`. The server applies client writes through
   source nor its project lock and runs on the local thread. When a request about a project gets no
   answer, the thread asks the source for its list once, which tells one unavailable project from
   a source that is gone. In that case the commands waiting for it are answered with the
-  error; none is sent again by itself. On quit, changes on their way get up to two seconds.
-  A job takes `Registry::lock_tasks` for its project and drops it when it is done, so CLI commands
-  wait for one job at most. Both `SqliteIndex` and `LocalDbBackend` enable
+  error; none is sent again by itself.
+- **Closing the desktop window or quitting asks about what would be lost.** Unsaved text in the
+  window or the New Task form can be saved, dropped or kept open, and a change without an answer is
+  shown until it has one or the person leaves anyway (`crates/desktop/src/views/leave.rs`,
+  `CadetWindow::may_leave`). When macOS ends the app without that question, changes already sent get
+  up to 2 seconds for a source and 15 seconds for the local projects (`CadetWorker::finish`).
+- **A priority, due date or tag change in the desktop is one worker command** (`ChangeTask`): it
+  loads the task, applies what was added and removed to it, writes, and starts again if someone else
+  was faster. A body keeps the revision it was typed on, so an older one never replaces a newer one.
+- **A desktop job holds a project lock only while it runs.** It takes `Registry::lock_tasks` for
+  its project and drops it when it is done, so CLI commands wait for one job at most. Both `SqliteIndex` and `LocalDbBackend` enable
   `busy_timeout(5s)`, `PRAGMA journal_mode = WAL`, and `BEGIN IMMEDIATE` write transactions.
 
 ## How a command runs

@@ -3,6 +3,8 @@ use cadet_core::BackendError;
 use cadet_registry::{CadetSource, Project};
 use cadet_sources::{OpenError, SourceError};
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProblemKind {
@@ -219,4 +221,33 @@ pub struct SourceForm {
     pub token_env: Option<String>,
     pub projects: Option<Vec<String>>,
     pub replace: bool,
+}
+
+const OPEN: u8 = 0;
+const SAVING: u8 = 1;
+const CANCELLED: u8 = 2;
+
+// Decides between saving a source and cancelling it: whichever comes first shuts out the other.
+#[derive(Debug, Clone, Default)]
+pub struct SaveClaim(Arc<AtomicU8>);
+
+impl SaveClaim {
+    fn take(&self, next: u8) -> bool {
+        self.0
+            .compare_exchange(OPEN, next, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub fn begin_saving(&self) -> bool {
+        self.take(SAVING)
+    }
+
+    // `false` when the source is being saved already.
+    pub fn cancel(&self) -> bool {
+        self.take(CANCELLED)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == CANCELLED
+    }
 }
