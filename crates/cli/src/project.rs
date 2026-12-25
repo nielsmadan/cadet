@@ -1133,7 +1133,8 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         .as_ref()
         .filter(|p| p.backend == backend)
         .and_then(|p| Some(p.path.as_ref()?.display().to_string()));
-    let default_path = registered_path.or_else(|| match backend {
+    let names_a_path = path.is_some();
+    let default_path = registered_path.clone().or_else(|| match backend {
         BackendKind::Markdown => reg
             .project_root()
             .map(|r| r.join(&id).join("tasks").display().to_string()),
@@ -1165,7 +1166,11 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         })?,
     };
 
-    let root = resolve_path(&path)?;
+    let stays = !names_a_path && registered_path.as_ref() == Some(&path);
+    let root = match stays {
+        true => PathBuf::from(&path),
+        false => resolve_path(&path)?,
+    };
     // `Project::place` is the single place that knows where a
     // project's config lives for each backend — shared with `load_config`
     // in `main.rs` so the two can't drift apart. `id` doesn't matter for
@@ -1202,6 +1207,18 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     };
     let existing_src = read_existing()?;
     let is_readd = existing_src.is_some();
+    // The folder may be on a drive that is not mounted: an empty one in its place would hide that.
+    let missing = [(store, store.exists()), (project_toml, is_readd)]
+        .into_iter()
+        .find_map(|(path, is_there)| (!is_there).then_some(path));
+    if let Some(missing) = missing.filter(|_| stays) {
+        return Err(format!(
+            "project `{id}` is registered at {} ({}), but {} is missing — bring it back, or pass --path to create it there or use another place",
+            root.display(),
+            backend.as_str(),
+            missing.display()
+        ));
+    }
     if is_readd && !force {
         return Err(format!(
             "{} already exists — pass --force to use it",
