@@ -16,7 +16,7 @@ use gpui_component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_component::{Icon, IconName, WindowExt as _, h_flex, v_flex};
 use gpui_shortcutkit::{GpuiShortcutRegistry, WindowKeyboardOwnership};
 
-use crate::service::TaskRow;
+use crate::service::{TagChange, TaskRow};
 use crate::theme::CadetPalette;
 use crate::views::glyphs::{
     priority_icon, priority_label, state_status_category, status_glyph, svg_icon,
@@ -27,6 +27,7 @@ pub(crate) type CloseSlot = Rc<RefCell<Option<CloseDialogFn>>>;
 type PickerCallback<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
 pub(crate) type DialogBodyFn = Rc<dyn Fn(&mut Window, &mut App) -> gpui::AnyElement>;
 pub(crate) type DismissDialogFn = Rc<dyn Fn(&mut App)>;
+pub(crate) type MayCloseFn = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 type DeleteConfirmFn = Rc<dyn Fn(WeakEntity<DeleteConfirmView>, &mut Window, &mut App)>;
 
 pub struct TriageContext {
@@ -45,6 +46,17 @@ pub(crate) struct OwnedDialogSpec {
 pub(crate) fn open_owned_dialog(
     registry: Entity<GpuiShortcutRegistry>,
     spec: OwnedDialogSpec,
+    window: &mut Window,
+    cx: &mut App,
+) -> (DialogId, CloseDialogFn) {
+    open_guarded_dialog(registry, spec, Rc::new(|_, _| true), window, cx)
+}
+
+// `may_close` has a say when the user presses Escape, the close button or beside the dialog.
+pub(crate) fn open_guarded_dialog(
+    registry: Entity<GpuiShortcutRegistry>,
+    spec: OwnedDialogSpec,
+    may_close: MayCloseFn,
     window: &mut Window,
     cx: &mut App,
 ) -> (DialogId, CloseDialogFn) {
@@ -75,6 +87,7 @@ pub(crate) fn open_owned_dialog(
         let close_guard = Rc::clone(&on_close_ownership);
         let cancel_dismiss = Rc::clone(&on_cancel_dismiss);
         let close_dismiss = Rc::clone(&on_close_dismiss);
+        let may_close = Rc::clone(&may_close);
         dialog
             .title(title.clone())
             .w(px(width))
@@ -82,7 +95,10 @@ pub(crate) fn open_owned_dialog(
             .overlay_closable(true)
             .keyboard(true)
             .on_ok(|_, _, _| false)
-            .on_cancel(move |_, _, cx| {
+            .on_cancel(move |_, window, cx| {
+                if !may_close(window, cx) {
+                    return false;
+                }
                 if let Some(guard) = cancel_guard.borrow_mut().take() {
                     guard.release(cx);
                 }
@@ -853,7 +869,7 @@ pub fn open_tag_picker(
     ctx: TriageContext,
     row: TaskRow,
     existing_project_tags: Vec<String>,
-    on_submit: impl Fn(Vec<String>, &mut Window, &mut App) + 'static,
+    on_submit: impl Fn(TagChange, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
 ) -> DialogId {
@@ -894,12 +910,13 @@ pub fn open_tag_picker(
 
 pub struct TagPickerView {
     input: Entity<InputState>,
+    initial_tags: Vec<String>,
     selected_tags: BTreeSet<String>,
     all_tags: BTreeSet<String>,
     input_error: Option<String>,
     palette: CadetPalette,
     close: CloseSlot,
-    on_submit: PickerCallback<Vec<String>>,
+    on_submit: PickerCallback<TagChange>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -911,7 +928,7 @@ impl TagPickerView {
         palette: CadetPalette,
         registry: Entity<GpuiShortcutRegistry>,
         close: CloseSlot,
-        on_submit: PickerCallback<Vec<String>>,
+        on_submit: PickerCallback<TagChange>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -919,9 +936,9 @@ impl TagPickerView {
             cx.new(|cx| InputState::new(window, cx).placeholder("Add a tag and press Enter"));
         let mut all_tags: BTreeSet<String> = existing_project_tags.into_iter().collect();
         let mut selected_tags = BTreeSet::new();
-        for tag in current_tags {
+        for tag in &current_tags {
             all_tags.insert(tag.clone());
-            selected_tags.insert(tag);
+            selected_tags.insert(tag.clone());
         }
         let sub = cx.subscribe_in(
             &input,
@@ -953,6 +970,7 @@ impl TagPickerView {
         );
         Self {
             input,
+            initial_tags: current_tags,
             selected_tags,
             all_tags,
             input_error: None,
@@ -997,11 +1015,11 @@ impl TagPickerView {
         if !self.add_input_tag(window, cx) {
             return;
         }
-        let tags: Vec<String> = self.selected_tags.iter().cloned().collect();
+        let change = TagChange::between(&self.initial_tags, &self.selected_tags);
         if let Some(close) = self.close.borrow().clone() {
             close(window, cx);
         }
-        (self.on_submit)(tags, window, cx);
+        (self.on_submit)(change, window, cx);
     }
 
     fn cancel(&self, window: &mut Window, cx: &mut Context<Self>) {

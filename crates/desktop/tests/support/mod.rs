@@ -1,3 +1,5 @@
+pub mod desk;
+
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::{Next, from_fn};
@@ -20,6 +22,8 @@ pub enum Mode {
     Serve,
     // Accepts requests and never answers.
     Silent,
+    // Accepts requests and answers once the mode is another one.
+    Held,
     Reject,
     // Answers 503 for the project `work` alone.
     WorkBusy,
@@ -47,7 +51,10 @@ pub struct Machines {
     addr: SocketAddr,
     mode: Arc<Mutex<Mode>>,
     pub creates: Arc<AtomicUsize>,
+    before_put: BeforePut,
 }
+
+type BeforePut = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 pub fn write_project(home: &Path, id: &str, prefix: &str, backend: BackendKind, path: &Path) {
     let config_path = match backend {
@@ -112,6 +119,7 @@ impl Machines {
             server: None,
             mode: Arc::new(Mutex::new(Mode::Serve)),
             creates: Arc::default(),
+            before_put: Arc::default(),
         };
         machines.serve(listener);
         machines
@@ -121,6 +129,7 @@ impl Machines {
         let storage = Arc::new(ConfiguredStorage::open(self.studio(), None).unwrap());
         listener.set_nonblocking(true).unwrap();
         let (mode, creates) = (Arc::clone(&self.mode), Arc::clone(&self.creates));
+        let before_put = Arc::clone(&self.before_put);
         let (shutdown, stopped) = oneshot::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
@@ -132,9 +141,22 @@ impl Machines {
             rt.block_on(async move {
                 let router = build_router(AppState::new(storage, TOKEN.into(), 2 << 20)).layer(
                     from_fn(move |request: Request, next: Next| {
-                        let mode = *mode.lock().unwrap();
+                        let mode = Arc::clone(&mode);
                         let creates = Arc::clone(&creates);
-                        async move { answer(mode, &creates, request, next).await }
+                        let before_put = Arc::clone(&before_put);
+                        async move {
+                            while *mode.lock().unwrap() == Mode::Held {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            if request.method() == axum::http::Method::PUT {
+                                let act = before_put.lock().unwrap().take();
+                                if let Some(act) = act {
+                                    tokio::task::spawn_blocking(act).await.unwrap();
+                                }
+                            }
+                            let mode = *mode.lock().unwrap();
+                            answer(mode, &creates, request, next).await
+                        }
                     }),
                 );
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
@@ -157,6 +179,11 @@ impl Machines {
         *self.mode.lock().unwrap() = mode;
     }
 
+    // Runs `act` when the next change to a task arrives, before the server makes it.
+    pub fn before_next_change(&self, act: impl FnOnce() + Send + 'static) {
+        *self.before_put.lock().unwrap() = Some(Box::new(act));
+    }
+
     pub fn stop(&mut self) {
         self.server = None;
     }
@@ -172,6 +199,10 @@ impl Machines {
             std::thread::sleep(Duration::from_millis(20));
         };
         self.serve(listener);
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn studio(&self) -> PathBuf {

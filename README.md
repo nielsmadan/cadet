@@ -72,6 +72,7 @@ cannot be reached, its tasks stay readable and editing them is off. See
 | `Cmd+Z` | Undo last Markdown project change, one for each press |
 | `Cmd+Shift+L` | Cycle theme (`System` / `Dark` / `Light`) |
 | `?` (`Shift+/`) | Keyboard shortcuts legend |
+| `Cmd+W` / `Cmd+Q` | Close the window, quit. Asks first when text or a change is not saved yet |
 | `Cmd+,` | Preferences (theme and rebindable shortcuts) |
 
 ## Task prerequisites
