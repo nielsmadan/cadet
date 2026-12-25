@@ -304,6 +304,84 @@ fn remote_create_attach_workflow_and_state_edits() {
 }
 
 #[test]
+fn registering_a_remote_project_again_keeps_its_settings() {
+    let server = LiveServer::start();
+    let home = tempfile::tempdir().unwrap();
+    let registry = || std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    let add = |args: &[&str]| {
+        let mut cmd = cadet(home.path());
+        cmd.args(["project", "add", "alias", "--backend", "remote", "--url"])
+            .arg(&server.base_url)
+            .args(args)
+            .env("CADET_TEST_TOKEN", TEST_TOKEN);
+        cmd
+    };
+    add(&[
+        "--remote-project",
+        "team",
+        "--token-env",
+        "CADET_TEST_TOKEN",
+    ])
+    .args(["--dir", "/code/team"])
+    .assert()
+    .success();
+    let before = registry();
+    let remote = RemoteBackend::new(&server.base_url, "team", TEST_TOKEN).unwrap();
+    let (_, version) = remote.load_project_toml().unwrap();
+
+    add(&["--force"]).assert().success();
+    assert_eq!(registry(), before);
+    assert_eq!(remote.load_project_toml().unwrap().1, version);
+
+    add(&["--force", "--name", "Renamed"]).assert().success();
+    assert_eq!(registry(), before);
+    let (config, _) = remote.load_project_toml().unwrap();
+    assert!(config.contains("name = \"Renamed\""), "{config}");
+}
+
+#[test]
+fn a_remote_id_in_use_is_pointed_elsewhere_only_with_force() {
+    let [first, second] = [LiveServer::start(), LiveServer::start()];
+    let home = tempfile::tempdir().unwrap();
+    let registry = || std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    let add = |url: &str, args: &[&str]| {
+        let mut cmd = cadet(home.path());
+        cmd.args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            url,
+        ])
+        .args(["--token", TEST_TOKEN])
+        .args(args);
+        cmd
+    };
+    add(&first.base_url, &[]).assert().success();
+    let before = registry();
+    let old = format!("{} (remote)", first.base_url);
+    for (url, args) in [
+        (&second.base_url, &[][..]),
+        (&first.base_url, &["--remote-project", "team"]),
+    ] {
+        add(url, args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(&old))
+            .stderr(predicate::str::contains("--force"));
+        assert_eq!(registry(), before);
+    }
+    add(&first.base_url, &[]).assert().success();
+    add(&second.base_url, &["--force"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("it was at {old}")));
+    assert!(registry().contains(&second.base_url), "{}", registry());
+}
+
+#[test]
 fn concurrent_clients_allocate_distinct_keys() {
     let server = LiveServer::start();
     let home1 = tempfile::tempdir().unwrap();
@@ -951,6 +1029,7 @@ fn readding_remote_project_against_new_url_does_not_leak_old_token_and_purges_ca
             "remote",
             "--url",
             &server_b.base_url,
+            "--force",
         ])
         .assert()
         .failure()
@@ -973,6 +1052,7 @@ fn readding_remote_project_against_new_url_does_not_leak_old_token_and_purges_ca
             "remote",
             "--url",
             &server_b.base_url,
+            "--force",
         ])
         .assert()
         .success();

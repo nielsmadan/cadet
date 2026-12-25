@@ -65,10 +65,6 @@ impl Machine {
     }
 
     fn move_to(&self, name: &str) {
-        self.ok(&["project", "add", "work", "--path", &self.folder(name)]);
-    }
-
-    fn move_back_to(&self, name: &str) {
         let path = self.folder(name);
         self.ok(&["project", "add", "work", "--path", &path, "--force"]);
     }
@@ -200,7 +196,7 @@ fn undo_in_a_new_folder_never_restores_the_old_folders_text() {
     assert_eq!(m.note("new"), added);
     assert_eq!(m.history(&old_repo), old_history);
 
-    m.move_back_to("old");
+    m.move_to("old");
     m.undo();
     assert!(!m.note("old").contains("old folder"));
 }
@@ -330,10 +326,10 @@ fn undo_follows_the_folder_a_linked_project_path_points_at() {
     };
     m.move_to("new");
     m.ok(&["add", "note"]);
-    m.move_back_to("old");
+    m.move_to("old");
     m.ok(&["project", "rm", "work"]);
     point_at("old");
-    m.move_back_to("link");
+    m.move_to("link");
     m.ok(&["add", "note"]);
     let added = m.note("old");
     m.ok(&["set", "note", "body=old folder"]);
@@ -358,7 +354,7 @@ fn an_edit_is_not_recorded_when_the_folder_link_moved_meanwhile() {
     let link = m.path("link");
     std::os::unix::fs::symlink(m.path("old"), &link).unwrap();
     m.ok(&["project", "rm", "work"]);
-    m.move_back_to("link");
+    m.move_to("link");
     m.ok(&["add", "note"]);
     let old = m.note("old");
     let editor = m.editor(&format!(
@@ -471,7 +467,7 @@ fn a_link_moved_while_git_runs_stops_the_undo_and_the_recording() {
     let link = m.path("link");
     std::os::unix::fs::symlink(m.path("old"), &link).unwrap();
     m.ok(&["project", "rm", "work"]);
-    m.move_back_to("link");
+    m.move_to("link");
     m.ok(&["add", "note"]);
     m.ok(&["set", "note", "body=changed"]);
     let notes = || (m.note("old"), m.note("new"));
@@ -523,7 +519,7 @@ fn linked() -> Machine {
     }
     point_at(&m, "old");
     m.ok(&["project", "rm", "work"]);
-    m.move_back_to("link");
+    m.move_to("link");
     m.ok(&["add", "first"]);
     m.ok(&["add", "second"]);
     m
@@ -882,7 +878,7 @@ fn a_queued_command_stops_when_its_project_moves() {
         &["rm", "1"],
         &["project", "state", "add", "late", "work"],
         &["project", "rm", "work"],
-        &["project", "add", "work", "--path", "elsewhere"],
+        &["project", "add", "work", "--path", "elsewhere", "--force"],
     ] {
         let (succeeded, log) = m.queued(args, || m.rewrite_path("old", "new"));
         assert!(!succeeded, "{args:?}: {log}");
@@ -1016,7 +1012,7 @@ fn an_edit_is_not_recorded_against_a_project_that_moved_meanwhile() {
     m.ok(&["add", "note"]);
     let history = m.history(&m.path("home/repos/work.git"));
     let editor = m.editor(&format!(
-        "exec '{}' project add work --path '{}'",
+        "exec '{}' project add work --path '{}' --force",
         env!("CARGO_BIN_EXE_cadet"),
         m.folder("new")
     ));

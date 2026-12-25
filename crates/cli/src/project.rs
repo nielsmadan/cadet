@@ -9,7 +9,9 @@ use cadet_remote_protocol::validate_project_id;
 use cadet_sources::credentials;
 use cadet_store_sqlite::SqliteIndex;
 use clap::Subcommand;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use toml_edit::{DocumentMut, Item, TableLike};
 
 /// The `--backend` flag's own type, kept separate from `cadet_registry::BackendKind`
 /// the same way `PriorityArg` is kept separate from `cadet_core::Priority` in
@@ -63,8 +65,9 @@ pub enum ProjectCmd {
         prefix: Option<String>,
         #[arg(long)]
         name: Option<String>,
-        /// Overwrite an existing project.toml at this path (or update an
-        /// existing remote project's name/prefix)
+        /// Use a path that already has a project.toml, point an id that is in
+        /// use at another place, or change a remote project's name or prefix.
+        /// Only id, name and prefix change in an existing configuration.
         #[arg(long)]
         force: bool,
         /// Use the path even when it already holds many notes
@@ -228,46 +231,53 @@ fn unscannable(root: &Path, e: BackendError) -> String {
     )
 }
 
-/// The `project.toml` body to write for `id`/`name`/`prefix`.
-///
-/// When `existing` parses as TOML — which is all this needs, and
-/// deliberately weaker than "is a valid config" — its *parsed document* is
-/// mutated and only those three keys are rewritten: `[[fields]]`, a
-/// customised `[workflow]`, `[tasks]` include/exclude, comments and unknown
-/// keys all survive. Re-emitting `TEMPLATE` instead silently redefines what a task
-/// is: every value written under a dropped declaration becomes unreachable,
-/// and every task sitting in a dropped state becomes unmovable.
-///
-/// This is deliberately the same treatment `Registry::save` gives the
-/// registry — parse, mutate, write — because it is the same bug shape, and
-/// this codebase keeps growing new instances of it.
-///
-/// `None` — no file at all, or one that is not even TOML — falls back to the
-/// template, since there is then nothing to preserve.
-///
-/// `default_workflow` is the registry's, applied only when there is no
-/// existing config: on `--force` the file's own `[workflow]` is what the
-/// project's tasks are already sitting in, and overwriting it is exactly the
-/// "every task in a dropped state becomes unmovable" bug above.
-pub fn render_project_toml(
-    existing: Option<&str>,
+fn parse_project_toml(src: &str, display: &str) -> Result<(DocumentMut, ProjectConfig), String> {
+    let refused =
+        |e: String| format!("{display} is not a valid project config, so nothing was changed: {e}");
+    let config = ProjectConfig::parse(src).map_err(|e| refused(e.to_string()))?;
+    let doc: DocumentMut = src
+        .parse()
+        .map_err(|e: toml_edit::TomlError| refused(e.to_string()))?;
+    Ok((doc, config))
+}
+
+fn set_text(table: &mut dyn TableLike, key: &str, text: &str) {
+    let mut value = toml_edit::Value::from(text);
+    match table.get_mut(key) {
+        Some(item) if item.as_str() == Some(text) => {}
+        Some(item) => {
+            if let Some(now) = item.as_value() {
+                *value.decor_mut() = now.decor().clone();
+            }
+            *item = Item::Value(value);
+        }
+        None => {
+            table.insert(key, Item::Value(value));
+        }
+    }
+}
+
+// The registry's default workflow is only for a new project: the tasks of an existing one are
+// already in its own states.
+fn render_project_toml(
+    existing: Option<DocumentMut>,
     id: &str,
     name: &str,
     prefix: &str,
     default_workflow: Option<&Workflow>,
 ) -> String {
-    let parsed: Option<toml_edit::DocumentMut> = existing.and_then(|src| src.parse().ok());
-    let is_new = parsed.is_none();
-    let mut doc = parsed.unwrap_or_else(|| TEMPLATE.parse().expect("TEMPLATE must be valid TOML"));
-    if !doc.get("project").is_some_and(|p| p.is_table()) {
-        doc["project"] = toml_edit::Item::Table(toml_edit::Table::new());
+    let is_new = existing.is_none();
+    let mut doc =
+        existing.unwrap_or_else(|| TEMPLATE.parse().expect("TEMPLATE must be valid TOML"));
+    let project = doc["project"]
+        .as_table_like_mut()
+        .expect("a config without this table is not valid");
+    for (key, text) in [("id", id), ("name", name), ("prefix", prefix)] {
+        set_text(project, key, text);
     }
-    doc["project"]["id"] = toml_edit::value(id);
-    doc["project"]["name"] = toml_edit::value(name);
-    doc["project"]["prefix"] = toml_edit::value(prefix);
     if let Some(wf) = default_workflow.filter(|_| is_new) {
         if !doc.get("workflow").is_some_and(|w| w.is_table()) {
-            doc["workflow"] = toml_edit::Item::Table(toml_edit::Table::new());
+            doc["workflow"] = toml_edit::table();
         }
         wf.write_into(
             doc["workflow"]
@@ -832,8 +842,13 @@ fn register(reg: &mut Registry, project: Project) -> Result<(), String> {
     reg.update(|reg| put_project(reg, project))
 }
 
-fn put_project(reg: &mut Registry, project: Project) -> Result<(), String> {
+fn put_project(reg: &mut Registry, mut project: Project) -> Result<(), String> {
     reg.check_new_id(&project.id)?;
+    if project.dirs.is_empty()
+        && let Some(registered) = reg.find(&project.id)
+    {
+        project.dirs = registered.dirs.clone();
+    }
     if reg.default.is_none() {
         reg.default = Some(project.id.clone());
     }
@@ -909,26 +924,58 @@ fn list(reg: &Registry) -> Result<(), String> {
         return Ok(());
     }
     for p in &reg.projects {
-        let location = match p.backend {
-            BackendKind::Remote => {
-                let url = p.url.as_deref().unwrap_or("");
-                match &p.remote_project {
-                    Some(rp) if rp != &p.id => format!("{url} ({rp})"),
-                    _ => url.to_string(),
-                }
-            }
-            BackendKind::Markdown | BackendKind::LocalDb => p
-                .path
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default(),
-        };
-        print_project(reg, p, &location);
+        print_project(reg, p, &location(p));
         for d in &p.dirs {
             println!("{:<24}dir: {}", "", d.display());
         }
     }
     list_source_projects(reg)
+}
+
+fn location(p: &Project) -> String {
+    match p.backend {
+        BackendKind::Remote => {
+            let url = p.url.as_deref().unwrap_or("");
+            match &p.remote_project {
+                Some(rp) if rp != &p.id => format!("{url} ({rp})"),
+                _ => url.to_string(),
+            }
+        }
+        BackendKind::Markdown | BackendKind::LocalDb => p
+            .path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+    }
+}
+
+// The project of this id when it is registered at another place than `wanted`.
+fn moved_from<'a>(
+    registered: Option<&'a Project>,
+    wanted: &Project,
+    force: bool,
+) -> Result<Option<&'a Project>, String> {
+    let Some(old) = registered.filter(|old| !old.is_at(wanted)) else {
+        return Ok(None);
+    };
+    if force {
+        return Ok(Some(old));
+    }
+    Err(format!(
+        "project `{}` is already registered at {} ({}) — pass --force to point it at {} instead, or choose another id",
+        old.id,
+        location(old),
+        old.backend.as_str(),
+        location(wanted),
+    ))
+}
+
+fn left_behind(old: &Project) -> String {
+    format!(
+        " — it was at {} ({}), where nothing was changed",
+        location(old),
+        old.backend.as_str()
+    )
 }
 
 fn print_project(reg: &Registry, p: &Project, location: &str) {
@@ -1109,36 +1156,28 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         ..
     } = &place;
 
-    // Bound once: `project.toml` appearing or vanishing between here and the
-    // adoption guard below would otherwise let a fresh root skip the gate.
-    let is_readd = project_toml.exists();
+    let moved = moved_from(registered.as_ref(), &project, force)?;
 
-    // Read the config being overwritten (if any) before it's gone, so a
-    // `--force` re-add without explicit --prefix/--name re-derives from the
-    // id's default rather than silently swapping the project's real prefix
-    // out from under it. Under the old `init` this was impossible — prefix
-    // and name were required flags, so an overwrite could only ever write
-    // what the user typed. Making them optional here turned a bare `--force`
-    // into "silently re-derive", which splits one project's tasks across two
-    // key namespaces (`ALFA-*` and `ALPH-*`) that `doctor` has no way to see
-    // are the same project.
-    let existing_src = if is_readd {
-        if !force {
-            return Err(format!(
-                "{} already exists — pass --force to overwrite it",
-                project_toml.display()
-            ));
-        }
-        place.read_config().ok()
-    } else {
-        None
+    // Read once: `project.toml` appearing or vanishing between here and the
+    // adoption guard below would otherwise let a fresh root skip the gate.
+    let read_existing = || match place.read_config() {
+        Ok(src) => Ok(Some(src)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("could not read {}: {e}", project_toml.display())),
     };
-    // Only used for the prefix/name defaults below, which need the *values*
-    // a config carries. Whether the document is preserved is a separate
-    // question with a wider answer — see the `render_project_toml` call.
-    let existing = existing_src
+    let existing_src = read_existing()?;
+    let is_readd = existing_src.is_some();
+    if is_readd && !force {
+        return Err(format!(
+            "{} already exists — pass --force to use it",
+            project_toml.display()
+        ));
+    }
+    let (existing_doc, existing) = existing_src
         .as_deref()
-        .and_then(|body| ProjectConfig::parse(body).ok());
+        .map(|src| parse_project_toml(src, &project_toml.display().to_string()))
+        .transpose()?
+        .unzip();
     // `--path '~'` expands correctly and then roots a project at the user's
     // home directory, where every `.md` underneath becomes an adoption
     // candidate. `~` and `~/` are plausible things to type, so the
@@ -1222,26 +1261,16 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         })
     };
     still_there()?;
-    if place.read_config().ok() != existing_src {
+    if read_existing()? != existing_src {
         return Err(format!(
             "{} changed while this command was running — run it again",
             project_toml.display()
         ));
     }
 
-    // Creates the directory, renders the body (preserving an existing
-    // config's declarations — see `render_project_toml`), and validates the
-    // result by parsing it (the check that catches a whitespace-only prefix
-    // typed explicitly, since the empty-derived case is caught above).
-    //
-    // The source is handed over whenever it is TOML at all, NOT only when it
-    // is a valid config: those are different sets, and the second is much
-    // larger — an enum spelling its options key wrong is valid TOML and an
-    // invalid config. Withholding the source there would make `--force`, the
-    // repair command, eat exactly the files that need repairing. Nothing
-    // unsafe follows: the validation on the next line runs before the write,
-    // so a config that is still invalid after preservation errors and
-    // touches nothing.
+    let body = render_project_toml(existing_doc, &id, &name, &prefix, reg.workflow.as_ref());
+    ProjectConfig::parse(&body)
+        .map_err(|e| format!("{} would not be valid: {e}", project_toml.display()))?;
     let made = match backend {
         BackendKind::Markdown => {
             std::fs::create_dir_all(store).map_err(|e| e.to_string())?;
@@ -1260,16 +1289,9 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         }
         BackendKind::Remote => unreachable!("handled above"),
     };
-    let body = render_project_toml(
-        existing_src.as_deref(),
-        &id,
-        &name,
-        &prefix,
-        reg.workflow.as_ref(),
-    );
-    ProjectConfig::parse(&body)
-        .map_err(|e| format!("generated project.toml would not parse: {e}"))?;
-    made.write_config(&body).map_err(|e| e.to_string())?;
+    if existing_src.as_ref() != Some(&body) {
+        made.write_config(&body).map_err(|e| e.to_string())?;
+    }
     register(
         reg,
         Project {
@@ -1277,7 +1299,14 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
             ..project
         },
     )?;
-    println!("created project `{id}` at {}", root.display());
+    let (action, at) = match (moved, &registered, is_readd) {
+        (Some(_), _, _) => ("moved", "to"),
+        (None, Some(_), _) => ("updated", "at"),
+        (None, None, true) => ("registered", "at"),
+        (None, None, false) => ("created", "at"),
+    };
+    let left = moved.map(left_behind).unwrap_or_default();
+    println!("{action} project `{id}` {at} {}{left}", root.display());
     Ok(())
 }
 
@@ -1324,28 +1353,35 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
         (None, false) => return Err("a remote URL is required — pass --url".into()),
     };
     let url = normalize_base_url(&raw_url)?;
-    let remote_id = remote_project.as_deref().unwrap_or(&id).to_string();
-    validate_project_id(&remote_id)?;
-    let token_env = token_env
-        .map(|v| credentials::validate_token_env(&v))
-        .transpose()?;
+    let registered = reg.find(&id).cloned();
+    let at_same_url = registered
+        .as_ref()
+        .filter(|p| p.backend == BackendKind::Remote && p.url.as_ref() == Some(&url));
+    let origin_changed = registered.is_some() && at_same_url.is_none();
+    let remote_project = remote_project.or_else(|| at_same_url?.remote_project.clone());
     let explicit_token = token.map(|v| credentials::validate_token(&v)).transpose()?;
+    let keeps_token_env = token_env.is_none() && explicit_token.is_none();
+    let token_env = match token_env {
+        Some(var) => Some(credentials::validate_token_env(&var)?),
+        None if keeps_token_env => at_same_url.and_then(|p| p.token_env.clone()),
+        None => None,
+    };
+    let mut project = Project {
+        id: id.clone(),
+        path: None,
+        place: None,
+        backend: BackendKind::Remote,
+        url: Some(url.clone()),
+        remote_project,
+        token_env,
+        source: None,
+        dirs,
+    };
+    let remote_id = project.remote_id().to_string();
+    validate_project_id(&remote_id)?;
+    let moved = moved_from(registered.as_ref(), &project, force)?;
 
-    let existing_project = reg.find(&id).cloned();
-    let origin_changed = existing_project.as_ref().is_some_and(|p| {
-        p.backend != BackendKind::Remote
-            || p.url
-                .as_deref()
-                .and_then(|u| normalize_base_url(u).ok())
-                .as_deref()
-                != Some(url.as_str())
-    });
-    let target_changed = origin_changed
-        || existing_project
-            .as_ref()
-            .is_some_and(|p| p.remote_id() != remote_id);
-
-    let resolved_token = if let Some(ref var) = token_env {
+    let resolved_token = if let Some(var) = &project.token_env {
         credentials::resolve_token_env(var)?
     } else if let Some(ref tok) = explicit_token {
         tok.clone()
@@ -1369,21 +1405,24 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
         }
         if force {
             let (existing_toml, version) = remote.load_project_toml().map_err(|e| e.to_string())?;
-            let existing = ProjectConfig::parse(&existing_toml).ok();
+            let display = project.config_display();
+            let (doc, existing) = parse_project_toml(&existing_toml, &display)?;
             let (resolved_name, resolved_prefix) =
-                resolve_remote_metadata(&remote_id, existing.as_ref(), name, prefix, interactive)?;
-            let body = render_project_toml(
-                Some(&existing_toml),
-                &remote_id,
-                &resolved_name,
-                &resolved_prefix,
-                reg.workflow.as_ref(),
-            );
-            ProjectConfig::parse(&body)
-                .map_err(|e| format!("generated project config would not parse: {e}"))?;
-            remote
-                .save_project_toml(&body, Some(version))
-                .map_err(|e| e.to_string())?;
+                resolve_remote_metadata(&remote_id, Some(&existing), name, prefix, interactive)?;
+            if (&resolved_name, &resolved_prefix) != (&existing.name, &existing.prefix) {
+                let body = render_project_toml(
+                    Some(doc),
+                    &remote_id,
+                    &resolved_name,
+                    &resolved_prefix,
+                    None,
+                );
+                ProjectConfig::parse(&body)
+                    .map_err(|e| format!("{display} would not be valid: {e}"))?;
+                remote
+                    .save_project_toml(&body, Some(version))
+                    .map_err(|e| e.to_string())?;
+            }
         }
     } else {
         let (resolved_name, resolved_prefix) =
@@ -1400,23 +1439,15 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
         remote.create_project(&body).map_err(|e| e.to_string())?;
     }
 
-    let _lock = lock_registration(reg, &id, existing_project.as_ref())?;
-    if target_changed && reg.index_path().exists() {
+    let _lock = lock_registration(reg, &id, registered.as_ref())?;
+    if moved.is_some() && reg.index_path().exists() {
         let index = SqliteIndex::open(&reg.index_path()).map_err(|e| e.to_string())?;
         index.purge_project(&id).map_err(|e| e.to_string())?;
     }
-    let project = Project {
-        id: id.clone(),
-        path: None,
-        place: None,
-        backend: BackendKind::Remote,
-        url: Some(url.clone()),
-        remote_project,
-        token_env,
-        source: None,
-        dirs,
-    };
     reg.update(|reg| {
+        if keeps_token_env && !origin_changed {
+            project.token_env = reg.find(&id).and_then(|p| p.token_env.clone());
+        }
         put_project(reg, project)?;
         match &explicit_token {
             Some(token) => credentials::save_project_token(&reg.root, &id, token),
@@ -1425,10 +1456,11 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
         }
     })?;
     let action = if existed { "attached" } else { "created" };
+    let left = moved.map(left_behind).unwrap_or_default();
     if remote_id != id {
-        println!("{action} remote project `{id}` ({remote_id}) at {url}");
+        println!("{action} remote project `{id}` ({remote_id}) at {url}{left}");
     } else {
-        println!("{action} remote project `{id}` at {url}");
+        println!("{action} remote project `{id}` at {url}{left}");
     }
     Ok(())
 }
@@ -1609,7 +1641,7 @@ type = "int"
 
     #[test]
     fn render_rewrites_only_id_name_and_prefix() {
-        let got = render_project_toml(Some(CUSTOMISED), "new", "New", "NEW", None);
+        let got = render_project_toml(CUSTOMISED.parse().ok(), "new", "New", "NEW", None);
         assert!(got.contains(r#"id = "new""#), "{got}");
         assert!(got.contains(r#"name = "New""#), "{got}");
         assert!(got.contains(r#"prefix = "NEW""#), "{got}");
@@ -1633,9 +1665,37 @@ type = "int"
     }
 
     #[test]
-    fn render_supplies_a_project_table_when_the_existing_one_has_none() {
-        let got = render_project_toml(Some("[workflow]\nstates = [\"a\"]\n"), "x", "X", "XX", None);
-        assert!(got.contains(r#"prefix = "XX""#), "{got}");
+    fn render_keeps_comments_and_an_inline_project_table() {
+        let render = |src: &str| {
+            let doc = Some(src.parse().unwrap());
+            render_project_toml(doc, "p", "P", "NEW", None)
+        };
+        assert_eq!(
+            render("[project]\nid = 'p' # mine\n# short\nprefix = \"OLD\"  # two\nname = \"P\"\n"),
+            "[project]\nid = 'p' # mine\n# short\nprefix = \"NEW\"  # two\nname = \"P\"\n"
+        );
+        assert_eq!(
+            render("project = { id = \"p\", name = \"P\", prefix = \"OLD\", owner = \"me\" }\n"),
+            "project = { id = \"p\", name = \"P\", prefix = \"NEW\", owner = \"me\" }\n"
+        );
+    }
+
+    #[test]
+    fn a_config_that_is_not_valid_is_refused_with_its_place_and_reason() {
+        let valid = render_project_toml(None, "p", "P", "PP", None);
+        for (broken, reason) in [
+            (valid.replace("id = \"p\"", "id = \"p"), "line 2"),
+            (valid.replace("[project]", "[projects]"), "[project]"),
+            (valid.replace("prefix =", "prefx ="), "prefix"),
+            (
+                format!("{valid}\n[[fields]]\nname = \"size\"\ntype = \"huge\"\n"),
+                "size",
+            ),
+        ] {
+            let err = parse_project_toml(&broken, "/p/project.toml").unwrap_err();
+            assert!(err.contains("/p/project.toml is not a valid"), "{err}");
+            assert!(err.contains(reason), "{err}");
+        }
     }
 
     #[test]

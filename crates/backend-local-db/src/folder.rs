@@ -191,11 +191,50 @@ mod unix {
             Ok(text)
         }
 
+        // Follows links, so they stay and the file they lead to is replaced.
         pub fn write(&self, name: &OsStr, text: &str) -> io::Result<()> {
-            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC;
-            let mode = Mode::from_raw_mode(0o666);
-            let file = rustix::fs::openat(&self.handle, name, flags, mode)?;
-            File::from(file).write_all(text.as_bytes())
+            if self.read_link(name).is_none() {
+                return self.replace(name, text);
+            }
+            let (path, _) = self.find(name, |path| {
+                path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+            })?;
+            let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(Errno::ISDIR.into());
+            };
+            Self::open(folder, None)?.replace(name, text)
+        }
+
+        // A write that fails halfway leaves the old text in place.
+        fn replace(&self, name: &OsStr, text: &str) -> io::Result<()> {
+            let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let now = match rustix::fs::openat(&self.handle, name, flags, Mode::empty()) {
+                Ok(file) => Some(File::from(file).metadata()?.permissions()),
+                Err(Errno::NOENT) => None,
+                Err(e) => return Err(e.into()),
+            };
+            let mut tmp = OsString::from(".");
+            tmp.push(name);
+            tmp.push(format!(".tmp.{}", std::process::id()));
+            let _ = rustix::fs::unlinkat(&self.handle, &tmp, AtFlags::empty());
+            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+            let mode = Mode::from_raw_mode(if now.is_some() { 0o600 } else { 0o666 });
+            let mut file = File::from(rustix::fs::openat(&self.handle, &tmp, flags, mode)?);
+            let written = file
+                .write_all(text.as_bytes())
+                .and_then(|()| now.map_or(Ok(()), |now| file.set_permissions(now)))
+                .and_then(|()| {
+                    Ok(rustix::fs::renameat(
+                        &self.handle,
+                        &tmp,
+                        &self.handle,
+                        name,
+                    )?)
+                });
+            if written.is_err() {
+                let _ = rustix::fs::unlinkat(&self.handle, &tmp, AtFlags::empty());
+            }
+            written
         }
 
         // Never opens a file that exists: closing it again would drop the locks that SQLite
