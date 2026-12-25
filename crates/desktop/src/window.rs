@@ -2693,7 +2693,6 @@ impl CadetWindow {
         }
     }
 
-    // The selected task left the list without the user's doing, and the selection moved on.
     fn stops_at_lost_choice(&mut self, action: ListAction, cx: &mut Context<Self>) -> bool {
         let changes_task = match action {
             ListAction::NextTask | ListAction::PrevTask | ListAction::OpenDetail => false,

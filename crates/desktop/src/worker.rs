@@ -53,7 +53,6 @@ impl WorkerCommand {
         }
     }
 
-    // The task that a change is made to.
     pub(crate) fn changed_task(&self) -> Option<(&str, &str)> {
         match self {
             Self::UpdateTask {

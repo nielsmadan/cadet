@@ -170,7 +170,7 @@ pub struct AppModel {
     pub selected_task: Option<TaskRef>,
     pub saved_list_selection: Option<TaskRef>,
     shown_rows: Vec<TaskRow>,
-    // Left the list without the user's doing. Kept until they choose a task or another list.
+    // Left the list without the user's doing; kept until they choose a task or another list.
     lost_choice: Option<TaskRef>,
     // Changes from this window that are not answered yet, by project and task.
     own_changes: Vec<(String, String)>,
@@ -713,7 +713,6 @@ impl AppModel {
         Some(prev)
     }
 
-    // For a task the user chose.
     pub fn select(&mut self, task: TaskRef) {
         self.accept_selection();
         self.selected_task = Some(task);
@@ -778,7 +777,6 @@ impl AppModel {
             .map_or_else(|| task.clone(), Self::task_ref)
     }
 
-    // The task the user had selected, if another one is selected now without their doing.
     pub fn lost_choice(&self) -> Option<&TaskKey> {
         let lost = self.lost_choice.as_ref()?;
         self.selected_task.is_some().then_some(&lost.key)
