@@ -461,3 +461,129 @@ fn done_unblocks_task_with_terminal_foreign_prerequisite() {
         .collect();
     assert_eq!(unblocked, vec!["AAA-2"]);
 }
+
+#[test]
+fn local_chain_and_roundtrip_chain_across_projects() {
+    let h = Home::new();
+    let alpha_dir = h.add_markdown("alpha", "ALF");
+    h.add_local_db("beta", "BET");
+    add_owner_and_shipped(&alpha_dir.join("project.toml"), false);
+
+    h.ok(Some("alpha"), &["add", "Alpha 1"]);
+    h.ok(Some("alpha"), &["add", "Alpha 2"]);
+    h.ok(Some("alpha"), &["add", "Alpha 3"]);
+    h.ok(Some("beta"), &["add", "Beta 1"]);
+    h.ok(Some("beta"), &["add", "Beta 2"]);
+
+    h.ok(Some("alpha"), &["depends", "add", "ALF-2", "BET-2"]);
+    h.ok(Some("alpha"), &["depends", "add", "ALF-3", "ALF-2"]);
+
+    let shown3 = h.show("alpha", "ALF-3");
+    assert_eq!(shown3["waits"][0]["key"], "ALF-2");
+    assert_eq!(shown3["waits"][0]["reason"], "unfinished");
+    let ls3: Value = serde_json::from_str(&h.ok(Some("alpha"), &["ls", "--json"])).unwrap();
+    let row3 = ls3["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == "ALF-3")
+        .unwrap();
+    assert_eq!(row3["waits"][0]["reason"], "unfinished");
+    assert!(!h.eligible_keys("alpha").contains(&"ALF-3".to_string()));
+    let uid3 = shown3["uid"].as_str().unwrap().to_string();
+    h.fail(
+        Some("alpha"),
+        &[
+            "claim", "ALF-3", "--uid", &uid3, "--owner", "bob", "--from", "todo", "--to", "doing",
+        ],
+        "ALF-2 (unfinished)",
+    );
+
+    h.ok(Some("beta"), &["done", "BET-2"]);
+    h.ok(Some("alpha"), &["done", "ALF-2"]);
+
+    let shown3 = h.show("alpha", "ALF-3");
+    assert!(shown3["waits"].as_array().unwrap().is_empty());
+    let ls3: Value = serde_json::from_str(&h.ok(Some("alpha"), &["ls", "--json"])).unwrap();
+    let row3 = ls3["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == "ALF-3")
+        .unwrap();
+    assert!(row3["waits"].as_array().unwrap().is_empty());
+    assert!(h.eligible_keys("alpha").contains(&"ALF-3".to_string()));
+    h.ok(
+        Some("alpha"),
+        &[
+            "claim", "ALF-3", "--uid", &uid3, "--owner", "bob", "--from", "todo", "--to", "doing",
+        ],
+    );
+
+    h.ok(Some("beta"), &["depends", "add", "BET-1", "ALF-2"]);
+    h.ok(Some("beta"), &["done", "BET-1"]);
+    h.ok(Some("alpha"), &["depends", "add", "ALF-1", "BET-1"]);
+
+    let shown1 = h.show("alpha", "ALF-1");
+    assert!(shown1["waits"].as_array().unwrap().is_empty());
+    let ls1: Value = serde_json::from_str(&h.ok(Some("alpha"), &["ls", "--json"])).unwrap();
+    let row1 = ls1["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == "ALF-1")
+        .unwrap();
+    assert!(row1["waits"].as_array().unwrap().is_empty());
+    assert!(h.eligible_keys("alpha").contains(&"ALF-1".to_string()));
+    let uid1 = shown1["uid"].as_str().unwrap().to_string();
+    h.ok(
+        Some("alpha"),
+        &[
+            "claim", "ALF-1", "--uid", &uid1, "--owner", "bob", "--from", "todo", "--to", "doing",
+        ],
+    );
+}
+
+#[test]
+fn older_local_db_without_store_id_can_be_read_as_prerequisite() {
+    let h = Home::new();
+    let alpha_dir = h.add_markdown("alpha", "ALF");
+    let beta_db = h.add_local_db("beta", "BET");
+    add_owner_and_shipped(&alpha_dir.join("project.toml"), false);
+
+    h.ok(Some("alpha"), &["add", "Alpha task"]);
+    h.ok(Some("beta"), &["add", "Beta task"]);
+
+    let conn = rusqlite::Connection::open(&beta_db).unwrap();
+    conn.execute("DELETE FROM meta WHERE k = 'store_id'", [])
+        .unwrap();
+    drop(conn);
+
+    h.ok(Some("alpha"), &["depends", "add", "ALF-1", "BET-1"]);
+    let shown = h.show("alpha", "ALF-1");
+    assert_eq!(shown["waits"][0]["reason"], "unfinished");
+    assert!(h.eligible_keys("alpha").is_empty());
+
+    h.ok(Some("beta"), &["done", "BET-1"]);
+    assert_eq!(h.eligible_keys("alpha"), vec!["ALF-1"]);
+    let uid = shown["uid"].as_str().unwrap().to_string();
+    h.ok(
+        Some("alpha"),
+        &[
+            "claim", "ALF-1", "--uid", &uid, "--owner", "bob", "--from", "todo", "--to", "doing",
+        ],
+    );
+}
+
+#[test]
+fn own_prefix_case_mismatch_keeps_did_you_mean_hint() {
+    let h = Home::new();
+    h.add_markdown("alpha", "ALF");
+    h.ok(Some("alpha"), &["add", "First"]);
+    h.ok(Some("alpha"), &["add", "Second"]);
+    h.fail(
+        Some("alpha"),
+        &["depends", "add", "ALF-2", "alf-1"],
+        "did you mean ALF-1?",
+    );
+}

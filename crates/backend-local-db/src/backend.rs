@@ -125,9 +125,6 @@ impl LocalDbBackend {
         if is_stand_in && !has_tasks {
             return Err(Self::empty_store(&place.store));
         }
-        if backend.store_id()?.is_none() {
-            return Err(Self::empty_store(&place.store));
-        }
         Ok(backend)
     }
 

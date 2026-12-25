@@ -1070,4 +1070,84 @@ mod tests {
             .await
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn put_task_cannot_link_to_unserved_project_without_leaking_details() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().to_path_buf();
+        let served_dir = home.join("served-md");
+        let unserved_dir = home.join("unserved-md");
+        std::fs::create_dir_all(&served_dir).unwrap();
+        std::fs::create_dir_all(&unserved_dir).unwrap();
+        std::fs::write(
+            served_dir.join("project.toml"),
+            "[project]\nid = \"served\"\nname = \"Served\"\nprefix = \"SRV\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            unserved_dir.join("project.toml"),
+            "[project]\nid = \"unserved\"\nname = \"Unserved\"\nprefix = \"UNS\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[projects.served]\nbackend = \"markdown\"\npath = \"{}\"\n\n[projects.unserved]\nbackend = \"markdown\"\npath = \"{}\"\n",
+                served_dir.display(),
+                unserved_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let srv_uid = cadet_core::TaskUid::generate();
+        let uns_uid = cadet_core::TaskUid::generate();
+        std::fs::write(
+            unserved_dir.join("uns.md"),
+            format!(
+                "---\nuid: {}\nkey: UNS-1\ntitle: Secret unserved title\nstate: todo\n---\n",
+                uns_uid.as_str()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            served_dir.join("srv.md"),
+            format!(
+                "---\nuid: {}\nkey: SRV-1\ntitle: Served task\nstate: todo\n---\n",
+                srv_uid.as_str()
+            ),
+        )
+        .unwrap();
+
+        let storage = ConfiguredStorage::open(home, Some(&["served".to_string()])).unwrap();
+        storage.scan("served", None).await.unwrap();
+        let current = storage
+            .get_task("served", srv_uid.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let rev = cadet_core::revision(&current);
+
+        let mut linked = current.clone();
+        linked.depends_on.push(uns_uid.as_str().to_string());
+        let err = storage
+            .put_task(
+                "served",
+                linked,
+                Some(rev),
+                WriteIntent {
+                    command: None,
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    normalize_due_spelling: false,
+                    set: std::collections::BTreeSet::new(),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing prerequisite"), "{err}");
+        assert!(!err.contains("unserved"), "{err}");
+        assert!(!err.contains("UNS-1"), "{err}");
+        assert!(!err.contains("Secret unserved title"), "{err}");
+        assert!(!err.contains("todo"), "{err}");
+    }
 }

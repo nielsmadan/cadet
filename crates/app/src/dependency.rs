@@ -238,29 +238,70 @@ impl App {
         let Some(reader) = &self.foreign_reader else {
             return;
         };
-        let local_uids: BTreeSet<&str> = snapshot.tasks.iter().map(|t| t.uid.as_str()).collect();
+        let local_map: BTreeMap<&str, &Task> =
+            snapshot.tasks.iter().map(|t| (t.uid.as_str(), t)).collect();
         let mut queue: VecDeque<String> = VecDeque::new();
         let mut queued: BTreeSet<String> = BTreeSet::new();
+        let mut visited_local: BTreeSet<String> = BTreeSet::new();
+        let mut local_stack: Vec<String> = Vec::new();
         let mut local_to_check: Vec<String> = Vec::new();
         let mut local_checked: BTreeSet<String> = BTreeSet::new();
+
+        let enqueue_uid = |s: String,
+                           local_stack: &mut Vec<String>,
+                           visited_local: &mut BTreeSet<String>,
+                           local_to_check: &mut Vec<String>,
+                           local_checked: &mut BTreeSet<String>,
+                           queue: &mut VecDeque<String>,
+                           queued: &mut BTreeSet<String>| {
+            if local_map.contains_key(s.as_str()) {
+                if local_checked.insert(s.clone()) {
+                    local_to_check.push(s.clone());
+                }
+                if visited_local.insert(s.clone()) {
+                    local_stack.push(s);
+                }
+            } else if queued.insert(s.clone()) {
+                queue.push_back(s);
+            }
+        };
+
         for raw in root_links {
             if let Some(uid) = TaskUid::parse(raw) {
-                let s = uid.as_str().to_string();
-                if local_uids.contains(s.as_str()) {
-                    if local_checked.insert(s.clone()) {
-                        local_to_check.push(s);
+                enqueue_uid(
+                    uid.as_str().to_string(),
+                    &mut local_stack,
+                    &mut visited_local,
+                    &mut local_to_check,
+                    &mut local_checked,
+                    &mut queue,
+                    &mut queued,
+                );
+            }
+        }
+        while let Some(local_uid) = local_stack.pop() {
+            if let Some(task) = local_map.get(local_uid.as_str()) {
+                for dep in &task.depends_on {
+                    if let Some(dep_uid) = TaskUid::parse(dep) {
+                        enqueue_uid(
+                            dep_uid.as_str().to_string(),
+                            &mut local_stack,
+                            &mut visited_local,
+                            &mut local_to_check,
+                            &mut local_checked,
+                            &mut queue,
+                            &mut queued,
+                        );
                     }
-                } else if queued.insert(s.clone()) {
-                    queue.push_back(s);
                 }
             }
         }
         let mut local_dups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for uid in local_to_check {
-            if let Ok(hints) = self.index.projects_holding_uid(&uid, &self.project)
+        for uid in &local_to_check {
+            if let Ok(hints) = self.index.projects_holding_uid(uid, &self.project)
                 && !hints.is_empty()
             {
-                local_dups.insert(uid, hints);
+                local_dups.insert(uid.clone(), hints);
             }
         }
         if queue.is_empty() && local_dups.is_empty() {
@@ -447,10 +488,31 @@ impl App {
                             ));
                             for dep in &task.depends_on {
                                 if let Some(dep_uid) = TaskUid::parse(dep) {
-                                    let s = dep_uid.as_str().to_string();
-                                    if !local_uids.contains(s.as_str()) && queued.insert(s.clone())
-                                    {
-                                        queue.push_back(s);
+                                    enqueue_uid(
+                                        dep_uid.as_str().to_string(),
+                                        &mut local_stack,
+                                        &mut visited_local,
+                                        &mut local_to_check,
+                                        &mut local_checked,
+                                        &mut queue,
+                                        &mut queued,
+                                    );
+                                }
+                            }
+                            while let Some(local_uid) = local_stack.pop() {
+                                if let Some(local_task) = local_map.get(local_uid.as_str()) {
+                                    for dep in &local_task.depends_on {
+                                        if let Some(dep_uid) = TaskUid::parse(dep) {
+                                            enqueue_uid(
+                                                dep_uid.as_str().to_string(),
+                                                &mut local_stack,
+                                                &mut visited_local,
+                                                &mut local_to_check,
+                                                &mut local_checked,
+                                                &mut queue,
+                                                &mut queued,
+                                            );
+                                        }
                                     }
                                 }
                             }

@@ -2739,7 +2739,12 @@ fn run_in_project(
                         app.dependency_target_in_project(proj_id.trim(), &target_key)?
                             .as_str()
                             .to_string()
-                    } else if let Some(target_key) = TaskKey::parse(prerequisite.trim()) {
+                    } else if let Some(target_key) = TaskKey::parse(prerequisite.trim())
+                        && !target_key
+                            .prefix
+                            .eq_ignore_ascii_case(&app.load_project()?.prefix)
+                        && !app.has_key(&target_key)?
+                    {
                         app.dependency_target(&target_key)?.as_str().to_string()
                     } else {
                         let target = parse_key(app, &prerequisite)?;
