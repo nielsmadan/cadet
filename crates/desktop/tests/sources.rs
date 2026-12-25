@@ -243,13 +243,13 @@ fn nothing_can_be_changed_while_the_source_is_gone(cx: &mut TestAppContext) {
 
     desk.type_title("typed while it is gone");
     assert_eq!(desk.typed_title(), "first of work");
-    let sent = desk.read(|w| w.active_requests());
+    desk.wait("the answers", |w| w.active_requests() == 0);
     desk.act(|w, window, cx| w.open_state_picker(window, cx));
     desk.act(|w, window, cx| w.open_delete_confirm(None, window, cx));
     desk.act(|w, window, cx| w.open_add_prerequisite_picker(window, cx));
     desk.act(|w, _, cx| w.request_complete_task(task.clone(), cx));
     assert!(!desk.cx.update(gpui_component::WindowExt::has_active_dialog));
-    assert_eq!(desk.read(|w| w.active_requests()), sent);
+    assert_eq!(desk.read(|w| w.active_requests()), 0);
 }
 
 #[gpui::test]
