@@ -149,7 +149,7 @@ Each transfer writes a crash-safe intent under `<cadet home>/transfers/` before 
 target or source. If interrupted at any point, re-running the same `cadet transfer` command
 finishes it; while open, the source task cannot be changed or claimed, `cadet doctor` reports the
 open transfer, and `cadet transfer --cancel <KEY>` rolls back an unfinished move whose source is
-still intact and whose target copy has not been edited or depended on. `cadet undo` refuses to
+still intact and whose target copy has not been edited. `cadet undo` refuses to
 revert a transfer (which would otherwise leave a second copy) and prints the reverse `cadet
 transfer` command instead.
 

@@ -250,17 +250,31 @@ struct TransferLockGuard {
     _files: Vec<std::fs::File>,
 }
 
+const TRANSFER_LOCK_STRIPES: u8 = 16;
+const TRANSFER_LOCK_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+const TRANSFER_LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+
+fn transfer_lock_stripe(uid: &TaskUid) -> u8 {
+    let hash = blake3::hash(uid.as_str().as_bytes());
+    hash.as_bytes()[0] % TRANSFER_LOCK_STRIPES
+}
+
 fn lock_transfer_uids(
     transfers_dir: &Path,
     uids: &[TaskUid],
+    on_wait: impl FnOnce(std::time::Duration),
 ) -> Result<TransferLockGuard, AppError> {
     ensure_safe_transfers_dir(transfers_dir, true)?;
-    let mut sorted: Vec<TaskUid> = uids.to_vec();
-    sorted.sort();
-    sorted.dedup();
-    let mut files = Vec::with_capacity(sorted.len());
-    for uid in sorted {
-        let lock_path = transfers_dir.join(format!(".{}.lock", uid.as_str()));
+    let mut stripes: Vec<u8> = uids.iter().map(transfer_lock_stripe).collect();
+    stripes.sort_unstable();
+    stripes.dedup();
+    let mut files = Vec::with_capacity(stripes.len());
+    let mut announced = false;
+    let mut on_wait = Some(on_wait);
+    let deadline = std::time::Instant::now() + TRANSFER_LOCK_WAIT_LIMIT;
+
+    for stripe in stripes {
+        let lock_path = transfers_dir.join(format!(".lock-{stripe:02}"));
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).create(true);
         #[cfg(unix)]
@@ -288,12 +302,36 @@ fn lock_transfer_uids(
             ))
             .into());
         }
-        file.lock().map_err(|e| {
-            BackendError::Io(format!(
-                "cannot lock transfer `{}`: {e}",
-                lock_path.display()
-            ))
-        })?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if !announced {
+                        announced = true;
+                        if let Some(cb) = on_wait.take() {
+                            cb(TRANSFER_LOCK_WAIT_LIMIT);
+                        }
+                    }
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Err(BackendError::Io(
+                            "transfer lock is still held by another Cadet command; retry when it finishes"
+                                .to_string(),
+                        )
+                        .into());
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(TRANSFER_LOCK_POLL_INTERVAL.min(remaining));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(BackendError::Io(format!(
+                        "cannot lock transfer `{}`: {e}",
+                        lock_path.display()
+                    ))
+                    .into());
+                }
+            }
+        }
         files.push(file);
     }
     Ok(TransferLockGuard { _files: files })
@@ -964,6 +1002,7 @@ pub trait TransferRunner {
     fn transfers_dir(&self) -> &Path;
     fn with_source<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError>;
     fn with_target<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError>;
+    fn on_lock_wait(&self, _limit: std::time::Duration) {}
 }
 
 pub fn execute_transfer_plan(
@@ -1120,7 +1159,9 @@ fn run_local_chunk(
     }
 
     let chunk_uids: Vec<TaskUid> = chunk.iter().map(|i| i.uid.clone()).collect();
-    let _transfer_lock = match lock_transfer_uids(transfers_dir, &chunk_uids) {
+    let _transfer_lock = match lock_transfer_uids(transfers_dir, &chunk_uids, |limit| {
+        runner.on_lock_wait(limit)
+    }) {
         Ok(guard) => guard,
         Err(err) => {
             *failed = Some(TransferFailure {
@@ -1339,7 +1380,10 @@ fn execute_one_local(
     batch_uids: &[String],
     options: &TransferOptions,
 ) -> Result<TransferredItem, AppError> {
-    let _transfer_lock = lock_transfer_uids(transfers_dir, std::slice::from_ref(&item.uid))?;
+    let _transfer_lock =
+        lock_transfer_uids(transfers_dir, std::slice::from_ref(&item.uid), |limit| {
+            runner.on_lock_wait(limit)
+        })?;
     execute_one_local_locked(runner, transfers_dir, plan, item, batch_uids, options)
 }
 
@@ -1675,7 +1719,11 @@ pub fn cancel_open_transfer(
 ) -> Result<CancelResult, AppError> {
     let uid = TaskUid::parse(&intent.uid)
         .ok_or_else(|| AppError::Refused(format!("invalid uid `{}` in intent", intent.uid)))?;
-    let _transfer_lock = lock_transfer_uids(runner.transfers_dir(), std::slice::from_ref(&uid))?;
+    let _transfer_lock = lock_transfer_uids(
+        runner.transfers_dir(),
+        std::slice::from_ref(&uid),
+        |limit| runner.on_lock_wait(limit),
+    )?;
     let intent = load_open_transfer(runner.transfers_dir(), &uid)?.ok_or_else(|| {
         AppError::Refused(format!(
             "cannot cancel {}: transfer already finished or was cancelled",
@@ -1767,13 +1815,27 @@ impl App {
 
     pub fn max_transferred_key_number(&self, prefix: &str) -> Result<u32, AppError> {
         let transfers = self.backend.list_transfers()?;
-        Ok(transfers
+        let valid_max = transfers
             .records
             .into_iter()
             .filter(|r| r.from_key.prefix == prefix)
             .map(|r| r.from_key.number)
             .max()
-            .unwrap_or(0))
+            .unwrap_or(0);
+        let damaged_max = transfers
+            .malformed
+            .into_iter()
+            .filter_map(|(path, _)| {
+                Path::new(&path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(TaskKey::parse)
+            })
+            .filter(|k| k.prefix == prefix)
+            .map(|k| k.number)
+            .max()
+            .unwrap_or(0);
+        Ok(valid_max.max(damaged_max))
     }
 
     pub(crate) fn max_open_transfer_target_key_number(
@@ -1908,13 +1970,11 @@ impl App {
                 let _ = self.upsert_index_task(&existing, &cfg_toml);
                 return Ok((existing, None));
             }
-        } else if self.index.entry_path(&self.project, &task.uid)?.is_some()
-            || (self.backend.has_authoritative_snapshots()
-                && self.backend.get(task.uid.clone())?.is_some())
-        {
+        } else if self.target_holds_uid_on_disk(&task.uid)? {
             return Err(AppError::Refused(format!(
-                "task `{}` is already present in `{}` — run again to check its current state",
+                "task `{}` is already in `{}` — check `{}` before trying again",
                 task.uid.as_str(),
+                self.project,
                 self.project
             )));
         }
@@ -2328,13 +2388,11 @@ impl App {
                             written_tasks.push(existing);
                             return Ok(true);
                         }
-                    } else if self.index.entry_path(&self.project, &task.uid)?.is_some()
-                        || (self.backend.has_authoritative_snapshots()
-                            && self.backend.get(task.uid.clone())?.is_some())
-                    {
+                    } else if self.target_holds_uid_on_disk(&task.uid)? {
                         return Err(AppError::Refused(format!(
-                            "task `{}` is already present in `{}` — run again to check its current state",
+                            "task `{}` is already in `{}` — check `{}` before trying again",
                             task.uid.as_str(),
+                            self.project,
                             self.project
                         )));
                     }
@@ -2707,6 +2765,17 @@ impl App {
         })
     }
 
+    fn target_holds_uid_on_disk(&self, uid: &TaskUid) -> Result<bool, AppError> {
+        if self.backend.has_authoritative_snapshots() {
+            return Ok(self.backend.get(uid.clone())?.is_some());
+        }
+        if let Some(rel) = self.index.entry_path(&self.project, uid)? {
+            self.backend.hint_path(uid.clone(), rel);
+            return Ok(self.backend.get(uid.clone())?.is_some());
+        }
+        Ok(false)
+    }
+
     pub fn cancel_transfer_target(
         &self,
         uid: &TaskUid,
@@ -2724,37 +2793,6 @@ impl App {
                 "cannot cancel transfer: {}/{} was changed after the transfer wrote it",
                 self.project, current.key
             )));
-        }
-        let snap = self.dependency_snapshot()?;
-        if !snap.complete {
-            return Err(AppError::Refused(format!(
-                "cannot cancel transfer: target project `{}` has incomplete files{}",
-                self.project,
-                snap.incomplete_suffix()
-            )));
-        }
-        for t in &snap.tasks {
-            if t.uid != *uid
-                && t.depends_on
-                    .iter()
-                    .any(|link| TaskUid::parse(link).as_ref() == Some(uid))
-            {
-                return Err(AppError::Refused(format!(
-                    "cannot cancel transfer: {}/{} depends on {}/{}",
-                    self.project, t.key, self.project, current.key
-                )));
-            }
-        }
-        for (path, links) in &snap.unidentified {
-            if links
-                .iter()
-                .any(|link| TaskUid::parse(link).as_ref() == Some(uid))
-            {
-                return Err(AppError::Refused(format!(
-                    "cannot cancel transfer: `{path}` in `{}` depends on {}/{}",
-                    self.project, self.project, current.key
-                )));
-            }
         }
         let path = self.location(uid);
         let begin_paths = path
@@ -2793,10 +2831,22 @@ impl App {
         key: &TaskKey,
     ) -> Result<Option<ResolvedTransfer>, AppError> {
         let transfers = self.backend.list_transfers()?;
-        let Some(first) = transfers.records.into_iter().find(|r| r.from_key == *key) else {
-            return Ok(None);
-        };
-        Ok(Some(self.follow_transfer_record(first)?))
+        if let Some(first) = transfers.records.into_iter().find(|r| r.from_key == *key) {
+            return Ok(Some(self.follow_transfer_record(first)?));
+        }
+        if let Some((path, reason)) = transfers.malformed.into_iter().find(|(path, _)| {
+            Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(TaskKey::parse)
+                .as_ref()
+                == Some(key)
+        }) {
+            return Err(AppError::Refused(format!(
+                "forwarding record for {key} ({path}) is damaged or unreadable: {reason}"
+            )));
+        }
+        Ok(None)
     }
 
     pub fn resolve_transferred_number(

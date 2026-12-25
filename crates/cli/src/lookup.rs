@@ -58,10 +58,12 @@ pub(crate) fn lookup_transferred(
     } else {
         None
     };
-    if let Some(moved) = resolved
-        && !app.has_key(&moved.from_key)?
-    {
-        return Ok(Some(moved));
+    if let Some(moved) = resolved {
+        match app.get_by_key(&moved.from_key) {
+            Ok(_) => return Ok(None),
+            Err(cadet_app::AppError::NoSuchKey(_)) => return Ok(Some(moved)),
+            Err(err) => return Err(err.into()),
+        }
     }
     Ok(None)
 }

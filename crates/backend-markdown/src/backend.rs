@@ -1034,12 +1034,24 @@ impl Backend for MarkdownBackend {
                 continue;
             }
             let rel = self.relative(&path);
-            let ft = entry.file_type().map_err(|e| Self::io_path(&path, e))?;
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(e) => {
+                    malformed.push((rel, first_line(&e.to_string())));
+                    continue;
+                }
+            };
             if !ft.is_file() {
                 malformed.push((rel, "not a regular file".to_string()));
                 continue;
             }
-            let raw = std::fs::read_to_string(&path).map_err(|e| Self::io_path(&path, e))?;
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    malformed.push((rel, first_line(&e.to_string())));
+                    continue;
+                }
+            };
             match TransferRecord::parse_toml(&raw) {
                 Ok(record) => {
                     let expected_name = transfer_filename(&record.from_key);
@@ -1052,7 +1064,7 @@ impl Backend for MarkdownBackend {
                         records.push(record);
                     }
                 }
-                Err(reason) => malformed.push((rel, reason)),
+                Err(reason) => malformed.push((rel, first_line(&reason))),
             }
         }
         records.sort_by(|a, b| a.from_key.cmp(&b.from_key).then_with(|| a.uid.cmp(&b.uid)));
@@ -1104,6 +1116,14 @@ fn ensure_safe_transferred_dir(dir: &Path, create: bool) -> Result<bool, Backend
             dir.display()
         ))),
     }
+}
+
+fn first_line(s: &str) -> String {
+    s.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn transfer_filename(key: &TaskKey) -> String {

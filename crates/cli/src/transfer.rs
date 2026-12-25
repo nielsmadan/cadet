@@ -44,6 +44,13 @@ impl TransferRunner for CliTransferRunner<'_> {
     fn with_target<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError> {
         run_locked(self.reg, self.target, f)
     }
+
+    fn on_lock_wait(&self, limit: std::time::Duration) {
+        output::write_stderr_line(&format!(
+            "waiting up to {}s for the transfer lock",
+            limit.as_secs()
+        ));
+    }
 }
 
 fn run_locked<T>(
@@ -249,11 +256,19 @@ pub(crate) fn run(
             }
             SourceItem::ResumeSourceRemoved { intent } => {
                 let intent = *intent;
-                let target_task = intent
-                    .target_task
-                    .as_ref()
-                    .ok_or("open transfer intent is missing target_task")?
-                    .to_task()?;
+                let target_task = match intent.target_task.as_ref() {
+                    Some(saved) => saved.to_task()?,
+                    None => {
+                        return Err(format!(
+                            "{} is no longer in `{}` and has not been written to `{}` yet — cancel with `{}`",
+                            intent.source_key,
+                            intent.source_project,
+                            intent.target_project,
+                            intent.cancel_command()
+                        )
+                        .into());
+                    }
+                };
                 let from_key = TaskKey::parse(&intent.source_key)
                     .ok_or_else(|| format!("invalid source_key `{}`", intent.source_key))?;
                 let uid = target_task.uid.clone();
@@ -365,7 +380,7 @@ pub(crate) fn run(
     let json = args.json;
     let target_id = target.id.clone();
     let mut stdout_err: Option<std::io::Error> = None;
-    let report = execute_transfer_plan(&runner, &plan, &options, |done| {
+    let mut report = execute_transfer_plan(&runner, &plan, &options, |done| {
         if !json
             && stdout_err.is_none()
             && let Err(e) = output::write_stdout_line(&format_transferred_line(&target_id, done))
@@ -373,6 +388,24 @@ pub(crate) fn run(
             stdout_err = Some(e);
         }
     });
+
+    if let Some(failed) = &mut report.failed
+        && let Ok(Some(intent)) = cadet_app::load_open_transfer(runner.transfers_dir(), &failed.uid)
+    {
+        let resume_cmd = intent.resume_command();
+        if !failed.error.contains(&resume_cmd) {
+            if intent.stage == TransferStage::SourceRemoved {
+                failed.error.push_str(&format!(
+                    " — task stays locked while transfer is open; finish with `{resume_cmd}`"
+                ));
+            } else {
+                failed.error.push_str(&format!(
+                    " — task stays locked while transfer is open; finish with `{resume_cmd}` or cancel with `{}`",
+                    intent.cancel_command()
+                ));
+            }
+        }
+    }
 
     if let Some(err) = stdout_err {
         let wrapped = output::stdout_write_error(err, Some("some tasks may have been transferred"));
@@ -455,36 +488,50 @@ fn read_source_for_transfer(
             transfers.records.iter().map(|r| (&r.from_key, r)).collect();
 
         let mut seen_uids: BTreeSet<TaskUid> = BTreeSet::new();
-        let mut live_entries: Vec<(TaskKey, Option<OpenTransfer>)> = Vec::new();
-        let mut extra_entries: Vec<SourceItem> = Vec::new();
+        let mut resolved: Vec<SourceItem> = Vec::new();
+        let mut moving_uids: BTreeSet<TaskUid> = BTreeSet::new();
         let mut resuming_uids: BTreeSet<TaskUid> = BTreeSet::new();
 
         for raw in raw_keys {
             let candidate_key =
                 crate::lookup::parse_key_refusing_titles(raw, &src_cfg.prefix, &summaries)?;
 
-            if let Some(summary) = summary_by_key.get(&candidate_key) {
-                let uid = TaskUid::parse(&summary.uid)
-                    .ok_or_else(|| AppError::NoSuchKey(candidate_key.to_string()))?;
-                if !seen_uids.insert(uid.clone()) {
-                    continue;
-                }
-                let open = open_by_uid.get(uid.as_str()).copied().cloned();
-                if let Some(ref intent) = open {
-                    if intent.source_project != source.id || intent.target_project != target.id {
-                        return Err(format!(
-                            "{} has an unfinished transfer to `{}` — finish it with `{}` (or cancel with `{}`)",
-                            intent.source_key,
-                            intent.target_project,
-                            intent.resume_command(),
-                            intent.cancel_command(),
-                        )
-                        .into());
+            if summary_by_key.contains_key(&candidate_key) {
+                match app.get_by_key(&candidate_key) {
+                    Ok(task) => {
+                        let uid = task.uid.clone();
+                        if !seen_uids.insert(uid.clone()) {
+                            continue;
+                        }
+                        let open = open_by_uid.get(uid.as_str()).copied().cloned();
+                        if let Some(ref intent) = open {
+                            if intent.source_project != source.id
+                                || intent.target_project != target.id
+                            {
+                                return Err(format!(
+                                    "{} has an unfinished transfer to `{}` — finish it with `{}` (or cancel with `{}`)",
+                                    intent.source_key,
+                                    intent.target_project,
+                                    intent.resume_command(),
+                                    intent.cancel_command(),
+                                )
+                                .into());
+                            }
+                            resuming_uids.insert(uid.clone());
+                        }
+                        moving_uids.insert(uid);
+                        resolved.push(SourceItem::Live {
+                            task: Box::new(task),
+                            resuming: open.map(Box::new),
+                        });
+                        continue;
                     }
-                    resuming_uids.insert(uid);
+                    Err(AppError::NoSuchKey(_)) => {
+                        // Source file is gone during the 60s deletion grace window: fall through
+                        // so an open transfer intent or forwarding record wins immediately.
+                    }
+                    Err(err) => return Err(err.into()),
                 }
-                live_entries.push((candidate_key, open));
-                continue;
             }
 
             let candidate_str = candidate_key.to_string();
@@ -501,8 +548,9 @@ fn read_source_for_transfer(
                 let uid = TaskUid::parse(&intent.uid)
                     .ok_or_else(|| format!("invalid uid `{}` in open transfer", intent.uid))?;
                 if seen_uids.insert(uid.clone()) {
-                    resuming_uids.insert(uid);
-                    extra_entries.push(SourceItem::ResumeSourceRemoved {
+                    resuming_uids.insert(uid.clone());
+                    moving_uids.insert(uid);
+                    resolved.push(SourceItem::ResumeSourceRemoved {
                         intent: Box::new(intent.clone()),
                     });
                 }
@@ -512,7 +560,7 @@ fn read_source_for_transfer(
             if let Some(&rec) = transfer_by_key.get(&candidate_key) {
                 if rec.to_project == target.id {
                     if seen_uids.insert(rec.uid.clone()) {
-                        extra_entries.push(SourceItem::AlreadyMoved {
+                        resolved.push(SourceItem::AlreadyMoved {
                             record: rec.clone(),
                         });
                     }
@@ -528,19 +576,8 @@ fn read_source_for_transfer(
             return Err(AppError::NoSuchKey(candidate_key.to_string()).into());
         }
 
-        let live_keys: Vec<TaskKey> = live_entries.iter().map(|(k, _)| k.clone()).collect();
-        let (_, tasks) = app.read_tasks_for_transfer(&live_keys)?;
-        let moving_uids: BTreeSet<TaskUid> = tasks.iter().map(|t| t.uid.clone()).collect();
         app.check_all_other_local_projects_readable(&moving_uids, &target.id, &resuming_uids)?;
 
-        let mut resolved = Vec::with_capacity(tasks.len() + extra_entries.len());
-        for (task, (_, resuming)) in tasks.into_iter().zip(live_entries) {
-            resolved.push(SourceItem::Live {
-                task: Box::new(task),
-                resuming: resuming.map(Box::new),
-            });
-        }
-        resolved.extend(extra_entries);
         Ok(SourcePreflight { src_cfg, resolved })
     })();
     drop(lock);

@@ -954,7 +954,8 @@ fn cancel_open_transfer_cleans_up_and_refuses_unsafe_states() {
         .to_string();
     assert!(err.contains("was changed"), "{err}");
 
-    // 3. Cancel refused if another task in target depends on target copy.
+    // 3. Cancel SUCCEEDS even when another task in target depends on the target copy:
+    // links are by UID and the source task still holds that UID, so the link stays valid.
     let t3 = rig.open_app("src").add("Cancel with dependent").unwrap();
     let plan3 = rig.plan_for("src", "dst", std::slice::from_ref(&t3.key));
     let _ = execute_transfer_plan(
@@ -979,10 +980,18 @@ fn cancel_open_transfer_cleans_up_and_refuses_unsafe_states() {
         ),
     )
     .unwrap();
-    let err = cancel_open_transfer(&runner, &intent3)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("depends on"), "{err}");
+    let cancelled3 = cancel_open_transfer(&runner, &intent3).unwrap();
+    assert!(cancelled3.removed_target_copy);
+    let dst_app = rig.open_app("dst");
+    dst_app.reconcile(now_ms()).unwrap();
+    let dep_after = dst_app.get_by_key(&dep.key).unwrap();
+    let deps_view = dst_app.task_dependencies(&dep_after).unwrap();
+    assert_eq!(deps_view.len(), 1);
+    assert_eq!(deps_view[0].project.as_deref(), Some("src"));
+    assert_eq!(
+        deps_view[0].key.as_deref(),
+        Some(t3.key.to_string().as_str())
+    );
 
     // 4. Cancel refused after source is already removed.
     let t4 = rig.open_app("src").add("Cancel after delete").unwrap();
@@ -1177,6 +1186,16 @@ fn transfer_300_tasks_between_400_task_markdown_projects_within_lock_budget() {
     assert_eq!(src_app.list(true).unwrap().len(), 100);
     assert_eq!(dst_app.list(true).unwrap().len(), 700);
     assert_eq!(src_app.list_transfers().unwrap().records.len(), 300);
+    let lock_files: Vec<String> = std::fs::read_dir(&rig.transfers_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        lock_files.len() <= 16,
+        "transfers dir should keep a small fixed set of lock files, found {}: {lock_files:?}",
+        lock_files.len()
+    );
     assert!(
         total < Duration::from_secs(60),
         "300-task transfer took too long: {total:?}"

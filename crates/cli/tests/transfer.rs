@@ -647,10 +647,13 @@ fn doctor_reports_open_transfers_malformed_records_and_reused_keys() {
     let dir_a = h.add_markdown("a", "A");
     h.add_markdown("b", "B");
     h.ok(Some("a"), &["add", "Healthy task"]);
+    h.ok(Some("a"), &["add", "Reused key task"]);
     let a1 = h.show_json("a", "A-1")["task"].clone();
     let uid = a1["uid"].as_str().unwrap().to_string();
+    let a2 = h.show_json("a", "A-2")["task"].clone();
+    let uid2 = a2["uid"].as_str().unwrap().to_string();
 
-    // 1. Open transfer intent.
+    // 1. Open transfer intent for A-1 (with forwarding record already present, e.g. AfterForwardingRecord).
     std::fs::create_dir_all(h.dir.path().join("transfers")).unwrap();
     let intent_json = serde_json::json!({
         "version": 1,
@@ -679,13 +682,24 @@ fn doctor_reports_open_transfers_malformed_records_and_reused_keys() {
 
     // 2. Malformed transfer record in transferred/BAD.toml.
     std::fs::create_dir_all(dir_a.join("transferred")).unwrap();
-    std::fs::write(dir_a.join("transferred").join("BAD.toml"), "not [ valid").unwrap();
+    std::fs::write(
+        dir_a.join("transferred").join("BAD.toml"),
+        "not [ valid\nline 2",
+    )
+    .unwrap();
 
-    // 3. Reused transferred key (live A-1 + transferred/A-1.toml).
+    // 3. Forwarding record for A-1 (open transfer -> NOT reported as reused) and A-2 (no open transfer -> reported as reused).
     std::fs::write(
         dir_a.join("transferred").join("A-1.toml"),
         format!(
             "key = \"A-1\"\nuid = \"{uid}\"\nto_project = \"b\"\nto_key = \"B-1\"\ntransferred_at = \"2026-01-01T00:00:00Z\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir_a.join("transferred").join("A-2.toml"),
+        format!(
+            "key = \"A-2\"\nuid = \"{uid2}\"\nto_project = \"b\"\nto_key = \"B-2\"\ntransferred_at = \"2026-01-01T00:00:00Z\"\n"
         ),
     )
     .unwrap();
@@ -700,8 +714,16 @@ fn doctor_reports_open_transfers_malformed_records_and_reused_keys() {
         "doctor should report malformed transfer: {out}"
     );
     assert!(
-        out.contains("transferred key reused: A-1"),
-        "doctor should report reused key: {out}"
+        !out.contains("\\u{000A}") && !out.contains("\\u{000a}"),
+        "doctor should show only first line of TOML error without escaped newline: {out}"
+    );
+    assert!(
+        out.contains("transferred key reused: A-2"),
+        "doctor should report genuinely reused key A-2: {out}"
+    );
+    assert!(
+        !out.contains("transferred key reused: A-1"),
+        "doctor must not report open transfer A-1 as reused key: {out}"
     );
 
     // Live A-1 takes precedence over transferred/A-1.toml for bare number `1` on show and mv.
@@ -877,6 +899,228 @@ fn cli_cancel_key_validation_blockers_and_already_moved_idempotency() {
     assert_eq!(cancel_json["schema_version"], 1);
     assert_eq!(cancel_json["cancelled"][0]["source_key"], "SRC-2");
     assert_eq!(cancel_json["cancelled"][0]["removed_target_copy"], false);
+}
+
+#[test]
+fn after_source_delete_during_grace_window_show_and_rerun_work_immediately() {
+    let h = Home::new();
+    let src_dir = h.add_markdown("src", "SRC");
+    let dst_dir = h.add_markdown("dst", "DST");
+
+    h.ok(Some("src"), &["add", "Grace window task"]);
+    let src1 = h.show_json("src", "SRC-1")["task"].clone();
+    let uid = src1["uid"].as_str().unwrap().to_string();
+    let created = src1["created"].as_str().unwrap().to_string();
+    let updated = src1["updated"].as_str().unwrap().to_string();
+
+    // Simulate a crash right at AfterSourceDelete:
+    // - target copy DST-1 exists in dst
+    // - transferred/SRC-1.toml exists in src
+    // - open intent still says stage = "written"
+    // - source .md file is deleted from disk, while index.db STILL holds SRC-1 (60s grace window).
+    std::fs::write(
+        dst_dir.join("DST-1-grace-window-task.md"),
+        format!(
+            "---\nuid: {uid}\nkey: DST-1\ntitle: Grace window task\nstate: todo\ncreated: {created}\nupdated: {updated}\n---\n"
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(src_dir.join("transferred")).unwrap();
+    std::fs::write(
+        src_dir.join("transferred").join("SRC-1.toml"),
+        format!(
+            "key = \"SRC-1\"\nuid = \"{uid}\"\nto_project = \"dst\"\nto_key = \"DST-1\"\ntransferred_at = \"{updated}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(h.dir.path().join("transfers")).unwrap();
+    let intent = serde_json::json!({
+        "version": 1,
+        "uid": uid,
+        "source_project": "src",
+        "source_key": "SRC-1",
+        "source_revision": "stale-rev",
+        "target_project": "dst",
+        "target_is_remote": false,
+        "target_key": "DST-1",
+        "target_written_revision": null,
+        "stage": "written",
+        "state_override": null,
+        "drop_fields": false,
+        "dropped_fields": [],
+        "state_mapped_from": null,
+        "target_task": {
+            "uid": uid,
+            "key": "DST-1",
+            "title": "Grace window task",
+            "state": "todo",
+            "created": created,
+            "updated": updated,
+            "due": null,
+            "priority": "normal",
+            "tags": [],
+            "depends_on": [],
+            "fields": {},
+            "body": ""
+        },
+        "created_at": updated
+    });
+    std::fs::write(
+        h.dir.path().join("transfers").join(format!("{uid}.json")),
+        serde_json::to_string(&intent).unwrap(),
+    )
+    .unwrap();
+    for entry in std::fs::read_dir(&src_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().is_some_and(|e| e == "md") {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+
+    // Immediately (0s elapsed, well inside 60s deletion grace window):
+    // 1. `show SRC-1` resolves through the forwarding record instead of failing with NoSuchKey.
+    let shown = h.ok(Some("src"), &["show", "SRC-1"]);
+    assert!(shown.contains("SRC-1 is now dst/DST-1"), "{shown}");
+
+    // 2. Re-running `transfer SRC-1 --to dst` finishes cleanly instead of failing with NoSuchKey.
+    let resumed = h.ok(Some("src"), &["transfer", "SRC-1", "--to", "dst"]);
+    assert!(resumed.contains("SRC-1 -> dst/DST-1"), "{resumed}");
+    assert!(
+        !h.dir
+            .path()
+            .join("transfers")
+            .join(format!("{uid}.json"))
+            .exists()
+    );
+    assert_eq!(h.show_json("dst", "DST-1")["task"]["uid"], uid);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_forwarding_record_does_not_block_project_reserves_key_and_show_reports_damage() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = Home::new();
+    let dir_a = h.add_markdown("a", "A");
+    h.add_markdown("b", "B");
+
+    h.ok(Some("a"), &["add", "Will move"]);
+    h.ok(Some("a"), &["add", "Stays in A"]);
+    h.ok(Some("a"), &["transfer", "A-1", "--to", "b"]);
+
+    let rec_path = dir_a.join("transferred").join("A-1.toml");
+    assert!(rec_path.exists());
+    std::fs::set_permissions(&rec_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // `ls`, `doctor`, and `add` must all still work (never abort the project),
+    // and A-1's key number stays reserved even after deleting index.db.
+    let ls = h.ok(Some("a"), &["ls"]);
+    assert!(ls.contains("A-2"), "{ls}");
+    let doc = h.ok(Some("a"), &["doctor"]);
+    assert!(doc.contains("A-1.toml"), "{doc}");
+
+    // `show A-1` reports the damaged/unreadable forwarding record instead of "no task with key".
+    let show_err = h.fail(Some("a"), &["show", "A-1"], "damaged or unreadable");
+    assert!(show_err.contains("A-1.toml"), "{show_err}");
+
+    // Delete index.db and remove A-2 so only the unreadable transferred/A-1.toml holds key 1:
+    // adding a new task must allocate A-2 (never A-1)!
+    h.ok(Some("a"), &["rm", "A-2"]);
+    let idx = h.dir.path().join("index.db");
+    if idx.exists() {
+        std::fs::remove_file(&idx).unwrap();
+    }
+    let added = h.ok(Some("a"), &["add", "Fresh task"]);
+    assert!(added.contains("A-2"), "must not reuse A-1: {added}");
+
+    std::fs::set_permissions(&rec_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
+fn project_rm_refused_during_open_transfer_and_partial_failure_names_recovery() {
+    let h = Home::new();
+    let src_dir = h.add_markdown("src", "SRC");
+    let dst_dir = h.add_markdown("dst", "DST");
+
+    h.ok(Some("src"), &["add", "Open transfer task"]);
+    let src1 = h.show_json("src", "SRC-1")["task"].clone();
+    let uid = src1["uid"].as_str().unwrap().to_string();
+    let created = src1["created"].as_str().unwrap().to_string();
+    let updated = src1["updated"].as_str().unwrap().to_string();
+
+    // Put an open Written transfer in place with target copy written in dst.
+    std::fs::write(
+        dst_dir.join("DST-1-open-transfer-task.md"),
+        format!(
+            "---\nuid: {uid}\nkey: DST-1\ntitle: Target edited\nstate: todo\ncreated: {created}\nupdated: {updated}\n---\n"
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(h.dir.path().join("transfers")).unwrap();
+    let intent = serde_json::json!({
+        "version": 1,
+        "uid": uid,
+        "source_project": "src",
+        "source_key": "SRC-1",
+        "source_revision": "different-source-rev",
+        "target_project": "dst",
+        "target_is_remote": false,
+        "target_key": "DST-1",
+        "target_written_revision": "different-target-rev",
+        "stage": "written",
+        "state_override": null,
+        "drop_fields": false,
+        "dropped_fields": [],
+        "state_mapped_from": null,
+        "target_task": {
+            "uid": uid,
+            "key": "DST-1",
+            "title": "Open transfer task",
+            "state": "todo",
+            "created": created,
+            "updated": updated,
+            "due": null,
+            "priority": "normal",
+            "tags": [],
+            "depends_on": [],
+            "fields": {},
+            "body": ""
+        },
+        "created_at": updated
+    });
+    std::fs::write(
+        h.dir.path().join("transfers").join(format!("{uid}.json")),
+        serde_json::to_string(&intent).unwrap(),
+    )
+    .unwrap();
+
+    // 1. `project rm` refused for both target and source while transfer is open.
+    h.fail(
+        None,
+        &["project", "rm", "dst"],
+        "cadet --project src transfer SRC-1 --to dst",
+    );
+    h.fail(
+        None,
+        &["project", "rm", "src"],
+        "cadet --project src transfer SRC-1 --to dst",
+    );
+
+    // 2. Partial failure when both source and target diverged names both finish and cancel commands.
+    let fail_err = h.fail(
+        Some("src"),
+        &["transfer", "SRC-1", "--to", "dst"],
+        "cadet --project src transfer SRC-1 --to dst",
+    );
+    assert!(
+        fail_err.contains("cadet --project src transfer --cancel SRC-1"),
+        "{fail_err}"
+    );
+
+    // 3. Remove open intent -> `project rm dst` succeeds.
+    std::fs::remove_file(h.dir.path().join("transfers").join(format!("{uid}.json"))).unwrap();
+    h.ok(None, &["project", "rm", "dst"]);
+    let _ = src_dir;
 }
 
 #[test]

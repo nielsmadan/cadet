@@ -1143,13 +1143,7 @@ fn show_task(
     collect_warnings(app, stderr);
     let online = (|| -> Result<ShowOutcome, Box<dyn std::error::Error>> {
         let k = match parse_key(app, raw_key) {
-            Ok(k) if app.has_key(&k)? => k,
-            Ok(k) => {
-                if let Some(moved) = app.resolve_transferred_key(&k)? {
-                    return Ok(ShowOutcome::Transferred(moved));
-                }
-                k
-            }
+            Ok(k) => k,
             Err(err) => {
                 if let Some(moved) = lookup::lookup_transferred(app, raw_key)? {
                     return Ok(ShowOutcome::Transferred(moved));
@@ -1157,9 +1151,19 @@ fn show_task(
                 return Err(err);
             }
         };
+        let live = match app.get_by_key(&k) {
+            Ok(task) => task,
+            Err(AppError::NoSuchKey(_)) => {
+                if let Some(moved) = app.resolve_transferred_key(&k)? {
+                    return Ok(ShowOutcome::Transferred(moved));
+                }
+                return Err(AppError::NoSuchKey(k.to_string()).into());
+            }
+            Err(err) => return Err(err.into()),
+        };
         let t = Task {
             key: k.clone(),
-            ..app.get_by_key(&k)?
+            ..live
         };
         let dependencies = app.task_dependencies(&t)?;
         Ok(ShowOutcome::Rendered(format_show(
@@ -3362,9 +3366,14 @@ fn run_in_project(
                             format_args!("prefix check failed: {}", terminal_safe(&err)),
                         );
                     }
+                    let mut open_source_keys: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     match app.open_transfers_for_project() {
                         Ok((open, malformed)) => {
                             for t in open {
+                                if t.source_project == project.id {
+                                    open_source_keys.insert(t.source_key.clone());
+                                }
                                 if t.stage == cadet_app::TransferStage::SourceRemoved {
                                     output::push_line(
                                         &mut stdout,
@@ -3393,12 +3402,13 @@ fn run_in_project(
                                 }
                             }
                             for (path, reason) in malformed {
+                                let first = reason.lines().next().unwrap_or(&reason).trim();
                                 output::push_line(
                                     &mut stdout,
                                     format_args!(
                                         "malformed transfer intent: {} ({})",
                                         terminal_safe(&path),
-                                        terminal_safe(&reason),
+                                        terminal_safe(first),
                                     ),
                                 );
                             }
@@ -3416,12 +3426,13 @@ fn run_in_project(
                     match app.list_transfers() {
                         Ok(transfers) => {
                             for (path, reason) in transfers.malformed {
+                                let first = reason.lines().next().unwrap_or(&reason).trim();
                                 output::push_line(
                                     &mut stdout,
                                     format_args!(
                                         "malformed transfer record: {} ({})",
                                         terminal_safe(&path),
-                                        terminal_safe(&reason),
+                                        terminal_safe(first),
                                     ),
                                 );
                             }
@@ -3429,7 +3440,9 @@ fn run_in_project(
                                 let live_keys: std::collections::HashSet<TaskKey> =
                                     live.into_iter().map(|t| t.key).collect();
                                 for rec in transfers.records {
-                                    if live_keys.contains(&rec.from_key) {
+                                    if live_keys.contains(&rec.from_key)
+                                        && !open_source_keys.contains(&rec.from_key.to_string())
+                                    {
                                         output::push_line(
                                             &mut stdout,
                                             format_args!(
