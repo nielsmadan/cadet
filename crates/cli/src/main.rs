@@ -1,8 +1,11 @@
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 mod add;
 mod dirmatch;
 mod draft;
 mod json;
 mod lookup;
+mod output;
 mod project;
 mod prompt;
 mod source;
@@ -312,25 +315,37 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {}", escaped(&e.to_string(), "\n\t"));
+            output::write_stderr_line(&format!("error: {}", escaped(&e.to_string(), "\n\t")));
             std::process::ExitCode::FAILURE
         }
     }
 }
 
 pub(crate) fn print_notes(notes: &[String]) {
+    let mut stderr = Vec::new();
+    collect_notes(notes, &mut stderr);
+    output::write_stderr_lines(&stderr);
+}
+
+pub(crate) fn collect_notes(notes: &[String], stderr: &mut Vec<String>) {
     for note in notes {
-        print_note(note);
+        collect_note(note, stderr);
     }
 }
 
 // A command may reach one server twice; each note is worth saying once.
 pub(crate) fn print_note(note: &str) {
+    let mut stderr = Vec::new();
+    collect_note(note, &mut stderr);
+    output::write_stderr_lines(&stderr);
+}
+
+pub(crate) fn collect_note(note: &str, stderr: &mut Vec<String>) {
     static SHOWN: std::sync::Mutex<std::collections::BTreeSet<String>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     if shown.insert(note.to_string()) {
-        eprintln!("{}", terminal_safe(note));
+        stderr.push(terminal_safe(note));
     }
 }
 
@@ -358,10 +373,16 @@ pub(crate) fn open_remote(reg: &Registry, p: &Project) -> Result<RemoteBackend, 
     Ok(opened.backend)
 }
 
-// For a backend that is used on its own; `print_warnings` reports those of an `App`.
+// For a backend that is used on its own; `collect_warnings` reports those of an `App`.
 pub(crate) fn print_remote_warnings(remote: &RemoteBackend) {
+    let mut stderr = Vec::new();
+    collect_remote_warnings(remote, &mut stderr);
+    output::write_stderr_lines(&stderr);
+}
+
+pub(crate) fn collect_remote_warnings(remote: &RemoteBackend, stderr: &mut Vec<String>) {
     for warning in remote.drain_warnings() {
-        print_note(&format!("⚠ {warning}"));
+        collect_note(&format!("⚠ {warning}"), stderr);
     }
 }
 
@@ -398,9 +419,10 @@ pub(crate) fn open_app_with_remote(
     p: &Project,
     lock: &std::fs::File,
     remote: Option<RemoteBackend>,
+    stderr: &mut Vec<String>,
 ) -> Result<App, Box<dyn std::error::Error>> {
     let opened = cadet_sources::open_project(reg, p, lock, MissingStore::Create, remote)?;
-    print_notes(&opened.warnings);
+    collect_notes(&opened.warnings, stderr);
     Ok(opened.app)
 }
 
@@ -413,10 +435,10 @@ pub(crate) fn lock_project_id(reg: &Registry, id: &str) -> std::io::Result<std::
 }
 
 pub(crate) fn announce_wait(id: &str, limit: std::time::Duration) {
-    eprintln!(
+    output::write_stderr_line(&format!(
         "waiting up to {}s for the lock on project `{id}`",
         limit.as_secs()
-    );
+    ));
 }
 
 fn is_unavailable_err(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -470,6 +492,7 @@ fn open_app_for_read(
     lock: &std::fs::File,
     has_cache: bool,
     prepared_remote: Option<RemoteBackend>,
+    stderr: &mut Vec<String>,
 ) -> Result<App, Box<dyn std::error::Error>> {
     let remote = match (
         prepared_remote,
@@ -479,12 +502,12 @@ fn open_app_for_read(
         (Some(remote), false) => Some(remote),
         (None, true) => {
             let opened = cadet_sources::open_remote(reg, project)?;
-            print_notes(&opened.warnings);
+            collect_notes(&opened.warnings, stderr);
             Some(opened.backend.with_cached_read_timeout())
         }
         (None, false) => None,
     };
-    open_app_with_remote(reg, project, lock, remote)
+    open_app_with_remote(reg, project, lock, remote, stderr)
 }
 
 fn rfc3339_ms(ms: i64) -> Option<String> {
@@ -505,53 +528,58 @@ enum OfflineReason<'a> {
     BusyLock,
 }
 
-fn warn_offline_at(
+fn collect_offline_warning(
     project: &Project,
     as_of_ms: Option<i64>,
     all_projects: bool,
     reason: OfflineReason<'_>,
+    stderr: &mut Vec<String>,
 ) {
     let as_of = format_as_of(as_of_ms);
-    match (reason, &project.source, all_projects) {
-        (OfflineReason::BusyLock, Some(source), _) => eprintln!(
+    let line = match (reason, &project.source, all_projects) {
+        (OfflineReason::BusyLock, Some(source), _) => format!(
             "⚠ source `{source}`: project `{}` is in use by another Cadet command; showing `{}` {as_of}",
             project.id, project.id,
         ),
-        (OfflineReason::BusyLock, None, _) => eprintln!(
+        (OfflineReason::BusyLock, None, _) => format!(
             "⚠ project `{}` is in use by another Cadet command; showing cached data ({as_of})",
             project.id,
         ),
         (OfflineReason::Unreachable(err), Some(source), _) => {
             let err = terminal_safe(err);
-            eprintln!(
+            format!(
                 "⚠ source `{source}` is unreachable ({err}); showing `{}` {as_of}",
                 project.id,
-            );
+            )
         }
         (OfflineReason::Unreachable(err), None, true) => {
             let err = terminal_safe(err);
-            eprintln!(
+            format!(
                 "⚠ project `{}`: remote server unreachable ({err}); showing cached data ({as_of})",
                 project.id
-            );
+            )
         }
         (OfflineReason::Unreachable(err), None, false) => {
             let err = terminal_safe(err);
-            eprintln!("⚠ remote server unreachable ({err}); showing cached data ({as_of})");
+            format!("⚠ remote server unreachable ({err}); showing cached data ({as_of})")
         }
-    }
+    };
+    stderr.push(line);
 }
 
-fn report_reconcile(report: &cadet_app::ReconcileReport) -> Vec<String> {
+fn collect_reconcile_warnings(
+    report: &cadet_app::ReconcileReport,
+    stderr: &mut Vec<String>,
+) -> Vec<String> {
     let incomplete = cadet_app::format_incomplete_warnings(report);
     for line in &incomplete {
-        eprintln!("⚠ {}", terminal_safe(line));
+        stderr.push(format!("⚠ {}", terminal_safe(line)));
     }
     if report.pending_adoption > 0 {
-        eprintln!(
+        stderr.push(format!(
             "⚠ {} note(s) ready to adopt — run `cadet adopt`",
             report.pending_adoption
-        );
+        ));
     }
     incomplete
 }
@@ -573,7 +601,7 @@ fn spawn_editor(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>
     // Advisory: the file on disk is the truth either way, and a commit with
     // no diff is already a no-op.
     if !status.success() {
-        eprintln!("⚠ {editor} exited with {status}");
+        output::write_stderr_line(&format!("⚠ {editor} exited with {status}"));
     }
     Ok(())
 }
@@ -582,7 +610,7 @@ fn spawn_editor(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>
 /// whatever a mutating command queued and decides how to show it.
 // Keyed by project because `held_back_warning` names no key, so two projects
 // can queue identical text about different rows.
-pub(crate) fn print_warnings(app: &App) {
+pub(crate) fn collect_warnings(app: &App, stderr: &mut Vec<String>) {
     static SHOWN: std::sync::OnceLock<
         std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
     > = std::sync::OnceLock::new();
@@ -590,17 +618,17 @@ pub(crate) fn print_warnings(app: &App) {
     let mut shown = shown.lock().unwrap_or_else(|e| e.into_inner());
     for w in app.drain_warnings() {
         if shown.insert((app.project().to_string(), w.clone())) {
-            eprintln!("⚠ {}", terminal_safe(&w));
+            stderr.push(format!("⚠ {}", terminal_safe(&w)));
         }
     }
 }
 
 // A command that fails or returns early still says which of its changes were not recorded.
-pub(crate) struct WarnAtExit<'a>(pub &'a App);
+pub(crate) struct CollectWarnings<'a>(pub &'a App, pub &'a mut Vec<String>);
 
-impl Drop for WarnAtExit<'_> {
+impl Drop for CollectWarnings<'_> {
     fn drop(&mut self) {
-        print_warnings(self.0);
+        collect_warnings(self.0, self.1);
     }
 }
 
@@ -695,10 +723,10 @@ enum AssignmentMode {
 /// label. With only `state`/`due`/`tags` present this reproduces the fixed
 /// two-space layout those lines have always had, so a task carrying no
 /// priority and no custom fields prints exactly what it printed before.
-fn print_labelled(rows: &[(String, String)]) {
+fn push_labelled(out: &mut String, rows: &[(String, String)]) {
     let width = rows.iter().map(|(l, _)| l.len()).max().unwrap_or(0) + 2;
     for (label, value) in rows {
-        println!("{:<width$}{value}", format!("{label}:"));
+        output::push_line(out, format_args!("{:<width$}{value}", format!("{label}:")));
     }
 }
 
@@ -848,6 +876,7 @@ fn list_project(
     today: jiff::civil::Date,
     now: i64,
     all_projects: bool,
+    stderr: &mut Vec<String>,
 ) -> Result<ListedTasks, Box<dyn std::error::Error>> {
     let allow_offline =
         project.backend == BackendKind::Remote && !options.unowned && !options.eligible;
@@ -861,11 +890,12 @@ fn list_project(
                 today,
                 all_projects,
                 OfflineReason::Unreachable(&e.to_string()),
+                stderr,
             );
         }
         Err(e) => return Err(reconcile_error(project, e)),
     };
-    let warnings = report_reconcile(&report);
+    let warnings = collect_reconcile_warnings(&report, stderr);
     if options.unowned || options.eligible {
         let res = require_complete_ownership_scan(&report);
         if all_projects {
@@ -874,7 +904,7 @@ fn list_project(
             res?;
         }
     }
-    print_warnings(app);
+    collect_warnings(app, stderr);
     let filter = match list_filter(project, app, options, today) {
         Ok(f) => f,
         Err(e) if allow_offline && is_unavailable_err(&*e) => {
@@ -885,6 +915,7 @@ fn list_project(
                 today,
                 all_projects,
                 OfflineReason::Unreachable(&e.to_string()),
+                stderr,
             );
         }
         Err(e) if all_projects => return Err(format!("project `{}`: {e}", project.id).into()),
@@ -899,6 +930,7 @@ fn list_project(
             today,
             all_projects,
             OfflineReason::Unreachable(&e.to_string()),
+            stderr,
         ),
         Err(e) => Err(e.into()),
     }
@@ -911,6 +943,7 @@ fn list_project_offline(
     today: jiff::civil::Date,
     all_projects: bool,
     reason: OfflineReason<'_>,
+    stderr: &mut Vec<String>,
 ) -> Result<ListedTasks, Box<dyn std::error::Error>> {
     let reason_text = match reason {
         OfflineReason::Unreachable(s) => s,
@@ -919,7 +952,7 @@ fn list_project_offline(
     let mut tasks = list_cached(project, app, options, today)
         .map_err(|err| nothing_cached(project, reason_text, err))?;
     tasks.cached = true;
-    warn_offline_at(project, tasks.as_of_ms, all_projects, reason);
+    collect_offline_warning(project, tasks.as_of_ms, all_projects, reason, stderr);
     Ok(tasks)
 }
 
@@ -952,7 +985,8 @@ fn show_task(
     raw_key: &str,
     now: i64,
     json: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+    stderr: &mut Vec<String>,
+) -> Result<String, Box<dyn std::error::Error>> {
     let allow_offline = project.backend == BackendKind::Remote;
     let report = match app.reconcile(now) {
         Ok(r) => r,
@@ -963,12 +997,13 @@ fn show_task(
                 raw_key,
                 json,
                 OfflineReason::Unreachable(&e.to_string()),
+                stderr,
             );
         }
         Err(e) => return Err(reconcile_error(project, e)),
     };
-    let warnings = report_reconcile(&report);
-    print_warnings(app);
+    let warnings = collect_reconcile_warnings(&report, stderr);
+    collect_warnings(app, stderr);
     let online = (|| -> Result<(Task, Vec<Dependency>), Box<dyn std::error::Error>> {
         let k = parse_key(app, raw_key)?;
         let t = Task {
@@ -980,7 +1015,7 @@ fn show_task(
     })();
     match online {
         Ok((t, dependencies)) => {
-            print_show(&project.id, &t, &dependencies, json, false, None, warnings)
+            format_show(&project.id, &t, &dependencies, json, false, None, warnings)
         }
         Err(e) if allow_offline && is_unavailable_err(&*e) => show_task_cached(
             project,
@@ -988,6 +1023,7 @@ fn show_task(
             raw_key,
             json,
             OfflineReason::Unreachable(&e.to_string()),
+            stderr,
         ),
         Err(e) => Err(e),
     }
@@ -999,7 +1035,8 @@ fn show_task_cached(
     raw_key: &str,
     json: bool,
     reason: OfflineReason<'_>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    stderr: &mut Vec<String>,
+) -> Result<String, Box<dyn std::error::Error>> {
     let reason_text = match reason {
         OfflineReason::Unreachable(s) => s,
         OfflineReason::BusyLock => "project is in use by another Cadet command",
@@ -1014,8 +1051,8 @@ fn show_task_cached(
         let as_of_ms = app.last_sync_ms()?;
         Ok::<_, Box<dyn std::error::Error>>((t, dependencies, as_of_ms))
     })?;
-    warn_offline_at(project, as_of_ms, false, reason);
-    print_show(
+    collect_offline_warning(project, as_of_ms, false, reason, stderr);
+    format_show(
         &project.id,
         &t,
         &dependencies,
@@ -1026,7 +1063,7 @@ fn show_task_cached(
     )
 }
 
-fn print_show(
+fn format_show(
     project_id: &str,
     t: &Task,
     dependencies: &[Dependency],
@@ -1034,18 +1071,29 @@ fn print_show(
     cached: bool,
     as_of: Option<String>,
     warnings: Vec<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut out = String::new();
     if json {
-        println!(
-            "{}",
-            serde_json::to_string(
-                &json::ShowOutput::new(json::TaskOutput::from_task(project_id, t, dependencies,))
+        output::push_line(
+            &mut out,
+            format_args!(
+                "{}",
+                serde_json::to_string(
+                    &json::ShowOutput::new(json::TaskOutput::from_task(
+                        project_id,
+                        t,
+                        dependencies,
+                    ))
                     .with_meta(cached, as_of, warnings)
-            )?
+                )?
+            ),
         );
-        return Ok(());
+        return Ok(out);
     }
-    println!("{}  {}", t.key, terminal_safe(&t.title));
+    output::push_line(
+        &mut out,
+        format_args!("{}  {}", t.key, terminal_safe(&t.title)),
+    );
     let mut rows = vec![("state".to_string(), t.state.clone())];
     // `normal` is every task's default, so a line for it would appear
     // on every task and say nothing.
@@ -1072,14 +1120,20 @@ fn print_show(
         .into_iter()
         .map(|(label, value)| (terminal_safe(&label), terminal_safe(&value)))
         .collect();
-    print_labelled(&rows);
+    push_labelled(&mut out, &rows);
     for dependency in dependencies {
-        println!("  {}", terminal_safe(&dependency_label(dependency)));
+        output::push_line(
+            &mut out,
+            format_args!("  {}", terminal_safe(&dependency_label(dependency))),
+        );
     }
     if !t.body.trim().is_empty() {
-        println!("\n{}", terminal_safe_body(t.body.trim()));
+        output::push_line(
+            &mut out,
+            format_args!("\n{}", terminal_safe_body(t.body.trim())),
+        );
     }
-    Ok(())
+    Ok(out)
 }
 
 fn column_width<'a>(min: usize, values: impl Iterator<Item = &'a str>) -> usize {
@@ -1138,11 +1192,12 @@ fn dependency_label(dependency: &Dependency) -> String {
     }
 }
 
-fn print_list(
+fn format_list(
     project_id: &str,
     tasks: &ListedTasks,
     json: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut out = String::new();
     if json {
         let items = tasks
             .rows
@@ -1160,36 +1215,42 @@ fn print_list(
             })
             .collect();
         let as_of = tasks.as_of_ms.and_then(rfc3339_ms);
-        println!(
-            "{}",
-            serde_json::to_string(&json::ListOutput::new(items).with_meta(
-                tasks.cached,
-                as_of,
-                tasks.warnings.clone(),
-            ))?
+        output::push_line(
+            &mut out,
+            format_args!(
+                "{}",
+                serde_json::to_string(&json::ListOutput::new(items).with_meta(
+                    tasks.cached,
+                    as_of,
+                    tasks.warnings.clone(),
+                ))?
+            ),
         );
     } else {
         if tasks.rows.is_empty() {
-            println!("no tasks");
+            output::push_line(&mut out, format_args!("no tasks"));
         }
-        print_task_rows(tasks);
+        push_task_rows(&mut out, tasks);
     }
-    Ok(())
+    Ok(out)
 }
 
-fn print_task_rows(tasks: &ListedTasks) {
+fn push_task_rows(out: &mut String, tasks: &ListedTasks) {
     for (row, task) in task_rows(&tasks.rows).into_iter().zip(&tasks.rows) {
-        println!("{row}");
+        output::push_line(out, format_args!("{row}"));
         if let Some(dependencies) = tasks.dependencies.get(&task.uid) {
             for dependency in dependencies {
-                println!("  {}", terminal_safe(&dependency_label(dependency)));
+                output::push_line(
+                    out,
+                    format_args!("  {}", terminal_safe(&dependency_label(dependency))),
+                );
             }
         }
     }
 }
 
 fn push_source_warning(warnings: &mut Vec<String>, message: String) {
-    eprintln!("⚠ {}", terminal_safe(&message));
+    output::write_stderr_line(&format!("⚠ {}", terminal_safe(&message)));
     warnings.push(message);
 }
 
@@ -1249,17 +1310,30 @@ fn list_source_project(
     now: i64,
 ) -> Result<ListedTasks, Box<dyn std::error::Error>> {
     let allow_offline = !options.unowned && !options.eligible;
-    match lock_for_read(reg, project, allow_offline)? {
+    let mut stderr = Vec::new();
+    let res = match lock_for_read(reg, project, allow_offline)? {
         ReadAccess::Locked(lock, has_cache) => {
-            let app = open_app_for_read(reg, project, &lock, has_cache, None)?;
-            list_project(project, &app, options, today, now, true)
-                .map_err(|err| explain(project, err))
+            let res = open_app_for_read(reg, project, &lock, has_cache, None, &mut stderr)
+                .and_then(|app| {
+                    let res = list_project(project, &app, options, today, now, true, &mut stderr);
+                    collect_warnings(&app, &mut stderr);
+                    res
+                });
+            drop(lock);
+            res
         }
-        ReadAccess::Cached { app } => {
-            list_project_offline(project, &app, options, today, true, OfflineReason::BusyLock)
-                .map_err(|err| explain(project, err))
-        }
-    }
+        ReadAccess::Cached { app } => list_project_offline(
+            project,
+            &app,
+            options,
+            today,
+            true,
+            OfflineReason::BusyLock,
+            &mut stderr,
+        ),
+    };
+    output::write_stderr_lines(&stderr);
+    res.map_err(|err| explain(project, err))
 }
 
 // The source has just failed to answer, so asking it again for each project would only add waiting.
@@ -1271,7 +1345,10 @@ fn cached_source_tasks(
     warnings: &mut Vec<String>,
 ) -> Vec<(String, ListedTasks)> {
     if source.projects.is_empty() {
-        eprintln!("  no project of `{}` has been seen yet", source.name);
+        output::write_stderr_line(&format!(
+            "  no project of `{}` has been seen yet",
+            source.name
+        ));
     }
     let cached = |project: &Project| -> Result<_, Box<dyn std::error::Error>> {
         let app = cadet_sources::open_cached(reg, project)?
@@ -1288,12 +1365,15 @@ fn cached_source_tasks(
             let id = &known.project.id;
             match cached(&known.project) {
                 Ok((tasks, as_of)) => {
-                    eprintln!("  `{id}` {as_of}");
+                    output::write_stderr_line(&format!("  `{id}` {as_of}"));
                     Some((id.clone(), tasks))
                 }
                 Err(err) => {
                     warnings.push(format!("`{id}` is left out: {err}"));
-                    eprintln!("  `{id}` is left out: {}", terminal_safe(&err.to_string()));
+                    output::write_stderr_line(&format!(
+                        "  `{id}` is left out: {}",
+                        terminal_safe(&err.to_string())
+                    ));
                     None
                 }
             }
@@ -1311,20 +1391,35 @@ fn list_all_projects(
     let mut groups = Vec::new();
     let allow_offline = !options.unowned && !options.eligible;
     for project in &reg.projects {
-        let tasks = match lock_for_read(
+        let mut stderr = Vec::new();
+        let res = match lock_for_read(
             reg,
             project,
             project.backend == BackendKind::Remote && allow_offline,
         )? {
             ReadAccess::Locked(lock, has_cache) => {
-                let app = open_app_for_read(reg, project, &lock, has_cache, None)?;
-                list_project(project, &app, options, today, now, true)?
+                let res = open_app_for_read(reg, project, &lock, has_cache, None, &mut stderr)
+                    .and_then(|app| {
+                        let res =
+                            list_project(project, &app, options, today, now, true, &mut stderr);
+                        collect_warnings(&app, &mut stderr);
+                        res
+                    });
+                drop(lock);
+                res
             }
-            ReadAccess::Cached { app } => {
-                list_project_offline(project, &app, options, today, true, OfflineReason::BusyLock)?
-            }
+            ReadAccess::Cached { app } => list_project_offline(
+                project,
+                &app,
+                options,
+                today,
+                true,
+                OfflineReason::BusyLock,
+                &mut stderr,
+            ),
         };
-        groups.push((project.id.clone(), tasks));
+        output::write_stderr_lines(&stderr);
+        groups.push((project.id.clone(), res?));
     }
     let mut warnings = Vec::new();
     groups.extend(list_sources(reg, options, today, now, &mut warnings)?);
@@ -1370,30 +1465,28 @@ fn list_all_projects(
                 })
             })
             .collect();
-        println!(
-            "{}",
-            serde_json::to_string(
-                &json::ListOutput::new(tasks).with_meta(any_cached, as_of, warnings)
-            )?
-        );
-        return Ok(());
+        let out = serde_json::to_string(
+            &json::ListOutput::new(tasks).with_meta(any_cached, as_of, warnings),
+        )?;
+        return output::write_stdout_line(&out).map_err(|e| output::stdout_write_error(e, None));
     }
+    let mut out = String::new();
     let mut printed = false;
     for (project, tasks) in groups
         .into_iter()
         .filter(|(_, tasks)| !tasks.rows.is_empty())
     {
         if printed {
-            println!();
+            out.push('\n');
         }
-        println!("{project}:");
-        print_task_rows(&tasks);
+        output::push_line(&mut out, format_args!("{project}:"));
+        push_task_rows(&mut out, &tasks);
         printed = true;
     }
     if !printed {
-        println!("no tasks");
+        output::push_line(&mut out, format_args!("no tasks"));
     }
-    Ok(())
+    output::write_stdout(&out).map_err(|e| output::stdout_write_error(e, None))
 }
 
 /// Shared by `apply_assignment`'s undeclared-field branch and `ls --field`,
@@ -1584,36 +1677,167 @@ fn apply_assignment(
     Ok(())
 }
 
-fn print_state_change(
+struct CommandOutput {
+    stdout: String,
+    post_stderr: Vec<String>,
+    saved_notice: Option<&'static str>,
+    error: Option<Box<dyn std::error::Error>>,
+}
+
+enum LockedOutcome {
+    Done(CommandOutput),
+    Edit {
+        key: TaskKey,
+        original: cadet_core::TaskText,
+        draft: Draft,
+    },
+    UndoPrompt {
+        next: cadet_app::UndoneChange,
+        force: bool,
+    },
+}
+
+enum LockedResult<T> {
+    Ok {
+        value: T,
+        pre_stderr: Vec<String>,
+        trailing_warnings: Vec<String>,
+    },
+    Err {
+        error: Box<dyn std::error::Error>,
+        stderr: Vec<String>,
+    },
+}
+
+fn with_locked_app<T>(
+    reg: &Registry,
+    project: &Project,
+    lock: std::fs::File,
+    has_cache: bool,
+    prepared_remote: Option<RemoteBackend>,
+    f: impl FnOnce(&App, &mut Vec<String>) -> Result<T, Box<dyn std::error::Error>>,
+) -> LockedResult<T> {
+    let mut pre_stderr = Vec::new();
+    let app = match open_app_for_read(
+        reg,
+        project,
+        &lock,
+        has_cache,
+        prepared_remote,
+        &mut pre_stderr,
+    ) {
+        Ok(app) => app,
+        Err(error) => {
+            drop(lock);
+            return LockedResult::Err {
+                error,
+                stderr: pre_stderr,
+            };
+        }
+    };
+    let res = f(&app, &mut pre_stderr);
+    let mut trailing_warnings = Vec::new();
+    collect_warnings(&app, &mut trailing_warnings);
+    drop(app);
+    drop(lock);
+    match res {
+        Ok(value) => LockedResult::Ok {
+            value,
+            pre_stderr,
+            trailing_warnings,
+        },
+        Err(error) => {
+            pre_stderr.extend(trailing_warnings);
+            LockedResult::Err {
+                error,
+                stderr: pre_stderr,
+            }
+        }
+    }
+}
+
+fn run_undo_op(
+    app: &App,
+    op: &str,
+    force: bool,
+    now: i64,
+) -> Result<CommandOutput, Box<dyn std::error::Error>> {
+    let refused = |e| undo_refused(app, e);
+    let undone = app.undo_change(Some(op), force).map_err(refused)?;
+    // `undo` removes the files its operation created, which is not the
+    // kind of transient absence the reconcile grace period exists to
+    // protect against. Reconcile immediately, treating any
+    // uid observed absent for the first time as deleted at once
+    // rather than pending — but ONLY a fresh absence: a task that
+    // was already mid pending-deletion for an unrelated reason keeps
+    // its own grace period untouched. `clear_index` would wipe that
+    // unrelated task's tracking wholesale, dropping it from `list()`
+    // without ever formally deleting it.
+    let refreshed = app.reconcile_after_undo(now);
+    let mut post_stderr = Vec::new();
+    post_stderr.push(format!("took back {}", undo_line(&undone)));
+    match refreshed {
+        Ok(report) if report.scan_rejected.is_some() => {
+            collect_reconcile_warnings(&report, &mut post_stderr);
+        }
+        Ok(_) => {}
+        Err(e) => post_stderr.push(format!(
+            "⚠ the undo is done, but the task list could not be refreshed: {}",
+            terminal_safe(&e.to_string())
+        )),
+    }
+    collect_warnings(app, &mut post_stderr);
+    Ok(CommandOutput {
+        stdout: "reverted\n".to_string(),
+        post_stderr,
+        saved_notice: Some("the undo is done"),
+        error: None,
+    })
+}
+
+fn format_state_change(
     app: &App,
     report: cadet_app::StateChangeReport,
     json: bool,
     done: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<CommandOutput, Box<dyn std::error::Error>> {
+    let mut out = String::new();
     if json {
-        println!(
-            "{}",
-            serde_json::to_string(&json::StateChangeOutput::new(&report))?
+        output::push_line(
+            &mut out,
+            format_args!(
+                "{}",
+                serde_json::to_string(&json::StateChangeOutput::new(&report))?
+            ),
         );
     } else {
         for task in &report.tasks {
             if done {
-                println!("{} done", task.key);
+                output::push_line(&mut out, format_args!("{} done", task.key));
             } else {
-                println!("{} -> {}", task.key, terminal_safe(&task.state));
+                output::push_line(
+                    &mut out,
+                    format_args!("{} -> {}", task.key, terminal_safe(&task.state)),
+                );
             }
         }
         if let Some(unblocked) = &report.unblocked {
             for task in unblocked {
-                println!("unblocked {}  {}", task.key, terminal_safe(&task.title));
+                output::push_line(
+                    &mut out,
+                    format_args!("unblocked {}  {}", task.key, terminal_safe(&task.title)),
+                );
             }
         }
     }
-    print_warnings(app);
-    if let Some(error) = report.error {
-        return Err(error.into());
-    }
-    Ok(())
+    let mut post_stderr = Vec::new();
+    collect_warnings(app, &mut post_stderr);
+    Ok(CommandOutput {
+        stdout: out,
+        post_stderr,
+        saved_notice: (!report.tasks.is_empty()).then_some("the change was saved"),
+        error: report.error.map(Into::into),
+    })
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -1630,7 +1854,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // nothing at all is the wart that put it in `project add --help` in the
         // first place.
         if project.is_some() {
-            eprintln!("note: --project does not apply to `cadet project`; ignoring");
+            output::write_stderr_line(
+                "note: --project does not apply to `cadet project`; ignoring",
+            );
         }
         let cmd = cmd.take().unwrap_or(project::ProjectCmd::Ls);
         return project::run(cmd, reg).map_err(Into::into);
@@ -1638,7 +1864,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(Cmd::Source { cmd, project }) = &mut cli.cmd {
         if project.is_some() {
-            eprintln!("note: --project does not apply to `cadet source`; ignoring");
+            output::write_stderr_line("note: --project does not apply to `cadet source`; ignoring");
         }
         let cmd = cmd.take().unwrap_or(source::SourceCmd::Ls);
         return source::run(cmd, reg).map_err(Into::into);
@@ -1842,22 +2068,11 @@ fn run_in_project(
     let now = jiff_now_ms();
     let (lock, has_cache) = match lock_for_read(reg, &project, allow_offline_read)? {
         ReadAccess::Locked(lock, has_cache) => (lock, has_cache),
-        ReadAccess::Cached { app } => match prepared {
-            Prepared::Other(Cmd::Ls {
-                all_projects: _,
-                all,
-                states,
-                tags,
-                priority,
-                due,
-                due_before,
-                due_after,
-                fields,
-                unowned,
-                eligible,
-                json,
-            }) => {
-                let options = ListOptions {
+        ReadAccess::Cached { app } => {
+            let mut stderr = Vec::new();
+            let stdout = match prepared {
+                Prepared::Other(Cmd::Ls {
+                    all_projects: _,
                     all,
                     states,
                     tags,
@@ -1868,158 +2083,203 @@ fn run_in_project(
                     fields,
                     unowned,
                     eligible,
-                };
-                let tasks = list_project_offline(
+                    json,
+                }) => {
+                    let options = ListOptions {
+                        all,
+                        states,
+                        tags,
+                        priority,
+                        due,
+                        due_before,
+                        due_after,
+                        fields,
+                        unowned,
+                        eligible,
+                    };
+                    let tasks = list_project_offline(
+                        &project,
+                        &app,
+                        &options,
+                        today(now)?,
+                        false,
+                        OfflineReason::BusyLock,
+                        &mut stderr,
+                    )?;
+                    format_list(&project.id, &tasks, json)?
+                }
+                Prepared::Other(Cmd::Show { key, json }) => show_task_cached(
                     &project,
                     &app,
-                    &options,
-                    today(now)?,
-                    false,
+                    &key,
+                    json,
                     OfflineReason::BusyLock,
-                )?;
-                print_list(&project.id, &tasks, json)?;
-                return Ok(());
-            }
-            Prepared::Other(Cmd::Show { key, json }) => {
-                return show_task_cached(&project, &app, &key, json, OfflineReason::BusyLock);
-            }
-            _ => unreachable!("allow_offline_read only matches Ls and Show"),
-        },
-    };
-    let app = open_app_for_read(reg, &project, &lock, has_cache, prepared_remote)?;
-    let _warnings = WarnAtExit(&app);
-    match prepared {
-        Prepared::Other(Cmd::Ls {
-            all_projects: _,
-            all,
-            states,
-            tags,
-            priority,
-            due,
-            due_before,
-            due_after,
-            fields,
-            unowned,
-            eligible,
-            json,
-        }) => {
-            let options = ListOptions {
-                all,
-                states,
-                tags,
-                priority,
-                due,
-                due_before,
-                due_after,
-                fields,
-                unowned,
-                eligible,
+                    &mut stderr,
+                )?,
+                _ => unreachable!("allow_offline_read only matches Ls and Show"),
             };
-            let tasks = list_project(&project, &app, &options, today(now)?, now, false)?;
-            print_list(&project.id, &tasks, json)?;
-            return Ok(());
+            output::write_stderr_lines(&stderr);
+            return output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None));
         }
-        Prepared::Other(Cmd::Show { key, json }) => {
-            return show_task(&project, &app, &key, now, json);
-        }
-        _ => {}
-    }
-
-    let report = app.reconcile(now).map_err(|err| {
-        if project.backend == BackendKind::Remote && err.is_unavailable() {
-            format!("{}; nothing was changed", reconcile_error(&project, err)).into()
-        } else {
-            reconcile_error(&project, err)
-        }
-    })?;
-    report_reconcile(&report);
-    if matches!(&prepared, Prepared::Other(Cmd::Claim(_) | Cmd::Release(_))) {
-        require_complete_ownership_scan(&report)?;
-    }
-    if (matches!(&prepared, Prepared::Other(Cmd::Depends { .. })) && report.held_from_list > 0)
-        || (matches!(
-            &prepared,
-            Prepared::Other(Cmd::Depends { .. } | Cmd::Rm { .. })
-        ) && report.scan_rejected.is_some())
-    {
-        let mut paths = report.unreadable_paths.clone();
-        paths.extend(report.unmaterialised_paths.iter().cloned());
-        let detail = if paths.is_empty() {
-            String::new()
-        } else {
-            let safe: Vec<String> = paths.iter().map(|p| terminal_safe(p)).collect();
-            format!(" ({})", cadet_app::format_path_list(&safe))
-        };
-        return Err(format!(
-            "cannot safely resolve task keys or references while reconciliation is incomplete{detail}"
-        )
-        .into());
-    }
-    // Reconcile runs ahead of every command, reads included, and it is where
-    // a duplicate the resolver could not settle gets held back out of the
-    // task list. That has to be visible on `cadet ls` too, not only after a
-    // write — a silently shorter list is how the user finds out otherwise.
-    print_warnings(&app);
-
-    let command = match prepared {
-        Prepared::Add(draft) => {
-            let t = app.add_with(draft)?;
-            println!("{}  {}", t.key, terminal_safe(&t.title));
-            print_warnings(&app);
-            return Ok(());
-        }
-        Prepared::AddError(error) => return Err(error),
-        Prepared::Other(command) => command,
     };
 
-    let release = matches!(&command, Cmd::Release(_));
-    let reconciled = report.scan_rejected.is_none() && report.held_from_list == 0;
-    match command {
-        Cmd::Claim(args) | Cmd::Release(args) => {
-            let cfg = load_config_for_app(&project, &app)?.0;
-            if !cfg
-                .fields
-                .iter()
-                .any(|field| field.name == "owner" && field.ty == FieldType::Str && !field.required)
-            {
-                return Err("claim and release require an optional string owner field".into());
+    let project_ref = &project;
+    let outcome = with_locked_app(
+        reg,
+        project_ref,
+        lock,
+        has_cache,
+        prepared_remote,
+        move |app, stderr| {
+            let project = project_ref;
+            match prepared {
+                Prepared::Other(Cmd::Ls {
+                    all_projects: _,
+                    all,
+                    states,
+                    tags,
+                    priority,
+                    due,
+                    due_before,
+                    due_after,
+                    fields,
+                    unowned,
+                    eligible,
+                    json,
+                }) => {
+                    let options = ListOptions {
+                        all,
+                        states,
+                        tags,
+                        priority,
+                        due,
+                        due_before,
+                        due_after,
+                        fields,
+                        unowned,
+                        eligible,
+                    };
+                    let tasks =
+                        list_project(project, app, &options, today(now)?, now, false, stderr)?;
+                    let stdout = format_list(&project.id, &tasks, json)?;
+                    return Ok(LockedOutcome::Done(CommandOutput {
+                        stdout,
+                        post_stderr: Vec::new(),
+                        saved_notice: None,
+                        error: None,
+                    }));
+                }
+                Prepared::Other(Cmd::Show { key, json }) => {
+                    let stdout = show_task(project, app, &key, now, json, stderr)?;
+                    return Ok(LockedOutcome::Done(CommandOutput {
+                        stdout,
+                        post_stderr: Vec::new(),
+                        saved_notice: None,
+                        error: None,
+                    }));
+                }
+                _ => {}
             }
-            if args.owner.trim().is_empty()
-                || args.owner.trim() != args.owner
-                || args.owner.contains(['\n', '\r'])
-                || args.from == args.to
-            {
-                return Err(
-                    "owner must be nonempty, trimmed and single-line; states must differ".into(),
-                );
-            }
-            let uid = TaskUid::parse(&args.uid).ok_or("invalid task UID")?;
-            let key = parse_key(&app, &args.key)?;
-            let mut changes = TaskChanges {
-                state: Some(args.to),
-                ..Default::default()
-            };
-            changes.fields.insert(
-                "owner".into(),
-                if release {
-                    None
+
+            let report = app.reconcile(now).map_err(|err| {
+                if project.backend == BackendKind::Remote && err.is_unavailable() {
+                    format!("{}; nothing was changed", reconcile_error(project, err)).into()
                 } else {
-                    Some(FieldValue::Str(args.owner.clone()))
-                },
-            );
-            let task = app.update_checked(
-                &key,
-                changes,
-                Some((&uid, &args.from, release.then_some(args.owner.as_str()))),
-            )?;
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&json::ShowOutput::new(json::TaskOutput::from_task(
-                        &project.id,
-                        &task,
-                        &app.task_dependencies(&task).unwrap_or_else(|error| {
-                            eprintln!("warning: {}", terminal_safe(&error.to_string()));
+                    reconcile_error(project, err)
+                }
+            })?;
+            collect_reconcile_warnings(&report, stderr);
+            if matches!(&prepared, Prepared::Other(Cmd::Claim(_) | Cmd::Release(_))) {
+                require_complete_ownership_scan(&report)?;
+            }
+            if (matches!(&prepared, Prepared::Other(Cmd::Depends { .. }))
+                && report.held_from_list > 0)
+                || (matches!(
+                    &prepared,
+                    Prepared::Other(Cmd::Depends { .. } | Cmd::Rm { .. })
+                ) && report.scan_rejected.is_some())
+            {
+                let mut paths = report.unreadable_paths.clone();
+                paths.extend(report.unmaterialised_paths.iter().cloned());
+                let detail = if paths.is_empty() {
+                    String::new()
+                } else {
+                    let safe: Vec<String> = paths.iter().map(|p| terminal_safe(p)).collect();
+                    format!(" ({})", cadet_app::format_path_list(&safe))
+                };
+                return Err(format!(
+                    "cannot safely resolve task keys or references while reconciliation is incomplete{detail}"
+                )
+                .into());
+            }
+            // Reconcile runs ahead of every command, reads included, and it is where
+            // a duplicate the resolver could not settle gets held back out of the
+            // task list. That has to be visible on `cadet ls` too, not only after a
+            // write — a silently shorter list is how the user finds out otherwise.
+            collect_warnings(app, stderr);
+
+            let command = match prepared {
+                Prepared::Add(draft) => {
+                    let t = app.add_with(draft)?;
+                    let stdout = format!("{}  {}\n", t.key, terminal_safe(&t.title));
+                    let mut post_stderr = Vec::new();
+                    collect_warnings(app, &mut post_stderr);
+                    return Ok(LockedOutcome::Done(CommandOutput {
+                        stdout,
+                        post_stderr,
+                        saved_notice: Some("the change was saved"),
+                        error: None,
+                    }));
+                }
+                Prepared::AddError(error) => return Err(error),
+                Prepared::Other(command) => command,
+            };
+
+            let release = matches!(&command, Cmd::Release(_));
+            let reconciled = report.scan_rejected.is_none() && report.held_from_list == 0;
+            match command {
+                Cmd::Claim(args) | Cmd::Release(args) => {
+                    let cfg = load_config_for_app(project, app)?.0;
+                    if !cfg.fields.iter().any(|field| {
+                        field.name == "owner" && field.ty == FieldType::Str && !field.required
+                    }) {
+                        return Err(
+                            "claim and release require an optional string owner field".into()
+                        );
+                    }
+                    if args.owner.trim().is_empty()
+                        || args.owner.trim() != args.owner
+                        || args.owner.contains(['\n', '\r'])
+                        || args.from == args.to
+                    {
+                        return Err(
+                            "owner must be nonempty, trimmed and single-line; states must differ"
+                                .into(),
+                        );
+                    }
+                    let uid = TaskUid::parse(&args.uid).ok_or("invalid task UID")?;
+                    let key = parse_key(app, &args.key)?;
+                    let mut changes = TaskChanges {
+                        state: Some(args.to),
+                        ..Default::default()
+                    };
+                    changes.fields.insert(
+                        "owner".into(),
+                        if release {
+                            None
+                        } else {
+                            Some(FieldValue::Str(args.owner.clone()))
+                        },
+                    );
+                    let task = app.update_checked(
+                        &key,
+                        changes,
+                        Some((&uid, &args.from, release.then_some(args.owner.as_str()))),
+                    )?;
+                    let mut post_stderr = Vec::new();
+                    let stdout = if args.json {
+                        let deps = app.task_dependencies(&task).unwrap_or_else(|error| {
+                            stderr.push(format!("warning: {}", terminal_safe(&error.to_string())));
                             task.depends_on
                                 .iter()
                                 .map(|uid| Dependency {
@@ -2030,68 +2290,370 @@ fn run_in_project(
                                     reason: Some("incomplete_snapshot"),
                                 })
                                 .collect()
-                        })
-                    )))?
-                );
-            } else {
-                println!("{}  {}", task.key, terminal_safe(&task.title));
+                        });
+                        format!(
+                            "{}\n",
+                            serde_json::to_string(&json::ShowOutput::new(
+                                json::TaskOutput::from_task(&project.id, &task, &deps)
+                            ))?
+                        )
+                    } else {
+                        format!("{}  {}\n", task.key, terminal_safe(&task.title))
+                    };
+                    collect_warnings(app, &mut post_stderr);
+                    Ok(LockedOutcome::Done(CommandOutput {
+                        stdout,
+                        post_stderr,
+                        saved_notice: Some("the change was saved"),
+                        error: None,
+                    }))
+                }
+                Cmd::Depends { cmd } => {
+                    let add = matches!(&cmd, DependsCmd::Add { .. });
+                    let (key, prerequisite) = match cmd {
+                        DependsCmd::Add { key, prerequisite }
+                        | DependsCmd::Remove { key, prerequisite } => (key, prerequisite),
+                    };
+                    let key = parse_key(app, &key)?;
+                    check_not_blank(&prerequisite)?;
+                    let target = if !add
+                        && (TaskUid::parse(&prerequisite).is_some()
+                            || app.get_by_key(&key)?.depends_on.contains(&prerequisite))
+                    {
+                        prerequisite
+                    } else {
+                        let target = parse_key(app, &prerequisite)?;
+                        app.dependency_target(&target)?.as_str().to_string()
+                    };
+                    let task = app.change_dependency(&key, &target, add)?;
+                    let stdout = format!("{}  {}\n", task.key, terminal_safe(&task.title));
+                    let mut post_stderr = Vec::new();
+                    collect_warnings(app, &mut post_stderr);
+                    Ok(LockedOutcome::Done(CommandOutput {
+                        stdout,
+                        post_stderr,
+                        saved_notice: Some("the change was saved"),
+                        error: None,
+                    }))
+                }
+                Cmd::Project { .. } | Cmd::Source { .. } => unreachable!("handled above"),
+                Cmd::Add { .. } => unreachable!("prepared before opening the app"),
+                Cmd::Set { key, assignments } => {
+                    let k = parse_key(app, &key)?;
+                    reject_duplicate_names(&assignments)?;
+                    let (cfg, config_path) = load_config_for_app(project, app)?;
+                    let mut changes = TaskChanges::default();
+                    for pair in &assignments {
+                        apply_assignment(
+                            &cfg,
+                            &mut changes,
+                            pair,
+                            &config_path,
+                            AssignmentMode::ExistingTask { today: today(now)? },
+                        )?;
+                    }
+                    let t = app.update(&k, changes)?;
+                    let stdout = format!("{k}  {}\n", terminal_safe(&t.title));
+                    let mut post_stderr = Vec::new();
+                    collect_warnings(app, &mut post_stderr);
+                    Ok(LockedOutcome::Done(CommandOutput {
+                        stdout,
+                        post_stderr,
+                        saved_notice: Some("the change was saved"),
+                        error: None,
+                    }))
+                }
+                Cmd::Ls { .. } => unreachable!("handled above"),
+                Cmd::Edit { key } => {
+                    let k = parse_key(app, &key)?;
+                    let original = app.edit_text(&k)?;
+                    Draft::sweep(&reg.root, std::time::SystemTime::now());
+                    for path in Draft::others(&reg.root, &original.uid) {
+                        stderr.push(format!(
+                            "note: another edit of {k} is still open or was not saved; its text is in {}",
+                            path.display()
+                        ));
+                    }
+                    let draft = Draft::create(&reg.root, &original)?;
+                    Ok(LockedOutcome::Edit {
+                        key: k,
+                        original,
+                        draft,
+                    })
+                }
+                Cmd::Show { .. } => unreachable!("handled above"),
+                Cmd::Done { keys, json } => {
+                    let report =
+                        app.complete_tasks(&resolve_keys(app, &keys, Titles::Match)?, reconciled)?;
+                    Ok(LockedOutcome::Done(format_state_change(
+                        app, report, json, true,
+                    )?))
+                }
+                Cmd::Mv { key, state, json } => {
+                    let k = parse_key(app, &key)?;
+                    let report = app.move_task(&k, &state, reconciled)?;
+                    Ok(LockedOutcome::Done(format_state_change(
+                        app, report, json, false,
+                    )?))
+                }
+                Cmd::Rm { keys } => {
+                    let report = app.delete_many(&resolve_keys(app, &keys, Titles::Refuse)?)?;
+                    let mut stdout = String::new();
+                    for k in &report.keys {
+                        output::push_line(&mut stdout, format_args!("{k} removed"));
+                    }
+                    let mut post_stderr = Vec::new();
+                    collect_warnings(app, &mut post_stderr);
+                    Ok(LockedOutcome::Done(CommandOutput {
+                        stdout,
+                        post_stderr,
+                        saved_notice: (!report.keys.is_empty()).then_some("the change was saved"),
+                        error: report.error.map(Into::into),
+                    }))
+                }
+                Cmd::Adopt => {
+                    // `LocalDbBackend::adopt` is never actually reached: reconcile
+                    // short-circuits `Outcome::Adopt` the moment an observed entry
+                    // already carries a uid, and every row a local-db backend serves
+                    // has one by construction — there are no loose rows for it to
+                    // find. Left unchecked, `adopt_pending` would run to completion
+                    // and print "adopted 0 note(s)", a fake success spec §6
+                    // explicitly rules out. Gate here, on the project's backend
+                    // kind, before the call.
+                    if project.backend == BackendKind::LocalDb {
+                        return Err(
+                            "this backend does not support adopt — a local-db project has no loose notes to adopt; every task is already written with a uid"
+                                .into(),
+                        );
+                    }
+                    let r = app.adopt_pending(now)?;
+                    collect_warnings(app, stderr);
+                    // "adopted 0 note(s)" over a run that held every note back is the
+                    // same fake success the local-db gate above rules out.
+                    if r.adopted + r.copies == 0 && r.held_adoptions > 0 {
+                        return Err(format!(
+                            "no note could be adopted — {} note(s) are held back until the key \
+                             number(s) above are resolved",
+                            r.held_adoptions
+                        )
+                        .into());
+                    }
+                    // A forced `PendingCopy` lands in `copies`, not `adopted` — both
+                    // are notes the user just asked to be given an identity.
+                    let stdout = format!("adopted {} note(s)\n", r.adopted + r.copies);
+                    Ok(LockedOutcome::Done(CommandOutput {
+                        stdout,
+                        post_stderr: Vec::new(),
+                        saved_notice: (r.adopted + r.copies > 0).then_some("the change was saved"),
+                        error: None,
+                    }))
+                }
+                Cmd::Doctor {
+                    cmd: Some(DoctorCmd::RepairState { from, to }),
+                } => {
+                    if report.held_from_list > 0 {
+                        return Err(format!(
+                            "{} task(s) are held back from the list, so the tasks in `{from}` cannot be \
+                             enumerated — resolve the duplicate key(s) above first and run this again",
+                            report.held_from_list
+                        )
+                        .into());
+                    }
+                    // A rejected scan reports no holds at all, so the count above
+                    // cannot speak for a listing this pass never assembled.
+                    if report.scan_rejected.is_some() {
+                        return Err(format!(
+                            "the scan was rejected, so the tasks in `{from}` cannot be enumerated — \
+                             fix the unreadable file(s) named above and run this again"
+                        )
+                        .into());
+                    }
+                    let filter = TaskFilter {
+                        states: vec![from.clone()],
+                        ..Default::default()
+                    };
+                    let keys: Vec<TaskKey> = app
+                        .list_filtered(true, &filter)?
+                        .into_iter()
+                        .map(|s| s.key)
+                        .collect();
+                    let (stdout, saved_notice) = if keys.is_empty() {
+                        (format!("no tasks are in `{from}`\n"), None)
+                    } else {
+                        let moved = app.move_tasks(&keys, &to)?;
+                        (
+                            format!("moved {moved} task(s) from `{from}` to `{to}`\n"),
+                            Some("the change was saved"),
+                        )
+                    };
+                    Ok(LockedOutcome::Done(CommandOutput {
+                        stdout,
+                        post_stderr: Vec::new(),
+                        saved_notice,
+                        error: None,
+                    }))
+                }
+                Cmd::Doctor { cmd: None } => {
+                    let mut stdout = String::new();
+                    output::push_line(
+                        &mut stdout,
+                        format_args!(
+                            "adopted: {}  pending: {}",
+                            report.adopted, report.pending_adoption
+                        ),
+                    );
+                    output::push_line(
+                        &mut stdout,
+                        format_args!("pending deletions: {}", report.pending_deletion),
+                    );
+                    let renumbers = match app.renumber_status() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return Ok(LockedOutcome::Done(CommandOutput {
+                                stdout,
+                                post_stderr: Vec::new(),
+                                saved_notice: None,
+                                error: Some(e.into()),
+                            }));
+                        }
+                    };
+                    output::push_line(
+                        &mut stdout,
+                        format_args!(
+                            "renumbered: {}  pending renumber: {}",
+                            renumbers.recorded, renumbers.pending
+                        ),
+                    );
+                    let stranded = match app.stranded() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return Ok(LockedOutcome::Done(CommandOutput {
+                                stdout,
+                                post_stderr: Vec::new(),
+                                saved_notice: None,
+                                error: Some(e.into()),
+                            }));
+                        }
+                    };
+                    if !stranded.is_empty() {
+                        let mut states: Vec<String> =
+                            stranded.iter().map(|s| terminal_safe(&s.state)).collect();
+                        states.sort_unstable();
+                        states.dedup();
+                        output::push_line(
+                            &mut stdout,
+                            format_args!(
+                                "stranded: {} task(s) in undeclared state(s): {}",
+                                stranded.len(),
+                                states.join(", ")
+                            ),
+                        );
+                        output::push_line(
+                            &mut stdout,
+                            format_args!(
+                                "  nothing can be written to these until they move — \
+                                 `cadet doctor repair-state <from> <to>`"
+                            ),
+                        );
+                    }
+                    if !report.unreadable_paths.is_empty() {
+                        let safe: Vec<String> = report
+                            .unreadable_paths
+                            .iter()
+                            .map(|p| terminal_safe(p))
+                            .collect();
+                        output::push_line(
+                            &mut stdout,
+                            format_args!(
+                                "unreadable files: {}",
+                                cadet_app::format_path_list(&safe)
+                            ),
+                        );
+                    }
+                    if !report.unmaterialised_paths.is_empty() {
+                        let safe: Vec<String> = report
+                            .unmaterialised_paths
+                            .iter()
+                            .map(|p| terminal_safe(p))
+                            .collect();
+                        output::push_line(
+                            &mut stdout,
+                            format_args!(
+                                "not downloaded yet: {}",
+                                cadet_app::format_path_list(&safe)
+                            ),
+                        );
+                    }
+                    if report.scan_rejected.is_some() {
+                        output::push_line(
+                            &mut stdout,
+                            format_args!("scan rejected — see the warning above"),
+                        );
+                    } else if report.incomplete_scan {
+                        output::push_line(
+                            &mut stdout,
+                            format_args!("scan incomplete — see the warning above"),
+                        );
+                    }
+                    Ok(LockedOutcome::Done(CommandOutput {
+                        stdout,
+                        post_stderr: Vec::new(),
+                        saved_notice: None,
+                        error: None,
+                    }))
+                }
+                Cmd::Undo { op, force } => match op {
+                    Some(op) => Ok(LockedOutcome::Done(run_undo_op(app, &op, force, now)?)),
+                    None => {
+                        let refused = |e| undo_refused(app, e);
+                        let next = app.next_undo(force).map_err(refused)?;
+                        Ok(LockedOutcome::UndoPrompt { next, force })
+                    }
+                },
             }
-            print_warnings(&app);
+        },
+    );
+
+    let (outcome, pre_stderr, trailing_warnings) = match outcome {
+        LockedResult::Ok {
+            value,
+            pre_stderr,
+            trailing_warnings,
+        } => (value, pre_stderr, trailing_warnings),
+        LockedResult::Err { error, stderr } => {
+            output::write_stderr_lines(&stderr);
+            return Err(error);
         }
-        Cmd::Depends { cmd } => {
-            let add = matches!(&cmd, DependsCmd::Add { .. });
-            let (key, prerequisite) = match cmd {
-                DependsCmd::Add { key, prerequisite }
-                | DependsCmd::Remove { key, prerequisite } => (key, prerequisite),
-            };
-            let key = parse_key(&app, &key)?;
-            check_not_blank(&prerequisite)?;
-            let target = if !add
-                && (TaskUid::parse(&prerequisite).is_some()
-                    || app.get_by_key(&key)?.depends_on.contains(&prerequisite))
-            {
-                prerequisite
-            } else {
-                let target = parse_key(&app, &prerequisite)?;
-                app.dependency_target(&target)?.as_str().to_string()
-            };
-            let task = app.change_dependency(&key, &target, add)?;
-            println!("{}  {}", task.key, terminal_safe(&task.title));
-            print_warnings(&app);
-        }
-        Cmd::Project { .. } | Cmd::Source { .. } => unreachable!("handled above"),
-        Cmd::Add { .. } => unreachable!("prepared before opening the app"),
-        Cmd::Set { key, assignments } => {
-            let k = parse_key(&app, &key)?;
-            reject_duplicate_names(&assignments)?;
-            let (cfg, config_path) = load_config_for_app(&project, &app)?;
-            let mut changes = TaskChanges::default();
-            for pair in &assignments {
-                apply_assignment(
-                    &cfg,
-                    &mut changes,
-                    pair,
-                    &config_path,
-                    AssignmentMode::ExistingTask { today: today(now)? },
-                )?;
+    };
+    output::write_stderr_lines(&pre_stderr);
+
+    match outcome {
+        LockedOutcome::Done(out) => {
+            if let Err(err) = output::write_stdout(&out.stdout) {
+                output::write_stderr_lines(&out.post_stderr);
+                output::write_stderr_lines(&trailing_warnings);
+                let stdout_err = output::stdout_write_error(err, out.saved_notice);
+                if let Some(cmd_err) = out.error {
+                    output::write_stderr_line(&format!(
+                        "error: {}",
+                        escaped(&stdout_err.to_string(), "\n\t")
+                    ));
+                    return Err(cmd_err);
+                }
+                return Err(stdout_err);
             }
-            let t = app.update(&k, changes)?;
-            println!("{k}  {}", terminal_safe(&t.title));
-            print_warnings(&app);
-        }
-        Cmd::Ls { .. } => unreachable!("handled above"),
-        Cmd::Edit { key } => {
-            let k = parse_key(&app, &key)?;
-            let original = app.edit_text(&k)?;
-            Draft::sweep(&reg.root, std::time::SystemTime::now());
-            for path in Draft::others(&reg.root, &original.uid) {
-                eprintln!(
-                    "note: another edit of {k} is still open or was not saved; its text is in {}",
-                    path.display()
-                );
+            output::write_stderr_lines(&out.post_stderr);
+            output::write_stderr_lines(&trailing_warnings);
+            if let Some(err) = out.error {
+                return Err(err);
             }
-            let draft = Draft::create(&reg.root, &original)?;
-            drop(lock);
+        }
+        LockedOutcome::Edit {
+            key: k,
+            original,
+            draft,
+        } => {
+            output::write_stderr_lines(&trailing_warnings);
             if let Err(e) = spawn_editor(draft.path()) {
                 draft.discard();
                 return Err(e);
@@ -2101,221 +2663,89 @@ fn run_in_project(
             };
             let edited = draft.read().map_err(|e| kept(&e))?;
             if edited == original.text {
-                eprintln!(
+                output::write_stderr_line(&format!(
                     "note: {k} was not changed. If your editor is still open, what you save there goes to {} and not to the task; set $EDITOR to make it wait, such as `code --wait`",
                     draft.path().display()
-                );
+                ));
                 return Ok(());
             }
-            let _lock = lock_project(reg, &project).map_err(|e| kept(&e))?;
-            app.save_edit(&k, original, edited).map_err(|e| match e {
-                AppError::Backend(BackendError::NotFound) => {
-                    kept(&format_args!("{k} is no longer there"))
-                }
-                e => kept(&e),
-            })?;
-            draft.discard();
-            // A fresh clock read: editing can take minutes, and the grace
-            // periods reconcile applies are measured against it.
-            let reconciled = app.reconcile(jiff_now_ms());
-            print_warnings(&app);
-            match reconciled {
-                Ok(report) => {
-                    report_reconcile(&report);
-                }
-                Err(e) => eprintln!(
-                    "⚠ the edit is saved, but the task list could not be refreshed: {}",
-                    terminal_safe(&e.to_string())
-                ),
-            }
-        }
-        Cmd::Show { .. } => unreachable!("handled above"),
-        Cmd::Done { keys, json } => {
-            let report =
-                app.complete_tasks(&resolve_keys(&app, &keys, Titles::Match)?, reconciled)?;
-            print_state_change(&app, report, json, true)?;
-        }
-        Cmd::Mv { key, state, json } => {
-            let k = parse_key(&app, &key)?;
-            let report = app.move_task(&k, &state, reconciled)?;
-            print_state_change(&app, report, json, false)?;
-        }
-        Cmd::Rm { keys } => {
-            let report = app.delete_many(&resolve_keys(&app, &keys, Titles::Refuse)?)?;
-            for k in report.keys {
-                println!("{k} removed");
-            }
-            print_warnings(&app);
-            if let Some(error) = report.error {
-                return Err(error.into());
-            }
-        }
-        Cmd::Adopt => {
-            // `LocalDbBackend::adopt` is never actually reached: reconcile
-            // short-circuits `Outcome::Adopt` the moment an observed entry
-            // already carries a uid, and every row a local-db backend serves
-            // has one by construction — there are no loose rows for it to
-            // find. Left unchecked, `adopt_pending` would run to completion
-            // and print "adopted 0 note(s)", a fake success spec §6
-            // explicitly rules out. Gate here, on the project's backend
-            // kind, before the call.
-            if project.backend == BackendKind::LocalDb {
-                return Err(
-                    "this backend does not support adopt — a local-db project has no loose notes to adopt; every task is already written with a uid"
-                        .into(),
-                );
-            }
-            let r = app.adopt_pending(now)?;
-            print_warnings(&app);
-            // "adopted 0 note(s)" over a run that held every note back is the
-            // same fake success the local-db gate above rules out.
-            if r.adopted + r.copies == 0 && r.held_adoptions > 0 {
-                return Err(format!(
-                    "no note could be adopted — {} note(s) are held back until the key \
-                     number(s) above are resolved",
-                    r.held_adoptions
-                )
-                .into());
-            }
-            // A forced `PendingCopy` lands in `copies`, not `adopted` — both
-            // are notes the user just asked to be given an identity.
-            println!("adopted {} note(s)", r.adopted + r.copies);
-        }
-        Cmd::Doctor {
-            cmd: Some(DoctorCmd::RepairState { from, to }),
-        } => {
-            if report.held_from_list > 0 {
-                return Err(format!(
-                    "{} task(s) are held back from the list, so the tasks in `{from}` cannot be \
-                     enumerated — resolve the duplicate key(s) above first and run this again",
-                    report.held_from_list
-                )
-                .into());
-            }
-            // A rejected scan reports no holds at all, so the count above
-            // cannot speak for a listing this pass never assembled.
-            if report.scan_rejected.is_some() {
-                return Err(format!(
-                    "the scan was rejected, so the tasks in `{from}` cannot be enumerated — \
-                     fix the unreadable file(s) named above and run this again"
-                )
-                .into());
-            }
-            let filter = TaskFilter {
-                states: vec![from.clone()],
-                ..Default::default()
-            };
-            let keys: Vec<TaskKey> = app
-                .list_filtered(true, &filter)?
-                .into_iter()
-                .map(|s| s.key)
-                .collect();
-            if keys.is_empty() {
-                println!("no tasks are in `{from}`");
-            } else {
-                let moved = app.move_tasks(&keys, &to)?;
-                println!("moved {moved} task(s) from `{from}` to `{to}`");
-            }
-        }
-        Cmd::Doctor { cmd: None } => {
-            println!(
-                "adopted: {}  pending: {}",
-                report.adopted, report.pending_adoption
-            );
-            println!("pending deletions: {}", report.pending_deletion);
-            let renumbers = app.renumber_status()?;
-            println!(
-                "renumbered: {}  pending renumber: {}",
-                renumbers.recorded, renumbers.pending
-            );
-            let stranded = app.stranded()?;
-            if !stranded.is_empty() {
-                let mut states: Vec<String> =
-                    stranded.iter().map(|s| terminal_safe(&s.state)).collect();
-                states.sort_unstable();
-                states.dedup();
-                println!(
-                    "stranded: {} task(s) in undeclared state(s): {}",
-                    stranded.len(),
-                    states.join(", ")
-                );
-                println!(
-                    "  nothing can be written to these until they move — \
-                     `cadet doctor repair-state <from> <to>`"
-                );
-            }
-            if !report.unreadable_paths.is_empty() {
-                let safe: Vec<String> = report
-                    .unreadable_paths
-                    .iter()
-                    .map(|p| terminal_safe(p))
-                    .collect();
-                println!("unreadable files: {}", cadet_app::format_path_list(&safe));
-            }
-            if !report.unmaterialised_paths.is_empty() {
-                let safe: Vec<String> = report
-                    .unmaterialised_paths
-                    .iter()
-                    .map(|p| terminal_safe(p))
-                    .collect();
-                println!("not downloaded yet: {}", cadet_app::format_path_list(&safe));
-            }
-            if report.scan_rejected.is_some() {
-                println!("scan rejected — see the warning above");
-            } else if report.incomplete_scan {
-                println!("scan incomplete — see the warning above");
-            }
-        }
-        Cmd::Undo { op, force } => {
-            let refused = |e| undo_refused(&app, e);
-            let (lock, op) = match op {
-                Some(op) => (lock, op),
-                None => {
-                    let next = app.next_undo(force).map_err(refused)?;
-                    // Others may write while the question stands; the id shows if they did.
-                    drop(lock);
-                    eprintln!("the last change is {}", undo_line(&next));
-                    if !prompt::is_interactive() {
-                        return Err(format!(
-                            "nothing was changed — `cadet undo --op {}{}` takes it back",
-                            short_id(&next.id),
-                            if force { " --force" } else { "" },
-                        )
-                        .into());
+            let lock = lock_project(reg, &project).map_err(|e| kept(&e))?;
+            match with_locked_app(reg, &project, lock, false, None, |app, stderr| {
+                app.save_edit(&k, original, edited).map_err(|e| match e {
+                    AppError::Backend(BackendError::NotFound) => {
+                        format!("{k} is no longer there")
                     }
-                    if !prompt::confirm("take it back?")? {
-                        return Err("nothing was changed".into());
+                    e => e.to_string(),
+                })?;
+                draft.discard();
+                // A fresh clock read: editing can take minutes, and the grace
+                // periods reconcile applies are measured against it.
+                let reconciled = app.reconcile(jiff_now_ms());
+                collect_warnings(app, stderr);
+                match reconciled {
+                    Ok(report) => {
+                        collect_reconcile_warnings(&report, stderr);
                     }
-                    (lock_project(reg, &project)?, next.id)
+                    Err(e) => stderr.push(format!(
+                        "⚠ the edit is saved, but the task list could not be refreshed: {}",
+                        terminal_safe(&e.to_string())
+                    )),
                 }
-            };
-            let undone = app.undo_change(Some(&op), force).map_err(refused)?;
-            // `undo` removes the files its operation created, which is not the
-            // kind of transient absence the reconcile grace period exists to
-            // protect against. Reconcile immediately, treating any
-            // uid observed absent for the first time as deleted at once
-            // rather than pending — but ONLY a fresh absence: a task that
-            // was already mid pending-deletion for an unrelated reason keeps
-            // its own grace period untouched. `clear_index` would wipe that
-            // unrelated task's tracking wholesale, dropping it from `list()`
-            // without ever formally deleting it.
-            let refreshed = app.reconcile_after_undo(now);
-            drop(lock);
-            // The undo has happened. A failure would invite a retry, and that would undo the
-            // command before it as well.
-            let _ = std::io::Write::write_all(&mut std::io::stdout(), b"reverted\n");
-            eprintln!("took back {}", undo_line(&undone));
-            match refreshed {
-                Ok(report) if report.scan_rejected.is_some() => {
-                    report_reconcile(&report);
+                Ok(())
+            }) {
+                LockedResult::Ok {
+                    pre_stderr,
+                    trailing_warnings,
+                    ..
+                } => {
+                    output::write_stderr_lines(&pre_stderr);
+                    output::write_stderr_lines(&trailing_warnings);
                 }
-                Ok(_) => {}
-                Err(e) => eprintln!(
-                    "⚠ the undo is done, but the task list could not be refreshed: {}",
-                    terminal_safe(&e.to_string())
-                ),
+                LockedResult::Err { error, stderr } => {
+                    output::write_stderr_lines(&stderr);
+                    return Err(kept(&error).into());
+                }
             }
-            print_warnings(&app);
+        }
+        LockedOutcome::UndoPrompt { next, force } => {
+            output::write_stderr_lines(&trailing_warnings);
+            // Others may write while the question stands; the id shows if they did.
+            output::write_stderr_line(&format!("the last change is {}", undo_line(&next)));
+            if !prompt::is_interactive() {
+                return Err(format!(
+                    "nothing was changed — `cadet undo --op {}{}` takes it back",
+                    short_id(&next.id),
+                    if force { " --force" } else { "" },
+                )
+                .into());
+            }
+            if !prompt::confirm("take it back?")? {
+                return Err("nothing was changed".into());
+            }
+            let lock = lock_project(reg, &project)?;
+            let undo_now = jiff_now_ms();
+            match with_locked_app(reg, &project, lock, false, None, |app, _stderr| {
+                run_undo_op(app, &next.id, force, undo_now)
+            }) {
+                LockedResult::Ok {
+                    value: out,
+                    pre_stderr,
+                    trailing_warnings,
+                } => {
+                    output::write_stderr_lines(&pre_stderr);
+                    if let Err(err) = output::write_stdout(&out.stdout) {
+                        output::write_stderr_lines(&out.post_stderr);
+                        output::write_stderr_lines(&trailing_warnings);
+                        return Err(output::stdout_write_error(err, out.saved_notice));
+                    }
+                    output::write_stderr_lines(&out.post_stderr);
+                    output::write_stderr_lines(&trailing_warnings);
+                }
+                LockedResult::Err { error, stderr } => {
+                    output::write_stderr_lines(&stderr);
+                    return Err(error);
+                }
+            }
         }
     }
     Ok(())

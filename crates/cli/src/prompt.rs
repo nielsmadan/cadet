@@ -28,7 +28,7 @@ pub fn ask_hidden(label: &str) -> std::io::Result<String> {
     err.flush()?;
     let typed = read_hidden(&mut std::io::stdin().lock());
     drop(raw);
-    eprintln!();
+    crate::output::write_stderr_line("");
     match typed? {
         Some(typed) => Ok(typed),
         None => {

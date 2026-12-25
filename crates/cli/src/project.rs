@@ -329,17 +329,34 @@ impl WorkflowFile {
     }
 }
 
-fn read_workflow(reg: &Registry, id: Option<&str>) -> Result<WorkflowFile, String> {
+fn read_workflow(
+    reg: &Registry,
+    id: Option<&str>,
+    stderr: &mut Vec<String>,
+) -> Result<WorkflowFile, String> {
     let cwd = std::env::current_dir().ok();
     let project = crate::dirmatch::resolve(reg, id, cwd.as_deref())?.project;
     let lock = crate::lock_project(reg, &project).map_err(|e| e.to_string())?;
     let (src, source) = match project.backend {
         BackendKind::Remote => {
-            let backend = crate::open_remote(reg, &project).map_err(|e| e.to_string())?;
+            let opened = match cadet_sources::open_remote(reg, &project) {
+                Ok(opened) => opened,
+                Err(e) => {
+                    drop(lock);
+                    return Err(e.to_string());
+                }
+            };
+            crate::collect_notes(&opened.warnings, stderr);
+            let backend = opened.backend;
             let loaded = backend.load_project_toml();
-            crate::print_remote_warnings(&backend);
-            let (src, version) =
-                loaded.map_err(|e| crate::project_error(&project, e).to_string())?;
+            crate::collect_remote_warnings(&backend, stderr);
+            let (src, version) = match loaded {
+                Ok(pair) => pair,
+                Err(e) => {
+                    drop(lock);
+                    return Err(crate::project_error(&project, e).to_string());
+                }
+            };
             let display = project.config_display();
             (
                 src,
@@ -430,23 +447,32 @@ fn known_states(wf: &Workflow) -> String {
     wf.states.join(", ")
 }
 
-fn open_workflow_app(reg: &Registry, f: &WorkflowFile) -> Result<cadet_app::App, String> {
+fn open_workflow_app(
+    reg: &Registry,
+    f: &WorkflowFile,
+    stderr: &mut Vec<String>,
+) -> Result<cadet_app::App, String> {
     let remote = match &f.source {
         WorkflowSource::Remote { backend, .. } => Some((**backend).clone()),
         WorkflowSource::Local(_) => None,
     };
-    crate::open_app_with_remote(reg, &f.project, &f.lock, remote).map_err(|e| e.to_string())
+    crate::open_app_with_remote(reg, &f.project, &f.lock, remote, stderr).map_err(|e| e.to_string())
 }
 
 /// The tasks currently in `state`, with a fresh index behind them. The
 /// callers rewrite the workflow around what this returns, so a listing short
 /// by a held row would strand that task in a state nothing declares.
-fn tasks_in(reg: &Registry, f: &WorkflowFile, state: &str) -> Result<Vec<TaskKey>, String> {
-    let app = open_workflow_app(reg, f)?;
+fn tasks_in(
+    reg: &Registry,
+    f: &WorkflowFile,
+    state: &str,
+    stderr: &mut Vec<String>,
+) -> Result<Vec<TaskKey>, String> {
+    let app = open_workflow_app(reg, f, stderr)?;
     let report = app
         .reconcile(crate::jiff_now_ms())
         .map_err(|e| e.to_string())?;
-    crate::print_warnings(&app);
+    crate::collect_warnings(&app, stderr);
     if report.held_from_list > 0 {
         return Err(format!(
             "{} task(s) are held back from the list, so the tasks in `{state}` cannot be \
@@ -474,19 +500,33 @@ fn tasks_in(reg: &Registry, f: &WorkflowFile, state: &str) -> Result<Vec<TaskKey
         .collect())
 }
 
-fn move_them(reg: &Registry, f: &WorkflowFile, keys: &[TaskKey], to: &str) -> Result<(), String> {
-    let app = open_workflow_app(reg, f)?;
-    let _warnings = crate::WarnAtExit(&app);
+fn move_them(
+    reg: &Registry,
+    f: &WorkflowFile,
+    keys: &[TaskKey],
+    to: &str,
+    stdout: &mut String,
+    stderr: &mut Vec<String>,
+) -> Result<(), String> {
+    let app = open_workflow_app(reg, f, stderr)?;
+    let _warnings = crate::CollectWarnings(&app, stderr);
     let moved = app.move_tasks(keys, to).map_err(|e| e.to_string())?;
-    crate::print_warnings(&app);
-    println!("moved {moved} task(s) to `{to}`");
+    crate::output::push_line(stdout, format_args!("moved {moved} task(s) to `{to}`"));
     Ok(())
 }
 
 fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
     match cmd {
         StateCmd::Ls { id } => {
-            let f = read_workflow(reg, id.as_deref())?;
+            let mut stderr = Vec::new();
+            let f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+                Ok(f) => f,
+                Err(e) => {
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
+            let mut out = String::new();
             for s in &f.workflow.states {
                 let mut notes = vec![];
                 if *s == f.workflow.initial {
@@ -496,24 +536,40 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
                     notes.push("terminal");
                 }
                 match notes.is_empty() {
-                    true => println!("{s}"),
-                    false => println!("{s}  ({})", notes.join(", ")),
+                    true => crate::output::push_line(&mut out, format_args!("{s}")),
+                    false => crate::output::push_line(
+                        &mut out,
+                        format_args!("{s}  ({})", notes.join(", ")),
+                    ),
                 }
             }
-            Ok(())
+            drop(f);
+            crate::output::write_stderr_lines(&stderr);
+            crate::output::write_stdout(&out)
+                .map_err(|e| crate::output::stdout_write_error(e, None).to_string())
         }
         StateCmd::SetDefault { id } => {
-            let f = read_workflow(reg, id.as_deref())?;
+            let mut stderr = Vec::new();
+            let f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+                Ok(f) => f,
+                Err(e) => {
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
+            let project_id = f.project.id.clone();
+            let workflow = f.workflow.clone();
+            drop(f);
+            crate::output::write_stderr_lines(&stderr);
             reg.update(|reg| {
-                reg.workflow = Some(f.workflow.clone());
+                reg.workflow = Some(workflow.clone());
                 Ok(())
             })?;
-            println!(
-                "new projects will use `{}`'s workflow: {}",
-                f.project.id,
-                known_states(&f.workflow)
-            );
-            Ok(())
+            crate::output::write_stdout_line(&format!(
+                "new projects will use `{project_id}`'s workflow: {}",
+                known_states(&workflow)
+            ))
+            .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
         }
         StateCmd::Add {
             state,
@@ -522,21 +578,35 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             before,
             terminal,
         } => {
-            let mut f = read_workflow(reg, id.as_deref())?;
+            let mut stderr = Vec::new();
+            let mut f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+                Ok(f) => f,
+                Err(e) => {
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
             let mut wf = f.workflow.clone();
             if wf.states.contains(&state) {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
                 return Err(format!("`{state}` is already a state"));
             }
             let anchor = after.as_ref().or(before.as_ref());
             let at = match anchor {
                 None => wf.states.len(),
                 Some(a) => {
-                    let i = wf.states.iter().position(|s| s == a).ok_or_else(|| {
-                        format!(
-                            "unknown state `{a}` — declared state(s): {}",
-                            known_states(&wf)
-                        )
-                    })?;
+                    let i = match wf.states.iter().position(|s| s == a) {
+                        Some(i) => i,
+                        None => {
+                            drop(f);
+                            crate::output::write_stderr_lines(&stderr);
+                            return Err(format!(
+                                "unknown state `{a}` — declared state(s): {}",
+                                known_states(&wf)
+                            ));
+                        }
+                    };
                     if after.is_some() { i + 1 } else { i }
                 }
             };
@@ -544,41 +614,83 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             if terminal {
                 wf.terminal.push(state.clone());
             }
-            write_workflow(&mut f, &wf)?;
-            println!("added `{state}` — states are now: {}", known_states(&wf));
-            Ok(())
+            if let Err(e) = write_workflow(&mut f, &wf) {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                return Err(e);
+            }
+            drop(f);
+            crate::output::write_stderr_lines(&stderr);
+            crate::output::write_stdout_line(&format!(
+                "added `{state}` — states are now: {}",
+                known_states(&wf)
+            ))
+            .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
         }
         StateCmd::Rm {
             state,
             id,
             mut move_to,
         } => loop {
-            let mut f = read_workflow(reg, id.as_deref())?;
+            let mut stderr = Vec::new();
+            let mut f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+                Ok(f) => f,
+                Err(e) => {
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
             let mut wf = f.workflow.clone();
             if !wf.states.contains(&state) {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
                 return Err(format!(
                     "unknown state `{state}` — declared state(s): {}",
                     known_states(&wf)
                 ));
             }
             if wf.initial == state {
+                let display = f.display();
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
                 return Err(format!(
-                    "`{state}` is where new tasks start — set another `initial` in {} first",
-                    f.display()
+                    "`{state}` is where new tasks start — set another `initial` in {display} first"
                 ));
             }
             if wf.states.len() == 1 {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
                 return Err("a workflow needs at least one state".to_string());
             }
-            let holders = tasks_in(reg, &f, &state)?;
+            let mut stdout = String::new();
+            let holders = match tasks_in(reg, &f, &state, &mut stderr) {
+                Ok(h) => h,
+                Err(e) => {
+                    drop(f);
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
             if !holders.is_empty() {
                 if move_to.is_none() && prompt::is_interactive() {
                     drop(f);
+                    crate::output::write_stderr_lines(&stderr);
                     move_to = Some(resolve_destination(&wf, &state, None, holders.len())?);
                     continue;
                 }
-                let dest = resolve_destination(&wf, &state, move_to, holders.len())?;
-                move_them(reg, &f, &holders, &dest)?;
+                let dest = match resolve_destination(&wf, &state, move_to, holders.len()) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        drop(f);
+                        crate::output::write_stderr_lines(&stderr);
+                        return Err(e);
+                    }
+                };
+                if let Err(err) = move_them(reg, &f, &holders, &dest, &mut stdout, &mut stderr) {
+                    drop(f);
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(err);
+                }
             }
             wf.states.retain(|s| *s != state);
             wf.terminal.retain(|s| *s != state);
@@ -586,30 +698,81 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             for allowed in wf.transitions.values_mut() {
                 allowed.retain(|s| *s != state);
             }
-            write_workflow(&mut f, &wf)?;
-            println!("removed `{state}` — states are now: {}", known_states(&wf));
+            if let Err(err) = write_workflow(&mut f, &wf) {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                if let Err(out_err) = crate::output::write_stdout(&stdout) {
+                    crate::output::write_stderr_line(&format!(
+                        "error: {}",
+                        crate::output::stdout_write_error(
+                            out_err,
+                            crate::output::SAVED.filter(|_| !stdout.is_empty())
+                        )
+                    ));
+                }
+                return Err(err);
+            }
+            drop(f);
+            crate::output::write_stderr_lines(&stderr);
+            crate::output::push_line(
+                &mut stdout,
+                format_args!("removed `{state}` — states are now: {}", known_states(&wf)),
+            );
+            crate::output::write_stdout(&stdout).map_err(|e| {
+                crate::output::stdout_write_error(e, crate::output::SAVED).to_string()
+            })?;
             break Ok(());
         },
         StateCmd::Rename { from, to, id } => {
-            let mut f = read_workflow(reg, id.as_deref())?;
+            let mut stderr = Vec::new();
+            let mut f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+                Ok(f) => f,
+                Err(e) => {
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
             if !f.workflow.states.contains(&from) {
+                let states = known_states(&f.workflow);
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
                 return Err(format!(
-                    "unknown state `{from}` — declared state(s): {}",
-                    known_states(&f.workflow)
+                    "unknown state `{from}` — declared state(s): {states}"
                 ));
             }
             if f.workflow.states.contains(&to) {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
                 return Err(format!(
                     "`{to}` already exists — use `cadet project state rm {from} --move-to {to}` to merge them"
                 ));
             }
             // Enumerated before the widened workflow lands, or a refusal here
             // leaves `to` declared and defeats the retry it asks for.
-            let holders = tasks_in(reg, &f, &from)?;
+            let holders = match tasks_in(reg, &f, &from, &mut stderr) {
+                Ok(h) => h,
+                Err(e) => {
+                    drop(f);
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
 
-            let app = open_workflow_app(reg, &f)?;
-            app.check_can_move(&holders, &to)
-                .map_err(|e| e.to_string())?;
+            let app = match open_workflow_app(reg, &f, &mut stderr) {
+                Ok(a) => a,
+                Err(e) => {
+                    drop(f);
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = app.check_can_move(&holders, &to) {
+                drop(app);
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                return Err(e.to_string());
+            }
+            drop(app);
 
             // The new name is declared before any task moves into it, because
             // a move into an undeclared state is exactly what strands tasks.
@@ -626,14 +789,21 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             if widened.terminal.contains(&from) {
                 widened.terminal.push(to.clone());
             }
-            write_workflow(&mut f, &widened)?;
+            if let Err(e) = write_workflow(&mut f, &widened) {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                return Err(e);
+            }
 
-            if !holders.is_empty() {
-                move_them(reg, &f, &holders, &to).map_err(|e| {
-                    format!(
-                        "{e} — `{to}` is now declared alongside `{from}`; finish with `cadet project state rm {from} --move-to {to}`"
-                    )
-                })?;
+            let mut stdout = String::new();
+            if !holders.is_empty()
+                && let Err(e) = move_them(reg, &f, &holders, &to, &mut stdout, &mut stderr)
+            {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                return Err(format!(
+                    "{e} — `{to}` is now declared alongside `{from}`; finish with `cadet project state rm {from} --move-to {to}`"
+                ));
             }
 
             let mut wf = widened;
@@ -652,13 +822,27 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
                     }
                 }
             }
-            write_workflow(&mut f, &wf).map_err(|e| {
-                format!(
+            if let Err(e) = write_workflow(&mut f, &wf) {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                if let Err(out_err) = crate::output::write_stdout(&stdout) {
+                    crate::output::write_stderr_line(&format!(
+                        "error: {}",
+                        crate::output::stdout_write_error(
+                            out_err,
+                            crate::output::SAVED.filter(|_| !stdout.is_empty())
+                        )
+                    ));
+                }
+                return Err(format!(
                     "{e} — `{to}` is now declared alongside `{from}`; finish with `cadet project state rm {from} --move-to {to}`"
-                )
-            })?;
-            println!("renamed `{from}` to `{to}`");
-            Ok(())
+                ));
+            }
+            drop(f);
+            crate::output::write_stderr_lines(&stderr);
+            crate::output::push_line(&mut stdout, format_args!("renamed `{from}` to `{to}`"));
+            crate::output::write_stdout(&stdout)
+                .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
         }
     }
 }
@@ -682,10 +866,11 @@ fn resolve_destination(
     let dest = match move_to {
         Some(d) => d,
         None if prompt::is_interactive() => {
-            println!(
+            crate::output::write_stdout_line(&format!(
                 "{count} task(s) are in `{removing}`. Move them to which state? ({})",
                 candidates.join(", ")
-            );
+            ))
+            .map_err(|e| crate::output::stdout_write_error(e, None).to_string())?;
             prompt::ask("state", candidates.first().copied()).map_err(|e| e.to_string())?
         }
         None => {
@@ -712,11 +897,12 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
         ProjectCmd::Which => which(&reg),
         ProjectCmd::Root { path } => match path {
             None => {
-                match reg.project_root() {
-                    Some(p) => println!("{}", p.display()),
-                    None => println!("(not set) — pass a path to set it"),
-                }
-                Ok(())
+                let line = match reg.project_root() {
+                    Some(p) => p.display().to_string(),
+                    None => "(not set) — pass a path to set it".to_string(),
+                };
+                crate::output::write_stdout_line(&line)
+                    .map_err(|e| crate::output::stdout_write_error(e, None).to_string())
             }
             Some(p) => {
                 let resolved = resolve_path(&p)?;
@@ -724,8 +910,11 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
                     reg.set_project_root(resolved.clone());
                     Ok(())
                 })?;
-                println!("project root set to {}", resolved.display());
-                Ok(())
+                crate::output::write_stdout_line(&format!(
+                    "project root set to {}",
+                    resolved.display()
+                ))
+                .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
             }
         },
         ProjectCmd::Use { id } => {
@@ -733,17 +922,19 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
                 return Err(unknown_project(&reg, &id));
             }
             reg.update(|reg| reg.set_default(&id))?;
-            println!("default project is now `{id}`");
-            Ok(())
+            crate::output::write_stdout_line(&format!("default project is now `{id}`"))
+                .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
         }
         ProjectCmd::Rm { id } if reg.split_source_id(&id).is_some() => {
             cadet_sources::forget_project(&mut reg, &id, crate::announce_wait)
                 .map_err(|e| e.to_string())?;
-            println!("forgot project `{id}` — its remote data was not touched");
-            Ok(())
+            crate::output::write_stdout_line(&format!(
+                "forgot project `{id}` — its remote data was not touched"
+            ))
+            .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
         }
         ProjectCmd::Rm { id } => {
-            let _lock = reg
+            let lock = reg
                 .find(&id)
                 .map(|project| crate::lock_project(&reg, project))
                 .transpose()
@@ -764,24 +955,26 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
                 credentials::remove_project_token(&reg.root, &id)?;
                 Ok(was_default)
             })?;
+            drop(lock);
             let untouched = if removed_backend == Some(BackendKind::Remote) {
                 "its remote data was not touched"
             } else {
                 "its files were not touched"
             };
-            if !was_default {
-                println!("forgot project `{id}` — {untouched}");
+            let line = if !was_default {
+                format!("forgot project `{id}` — {untouched}")
             } else {
                 match &reg.default {
-                    Some(new_default) => println!(
+                    Some(new_default) => format!(
                         "forgot project `{id}` — {untouched}; default project is now `{new_default}`"
                     ),
                     None => {
-                        println!("forgot project `{id}` — {untouched}; no default project is set")
+                        format!("forgot project `{id}` — {untouched}; no default project is set")
                     }
                 }
-            }
-            Ok(())
+            };
+            crate::output::write_stdout_line(&line)
+                .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
         }
         ProjectCmd::Add {
             id,
@@ -892,13 +1085,15 @@ fn dirs_cmd(reg: &mut Registry, id: &str, add: &[String], rm: &[String]) -> Resu
     }
     if add.is_empty() && rm.is_empty() {
         let project = reg.find(id).ok_or_else(|| unknown_project(reg, id))?;
+        let mut out = String::new();
         if project.dirs.is_empty() {
-            println!("(none)");
+            crate::output::push_line(&mut out, format_args!("(none)"));
         }
         for d in &project.dirs {
-            println!("{}", d.display());
+            crate::output::push_line(&mut out, format_args!("{}", d.display()));
         }
-        return Ok(());
+        return crate::output::write_stdout(&out)
+            .map_err(|e| crate::output::stdout_write_error(e, None).to_string());
     }
 
     let n = reg.update(|reg| {
@@ -927,11 +1122,11 @@ fn dirs_cmd(reg: &mut Registry, id: &str, add: &[String], rm: &[String]) -> Resu
         reg.upsert_project(project);
         Ok(n)
     })?;
-    println!(
+    crate::output::write_stdout_line(&format!(
         "`{id}` now has {n} director{}",
         if n == 1 { "y" } else { "ies" }
-    );
-    Ok(())
+    ))
+    .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
 }
 
 fn which(reg: &Registry) -> Result<(), String> {
@@ -939,21 +1134,24 @@ fn which(reg: &Registry) -> Result<(), String> {
     // The same resolver the real commands use, so this cannot report one
     // thing while `cadet add` does another.
     let sel = crate::dirmatch::resolve(reg, None, cwd.as_deref())?;
-    println!("{}  ({})", sel.project.id, sel.source.describe());
-    Ok(())
+    crate::output::write_stdout_line(&format!("{}  ({})", sel.project.id, sel.source.describe()))
+        .map_err(|e| crate::output::stdout_write_error(e, None).to_string())
 }
 
 fn list(reg: &Registry) -> Result<(), String> {
     if reg.projects.is_empty() && reg.sources.is_empty() && reg.sources_error.is_none() {
-        println!("no projects — run `cadet project add <id>`");
-        return Ok(());
+        return crate::output::write_stdout_line("no projects — run `cadet project add <id>`")
+            .map_err(|e| crate::output::stdout_write_error(e, None).to_string());
     }
+    let mut out = String::new();
     for p in &reg.projects {
-        print_project(reg, p, &location(p));
+        push_project(&mut out, reg, p, &location(p));
         for d in &p.dirs {
-            println!("{:<24}dir: {}", "", d.display());
+            crate::output::push_line(&mut out, format_args!("{:<24}dir: {}", "", d.display()));
         }
     }
+    crate::output::write_stdout(&out)
+        .map_err(|e| crate::output::stdout_write_error(e, None).to_string())?;
     list_source_projects(reg)
 }
 
@@ -1003,20 +1201,24 @@ fn left_behind(old: &Project) -> String {
     )
 }
 
-fn print_project(reg: &Registry, p: &Project, location: &str) {
+fn push_project(out: &mut String, reg: &Registry, p: &Project, location: &str) {
     let marker = if reg.default.as_deref() == Some(p.id.as_str()) {
         "*"
     } else {
         " "
     };
-    println!("{marker} {:<12} {:<9} {location}", p.id, p.backend.as_str());
+    crate::output::push_line(
+        out,
+        format_args!("{marker} {:<12} {:<9} {location}", p.id, p.backend.as_str()),
+    );
 }
 
 fn list_source_projects(reg: &Registry) -> Result<(), String> {
     if let Some(error) = &reg.sources_error {
-        eprintln!("⚠ {error}");
+        crate::output::write_stderr_line(&format!("⚠ {error}"));
     }
     let sources = cadet_sources::known_sources(reg).map_err(|e| e.to_string())?;
+    let mut out = String::new();
     for source in &sources {
         for known in &source.projects {
             let url = known.project.url.as_deref().unwrap_or_default();
@@ -1025,22 +1227,32 @@ fn list_source_projects(reg: &Registry) -> Result<(), String> {
             } else {
                 "  (no longer listed)"
             };
-            print_project(reg, &known.project, &format!("{url}{note}"));
+            push_project(&mut out, reg, &known.project, &format!("{url}{note}"));
         }
     }
+    crate::output::write_stdout(&out)
+        .map_err(|e| crate::output::stdout_write_error(e, None).to_string())?;
     for source in &sources {
         match (&source.config, source.synced_ms) {
-            (Err(error), _) => eprintln!("⚠ {}", crate::terminal_safe(error)),
-            (Ok(_), Some(ms)) => println!(
+            (Err(error), _) => {
+                crate::output::write_stderr_line(&format!("⚠ {}", crate::terminal_safe(error)))
+            }
+            (Ok(_), Some(ms)) => crate::output::write_stdout_line(&format!(
                 "source `{}`: projects as of {}",
                 source.name,
                 crate::local_time(ms)
-            ),
-            (Ok(_), None) => println!("source `{}`: has not listed its projects yet", source.name),
+            ))
+            .map_err(|e| crate::output::stdout_write_error(e, None).to_string())?,
+            (Ok(_), None) => crate::output::write_stdout_line(&format!(
+                "source `{}`: has not listed its projects yet",
+                source.name
+            ))
+            .map_err(|e| crate::output::stdout_write_error(e, None).to_string())?,
         }
     }
     if !sources.is_empty() {
-        println!("`cadet source ls` asks again");
+        crate::output::write_stdout_line("`cadet source ls` asks again")
+            .map_err(|e| crate::output::stdout_write_error(e, None).to_string())?;
     }
     Ok(())
 }
@@ -1302,7 +1514,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         return Err(format!("id `{id}` yields no usable prefix — pass --prefix"));
     }
 
-    let _lock = lock_registration(reg, &id, registered.as_ref())?;
+    let lock = lock_registration(reg, &id, registered.as_ref())?;
     let still_there = || {
         let now = project.place().filter(|now| now.is_same(&place));
         now.ok_or_else(|| {
@@ -1354,6 +1566,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
             ..project
         },
     )?;
+    drop(lock);
     let (action, at) = match (moved, &registered, is_readd) {
         (Some(_), _, _) => ("moved", "to"),
         (None, Some(_), _) => ("updated", "at"),
@@ -1361,8 +1574,11 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         (None, None, false) => ("created", "at"),
     };
     let left = moved.map(left_behind).unwrap_or_default();
-    println!("{action} project `{id}` {at} {}{left}", root.display());
-    Ok(())
+    crate::output::write_stdout_line(&format!(
+        "{action} project `{id}` {at} {}{left}",
+        root.display()
+    ))
+    .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
 }
 
 struct RemoteProjectArgs {
@@ -1527,7 +1743,7 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
         remote.create_project(&body).map_err(|e| e.to_string())?;
     }
 
-    let _lock = lock_registration(reg, &id, registered.as_ref())?;
+    let lock = lock_registration(reg, &id, registered.as_ref())?;
     if moved.is_some() && reg.index_path().exists() {
         let index = SqliteIndex::open(&reg.index_path()).map_err(|e| e.to_string())?;
         index.purge_project(&id).map_err(|e| e.to_string())?;
@@ -1545,14 +1761,16 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
             }
         }
     })?;
+    drop(lock);
     let action = if existed { "attached" } else { "created" };
     let left = moved.map(left_behind).unwrap_or_default();
-    if remote_id != id {
-        println!("{action} remote project `{id}` ({remote_id}) at {url}{left}");
+    let line = if remote_id != id {
+        format!("{action} remote project `{id}` ({remote_id}) at {url}{left}")
     } else {
-        println!("{action} remote project `{id}` at {url}{left}");
-    }
-    Ok(())
+        format!("{action} remote project `{id}` at {url}{left}")
+    };
+    crate::output::write_stdout_line(&line)
+        .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
 }
 
 fn resolve_remote_metadata(
@@ -1622,8 +1840,8 @@ mod tests {
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
             if std::fs::read_dir(&locked).is_ok() {
                 let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
-                eprintln!(
-                    "skipped: this user reads a 0o000 directory, so the unreadable-directory guard was never exercised"
+                crate::output::write_stderr_line(
+                    "skipped: this user reads a 0o000 directory, so the unreadable-directory guard was never exercised",
                 );
                 return None;
             }
