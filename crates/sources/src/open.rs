@@ -50,7 +50,12 @@ pub fn open_cached(reg: &Registry, project: &Project) -> Result<Option<App>, Ope
     {
         return Ok(None);
     }
-    Ok(Some(App::only_cached(index, project.id.clone())))
+    let app = if project.backend == cadet_registry::BackendKind::Remote {
+        App::only_cached_remote(index, project.id.clone())
+    } else {
+        App::only_cached(index, project.id.clone())
+    };
+    Ok(Some(app))
 }
 
 pub fn open_project(

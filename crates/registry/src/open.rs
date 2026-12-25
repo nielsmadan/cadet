@@ -24,7 +24,137 @@ pub fn load_project_config(project: &Project) -> Result<(ProjectConfig, PathBuf)
     Ok((cfg, config_path))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixCheck {
+    pub owner: Option<String>,
+    pub unreadable: Vec<String>,
+}
+
 impl Registry {
+    fn open_index_if_present(&self) -> Result<Option<SqliteIndex>, String> {
+        let path = self.index_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        SqliteIndex::open(&path)
+            .map(Some)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))
+    }
+
+    fn project_prefix_with_index(
+        project: &Project,
+        index: Option<&SqliteIndex>,
+    ) -> Result<Option<String>, String> {
+        match project.backend {
+            BackendKind::Markdown | BackendKind::LocalDb => load_project_config(project)
+                .map(|(cfg, _)| Some(cfg.prefix))
+                .map_err(|e| format!("project `{}`: {e}", project.id)),
+            BackendKind::Remote => {
+                let Some(index) = index else {
+                    return Ok(None);
+                };
+                let Some(raw) = index
+                    .cached_project_config(&project.id)
+                    .map_err(|e| format!("project `{}` cached config: {e}", project.id))?
+                else {
+                    return Ok(None);
+                };
+                ProjectConfig::parse(&raw)
+                    .map(|cfg| Some(cfg.prefix))
+                    .map_err(|e| format!("project `{}` cached config: {e}", project.id))
+            }
+        }
+    }
+
+    pub fn project_prefix(&self, project: &Project) -> Result<Option<String>, String> {
+        let index = match project.backend {
+            BackendKind::Remote => self.open_index_if_present()?,
+            BackendKind::Markdown | BackendKind::LocalDb => None,
+        };
+        Self::project_prefix_with_index(project, index.as_ref())
+    }
+
+    pub fn find_prefix_owner(&self, prefix: &str, exclude_project_id: Option<&str>) -> PrefixCheck {
+        let wanted = prefix.trim();
+        if wanted.is_empty() {
+            return PrefixCheck {
+                owner: None,
+                unreadable: Vec::new(),
+            };
+        }
+        let mut unreadable = Vec::new();
+        let has_remote = self
+            .projects
+            .iter()
+            .any(|p| p.source.is_none() && p.backend == BackendKind::Remote);
+        let index = if has_remote {
+            match self.open_index_if_present() {
+                Ok(ix) => ix,
+                Err(e) => {
+                    unreadable.push(e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut owner = None;
+        for p in self
+            .projects
+            .iter()
+            .filter(|p| p.source.is_none() && Some(p.id.as_str()) != exclude_project_id)
+        {
+            match Self::project_prefix_with_index(p, index.as_ref()) {
+                Ok(Some(existing)) if existing.eq_ignore_ascii_case(wanted) => {
+                    owner = Some(p.id.clone());
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    if p.backend == BackendKind::Remote {
+                        unreadable.push(p.id.clone());
+                    }
+                }
+                Err(_) => {
+                    unreadable.push(p.id.clone());
+                }
+            }
+        }
+        PrefixCheck { owner, unreadable }
+    }
+
+    pub fn duplicate_prefixes(&self) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+        let mut by_prefix: std::collections::BTreeMap<String, (String, Vec<String>)> =
+            std::collections::BTreeMap::new();
+        let mut errors = Vec::new();
+        let index = match self.open_index_if_present() {
+            Ok(ix) => ix,
+            Err(e) => {
+                errors.push(e);
+                None
+            }
+        };
+        for p in self.projects.iter().filter(|p| p.source.is_none()) {
+            match Self::project_prefix_with_index(p, index.as_ref()) {
+                Ok(Some(prefix)) => {
+                    let key = prefix.to_ascii_lowercase();
+                    by_prefix
+                        .entry(key)
+                        .or_insert_with(|| (prefix, Vec::new()))
+                        .1
+                        .push(p.id.clone());
+                }
+                Ok(None) => {}
+                Err(e) => errors.push(e),
+            }
+        }
+        let dups = by_prefix
+            .into_values()
+            .filter(|(_, ids)| ids.len() > 1)
+            .collect();
+        (dups, errors)
+    }
+
     pub fn open_local_app(&self, project: &Project, lock: &File) -> Result<App, AppError> {
         let path = project.path.as_deref().ok_or_else(|| {
             BackendError::Io(format!(
@@ -80,5 +210,164 @@ impl Registry {
             backend.store_id()?.as_deref(),
         )?;
         Ok(App::new(backend, index, git, project.id.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_md_project(dir: &Path, id: &str, prefix: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("project.toml"),
+            format!(
+                "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"{prefix}\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn md_project(id: &str, path: PathBuf, source: Option<&str>) -> Project {
+        Project {
+            id: id.into(),
+            path: Some(path),
+            place: None,
+            backend: BackendKind::Markdown,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            source: source.map(str::to_string),
+            dirs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn find_prefix_owner_matches_exact_prefix_and_ignores_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let alpha_dir = tmp.path().join("alpha");
+        let studio_dir = tmp.path().join("studio");
+        write_md_project(&alpha_dir, "alpha", "WRK");
+        write_md_project(&studio_dir, "studio/beta", "SRC");
+
+        let mut reg = Registry::load_from(home).unwrap();
+        reg.projects.push(md_project("alpha", alpha_dir, None));
+        reg.projects
+            .push(md_project("studio/beta", studio_dir, Some("studio")));
+
+        assert_eq!(
+            reg.find_prefix_owner("WRK", None).owner.as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            reg.find_prefix_owner("wrk", None).owner.as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(reg.find_prefix_owner("WRK", Some("alpha")).owner, None);
+        assert_eq!(reg.find_prefix_owner("SRC", None).owner, None);
+    }
+
+    #[test]
+    fn duplicate_prefixes_reports_only_local_home_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        let c = tmp.path().join("c");
+        write_md_project(&a, "a", "DUP");
+        write_md_project(&b, "b", "dup");
+        write_md_project(&c, "studio/c", "DUP");
+
+        let mut reg = Registry::load_from(home).unwrap();
+        reg.projects.push(md_project("a", a, None));
+        reg.projects.push(md_project("b", b, None));
+        reg.projects.push(md_project("studio/c", c, Some("studio")));
+
+        assert_eq!(
+            reg.duplicate_prefixes(),
+            (vec![("DUP".into(), vec!["a".into(), "b".into()])], vec![])
+        );
+    }
+
+    #[test]
+    fn find_prefix_owner_skips_unreadable_and_still_finds_taken_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let missing = tmp.path().join("missing");
+        let alpha_dir = tmp.path().join("alpha");
+        write_md_project(&alpha_dir, "alpha", "WRK");
+
+        let mut reg = Registry::load_from(home).unwrap();
+        reg.projects.push(md_project("missing", missing, None));
+        reg.projects.push(md_project("alpha", alpha_dir, None));
+
+        assert_eq!(
+            reg.find_prefix_owner("WRK", None),
+            PrefixCheck {
+                owner: Some("alpha".into()),
+                unreadable: vec!["missing".into()],
+            }
+        );
+        assert_eq!(
+            reg.find_prefix_owner("NEW", None),
+            PrefixCheck {
+                owner: None,
+                unreadable: vec!["missing".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn find_prefix_owner_reads_cached_remote_prefix_and_ignores_source_remote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let index = SqliteIndex::open(&home.join("index.db")).unwrap();
+        index
+            .cache_project_config(
+                "rem",
+                "[project]\nid = \"rem\"\nprefix = \"REM\"\n\n[workflow]\nstates = [\"todo\"]\ninitial = \"todo\"\nterminal = []\n",
+            )
+            .unwrap();
+        index
+            .cache_project_config(
+                "studio/rem",
+                "[project]\nid = \"rem\"\nprefix = \"SRC\"\n\n[workflow]\nstates = [\"todo\"]\ninitial = \"todo\"\nterminal = []\n",
+            )
+            .unwrap();
+
+        let mut reg = Registry::load_from(home).unwrap();
+        reg.projects.push(Project {
+            id: "rem".into(),
+            path: None,
+            place: None,
+            backend: BackendKind::Remote,
+            url: Some("http://127.0.0.1:1".into()),
+            remote_project: None,
+            token_env: None,
+            source: None,
+            dirs: Vec::new(),
+        });
+        reg.projects.push(Project {
+            id: "studio/rem".into(),
+            path: None,
+            place: None,
+            backend: BackendKind::Remote,
+            url: Some("http://127.0.0.1:1".into()),
+            remote_project: Some("rem".into()),
+            token_env: None,
+            source: Some("studio".into()),
+            dirs: Vec::new(),
+        });
+
+        assert_eq!(
+            reg.find_prefix_owner("REM", None).owner.as_deref(),
+            Some("rem")
+        );
+        assert_eq!(reg.find_prefix_owner("SRC", None).owner, None);
     }
 }

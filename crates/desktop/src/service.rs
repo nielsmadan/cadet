@@ -3444,4 +3444,33 @@ mod tests {
         assert_eq!(db_snap.error, None);
         assert_eq!(db_snap.tasks.len(), 20);
     }
+
+    #[test]
+    fn cached_snapshot_treats_never_synced_remote_with_cached_config_as_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "[projects.rem]\nbackend = \"remote\"\nurl = \"http://127.0.0.1:1\"\n",
+        )
+        .unwrap();
+        let reg = Registry::load_from(home.clone()).unwrap();
+        let index = cadet_store_sqlite::SqliteIndex::open(&reg.index_path()).unwrap();
+        index
+            .bind_source("rem", "http://127.0.0.1:1", None)
+            .unwrap();
+        index
+            .cache_project_config(
+                "rem",
+                "[project]\nid = \"rem\"\nprefix = \"REM\"\n\n[workflow]\nstates = [\"todo\"]\ninitial = \"todo\"\nterminal = []\n",
+            )
+            .unwrap();
+
+        let project = reg.find("rem").unwrap();
+        let snap = cached_snapshot(&reg, project, false, today());
+        assert_eq!(snap.error, None);
+        assert!(snap.tasks.is_empty());
+        assert!(snap.config.is_none());
+    }
 }

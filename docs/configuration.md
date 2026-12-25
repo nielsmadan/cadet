@@ -112,7 +112,9 @@ remote server data.
   refused.
 - An existing `project.toml` keeps everything but its `id`, `name` and `prefix`. If Cadet cannot
   read it, or it is not valid, the command stops, names the file with the line or the field, and
-  changes nothing.
+  changes nothing. When registering a folder or database that already has a config and keeping its
+  prefix, Cadet allows it even if another project of this home uses that prefix, prints a note, and
+  reports the shared prefix in `cadet doctor`.
 
 ## Sources
 
@@ -356,7 +358,10 @@ required = false
 
 - **`[project] prefix`** forms the keys (`WORK-12`). It is trimmed and must not be empty.
   `cadet project add` derives it from the first four ASCII letters and digits of the id,
-  uppercased, unless `--prefix` is given. Changing it later leaves existing tasks on the old
+  uppercased, unless `--prefix` is given. Creating a new project or changing an existing
+  project's prefix refuses a prefix already used (case-insensitively) by another project of this
+  Cadet home (projects of a source do not count); `cadet doctor` reports any shared prefixes from
+  older homes or attached projects. Changing it later leaves existing tasks on the old
   prefix, which `validate_task` then rejects on write
   ([limitations.md](limitations.md#configuration-and-commands)).
 - **`[tasks]`** is parsed but not applied ([storage.md](storage.md#which-files-are-tasks)).

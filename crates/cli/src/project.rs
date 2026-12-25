@@ -1037,6 +1037,43 @@ fn unknown_project(reg: &Registry, id: &str) -> String {
     )
 }
 
+fn check_prefix_unique(
+    reg: &Registry,
+    id: &str,
+    prefix: &str,
+    allow_prefix_hint: bool,
+) -> Result<Vec<String>, String> {
+    let trimmed = prefix.trim();
+    let check = reg.find_prefix_owner(trimmed, Some(id));
+    if let Some(other) = check.owner {
+        return Err(if allow_prefix_hint {
+            format!(
+                "prefix `{trimmed}` is already used by project `{other}` — pass --prefix to choose another"
+            )
+        } else {
+            format!("prefix `{trimmed}` is already used by project `{other}`")
+        });
+    }
+    Ok(check.unreadable)
+}
+
+fn prefix_check_notes(unreadable: &[String], shared_owner: Option<&str>, prefix: &str, id: &str) {
+    let mut notes = Vec::new();
+    if let Some(other) = shared_owner {
+        notes.push(format!(
+            "prefix `{}` is already used by project `{other}` — use `--project {id}` for keys with this prefix",
+            prefix.trim()
+        ));
+    }
+    if !unreadable.is_empty() {
+        notes.push(format!(
+            "could not check prefix of {} — run `cadet doctor` to inspect",
+            unreadable.join(", ")
+        ));
+    }
+    crate::print_notes(&notes);
+}
+
 // Taken once every prompt is answered, so a waiting person never holds the lock.
 fn lock_registration(
     reg: &Registry,
@@ -1046,18 +1083,6 @@ fn lock_registration(
     let lock = crate::lock_project_id(reg, id).map_err(|e| e.to_string())?;
     reg.check_unmoved(id, seen).map_err(|e| e.to_string())?;
     Ok(lock)
-}
-
-fn register(reg: &mut Registry, project: Project) -> Result<(), String> {
-    reg.update(|reg| {
-        let was_remote = reg
-            .find(&project.id)
-            .is_some_and(|old| old.backend == BackendKind::Remote);
-        if was_remote {
-            credentials::remove_project_token(&reg.root, &project.id)?;
-        }
-        put_project(reg, project)
-    })
 }
 
 fn put_project(reg: &mut Registry, mut project: Project) -> Result<(), String> {
@@ -1514,6 +1539,21 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         return Err(format!("id `{id}` yields no usable prefix — pass --prefix"));
     }
 
+    let has_existing_config = existing.is_some();
+    let prefix_changed = existing
+        .as_ref()
+        .is_some_and(|c| !c.prefix.eq_ignore_ascii_case(prefix.trim()));
+    let refuse_collision = !has_existing_config || prefix_changed;
+    let mut shared_owner = None;
+    let mut unreadable_prefixes = Vec::new();
+    if refuse_collision {
+        check_prefix_unique(reg, &id, &prefix, !has_existing_config)?;
+    } else {
+        let check = reg.find_prefix_owner(prefix.trim(), Some(&id));
+        shared_owner = check.owner;
+        unreadable_prefixes = check.unreadable;
+    }
+
     let lock = lock_registration(reg, &id, registered.as_ref())?;
     let still_there = || {
         let now = project.place().filter(|now| now.is_same(&place));
@@ -1537,36 +1577,48 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     let body = render_project_toml(existing_doc, &id, &name, &prefix, reg.workflow.as_ref());
     ProjectConfig::parse(&body)
         .map_err(|e| format!("{} would not be valid: {e}", project_toml.display()))?;
-    let made = match backend {
-        BackendKind::Markdown => {
-            std::fs::create_dir_all(store).map_err(|e| e.to_string())?;
-            still_there()?
+    reg.update(|reg| {
+        if refuse_collision {
+            unreadable_prefixes = check_prefix_unique(reg, &id, &prefix, !has_existing_config)?;
         }
-        BackendKind::LocalDb => {
-            for parent in [store, project_toml].into_iter().flat_map(|p| p.parent()) {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let made = match backend {
+            BackendKind::Markdown => {
+                std::fs::create_dir_all(store).map_err(|e| e.to_string())?;
+                still_there()?
             }
-            // Opens (creating the file if absent) and runs its schema
-            // migration now, so a bad `--path` is caught here rather than on
-            // the first `cadet ls` against this project.
-            let made = still_there()?;
-            LocalDbBackend::initialize(&made).map_err(|e| e.to_string())?;
-            made
+            BackendKind::LocalDb => {
+                for parent in [store, project_toml].into_iter().flat_map(|p| p.parent()) {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                // Opens (creating the file if absent) and runs its schema
+                // migration now, so a bad `--path` is caught here rather than on
+                // the first `cadet ls` against this project.
+                let made = still_there()?;
+                LocalDbBackend::initialize(&made).map_err(|e| e.to_string())?;
+                made
+            }
+            BackendKind::Remote => unreachable!("handled above"),
+        };
+        if unchanged.as_ref() != Some(&body) {
+            made.write_config(&body)
+                .map_err(|e| not_written(project_toml, &e))?;
         }
-        BackendKind::Remote => unreachable!("handled above"),
-    };
-    if unchanged.as_ref() != Some(&body) {
-        made.write_config(&body)
-            .map_err(|e| not_written(project_toml, &e))?;
-    }
-    register(
-        reg,
-        Project {
-            dirs: resolved_dirs,
-            ..project
-        },
-    )?;
+        let was_remote = reg
+            .find(&project.id)
+            .is_some_and(|old| old.backend == BackendKind::Remote);
+        if was_remote {
+            credentials::remove_project_token(&reg.root, &project.id)?;
+        }
+        put_project(
+            reg,
+            Project {
+                dirs: resolved_dirs,
+                ..project.clone()
+            },
+        )
+    })?;
     drop(lock);
+    prefix_check_notes(&unreadable_prefixes, shared_owner.as_deref(), &prefix, &id);
     let (action, at) = match (moved, &registered, is_readd) {
         (Some(_), _, _) => ("moved", "to"),
         (None, Some(_), _) => ("updated", "at"),
@@ -1701,24 +1753,45 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
         }
         e => e.to_string(),
     })?;
+    let mut remote_prefix_check: Option<String> = None;
+    let precheck_unreadable;
+    let mut attached_shared_owner = None;
+    let mut attached_prefix = String::new();
+    let attached_config_toml: String;
     if existed {
         if (prefix.is_some() || name.is_some()) && !force {
             return Err(format!(
                 "remote project `{remote_id}` already exists — pass --force to change its name or prefix, or omit --prefix/--name to attach"
             ));
         }
+        let (existing_toml, version) = remote.load_project_toml().map_err(|e| e.to_string())?;
+        let display = project.config_display();
+        let (doc, existing) = parse_project_toml(&existing_toml, &display)?;
         if force {
-            let (existing_toml, version) = remote.load_project_toml().map_err(|e| e.to_string())?;
-            let display = project.config_display();
-            let (doc, existing) = parse_project_toml(&existing_toml, &display)?;
             let (resolved_name, resolved_prefix) =
                 resolve_remote_metadata(&remote_id, Some(&existing), name, prefix, interactive)?;
-            if (&resolved_name, &resolved_prefix) != (&existing.name, &existing.prefix) {
+            let trimmed_prefix = resolved_prefix.trim();
+            if !trimmed_prefix.eq_ignore_ascii_case(&existing.prefix) {
+                precheck_unreadable = reg.with_current(|current| {
+                    check_prefix_unique(current, &id, trimmed_prefix, false)
+                })?;
+                remote_prefix_check = Some(trimmed_prefix.to_string());
+            } else {
+                let check = reg.with_current(|current| {
+                    Ok(current.find_prefix_owner(&existing.prefix, Some(&id)))
+                })?;
+                attached_shared_owner = check.owner;
+                attached_prefix = existing.prefix.clone();
+                precheck_unreadable = check.unreadable;
+            }
+            if (resolved_name.as_str(), trimmed_prefix)
+                != (existing.name.as_str(), existing.prefix.as_str())
+            {
                 let body = render_project_toml(
                     Some(doc),
                     &remote_id,
                     &resolved_name,
-                    &resolved_prefix,
+                    trimmed_prefix,
                     None,
                 );
                 ProjectConfig::parse(&body)
@@ -1726,33 +1799,64 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
                 remote
                     .save_project_toml(&body, Some(version))
                     .map_err(|e| e.to_string())?;
+                attached_config_toml = body;
+            } else {
+                attached_config_toml = existing_toml;
             }
+        } else {
+            let check = reg.with_current(|current| {
+                Ok(current.find_prefix_owner(&existing.prefix, Some(&id)))
+            })?;
+            attached_shared_owner = check.owner;
+            attached_prefix = existing.prefix.clone();
+            precheck_unreadable = check.unreadable;
+            attached_config_toml = existing_toml;
         }
     } else {
         let (resolved_name, resolved_prefix) =
             resolve_remote_metadata(&remote_id, None, name, prefix, interactive)?;
+        let trimmed_prefix = resolved_prefix.trim();
+        precheck_unreadable =
+            reg.with_current(|current| check_prefix_unique(current, &id, trimmed_prefix, true))?;
+        remote_prefix_check = Some(trimmed_prefix.to_string());
         let body = render_project_toml(
             None,
             &remote_id,
             &resolved_name,
-            &resolved_prefix,
+            trimmed_prefix,
             reg.workflow.as_ref(),
         );
         ProjectConfig::parse(&body)
             .map_err(|e| format!("generated project config would not parse: {e}"))?;
         remote.create_project(&body).map_err(|e| e.to_string())?;
+        attached_config_toml = body;
     }
 
     let lock = lock_registration(reg, &id, registered.as_ref())?;
-    if moved.is_some() && reg.index_path().exists() {
-        let index = SqliteIndex::open(&reg.index_path()).map_err(|e| e.to_string())?;
-        index.purge_project(&id).map_err(|e| e.to_string())?;
-    }
+    let mut remote_notes = Vec::new();
+    let mut reg_unreadable = Vec::new();
     reg.update(|reg| {
+        if let Some(ref checked_prefix) = remote_prefix_check {
+            let check = reg.find_prefix_owner(checked_prefix, Some(&id));
+            if let Some(other) = check.owner {
+                remote_notes.push(format!(
+                    "prefix `{checked_prefix}` was taken by `{other}` while saving to the remote server — use `--project {id}` for keys with this prefix"
+                ));
+            }
+            reg_unreadable = check.unreadable;
+        }
         if keeps_token_env && !origin_changed {
             project.token_env = reg.find(&id).and_then(|p| p.token_env.clone());
         }
         put_project(reg, project)?;
+        if moved.is_some() && reg.index_path().exists() {
+            let index = SqliteIndex::open(&reg.index_path()).map_err(|e| e.to_string())?;
+            index.purge_project(&id).map_err(|e| e.to_string())?;
+        }
+        let index = SqliteIndex::open(&reg.index_path()).map_err(|e| e.to_string())?;
+        index
+            .cache_project_config(&id, &attached_config_toml)
+            .map_err(|e| e.to_string())?;
         match (&new_token, &given_env) {
             (Some(token), _) => credentials::save_project_token(&reg.root, &id, &url, token),
             (None, Some(_)) => credentials::remove_project_token(&reg.root, &id),
@@ -1762,6 +1866,18 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
         }
     })?;
     drop(lock);
+    let unreadable = if remote_prefix_check.is_some() {
+        reg_unreadable
+    } else {
+        precheck_unreadable
+    };
+    prefix_check_notes(
+        &unreadable,
+        attached_shared_owner.as_deref(),
+        &attached_prefix,
+        &id,
+    );
+    crate::print_notes(&remote_notes);
     let action = if existed { "attached" } else { "created" };
     let left = moved.map(left_behind).unwrap_or_default();
     let line = if remote_id != id {

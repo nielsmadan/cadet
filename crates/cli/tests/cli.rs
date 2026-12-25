@@ -5955,3 +5955,383 @@ fn local_db_changed_field_declaration_re_reads_cached_values() {
     let val: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(val["task"]["fields"]["points"], Value::Number(5.into()));
 }
+
+#[test]
+fn project_add_refuses_duplicate_and_case_variant_prefixes_but_ignores_sources() {
+    let h = harness();
+    let alpha_dir = h.root.path().join("alpha");
+    let gamma_dir = h.root.path().join("gamma");
+    let moved_dir = h.root.path().join("moved");
+
+    h.cadet(&[
+        "project",
+        "add",
+        "alpha",
+        "--backend",
+        "markdown",
+        "--path",
+        alpha_dir.to_str().unwrap(),
+        "--prefix",
+        "WRK",
+    ])
+    .assert()
+    .success();
+
+    h.cadet(&[
+        "project",
+        "add",
+        "beta",
+        "--backend",
+        "local-db",
+        "--prefix",
+        "WRK",
+    ])
+    .assert()
+    .failure()
+    .stderr(predicates::str::contains("WRK").and(predicates::str::contains("alpha")));
+    assert!(!h.home().join("projects/beta.db").exists());
+
+    h.cadet(&[
+        "project",
+        "add",
+        "beta",
+        "--backend",
+        "local-db",
+        "--prefix",
+        "wrk",
+    ])
+    .assert()
+    .failure()
+    .stderr(predicates::str::contains("wrk").and(predicates::str::contains("alpha")));
+    assert!(!h.home().join("projects/beta.db").exists());
+
+    h.cadet(&[
+        "project",
+        "add",
+        "beta",
+        "--backend",
+        "local-db",
+        "--prefix",
+        "BET",
+    ])
+    .assert()
+    .success();
+
+    h.cadet(&[
+        "project",
+        "add",
+        "beta",
+        "--backend",
+        "local-db",
+        "--force",
+        "--prefix",
+        "WRK",
+    ])
+    .assert()
+    .failure()
+    .stderr(predicates::str::contains("WRK").and(predicates::str::contains("alpha")));
+
+    std::fs::create_dir_all(&moved_dir).unwrap();
+    std::fs::write(
+        moved_dir.join("project.toml"),
+        "[project]\nid = \"beta\"\nname = \"beta\"\nprefix = \"NEW\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    h.cadet(&[
+        "project",
+        "add",
+        "beta",
+        "--backend",
+        "markdown",
+        "--path",
+        moved_dir.to_str().unwrap(),
+        "--force",
+        "--prefix",
+        "WRK",
+    ])
+    .assert()
+    .failure()
+    .stderr(predicates::str::contains("WRK").and(predicates::str::contains("alpha")));
+
+    let source_cfg = "\n[sources.studio]\nurl = \"http://127.0.0.1:1\"\nprojects = [\"other\"]\n";
+    let config_path = h.home().join("config.toml");
+    let mut cfg = std::fs::read_to_string(&config_path).unwrap();
+    cfg.push_str(source_cfg);
+    std::fs::write(&config_path, cfg).unwrap();
+    let index = cadet_store_sqlite::SqliteIndex::open(&h.home().join("index.db")).unwrap();
+    index
+        .cache_project_config(
+            "studio/other",
+            "[project]\nid = \"other\"\nprefix = \"GAM\"\n\n[workflow]\nstates = [\"todo\"]\ninitial = \"todo\"\nterminal = []\n",
+        )
+        .unwrap();
+
+    h.cadet(&[
+        "project",
+        "add",
+        "gamma",
+        "--backend",
+        "markdown",
+        "--path",
+        gamma_dir.to_str().unwrap(),
+        "--prefix",
+        "GAM",
+    ])
+    .assert()
+    .success();
+}
+
+#[test]
+fn concurrent_project_add_with_same_prefix_picks_one_winner_and_leaves_no_artifacts() {
+    let h = harness();
+    let count = 6;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(count));
+    let mut handles = Vec::new();
+    for i in 0..count {
+        let barrier = barrier.clone();
+        let home = h.home().to_path_buf();
+        let root = h.root.path().to_path_buf();
+        handles.push(std::thread::spawn(move || {
+            let id = format!("proj-{i}");
+            let dir = root.join(&id);
+            barrier.wait();
+            let out = assert_cmd::cargo::cargo_bin_cmd!("cadet")
+                .env("CADET_HOME", &home)
+                .env("HOME", &root)
+                .env("XDG_CONFIG_HOME", &root)
+                .args([
+                    "project",
+                    "add",
+                    &id,
+                    "--backend",
+                    "markdown",
+                    "--path",
+                    dir.to_str().unwrap(),
+                    "--prefix",
+                    "SAME",
+                ])
+                .output()
+                .unwrap();
+            (id, dir, out)
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let winners: Vec<_> = results
+        .iter()
+        .filter(|(_, _, o)| o.status.success())
+        .collect();
+    let losers: Vec<_> = results
+        .iter()
+        .filter(|(_, _, o)| !o.status.success())
+        .collect();
+    assert_eq!(winners.len(), 1, "expected exactly 1 winner");
+    assert_eq!(losers.len(), count - 1);
+    let winner_id = &winners[0].0;
+    for (_, dir, out) in losers {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("SAME") && stderr.contains(winner_id),
+            "{stderr}"
+        );
+        assert!(!dir.exists(), "{} should not exist", dir.display());
+    }
+}
+
+#[test]
+fn existing_shared_prefix_projects_keep_working_and_doctor_reports_them() {
+    let h = harness();
+    let one_dir = h.root.path().join("one");
+    let two_dir = h.root.path().join("two");
+    std::fs::create_dir_all(&one_dir).unwrap();
+    std::fs::create_dir_all(&two_dir).unwrap();
+
+    let cfg = |id: &str| {
+        format!(
+            "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"DUP\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+        )
+    };
+    std::fs::write(one_dir.join("project.toml"), cfg("one")).unwrap();
+    std::fs::write(two_dir.join("project.toml"), cfg("two")).unwrap();
+    std::fs::write(
+        h.home().join("config.toml"),
+        format!(
+            "default = \"one\"\n\n[projects.one]\nbackend = \"markdown\"\npath = \"{}\"\n\n[projects.two]\nbackend = \"markdown\"\npath = \"{}\"\n",
+            one_dir.display(),
+            two_dir.display()
+        ),
+    )
+    .unwrap();
+
+    h.cadet(&["--project", "one", "add", "First task"])
+        .assert()
+        .success();
+    h.cadet(&["--project", "two", "add", "Second task"])
+        .assert()
+        .success();
+    h.cadet(&["--project", "one", "ls"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("DUP-1").and(predicates::str::contains("First task")));
+
+    let work_dir = h.root.path().join("workdir");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    h.cadet(&[
+        "project",
+        "dirs",
+        "one",
+        "--add",
+        work_dir.to_str().unwrap(),
+    ])
+    .assert()
+    .success();
+
+    h.cadet(&[
+        "project",
+        "add",
+        "one",
+        "--backend",
+        "markdown",
+        "--path",
+        one_dir.to_str().unwrap(),
+        "--force",
+        "--name",
+        "One Renamed",
+    ])
+    .assert()
+    .success();
+
+    h.cadet(&["--project", "one", "doctor"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "shared prefix: `DUP` is used by one, two",
+        ));
+}
+
+#[test]
+fn unreadable_project_does_not_block_project_add_and_existing_folder_keeps_prefix() {
+    let h = harness();
+    let other_home = h.root.path().join("other-home");
+    let shared_dir = h.root.path().join("shared");
+    let one_dir = h.root.path().join("one");
+    let two_dir = h.root.path().join("two");
+    let three_dir = h.root.path().join("three");
+
+    // Another home creates `shared` with WRK-1.
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("cadet");
+    cmd.env("CADET_HOME", &other_home)
+        .env("HOME", h.root.path())
+        .env("XDG_CONFIG_HOME", h.root.path())
+        .args([
+            "project",
+            "add",
+            "shared",
+            "--backend",
+            "markdown",
+            "--path",
+            shared_dir.to_str().unwrap(),
+            "--prefix",
+            "WRK",
+        ])
+        .assert()
+        .success();
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("cadet");
+    cmd.env("CADET_HOME", &other_home)
+        .env("HOME", h.root.path())
+        .env("XDG_CONFIG_HOME", h.root.path())
+        .args(["--project", "shared", "add", "Shared task"])
+        .assert()
+        .success();
+
+    // This home already has `one` (WRK) and `two` (TWO), then `one` becomes unreadable.
+    h.cadet(&[
+        "project",
+        "add",
+        "one",
+        "--backend",
+        "markdown",
+        "--path",
+        one_dir.to_str().unwrap(),
+        "--prefix",
+        "WRK",
+    ])
+    .assert()
+    .success();
+    h.cadet(&[
+        "project",
+        "add",
+        "two",
+        "--backend",
+        "markdown",
+        "--path",
+        two_dir.to_str().unwrap(),
+        "--prefix",
+        "TWO",
+    ])
+    .assert()
+    .success();
+    std::fs::remove_dir_all(&one_dir).unwrap();
+
+    // Unreadable `one` does not block adding `three`, and prints a note; taken `TWO` is still refused.
+    h.cadet(&[
+        "project",
+        "add",
+        "three",
+        "--backend",
+        "markdown",
+        "--path",
+        three_dir.to_str().unwrap(),
+        "--prefix",
+        "THR",
+    ])
+    .assert()
+    .success()
+    .stderr(predicates::str::contains("one").and(predicates::str::contains("cadet doctor")));
+
+    h.cadet(&[
+        "project",
+        "add",
+        "four",
+        "--backend",
+        "local-db",
+        "--prefix",
+        "TWO",
+    ])
+    .assert()
+    .failure()
+    .stderr(predicates::str::contains("TWO").and(predicates::str::contains("two")));
+
+    // Recreate `one` so `WRK` is readable again, then register `shared` keeping its existing prefix.
+    std::fs::create_dir_all(&one_dir).unwrap();
+    std::fs::write(
+        one_dir.join("project.toml"),
+        "[project]\nid = \"one\"\nname = \"one\"\nprefix = \"WRK\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    h.cadet(&[
+        "project",
+        "add",
+        "shared",
+        "--backend",
+        "markdown",
+        "--path",
+        shared_dir.to_str().unwrap(),
+        "--force",
+    ])
+    .assert()
+    .success()
+    .stderr(predicates::str::contains("WRK").and(predicates::str::contains("--project shared")));
+
+    h.cadet(&["--project", "shared", "mv", "WRK-1", "done"])
+        .assert()
+        .success();
+
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("cadet");
+    cmd.env("CADET_HOME", &other_home)
+        .env("HOME", h.root.path())
+        .env("XDG_CONFIG_HOME", h.root.path())
+        .args(["--project", "shared", "show", "WRK-1"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("done"));
+}
