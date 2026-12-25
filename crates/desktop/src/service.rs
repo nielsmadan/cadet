@@ -3720,6 +3720,11 @@ mod tests {
                     .map_err(|e| cadet_core::BackendError::Io(e.to_string()))?;
                 f(&app)
             }
+            fn lock_transfer(&self) -> Result<Box<dyn std::any::Any>, cadet_app::AppError> {
+                let file = cadet_registry::lock_transfer(&self.reg.root, |_| {})
+                    .map_err(|e| cadet_core::BackendError::Io(e.to_string()))?;
+                Ok(Box::new(file))
+            }
         }
 
         let reg = Registry::load_from(home.clone()).unwrap();

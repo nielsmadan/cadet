@@ -601,19 +601,30 @@ fn undo_refused_on_source_and_target_even_with_force_and_later_edits_undoable() 
 #[test]
 fn concurrent_opposite_direction_transfers_both_finish_without_deadlock() {
     let h = Arc::new(Home::new());
-    h.add_markdown("a", "A");
-    h.add_markdown("b", "B");
+    let dir_a = h.add_markdown("a", "A");
+    let dir_b = h.add_markdown("b", "B");
 
-    for i in 1..=20 {
-        h.ok(Some("a"), &["add", &format!("From A {i}")]);
-        h.ok(Some("b"), &["add", &format!("From B {i}")]);
+    // Seed 60 tasks in each project (3 chunks per direction) directly for fast setup.
+    for (dir, prefix, label) in [(&dir_a, "A", "From A"), (&dir_b, "B", "From B")] {
+        for i in 1..=60 {
+            let uid = cadet_core::TaskUid::generate();
+            std::fs::write(
+                dir.join(format!("{prefix}-{i}-seed-{i}.md")),
+                format!(
+                    "---\nuid: {}\nkey: {prefix}-{i}\ntitle: {label} {i}\nstate: todo\n\
+                     created: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\n---\n",
+                    uid.as_str()
+                ),
+            )
+            .unwrap();
+        }
     }
 
     let barrier = Arc::new(Barrier::new(2));
     let h1 = Arc::clone(&h);
     let b1 = Arc::clone(&barrier);
     let t1 = std::thread::spawn(move || {
-        let keys: Vec<String> = (1..=20).map(|i| format!("A-{i}")).collect();
+        let keys: Vec<String> = (1..=60).map(|i| format!("A-{i}")).collect();
         let mut args = vec!["transfer"];
         args.extend(keys.iter().map(String::as_str));
         args.extend(["--to", "b"]);
@@ -624,7 +635,7 @@ fn concurrent_opposite_direction_transfers_both_finish_without_deadlock() {
     let h2 = Arc::clone(&h);
     let b2 = Arc::clone(&barrier);
     let t2 = std::thread::spawn(move || {
-        let keys: Vec<String> = (1..=20).map(|i| format!("B-{i}")).collect();
+        let keys: Vec<String> = (1..=60).map(|i| format!("B-{i}")).collect();
         let mut args = vec!["transfer"];
         args.extend(keys.iter().map(String::as_str));
         args.extend(["--to", "a"]);
@@ -637,8 +648,18 @@ fn concurrent_opposite_direction_transfers_both_finish_without_deadlock() {
 
     let ls_a: Value = serde_json::from_str(&h.ok(Some("a"), &["ls", "--all", "--json"])).unwrap();
     let ls_b: Value = serde_json::from_str(&h.ok(Some("b"), &["ls", "--all", "--json"])).unwrap();
-    assert_eq!(ls_a["tasks"].as_array().unwrap().len(), 20);
-    assert_eq!(ls_b["tasks"].as_array().unwrap().len(), 20);
+    assert_eq!(ls_a["tasks"].as_array().unwrap().len(), 60);
+    assert_eq!(ls_b["tasks"].as_array().unwrap().len(), 60);
+    // CLI uses the registry's fair FIFO lock under locks/, leaving zero lock files in transfers/.
+    let leftover: Vec<String> = std::fs::read_dir(h.dir.path().join("transfers"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "expected transfers/ to be empty after completion, found {leftover:?}"
+    );
 }
 
 #[test]

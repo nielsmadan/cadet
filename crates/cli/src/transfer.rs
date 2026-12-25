@@ -45,11 +45,15 @@ impl TransferRunner for CliTransferRunner<'_> {
         run_locked(self.reg, self.target, f)
     }
 
-    fn on_lock_wait(&self, limit: std::time::Duration) {
-        output::write_stderr_line(&format!(
-            "waiting up to {}s for the transfer lock",
-            limit.as_secs()
-        ));
+    fn lock_transfer(&self) -> Result<Box<dyn std::any::Any>, AppError> {
+        let file = cadet_registry::lock_transfer(&self.reg.root, |limit| {
+            output::write_stderr_line(&format!(
+                "waiting up to {}s for the transfer lock",
+                limit.as_secs()
+            ));
+        })
+        .map_err(|e| BackendError::Io(e.to_string()))?;
+        Ok(Box::new(file))
     }
 }
 
@@ -453,9 +457,17 @@ fn read_source_for_transfer(
     transfers_dir: &Path,
     now: i64,
 ) -> Result<SourcePreflight, Box<dyn std::error::Error>> {
+    struct LockedSourcePreflight {
+        app: App,
+        src_cfg: ProjectConfig,
+        resolved: Vec<SourceItem>,
+        moving_uids: BTreeSet<TaskUid>,
+        resuming_uids: BTreeSet<TaskUid>,
+    }
+
     let lock = lock_project(reg, source)?;
     let mut stderr = Vec::new();
-    let res = (|| -> Result<SourcePreflight, Box<dyn std::error::Error>> {
+    let res = (|| -> Result<LockedSourcePreflight, Box<dyn std::error::Error>> {
         let app = open_app_with_remote(reg, source, &lock, None, &mut stderr)?;
         let report = app.reconcile(now)?;
         collect_reconcile_warnings(&report, &mut stderr);
@@ -487,51 +499,53 @@ fn read_source_for_transfer(
         let transfer_by_key: HashMap<&TaskKey, &TransferRecord> =
             transfers.records.iter().map(|r| (&r.from_key, r)).collect();
 
+        let mut parsed_keys: Vec<TaskKey> = Vec::with_capacity(raw_keys.len());
+        let mut candidate_live_keys: Vec<TaskKey> = Vec::new();
+        for raw in raw_keys {
+            let candidate_key =
+                crate::lookup::parse_key_refusing_titles(raw, &src_cfg.prefix, &summaries)?;
+            if summary_by_key.contains_key(&candidate_key) {
+                candidate_live_keys.push(candidate_key.clone());
+            }
+            parsed_keys.push(candidate_key);
+        }
+        let mut live_by_key = app.read_tasks_for_transfer_allowing_missing(&candidate_live_keys)?;
+
+        let mut seen_keys: BTreeSet<TaskKey> = BTreeSet::new();
         let mut seen_uids: BTreeSet<TaskUid> = BTreeSet::new();
         let mut resolved: Vec<SourceItem> = Vec::new();
         let mut moving_uids: BTreeSet<TaskUid> = BTreeSet::new();
         let mut resuming_uids: BTreeSet<TaskUid> = BTreeSet::new();
 
-        for raw in raw_keys {
-            let candidate_key =
-                crate::lookup::parse_key_refusing_titles(raw, &src_cfg.prefix, &summaries)?;
-
-            if summary_by_key.contains_key(&candidate_key) {
-                match app.get_by_key(&candidate_key) {
-                    Ok(task) => {
-                        let uid = task.uid.clone();
-                        if !seen_uids.insert(uid.clone()) {
-                            continue;
-                        }
-                        let open = open_by_uid.get(uid.as_str()).copied().cloned();
-                        if let Some(ref intent) = open {
-                            if intent.source_project != source.id
-                                || intent.target_project != target.id
-                            {
-                                return Err(format!(
-                                    "{} has an unfinished transfer to `{}` — finish it with `{}` (or cancel with `{}`)",
-                                    intent.source_key,
-                                    intent.target_project,
-                                    intent.resume_command(),
-                                    intent.cancel_command(),
-                                )
-                                .into());
-                            }
-                            resuming_uids.insert(uid.clone());
-                        }
-                        moving_uids.insert(uid);
-                        resolved.push(SourceItem::Live {
-                            task: Box::new(task),
-                            resuming: open.map(Box::new),
-                        });
-                        continue;
-                    }
-                    Err(AppError::NoSuchKey(_)) => {
-                        // Source file is gone during the 60s deletion grace window: fall through
-                        // so an open transfer intent or forwarding record wins immediately.
-                    }
-                    Err(err) => return Err(err.into()),
+        for candidate_key in parsed_keys {
+            if !seen_keys.insert(candidate_key.clone()) {
+                continue;
+            }
+            if let Some(task) = live_by_key.remove(&candidate_key) {
+                let uid = task.uid.clone();
+                if !seen_uids.insert(uid.clone()) {
+                    continue;
                 }
+                let open = open_by_uid.get(uid.as_str()).copied().cloned();
+                if let Some(ref intent) = open {
+                    if intent.source_project != source.id || intent.target_project != target.id {
+                        return Err(format!(
+                            "{} has an unfinished transfer to `{}` — finish it with `{}` (or cancel with `{}`)",
+                            intent.source_key,
+                            intent.target_project,
+                            intent.resume_command(),
+                            intent.cancel_command(),
+                        )
+                        .into());
+                    }
+                    resuming_uids.insert(uid.clone());
+                }
+                moving_uids.insert(uid);
+                resolved.push(SourceItem::Live {
+                    task: Box::new(task),
+                    resuming: open.map(Box::new),
+                });
+                continue;
             }
 
             let candidate_str = candidate_key.to_string();
@@ -576,13 +590,25 @@ fn read_source_for_transfer(
             return Err(AppError::NoSuchKey(candidate_key.to_string()).into());
         }
 
-        app.check_all_other_local_projects_readable(&moving_uids, &target.id, &resuming_uids)?;
-
-        Ok(SourcePreflight { src_cfg, resolved })
+        Ok(LockedSourcePreflight {
+            app,
+            src_cfg,
+            resolved,
+            moving_uids,
+            resuming_uids,
+        })
     })();
     drop(lock);
     output::write_stderr_lines(&stderr);
-    res
+    let LockedSourcePreflight {
+        app,
+        src_cfg,
+        resolved,
+        moving_uids,
+        resuming_uids,
+    } = res?;
+    app.check_all_other_local_projects_readable(&moving_uids, &target.id, &resuming_uids)?;
+    Ok(SourcePreflight { src_cfg, resolved })
 }
 
 fn read_target_config(

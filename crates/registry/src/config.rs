@@ -754,6 +754,7 @@ impl Registry {
 }
 
 const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(10);
+const TRANSFER_LOCK_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 pub fn lock_project(
     home: &Path,
@@ -761,6 +762,26 @@ pub fn lock_project(
     on_wait: impl FnOnce(Duration),
 ) -> std::io::Result<std::fs::File> {
     lock_project_for(home, id, LOCK_WAIT_LIMIT, on_wait)
+}
+
+pub fn lock_transfer(
+    home: &Path,
+    on_wait: impl FnOnce(Duration),
+) -> std::io::Result<std::fs::File> {
+    lock_transfer_for(home, TRANSFER_LOCK_WAIT_LIMIT, on_wait)
+}
+
+pub fn lock_transfer_for(
+    home: &Path,
+    limit: Duration,
+    on_wait: impl FnOnce(Duration),
+) -> std::io::Result<std::fs::File> {
+    lock_file_for(home, "transfer", limit, on_wait)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "transfer lock is still held by another Cadet command; retry when it finishes",
+        )
+    })
 }
 
 pub fn lock_project_for(

@@ -246,95 +246,43 @@ fn ensure_safe_transfers_dir(transfers_dir: &Path, create: bool) -> Result<bool,
     }
 }
 
-struct TransferLockGuard {
-    _files: Vec<std::fs::File>,
-}
-
-const TRANSFER_LOCK_STRIPES: u8 = 16;
-const TRANSFER_LOCK_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
-const TRANSFER_LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
-
-fn transfer_lock_stripe(uid: &TaskUid) -> u8 {
-    let hash = blake3::hash(uid.as_str().as_bytes());
-    hash.as_bytes()[0] % TRANSFER_LOCK_STRIPES
-}
-
-fn lock_transfer_uids(
-    transfers_dir: &Path,
-    uids: &[TaskUid],
-    on_wait: impl FnOnce(std::time::Duration),
-) -> Result<TransferLockGuard, AppError> {
+fn lock_transfer_fallback(transfers_dir: &Path) -> Result<Box<dyn std::any::Any>, AppError> {
     ensure_safe_transfers_dir(transfers_dir, true)?;
-    let mut stripes: Vec<u8> = uids.iter().map(transfer_lock_stripe).collect();
-    stripes.sort_unstable();
-    stripes.dedup();
-    let mut files = Vec::with_capacity(stripes.len());
-    let mut announced = false;
-    let mut on_wait = Some(on_wait);
-    let deadline = std::time::Instant::now() + TRANSFER_LOCK_WAIT_LIMIT;
-
-    for stripe in stripes {
-        let lock_path = transfers_dir.join(format!(".lock-{stripe:02}"));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-        }
-        let file = opts.open(&lock_path).map_err(|e| {
-            BackendError::Io(format!(
-                "cannot open transfer lock `{}`: {e}",
-                lock_path.display()
-            ))
-        })?;
-        let meta = file.metadata().map_err(|e| {
-            BackendError::Io(format!(
-                "cannot stat transfer lock `{}`: {e}",
-                lock_path.display()
-            ))
-        })?;
-        if !meta.file_type().is_file() {
-            return Err(BackendError::Io(format!(
-                "transfer lock `{}` must be a regular file",
-                lock_path.display()
-            ))
-            .into());
-        }
-        loop {
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    if !announced {
-                        announced = true;
-                        if let Some(cb) = on_wait.take() {
-                            cb(TRANSFER_LOCK_WAIT_LIMIT);
-                        }
-                    }
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
-                        return Err(BackendError::Io(
-                            "transfer lock is still held by another Cadet command; retry when it finishes"
-                                .to_string(),
-                        )
-                        .into());
-                    }
-                    let remaining = deadline.saturating_duration_since(now);
-                    std::thread::sleep(TRANSFER_LOCK_POLL_INTERVAL.min(remaining));
-                }
-                Err(std::fs::TryLockError::Error(e)) => {
-                    return Err(BackendError::Io(format!(
-                        "cannot lock transfer `{}`: {e}",
-                        lock_path.display()
-                    ))
-                    .into());
-                }
-            }
-        }
-        files.push(file);
+    let lock_path = transfers_dir.join(".lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
-    Ok(TransferLockGuard { _files: files })
+    let file = opts.open(&lock_path).map_err(|e| {
+        BackendError::Io(format!(
+            "cannot open transfer lock `{}`: {e}",
+            lock_path.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        BackendError::Io(format!(
+            "cannot stat transfer lock `{}`: {e}",
+            lock_path.display()
+        ))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(BackendError::Io(format!(
+            "transfer lock `{}` must be a regular file",
+            lock_path.display()
+        ))
+        .into());
+    }
+    file.lock().map_err(|e| {
+        BackendError::Io(format!(
+            "cannot lock transfer `{}`: {e}",
+            lock_path.display()
+        ))
+    })?;
+    Ok(Box::new(file))
 }
 
 fn validate_loaded_intent(intent: &OpenTransfer, expected_uid: Option<&str>) -> Result<(), String> {
@@ -1002,7 +950,9 @@ pub trait TransferRunner {
     fn transfers_dir(&self) -> &Path;
     fn with_source<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError>;
     fn with_target<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError>;
-    fn on_lock_wait(&self, _limit: std::time::Duration) {}
+    fn lock_transfer(&self) -> Result<Box<dyn std::any::Any>, AppError> {
+        lock_transfer_fallback(self.transfers_dir())
+    }
 }
 
 pub fn execute_transfer_plan(
@@ -1158,10 +1108,7 @@ fn run_local_chunk(
         };
     }
 
-    let chunk_uids: Vec<TaskUid> = chunk.iter().map(|i| i.uid.clone()).collect();
-    let _transfer_lock = match lock_transfer_uids(transfers_dir, &chunk_uids, |limit| {
-        runner.on_lock_wait(limit)
-    }) {
+    let _transfer_lock = match runner.lock_transfer() {
         Ok(guard) => guard,
         Err(err) => {
             *failed = Some(TransferFailure {
@@ -1380,10 +1327,7 @@ fn execute_one_local(
     batch_uids: &[String],
     options: &TransferOptions,
 ) -> Result<TransferredItem, AppError> {
-    let _transfer_lock =
-        lock_transfer_uids(transfers_dir, std::slice::from_ref(&item.uid), |limit| {
-            runner.on_lock_wait(limit)
-        })?;
+    let _transfer_lock = runner.lock_transfer()?;
     execute_one_local_locked(runner, transfers_dir, plan, item, batch_uids, options)
 }
 
@@ -1719,11 +1663,7 @@ pub fn cancel_open_transfer(
 ) -> Result<CancelResult, AppError> {
     let uid = TaskUid::parse(&intent.uid)
         .ok_or_else(|| AppError::Refused(format!("invalid uid `{}` in intent", intent.uid)))?;
-    let _transfer_lock = lock_transfer_uids(
-        runner.transfers_dir(),
-        std::slice::from_ref(&uid),
-        |limit| runner.on_lock_wait(limit),
-    )?;
+    let _transfer_lock = runner.lock_transfer()?;
     let intent = load_open_transfer(runner.transfers_dir(), &uid)?.ok_or_else(|| {
         AppError::Refused(format!(
             "cannot cancel {}: transfer already finished or was cancelled",
@@ -1755,7 +1695,11 @@ pub fn cancel_open_transfer(
     }
     let source_present = runner.with_source(|source_app| {
         source_app.seed_path_hint(&uid);
-        Ok(source_app.backend.get(uid.clone())?.is_some())
+        if source_app.backend.get(uid.clone())?.is_some() {
+            return Ok(true);
+        }
+        source_app.ensure_no_unreadable_files("cancel transfer")?;
+        Ok(false)
     })?;
     if !source_present {
         return Err(AppError::Refused(format!(
@@ -1970,6 +1914,7 @@ impl App {
                 let _ = self.upsert_index_task(&existing, &cfg_toml);
                 return Ok((existing, None));
             }
+            self.ensure_no_unreadable_files("resume transfer")?;
         } else if self.target_holds_uid_on_disk(&task.uid)? {
             return Err(AppError::Refused(format!(
                 "task `{}` is already in `{}` — check `{}` before trying again",
@@ -2144,6 +2089,7 @@ impl App {
         self.seed_path_hint(&record.uid);
         let current = self.backend.get(record.uid.clone())?;
         let Some(current) = current else {
+            self.ensure_no_unreadable_files(&format!("finish removing {}", record.from_key))?;
             self.ensure_transfer_source_committed(
                 record,
                 intent.source_path.as_deref(),
@@ -2388,6 +2334,7 @@ impl App {
                             written_tasks.push(existing);
                             return Ok(true);
                         }
+                        self.ensure_no_unreadable_files("resume transfer")?;
                     } else if self.target_holds_uid_on_disk(&task.uid)? {
                         return Err(AppError::Refused(format!(
                             "task `{}` is already in `{}` — check `{}` before trying again",
@@ -2603,6 +2550,16 @@ impl App {
             self.seed_path_hint(&record.uid);
             match self.backend.get(record.uid.clone())? {
                 None => {
+                    if let Err(err) = self
+                        .ensure_no_unreadable_files(&format!("finish removing {}", record.from_key))
+                    {
+                        source_failed = Some(TransferFailure {
+                            from_key: record.from_key,
+                            uid: record.uid,
+                            error: err.to_string(),
+                        });
+                        break;
+                    }
                     self.backend.record_transfer(record.clone())?;
                     self.index
                         .bump_high_water(&self.project, record.from_key.number)?;
@@ -2765,6 +2722,33 @@ impl App {
         })
     }
 
+    fn ensure_no_unreadable_files(&self, action: &str) -> Result<(), AppError> {
+        if self.backend.has_authoritative_snapshots() {
+            return Ok(());
+        }
+        if let ChangeSet::Snapshot { snapshot, .. } = self.backend.scan(None)?
+            && !snapshot.complete
+        {
+            let mut paths: Vec<String> = snapshot
+                .unreadable
+                .into_iter()
+                .chain(snapshot.unmaterialised)
+                .collect();
+            paths.sort();
+            paths.dedup();
+            let detail = if paths.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", paths.join(", "))
+            };
+            return Err(AppError::Refused(format!(
+                "cannot {action}: project `{}` has unreadable or unmaterialised files{detail}",
+                self.project
+            )));
+        }
+        Ok(())
+    }
+
     fn target_holds_uid_on_disk(&self, uid: &TaskUid) -> Result<bool, AppError> {
         if self.backend.has_authoritative_snapshots() {
             return Ok(self.backend.get(uid.clone())?.is_some());
@@ -2784,6 +2768,7 @@ impl App {
     ) -> Result<bool, AppError> {
         self.seed_path_hint(uid);
         let Some(current) = self.backend.get(uid.clone())? else {
+            self.ensure_no_unreadable_files("cancel transfer")?;
             return Ok(false);
         };
         if let Some(expected) = expected_rev
@@ -3209,6 +3194,47 @@ impl App {
                 )));
             }
             out.push(task);
+        }
+        Ok(out)
+    }
+
+    pub fn read_tasks_for_transfer_allowing_missing(
+        &self,
+        keys: &[TaskKey],
+    ) -> Result<BTreeMap<TaskKey, Task>, AppError> {
+        let mut seen: BTreeSet<TaskUid> = BTreeSet::new();
+        let mut uids: Vec<(&TaskKey, TaskUid)> = Vec::new();
+        for key in keys {
+            let Some(uid) = self
+                .index
+                .find_by_key(&self.project, key)?
+                .and_then(|s| TaskUid::parse(&s.uid))
+            else {
+                continue;
+            };
+            if seen.insert(uid.clone()) {
+                if let Some(err) = self.unreadable_task_error(&uid)? {
+                    return Err(err);
+                }
+                uids.push((key, uid));
+            }
+        }
+        if uids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut stored = self.stored(uids.iter().map(|(_, uid)| uid.clone()).collect())?;
+        let mut out = BTreeMap::new();
+        for (key, uid) in uids {
+            let Some(files) = stored.remove(&uid) else {
+                continue;
+            };
+            let task = self.only_file(files)?;
+            if task.key != *key {
+                return Err(AppError::Refused(format!(
+                    "{key} is being renumbered; retry after reconciliation"
+                )));
+            }
+            out.insert(key.clone(), task);
         }
         Ok(out)
     }

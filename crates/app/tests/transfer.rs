@@ -1166,6 +1166,25 @@ fn transfer_300_tasks_between_400_task_markdown_projects_within_lock_budget() {
     }
 
     let keys: Vec<TaskKey> = (1..=300).map(|i| TaskKey::new("SRC", i)).collect();
+    // Measure the preflight lock hold on source (reconcile + summaries + one-pass batch read).
+    let preflight_started = Instant::now();
+    {
+        let src_app = rig.open_app("src");
+        src_app.reconcile(now_ms()).unwrap();
+        let _cfg = src_app.load_project().unwrap();
+        let _transfers = src_app.list_transfers().unwrap();
+        let _summaries = src_app.cached_task_summaries().unwrap();
+        let loaded = src_app
+            .read_tasks_for_transfer_allowing_missing(&keys)
+            .unwrap();
+        assert_eq!(loaded.len(), 300);
+    }
+    let preflight_lock = preflight_started.elapsed();
+    assert!(
+        preflight_lock < Duration::from_secs(1),
+        "preflight source lock hold too long: {preflight_lock:?}"
+    );
+
     let plan = rig.plan_for("src", "dst", &keys);
     let runner = rig.runner("src", "dst");
 
@@ -1192,8 +1211,8 @@ fn transfer_300_tasks_between_400_task_markdown_projects_within_lock_budget() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     assert!(
-        lock_files.len() <= 16,
-        "transfers dir should keep a small fixed set of lock files, found {}: {lock_files:?}",
+        lock_files.len() <= 1,
+        "transfers dir should keep at most one fallback lock file, found {}: {lock_files:?}",
         lock_files.len()
     );
     assert!(
@@ -1201,11 +1220,12 @@ fn transfer_300_tasks_between_400_task_markdown_projects_within_lock_budget() {
         "300-task transfer took too long: {total:?}"
     );
     assert!(
-        max_lock < Duration::from_secs(2),
+        max_lock < Duration::from_secs(1),
         "single lock hold too long: {max_lock:?}"
     );
     eprintln!(
-        "300-task markdown transfer (400->400): total={:.2}s, max_lock={:.0}ms",
+        "300-task markdown transfer (400->400): preflight_lock={:.0}ms, total={:.2}s, max_lock={:.0}ms",
+        preflight_lock.as_secs_f64() * 1000.0,
         total.as_secs_f64(),
         max_lock.as_secs_f64() * 1000.0
     );
@@ -1814,4 +1834,117 @@ fn concurrent_fresh_transfers_of_same_task_never_duplicate_uid() {
     assert_eq!(dst_tasks.len(), 1, "must never create a duplicate UID copy");
     assert_eq!(dst_tasks[0].uid, task.uid.as_str());
     assert_eq!(dst_tasks[0].key, TaskKey::new("DST", 1));
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_target_or_source_file_refuses_cancel_and_source_removal_without_losing_intent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut rig = TestRig::new();
+    let src_dir = rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig.add_markdown("dst", "DST", "");
+    let t1 = rig.open_app("src").add("Unreadable target task").unwrap();
+    let t2 = rig.open_app("src").add("Unreadable source task").unwrap();
+    let runner = rig.runner("src", "dst");
+
+    // Case 1: target copy becomes unreadable (chmod 000) -> cancel MUST refuse and keep intent.
+    let plan1 = rig.plan_for("src", "dst", std::slice::from_ref(&t1.key));
+    assert!(
+        execute_transfer_plan(
+            &runner,
+            &plan1,
+            &options("dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    let intent1 = load_open_transfer(&rig.transfers_dir, &t1.uid)
+        .unwrap()
+        .unwrap();
+    let dst_file1 = find_md_by_uid(&dst_dir, &t1.uid);
+    std::fs::set_permissions(&dst_file1, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let cancel_err = cancel_open_transfer(&runner, &intent1)
+        .unwrap_err()
+        .to_string();
+    assert!(cancel_err.contains("unreadable"), "{cancel_err}");
+    assert!(
+        load_open_transfer(&rig.transfers_dir, &t1.uid)
+            .unwrap()
+            .is_some(),
+        "open intent must remain when target file is unreadable"
+    );
+
+    // Restore permissions -> cancel now succeeds and removes target copy cleanly.
+    std::fs::set_permissions(&dst_file1, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let cancelled = cancel_open_transfer(&runner, &intent1).unwrap();
+    assert!(cancelled.removed_target_copy);
+    assert!(!dst_file1.exists());
+
+    // Case 2: source file becomes unreadable (chmod 000) at Written -> resume MUST refuse
+    // instead of treating source as AlreadyRemoved and closing the intent!
+    let plan2 = rig.plan_for("src", "dst", std::slice::from_ref(&t2.key));
+    assert!(
+        execute_transfer_plan(
+            &runner,
+            &plan2,
+            &options("dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    let src_file2 = find_md_by_uid(&src_dir, &t2.uid);
+    let dst_file2 = find_md_by_uid(&dst_dir, &t2.uid);
+    std::fs::set_permissions(&src_file2, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let intent2 = load_open_transfer(&rig.transfers_dir, &t2.uid)
+        .unwrap()
+        .unwrap();
+    let target_task2 = intent2.target_task.as_ref().unwrap().to_task().unwrap();
+    let resume_plan2 = TransferPlan {
+        from_project: "src".into(),
+        to_project: "dst".into(),
+        target_is_remote: false,
+        items: vec![cadet_app::TaskPlan {
+            uid: t2.uid.clone(),
+            from_key: t2.key.clone(),
+            source_revision: cadet_core::Revision::from_raw(intent2.source_revision.clone()),
+            title: target_task2.title.clone(),
+            source_state: target_task2.state.clone(),
+            target_state: target_task2.state.clone(),
+            state_mapped: false,
+            state_error: None,
+            owner: None,
+            compatible_fields: target_task2.fields.clone(),
+            dropped_fields: Vec::new(),
+            field_errors: Vec::new(),
+            missing_required_fields: Vec::new(),
+            due_error: None,
+            source_task: target_task2,
+            resuming: Some(intent2),
+            already_moved: None,
+        }],
+    };
+    let res2 = execute_transfer_plan(&runner, &resume_plan2, &options("dst", None), |_| {});
+    let err2 = res2
+        .failed
+        .expect("unreadable source file must refuse instead of AlreadyRemoved")
+        .error;
+    assert!(err2.contains("unreadable"), "{err2}");
+    assert!(
+        load_open_transfer(&rig.transfers_dir, &t2.uid)
+            .unwrap()
+            .is_some(),
+        "open intent must remain when source file is unreadable"
+    );
+
+    // Restore permissions -> resume finishes cleanly and removes source file.
+    std::fs::set_permissions(&src_file2, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let done2 = execute_transfer_plan(&runner, &resume_plan2, &options("dst", None), |_| {});
+    assert_eq!(done2.failed, None);
+    assert!(!src_file2.exists());
+    assert!(dst_file2.exists());
 }
