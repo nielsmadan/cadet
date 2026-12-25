@@ -754,10 +754,14 @@ impl ListDesk {
     }
 
     fn forget_project(&mut self, project: &str) {
+        self.drop_from_registry(project);
+        self.refresh();
+    }
+
+    fn drop_from_registry(&self, project: &str) {
         let mut registry = Registry::load_from(self._dir.path().join("cadet")).unwrap();
         assert!(registry.remove_project(project));
         registry.save().unwrap();
-        self.refresh();
     }
 
     fn create_elsewhere(&self, title: &str) {
@@ -924,11 +928,13 @@ fn a_task_that_comes_back_is_selected_again(cx: &mut TestAppContext) {
 fn a_question_about_a_task_that_left_the_list_is_still_about_that_task(cx: &mut TestAppContext) {
     type Answered = fn(Option<&Task>) -> bool;
     let questions: [(&str, &str, Answered); 5] = [
-        ("s", "down enter", |task| task.unwrap().state != "done"),
+        ("s", "down enter", |task| task.unwrap().state == "doing"),
         ("p", "k enter", |task| {
-            task.unwrap().priority != Priority::Normal
+            task.unwrap().priority == Priority::High
         }),
-        ("d", "down enter", |task| task.unwrap().due.is_some()),
+        ("d", "down enter", |task| {
+            task.unwrap().due.as_deref() == Some("2026-08-11")
+        }),
         ("t", "n e w enter cmd-enter", |task| {
             task.unwrap().tags == ["new"]
         }),
@@ -1119,10 +1125,8 @@ fn another_view_ends_the_warning_and_a_filter_does_not(cx: &mut TestAppContext) 
     assert_eq!(desk.done(), ["task 2"]);
 
     desk.act(|w, window, cx| w.select_nav(NavTarget::Smart(SmartView::Active), window, cx));
-    desk.select("task 1");
-    desk.act(|w, window, cx| w.select_nav(NavTarget::Project("db".into()), window, cx));
     desk.press("x");
-    assert_eq!(desk.done(), ["task 1", "task 2"]);
+    assert_eq!(desk.done(), ["task 2", "task 3"]);
 }
 
 #[gpui::test]
@@ -1219,4 +1223,87 @@ fn a_page_whose_project_is_gone_does_not_pass_its_keys_on(cx: &mut TestAppContex
     desk.finish_elsewhere("task 2");
     desk.press("x");
     assert_eq!(desk.done(), ["task 2"]);
+}
+
+#[gpui::test]
+fn escape_before_the_undo_is_done_still_selects_the_task_it_brings_back(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 4, cx);
+    desk.select("task 2");
+    desk.press("enter");
+    desk.press("x");
+
+    desk.act(|w, window, cx| {
+        w.request_undo_project("md".into(), cx);
+        w.handle_detail_escape(window, cx);
+    });
+    desk.settle();
+
+    assert_eq!(desk.selected(), "task 2");
+}
+
+#[gpui::test]
+fn an_undo_does_not_hide_that_another_program_finished_the_task(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 4, cx);
+    desk.select("task 2");
+    desk.finish_unseen("task 2");
+    desk.finish_unseen("task 4");
+
+    desk.press("cmd-z");
+    assert_eq!(desk.selected(), "task 3");
+    desk.press("x");
+
+    assert_eq!(desk.done(), ["task 2"]);
+}
+
+#[gpui::test]
+fn an_overtaken_change_does_not_hide_that_another_program_finished_the_task_later(
+    cx: &mut TestAppContext,
+) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    desk.select("task 2");
+    desk.act(|w, _, cx| {
+        let task = w.model().selected_task().cloned().unwrap();
+        w.request_move_task(task.clone(), "doing".into(), cx);
+        w.request_move_task(task, "no such state".into(), cx);
+    });
+    desk.settle();
+    desk.refresh();
+    desk.finish_elsewhere("task 2");
+
+    desk.press("x");
+    assert_eq!(desk.done(), ["task 2"]);
+}
+
+#[gpui::test]
+fn an_edit_does_not_hide_that_another_program_finished_the_task(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    desk.select("task 2");
+    desk.finish_unseen("task 2");
+
+    desk.press("p");
+    desk.press("k enter");
+    assert_eq!(desk.selected(), "task 3");
+    desk.press("x");
+
+    assert_eq!(desk.done(), ["task 2"]);
+}
+
+#[gpui::test]
+fn a_page_that_closes_before_its_task_is_loaded_gives_the_list_its_keys(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("db", 4, cx);
+    let md = desk.fill_other_project(&["note 1"]);
+    desk.act(|w, window, cx| w.select_nav(NavTarget::Smart(SmartView::Active), window, cx));
+    desk.select("note 1");
+    desk.drop_from_registry(md);
+
+    desk.act(|w, window, cx| {
+        let task = w.model().selected_task().cloned().unwrap();
+        w.push_detail(task, window, cx);
+        w.request_refresh_workspace(cx);
+    });
+    desk.settle();
+    assert_eq!(desk.selected(), "task 1");
+
+    desk.press("j");
+    assert_eq!(desk.selected(), "task 2");
 }

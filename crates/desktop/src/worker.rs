@@ -3,6 +3,7 @@ use crate::service::{
     CadetService, ServiceError, WorkerCommand, WorkerEvent, WorkspaceSnapshot, execute_command,
 };
 use crate::state::OwnChange;
+use cadet_core::State;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -211,40 +212,46 @@ impl WorkerCommand {
 }
 
 impl WorkerEvent {
-    // What this answer says that the window has done itself.
-    pub(crate) fn own_change(&self) -> Option<OwnChange> {
-        let (project_id, uid, generation) = match self {
+    // The tasks that this answer says the window has changed itself.
+    pub(crate) fn own_changes(&self) -> Vec<OwnChange> {
+        let own = |project_id: &String, uid: &String, kept_state: Option<&State>| OwnChange {
+            project_id: project_id.clone(),
+            uid: uid.clone(),
+            kept_state: kept_state.cloned(),
+        };
+        match self {
             Self::TaskUpdated {
                 project_id,
                 uid,
-                project_generation: generation,
-                result: Ok(_),
+                result: Ok(outcome),
                 ..
             }
             | Self::DependencyChanged {
                 project_id,
                 uid,
-                project_generation: generation,
-                result: Ok(_),
+                result: Ok(outcome),
                 ..
-            }
-            | Self::TaskMoved {
+            } => vec![own(project_id, uid, Some(&outcome.detail.task.state))],
+            Self::TaskMoved {
                 project_id,
                 uid,
-                generation,
                 result: Ok(_),
+                ..
             }
             | Self::TaskDeleted {
                 project_id,
                 uid,
-                generation,
                 result: Ok(_),
-            } => (project_id, Some(uid), generation),
+                ..
+            } => vec![own(project_id, uid, None)],
             Self::ProjectUndone {
                 project_id,
-                generation,
-                result: Ok(_),
-            } => (project_id, None, generation),
+                result: Ok(outcome),
+                ..
+            } => {
+                let changed = outcome.changed.iter();
+                changed.map(|uid| own(project_id, uid, None)).collect()
+            }
             Self::TaskUpdated { .. }
             | Self::DependencyChanged { .. }
             | Self::TaskMoved { .. }
@@ -260,13 +267,8 @@ impl WorkerEvent {
             | Self::TriageDetailLoaded { .. }
             | Self::TaskCreated { .. }
             | Self::PendingAdopted { .. }
-            | Self::EditorPathResolved { .. } => return None,
-        };
-        Some(OwnChange {
-            project_id: project_id.clone(),
-            uid: uid.cloned(),
-            generation: *generation,
-        })
+            | Self::EditorPathResolved { .. } => Vec::new(),
+        }
     }
 
     fn problem_mut(&mut self) -> Option<&mut RemoteProblem> {

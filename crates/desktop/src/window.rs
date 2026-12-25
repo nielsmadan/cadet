@@ -454,6 +454,7 @@ pub struct CadetWindow {
     search_input: Entity<InputState>,
     list_scroll_handle: ScrollHandle,
     _app_context_guard: Option<ActiveContextGuard>,
+    route_context: &'static str,
     route_context_guard: Option<ActiveContextGuard>,
     triage_request_seq: u64,
     pending_triage_updates: HashMap<u64, PendingTriageUpdate>,
@@ -677,6 +678,7 @@ impl CadetWindow {
             search_input,
             list_scroll_handle: ScrollHandle::new(),
             _app_context_guard,
+            route_context: CTX_LIST,
             route_context_guard,
             triage_request_seq: 0,
             pending_triage_updates: HashMap::new(),
@@ -870,7 +872,15 @@ impl CadetWindow {
 
     fn pop_detail_internal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.model.pop_detail();
+        self.forget_settled_departure();
         self.page_closed(window, cx);
+    }
+
+    // An undo on its way may still bring the task of the closed page back.
+    fn forget_settled_departure(&mut self) {
+        if self.model.route == Route::List && self.pending_undos.is_empty() {
+            self.model.forget_own_departure();
+        }
     }
 
     fn page_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1632,7 +1642,13 @@ impl CadetWindow {
     }
 
     // Explicitly deactivate the previous mutually exclusive guard before activating the next.
-    fn swap_route_context(&mut self, next_ctx: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn swap_route_context(
+        &mut self,
+        next_ctx: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.route_context = next_ctx;
         if let Some(guard) = self.route_context_guard.take() {
             guard.deactivate(cx);
         }
@@ -2291,11 +2307,7 @@ impl CadetWindow {
         if matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
             && self.detail_has_unsaved_edits()
         {
-            self.show_toast(
-                "Save or discard unsaved edits before pending_undos.",
-                true,
-                cx,
-            );
+            self.show_toast("Save or discard unsaved edits before undoing.", true, cx);
             return;
         }
         if let Some(proj) = self.model.project_snapshot(&project_id)
@@ -2841,10 +2853,8 @@ impl CadetWindow {
         if let WorkerEvent::ProjectUndone { project_id, .. } = &event {
             self.pending_undos.remove(project_id);
         }
-        if let Some(change) = event.own_change() {
-            self.model.note_own_change(change);
-        }
-        let had_page = self.model.route != Route::List;
+        self.model.note_own_changes(event.own_changes());
+        let selected = self.model.selected_task().cloned();
         match event {
             WorkerEvent::SourceWarning { name, message } => {
                 if let Some(state) = self.model.source_state_mut(&name)
@@ -3334,8 +3344,11 @@ impl CadetWindow {
                 generation,
                 result,
             } => match result {
-                Ok(snapshot) => {
-                    if self.model.apply_project_snapshot(generation, snapshot) {
+                Ok(outcome) => {
+                    if self
+                        .model
+                        .apply_project_snapshot(generation, outcome.snapshot)
+                    {
                         self.sync_watcher_project(&project_id);
                         self.schedule_grace_timer(window, cx);
                         self.sync_detail_can_undo_from_snapshot(&project_id);
@@ -3388,10 +3401,18 @@ impl CadetWindow {
                 Err(err) => self.show_toast(err.to_string(), true, cx),
             },
         }
-        if had_page && self.model.route == Route::List && self.detail_editor.is_some() {
+        if self.model.route == Route::List && self.route_context != CTX_LIST {
             self.page_closed(window, cx);
             self.scroll_selection_into_view();
             self.focus_handle.focus(window, cx);
+        }
+        self.forget_settled_departure();
+        let is_same = match (self.model.selected_task(), &selected) {
+            (Some(now), Some(before)) => now.is_same_task(before),
+            (now, before) => now.is_none() && before.is_none(),
+        };
+        if !is_same && self.model.unconfirmed_since().is_none() {
+            self.scroll_selection_into_view();
         }
         cx.notify();
     }
@@ -3404,12 +3425,8 @@ impl CadetWindow {
         cx: &mut Context<Self>,
     ) {
         let project_id = snapshot.project.id.clone();
-        let selected = self.model.selected_task().cloned();
         if !self.model.apply_project_snapshot(generation, snapshot) {
             return;
-        }
-        if self.model.selected_task() != selected.as_ref() {
-            self.scroll_selection_into_view();
         }
         self.model.last_mutated_project = Some(project_id.clone());
         self.sync_watcher_project(&project_id);
@@ -5722,7 +5739,7 @@ type = "list<string>"
         );
         assert_eq!(
             view.read_with(&vcx, |w, _| w.model().transient_toast.clone()),
-            Some("Save or discard unsaved edits before pending_undos.".into())
+            Some("Save or discard unsaved edits before undoing.".into())
         );
 
         vcx.update(|window, cx| {
@@ -5759,6 +5776,24 @@ type = "list<string>"
 
             assert!(scroll.offset().y > px(-100.), "{keys}");
         }
+    }
+
+    #[gpui::test]
+    fn a_refresh_that_overtakes_the_answer_scrolls_to_the_next_one_too(cx: &mut TestAppContext) {
+        let (view, mut vcx, _dir) = long_list(cx);
+        let scroll = scroll_to_bottom(&view, &mut vcx);
+
+        view.update(&mut vcx, |w, cx| {
+            let task = w.model.selected_task().cloned().unwrap();
+            let project_id = task.project_id.clone();
+            w.request_complete_task(task, cx);
+            w.request_refresh_project(&project_id, cx);
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.active_requests() == 0)
+        });
+
+        assert!(scroll.offset().y > px(-100.));
     }
 
     #[gpui::test]
@@ -7304,7 +7339,10 @@ type = "list<string>"
                     WorkerEvent::ProjectUndone {
                         project_id: "md".into(),
                         generation: 0,
-                        result: Ok(stale_snap.clone()),
+                        result: Ok(crate::service::UndoOutcome {
+                            snapshot: stale_snap.clone(),
+                            changed: Vec::new(),
+                        }),
                     },
                     window,
                     cx,

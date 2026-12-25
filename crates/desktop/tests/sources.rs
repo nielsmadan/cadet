@@ -5,7 +5,7 @@ use cadet_desktop::DesktopConfig;
 use cadet_desktop::remote::{ProblemKind, Secret, SourceForm};
 use cadet_desktop::service::{CadetService, CreateDraft, TaskRef};
 use cadet_desktop::shortcuts::WindowCommand;
-use cadet_desktop::state::{Route, SmartView};
+use cadet_desktop::state::{NavTarget, Route, SmartView};
 use cadet_desktop::views::sources::SourcesView;
 use cadet_desktop::window::CadetWindow;
 use gpui::{
@@ -552,6 +552,38 @@ fn a_change_on_the_serving_side_appears_by_itself(cx: &mut TestAppContext) {
     desk.wait("the deleted task to close", |w| {
         w.model().route == Route::List && find(w, WORK, "renamed on the studio").is_none()
     });
+}
+
+#[gpui::test]
+fn a_page_whose_task_was_deleted_on_the_server_does_not_pass_its_keys_on(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    let service = CadetService::new(machines.studio());
+    service
+        .create_task("work", draft("second of work"), today())
+        .unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    let second = desk.wait_task(WORK, "second of work");
+    let first = desk.task(WORK, "first of work");
+    desk.act(|w, window, cx| {
+        w.select_nav(NavTarget::Project(WORK.into()), window, cx);
+    });
+    desk.open_task(&second);
+
+    service.delete_task("work", &second.uid, today()).unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the page to close", |w| w.model().route == Route::List);
+    assert_eq!(desk.toast(), "This task is no longer on its server.");
+    assert!(desk.read(|w| w.model().selected_task().unwrap().is_same_task(&first)));
+
+    desk.cx.simulate_keystrokes("x");
+    assert_eq!(
+        desk.toast(),
+        format!(
+            "{} is no longer in this list. Select a task first.",
+            second.key
+        )
+    );
 }
 
 #[gpui::test]
