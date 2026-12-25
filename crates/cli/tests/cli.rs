@@ -756,7 +756,7 @@ fn commands_that_read_tasks_fail_loudly_on_malformed_project_config() {
 }
 
 #[test]
-fn ls_all_projects_fails_loudly_on_a_malformed_project_config() {
+fn ls_all_projects_lists_healthy_projects_when_one_has_a_malformed_project_config() {
     let h = harness();
     h.cadet(&[
         "project",
@@ -769,6 +769,9 @@ fn ls_all_projects_fails_loudly_on_a_malformed_project_config() {
     ])
     .assert()
     .success();
+    h.cadet(&["--project", "healthy", "add", "Healthy task"])
+        .assert()
+        .success();
     h.cadet(&[
         "project",
         "add",
@@ -783,8 +786,275 @@ fn ls_all_projects_fails_loudly_on_a_malformed_project_config() {
     let broken_config = break_project_config(std::path::Path::new(&h.vault("broken")));
 
     let output = h.cadet(&["ls", "--all-projects"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("healthy:") && stdout.contains("Healthy task"),
+        "{stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("broken") && stderr.contains(&broken_config.display().to_string()),
+        "{stderr}"
+    );
 
-    assert_malformed_project_config(output, &broken_config);
+    let json_out = h
+        .cadet(&["ls", "--all-projects", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let tasks = parsed["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["project"], "healthy");
+    let warnings = parsed["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("broken")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn ls_all_projects_lists_healthy_projects_when_one_has_a_missing_folder() {
+    let h = harness();
+    h.cadet(&[
+        "project",
+        "add",
+        "healthy",
+        "--path",
+        &h.vault("healthy"),
+        "--prefix",
+        "HEA",
+    ])
+    .assert()
+    .success();
+    h.cadet(&["--project", "healthy", "add", "Healthy task"])
+        .assert()
+        .success();
+    h.cadet(&[
+        "project",
+        "add",
+        "gone",
+        "--path",
+        &h.vault("gone"),
+        "--prefix",
+        "GON",
+    ])
+    .assert()
+    .success();
+    std::fs::remove_dir_all(h.vault("gone")).unwrap();
+
+    let output = h.cadet(&["ls", "--all-projects"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("healthy:") && stdout.contains("Healthy task"),
+        "{stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("gone"), "{stderr}");
+
+    let json_out = h
+        .cadet(&["ls", "--all-projects", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["tasks"][0]["project"], "healthy");
+    let warnings = parsed["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("gone")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn ls_all_projects_state_filter_skips_projects_without_state_and_errors_if_none_know_it() {
+    let h = harness();
+    h.cadet(&[
+        "project",
+        "add",
+        "alpha",
+        "--path",
+        &h.vault("alpha"),
+        "--prefix",
+        "ALP",
+    ])
+    .assert()
+    .success();
+    h.cadet(&["project", "state", "add", "ready", "alpha"])
+        .assert()
+        .success();
+    h.cadet(&[
+        "--project",
+        "alpha",
+        "add",
+        "Ready task",
+        "--state",
+        "ready",
+    ])
+    .assert()
+    .success();
+
+    h.cadet(&[
+        "project",
+        "add",
+        "beta",
+        "--path",
+        &h.vault("beta"),
+        "--prefix",
+        "BET",
+    ])
+    .assert()
+    .success();
+    h.cadet(&["--project", "beta", "add", "Todo task"])
+        .assert()
+        .success();
+
+    let text = h
+        .cadet(&["ls", "--all-projects", "--state", "ready"])
+        .output()
+        .unwrap();
+    assert!(
+        text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        stdout.contains("alpha:") && stdout.contains("Ready task"),
+        "{stdout}"
+    );
+    assert!(String::from_utf8_lossy(&text.stderr).is_empty());
+
+    let json_out = h
+        .cadet(&["ls", "--all-projects", "--state", "ready", "--json"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["tasks"][0]["project"], "alpha");
+    assert!(parsed.get("warnings").is_none());
+
+    for args in [
+        &["ls", "--all-projects", "--state", "nope"][..],
+        &["ls", "--all-projects", "--state", "nope", "--json"][..],
+    ] {
+        let missing = h.cadet(args).output().unwrap();
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(missing.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&missing.stderr);
+        assert!(stderr.contains("unknown state `nope`"), "{stderr}");
+    }
+}
+
+#[test]
+fn ls_all_projects_field_filter_skips_projects_without_field_and_errors_if_none_know_it() {
+    let h = harness();
+    h.cadet(&[
+        "project",
+        "add",
+        "alpha",
+        "--path",
+        &h.vault("alpha"),
+        "--prefix",
+        "ALP",
+    ])
+    .assert()
+    .success();
+    let alpha_cfg = std::path::Path::new(&h.vault("alpha")).join("project.toml");
+    let mut cfg = std::fs::read_to_string(&alpha_cfg).unwrap();
+    cfg.push_str("\n[[fields]]\nname = \"area\"\ntype = \"str\"\n");
+    std::fs::write(&alpha_cfg, cfg).unwrap();
+    h.cadet(&[
+        "--project",
+        "alpha",
+        "add",
+        "Area task",
+        "--set",
+        "area=cli",
+    ])
+    .assert()
+    .success();
+
+    h.cadet(&[
+        "project",
+        "add",
+        "beta",
+        "--path",
+        &h.vault("beta"),
+        "--prefix",
+        "BET",
+    ])
+    .assert()
+    .success();
+    h.cadet(&["--project", "beta", "add", "Plain task"])
+        .assert()
+        .success();
+
+    let text = h
+        .cadet(&["ls", "--all-projects", "--field", "area=cli"])
+        .output()
+        .unwrap();
+    assert!(
+        text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        stdout.contains("alpha:") && stdout.contains("Area task"),
+        "{stdout}"
+    );
+
+    let json_out = h
+        .cadet(&["ls", "--all-projects", "--field", "area=cli", "--json"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["tasks"][0]["project"], "alpha");
+
+    let missing = h
+        .cadet(&["ls", "--all-projects", "--field", "nope=x"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("unknown field `nope`"));
+}
+
+#[test]
+fn ls_all_projects_omits_no_tasks_when_every_project_is_broken() {
+    let h = harness();
+    h.cadet(&[
+        "project",
+        "add",
+        "broken",
+        "--path",
+        &h.vault("broken"),
+        "--prefix",
+        "BRO",
+    ])
+    .assert()
+    .success();
+    break_project_config(std::path::Path::new(&h.vault("broken")));
+
+    let text = h.cadet(&["ls", "--all-projects"]).output().unwrap();
+    assert_eq!(text.status.code(), Some(1));
+    assert!(
+        text.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&text.stdout)
+    );
+    assert!(String::from_utf8_lossy(&text.stderr).contains("broken"));
 }
 
 #[test]
@@ -3929,7 +4199,7 @@ fn ls_all_projects_groups_tasks_from_every_backend() {
 }
 
 #[test]
-fn ls_all_projects_fails_loudly_on_a_malformed_local_db_project_config() {
+fn ls_all_projects_lists_healthy_projects_when_local_db_project_config_is_malformed() {
     let h = harness();
     h.cadet(&[
         "project",
@@ -3942,6 +4212,9 @@ fn ls_all_projects_fails_loudly_on_a_malformed_local_db_project_config() {
     ])
     .assert()
     .success();
+    h.cadet(&["--project", "notes", "add", "Healthy note"])
+        .assert()
+        .success();
     h.cadet(&[
         "project",
         "add",
@@ -3957,7 +4230,17 @@ fn ls_all_projects_fails_loudly_on_a_malformed_local_db_project_config() {
 
     let output = h.cadet(&["ls", "--all-projects"]).output().unwrap();
 
-    assert_malformed_project_config(output, &config_path);
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("notes:") && stdout.contains("Healthy note"),
+        "{stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("scratch") && stderr.contains(&config_path.display().to_string()),
+        "{stderr}"
+    );
 }
 
 #[test]

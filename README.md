@@ -148,7 +148,10 @@ corrected before claiming. Duplicate or quoted identity, state or owner keys, mu
 Markdown files with the same UID, and cloud placeholders prevent claim and release until repaired.
 `cadet set` remains an ordinary edit and does not check claim preconditions.
 `ls --unowned` omits tasks whose owner is present or whose identity, state or owner is
-ambiguous; a cloud placeholder or a failed scan makes the command fail. It performs one
+ambiguous; a cloud placeholder or a failed scan makes the command fail (with `--all-projects`,
+that project is left out, named on stderr and in JSON `warnings`, the rest are listed, and
+the command exits 1; a project that merely lacks the `owner` field has no matches unless
+no project has it). It performs one
 additional backend scan and requires the optional string `owner` field above. A pending
 key renumber can still make a listed key fail on re-read; retry after reconciliation.
 

@@ -471,13 +471,115 @@ fn unowned_list_refuses_a_rejected_reconciliation() {
     for i in 0..6 {
         std::fs::remove_file(vault.path().join(format!("extra-{i}.md"))).unwrap();
     }
-    for args in [
-        vec!["ls", "--unowned", "--json"],
-        vec!["ls", "--all-projects", "--unowned", "--json"],
-    ] {
-        let output = command(home.path(), &args).output().unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("reconciliation is incomplete"));
-    }
+    let single = command(home.path(), &["ls", "--unowned", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(single.status.code(), Some(1));
+    assert!(single.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&single.stderr).contains("reconciliation is incomplete"));
+
+    let healthy = tempfile::tempdir().unwrap();
+    success(
+        home.path(),
+        &[
+            "project",
+            "add",
+            "healthy",
+            "--path",
+            healthy.path().to_str().unwrap(),
+            "--prefix",
+            "H",
+        ],
+    );
+    let mut cfg = std::fs::read_to_string(healthy.path().join("project.toml")).unwrap();
+    cfg.push_str("\n[[fields]]\nname = \"owner\"\ntype = \"str\"\n");
+    std::fs::write(healthy.path().join("project.toml"), cfg).unwrap();
+    success(
+        home.path(),
+        &["--project", "healthy", "add", "healthy task"],
+    );
+
+    let all = command(
+        home.path(),
+        &["ls", "--all-projects", "--unowned", "--json"],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(all.status.code(), Some(1));
+    let data: Value = serde_json::from_slice(&all.stdout).unwrap();
+    let tasks = data["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{data}");
+    assert_eq!(tasks[0]["project"], "healthy");
+    let warnings = data["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .unwrap_or("")
+            .contains("reconciliation is incomplete")),
+        "{warnings:?}"
+    );
+    assert!(String::from_utf8_lossy(&all.stderr).contains("reconciliation is incomplete"));
+}
+
+#[test]
+fn unowned_all_projects_skips_missing_owner_field_and_warns_on_wrong_kind() {
+    let (home, _vault) = setup(false);
+    let no_owner = tempfile::tempdir().unwrap();
+    success(
+        home.path(),
+        &[
+            "project",
+            "add",
+            "plain",
+            "--path",
+            no_owner.path().to_str().unwrap(),
+            "--prefix",
+            "P",
+        ],
+    );
+    success(home.path(), &["--project", "plain", "add", "plain task"]);
+
+    let ok_out = success(
+        home.path(),
+        &["ls", "--all-projects", "--unowned", "--json"],
+    );
+    let ok_data: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_data["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(ok_data["tasks"][0]["project"], "proj");
+    assert!(ok_data.get("warnings").is_none());
+
+    let wrong_owner = tempfile::tempdir().unwrap();
+    success(
+        home.path(),
+        &[
+            "project",
+            "add",
+            "badowner",
+            "--path",
+            wrong_owner.path().to_str().unwrap(),
+            "--prefix",
+            "B",
+        ],
+    );
+    let mut cfg = std::fs::read_to_string(wrong_owner.path().join("project.toml")).unwrap();
+    cfg.push_str("\n[[fields]]\nname = \"owner\"\ntype = \"int\"\n");
+    std::fs::write(wrong_owner.path().join("project.toml"), cfg).unwrap();
+
+    let bad_out = command(
+        home.path(),
+        &["ls", "--all-projects", "--unowned", "--json"],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(bad_out.status.code(), Some(1));
+    let bad_data: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    assert_eq!(bad_data["tasks"].as_array().unwrap().len(), 1);
+    assert!(
+        bad_data["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("badowner"))
+    );
+    assert!(String::from_utf8_lossy(&bad_out.stderr).contains("badowner"));
 }

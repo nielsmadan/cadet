@@ -912,3 +912,52 @@ fn giving_up_at_the_token_prompt_turns_echo_on_again() {
     assert!(modes().contains(usual));
     assert!(!ok(&m.mac(), &["source", "ls"]).contains("again"));
 }
+
+#[test]
+fn unreachable_source_cached_project_without_state_has_no_matches_and_no_warning() {
+    let mut m = Machines::studio_only();
+    m.start();
+    m.add_source("studio", &[]);
+    ok(&m.mac(), &["ls", "--all-projects"]);
+    m.stop();
+
+    let local = m.mac().join("local-tasks");
+    ok(
+        &m.mac(),
+        &[
+            "project",
+            "add",
+            "local",
+            "--path",
+            local.to_str().unwrap(),
+            "--prefix",
+            "LOC",
+        ],
+    );
+    ok(&m.mac(), &["project", "state", "add", "ready", "local"]);
+    ok(
+        &m.mac(),
+        &[
+            "--project",
+            "local",
+            "add",
+            "Ready local",
+            "--state",
+            "ready",
+        ],
+    );
+
+    let out = run(
+        &m.mac(),
+        &["ls", "--all-projects", "--state", "ready", "--json"],
+    );
+    assert!(out.ok, "{}", out.err);
+    let parsed: serde_json::Value = serde_json::from_str(&out.out).unwrap();
+    assert_eq!(parsed["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["tasks"][0]["project"], "local");
+    assert!(!out.err.contains("is left out"), "{}", out.err);
+
+    let none = run(&m.mac(), &["ls", "--all-projects", "--state", "nope"]);
+    assert!(!none.ok);
+    assert!(none.err.contains("unknown state `nope`"), "{}", none.err);
+}

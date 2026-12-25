@@ -123,7 +123,11 @@ otherwise stays a thin caller of `App`. The server applies client writes through
 2. `cadet project …` runs against the registry alone and never opens a backend, apart from
    the state commands, which open the project to move its tasks.
    `cadet ls --all-projects` repeats steps 5-7 for every registered project and every project
-   of a source.
+   of a source. A project that merely lacks a requested `--state`, `--field`, or `owner`
+   field (for `--unowned`) has no matches unless no project knows it; a broken, missing, or
+   unsafe-to-check project is left out, named on stderr and in JSON `warnings`, while the rest
+   are listed and the command exits 1 (omitting `"no tasks"` in text mode when nothing is
+   listed).
 3. `dirmatch::resolve` picks the project: `--project`, then `CADET_PROJECT`, then a matching
    `dirs` pattern, then the registry default. An id `<source>/<project>` is resolved by
    `cadet_sources::find_project`.
