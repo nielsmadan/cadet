@@ -75,7 +75,8 @@ pub fn run(cmd: SourceCmd, mut reg: Registry) -> Result<(), String> {
         SourceCmd::Token { name, token_stdin } => {
             if let Some(var) = &reg.source(&name)?.token_env {
                 return Err(format!(
-                    "source `{name}` reads its token from `{var}` — change that variable, or remove `token_env` from config.toml first"
+                    "source `{name}` reads its token from the variable {} — change that variable, or remove `token_env` from config.toml first",
+                    credentials::shown_variable(var)
                 ));
             }
             let token = read_token(token_stdin, &name)?

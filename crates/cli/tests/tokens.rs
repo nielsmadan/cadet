@@ -15,9 +15,12 @@ const VARIABLE: &str = "test-variable";
 const NOTE: &str = "note: CADET_REMOTE_TOKEN is set but not used";
 const PROJECT: &str = "[project]\nid = \"work\"\nname = \"Work\"\nprefix = \"WRK\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n";
 
+type Hook = Box<dyn FnOnce() + Send>;
+
 // Accepts one token and keeps every one it was sent.
 struct Server {
     url: String,
+    before_answer: Arc<Mutex<Option<Hook>>>,
     seen: Arc<Mutex<Vec<String>>>,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -27,6 +30,8 @@ impl Server {
     fn accepting(token: &'static str) -> Self {
         let seen = Arc::<Mutex<Vec<String>>>::default();
         let log = seen.clone();
+        let before_answer = Arc::<Mutex<Option<Hook>>>::default();
+        let hook = before_answer.clone();
         let answer = move |request: Request| {
             let sent = request
                 .headers()
@@ -36,6 +41,9 @@ impl Server {
                 .to_string();
             let accepted = sent == token;
             log.lock().unwrap().push(sent);
+            if let Some(hook) = hook.lock().unwrap().take() {
+                hook();
+            }
             let answer = if accepted {
                 served(request.uri().path())
             } else {
@@ -62,6 +70,7 @@ impl Server {
         });
         Self {
             url: format!("http://{}", ready_rx.recv().unwrap()),
+            before_answer,
             seen,
             shutdown: Some(shutdown),
             thread: Some(thread),
@@ -237,6 +246,22 @@ fn a_stored_project_token_stays_with_the_address_it_was_first_used_for() {
 }
 
 #[test]
+fn a_token_belongs_to_the_server_that_accepted_it_when_the_address_changes_meanwhile() {
+    let (old, new) = (Server::accepting(ONE), Server::accepting(TWO));
+    let home = Arc::new(Home::attached(&old.url, ONE));
+    let (moved, to) = (home.clone(), new.url.clone());
+    *old.before_answer.lock().unwrap() = Some(Box::new(move || moved.point_at(&to)));
+
+    let first = home.states();
+    assert!(first.ok, "{}", first.err);
+    assert!(home.read("config.toml").contains(&new.url));
+    let next = home.states();
+    assert_eq!(new.seen(), Vec::<String>::new());
+    let told = format!("was given for {}, not {}", old.url, new.url);
+    assert!(!next.ok && next.err.contains(&told), "{}", next.err);
+}
+
+#[test]
 fn a_token_the_server_refuses_is_not_tied_to_its_address() {
     let server = Server::accepting(TWO);
     let home = Home::attached(&server.url, ONE);
@@ -382,6 +407,36 @@ fn a_token_given_as_the_name_of_a_variable_is_not_repeated() {
             assert!(!ran.ok && ran.err.contains("not the token"), "{}", ran.err);
             assert!(!ran.err.to_lowercase().contains("hush"), "{}", ran.err);
         }
+    }
+}
+
+#[test]
+fn a_token_written_as_token_env_in_the_config_is_not_repeated() {
+    let home = Home::new();
+    let entry = "url = \"http://127.0.0.1:9\"\ntoken_env = \"hush-hush\"\n";
+    home.write(
+        "config.toml",
+        &format!("default = \"work\"\n\n[projects.work]\nbackend = \"remote\"\n{entry}\n[sources.studio]\ntype = \"cadet\"\n{entry}"),
+    );
+    for command in [
+        &["ls"][..],
+        &["project", "state", "ls"],
+        &[
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            "http://127.0.0.1:9",
+        ],
+        &["source", "ls"],
+        &["source", "token", "studio", "--token-stdin"],
+    ] {
+        let out = home.cadet().args(command).output().unwrap();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(text.contains("not the token"), "{command:?}: {text}");
+        assert!(!text.contains("hush"), "{command:?}: {text}");
     }
 }
 

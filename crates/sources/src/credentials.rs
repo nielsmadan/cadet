@@ -122,19 +122,33 @@ pub fn resolve_token_option(var: &str) -> Result<String, TokenError> {
     })
 }
 
+// `token_env` may hold the token itself by mistake, so only what looks like a name is repeated.
+// The length keeps out a hexadecimal token that starts with a letter.
+pub fn shown_variable(var: &str) -> String {
+    let is_name = var.len() < 40
+        && !var.starts_with(|c: char| c.is_ascii_digit())
+        && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    match is_name {
+        true => format!("`{var}`"),
+        false => "named in `token_env`, which takes a variable's name and not the token,".into(),
+    }
+}
+
 fn resolve_token_env_with(
     var: &str,
     get_env: impl Fn(&str) -> Option<String>,
 ) -> Result<String, TokenError> {
     let raw = get_env(var).ok_or_else(|| {
         TokenError::Missing(format!(
-            "remote token environment variable `{var}` is not set"
+            "remote token environment variable {} is not set",
+            shown_variable(var)
         ))
     })?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(TokenError::Missing(format!(
-            "remote token environment variable `{var}` is empty"
+            "remote token environment variable {} is empty",
+            shown_variable(var)
         )));
     }
     Ok(validate_token(trimmed)?)
@@ -289,14 +303,13 @@ fn stored_token(
 // Records that the token a server accepted belongs to `url`. The note says what was done.
 fn bind_project_token(reg: &Registry, id: &str, url: &str, accepted: &str) -> Option<String> {
     let bound = reg.with_current(|reg| {
-        let is_here = reg.find(id).and_then(|project| project.url.as_deref()) == Some(url);
         let Some((doc, _)) = load_doc(&reg.root)? else {
             return Ok(false);
         };
         let is_unbound = stored_token(&reg.root, &doc, "projects", id)?.is_some_and(|stored| {
             matches!(stored.given_for, GivenFor::NotRecorded) && stored.value == accepted
         });
-        if !is_here || !is_unbound {
+        if reg.find(id).is_none() || !is_unbound {
             return Ok(false);
         }
         save_entry(&reg.root, "projects", id, &[("url", url)]).map(|()| true)
@@ -680,7 +693,7 @@ token = "server-token"
     }
 
     #[test]
-    fn a_token_without_an_address_is_tied_to_the_one_on_record_once() {
+    fn a_token_without_an_address_is_tied_once_to_the_one_that_accepted_it() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.toml"),
@@ -692,15 +705,36 @@ token = "server-token"
         let reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
         let text = || std::fs::read_to_string(path(dir.path())).unwrap();
 
-        for (url, accepted) in [("https://other", "tok-1"), ("https://h", "tok-0")] {
-            assert_eq!(bind_project_token(&reg, "work", url, accepted), None);
+        for (id, accepted) in [("gone", "tok-1"), ("work", "tok-0")] {
+            assert_eq!(bind_project_token(&reg, id, "https://h", accepted), None);
             assert_eq!(text(), old);
         }
         let note = bind_project_token(&reg, "work", "https://h", "tok-1").unwrap();
         assert!(note.contains("now belongs to https://h"), "{note}");
         assert!(!note.contains("tok-1"), "{note}");
         assert_eq!(text(), format!("{old}url = \"https://h\"\n"));
-        assert_eq!(bind_project_token(&reg, "work", "https://h", "tok-1"), None);
+        for url in ["https://h", "https://other"] {
+            assert_eq!(bind_project_token(&reg, "work", url, "tok-1"), None);
+        }
+        assert_eq!(text(), format!("{old}url = \"https://h\"\n"));
+    }
+
+    #[test]
+    fn a_variable_is_named_only_when_it_looks_like_a_name() {
+        let hex = "deadbeef".repeat(8);
+        for (var, is_shown) in [
+            ("CADET_WORK_TOKEN", true),
+            ("my_token2", true),
+            ("hush-hush", false),
+            ("2hush", false),
+            (hex.as_str(), false),
+        ] {
+            for env in [env_from(&[]), env_from(&[(var, " ")])] {
+                let err = resolve_token_env_with(var, env).unwrap_err().to_string();
+                assert_eq!(err.contains(var), is_shown, "{err}");
+                assert_eq!(err.contains("not the token"), !is_shown, "{err}");
+            }
+        }
     }
 
     #[test]

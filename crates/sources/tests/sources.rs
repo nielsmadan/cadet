@@ -549,22 +549,25 @@ fn a_removal_that_fails_at_any_step_can_be_run_again() {
 }
 
 #[test]
-fn a_new_token_is_not_sent_to_an_address_the_source_moved_to_meanwhile() {
+fn a_new_token_is_sent_nowhere_after_its_source_changed() {
     let home = tempfile::tempdir().unwrap();
     let mut seen = registry(home.path());
-    let old = Server::cadet(&["fleet"]);
+    let asked = Arc::new(Mutex::new(0));
+    let counting = || {
+        let count = asked.clone();
+        Server::start(Router::new().fallback(move || {
+            *count.lock().unwrap() += 1;
+            async { Json(serde_json::json!([])) }
+        }))
+    };
+    let (old, new) = (counting(), counting());
     add(&mut seen, "studio", &old.url(), 1);
     let config = home.path().join("config.toml");
     let before = std::fs::read_to_string(&config).unwrap();
     let credentials = || std::fs::read_to_string(home.path().join("credentials.toml")).unwrap();
     let stored = credentials();
 
-    let asked = Arc::new(Mutex::new(0));
-    let count = asked.clone();
-    let new = Server::start(Router::new().fallback(move || {
-        *count.lock().unwrap() += 1;
-        async { Json(serde_json::json!([])) }
-    }));
+    *asked.lock().unwrap() = 0;
     let moved = before.replace(&old.url(), &new.url());
     let variable = format!("{before}token_env = \"MINE\"\n");
     for (now, told) in [
