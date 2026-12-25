@@ -629,6 +629,35 @@ fn undo_asks_at_a_terminal() {
     assert!(yes.status.success(), "{shown}");
     assert!(shown.contains("reverted"), "{shown}");
     assert!(!m.path("tasks/theirs.md").exists());
+
+    let raced = Machine::new();
+    let script = raced.path("race.exp");
+    std::fs::write(
+        &script,
+        "set timeout 20\n\
+         spawn $env(CADET_BIN) undo\n\
+         expect \"take it back?\"\n\
+         exec $env(CADET_BIN) add raced </dev/null\n\
+         send \"y\\r\"\n\
+         expect eof\n\
+         lassign [wait] _ _ _ code\n\
+         exit $code\n",
+    )
+    .unwrap();
+    let out = Command::new("/usr/bin/expect")
+        .arg(&script)
+        .env("CADET_BIN", env!("CARGO_BIN_EXE_cadet"))
+        .env("CADET_HOME", raced.path("home"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env_remove("CADET_PROJECT")
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{shown}");
+    assert!(shown.contains("is not the last change"), "{shown}");
+    assert!(raced.path("tasks/theirs.md").exists());
+    assert!(raced.path("tasks/raced.md").exists());
 }
 
 #[test]

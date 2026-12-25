@@ -151,7 +151,9 @@ on local projects never contact a source, and neither does `project ls`: it show
 source listed last and when that was. `ls --all-projects` asks all sources at the same time,
 shows cached tasks for one that is unreachable, names each one it leaves out, and still succeeds.
 A source that accepts the connection but does not answer counts as unreachable after 15 seconds.
-With `--unowned` or `--eligible` an unreachable source is left out.
+With `--unowned` or `--eligible` an unreachable source is left out. With `--all-projects`,
+a broken or missing project is named on stderr and in JSON `warnings`, the remaining projects
+are listed, and the command exits 1 so callers know the list is not complete.
 
 A project that a source stops listing keeps its cached tasks and is marked in `project ls`,
 because the server also omits a project it cannot read at that moment.
@@ -292,7 +294,10 @@ does not end in `**` also covers everything below it. Symlinks are resolved on b
 possible (so `/tmp/x` matches `/private/tmp/x` on macOS). When several projects match, the
 pattern with more literal leading components wins; a tie between two projects is an error.
 
-`cadet ls --all-projects` ignores selection and lists every registered project.
+`cadet ls --all-projects` ignores selection and lists every registered project (projects that
+lack a requested `--state`, `--field`, or `owner` field have no matches unless no project
+knows it; a broken or missing project is named on stderr and in JSON `warnings`, and the
+command exits 1 because the list is not complete).
 
 ## Naming a task
 

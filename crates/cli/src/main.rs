@@ -311,9 +311,21 @@ terminal = ["done"]
 # values = ["s", "m", "l"]
 "#;
 
+#[derive(Debug)]
+struct SilentFailure;
+
+impl std::fmt::Display for SilentFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("")
+    }
+}
+
+impl std::error::Error for SilentFailure {}
+
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) if e.is::<SilentFailure>() => std::process::ExitCode::FAILURE,
         Err(e) => {
             output::write_stderr_line(&format!("error: {}", escaped(&e.to_string(), "\n\t")));
             std::process::ExitCode::FAILURE
@@ -765,14 +777,28 @@ struct ListedTasks {
 }
 
 fn filtered_tasks(
+    project: &Project,
     app: &App,
     options: &ListOptions,
     filter: &TaskFilter,
     warnings: Vec<String>,
-) -> Result<ListedTasks, cadet_app::AppError> {
+    all_projects: bool,
+) -> Result<ListedTasks, Box<dyn std::error::Error>> {
     let mut tasks = app.list_filtered(options.all, filter)?;
     if options.unowned {
-        let uids = app.unowned_task_uids()?;
+        let uids = match app.unowned_task_uids() {
+            Ok(uids) => uids,
+            Err(err) => {
+                if all_projects
+                    && matches!(&err, AppError::Backend(BackendError::UnsafeOwnership(_)))
+                    && let Ok((cfg, _)) = load_config_for_app(project, app)
+                    && !cfg.fields.iter().any(|field| field.name == "owner")
+                {
+                    return Err(UnmatchedFilter(err.to_string()).into());
+                }
+                return Err(err.into());
+            }
+        };
         tasks.retain(|task| TaskUid::parse(&task.uid).is_some_and(|uid| uids.contains(&uid)));
     }
     let dependencies = app.list_dependencies(&mut tasks, options.eligible)?;
@@ -810,6 +836,17 @@ fn list_filter(
     list_filter_with_config(options, today, cfg.as_ref().map(|(c, d)| (c, d.as_str())))
 }
 
+#[derive(Debug)]
+struct UnmatchedFilter(String);
+
+impl std::fmt::Display for UnmatchedFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnmatchedFilter {}
+
 fn list_filter_with_config(
     options: &ListOptions,
     today: jiff::civil::Date,
@@ -836,13 +873,19 @@ fn list_filter_with_config(
         Some(d) => DueBucket::from(d).bounds(today)?,
     };
     reject_duplicate_names(&options.fields)?;
+    for pair in &options.fields {
+        let name = assignment_name(pair)?;
+        if let Some(msg) = reserved_field_redirect(&name) {
+            return Err(msg.into());
+        }
+    }
     if let Some((cfg, _)) = cfg {
         for state in &options.states {
             if !cfg.workflow.states.contains(state) {
-                return Err(format!(
+                return Err(UnmatchedFilter(format!(
                     "unknown state `{state}` — declared state(s): {}",
                     cfg.workflow.states.join(", ")
-                )
+                ))
                 .into());
             }
         }
@@ -857,13 +900,13 @@ fn list_filter_with_config(
     };
     if let Some((cfg, config_path)) = cfg {
         for pair in &options.fields {
-            let name = assignment_name(pair)?;
-            if let Some(msg) = reserved_field_redirect(&name) {
-                return Err(msg.into());
-            }
-            filter
-                .fields
-                .push(declared_assignment(cfg, pair, config_path)?);
+            let parsed = cadet_core::parse_assignment(cfg, pair).map_err(|e| match e {
+                cadet_core::CoreError::UnknownField(name) => Box::<dyn std::error::Error>::from(
+                    UnmatchedFilter(unknown_field_error(&name, config_path)),
+                ),
+                other => Box::<dyn std::error::Error>::from(other),
+            })?;
+            filter.fields.push(parsed);
         }
     }
     Ok(filter)
@@ -918,12 +961,13 @@ fn list_project(
                 stderr,
             );
         }
+        Err(e) if e.is::<UnmatchedFilter>() => return Err(e),
         Err(e) if all_projects => return Err(format!("project `{}`: {e}", project.id).into()),
         Err(e) => return Err(e),
     };
-    match filtered_tasks(app, options, &filter, warnings) {
+    match filtered_tasks(project, app, options, &filter, warnings, all_projects) {
         Ok(tasks) => Ok(tasks),
-        Err(e) if allow_offline && e.is_unavailable() => list_project_offline(
+        Err(e) if allow_offline && is_unavailable_err(&*e) => list_project_offline(
             project,
             app,
             options,
@@ -932,7 +976,7 @@ fn list_project(
             OfflineReason::Unreachable(&e.to_string()),
             stderr,
         ),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(e),
     }
 }
 
@@ -1260,6 +1304,8 @@ fn list_sources(
     today: jiff::civil::Date,
     now: i64,
     warnings: &mut Vec<String>,
+    any_matched: &mut bool,
+    first_unmatched: &mut Option<String>,
 ) -> Result<Vec<(String, ListedTasks)>, Box<dyn std::error::Error>> {
     if let Some(error) = &reg.sources_error {
         push_source_warning(
@@ -1281,7 +1327,14 @@ fn list_sources(
                 for known in &source.projects {
                     let project = &known.project;
                     match list_source_project(reg, project, options, today, now) {
-                        Ok(tasks) => groups.push((project.id.clone(), tasks)),
+                        Ok(tasks) => {
+                            *any_matched = true;
+                            groups.push((project.id.clone(), tasks));
+                        }
+                        Err(err) if err.is::<UnmatchedFilter>() => {
+                            first_unmatched
+                                .get_or_insert_with(|| format!("project `{}`: {err}", project.id));
+                        }
                         Err(err) => push_source_warning(
                             warnings,
                             format!(
@@ -1294,7 +1347,15 @@ fn list_sources(
             }
             Err(err @ SourceError::Unreachable(_)) if !options.unowned && !options.eligible => {
                 push_source_warning(warnings, format!("{err}; showing its cached tasks"));
-                groups.extend(cached_source_tasks(reg, &source, options, today, warnings));
+                groups.extend(cached_source_tasks(
+                    reg,
+                    &source,
+                    options,
+                    today,
+                    warnings,
+                    any_matched,
+                    first_unmatched,
+                ));
             }
             Err(err) => push_source_warning(warnings, format!("{err}; its tasks are left out")),
         }
@@ -1343,6 +1404,8 @@ fn cached_source_tasks(
     options: &ListOptions,
     today: jiff::civil::Date,
     warnings: &mut Vec<String>,
+    any_matched: &mut bool,
+    first_unmatched: &mut Option<String>,
 ) -> Vec<(String, ListedTasks)> {
     if source.projects.is_empty() {
         output::write_stderr_line(&format!(
@@ -1365,8 +1428,13 @@ fn cached_source_tasks(
             let id = &known.project.id;
             match cached(&known.project) {
                 Ok((tasks, as_of)) => {
+                    *any_matched = true;
                     output::write_stderr_line(&format!("  `{id}` {as_of}"));
                     Some((id.clone(), tasks))
+                }
+                Err(err) if err.is::<UnmatchedFilter>() => {
+                    first_unmatched.get_or_insert_with(|| format!("project `{id}`: {err}"));
+                    None
                 }
                 Err(err) => {
                     warnings.push(format!("`{id}` is left out: {err}"));
@@ -1381,6 +1449,16 @@ fn cached_source_tasks(
         .collect()
 }
 
+fn format_broken_project_warning(id: &str, err: &dyn std::fmt::Display) -> String {
+    let text = err.to_string();
+    let prefix = format!("project `{id}`:");
+    if text.starts_with(&prefix) {
+        text
+    } else {
+        format!("{prefix} {text}")
+    }
+}
+
 fn list_all_projects(
     reg: &Registry,
     options: &ListOptions,
@@ -1388,7 +1466,12 @@ fn list_all_projects(
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let today = today(now)?;
+    list_filter_with_config(options, today, None)?;
     let mut groups = Vec::new();
+    let mut warnings = Vec::new();
+    let mut had_broken = false;
+    let mut any_matched = false;
+    let mut first_unmatched: Option<String> = None;
     let allow_offline = !options.unowned && !options.eligible;
     for project in &reg.projects {
         let mut stderr = Vec::new();
@@ -1396,8 +1479,8 @@ fn list_all_projects(
             reg,
             project,
             project.backend == BackendKind::Remote && allow_offline,
-        )? {
-            ReadAccess::Locked(lock, has_cache) => {
+        ) {
+            Ok(ReadAccess::Locked(lock, has_cache)) => {
                 let res = open_app_for_read(reg, project, &lock, has_cache, None, &mut stderr)
                     .and_then(|app| {
                         let res =
@@ -1408,7 +1491,7 @@ fn list_all_projects(
                 drop(lock);
                 res
             }
-            ReadAccess::Cached { app } => list_project_offline(
+            Ok(ReadAccess::Cached { app }) => list_project_offline(
                 project,
                 &app,
                 options,
@@ -1417,12 +1500,37 @@ fn list_all_projects(
                 OfflineReason::BusyLock,
                 &mut stderr,
             ),
+            Err(err) => Err(err),
         };
         output::write_stderr_lines(&stderr);
-        groups.push((project.id.clone(), res?));
+        match res {
+            Ok(tasks) => {
+                any_matched = true;
+                groups.push((project.id.clone(), tasks));
+            }
+            Err(err) if err.is::<UnmatchedFilter>() => {
+                first_unmatched.get_or_insert_with(|| format!("project `{}`: {err}", project.id));
+            }
+            Err(err) => {
+                had_broken = true;
+                let msg = format_broken_project_warning(&project.id, &err);
+                output::write_stderr_line(&format!("⚠ {}", escaped(&msg, "\n\t")));
+                warnings.push(msg);
+            }
+        }
     }
-    let mut warnings = Vec::new();
-    groups.extend(list_sources(reg, options, today, now, &mut warnings)?);
+    groups.extend(list_sources(
+        reg,
+        options,
+        today,
+        now,
+        &mut warnings,
+        &mut any_matched,
+        &mut first_unmatched,
+    )?);
+    if !any_matched && let Some(unmatched) = first_unmatched {
+        return Err(unmatched.into());
+    }
     if json {
         let any_cached = groups.iter().any(|(_, tasks)| tasks.cached);
         let all_cached_have_as_of = groups
@@ -1468,25 +1576,30 @@ fn list_all_projects(
         let out = serde_json::to_string(
             &json::ListOutput::new(tasks).with_meta(any_cached, as_of, warnings),
         )?;
-        return output::write_stdout_line(&out).map_err(|e| output::stdout_write_error(e, None));
-    }
-    let mut out = String::new();
-    let mut printed = false;
-    for (project, tasks) in groups
-        .into_iter()
-        .filter(|(_, tasks)| !tasks.rows.is_empty())
-    {
-        if printed {
-            out.push('\n');
+        output::write_stdout_line(&out).map_err(|e| output::stdout_write_error(e, None))?;
+    } else {
+        let mut out = String::new();
+        let mut printed = false;
+        for (project, tasks) in groups
+            .into_iter()
+            .filter(|(_, tasks)| !tasks.rows.is_empty())
+        {
+            if printed {
+                out.push('\n');
+            }
+            output::push_line(&mut out, format_args!("{project}:"));
+            push_task_rows(&mut out, &tasks);
+            printed = true;
         }
-        output::push_line(&mut out, format_args!("{project}:"));
-        push_task_rows(&mut out, &tasks);
-        printed = true;
+        if !printed && !had_broken {
+            output::push_line(&mut out, format_args!("no tasks"));
+        }
+        output::write_stdout(&out).map_err(|e| output::stdout_write_error(e, None))?;
     }
-    if !printed {
-        output::push_line(&mut out, format_args!("no tasks"));
+    if had_broken {
+        return Err(SilentFailure.into());
     }
-    output::write_stdout(&out).map_err(|e| output::stdout_write_error(e, None))
+    Ok(())
 }
 
 /// Shared by `apply_assignment`'s undeclared-field branch and `ls --field`,
