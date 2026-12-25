@@ -229,6 +229,7 @@ fn stopped_waiter_is_passed_in_bounded_time() {
     assert!(c2.wait().unwrap().success());
     wait_until(Duration::from_secs(5), || c3.try_wait().unwrap().is_some());
     assert!(c3.wait().unwrap().success());
+    assert_eq!(live_ticket_count(&queue), 0);
 
     let cont_status = Command::new("/bin/kill")
         .arg("-CONT")
@@ -529,7 +530,7 @@ fn briefly_stopped_head_keeps_its_place() {
     wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 2);
 
     drop(main_lock);
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(750));
 
     let cont_status = Command::new("/bin/kill")
         .arg("-CONT")
