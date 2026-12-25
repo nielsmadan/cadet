@@ -6,19 +6,19 @@ use cadet_remote_protocol::{
     COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
     NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest,
     PutTaskResponse, ScanResponse, TaskDto, UNRECORDED_HEADER, UnownedResponse,
-    UpdateProjectConfigRequest, WriteOperationDto, validate_project_id,
+    UpdateProjectConfigRequest, WriteOperationDto, is_loopback, validate_project_id,
 };
-pub use cadet_remote_protocol::{is_non_loopback_http, normalize_base_url};
+pub use cadet_remote_protocol::{is_non_loopback_http, is_same_address, normalize_base_url};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use ureq::Agent;
-use ureq::Body;
-use ureq::http::Response;
+use ureq::http::{Request, Response, StatusCode, Uri};
+use ureq::middleware::MiddlewareNext;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::{Agent, Body, Proxy, SendBody};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const GLOBAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -70,6 +70,16 @@ impl fmt::Debug for RemoteBackend {
     }
 }
 
+// A proxy cannot reach this machine's own loopback address, and would read the token.
+fn proxy_for(url: &str) -> Option<Proxy> {
+    Proxy::try_from_env().filter(|_| !is_loopback(url))
+}
+
+pub fn uses_proxy(url: &str) -> bool {
+    let uri = url.parse::<Uri>();
+    proxy_for(url).is_some_and(|proxy| uri.is_ok_and(|uri| !proxy.is_no_proxy(&uri)))
+}
+
 impl RemoteServer {
     pub fn new(base_url: impl AsRef<str>, token: impl Into<String>) -> Result<Self, BackendError> {
         let base_url = normalize_base_url(base_url.as_ref()).map_err(BackendError::Io)?;
@@ -78,6 +88,14 @@ impl RemoteServer {
             return Err(BackendError::Io("invalid remote token".into()));
         }
 
+        Ok(Self {
+            agent: Self::agent(&base_url, || {}),
+            base_url,
+            token,
+        })
+    }
+
+    fn agent(base_url: &str, on_accepted: impl Fn() + Send + Sync + 'static) -> Agent {
         // rustls 0.23.48+ deprecates ring for lacking PQ KEM; ring avoids aws-lc-rs's cmake/C++ CI dependency.
         #[allow(deprecated)]
         let crypto = Arc::new(rustls::crypto::ring::default_provider());
@@ -86,20 +104,23 @@ impl RemoteServer {
             .root_certs(RootCerts::WebPki)
             .unversioned_rustls_crypto_provider(crypto)
             .build();
-        let agent = Agent::config_builder()
+        let accepted = std::sync::Once::new();
+        Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_global(Some(GLOBAL_TIMEOUT))
             .tls_config(tls_config)
+            .proxy(proxy_for(base_url))
+            .middleware(move |request: Request<SendBody>, next: MiddlewareNext| {
+                let answer = next.handle(request)?;
+                if answer.status().is_success() || answer.status() == StatusCode::NOT_MODIFIED {
+                    accepted.call_once(&on_accepted);
+                }
+                Ok(answer)
+            })
             .build()
-            .new_agent();
-
-        Ok(Self {
-            agent,
-            base_url,
-            token,
-        })
+            .new_agent()
     }
 
     pub fn project(&self, project_id: impl Into<String>) -> Result<RemoteBackend, BackendError> {
@@ -255,6 +276,20 @@ impl RemoteBackend {
         token: impl Into<String>,
     ) -> Result<Self, BackendError> {
         RemoteServer::new(base_url, token)?.project(project_id)
+    }
+
+    // Runs `then` once, when the server has accepted the token. A note it returns becomes a warning.
+    pub fn on_accepted(
+        mut self,
+        then: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        let warnings = self.warnings.clone();
+        self.server.agent = RemoteServer::agent(&self.server.base_url, move || {
+            let note = then();
+            let mut warnings = warnings.lock().unwrap_or_else(|e| e.into_inner());
+            warnings.extend(note);
+        });
+        self
     }
 
     // For one user command: the server undoes adjacent writes that share this id together.

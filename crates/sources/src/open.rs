@@ -31,10 +31,9 @@ pub fn open_remote(reg: &Registry, project: &Project) -> Result<OpenedRemote, So
             project.token_env.as_deref(),
         ),
     }?;
-    let mut warnings = token.warnings;
+    let mut warnings = token.warnings.clone();
     warnings.extend(credentials::insecure_url_warning(url));
-    let backend = RemoteBackend::new(url, project.remote_id(), token.value)
-        .map_err(|err| SourceError::Config(err.to_string()))?;
+    let backend = credentials::connect_project(reg, project, url, token)?;
     Ok(OpenedRemote { backend, warnings })
 }
 

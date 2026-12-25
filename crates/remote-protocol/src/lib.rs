@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod url;
-pub use url::{is_non_loopback_http, normalize_base_url};
+pub use url::{is_loopback, is_non_loopback_http, is_same_address, normalize_base_url};
 
 // Requests sent by one client command carry the same value, so the server can undo them together.
 pub const COMMAND_HEADER: &str = "x-cadet-command";

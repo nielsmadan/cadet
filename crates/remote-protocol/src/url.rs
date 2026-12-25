@@ -74,8 +74,12 @@ pub fn normalize_base_url(raw: &str) -> Result<String, String> {
 }
 
 pub fn is_non_loopback_http(url: &str) -> bool {
+    url.to_ascii_lowercase().starts_with("http://") && !is_loopback(url)
+}
+
+pub fn is_loopback(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("http://") else {
+    let Some((_, rest)) = lower.split_once("://") else {
         return false;
     };
     let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
@@ -87,13 +91,23 @@ pub fn is_non_loopback_http(url: &str) -> bool {
     } else {
         host_port.split(':').next().unwrap_or("")
     };
-    if host.is_empty() {
-        return false;
-    }
-    if host == "localhost" || host == "localhost." || host.ends_with(".localhost") {
-        return false;
-    }
-    !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    host == "localhost"
+        || host == "localhost."
+        || host.ends_with(".localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+// Whether both name one address: `https://host` and `https://HOST:443/` do.
+pub fn is_same_address(one: &str, other: &str) -> bool {
+    let bare = |url: &str| {
+        let url = normalize_base_url(url).ok()?;
+        let (scheme, rest) = url.split_once("://")?;
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let port = if scheme == "https" { ":443" } else { ":80" };
+        let host = host.strip_suffix(port).unwrap_or(host);
+        Some(format!("{scheme}://{host}{path}"))
+    };
+    bare(one).is_some_and(|one| bare(other) == Some(one))
 }
 
 fn validate_port(port: &str) -> Result<(), String> {
@@ -112,6 +126,26 @@ fn validate_port(port: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_is_the_same_however_it_is_spelled() {
+        for (one, other) in [
+            ("https://h", "HTTPS://H:443/"),
+            ("http://h:80/api/", "http://h/api"),
+            ("http://[::1]:80", "http://[::1]"),
+        ] {
+            assert!(is_same_address(one, other), "{one} {other}");
+        }
+        for (one, other) in [
+            ("https://h", "http://h"),
+            ("https://h", "https://h:80"),
+            ("https://h", "https://h:4430"),
+            ("https://h/api", "https://h/API"),
+            ("nonsense", "nonsense"),
+        ] {
+            assert!(!is_same_address(one, other), "{one} {other}");
+        }
+    }
 
     #[test]
     fn normalize_base_url_lowercases_and_trims() {

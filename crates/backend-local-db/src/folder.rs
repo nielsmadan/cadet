@@ -192,9 +192,9 @@ mod unix {
         }
 
         // Follows links, so they stay and the file they lead to is replaced.
-        pub fn write(&self, name: &OsStr, text: &str) -> io::Result<()> {
+        pub fn write(&self, name: &OsStr, text: &str, secret: bool) -> io::Result<()> {
             if self.read_link(name).is_none() {
-                return self.replace(name, text);
+                return self.replace(name, text, secret);
             }
             let (path, _) = self.find(name, |path| {
                 path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
@@ -202,14 +202,15 @@ mod unix {
             let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
                 return Err(Errno::ISDIR.into());
             };
-            Self::open(folder, None)?.replace(name, text)
+            Self::open(folder, None)?.replace(name, text, secret)
         }
 
         // A write that fails halfway leaves the old text in place.
-        fn replace(&self, name: &OsStr, text: &str) -> io::Result<()> {
-            let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let now = match rustix::fs::openat(&self.handle, name, flags, Mode::empty()) {
-                Ok(file) => Some(File::from(file).metadata()?.permissions()),
+        fn replace(&self, name: &OsStr, text: &str, secret: bool) -> io::Result<()> {
+            let private = Mode::RUSR | Mode::WUSR;
+            let most = if secret { private } else { Mode::all() };
+            let now = match rustix::fs::statat(&self.handle, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(about) => Some(Mode::from_raw_mode(about.st_mode & 0o7777) & most),
                 Err(Errno::NOENT) => None,
                 Err(e) => return Err(e.into()),
             };
@@ -218,11 +219,14 @@ mod unix {
             tmp.push(format!(".tmp.{}", std::process::id()));
             let _ = rustix::fs::unlinkat(&self.handle, &tmp, AtFlags::empty());
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
-            let mode = Mode::from_raw_mode(if now.is_some() { 0o600 } else { 0o666 });
+            let mode = match secret || now.is_some() {
+                true => private,
+                false => Mode::from_raw_mode(0o666),
+            };
             let mut file = File::from(rustix::fs::openat(&self.handle, &tmp, flags, mode)?);
             let written = file
                 .write_all(text.as_bytes())
-                .and_then(|()| now.map_or(Ok(()), |now| file.set_permissions(now)))
+                .and_then(|()| Ok(now.map_or(Ok(()), |now| rustix::fs::fchmod(&file, now))?))
                 .and_then(|()| {
                     Ok(rustix::fs::renameat(
                         &self.handle,
@@ -235,6 +239,14 @@ mod unix {
                 let _ = rustix::fs::unlinkat(&self.handle, &tmp, AtFlags::empty());
             }
             written
+        }
+
+        pub fn check_writable(&self, name: &OsStr) -> io::Result<()> {
+            let flags = OFlags::WRONLY | OFlags::CLOEXEC;
+            match rustix::fs::openat(&self.handle, name, flags, Mode::empty()) {
+                Ok(_) | Err(Errno::NOENT) => Ok(()),
+                Err(e) => Err(e.into()),
+            }
         }
 
         // Never opens a file that exists: closing it again would drop the locks that SQLite
@@ -304,8 +316,19 @@ impl Folder {
         std::fs::read_to_string(self.0.join(name))
     }
 
-    pub fn write(&self, name: &std::ffi::OsStr, text: &str) -> io::Result<()> {
-        std::fs::write(self.0.join(name), text)
+    pub fn write(&self, name: &std::ffi::OsStr, text: &str, _secret: bool) -> io::Result<()> {
+        let path = self.0.join(name);
+        let path = path.canonicalize().unwrap_or(path);
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    }
+
+    pub fn check_writable(&self, _name: &std::ffi::OsStr) -> io::Result<()> {
+        Ok(())
     }
 
     pub fn create_if_missing(&self, name: &std::ffi::OsStr) -> io::Result<()> {

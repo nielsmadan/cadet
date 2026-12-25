@@ -88,9 +88,35 @@ pub fn replace_source_token(
     now_ms: i64,
     warn: &dyn Fn(&str),
 ) -> Result<(), SourceError> {
-    let config = reg.source(name).map_err(SourceError::Config)?.clone();
-    let checked = check_source(reg, name, config, Some(token), true, warn)?;
-    save_source(reg, &checked, now_ms)
+    let seen = reg.source(name).map_err(SourceError::Config)?.clone();
+    let given = Token::given(&token).map_err(SourceError::Config)?;
+    let current = Registry::load_from(reg.root.clone())
+        .map_err(|err| SourceError::Config(err.to_string()))?;
+    check_unchanged(&current, name, &seen).map_err(SourceError::Config)?;
+    let projects = ask(name, &connect(&seen, given, warn)?)?;
+    reg.update(|reg| {
+        check_unchanged(reg, name, &seen)?;
+        credentials::save_source_token(&reg.root, name, &seen.url, &token)
+    })
+    .map_err(SourceError::Config)?;
+    save_answer(reg, name, &projects, now_ms)
+}
+
+// A token is typed for the address that was on record when it was asked for.
+fn check_unchanged(reg: &Registry, name: &str, seen: &CadetSource) -> Result<(), String> {
+    let now = reg.source(name)?;
+    if now.url != seen.url {
+        return Err(format!(
+            "source `{name}` moved from {} to {} in the meantime — run this again to give a token for the new address",
+            seen.url, now.url
+        ));
+    }
+    if now.token_env != seen.token_env {
+        return Err(format!(
+            "`token_env` of source `{name}` changed in the meantime — run this again"
+        ));
+    }
+    Ok(())
 }
 
 fn lock_ids(

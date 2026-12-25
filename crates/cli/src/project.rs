@@ -2,11 +2,11 @@ use crate::TEMPLATE;
 use crate::prompt;
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::markdown_files_under;
-use cadet_backend_remote::{RemoteBackend, normalize_base_url};
+use cadet_backend_remote::{RemoteBackend, is_same_address, normalize_base_url};
 use cadet_core::{BackendError, ProjectConfig, TaskFilter, TaskKey, Workflow};
 use cadet_registry::{BackendKind, Place, Project, Registry};
 use cadet_remote_protocol::validate_project_id;
-use cadet_sources::credentials;
+use cadet_sources::credentials::{self, Token, TokenError};
 use cadet_store_sqlite::SqliteIndex;
 use clap::Subcommand;
 use std::io::ErrorKind;
@@ -55,11 +55,16 @@ pub enum ProjectCmd {
         /// Project id on the remote server if different from `<id>`
         #[arg(long = "remote-project")]
         remote_project: Option<String>,
-        /// Bearer token to save in credentials.toml (mode 0600)
+        /// Token to save. Anyone on this machine can read it with `ps` while
+        /// the command runs, and the shell keeps it in its history: prefer
+        /// --token-stdin, or give none to be asked for it.
         #[arg(long, conflicts_with = "token_env")]
         token: Option<String>,
-        /// Environment variable holding the remote bearer token
-        #[arg(long = "token-env")]
+        /// Read the token from standard input
+        #[arg(long, conflicts_with_all = ["token", "token_env"])]
+        token_stdin: bool,
+        /// Environment variable that holds the token
+        #[arg(long = "token-env", value_name = "VAR")]
         token_env: Option<String>,
         #[arg(long)]
         prefix: Option<String>,
@@ -325,9 +330,10 @@ fn read_workflow(reg: &Registry, id: Option<&str>) -> Result<WorkflowFile, Strin
     let (src, source) = match project.backend {
         BackendKind::Remote => {
             let backend = crate::open_remote(reg, &project).map_err(|e| e.to_string())?;
-            let (src, version) = backend
-                .load_project_toml()
-                .map_err(|e| crate::project_error(&project, e).to_string())?;
+            let loaded = backend.load_project_toml();
+            crate::print_remote_warnings(&backend);
+            let (src, version) =
+                loaded.map_err(|e| crate::project_error(&project, e).to_string())?;
             let display = project.config_display();
             (
                 src,
@@ -776,6 +782,7 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
             url,
             remote_project,
             token,
+            token_stdin,
             token_env,
             prefix,
             name,
@@ -791,6 +798,7 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
                 url,
                 remote_project,
                 token,
+                token_stdin,
                 token_env,
                 prefix,
                 name,
@@ -812,6 +820,7 @@ struct NewProject {
     url: Option<String>,
     remote_project: Option<String>,
     token: Option<String>,
+    token_stdin: bool,
     token_env: Option<String>,
     prefix: Option<String>,
     name: Option<String>,
@@ -839,7 +848,15 @@ fn lock_registration(
 }
 
 fn register(reg: &mut Registry, project: Project) -> Result<(), String> {
-    reg.update(|reg| put_project(reg, project))
+    reg.update(|reg| {
+        let was_remote = reg
+            .find(&project.id)
+            .is_some_and(|old| old.backend == BackendKind::Remote);
+        if was_remote {
+            credentials::remove_project_token(&reg.root, &project.id)?;
+        }
+        put_project(reg, project)
+    })
 }
 
 fn put_project(reg: &mut Registry, mut project: Project) -> Result<(), String> {
@@ -1035,6 +1052,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         url,
         remote_project,
         token,
+        token_stdin,
         token_env,
         prefix,
         name,
@@ -1050,7 +1068,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         .map(|d| resolve_path(d))
         .collect::<Result<_, _>>()?;
     let registered = reg.find(&id).cloned();
-    let interactive = prompt::is_interactive();
+    let interactive = prompt::is_interactive() && !token_stdin;
 
     // Resolved before anything else that follows: it changes what the path
     // default means (a folder of notes vs. a single database file) and
@@ -1077,6 +1095,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
                 url,
                 remote_project,
                 token,
+                token_stdin,
                 token_env,
                 prefix,
                 name,
@@ -1091,6 +1110,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         ("--url", url.is_some()),
         ("--remote-project", remote_project.is_some()),
         ("--token", token.is_some()),
+        ("--token-stdin", token_stdin),
         ("--token-env", token_env.is_some()),
     ] {
         if present {
@@ -1316,6 +1336,7 @@ struct RemoteProjectArgs {
     url: Option<String>,
     remote_project: Option<String>,
     token: Option<String>,
+    token_stdin: bool,
     token_env: Option<String>,
     prefix: Option<String>,
     name: Option<String>,
@@ -1331,6 +1352,7 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
         url,
         remote_project,
         token,
+        token_stdin,
         token_env,
         prefix,
         name,
@@ -1354,17 +1376,18 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
     };
     let url = normalize_base_url(&raw_url)?;
     let registered = reg.find(&id).cloned();
-    let at_same_url = registered
-        .as_ref()
-        .filter(|p| p.backend == BackendKind::Remote && p.url.as_ref() == Some(&url));
+    let is_here = |p: &&Project| p.url.as_ref().is_some_and(|at| is_same_address(at, &url));
+    let at_same_url = registered.as_ref().filter(is_here);
+    let url = at_same_url.and_then(|p| p.url.clone()).unwrap_or(url);
     let origin_changed = registered.is_some() && at_same_url.is_none();
     let remote_project = remote_project.or_else(|| at_same_url?.remote_project.clone());
-    let explicit_token = token.map(|v| credentials::validate_token(&v)).transpose()?;
-    let keeps_token_env = token_env.is_none() && explicit_token.is_none();
-    let token_env = match token_env {
-        Some(var) => Some(credentials::validate_token_env(&var)?),
+    let given_env = token_env
+        .map(|var| credentials::validate_token_env(&var))
+        .transpose()?;
+    let keeps_token_env = given_env.is_none() && token.is_none() && !token_stdin;
+    let token_env = match &given_env {
         None if keeps_token_env => at_same_url.and_then(|p| p.token_env.clone()),
-        None => None,
+        given => given.clone(),
     };
     let mut project = Project {
         id: id.clone(),
@@ -1381,22 +1404,48 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
     validate_project_id(&remote_id)?;
     let moved = moved_from(registered.as_ref(), &project, force)?;
 
-    let resolved_token = if let Some(var) = &project.token_env {
-        credentials::resolve_token_env(var)?
-    } else if let Some(ref tok) = explicit_token {
-        tok.clone()
-    } else {
-        let lookup_id = (!origin_changed).then_some(id.as_str());
-        let (token, notes) =
-            credentials::resolve_token(&reg.root, lookup_id, &url, None)?.into_parts();
-        crate::print_notes(&notes);
-        token
+    let mut new_token = match token {
+        Some(token) => Some(credentials::validate_token(&token)?),
+        None if token_stdin => crate::source::read_token(true, &id)?,
+        None => None,
     };
+    let token = match (&new_token, &given_env, &project.token_env) {
+        (Some(token), _, _) => Some(token.clone()),
+        (None, Some(var), _) => Some(credentials::resolve_token_option(var)?),
+        (None, None, Some(var)) => Some(credentials::resolve_token_env(var)?),
+        (None, None, None) => None,
+    };
+    let token = match token {
+        Some(token) => Token::given(&token)?,
+        None => match credentials::resolve_token_to_register(&reg.root, &id, &url, !origin_changed)
+        {
+            Err(TokenError::Missing(_)) => {
+                let asked = if interactive {
+                    crate::source::read_token(false, &id)?
+                } else {
+                    None
+                };
+                let asked = asked.ok_or(
+                    "a token is required — run this in a terminal, or pass --token-stdin or --token-env <VAR>",
+                )?;
+                Token::given(new_token.insert(asked))?
+            }
+            found => found?,
+        },
+    };
+    crate::print_notes(token.warnings());
     crate::print_notes(&Vec::from_iter(credentials::insecure_url_warning(&url)));
 
     let remote =
-        RemoteBackend::new(&url, &remote_id, &resolved_token).map_err(|e| e.to_string())?;
-    let existed = remote.project_exists().map_err(|e| e.to_string())?;
+        credentials::connect_project(reg, &project, &url, token).map_err(|e| e.to_string())?;
+    let existed = remote.project_exists();
+    crate::print_remote_warnings(&remote);
+    let existed = existed.map_err(|e| match e {
+        BackendError::TokenRejected if new_token.is_none() => {
+            format!("{e}, or give another one with --token-stdin")
+        }
+        e => e.to_string(),
+    })?;
     if existed {
         if (prefix.is_some() || name.is_some()) && !force {
             return Err(format!(
@@ -1449,10 +1498,12 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
             project.token_env = reg.find(&id).and_then(|p| p.token_env.clone());
         }
         put_project(reg, project)?;
-        match &explicit_token {
-            Some(token) => credentials::save_project_token(&reg.root, &id, token),
-            None if origin_changed => credentials::remove_project_token(&reg.root, &id),
-            None => Ok(()),
+        match (&new_token, &given_env) {
+            (Some(token), _) => credentials::save_project_token(&reg.root, &id, &url, token),
+            (None, Some(_)) => credentials::remove_project_token(&reg.root, &id),
+            (None, None) => {
+                credentials::drop_unusable_project_token(&reg.root, &id, &url, !origin_changed)
+            }
         }
     })?;
     let action = if existed { "attached" } else { "created" };
