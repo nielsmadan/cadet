@@ -217,7 +217,8 @@ show it to anyone who runs `ps`, and leave it in the shell's history:
 
 `Dockerfile` builds `cadet-server` in a multi-stage `rust:1.100.1-bookworm` -> `debian:bookworm-slim`
 image. Its entrypoint ensures `/data` is owned by UID/GID `10001` when started as root and
-drops privileges via `setpriv` before execing `/usr/local/bin/cadet-server`.
+drops privileges via `setpriv` before execing `/usr/local/bin/cadet-server`. Running `docker run`
+without `-v` keeps the database inside the container layer, so `docker rm` destroys it.
 
 ```bash
 docker build -t cadet-server .
