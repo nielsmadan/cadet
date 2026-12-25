@@ -74,6 +74,7 @@ impl App {
             return Err(AppError::Incomplete(
                 crate::reconcile::format_mass_missing_message(
                     &report.missing_tasks,
+                    &report.damaged_tasks,
                     report.known_tasks,
                     true,
                 ),

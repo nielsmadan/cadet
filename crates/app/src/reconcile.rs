@@ -50,6 +50,7 @@ pub struct ReconcileReport {
     pub unmaterialised_paths: Vec<String>,
     pub held_writes: Vec<HeldWrite>,
     pub missing_tasks: Vec<MissingTask>,
+    pub damaged_tasks: Vec<MissingTask>,
     pub known_tasks: usize,
 }
 
@@ -61,26 +62,51 @@ pub fn format_path_list(paths: &[String]) -> String {
     }
 }
 
-pub fn format_mass_missing_message(missing: &[MissingTask], total: usize, remote: bool) -> String {
+pub fn format_mass_missing_message(
+    missing: &[MissingTask],
+    damaged: &[MissingTask],
+    total: usize,
+    remote: bool,
+) -> String {
+    if total > 0 && missing.len() == total && damaged.is_empty() {
+        return format!(
+            "none of the {total} task files is there; is the folder complete (mounted, synced)? put the files back; nothing was deleted"
+        );
+    }
     let how = if remote {
         "put the files back or run `cadet doctor accept-missing` on the machine that holds the files"
     } else {
         "put the files back or run `cadet doctor accept-missing`"
     };
-    if missing.is_empty() {
+    if missing.is_empty() && damaged.is_empty() {
         return format!(
-            "scan rejected: an unexpectedly large number of tasks disappeared; {how}; nothing was deleted"
+            "scan rejected: an unexpectedly large number of tasks disappeared; nothing was deleted; {how}"
         );
     }
-    let named: Vec<String> = missing
-        .iter()
-        .map(|m| format!("{} ({})", m.key, m.path))
-        .collect();
-    format!(
-        "{} of {total} task files are missing ({}); {how}",
-        missing.len(),
-        format_path_list(&named),
-    )
+    let mut parts = Vec::new();
+    if !missing.is_empty() {
+        let named: Vec<String> = missing
+            .iter()
+            .map(|m| format!("{} ({})", m.key, m.path))
+            .collect();
+        parts.push(format!(
+            "{} of {total} task files are missing ({})",
+            missing.len(),
+            format_path_list(&named),
+        ));
+    }
+    if !damaged.is_empty() {
+        let dpaths: Vec<String> = damaged.iter().map(|m| m.path.clone()).collect();
+        parts.push(format!(
+            "still there, but without a readable uid: {} — repair them",
+            format_path_list(&dpaths)
+        ));
+    }
+    if missing.is_empty() {
+        format!("{}; nothing was deleted", parts.join("; "))
+    } else {
+        format!("{}; nothing was deleted; {how}", parts.join("; "))
+    }
 }
 
 pub fn format_incomplete_warnings(report: &ReconcileReport) -> Vec<String> {
@@ -88,6 +114,7 @@ pub fn format_incomplete_warnings(report: &ReconcileReport) -> Vec<String> {
     match &report.scan_rejected {
         Some(RejectReason::SuspectedIncompleteScan) => warnings.push(format_mass_missing_message(
             &report.missing_tasks,
+            &report.damaged_tasks,
             report.known_tasks,
             false,
         )),
@@ -806,8 +833,11 @@ impl App {
         {
             report.scan_rejected = Some(reason.clone());
             if *reason == RejectReason::SuspectedIncompleteScan {
-                report.known_tasks = view.entries.len();
-                report.missing_tasks = self.collect_missing_tasks(&snap, &view)?;
+                let (missing, damaged, total, _) =
+                    self.collect_missing_and_damaged(&snap, &view)?;
+                report.known_tasks = total;
+                report.missing_tasks = missing;
+                report.damaged_tasks = damaged;
             }
             return Ok(report);
         }
@@ -1818,44 +1848,80 @@ impl App {
         Ok(true)
     }
 
-    fn collect_missing_tasks(
+    fn collect_missing_and_damaged(
         &self,
         snap: &Snapshot,
         view: &IndexView,
-    ) -> Result<Vec<MissingTask>, AppError> {
-        let cached: std::collections::HashMap<TaskUid, (TaskKey, String)> = self
-            .index
-            .list_cached_tasks(&self.project)?
-            .into_iter()
-            .map(|t| (t.uid, (t.key, t.title)))
-            .collect();
-        let observed: std::collections::BTreeSet<&TaskUid> = snap
-            .observed
+    ) -> Result<(Vec<MissingTask>, Vec<MissingTask>, usize, usize), AppError> {
+        let cached_list = self.index.list_cached_tasks(&self.project)?;
+        let cached: std::collections::HashMap<TaskUid, (TaskKey, String)> = cached_list
             .iter()
-            .filter_map(|o| o.uid.as_ref())
+            .map(|t| (t.uid.clone(), (t.key.clone(), t.title.clone())))
             .collect();
-        let mut missing: Vec<MissingTask> = view
+        let mut all_known: std::collections::BTreeMap<TaskUid, (TaskKey, String, String)> = view
             .entries
             .iter()
-            .filter(|e| !observed.contains(&e.uid))
             .map(|e| {
                 let (key, title) = cached
                     .get(&e.uid)
                     .cloned()
                     .unwrap_or_else(|| (TaskKey::new("?", 0), String::new()));
-                MissingTask {
-                    uid: e.uid.clone(),
-                    key,
-                    title,
-                    path: e.path.clone(),
-                }
+                (e.uid.clone(), (key, title, e.path.clone()))
             })
             .collect();
+        for t in cached_list {
+            all_known
+                .entry(t.uid)
+                .or_insert_with(|| (t.key, t.title, "(not yet scanned)".into()));
+        }
+
+        let total = all_known.len();
+        let observed_uids: std::collections::BTreeSet<&TaskUid> = snap
+            .observed
+            .iter()
+            .filter_map(|o| o.uid.as_ref())
+            .collect();
+        let observed_known = all_known
+            .keys()
+            .filter(|u| observed_uids.contains(u))
+            .count();
+        let unreadable_uid_paths: std::collections::BTreeSet<&str> = snap
+            .observed
+            .iter()
+            .filter(|o| o.uid.is_none())
+            .map(|o| o.path.as_str())
+            .collect();
+        let non_task_paths: std::collections::BTreeSet<&str> =
+            snap.non_tasks.iter().map(String::as_str).collect();
+
+        let mut missing = Vec::new();
+        let mut damaged = Vec::new();
+        for (uid, (key, title, path)) in all_known {
+            if observed_uids.contains(&uid) {
+                continue;
+            }
+            let item = MissingTask {
+                uid,
+                key,
+                title,
+                path,
+            };
+            if unreadable_uid_paths.contains(item.path.as_str())
+                || non_task_paths.contains(item.path.as_str())
+            {
+                damaged.push(item);
+            } else {
+                missing.push(item);
+            }
+        }
         missing.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.path.cmp(&b.path)));
-        Ok(missing)
+        damaged.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.path.cmp(&b.path)));
+        Ok((missing, damaged, total, observed_known))
     }
 
-    fn scan_for_accept_missing(&self) -> Result<(Snapshot, IndexView, Vec<MissingTask>), AppError> {
+    fn scan_for_accept_missing(
+        &self,
+    ) -> Result<(Snapshot, IndexView, Vec<MissingTask>, usize), AppError> {
         if self.backend.has_authoritative_snapshots() || self.index.cursor(&self.project)?.is_some()
         {
             return Err(AppError::Refused(
@@ -1868,12 +1934,13 @@ impl App {
             ));
         };
         let view = self.index.view(&self.project)?;
-        if snap.observed.is_empty() && !view.entries.is_empty() {
-            return Err(AppError::Refused(
-                "no task files are left in the project folder — restore the files instead of \
-                 accepting a full wipe"
-                    .into(),
-            ));
+        let (missing, damaged, total, observed_known) =
+            self.collect_missing_and_damaged(&snap, &view)?;
+        if total > 0 && observed_known == 0 && damaged.is_empty() {
+            return Err(AppError::Refused(format!(
+                "none of the {total} task files is there; is the folder complete (mounted, \
+                 synced)? put the files back"
+            )));
         }
         if !snap.complete {
             let mut problems = Vec::new();
@@ -1899,16 +1966,20 @@ impl App {
                  download those files first"
             )));
         }
-        let missing = self.collect_missing_tasks(&snap, &view)?;
-        Ok((snap, view, missing))
+        if !damaged.is_empty() {
+            let dpaths: Vec<String> = damaged.iter().map(|m| m.path.clone()).collect();
+            return Err(AppError::Refused(format!(
+                "these task files are still there, but without a readable uid: {} — repair them \
+                 first",
+                format_path_list(&dpaths)
+            )));
+        }
+        Ok((snap, view, missing, total))
     }
 
     pub fn inspect_missing(&self) -> Result<MissingInspection, AppError> {
-        let (_, view, missing) = self.scan_for_accept_missing()?;
-        Ok(MissingInspection {
-            missing,
-            total: view.entries.len(),
-        })
+        let (_, _, missing, total) = self.scan_for_accept_missing()?;
+        Ok(MissingInspection { missing, total })
     }
 
     pub fn accept_missing(
@@ -1916,7 +1987,7 @@ impl App {
         accepted: &std::collections::BTreeSet<TaskUid>,
         now_ms: i64,
     ) -> Result<Vec<MissingTask>, AppError> {
-        let (_, _, missing) = self.scan_for_accept_missing()?;
+        let (_, _, missing, _) = self.scan_for_accept_missing()?;
         let current_uids: std::collections::BTreeSet<TaskUid> =
             missing.iter().map(|m| m.uid.clone()).collect();
         if current_uids != *accepted {
@@ -1934,7 +2005,24 @@ impl App {
                     .into(),
             ));
         }
-        Ok(missing)
+        let remaining_entries: std::collections::BTreeSet<TaskUid> = self
+            .index
+            .view(&self.project)?
+            .entries
+            .into_iter()
+            .map(|e| e.uid)
+            .collect();
+        let remaining_cached: std::collections::BTreeSet<TaskUid> = self
+            .index
+            .list_cached_tasks(&self.project)?
+            .into_iter()
+            .map(|t| t.uid)
+            .collect();
+        let removed = missing
+            .into_iter()
+            .filter(|m| !remaining_entries.contains(&m.uid) && !remaining_cached.contains(&m.uid))
+            .collect();
+        Ok(removed)
     }
 }
 

@@ -1002,9 +1002,10 @@ fn a_mass_disappearance_is_not_passed_on_to_clients() {
         .assert()
         .success()
         .stdout(predicate::str::contains("WOR-1 ").and(predicate::str::contains("WOR-12")))
-        .stderr(predicate::str::contains(
-            "large number of tasks disappeared",
-        ));
+        .stderr(
+            predicate::str::contains("none of the 12 task files is there")
+                .and(predicate::str::contains("nothing was deleted")),
+        );
 }
 
 #[test]

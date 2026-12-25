@@ -18,6 +18,7 @@ pub struct Snapshot {
     pub unreadable: Vec<String>,
     pub unmaterialised: Vec<String>,
     pub unreadable_keys: Vec<TaskKey>,
+    pub non_tasks: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

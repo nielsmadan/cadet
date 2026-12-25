@@ -4939,7 +4939,132 @@ fn accept_missing_refuses_on_local_db_and_empty_or_incomplete_folder() {
     f.app.reconcile(0).unwrap();
     std::fs::remove_file(f.vault_path.join("only.md")).unwrap();
     let empty_err = f.app.inspect_missing().unwrap_err().to_string();
-    assert!(empty_err.contains("no task files are left"), "{empty_err}");
+    assert!(
+        empty_err.contains("none of the 1 task files is there"),
+        "{empty_err}"
+    );
+}
+
+#[test]
+fn loose_note_only_refuses_full_wipe() {
+    let f = fixture();
+    for i in 1..=10 {
+        f.app.add(&format!("Task {i}")).unwrap();
+    }
+    f.app.reconcile(0).unwrap();
+
+    for i in 1..=10 {
+        std::fs::remove_file(f.vault_path.join(format!("task-{i}.md"))).unwrap();
+    }
+    std::fs::write(
+        f.vault_path.join("note.md"),
+        "---\ntitle: Loose\nstate: todo\n---\n",
+    )
+    .unwrap();
+
+    let rej = f.app.reconcile(1_000).unwrap();
+    assert_eq!(
+        rej.scan_rejected,
+        Some(RejectReason::SuspectedIncompleteScan)
+    );
+    let warnings = format_incomplete_warnings(&rej);
+    assert!(
+        warnings[0].contains("none of the 10 task files is there")
+            && warnings[0].contains("nothing was deleted")
+            && !warnings[0].contains("accept-missing"),
+        "{}",
+        warnings[0]
+    );
+
+    let err = f.app.inspect_missing().unwrap_err().to_string();
+    assert!(err.contains("none of the 10 task files is there"), "{err}");
+}
+
+#[test]
+fn damaged_uid_files_are_reported_and_refused_by_accept_missing() {
+    let f = fixture();
+    for i in 1..=10 {
+        f.app.add(&format!("Task {i}")).unwrap();
+    }
+    f.app.reconcile(0).unwrap();
+
+    for i in 1..=6 {
+        let p = f.vault_path.join(format!("task-{i}.md"));
+        let raw = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(&p, format!("<<<<<<< HEAD\n{raw}")).unwrap();
+    }
+
+    let rej = f.app.reconcile(1_000).unwrap();
+    assert_eq!(
+        rej.scan_rejected,
+        Some(RejectReason::SuspectedIncompleteScan)
+    );
+    let warnings = format_incomplete_warnings(&rej);
+    assert!(
+        warnings[0].contains("still there, but without a readable uid: task-1.md")
+            && warnings[0].contains("nothing was deleted")
+            && !warnings[0].contains("accept-missing"),
+        "{}",
+        warnings[0]
+    );
+    let err = f.app.inspect_missing().unwrap_err().to_string();
+    assert!(
+        err.contains("still there, but without a readable uid: task-1.md"),
+        "{err}"
+    );
+
+    // Also test a file whose uid: line was deleted.
+    let f2 = fixture();
+    for i in 1..=10 {
+        f2.app.add(&format!("Task {i}")).unwrap();
+    }
+    f2.app.reconcile(0).unwrap();
+    for i in 1..=6 {
+        let p = f2.vault_path.join(format!("task-{i}.md"));
+        let raw = std::fs::read_to_string(&p).unwrap();
+        let stripped: String = raw
+            .lines()
+            .filter(|l| !l.starts_with("uid:"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&p, stripped).unwrap();
+    }
+    let rej2 = f2.app.reconcile(1_000).unwrap();
+    let w2 = format_incomplete_warnings(&rej2);
+    assert!(
+        w2[0].contains("still there, but without a readable uid: task-1.md"),
+        "{}",
+        w2[0]
+    );
+    assert!(f2.app.inspect_missing().is_err());
+}
+
+#[test]
+fn unscanned_added_task_is_listed_and_counted_in_accept_missing() {
+    let f = fixture();
+    for i in 1..=10 {
+        f.app.add(&format!("Task {i}")).unwrap();
+    }
+    // Deliberately no reconcile() after the 10th add: task-10 is only in cached tasks, not entries.
+    for i in [1, 2, 3, 4, 5, 6, 10] {
+        std::fs::remove_file(f.vault_path.join(format!("task-{i}.md"))).unwrap();
+    }
+
+    let inspection = f.app.inspect_missing().unwrap();
+    assert_eq!(inspection.total, 10);
+    assert_eq!(inspection.missing.len(), 7);
+    assert!(
+        inspection
+            .missing
+            .iter()
+            .any(|m| m.key == cadet_core::TaskKey::new("P", 10))
+    );
+
+    let accepted: std::collections::BTreeSet<cadet_core::TaskUid> =
+        inspection.missing.iter().map(|m| m.uid.clone()).collect();
+    let removed = f.app.accept_missing(&accepted, 1_000).unwrap();
+    assert_eq!(removed.len(), 7);
+    assert_eq!(f.app.list(true).unwrap().len(), 3);
 }
 
 #[cfg(unix)]
