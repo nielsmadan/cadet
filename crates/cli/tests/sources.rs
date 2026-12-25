@@ -961,3 +961,68 @@ fn unreachable_source_cached_project_without_state_has_no_matches_and_no_warning
     assert!(!none.ok);
     assert!(none.err.contains("unknown state `nope`"), "{}", none.err);
 }
+
+#[test]
+fn source_add_and_edit_body_file_on_markdown_and_local_db_projects() {
+    let m = Machines::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let body1 = scratch.path().join("b1.md");
+    let body2 = scratch.path().join("b2.md");
+    std::fs::write(&body1, "Line 1 [not-tag]\nLine 2 | kept\n").unwrap();
+    std::fs::write(&body2, "Edited on source\nWith two lines\n").unwrap();
+
+    for project in ["studio/work", "studio/base"] {
+        let add_out = ok(
+            &m.mac(),
+            &[
+                "--project",
+                project,
+                "add",
+                "Source task",
+                "--body-file",
+                body1.to_str().unwrap(),
+            ],
+        );
+        let key = add_out.split_whitespace().next().unwrap().to_string();
+        let shown: Value = serde_json::from_str(&ok(
+            &m.mac(),
+            &["--project", project, "show", &key, "--json"],
+        ))
+        .unwrap();
+        assert_eq!(shown["task"]["body"], "\nLine 1 [not-tag]\nLine 2 | kept\n");
+
+        ok(
+            &m.mac(),
+            &[
+                "--project",
+                project,
+                "edit",
+                &key,
+                "--body-file",
+                body2.to_str().unwrap(),
+            ],
+        );
+        let edited: Value = serde_json::from_str(&ok(
+            &m.mac(),
+            &["--project", project, "show", &key, "--json"],
+        ))
+        .unwrap();
+        let expected_body = "\nEdited on source\nWith two lines\n";
+        assert_eq!(edited["task"]["body"], expected_body);
+
+        for _ in 0..3 {
+            let out = cadet(&m.mac())
+                .args(["--project", project, "edit", &key, "--body-file", "-"])
+                .write_stdin(expected_body)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(&format!("{key} was not changed")), "{err}");
+        }
+    }
+}

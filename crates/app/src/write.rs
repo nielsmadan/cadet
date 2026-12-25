@@ -63,6 +63,16 @@ impl TaskChanges {
     }
 }
 
+fn changes_are_noop(task: &Task, changes: &TaskChanges) -> bool {
+    changes.title.is_none()
+        && changes.state.is_none()
+        && changes.due.is_none()
+        && changes.priority.is_none()
+        && changes.tags.is_none()
+        && changes.fields.is_empty()
+        && changes.body.as_ref().is_none_or(|b| b == &task.body)
+}
+
 pub(crate) fn validate_blocked_entry(
     cfg: &ProjectConfig,
     from: Option<&str>,
@@ -639,6 +649,14 @@ impl App {
         self.update_checked(key, changes, None)
     }
 
+    pub fn update_checking_noop(
+        &self,
+        key: &TaskKey,
+        changes: TaskChanges,
+    ) -> Result<(Task, bool), AppError> {
+        self.update_checked_reporting(key, changes, None)
+    }
+
     pub fn update_with_expected_revision(
         &self,
         uid: &TaskUid,
@@ -668,16 +686,29 @@ impl App {
         changes: TaskChanges,
         expected: Option<(&TaskUid, &str, Option<&str>)>,
     ) -> Result<Task, AppError> {
+        self.update_checked_reporting(key, changes, expected)
+            .map(|(task, _)| task)
+    }
+
+    fn update_checked_reporting(
+        &self,
+        key: &TaskKey,
+        changes: TaskChanges,
+        expected: Option<(&TaskUid, &str, Option<&str>)>,
+    ) -> Result<(Task, bool), AppError> {
         // A change set carrying nothing is a caller no-op, not a write: it
         // must not rewrite the file, bump `updated`, or leave a git commit
         // behind. `TaskChanges::default()` (e.g. before any field is set by
         // a CLI flag) is exactly this case.
         if expected.is_none() && changes.is_empty() {
-            return self.get_by_key(key);
+            return self.get_by_key(key).map(|task| (task, false));
         }
 
         let cfg = self.backend.load_project()?;
         let task = self.get_to_change(key)?;
+        if expected.is_none() && changes_are_noop(&task, &changes) {
+            return Ok((task, false));
+        }
         if let Some((uid, _, _)) = expected {
             self.backend.check_ownership(uid.clone())?;
         }
@@ -701,6 +732,7 @@ impl App {
         }
         let expected_rev = revision(&task);
         self.apply_changes_to_task(&cfg, task, expected_rev, operation, changes)
+            .map(|updated| (updated, true))
     }
 
     fn apply_changes_to_task(

@@ -129,6 +129,14 @@ enum Cmd {
         /// names handled by their own flags) are accepted.
         #[arg(long = "set")]
         set: Vec<String>,
+        /// Read the description from a file, or `-` for standard input.
+        /// The text is taken as it is, without shorthand.
+        #[arg(
+            long = "body-file",
+            value_name = "PATH",
+            conflicts_with = "interactive"
+        )]
+        body_file: Option<String>,
     },
     /// Set fields on a task
     Set {
@@ -189,13 +197,21 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Edit a copy of a task's file in $EDITOR and save it when the editor exits
+    /// Edit a copy of a task's file in $EDITOR and save it when the editor exits,
+    /// or replace the description from a file with `--body-file`
     ///
-    /// Changes others make to the task meanwhile are kept. If they touch the same field or lines
-    /// as your edit, nothing is saved and the error names the file that holds your text.
+    /// With `$EDITOR`, changes others make to the task meanwhile are kept. If they touch the same
+    /// field or lines as your edit, nothing is saved and the error names the file that holds your
+    /// text. With `--body-file`, the whole description is replaced (reading, editing, and writing
+    /// back overwrites what someone else wrote to the description in between); other fields are
+    /// not affected.
     Edit {
         /// Task key, its number, or the start of the title
         key: String,
+        /// Replace the description from a file, or `-` for standard input.
+        /// The text is taken as it is, without shorthand.
+        #[arg(long = "body-file", value_name = "PATH")]
+        body_file: Option<String>,
     },
     /// Mark one or more tasks done
     Done {
@@ -2304,6 +2320,7 @@ fn run_in_project(
     enum Prepared {
         Add(cadet_app::TaskDraft),
         AddError(Box<dyn std::error::Error>),
+        EditBody { key: String, body: String },
         Other(Cmd),
     }
     let mut prepared_remote: Option<RemoteBackend> = None;
@@ -2318,6 +2335,7 @@ fn run_in_project(
             priority,
             state,
             set,
+            body_file,
         } => {
             let options = add::Options {
                 title,
@@ -2329,6 +2347,7 @@ fn run_in_project(
                 priority: priority.map(Priority::from),
                 state,
                 set,
+                body_file,
             };
             if project.backend == BackendKind::Remote {
                 prepared_remote = Some(open_remote(reg, &project)?);
@@ -2357,9 +2376,11 @@ fn run_in_project(
                         .into(),
                 );
             }
-            Prepared::Other(Cmd::Edit { .. }) => {
+            Prepared::Other(Cmd::Edit {
+                body_file: None, ..
+            }) => {
                 return Err(
-                    "this backend does not support edit — remote tasks have no local file to open in $EDITOR; use `cadet set` instead"
+                    "this backend does not support edit without `--body-file` — remote tasks have no local file to open in $EDITOR; use `cadet edit <KEY> --body-file <path>` or `cadet set` instead"
                         .into(),
                 );
             }
@@ -2387,6 +2408,32 @@ fn run_in_project(
     {
         return run_accept_missing(reg, &project, count, json);
     }
+
+    let prepared = match prepared {
+        Prepared::Other(Cmd::Edit {
+            key,
+            body_file: Some(path),
+        }) => {
+            let raw = read_body_file(&path)?;
+            if raw.trim().is_empty() {
+                let clear_hint = match project.backend {
+                    BackendKind::Markdown => format!("cadet edit {key}"),
+                    BackendKind::LocalDb | BackendKind::Remote => {
+                        format!("cadet set {key} body=")
+                    }
+                };
+                return Err(format!(
+                    "refusing empty description for `{key}` — run `{clear_hint}` to clear the description"
+                )
+                .into());
+            }
+            Prepared::EditBody {
+                key,
+                body: format_body_file_text(&raw),
+            }
+        }
+        other => other,
+    };
 
     let allow_offline_read = project.backend == BackendKind::Remote
         && matches!(
@@ -2566,6 +2613,33 @@ fn run_in_project(
                     }));
                 }
                 Prepared::AddError(error) => return Err(error),
+                Prepared::EditBody { key, body } => {
+                    let k = parse_key(app, &key)?;
+                    let (_t, changed) = app.update_checking_noop(
+                        &k,
+                        TaskChanges {
+                            body: Some(body),
+                            ..Default::default()
+                        },
+                    )?;
+                    if !changed {
+                        stderr.push(format!("note: {k} was not changed"));
+                        return Ok(LockedOutcome::Done(CommandOutput {
+                            stdout: String::new(),
+                            post_stderr: Vec::new(),
+                            saved_notice: None,
+                            error: None,
+                        }));
+                    }
+                    let mut post_stderr = Vec::new();
+                    collect_warnings(app, &mut post_stderr);
+                    return Ok(LockedOutcome::Done(CommandOutput {
+                        stdout: String::new(),
+                        post_stderr,
+                        saved_notice: Some("the change was saved"),
+                        error: None,
+                    }));
+                }
                 Prepared::Other(command) => command,
             };
 
@@ -2698,7 +2772,10 @@ fn run_in_project(
                     }))
                 }
                 Cmd::Ls { .. } => unreachable!("handled above"),
-                Cmd::Edit { key } => {
+                Cmd::Edit {
+                    key,
+                    body_file: None,
+                } => {
                     let k = parse_key(app, &key)?;
                     let original = app.edit_text(&k)?;
                     Draft::sweep(&reg.root, std::time::SystemTime::now());
@@ -2715,6 +2792,9 @@ fn run_in_project(
                         draft,
                     })
                 }
+                Cmd::Edit {
+                    body_file: Some(_), ..
+                } => unreachable!("prepared before locking"),
                 Cmd::Show { .. } => unreachable!("handled above"),
                 Cmd::Done { keys, json } => {
                     let report =
@@ -3134,6 +3214,60 @@ fn today(now_ms: i64) -> Result<jiff::civil::Date, jiff::Error> {
 
 pub(crate) fn jiff_now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
+}
+
+const MAX_BODY_FILE_BYTES: usize = 1024 * 1024;
+
+fn read_bounded_utf8<R: std::io::Read>(reader: R, label: &str) -> Result<String, String> {
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    reader
+        .take((MAX_BODY_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("could not read {label}: {e}"))?;
+    if bytes.len() > MAX_BODY_FILE_BYTES {
+        return Err(format!(
+            "{label} exceeds the {MAX_BODY_FILE_BYTES}-byte (1 MiB) `--body-file` limit"
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| format!("could not read {label}: input is not valid UTF-8"))
+}
+
+pub(crate) fn read_body_file(path: &str) -> Result<String, String> {
+    if path == "-" {
+        return read_bounded_utf8(std::io::stdin(), "`--body-file -` (standard input)");
+    }
+    let label = format!("`{path}`");
+    let file = std::fs::File::open(path).map_err(|e| format!("could not read {label}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("could not read {label}: {e}"))?;
+    if meta.is_dir() {
+        return Err(format!("could not read {label}: is a directory"));
+    }
+    if meta.len() > MAX_BODY_FILE_BYTES as u64 {
+        return Err(format!(
+            "{label} exceeds the {MAX_BODY_FILE_BYTES}-byte (1 MiB) `--body-file` limit"
+        ));
+    }
+    read_bounded_utf8(file, &label)
+}
+
+pub(crate) fn format_body_file_text(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    if !raw.starts_with('\n') && !raw.starts_with("\r\n") {
+        out.push('\n');
+    }
+    out.push_str(raw);
+    if !raw.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]

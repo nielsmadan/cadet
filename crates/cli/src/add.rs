@@ -22,11 +22,13 @@ pub struct Options {
     pub priority: Option<Priority>,
     pub state: Option<String>,
     pub set: Vec<String>,
+    pub body_file: Option<String>,
 }
 
 struct Seed {
     title: String,
     description: String,
+    body_from_file: Option<String>,
     title_tags: Vec<String>,
     description_tags: Vec<String>,
     explicit_tags: Vec<String>,
@@ -40,8 +42,6 @@ struct Seed {
 
 struct Context<'a> {
     cfg: &'a ProjectConfig,
-    config_path: &'a str,
-    global_due: Option<&'a str>,
     today: jiff::civil::Date,
     is_tty: bool,
 }
@@ -54,17 +54,32 @@ pub fn prepare(
     today: jiff::civil::Date,
 ) -> Result<Option<TaskDraft>, Box<dyn std::error::Error>> {
     let (cfg, config_path) = load_config_with_remote(reg, project, remote)?;
+    let is_tty = prompt::is_interactive();
+    let body_file = options.body_file.clone();
+    let mut seed = resolve_seed(options, &cfg, &config_path, reg.defaults.due.as_deref())?;
+    if !seed.interactive && seed.title.trim().is_empty() {
+        if body_file.is_some() {
+            return Err("task title is required when using `--body-file`".into());
+        }
+        if !is_tty {
+            return Err(
+                "task title is required — pass a title, or run `cadet add` in a terminal".into(),
+            );
+        }
+    }
+    if let Some(path) = body_file.as_deref() {
+        let raw = crate::read_body_file(path)?;
+        seed.body_from_file = Some(crate::format_body_file_text(&raw));
+    }
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let mut writer = std::io::stderr();
-    prepare_with(
-        options,
+    prepare_seed(
+        seed,
         Context {
             cfg: &cfg,
-            config_path: &config_path,
-            global_due: reg.defaults.due.as_deref(),
             today,
-            is_tty: prompt::is_interactive(),
+            is_tty,
         },
         &mut reader,
         &mut writer,
@@ -72,18 +87,25 @@ pub fn prepare(
     .map_err(Into::into)
 }
 
+#[cfg(test)]
 fn prepare_with<R: BufRead, W: Write>(
     options: Options,
+    context: Context<'_>,
+    config_path: &str,
+    global_due: Option<&str>,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<Option<TaskDraft>, String> {
+    let seed = resolve_seed(options, context.cfg, config_path, global_due)?;
+    prepare_seed(seed, context, reader, writer)
+}
+
+fn prepare_seed<R: BufRead, W: Write>(
+    seed: Seed,
     context: Context<'_>,
     reader: &mut R,
     writer: &mut W,
 ) -> Result<Option<TaskDraft>, String> {
-    let seed = resolve_seed(
-        options,
-        context.cfg,
-        context.config_path,
-        context.global_due,
-    )?;
     let use_wizard = if seed.interactive {
         if !context.is_tty {
             return Err("`cadet add --interactive` requires a terminal".to_string());
@@ -115,10 +137,16 @@ fn resolve_seed(
     global_due: Option<&str>,
 ) -> Result<Seed, String> {
     reject_duplicate_names(&options.set)?;
+    if options.interactive && options.body_file.is_some() {
+        return Err("cannot use `--interactive` and `--body-file` together".to_string());
+    }
 
     let positional_given = !options.title.is_empty();
     let (title, description, title_tags, description_tags) =
         parse_message(&options.title.join(" "), options.literal)?;
+    if options.body_file.is_some() && (!description.is_empty() || !description_tags.is_empty()) {
+        return Err("cannot use both a positional ` | ` description and `--body-file`".to_string());
+    }
     reject_flag_collisions(
         &options.set,
         &[
@@ -128,6 +156,7 @@ fn resolve_seed(
                 "the positional description",
                 !description.is_empty(),
             ),
+            ("body", "`--body-file`", options.body_file.is_some()),
             (
                 "due",
                 "`--due`/`--no-due`",
@@ -197,6 +226,7 @@ fn resolve_seed(
     Ok(Seed {
         title,
         description,
+        body_from_file: None,
         title_tags,
         description_tags,
         explicit_tags,
@@ -433,10 +463,10 @@ fn build_draft(seed: Seed, due: Option<String>, tags: Vec<String>) -> TaskDraft 
         tags,
         state: seed.state,
         fields: seed.fields,
-        body: if seed.description.trim().is_empty() {
-            String::new()
-        } else {
-            format!("\n{}\n", seed.description.trim())
+        body: match seed.body_from_file {
+            Some(body) => body,
+            None if seed.description.trim().is_empty() => String::new(),
+            None => format!("\n{}\n", seed.description.trim()),
         },
     }
 }
@@ -515,6 +545,7 @@ terminal = ["done"]
             priority: None,
             state: None,
             set: Vec::new(),
+            body_file: None,
         }
     }
 
@@ -531,11 +562,11 @@ terminal = ["done"]
             options,
             Context {
                 cfg: &cfg,
-                config_path: "/tmp/project.toml",
-                global_due: None,
                 today: "2026-08-09".parse().unwrap(),
                 is_tty,
             },
+            "/tmp/project.toml",
+            None,
             &mut reader,
             &mut writer,
         );
@@ -676,11 +707,11 @@ required = true
             options(&[]),
             Context {
                 cfg: &cfg,
-                config_path: "/tmp/project.toml",
-                global_due: None,
                 today: "2026-08-09".parse().unwrap(),
                 is_tty: true,
             },
+            "/tmp/project.toml",
+            None,
             &mut reader,
             &mut writer,
         );
@@ -716,11 +747,11 @@ type = "text"
             options(&[]),
             Context {
                 cfg: &cfg,
-                config_path: "/tmp/project.toml",
-                global_due: None,
                 today: "2026-08-09".parse().unwrap(),
                 is_tty: true,
             },
+            "/tmp/project.toml",
+            None,
             &mut reader,
             &mut writer,
         )
