@@ -41,6 +41,7 @@ These items are current limitations, not implemented behavior.
 
 - `cadet done` always moves to a state literally named `done` (`complete_tasks` in `crates/app/src/write.rs`), whatever the workflow's `terminal` states are, so it fails in a workflow without one.
 - Changing a project's `prefix` leaves every existing task on the old prefix, and `cadet set` and `cadet mv` then refuse each of them with a foreign-prefix error; nothing migrates the keys.
+- Homes that already share a prefix across two projects keep working, and attaching an existing remote project or registering a folder with an existing `project.toml` can bring a shared prefix along (`cadet doctor` reports shared prefixes; use `--project <id>` to disambiguate).
 
 - `dirs` patterns cannot select a source's project; use `--project`, `CADET_PROJECT` or `cadet project use`.
 - `cadet-desktop` edits a source's name only by removing the source and adding it again, and has no form for a `[projects.<id>]` entry with `backend = "remote"`; change those with the CLI or in `config.toml`.

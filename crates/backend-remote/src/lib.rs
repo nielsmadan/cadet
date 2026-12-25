@@ -890,6 +890,10 @@ impl Backend for RemoteBackend {
     fn rechecks_claims(&self) -> bool {
         self.checks_operations.load(Ordering::Relaxed)
     }
+
+    fn is_remote(&self) -> bool {
+        true
+    }
 }
 
 fn read_error_body(resp: &mut Response<Body>) -> Vec<u8> {

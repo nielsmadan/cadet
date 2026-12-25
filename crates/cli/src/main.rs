@@ -3045,6 +3045,25 @@ fn run_in_project(
                             format_args!("scan incomplete — see the warning above"),
                         );
                     }
+                    let (dup_prefixes, prefix_errors) = reg.duplicate_prefixes();
+                    for (prefix, projects) in dup_prefixes {
+                        let safe_projects: Vec<String> =
+                            projects.iter().map(|p| terminal_safe(p)).collect();
+                        output::push_line(
+                            &mut stdout,
+                            format_args!(
+                                "shared prefix: `{}` is used by {}",
+                                terminal_safe(&prefix),
+                                safe_projects.join(", ")
+                            ),
+                        );
+                    }
+                    for err in prefix_errors {
+                        output::push_line(
+                            &mut stdout,
+                            format_args!("prefix check failed: {}", terminal_safe(&err)),
+                        );
+                    }
                     Ok(LockedOutcome::Done(CommandOutput {
                         stdout,
                         post_stderr: Vec::new(),

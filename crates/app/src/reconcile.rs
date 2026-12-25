@@ -433,6 +433,9 @@ impl App {
     }
 
     pub fn load_cached_project(&self) -> Result<ProjectConfig, AppError> {
+        if self.backend.is_remote() && !self.index.has_synced_project(&self.project)? {
+            return Err(AppError::NoCachedProject(self.project.clone()));
+        }
         let toml = self
             .index
             .cached_project_config(&self.project)?

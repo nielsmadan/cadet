@@ -41,7 +41,8 @@ such as `DEMO-1`; a command also accepts the bare number and, except for `rm`, t
 title (see [Naming a task](docs/configuration.md#naming-a-task)). The first project added becomes
 the default; `cadet project use <id>` changes it, `--project <id>` picks one for a single
 command, and `cadet project dirs <id> --add <dir>` selects a project whenever Cadet runs inside
-that directory.
+that directory. Each project in a Cadet home uses its own key prefix (pass `--prefix` to
+`cadet project add` if the derived prefix is already taken).
 
 Run `cadet --help` or `cadet <command> --help` for every command and flag.
 

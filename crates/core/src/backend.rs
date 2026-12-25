@@ -200,6 +200,10 @@ pub trait Backend {
         true
     }
 
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     fn store_id(&self) -> Result<Option<String>, BackendError> {
         Ok(None)
     }

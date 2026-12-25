@@ -18,7 +18,9 @@ pub struct CachedDetail {
     pub dependencies: Vec<Dependency>,
 }
 
-struct OnlyCached;
+struct OnlyCached {
+    remote: bool,
+}
 
 impl OnlyCached {
     fn refuse<T>() -> Result<T, BackendError> {
@@ -71,11 +73,19 @@ impl Backend for OnlyCached {
     fn has_authoritative_snapshots(&self) -> bool {
         true
     }
+
+    fn is_remote(&self) -> bool {
+        self.remote
+    }
 }
 
 impl App {
     pub fn only_cached(index: SqliteIndex, project: String) -> Self {
-        Self::new(Box::new(OnlyCached), index, None, project)
+        Self::new(Box::new(OnlyCached { remote: false }), index, None, project)
+    }
+
+    pub fn only_cached_remote(index: SqliteIndex, project: String) -> Self {
+        Self::new(Box::new(OnlyCached { remote: true }), index, None, project)
     }
 
     pub fn read_together<T, E>(&self, read: impl FnOnce() -> Result<T, E>) -> Result<T, E>

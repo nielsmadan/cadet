@@ -2390,3 +2390,198 @@ fn remote_add_and_edit_body_file_round_trip_and_size_limits() {
     .unwrap();
     assert_eq!(shown_lost["task"]["body"], "\nLost edit body\n");
 }
+
+#[test]
+fn remote_project_add_refuses_creating_or_changing_to_taken_prefix_but_attaches_existing() {
+    let mut server = LiveServer::start();
+    let client = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let local_dir = client.path().join("local");
+
+    cadet(client.path())
+        .args([
+            "project",
+            "add",
+            "local",
+            "--backend",
+            "markdown",
+            "--path",
+            local_dir.to_str().unwrap(),
+            "--prefix",
+            "WRK",
+        ])
+        .assert()
+        .success();
+
+    cadet(client.path())
+        .args([
+            "project",
+            "add",
+            "rem1",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+            "--prefix",
+            "WRK",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("WRK").and(predicate::str::contains("local")));
+    assert!(
+        !RemoteBackend::new(&server.base_url, "rem1", TEST_TOKEN)
+            .unwrap()
+            .project_exists()
+            .unwrap()
+    );
+
+    cadet(other.path())
+        .args([
+            "project",
+            "add",
+            "rem2",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+            "--prefix",
+            "WRK",
+        ])
+        .assert()
+        .success();
+
+    cadet(client.path())
+        .args([
+            "project",
+            "add",
+            "rem2",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success()
+        .stderr(
+            predicate::str::contains("WRK")
+                .and(predicate::str::contains("local"))
+                .and(predicate::str::contains("--project rem2")),
+        );
+
+    cadet(client.path())
+        .args(["--project", "local", "doctor"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "shared prefix: `WRK` is used by local, rem2",
+        ));
+
+    cadet(client.path())
+        .args([
+            "project",
+            "add",
+            "rem2",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+            "--force",
+            "--prefix",
+            "REM",
+        ])
+        .assert()
+        .success();
+
+    cadet(client.path())
+        .args([
+            "project",
+            "add",
+            "rem2",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+            "--force",
+            "--prefix",
+            "WRK",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("WRK").and(predicate::str::contains("local")));
+    let (rem2_toml, _) = RemoteBackend::new(&server.base_url, "rem2", TEST_TOKEN)
+        .unwrap()
+        .load_project_toml()
+        .unwrap();
+    assert!(rem2_toml.contains("prefix = \"REM\""), "{rem2_toml}");
+
+    cadet(client.path())
+        .args([
+            "project",
+            "add",
+            "local2",
+            "--backend",
+            "local-db",
+            "--prefix",
+            "REM",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("REM").and(predicate::str::contains("rem2")));
+
+    cadet(client.path())
+        .args([
+            "project",
+            "add",
+            "rem2",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--token",
+            TEST_TOKEN,
+            "--force",
+            "--prefix",
+            "NEW",
+        ])
+        .assert()
+        .success();
+
+    cadet(client.path())
+        .args([
+            "project",
+            "add",
+            "local3",
+            "--backend",
+            "local-db",
+            "--prefix",
+            "REM",
+        ])
+        .assert()
+        .success();
+
+    cadet(client.path())
+        .args([
+            "project",
+            "add",
+            "local4",
+            "--backend",
+            "local-db",
+            "--prefix",
+            "NEW",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("NEW").and(predicate::str::contains("rem2")));
+
+    server.stop();
+}

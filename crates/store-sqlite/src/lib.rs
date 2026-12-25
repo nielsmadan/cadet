@@ -1015,6 +1015,15 @@ impl SqliteIndex {
         }
     }
 
+    pub fn has_synced_project(&self, project: &str) -> Result<bool, IndexError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM cursors WHERE project = ?1)
+                 OR EXISTS (SELECT 1 FROM tasks WHERE project = ?1)",
+            params![project],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn commit_snapshot(
         &self,
         project: &str,
