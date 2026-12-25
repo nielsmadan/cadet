@@ -1,3 +1,4 @@
+use crate::files::only_file;
 use crate::git::{GitError, StartedWrite, Undo};
 use crate::reconcile::{App, AppError};
 use cadet_backend_markdown::{Frontmatter, parse_frontmatter};
@@ -315,7 +316,9 @@ impl App {
             // Resolutions are discarded here on purpose: this path never
             // writes to a user file. It only has to leave the cache
             // consistent with what reconcile will settle on.
-            self.resolve_duplicates(&mut tasks, &cfg.prefix)?;
+            let shown = self.free_shown_keys(&tasks, &cfg.prefix)?;
+            let resolved = self.resolve_duplicates(&mut tasks, &cfg.prefix, &shown)?;
+            self.keep_shown_keys(&resolved, &[], snapshot.complete)?;
             let observed: BTreeSet<&str> = snapshot
                 .observed
                 .iter()
@@ -465,7 +468,7 @@ impl App {
 
     pub fn add_with(&self, draft: TaskDraft) -> Result<Task, AppError> {
         let cfg = self.backend.load_project()?;
-        let next = self.mint_next(&cfg.prefix, self.index.high_water(&self.project)?)?;
+        let next = self.mint_next(&cfg.prefix, self.last_key_number()?)?;
         let now = Self::now();
         let task = Task {
             uid: TaskUid::generate(),
@@ -510,14 +513,19 @@ impl App {
     /// Resolves a key via the index (one query), then reads the full task from
     /// the backend — the body and custom fields are not cached.
     pub fn get_by_key(&self, key: &TaskKey) -> Result<Task, AppError> {
-        let summary = self
-            .index
+        self.read_listed(&self.uid_of(key)?)?
+            .ok_or_else(|| AppError::NoSuchKey(key.to_string()))
+    }
+
+    fn get_to_change(&self, key: &TaskKey) -> Result<Task, AppError> {
+        self.read_to_change(&self.uid_of(key)?)?
+            .ok_or_else(|| AppError::NoSuchKey(key.to_string()))
+    }
+
+    fn uid_of(&self, key: &TaskKey) -> Result<TaskUid, AppError> {
+        self.index
             .find_by_key(&self.project, key)?
-            .ok_or_else(|| AppError::NoSuchKey(key.to_string()))?;
-        let uid =
-            TaskUid::parse(&summary.uid).ok_or_else(|| AppError::NoSuchKey(key.to_string()))?;
-        self.backend
-            .get(uid)?
+            .and_then(|summary| TaskUid::parse(&summary.uid))
             .ok_or_else(|| AppError::NoSuchKey(key.to_string()))
     }
 
@@ -530,14 +538,8 @@ impl App {
     }
 
     pub fn get_cached_by_key(&self, key: &TaskKey) -> Result<Task, AppError> {
-        let summary = self
-            .index
-            .find_by_key(&self.project, key)?
-            .ok_or_else(|| AppError::NoSuchKey(key.to_string()))?;
-        let uid =
-            TaskUid::parse(&summary.uid).ok_or_else(|| AppError::NoSuchKey(key.to_string()))?;
         self.index
-            .get_cached_task(&self.project, &uid)?
+            .get_cached_task(&self.project, &self.uid_of(key)?)?
             .ok_or_else(|| AppError::NoSuchKey(key.to_string()))
     }
 
@@ -547,7 +549,7 @@ impl App {
         target: &str,
         add: bool,
     ) -> Result<Task, AppError> {
-        let mut task = self.get_by_key(key)?;
+        let mut task = self.get_to_change(key)?;
         if task.key != *key {
             return Err(AppError::Dependency(format!(
                 "{key} is being renumbered; retry after reconciliation"
@@ -628,41 +630,7 @@ impl App {
         expected_revision: &Revision,
         changes: TaskChanges,
     ) -> Result<Task, AppError> {
-        let task = if self.git.is_some() {
-            let ChangeSet::Snapshot {
-                snapshot, tasks, ..
-            } = self.backend.scan(None)?
-            else {
-                return Err(AppError::Dependency(
-                    "expected a complete project snapshot".into(),
-                ));
-            };
-            let matching_paths: Vec<&str> = snapshot
-                .observed
-                .iter()
-                .filter(|o| o.uid.as_ref() == Some(uid))
-                .map(|o| o.path.as_str())
-                .collect();
-            if matching_paths.is_empty() {
-                return Err(BackendError::NotFound.into());
-            }
-            if matching_paths.len() > 1 {
-                return Err(BackendError::Malformed {
-                    path: matching_paths.join(", "),
-                    reason: format!(
-                        "task UID {} appears in multiple files; reconcile before editing",
-                        uid.as_str()
-                    ),
-                }
-                .into());
-            }
-            tasks
-                .get(matching_paths[0])
-                .cloned()
-                .ok_or(BackendError::NotFound)?
-        } else {
-            self.get_by_uid(uid)?.ok_or(BackendError::NotFound)?
-        };
+        let task = self.read_to_change(uid)?.ok_or(BackendError::NotFound)?;
         if &revision(&task) != expected_revision {
             return Err(BackendError::RevisionMismatch.into());
         }
@@ -694,6 +662,7 @@ impl App {
         }
 
         let cfg = self.backend.load_project()?;
+        let task = self.get_to_change(key)?;
         if let Some((uid, _, _)) = expected {
             self.backend.check_ownership(uid.clone())?;
         }
@@ -702,7 +671,6 @@ impl App {
             Some((_, _, None)) => WriteOperation::Claim,
             Some((_, _, Some(_))) => WriteOperation::Release,
         };
-        let task = self.get_by_key(key)?;
         if let Some((uid, state, owner)) = expected {
             let actual_owner = task.fields.get("owner");
             let matches_owner = match owner {
@@ -820,12 +788,9 @@ impl App {
         Ok(task)
     }
 
-    pub fn check_blocked_entries(&self, keys: &[TaskKey], to_state: &str) -> Result<(), AppError> {
+    pub fn check_can_move(&self, keys: &[TaskKey], to_state: &str) -> Result<(), AppError> {
         let cfg = self.backend.load_project()?;
-        if !cfg.require_hold_reason || to_state != "blocked" {
-            return Ok(());
-        }
-        for task in self.resolve_batch(keys)? {
+        for (_, task) in self.resolve_batch(keys)? {
             validate_blocked_entry(&cfg, Some(&task.state), to_state, &task.fields)?;
         }
         Ok(())
@@ -848,7 +813,8 @@ impl App {
         if !cfg.workflow.states.iter().any(|s| s == to_state) {
             return Err(CoreError::UnknownState(to_state.to_string()).into());
         }
-        let tasks = self.resolve_batch(keys)?;
+        let tasks = self.resolve_batch(keys)?.into_iter().map(|(_, task)| task);
+        let tasks: Vec<Task> = tasks.collect();
         for task in &tasks {
             validate_blocked_entry(&cfg, Some(&task.state), to_state, &task.fields)?;
         }
@@ -888,16 +854,23 @@ impl App {
     /// Resolves every key before any of them is written, so a typo in the
     /// last key of a batch does not leave the first three already applied.
     /// Deduplicates by uid: naming one task twice must not write it twice.
-    fn resolve_batch(&self, keys: &[TaskKey]) -> Result<Vec<Task>, AppError> {
-        let mut seen = BTreeSet::new();
-        let mut tasks = Vec::new();
+    /// Each comes with the key it was named by, which a task waiting to be
+    /// renumbered does not have in its file yet.
+    fn resolve_batch(&self, keys: &[TaskKey]) -> Result<Vec<(TaskKey, Task)>, AppError> {
+        let mut uids: Vec<(&TaskKey, TaskUid)> = Vec::new();
         for key in keys {
-            let task = self.get_by_key(key)?;
-            if seen.insert(task.uid.clone()) {
-                tasks.push(task);
+            let uid = self.uid_of(key)?;
+            if uids.iter().all(|(_, known)| *known != uid) {
+                uids.push((key, uid));
             }
         }
-        Ok(tasks)
+        let mut stored = self.stored(uids.iter().map(|(_, uid)| uid.clone()).collect())?;
+        let tasks = uids.into_iter().map(|(key, uid)| {
+            let files = stored.remove(&uid);
+            let task = only_file(files.ok_or_else(|| AppError::NoSuchKey(key.to_string()))?)?;
+            Ok((key.clone(), task))
+        });
+        tasks.collect()
     }
 
     /// `cadet done`, for any number of keys. Unlike `move_tasks` this honours
@@ -910,7 +883,7 @@ impl App {
         reconciled: bool,
     ) -> Result<StateChangeReport, AppError> {
         let cfg = self.backend.load_project()?;
-        let tasks = self.resolve_batch(keys)?;
+        let (named, tasks): (Vec<_>, Vec<_>) = self.resolve_batch(keys)?.into_iter().unzip();
         for task in &tasks {
             check_transition(&cfg.workflow, &task.state, "done")?;
         }
@@ -957,8 +930,9 @@ impl App {
         } else {
             Some(Vec::new())
         };
+        let completed = completed.into_iter().zip(named);
         Ok(StateChangeReport {
-            tasks: completed,
+            tasks: completed.map(|(task, key)| Task { key, ..task }).collect(),
             unblocked,
             error,
         })
@@ -998,7 +972,12 @@ impl App {
 
     /// `cadet rm`, for any number of keys. Ten keys leave one commit.
     pub fn delete_many(&self, keys: &[TaskKey]) -> Result<DeletionReport, AppError> {
-        self.delete_tasks(&self.resolve_batch(keys)?, None)
+        let (named, tasks): (Vec<_>, Vec<_>) = self.resolve_batch(keys)?.into_iter().unzip();
+        let report = self.delete_tasks(&tasks, None)?;
+        Ok(DeletionReport {
+            keys: named.into_iter().take(report.keys.len()).collect(),
+            error: report.error,
+        })
     }
 
     pub(crate) fn delete_tasks(
@@ -1094,7 +1073,7 @@ impl App {
     /// files. Resolved before anything is spawned, so an unsupported backend
     /// never launches an editor on nothing.
     pub fn edit_text(&self, key: &TaskKey) -> Result<TaskText, AppError> {
-        let task = self.get_by_key(key)?;
+        let task = self.get_to_change(key)?;
         self.backend.read_text(task.uid)?.ok_or_else(|| {
             BackendError::Unsupported {
                 capability: "edit".to_string(),
@@ -1461,10 +1440,8 @@ mod desktop_helpers_tests {
                 },
             )
             .unwrap_err();
-        assert!(matches!(
-            err,
-            AppError::Backend(BackendError::Malformed { .. })
-        ));
+        let files = "`zebra.md` and its copy `alpha-copy.md`";
+        assert!(matches!(&err, AppError::Refused(text) if text.contains(files)));
         assert_eq!(
             std::fs::read_to_string(&original_path).unwrap(),
             original_raw

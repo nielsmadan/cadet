@@ -29,6 +29,12 @@ ordinary note and is ignored. A task-shaped file without a valid `uid` is an ado
 them: every `.md` file with `state` in its frontmatter counts
 ([limitations.md](limitations.md#markdown-scaling-and-recovery)).
 
+Links to files and folders are followed, also to places outside the project folder. Each real file
+and folder is visited once, so a link to a task that is already in the project adds nothing, and a
+folder that links to itself is no problem. A file is listed under its real path in the project if it
+has one, otherwise under the first link in path order that leads to it. Pipes, sockets and devices
+are ignored.
+
 ### Task file
 
 ```markdown
@@ -125,7 +131,7 @@ The body is everything after the closing fence, kept verbatim.
 
 - A later write that does not itself set `due` keeps the author's original value text,
   including quotes, while that text still names the task's date (`PutOptions` in
-  `crates/core/src/backend.rs:73`).
+  `crates/core/src/backend.rs:94`).
 - A write that explicitly sets `due` writes the canonical form, even when the calendar date it
   names is the one already in the file.
 - A write changes only the fields it is about, and `updated`. Every other key keeps its exact
@@ -379,6 +385,7 @@ fully recovered for local backends ([reconcile.md](reconcile.md#gotchas)).
 |---|---|
 | `entries` | Last known path and revision per uid |
 | `pending`, `pending_deletions`, `pending_renumbers` | Grace-period bookkeeping for reconcile |
+| `shown_keys` | Key number the list shows for a task whose file still has the old one. Other tasks do not get it |
 | `high_water` | Highest key number allocated per project |
 | `tasks`, `task_tags`, `task_fields`, `task_dependencies` | Full task cache (`body`, `created`, `updated`, `renumbered_from`, `possible_duplicate_of`, tags, fields, dependencies) read by `ls` and offline `show`; unique per project and key |
 | `project_configs` | Last reconciled `project.toml` per project, used for offline remote `ls`/`show` |

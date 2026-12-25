@@ -381,6 +381,46 @@ impl SqliteIndex {
         Ok(())
     }
 
+    pub fn shown_keys(
+        &self,
+        project: &str,
+    ) -> Result<std::collections::BTreeMap<TaskUid, u32>, IndexError> {
+        let mut st = self
+            .conn
+            .prepare("SELECT uid, key_num FROM shown_keys WHERE project = ?1")?;
+        let rows = st.query_map(params![project], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out = std::collections::BTreeMap::new();
+        for row in rows {
+            let (uid, number) = row?;
+            if let Some(uid) = TaskUid::parse(&uid) {
+                out.insert(uid, number as u32);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_shown_keys(
+        &self,
+        project: &str,
+        keys: &std::collections::BTreeMap<TaskUid, u32>,
+    ) -> Result<(), IndexError> {
+        let tx = begin_immediate(&self.conn)?;
+        tx.execute(
+            "DELETE FROM shown_keys WHERE project = ?1",
+            params![project],
+        )?;
+        for (uid, number) in keys {
+            tx.execute(
+                "INSERT INTO shown_keys (project, uid, key_num) VALUES (?1, ?2, ?3)",
+                params![project, uid.as_str(), *number as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn clear_pending_renumber(&self, project: &str, path: &str) -> Result<(), IndexError> {
         Self::clear_pending_renumber_in(&self.conn, project, path)
     }
@@ -982,7 +1022,12 @@ impl SqliteIndex {
     ) -> Result<(), IndexError> {
         let tx = begin_immediate(&self.conn)?;
         if commit.clear_pending {
-            for table in ["pending", "pending_deletions", "pending_renumbers"] {
+            for table in [
+                "pending",
+                "pending_deletions",
+                "pending_renumbers",
+                "shown_keys",
+            ] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE project = ?1"),
                     params![project],
@@ -1403,7 +1448,7 @@ impl SqliteIndex {
         Ok(Some(v.remove(0)))
     }
 
-    /// Removes a single uid from all seven tables — the narrow, uid-scoped
+    /// Removes a single uid from every table that names it — the narrow, uid-scoped
     /// counterpart to `clear` (which is project-wide). For when the caller
     /// already knows, with certainty, that this exact task is gone (an
     /// explicit delete): there is nothing left to infer, so nothing else in
@@ -1449,6 +1494,7 @@ impl SqliteIndex {
             "entries",
             "tasks",
             "pending_deletions",
+            "shown_keys",
             "task_tags",
             "task_fields",
             "task_dependencies",
@@ -1485,6 +1531,7 @@ impl SqliteIndex {
             "pending",
             "pending_deletions",
             "pending_renumbers",
+            "shown_keys",
             "tasks",
             "task_tags",
             "task_fields",
@@ -1509,6 +1556,7 @@ impl SqliteIndex {
             "pending",
             "pending_deletions",
             "pending_renumbers",
+            "shown_keys",
             "tasks",
             "task_tags",
             "task_fields",

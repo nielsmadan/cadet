@@ -280,6 +280,66 @@ impl App {
             .is_some_and(|cached| cached != current))
     }
 
+    pub(crate) fn last_key_number(&self) -> Result<u32, AppError> {
+        let shown = self.index.shown_keys(&self.project)?.into_values().max();
+        Ok(self
+            .index
+            .high_water(&self.project)?
+            .max(shown.unwrap_or_default()))
+    }
+
+    // An older build does not know these numbers and may have given one away.
+    pub(crate) fn free_shown_keys(
+        &self,
+        parsed: &std::collections::BTreeMap<String, Task>,
+        prefix: &str,
+    ) -> Result<std::collections::BTreeMap<TaskUid, u32>, AppError> {
+        let held: std::collections::BTreeSet<u32> = parsed
+            .values()
+            .filter(|task| task.key.prefix == prefix)
+            .map(|task| task.key.number)
+            .collect();
+        let mut free = std::collections::BTreeMap::new();
+        for (uid, number) in self.index.shown_keys(&self.project)? {
+            if !held.contains(&number) && !self.index.is_key_reserved(&self.project, number)? {
+                free.insert(uid, number);
+            }
+        }
+        Ok(free)
+    }
+
+    pub(crate) fn keep_shown_keys(
+        &self,
+        resolved: &DuplicateResolution,
+        written: &[String],
+        complete: bool,
+    ) -> Result<(), AppError> {
+        let before = self.index.shown_keys(&self.project)?;
+        let mut after = if complete {
+            std::collections::BTreeMap::new()
+        } else {
+            before.clone()
+        };
+        for change in &resolved.changes {
+            if written.contains(&change.path) {
+                after.remove(&change.uid);
+                continue;
+            }
+            after.insert(change.uid.clone(), change.to.number);
+            if let Some(number) = before.get(&change.uid).filter(|n| **n != change.to.number) {
+                let given_away = TaskKey::new(change.to.prefix.clone(), *number);
+                self.warn(format!(
+                    "{given_away} was given to another task — `{}` is now {}",
+                    change.path, change.to
+                ));
+            }
+        }
+        if after != before {
+            self.index.set_shown_keys(&self.project, &after)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn mint_next(&self, prefix: &str, from: u32) -> Result<u32, AppError> {
         match self.backend.allocate_key_number(prefix.to_string()) {
             Ok(Some(n)) => {
@@ -670,7 +730,7 @@ impl App {
                         });
                     }
                 }
-                Outcome::PendingCopy { path, .. } => {
+                Outcome::PendingCopy { source, path } => {
                     report.pending_adoption += 1;
                     if let Some(o) = observed_by_path(path) {
                         self.index
@@ -683,6 +743,16 @@ impl App {
                     // overwrite the original with the copy rather than show
                     // both.
                     parsed.remove(path);
+                    let recorded = view.entries.iter().find(|entry| &entry.uid == source);
+                    let original = snap
+                        .observed
+                        .iter()
+                        .filter(|o| o.uid.as_ref() == Some(source))
+                        .map(|o| &o.path)
+                        .min_by_key(|p| (recorded.is_none_or(|entry| entry.path != **p), *p));
+                    if let Some(original) = original {
+                        self.warn(pending_copy_warning(path, original));
+                    }
                 }
                 Outcome::Copy { source, path } => {
                     // A file that silently lost its identity must say so.
@@ -729,16 +799,19 @@ impl App {
             }
         }
 
-        let resolved = self.resolve_duplicates(&mut parsed, prefix)?;
+        let shown = self.free_shown_keys(&parsed, prefix)?;
+        let resolved = self.resolve_duplicates(&mut parsed, prefix, &shown)?;
         self.report_unsettled(&resolved);
-        rewritten.extend(self.apply_renumbers(
+        let renumbered = self.apply_renumbers(
             now_ms,
             snap.complete,
             &resolved,
             &parsed,
             &mut entries,
             &mut report,
-        )?);
+        )?;
+        self.keep_shown_keys(&resolved, &renumbered, snap.complete)?;
+        rewritten.extend(renumbered);
         self.record_rewritten(&rewritten);
 
         let entries_changed = !entries_match(&view.entries, &entries);
@@ -875,7 +948,7 @@ impl App {
             .filter(|uid| !observed_uids.contains(*uid))
             .count();
 
-        let resolved = self.resolve_duplicates(&mut parsed, &cfg.prefix)?;
+        let resolved = self.resolve_duplicates(&mut parsed, &cfg.prefix, &Default::default())?;
         self.report_unsettled(&resolved);
         let mut updated_revs: std::collections::BTreeMap<TaskUid, Revision> =
             std::collections::BTreeMap::new();
@@ -1004,7 +1077,7 @@ impl App {
             .map(|t| (t.uid.as_str().to_string(), t))
             .collect();
         let delivered: Vec<TaskUid> = parsed.values().map(|t| t.uid.clone()).collect();
-        let resolved = self.resolve_duplicates(&mut parsed, prefix)?;
+        let resolved = self.resolve_duplicates(&mut parsed, prefix, &Default::default())?;
         self.report_unsettled(&resolved);
 
         // Counted before anything is written, so the whole batch fits or none of
@@ -1247,6 +1320,7 @@ impl App {
         &self,
         parsed: &mut std::collections::BTreeMap<String, Task>,
         prefix: &str,
+        shown: &std::collections::BTreeMap<TaskUid, u32>,
     ) -> Result<DuplicateResolution, AppError> {
         // One live path per uid, chosen exactly as `resolve_identity`
         // chooses: the path the index already records for that uid keeps it
@@ -1297,7 +1371,7 @@ impl App {
         // to be total over exactly that domain or it hands the index a
         // duplicate it was never taught to resolve.
         let high_water = self.index.high_water(&self.project)?;
-        let outcome = resolve_collisions(collision_candidates(parsed), high_water);
+        let outcome = resolve_collisions(collision_candidates(parsed), high_water, shown);
         // A member of an unresolved group kept the key it came with, and the
         // number it was queued to move to can never be minted, so a standing
         // `pending_renumbers` row for it is obsolete in `settled`'s sense.
@@ -1329,6 +1403,7 @@ impl App {
             let new_key = TaskKey::new(prefix.to_string(), new_key.number);
             out.changes.push(KeyChange {
                 path: r.path,
+                uid: task.uid.clone(),
                 to: new_key.clone(),
                 on_disk: revision(task),
             });
@@ -1379,11 +1454,8 @@ impl App {
                     rev == &change.on_disk && now_ms - since >= GRACE_MS
                 });
             if !ready {
-                // Deliberately no `bump_high_water` here. The mark is what
-                // `resolve_collisions` counts up from, so raising it for a key
-                // that has not been written yet would hand the same file a
-                // different key on every poll, and the index would show a key
-                // that never settles.
+                // Deliberately no `bump_high_water` here: the mark only covers
+                // keys that were written. `shown_keys` holds this one until then.
                 report.pending_renumber += 1;
                 self.index.mark_pending_renumber(
                     &self.project,
@@ -1487,7 +1559,7 @@ impl App {
         let cfg = self.backend.load_project()?;
         // Ahead of `Backend::adopt`: §5 lets Cadet write this file only in order
         // to adopt it, and a hold must not half-perform that.
-        let next = match self.mint_next(&cfg.prefix, self.index.high_water(&self.project)?) {
+        let next = match self.mint_next(&cfg.prefix, self.last_key_number()?) {
             Ok(next) => next,
             Err(AppError::KeySpaceExhausted { exhausted, .. }) => {
                 self.warn(format!(
@@ -1548,6 +1620,7 @@ fn collision_candidates(parsed: &std::collections::BTreeMap<String, Task>) -> Ve
 /// One file's key moving out of the way of a duplicate.
 pub(crate) struct KeyChange {
     path: String,
+    uid: TaskUid,
     to: TaskKey,
     /// The file's revision as it is on disk, captured before the new key was
     /// written into the in-memory task. Both the grace-period comparison and
@@ -1575,6 +1648,13 @@ impl DuplicateResolution {
     fn refused(&self) -> bool {
         !self.unresolved.is_empty()
     }
+}
+
+fn pending_copy_warning(copy: &str, original: &str) -> String {
+    format!(
+        "`{copy}` is a copy of `{original}`, so both files are the same task until Cadet gives the \
+         copy a key of its own, about a minute after it last changed"
+    )
 }
 
 fn duplicate_identity_warning(copy: &DuplicateCopy) -> String {

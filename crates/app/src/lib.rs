@@ -1,5 +1,6 @@
 mod cached;
 mod dependency;
+mod files;
 mod folder;
 pub mod git;
 mod pending;

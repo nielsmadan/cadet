@@ -59,7 +59,7 @@ otherwise stays a thin caller of `App`. The server applies client writes through
   `core` dependencies and a scan of its source for `std` I/O.
 - **All task-file I/O goes through the backend.** `App` never touches a project folder.
   `Backend::adopt` and `Backend::location_of` exist so reconciliation and the git safety net
-  can name files without opening them (`crates/core/src/backend.rs:122`). `crates/registry`
+  can name files without opening them (`crates/core/src/backend.rs:171`). `crates/registry`
   instantiates concrete local backends in `Registry::open_local_app`
   (`crates/registry/src/open.rs`) and reads `project.toml` in `load_project_config`.
 - **The `Backend` trait takes every parameter by value**, so a future Swift implementation

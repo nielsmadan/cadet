@@ -584,7 +584,7 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             let holders = tasks_in(reg, &f, &from)?;
 
             let app = open_workflow_app(reg, &f)?;
-            app.check_blocked_entries(&holders, &to)
+            app.check_can_move(&holders, &to)
                 .map_err(|e| e.to_string())?;
 
             // The new name is declared before any task moves into it, because

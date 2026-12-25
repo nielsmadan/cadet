@@ -859,7 +859,10 @@ fn show_task(
     print_warnings(app);
     let online = (|| -> Result<(Task, Vec<Dependency>), Box<dyn std::error::Error>> {
         let k = parse_key(app, raw_key)?;
-        let t = app.get_by_key(&k)?;
+        let t = Task {
+            key: k.clone(),
+            ..app.get_by_key(&k)?
+        };
         let dependencies = app.task_dependencies(&t)?;
         Ok((t, dependencies))
     })();
@@ -1788,7 +1791,7 @@ fn run_in_project(
                 )?;
             }
             let t = app.update(&k, changes)?;
-            println!("{}  {}", t.key, terminal_safe(&t.title));
+            println!("{k}  {}", terminal_safe(&t.title));
             print_warnings(&app);
         }
         Cmd::Ls { .. } => unreachable!("handled above"),
