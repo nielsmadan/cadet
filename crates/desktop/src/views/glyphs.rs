@@ -295,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn all_referenced_svg_icons_exist_in_all_assets() {
+    fn all_referenced_svg_icons_exist_in_cadet_assets() {
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         collect_rs_files(&src_dir, &mut files);
@@ -324,9 +324,11 @@ mod tests {
             icon_paths.len()
         );
 
+        icon_paths.insert(crate::assets::LOGO_PATH.to_string());
+
         let mut missing = Vec::new();
         for path in &icon_paths {
-            match gpui_kit_assets::AllAssets.load(path) {
+            match crate::assets::CadetAssets.load(path) {
                 Ok(Some(bytes)) if !bytes.is_empty() => {}
                 Ok(_) => missing.push(format!("{path}: empty")),
                 Err(err) => missing.push(format!("{path}: {err}")),
@@ -334,7 +336,7 @@ mod tests {
         }
         assert!(
             missing.is_empty(),
-            "icons missing from gpui_kit_assets::AllAssets: {missing:?}"
+            "icons missing from CadetAssets: {missing:?}"
         );
     }
 }

@@ -21,6 +21,7 @@ use gpui_component::{Root, TitleBar, h_flex, v_flex};
 use gpui_shortcutkit::{ActiveContextGuard, ShortcutHintOverlay, ShortcutHost};
 
 use crate::DesktopConfig;
+use crate::assets::LOGO_PATH;
 use crate::draft_watcher::{DraftWatchEvent, DraftWatcher, MergeOutcome};
 use crate::prefs::{
     DEFAULT_SIDEBAR_WIDTH, DesktopPrefs, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, ThemeMode,
@@ -4951,11 +4952,17 @@ impl Render for CadetWindow {
                                     .child(svg_icon(sidebar_icon, 14., palette.text_secondary)),
                             )
                             .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_primary)
-                                    .child("Cadet"),
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(svg_icon(LOGO_PATH, 14., palette.text_primary))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_primary)
+                                            .child("Cadet"),
+                                    ),
                             ),
                     )
                     .child(

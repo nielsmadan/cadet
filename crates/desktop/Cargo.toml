@@ -27,6 +27,11 @@ jiff.workspace = true
 notify = "8"
 toml_edit.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
+
 [dev-dependencies]
 axum.workspace = true
 cadet-backend-local-db = { path = "../backend-local-db" }

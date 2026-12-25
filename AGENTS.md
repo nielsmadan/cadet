@@ -24,7 +24,7 @@ it before calling any change done. `just test`, `just lint`, and `just format` r
 
 - Cadet resolves its registry home in order: `$CADET_HOME`, `$XDG_CONFIG_HOME/cadet`, then `~/.config/cadet`.
 - Every task command, `cadet ls` and launching `cadet-desktop` included, reconciles first and can write to a project's files. Set `CADET_HOME` to a scratch directory before `just run` or `just run-app`, or the dev build works on the real registry.
-- `crates/desktop` registers `gpui_kit_assets::AllAssets` (not `Assets`) so all Lucide SVG icons resolve, binds `?` as `"shift+/"` (because `gpui-shortcutkit` unshifts `?` on US keyboards) and Delete as `"shift+cmd+backspace"` (leaving `cmd+backspace` free for text inputs), and uses `ProjectWatcher::new_polling` in automated tests while production uses `notify::recommended_watcher`.
+- `crates/desktop` registers `CadetAssets`, which serves the logo and falls back to `gpui_kit_assets::AllAssets` (not `Assets`) so all Lucide SVG icons resolve, binds `?` as `"shift+/"` (because `gpui-shortcutkit` unshifts `?` on US keyboards) and Delete as `"shift+cmd+backspace"` (leaving `cmd+backspace` free for text inputs), and uses `ProjectWatcher::new_polling` in automated tests while production uses `notify::recommended_watcher`.
 
 ## Comments
 

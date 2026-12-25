@@ -1,4 +1,13 @@
-# Cadet
+<h1 align="center">Cadet</h1>
+
+<p align="center">
+  <img src="assets/logo.svg" alt="Cadet logo" width="320" height="320">
+</p>
+
+<p align="center">
+  <a href="https://github.com/nielsmadan/cadet/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/nielsmadan/cadet/ci.yml?branch=main&label=CI" alt="CI"></a>
+  <a href="https://github.com/nielsmadan/cadet/releases/latest"><img src="https://img.shields.io/github/v/release/nielsmadan/cadet" alt="Latest release"></a>
+</p>
 
 Cadet is a local-first task manager for the command line and macOS desktop. Each project keeps
 its tasks in a backend chosen when the project is created:

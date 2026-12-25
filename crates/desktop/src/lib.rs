@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub mod app_icon;
+pub mod assets;
 pub mod draft_watcher;
 pub mod menus;
 pub mod prefs;

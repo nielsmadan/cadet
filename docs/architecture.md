@@ -216,7 +216,7 @@ at least once, so command latency grows with the folder size.
 - `crates/desktop/tests/e2e.rs` and `crates/desktop/src/`: headless GPUI (`#[gpui::test]`)
   coverage for `gpui-shortcutkit` bindings (`CTX_LIST` / `CTX_DETAIL` mutual exclusion,
   `shift+/` legend, `shift+cmd+backspace` delete, `WindowKeyboardOwnership`, `FocusGateConfig`,
-  rebind persistence), full-pane list/detail/quick-create flows, `AllAssets` icon resolution,
+  rebind persistence), full-pane list/detail/quick-create flows, `CadetAssets` icon resolution,
   corrupt-prefs save blocking, and live watcher refreshes (`ProjectWatcher::new_polling` for
   deterministic test delivery).
 
