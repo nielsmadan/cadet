@@ -1,13 +1,13 @@
 use crate::{OpenError, SourceError, credentials};
 use cadet_app::{App, AppError, ForeignProjectInfo, ForeignProjectReader, ForeignProjectSnapshot};
 use cadet_backend_remote::{RemoteBackend, RemoteServer};
-use cadet_core::{Backend, BackendError, ChangeSet, TaskUid};
+use cadet_core::{Backend, BackendError, ChangeSet, ProjectConfig, TaskUid};
 use cadet_registry::{BackendKind, Project, Registry, parse_project_config};
 use cadet_store_sqlite::SqliteIndex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub struct OpenedRemote {
     pub backend: RemoteBackend,
@@ -111,6 +111,9 @@ struct SourceForeignReader {
     index_path: PathBuf,
     allowlist: Option<Vec<String>>,
     server: Option<RemoteServer>,
+    project_ids_cache: Mutex<Option<Vec<String>>>,
+    config_cache: Mutex<BTreeMap<String, ProjectConfig>>,
+    snapshot_cache: Mutex<BTreeMap<String, ForeignProjectSnapshot>>,
 }
 
 impl SourceForeignReader {
@@ -124,6 +127,9 @@ impl SourceForeignReader {
             index_path: reg.index_path(),
             allowlist,
             server,
+            project_ids_cache: Mutex::new(None),
+            config_cache: Mutex::new(BTreeMap::new()),
+            snapshot_cache: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -131,6 +137,45 @@ impl SourceForeignReader {
         self.allowlist
             .as_ref()
             .is_none_or(|list| list.iter().any(|p| p == remote_id))
+    }
+
+    fn project_ids_cached(&self, server: &RemoteServer) -> Result<Vec<String>, AppError> {
+        if let Some(cached) = self
+            .project_ids_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Ok(cached);
+        }
+        let ids = server.project_ids()?;
+        *self
+            .project_ids_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(ids.clone());
+        Ok(ids)
+    }
+
+    fn load_config_cached(
+        &self,
+        server: &RemoteServer,
+        remote_id: &str,
+    ) -> Result<ProjectConfig, AppError> {
+        if let Some(cfg) = self
+            .config_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(remote_id)
+            .cloned()
+        {
+            return Ok(cfg);
+        }
+        let cfg = server.project(remote_id)?.load_project()?;
+        self.config_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(remote_id.to_string(), cfg.clone());
+        Ok(cfg)
     }
 
     fn cached_prefix(index: Option<&SqliteIndex>, full_id: &str) -> Option<String> {
@@ -144,6 +189,12 @@ impl SourceForeignReader {
 impl ForeignProjectReader for SourceForeignReader {
     fn source_name(&self) -> Option<&str> {
         Some(&self.source_name)
+    }
+
+    fn is_allowed_in_source(&self, project_id: &str) -> bool {
+        project_id
+            .strip_prefix(&format!("{}/", self.source_name))
+            .is_some_and(|remote_id| self.allowed(remote_id))
     }
 
     fn cached_source_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
@@ -179,6 +230,23 @@ impl ForeignProjectReader for SourceForeignReader {
             .collect())
     }
 
+    fn other_project_ids(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+        let Some(server) = &self.server else {
+            return self.cached_source_projects();
+        };
+        let remote_ids = self.project_ids_cached(server)?;
+        Ok(remote_ids
+            .into_iter()
+            .filter(|remote_id| self.allowed(remote_id))
+            .map(|remote_id| ForeignProjectInfo {
+                id: format!("{}/{remote_id}", self.source_name),
+                prefix: None,
+                is_local: false,
+                is_served: true,
+            })
+            .collect())
+    }
+
     fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
         let Some(server) = &self.server else {
             return self.cached_source_projects();
@@ -188,7 +256,7 @@ impl ForeignProjectReader for SourceForeignReader {
         } else {
             None
         };
-        let remote_ids = server.project_ids()?;
+        let remote_ids = self.project_ids_cached(server)?;
         let mut out = Vec::new();
         for remote_id in remote_ids {
             if !self.allowed(&remote_id) {
@@ -197,9 +265,8 @@ impl ForeignProjectReader for SourceForeignReader {
             let full_id = format!("{}/{remote_id}", self.source_name);
             let prefix = match Self::cached_prefix(index.as_ref(), &full_id) {
                 Some(p) => Some(p),
-                None => server
-                    .project(&remote_id)?
-                    .load_project()
+                None => self
+                    .load_config_cached(server, &remote_id)
                     .ok()
                     .map(|c| c.prefix),
             };
@@ -214,6 +281,15 @@ impl ForeignProjectReader for SourceForeignReader {
     }
 
     fn read_project_fresh(&self, project_id: &str) -> Result<ForeignProjectSnapshot, AppError> {
+        if let Some(cached) = self
+            .snapshot_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(project_id)
+            .cloned()
+        {
+            return Ok(cached);
+        }
         let server = self
             .server
             .as_ref()
@@ -234,7 +310,7 @@ impl ForeignProjectReader for SourceForeignReader {
             .into());
         }
         let backend = server.project(remote_id)?;
-        let cfg = backend.load_project()?;
+        let cfg = self.load_config_cached(server, remote_id)?;
         let ChangeSet::Snapshot {
             snapshot, tasks, ..
         } = backend.scan(None)?
@@ -261,13 +337,18 @@ impl ForeignProjectReader for SourceForeignReader {
             .filter(|o| o.uid.is_none() && !o.unidentified_dependencies.is_empty())
             .map(|o| (o.path, o.unidentified_dependencies))
             .collect();
-        Ok(ForeignProjectSnapshot {
+        let out = ForeignProjectSnapshot {
             complete,
             incomplete_paths,
             terminal: cfg.workflow.terminal,
             tasks: tasks.into_values().collect(),
             unsafe_uids,
             unidentified,
-        })
+        };
+        self.snapshot_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(project_id.to_string(), out.clone());
+        Ok(out)
     }
 }

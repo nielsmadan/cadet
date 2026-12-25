@@ -643,6 +643,15 @@ impl CadetService {
         }
     }
 
+    pub fn load_cached_project(
+        &self,
+        project_id: &str,
+        today: jiff::civil::Date,
+    ) -> Result<ProjectSnapshot, ServiceError> {
+        let (reg, project) = self.find_project(project_id)?;
+        Ok(cached_snapshot(&reg, &project, false, today))
+    }
+
     pub fn load_project(
         &self,
         project_id: &str,
@@ -1897,6 +1906,11 @@ pub enum WorkerCommand {
         generation: u64,
         today: jiff::civil::Date,
     },
+    RefreshCachedProject {
+        project_id: String,
+        generation: u64,
+        today: jiff::civil::Date,
+    },
     // `cached` reads the last known state and never waits for a source.
     LoadDetail {
         project_id: String,
@@ -2138,6 +2152,15 @@ pub(crate) fn execute_command(
             today,
         } => WorkerEvent::ProjectLoaded {
             result: service.load_project(&project_id, today),
+            project_id,
+            generation,
+        },
+        WorkerCommand::RefreshCachedProject {
+            project_id,
+            generation,
+            today,
+        } => WorkerEvent::ProjectLoaded {
+            result: service.load_cached_project(&project_id, today),
             project_id,
             generation,
         },

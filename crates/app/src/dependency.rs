@@ -33,12 +33,18 @@ pub struct ForeignProjectSnapshot {
 
 pub trait ForeignProjectReader: Send + Sync {
     fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError>;
+    fn other_project_ids(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+        self.other_projects()
+    }
     fn read_project_fresh(&self, project_id: &str) -> Result<ForeignProjectSnapshot, AppError>;
     fn source_name(&self) -> Option<&str> {
         None
     }
     fn cached_source_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
         Ok(Vec::new())
+    }
+    fn is_allowed_in_source(&self, _project_id: &str) -> bool {
+        true
     }
 }
 
@@ -241,9 +247,30 @@ impl App {
         snapshot: &mut DependencySnapshot,
         root_links: &[String],
     ) {
+        self.populate_foreign_with(snapshot, root_links, false);
+    }
+
+    pub(crate) fn populate_foreign_cached(
+        &self,
+        snapshot: &mut DependencySnapshot,
+        root_links: &[String],
+    ) {
+        self.populate_foreign_with(snapshot, root_links, true);
+    }
+
+    fn populate_foreign_with(
+        &self,
+        snapshot: &mut DependencySnapshot,
+        root_links: &[String],
+        cached_only: bool,
+    ) {
         let Some(reader) = &self.foreign_reader else {
             return;
         };
+        let source_name = reader.source_name();
+        if cached_only && source_name.is_none() {
+            return;
+        }
         struct ForeignWalk<'a> {
             local_map: BTreeMap<&'a str, &'a Task>,
             visited_local: BTreeSet<String>,
@@ -297,15 +324,15 @@ impl App {
         if walk.queue.is_empty() && walk.pending_local_dups.is_empty() {
             return;
         }
-        let source_name = reader.source_name();
         let source_prefix = source_name.map(|s| format!("{s}/"));
-        if source_name.is_some() {
-            snapshot.foreign.missing_reason = "not_found_in_source";
-        }
-        let mut other_uids = self
-            .index
-            .other_project_uids(&self.project)
-            .unwrap_or_default();
+        let mut other_uids = match self.index.other_project_uids(&self.project) {
+            Ok(map) => map,
+            Err(e) => {
+                snapshot.foreign.missing_reason = "unreadable_project";
+                snapshot.foreign.unreadable_details.push(e.to_string());
+                return;
+            }
+        };
         if let Some(sp) = &source_prefix {
             for hints in other_uids.values_mut() {
                 hints.retain(|p| p.starts_with(sp));
@@ -322,7 +349,11 @@ impl App {
         if walk.queue.is_empty() && initial_dups.is_empty() {
             return;
         }
-        let others = match reader.other_projects() {
+        let others = match if cached_only {
+            reader.cached_source_projects()
+        } else {
+            reader.other_project_ids()
+        } {
             Ok(list) => list,
             Err(e) => {
                 snapshot.foreign.missing_reason = "unreadable_project";
@@ -340,6 +371,18 @@ impl App {
                 }
             })
             .collect();
+        if cached_only {
+            let any_unloaded = local_others
+                .iter()
+                .any(|p| !self.index.has_synced_project(&p.id).unwrap_or(false));
+            snapshot.foreign.missing_reason = if any_unloaded {
+                "not_loaded_yet"
+            } else {
+                "not_found_in_source"
+            };
+        } else if source_name.is_some() {
+            snapshot.foreign.missing_reason = "not_found_in_source";
+        }
         let served_map: BTreeMap<&str, bool> = local_others
             .iter()
             .map(|p| (p.id.as_str(), p.is_served))
@@ -350,19 +393,48 @@ impl App {
             }
         }
         let mut loaded: BTreeMap<String, Result<ForeignProjectSnapshot, String>> = BTreeMap::new();
-        let mut scanned_all = false;
+        let mut scanned_all = cached_only;
         let mut recorded_task_uids: BTreeSet<String> = BTreeSet::new();
         let mut retried_hints: BTreeSet<String> = BTreeSet::new();
 
         let load_one = |loaded: &mut BTreeMap<String, Result<ForeignProjectSnapshot, String>>,
                         project_id: &str| {
             if !loaded.contains_key(project_id) {
-                loaded.insert(
-                    project_id.to_string(),
-                    reader
-                        .read_project_fresh(project_id)
-                        .map_err(|e| e.to_string()),
-                );
+                let res = if cached_only {
+                    (|| -> Result<ForeignProjectSnapshot, AppError> {
+                        if !self.index.has_synced_project(project_id)? {
+                            return Ok(ForeignProjectSnapshot {
+                                complete: true,
+                                incomplete_paths: Vec::new(),
+                                terminal: Vec::new(),
+                                tasks: Vec::new(),
+                                unsafe_uids: BTreeSet::new(),
+                                unidentified: Vec::new(),
+                            });
+                        }
+                        let toml_src =
+                            self.index
+                                .cached_project_config(project_id)?
+                                .ok_or_else(|| {
+                                    BackendError::Io(format!(
+                                        "missing cached config for `{project_id}`"
+                                    ))
+                                })?;
+                        let cfg = ProjectConfig::parse(&toml_src)?;
+                        let tasks = self.index.list_cached_tasks(project_id)?;
+                        Ok(ForeignProjectSnapshot {
+                            complete: true,
+                            incomplete_paths: Vec::new(),
+                            terminal: cfg.workflow.terminal,
+                            tasks,
+                            unsafe_uids: BTreeSet::new(),
+                            unidentified: Vec::new(),
+                        })
+                    })()
+                } else {
+                    reader.read_project_fresh(project_id)
+                };
+                loaded.insert(project_id.to_string(), res.map_err(|e| e.to_string()));
             }
         };
 
@@ -376,6 +448,14 @@ impl App {
                 let mut recorded = false;
                 for hint_id in hints {
                     if !served_map.contains_key(hint_id.as_str()) {
+                        if !cached_only
+                            && source_name.is_some()
+                            && reader.is_allowed_in_source(&hint_id)
+                        {
+                            foreign
+                                .errors
+                                .insert(uid.clone(), (Some(hint_id), "unreadable_project"));
+                        }
                         continue;
                     }
                     load_one(loaded, &hint_id);
@@ -431,13 +511,25 @@ impl App {
             let hints = other_uids.get(&uid).map(Vec::as_slice).unwrap_or(&[]);
             for hint_id in hints {
                 if !served_map.contains_key(hint_id.as_str()) {
+                    if !cached_only && source_name.is_some() && reader.is_allowed_in_source(hint_id)
+                    {
+                        hinted_errors.push((
+                            Some(hint_id.clone()),
+                            "unreadable_project",
+                            Some(format!("project `{hint_id}` is not listed by source")),
+                        ));
+                    }
                     continue;
                 }
                 load_one(&mut loaded, hint_id);
                 let mut found_here = false;
                 if let Some(Ok(snap)) = loaded.get(hint_id) {
                     found_here = snap.tasks.iter().any(|t| t.uid.as_str() == uid);
-                    if !found_here && snap.complete && retried_hints.insert(hint_id.clone()) {
+                    if !cached_only
+                        && !found_here
+                        && snap.complete
+                        && retried_hints.insert(hint_id.clone())
+                    {
                         // Moving-picture rule: re-read once more if index hinted this project.
                         loaded.insert(
                             hint_id.clone(),
@@ -603,193 +695,6 @@ impl App {
             if let Some(reason) = bad_reason {
                 snapshot.foreign.errors.insert(uid, (None, reason));
             }
-        }
-    }
-
-    pub(crate) fn populate_foreign_cached(
-        &self,
-        snapshot: &mut DependencySnapshot,
-        root_links: &[String],
-    ) {
-        let Some(reader) = &self.foreign_reader else {
-            return;
-        };
-        let Some(source_name) = reader.source_name() else {
-            return;
-        };
-        let source_prefix = format!("{source_name}/");
-
-        let local_map: BTreeMap<&str, &Task> =
-            snapshot.tasks.iter().map(|t| (t.uid.as_str(), t)).collect();
-        let mut visited_local: BTreeSet<String> = BTreeSet::new();
-        let mut queue: VecDeque<String> = VecDeque::new();
-        let mut queued: BTreeSet<String> = BTreeSet::new();
-        let mut pending_local_dups: Vec<String> = Vec::new();
-        let expand = |links: &[String],
-                      visited_local: &mut BTreeSet<String>,
-                      queue: &mut VecDeque<String>,
-                      queued: &mut BTreeSet<String>,
-                      pending_local_dups: &mut Vec<String>| {
-            let mut stack = Vec::new();
-            for raw in links {
-                if let Some(uid) = TaskUid::parse(raw) {
-                    let s = uid.as_str().to_string();
-                    if local_map.contains_key(s.as_str()) {
-                        if visited_local.insert(s.clone()) {
-                            pending_local_dups.push(s.clone());
-                            stack.push(s);
-                        }
-                    } else if queued.insert(s.clone()) {
-                        queue.push_back(s);
-                    }
-                }
-            }
-            while let Some(local_uid) = stack.pop() {
-                if let Some(task) = local_map.get(local_uid.as_str()) {
-                    for dep in &task.depends_on {
-                        if let Some(uid) = TaskUid::parse(dep) {
-                            let s = uid.as_str().to_string();
-                            if local_map.contains_key(s.as_str()) {
-                                if visited_local.insert(s.clone()) {
-                                    pending_local_dups.push(s.clone());
-                                    stack.push(s);
-                                }
-                            } else if queued.insert(s.clone()) {
-                                queue.push_back(s);
-                            }
-                        }
-                    }
-                }
-            }
-        };
-        expand(
-            root_links,
-            &mut visited_local,
-            &mut queue,
-            &mut queued,
-            &mut pending_local_dups,
-        );
-        if queue.is_empty() && pending_local_dups.is_empty() {
-            return;
-        }
-        let mut other_uids = self
-            .index
-            .other_project_uids(&self.project)
-            .unwrap_or_default();
-        for hints in other_uids.values_mut() {
-            hints.retain(|p| p.starts_with(&source_prefix));
-        }
-        let peers = reader.cached_source_projects().unwrap_or_default();
-        let any_unloaded = peers.iter().filter(|p| p.id != self.project).any(|p| {
-            self.index
-                .cached_project_config(&p.id)
-                .ok()
-                .flatten()
-                .is_none()
-        });
-        type CachedPeerMap = BTreeMap<String, Option<(Vec<Task>, Vec<String>)>>;
-        let mut loaded: CachedPeerMap = BTreeMap::new();
-        let load_cached = |loaded: &mut CachedPeerMap, project_id: &str| {
-            if !loaded.contains_key(project_id) {
-                let entry = (|| {
-                    let toml_src = self
-                        .index
-                        .cached_project_config(project_id)
-                        .ok()
-                        .flatten()?;
-                    let cfg = ProjectConfig::parse(&toml_src).ok()?;
-                    let tasks = self.index.list_cached_tasks(project_id).ok()?;
-                    Some((tasks, cfg.workflow.terminal))
-                })();
-                loaded.insert(project_id.to_string(), entry);
-            }
-        };
-
-        for local_uid in pending_local_dups.drain(..) {
-            if let Some(hints) = other_uids.get(&local_uid) {
-                for hint_id in hints {
-                    load_cached(&mut loaded, hint_id);
-                    if let Some(Some((tasks, terminal))) = loaded.get(hint_id)
-                        && let Some(task) = tasks.iter().find(|t| t.uid.as_str() == local_uid)
-                    {
-                        snapshot.foreign.tasks.push((
-                            hint_id.clone(),
-                            task.clone(),
-                            terminal.clone(),
-                        ));
-                        break;
-                    }
-                }
-            }
-        }
-
-        let mut recorded_task_uids: BTreeSet<String> = BTreeSet::new();
-        while let Some(uid) = queue.pop_front() {
-            let mut found_in: Vec<String> = Vec::new();
-            if let Some(hints) = other_uids.get(&uid) {
-                for hint_id in hints {
-                    load_cached(&mut loaded, hint_id);
-                    if let Some(Some((tasks, _))) = loaded.get(hint_id)
-                        && tasks.iter().any(|t| t.uid.as_str() == uid)
-                    {
-                        found_in.push(hint_id.clone());
-                    }
-                }
-            }
-            if found_in.len() > 1 {
-                snapshot.foreign.errors.insert(uid, (None, "ambiguous_uid"));
-                continue;
-            }
-            if let Some(proj_id) = found_in.into_iter().next() {
-                if let Some(Some((tasks, terminal))) = loaded.get(&proj_id) {
-                    let matching: Vec<&Task> =
-                        tasks.iter().filter(|t| t.uid.as_str() == uid).collect();
-                    if matching.len() > 1 {
-                        snapshot.foreign.errors.insert(uid, (None, "ambiguous_uid"));
-                        continue;
-                    }
-                    if let Some(task) = matching.into_iter().next()
-                        && recorded_task_uids.insert(uid.clone())
-                    {
-                        snapshot
-                            .foreign
-                            .tasks
-                            .push((proj_id, task.clone(), terminal.clone()));
-                        expand(
-                            &task.depends_on,
-                            &mut visited_local,
-                            &mut queue,
-                            &mut queued,
-                            &mut pending_local_dups,
-                        );
-                        for local_uid in pending_local_dups.drain(..) {
-                            if let Some(hints) = other_uids.get(&local_uid) {
-                                for hint_id in hints {
-                                    load_cached(&mut loaded, hint_id);
-                                    if let Some(Some((tasks, terminal))) = loaded.get(hint_id)
-                                        && let Some(t) =
-                                            tasks.iter().find(|t| t.uid.as_str() == local_uid)
-                                    {
-                                        snapshot.foreign.tasks.push((
-                                            hint_id.clone(),
-                                            t.clone(),
-                                            terminal.clone(),
-                                        ));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            let reason = if any_unloaded {
-                "not_loaded_yet"
-            } else {
-                "not_found_in_source"
-            };
-            snapshot.foreign.errors.insert(uid, (None, reason));
         }
     }
 
@@ -1155,7 +1060,7 @@ impl App {
                 "cannot resolve {project_id}/{key} from this project"
             )));
         };
-        let others = reader.other_projects()?;
+        let others = reader.other_project_ids()?;
         let Some(info) = others.into_iter().find(|p| {
             p.id == project_id
                 || reader.source_name().is_some_and(|src| {
@@ -1212,7 +1117,7 @@ impl App {
                 "{key} is outside this project; prerequisites must be in a local project on this machine"
             )));
         };
-        let others = reader.other_projects()?;
+        let others = reader.other_project_ids()?;
         let is_source = reader.source_name().is_some();
         let local_matches: Vec<&ForeignProjectInfo> = others
             .iter()
@@ -1647,6 +1552,7 @@ mod source_tests {
         let other_task = make_task(&other_uid, "OTH", 1, "done", Vec::new());
 
         index.cache_tasks("studio/bet", &[bet_task]).unwrap();
+        index.record_sync("studio/bet", 1000).unwrap();
         index
             .cache_project_config(
                 "studio/bet",

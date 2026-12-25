@@ -1127,8 +1127,16 @@ fn cross_project_links_within_source_and_same_prefix_in_two_sources() {
     let url2 = format!("http://{}", l2.local_addr().unwrap());
     let _server2 = Server::start_with(Arc::new(storage2), l2);
 
-    ok(&m1.mac(), &["source", "add", "s1", &url1, "--token", TOKEN]);
-    ok(&m1.mac(), &["source", "add", "s2", &url2, "--token", TOKEN]);
+    cadet(&m1.mac())
+        .args(["source", "add", "s1", "--url", &url1, "--token-stdin"])
+        .write_stdin(TOKEN)
+        .assert()
+        .success();
+    cadet(&m1.mac())
+        .args(["source", "add", "s2", "--url", &url2, "--token-stdin"])
+        .write_stdin(TOKEN)
+        .assert()
+        .success();
 
     ok(
         &m1.mac(),
@@ -1209,4 +1217,285 @@ fn cross_project_links_within_source_and_same_prefix_in_two_sources() {
             "doing",
         ],
     );
+}
+
+#[test]
+fn source_ls_eligible_counts_requests_with_ten_links_into_one_neighbour() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let m = Machines::studio_only();
+    let home = m.studio();
+    let alf_dir = m.dir.path().join("cnt_alf");
+    let bet_dir = m.dir.path().join("cnt_bet");
+    let gam_dir = m.dir.path().join("cnt_gam");
+    ok(
+        &home,
+        &[
+            "project",
+            "add",
+            "alf",
+            "--backend",
+            "markdown",
+            "--path",
+            alf_dir.to_str().unwrap(),
+            "--prefix",
+            "ALF",
+        ],
+    );
+    ok(
+        &home,
+        &[
+            "project",
+            "add",
+            "bet",
+            "--backend",
+            "markdown",
+            "--path",
+            bet_dir.to_str().unwrap(),
+            "--prefix",
+            "BET",
+        ],
+    );
+    ok(
+        &home,
+        &[
+            "project",
+            "add",
+            "gam",
+            "--backend",
+            "markdown",
+            "--path",
+            gam_dir.to_str().unwrap(),
+            "--prefix",
+            "GAM",
+        ],
+    );
+
+    for i in 1..=10 {
+        ok(&home, &["--project", "alf", "add", &format!("Alpha {i}")]);
+        ok(&home, &["--project", "bet", "add", &format!("Beta {i}")]);
+        ok(&home, &["--project", "bet", "done", &format!("BET-{i}")]);
+        ok(
+            &home,
+            &[
+                "--project",
+                "alf",
+                "depends",
+                "add",
+                &format!("ALF-{i}"),
+                &format!("BET-{i}"),
+            ],
+        );
+    }
+
+    let storage: Arc<dyn cadet_server::storage::Storage> = Arc::new(
+        ConfiguredStorage::open(home, Some(&["alf".into(), "bet".into(), "gam".into()])).unwrap(),
+    );
+    let list_projects_hits = Arc::new(AtomicUsize::new(0));
+    let bet_cfg_hits = Arc::new(AtomicUsize::new(0));
+    let bet_tasks_hits = Arc::new(AtomicUsize::new(0));
+    let gam_cfg_hits = Arc::new(AtomicUsize::new(0));
+
+    let lp = list_projects_hits.clone();
+    let bc = bet_cfg_hits.clone();
+    let bt = bet_tasks_hits.clone();
+    let gc = gam_cfg_hits.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (shutdown, stopped) = oneshot::channel();
+    let thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let router = build_router(AppState::new(storage, TOKEN.into(), 2 * 1024 * 1024)).layer(
+                axum::middleware::from_fn(
+                    move |req: axum::http::Request<axum::body::Body>,
+                          next: axum::middleware::Next| {
+                        let lp = lp.clone();
+                        let bc = bc.clone();
+                        let bt = bt.clone();
+                        let gc = gc.clone();
+                        async move {
+                            let path = req.uri().path().to_string();
+                            if path == "/v1/projects" {
+                                lp.fetch_add(1, Ordering::SeqCst);
+                            } else if path == "/v1/projects/bet/project" {
+                                bc.fetch_add(1, Ordering::SeqCst);
+                            } else if path == "/v1/projects/bet/tasks" {
+                                bt.fetch_add(1, Ordering::SeqCst);
+                            } else if path == "/v1/projects/gam/project" {
+                                gc.fetch_add(1, Ordering::SeqCst);
+                            }
+                            next.run(req).await
+                        }
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            ready_tx.send(()).unwrap();
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+    });
+    ready_rx.recv().unwrap();
+
+    cadet(&m.mac())
+        .args(["source", "add", "cnt", "--url", &url, "--token-stdin"])
+        .write_stdin(TOKEN)
+        .assert()
+        .success();
+
+    list_projects_hits.store(0, Ordering::SeqCst);
+    bet_cfg_hits.store(0, Ordering::SeqCst);
+    bet_tasks_hits.store(0, Ordering::SeqCst);
+    gam_cfg_hits.store(0, Ordering::SeqCst);
+
+    let out = ok(
+        &m.mac(),
+        &["--project", "cnt/alf", "ls", "--eligible", "--json"],
+    );
+    let val: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(val["tasks"].as_array().unwrap().len(), 10);
+    assert_eq!(list_projects_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(bet_cfg_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(bet_tasks_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(gam_cfg_hits.load(Ordering::SeqCst), 0);
+
+    let _ = shutdown.send(());
+    let _ = thread.join();
+}
+
+#[test]
+fn source_missing_neighbour_folder_reports_unreadable_and_claim_goes_to_server() {
+    let m = Machines::studio_only();
+    let home = m.studio();
+    let alf_dir = m.dir.path().join("unr_alf");
+    let bet_dir = m.dir.path().join("unr_bet");
+    ok(
+        &home,
+        &[
+            "project",
+            "add",
+            "alf",
+            "--backend",
+            "markdown",
+            "--path",
+            alf_dir.to_str().unwrap(),
+            "--prefix",
+            "ALF",
+        ],
+    );
+    ok(
+        &home,
+        &[
+            "project",
+            "add",
+            "bet",
+            "--backend",
+            "markdown",
+            "--path",
+            bet_dir.to_str().unwrap(),
+            "--prefix",
+            "BET",
+        ],
+    );
+    let cfg_p = alf_dir.join("project.toml");
+    let mut cfg = std::fs::read_to_string(&cfg_p).unwrap();
+    cfg.push_str("\n[[fields]]\nname = \"owner\"\ntype = \"string\"\nrequired = false\n");
+    std::fs::write(&cfg_p, cfg).unwrap();
+
+    ok(&home, &["--project", "alf", "add", "Alpha 1"]);
+    ok(&home, &["--project", "bet", "add", "Beta 1"]);
+    ok(
+        &home,
+        &["--project", "alf", "depends", "add", "ALF-1", "BET-1"],
+    );
+
+    let storage = ConfiguredStorage::open(home, Some(&["alf".into(), "bet".into()])).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let _server = Server::start_with(Arc::new(storage), listener);
+
+    cadet(&m.mac())
+        .args(["source", "add", "unr", "--url", &url, "--token-stdin"])
+        .write_stdin(TOKEN)
+        .assert()
+        .success();
+
+    let shown = serde_json::from_str::<Value>(&ok(
+        &m.mac(),
+        &["--project", "unr/alf", "show", "ALF-1", "--json"],
+    ))
+    .unwrap();
+    let uid = shown["task"]["uid"].as_str().unwrap().to_string();
+    ok(&m.mac(), &["--project", "unr/bet", "ls"]);
+
+    std::fs::remove_dir_all(&bet_dir).unwrap();
+    let shown_after = serde_json::from_str::<Value>(&ok(
+        &m.mac(),
+        &["--project", "unr/alf", "show", "ALF-1", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(
+        shown_after["task"]["waits"][0]["reason"],
+        "unreadable_project"
+    );
+    assert_eq!(shown_after["task"]["waits"][0]["project"], "unr/bet");
+
+    let claim = cadet(&m.mac())
+        .args([
+            "--project",
+            "unr/alf",
+            "claim",
+            "ALF-1",
+            "--uid",
+            &uid,
+            "--owner",
+            "bob",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ])
+        .output()
+        .unwrap();
+    assert!(!claim.status.success());
+    let err = String::from_utf8_lossy(&claim.stderr);
+    assert!(
+        err.contains("unreadable_project") && !err.contains("unr/alf") && err.contains("bet"),
+        "{err}"
+    );
+}
+
+#[test]
+fn source_against_older_standalone_server_keeps_working() {
+    let db = tempfile::NamedTempFile::new().unwrap();
+    let storage =
+        Arc::new(cadet_server::storage::sqlite::SqliteStorage::open(db.path(), 3600).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let _server = Server::start_with(storage, listener);
+
+    let m = Machines::studio_only();
+    let home = m.mac();
+    cadet(&home)
+        .args(["source", "add", "old", "--url", &url, "--token-stdin"])
+        .write_stdin(TOKEN)
+        .assert()
+        .success();
+    ok(
+        &home,
+        &["--project", "old/default", "add", "Old server task"],
+    );
+    let ls_out = ok(&home, &["--project", "old/default", "ls", "--eligible"]);
+    assert!(ls_out.contains("Old server task"), "{ls_out}");
 }

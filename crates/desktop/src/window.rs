@@ -3789,6 +3789,7 @@ impl CadetWindow {
                 result,
             } => match result {
                 Ok(snapshot) => {
+                    let prev_states = self.project_task_states(&project_id);
                     if self.model.apply_project_snapshot(generation, snapshot) {
                         self.sync_watcher_project(&project_id);
                         self.schedule_grace_timer(window, cx);
@@ -3798,6 +3799,7 @@ impl CadetWindow {
                         {
                             self.redraw_active_detail(cx);
                         }
+                        self.refresh_dependents_if_changed(&project_id, &prev_states, cx);
                     }
                 }
                 Err(err) => {
@@ -4370,6 +4372,77 @@ impl CadetWindow {
         cx.notify();
     }
 
+    fn project_task_states(&self, project_id: &str) -> std::collections::BTreeMap<String, String> {
+        self.model
+            .project_snapshot(project_id)
+            .map(|snap| {
+                snap.tasks
+                    .iter()
+                    .map(|t| (t.summary.uid.clone(), t.summary.state.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn refresh_dependents_if_changed(
+        &mut self,
+        project_id: &str,
+        prev_states: &std::collections::BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if prev_states.is_empty() {
+            return;
+        }
+        let Some(changed_snap) = self.model.project_snapshot(project_id) else {
+            return;
+        };
+        let curr_states: std::collections::BTreeMap<String, String> = changed_snap
+            .tasks
+            .iter()
+            .map(|t| (t.summary.uid.clone(), t.summary.state.clone()))
+            .collect();
+        if &curr_states == prev_states {
+            return;
+        }
+        let changed_source = changed_snap.project.source.clone();
+        let mut uids: HashSet<String> = prev_states.keys().cloned().collect();
+        uids.extend(curr_states.keys().cloned());
+        let dependents: Vec<(String, Option<String>)> = self
+            .model
+            .snapshot
+            .projects
+            .iter()
+            .filter(|snap| snap.project.id != project_id && snap.project.source == changed_source)
+            .filter(|snap| {
+                snap.tasks.iter().any(|row| {
+                    row.summary.depends_on.iter().any(|raw| {
+                        cadet_core::TaskUid::parse(raw).is_some_and(|u| uids.contains(u.as_str()))
+                    })
+                })
+            })
+            .map(|snap| (snap.project.id.clone(), snap.project.source.clone()))
+            .collect();
+        let today = self.today();
+        for (dep_id, dep_source) in dependents {
+            let generation = self.model.next_project_gen(&dep_id);
+            let cmd = if dep_source.is_some() {
+                WorkerCommand::RefreshCachedProject {
+                    project_id: dep_id,
+                    generation,
+                    today,
+                }
+            } else {
+                WorkerCommand::RefreshProject {
+                    project_id: dep_id,
+                    generation,
+                    today,
+                }
+            };
+            self.send_worker(cmd);
+        }
+        cx.notify();
+    }
+
     fn show_own_change(
         &mut self,
         generation: u64,
@@ -4378,11 +4451,13 @@ impl CadetWindow {
         cx: &mut Context<Self>,
     ) {
         let project_id = snapshot.project.id.clone();
+        let prev_states = self.project_task_states(&project_id);
         if !self.model.apply_project_snapshot(generation, snapshot) {
             return;
         }
         self.sync_watcher_project(&project_id);
         self.schedule_grace_timer(window, cx);
+        self.refresh_dependents_if_changed(&project_id, &prev_states, cx);
     }
 
     fn ask_new_sources(&mut self, cx: &mut Context<Self>) {

@@ -3452,6 +3452,13 @@ impl PrerequisitePickerView {
         if raw.is_empty() {
             return None;
         }
+        let is_own_key = self
+            .candidates
+            .iter()
+            .any(|row| row.summary.key.to_string().eq_ignore_ascii_case(raw));
+        if is_own_key {
+            return None;
+        }
         let valid = cadet_core::TaskKey::parse(raw).is_some()
             || raw.rsplit_once('/').is_some_and(|(p, k)| {
                 !p.trim().is_empty() && cadet_core::TaskKey::parse(k.trim()).is_some()
@@ -3459,14 +3466,25 @@ impl PrerequisitePickerView {
         valid.then(|| raw.to_string())
     }
 
+    fn options(&self) -> Vec<PickerOption> {
+        let mut opts = Vec::new();
+        if let Some(foreign) = self.foreign_key_input() {
+            opts.push(PickerOption::Foreign(foreign));
+        }
+        for row in self.filtered() {
+            opts.push(PickerOption::Local(Box::new(row.clone())));
+        }
+        opts
+    }
+
     fn confirm_selected(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let filtered = self.filtered();
-        let target = if let Some(row) = filtered.get(self.selected) {
-            row.summary.uid.clone()
-        } else if let Some(foreign) = self.foreign_key_input() {
-            foreign
-        } else {
+        let options = self.options();
+        let Some(opt) = options.get(self.selected) else {
             return;
+        };
+        let target = match opt {
+            PickerOption::Foreign(k) => k.clone(),
+            PickerOption::Local(row) => row.summary.uid.clone(),
         };
         if let Some(close) = self.close.borrow().clone() {
             close(window, cx);
@@ -3488,11 +3506,17 @@ impl PrerequisitePickerView {
     }
 }
 
+#[derive(Clone)]
+enum PickerOption {
+    Foreign(String),
+    Local(Box<TaskRow>),
+}
+
 impl Render for PrerequisitePickerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
-        let filtered: Vec<TaskRow> = self.filtered().into_iter().cloned().collect();
-        let len = filtered.len();
+        let options = self.options();
+        let len = options.len();
         let weak_down = cx.weak_entity();
         let weak_up = cx.weak_entity();
         let weak_keys = cx.weak_entity();
@@ -3504,7 +3528,7 @@ impl Render for PrerequisitePickerView {
             .gap(px(8.))
             .capture_action::<MoveDown>(move |_, _, cx| {
                 let _ = weak_down.update(cx, |this, cx| {
-                    let count = this.filtered().len();
+                    let count = this.options().len();
                     if count > 0 {
                         this.selected = (this.selected + 1).min(count - 1);
                         cx.notify();
@@ -3539,10 +3563,20 @@ impl Render for PrerequisitePickerView {
                     .overflow_y_scroll()
                     .gap(px(2.))
                     .when(len == 0, |el| {
-                        if let Some(foreign_key) = self.foreign_key_input() {
-                            let weak_click = cx.weak_entity();
-                            let target = foreign_key.clone();
-                            el.child(
+                        el.child(
+                            div()
+                                .py(px(12.))
+                                .text_size(px(12.))
+                                .text_color(palette.text_muted)
+                                .child("No matching tasks available."),
+                        )
+                    })
+                    .children(options.into_iter().enumerate().map(|(idx, opt)| {
+                        let is_selected = idx == self.selected;
+                        let weak_click = cx.weak_entity();
+                        match opt {
+                            PickerOption::Foreign(foreign_key) => {
+                                let target = foreign_key.clone();
                                 h_flex()
                                     .id("prereq-opt-foreign")
                                     .h(px(32.))
@@ -3552,7 +3586,11 @@ impl Render for PrerequisitePickerView {
                                     .items_center()
                                     .rounded(px(5.))
                                     .cursor_pointer()
-                                    .bg(palette.surface_selected)
+                                    .bg(if is_selected {
+                                        palette.surface_selected
+                                    } else {
+                                        palette.surface_elevated
+                                    })
                                     .hover(|s| s.bg(palette.surface_hover))
                                     .on_click(move |_, window, cx| {
                                         let _ = weak_click.update(cx, |this, cx| {
@@ -3561,71 +3599,62 @@ impl Render for PrerequisitePickerView {
                                     })
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .font_family(palette.mono_font)
                                             .text_size(px(11.))
                                             .text_color(palette.text_secondary)
                                             .child(format!("Add {foreign_key}")),
-                                    ),
-                            )
-                        } else {
-                            el.child(
-                                div()
-                                    .py(px(12.))
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_muted)
-                                    .child("No matching tasks available."),
-                            )
+                                    )
+                            }
+                            PickerOption::Local(row) => {
+                                let target_uid = row.summary.uid.clone();
+                                let key_str = row.summary.key.to_string();
+                                h_flex()
+                                    .id(format!("prereq-opt-{key_str}"))
+                                    .h(px(32.))
+                                    .w_full()
+                                    .px(px(8.))
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .bg(if is_selected {
+                                        palette.surface_selected
+                                    } else {
+                                        palette.surface_elevated
+                                    })
+                                    .hover(|s| s.bg(palette.surface_hover))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = weak_click.update(cx, |this, cx| {
+                                            this.confirm_uid(target_uid.clone(), window, cx);
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(palette.mono_font)
+                                            .text_size(px(11.))
+                                            .text_color(palette.text_secondary)
+                                            .child(key_str),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(palette.text_primary)
+                                            .child(row.summary.title),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.))
+                                            .text_color(palette.text_muted)
+                                            .child(row.summary.state),
+                                    )
+                            }
                         }
-                    })
-                    .children(filtered.into_iter().enumerate().map(|(idx, row)| {
-                        let is_selected = idx == self.selected;
-                        let target_uid = row.summary.uid.clone();
-                        let key_str = row.summary.key.to_string();
-                        let weak_click = cx.weak_entity();
-                        h_flex()
-                            .id(format!("prereq-opt-{key_str}"))
-                            .h(px(32.))
-                            .w_full()
-                            .px(px(8.))
-                            .gap(px(8.))
-                            .items_center()
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .bg(if is_selected {
-                                palette.surface_selected
-                            } else {
-                                palette.surface_elevated
-                            })
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, window, cx| {
-                                let _ = weak_click.update(cx, |this, cx| {
-                                    this.confirm_uid(target_uid.clone(), window, cx);
-                                });
-                            })
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(palette.mono_font)
-                                    .text_size(px(11.))
-                                    .text_color(palette.text_secondary)
-                                    .child(key_str),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_primary)
-                                    .child(row.summary.title),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.))
-                                    .text_color(palette.text_muted)
-                                    .child(row.summary.state),
-                            )
                     })),
             )
     }
@@ -3889,5 +3918,58 @@ mod tests {
             parse_field_input(&field(FieldType::ListStr, false), "alpha, beta, alpha, ").unwrap(),
             Some(FieldValue::List(vec!["alpha".into(), "beta".into()]))
         );
+    }
+
+    #[gpui::test]
+    fn foreign_key_is_offered_first_even_when_own_title_matches(cx: &mut gpui::TestAppContext) {
+        let candidates = vec![TaskRow {
+            project_id: "md".into(),
+            project_name: "Markdown".into(),
+            project_prefix: "MD".into(),
+            backend: cadet_registry::BackendKind::Markdown,
+            summary: cadet_store_sqlite::TaskSummary {
+                uid: cadet_core::TaskUid::generate().as_str().to_string(),
+                key: cadet_core::TaskKey::new("MD", 1),
+                title: "Wait for CADET-4".into(),
+                state: "todo".into(),
+                due: None,
+                priority: cadet_core::Priority::Normal,
+                tags: Vec::new(),
+                depends_on: Vec::new(),
+                fields: BTreeMap::new(),
+                updated: None,
+            },
+            waits: Vec::new(),
+            is_eligible: true,
+            eligibility_unknown: false,
+            is_terminal: false,
+            is_overdue: false,
+            is_due_today: false,
+        }];
+        let dir = tempfile::TempDir::new().unwrap();
+        cx.update(|cx| {
+            let reg = crate::shortcuts::build_shortcut_registry(dir.path(), false, cx).registry;
+            let window = cx.open_window(Default::default(), move |window, cx| {
+                let palette = crate::theme::CadetPalette::dark();
+                cx.new(|cx| {
+                    let mut view = PrerequisitePickerView::new(
+                        candidates.clone(),
+                        palette,
+                        reg,
+                        Rc::new(RefCell::new(None)),
+                        Rc::new(|_, _, _| {}),
+                        window,
+                        cx,
+                    );
+                    view.query = "CADET-4".into();
+                    let opts = view.options();
+                    assert_eq!(opts.len(), 2);
+                    assert!(matches!(&opts[0], PickerOption::Foreign(k) if k == "CADET-4"));
+                    assert!(matches!(&opts[1], PickerOption::Local(r) if r.summary.key.to_string() == "MD-1"));
+                    view
+                })
+            });
+            std::mem::drop(window);
+        });
     }
 }

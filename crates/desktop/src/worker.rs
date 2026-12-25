@@ -46,6 +46,7 @@ impl WorkerCommand {
     pub(crate) fn project_id(&self) -> Option<&str> {
         match self {
             Self::RefreshProject { project_id, .. }
+            | Self::RefreshCachedProject { project_id, .. }
             | Self::LoadDetail { project_id, .. }
             | Self::CreateTask { project_id, .. }
             | Self::UpdateTask { project_id, .. }
@@ -119,6 +120,11 @@ impl WorkerCommand {
         };
         Some(match self {
             Self::RefreshProject {
+                project_id,
+                generation,
+                ..
+            }
+            | Self::RefreshCachedProject {
                 project_id,
                 generation,
                 ..
@@ -572,6 +578,7 @@ impl Shared {
     fn route(&self, cmd: &WorkerCommand) -> Lane {
         match cmd {
             WorkerCommand::RefreshWorkspace { .. }
+            | WorkerCommand::RefreshCachedProject { .. }
             | WorkerCommand::LoadDetail { cached: true, .. } => Lane::Local,
             WorkerCommand::SaveSource { .. } | WorkerCommand::RemoveSource(_) => Lane::Settings,
             WorkerCommand::RefreshSource { name, .. } => Lane::Listing(name.clone()),
