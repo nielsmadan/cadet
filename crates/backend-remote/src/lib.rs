@@ -1005,6 +1005,22 @@ mod tests {
     }
 
     #[test]
+    fn error_for_status_distinguishes_cadet_503_from_proxy_503() {
+        let server = RemoteServer::new("http://127.0.0.1:8080", "secret").unwrap();
+        let cadet_body = br#"{"code":"internal","message":"6 of 10 task files are missing"}"#;
+        assert!(matches!(
+            server.error_for_status(503, cadet_body),
+            BackendError::ProjectUnavailable(msg) if msg.contains("6 of 10 task files are missing")
+        ));
+
+        let proxy_body = b"<html><body>503 Service Unavailable</body></html>";
+        assert!(matches!(
+            server.error_for_status(503, proxy_body),
+            BackendError::Unavailable(_)
+        ));
+    }
+
+    #[test]
     fn debug_redacts_token() {
         let backend = RemoteBackend::new("http://127.0.0.1:8080", "work", "super-secret").unwrap();
         let dbg = format!("{backend:?}");

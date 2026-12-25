@@ -299,33 +299,20 @@ mod unix_tests {
         assert!(run(&client_home, &["ls"]).status.success());
 
         assert!(
-            run(
-                &source_home,
-                &[
+            cadet(&source_home)
+                .args([
                     "source",
                     "add",
                     "srv",
                     "--url",
                     &server.url,
                     "--token-stdin"
-                ],
-            )
-            .status
-            .success()
-                || cadet(&source_home)
-                    .args([
-                        "source",
-                        "add",
-                        "srv",
-                        "--url",
-                        &server.url,
-                        "--token-stdin"
-                    ])
-                    .write_stdin(format!("{TOKEN}\n"))
-                    .output()
-                    .unwrap()
-                    .status
-                    .success()
+                ])
+                .write_stdin(format!("{TOKEN}\n"))
+                .output()
+                .unwrap()
+                .status
+                .success()
         );
         assert!(
             run(&source_home, &["--project", "srv/p", "ls"])
@@ -389,10 +376,39 @@ mod unix_tests {
             assert!(!err.contains("unreachable"), "{err}");
         }
 
-        // Restore files, then test 4: server really down -> says "unreachable".
+        // 4. Held-back duplicate keys at u32::MAX: neither says "unreachable".
         for (p, raw) in &saved {
             std::fs::write(p, raw).unwrap();
         }
+        let dup_a = folder.join("dup-a.md");
+        let dup_b = folder.join("dup-b.md");
+        std::fs::write(
+            &dup_a,
+            "---\nuid: 01ARZ3NDEKTSV4RRFFQ69G5FA1\nkey: P-4294967295\ntitle: Dup A\nstate: todo\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &dup_b,
+            "---\nuid: 01ARZ3NDEKTSV4RRFFQ69G5FA2\nkey: P-4294967295\ntitle: Dup B\nstate: todo\n---\n",
+        )
+        .unwrap();
+        for (h, args) in [
+            (&client_home, vec!["ls"]),
+            (&source_home, vec!["--project", "srv/p", "ls"]),
+        ] {
+            let out = run(h, &args);
+            assert!(out.status.success());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("tasks with conflicting keys or identities are held back"),
+                "{err}"
+            );
+            assert!(!err.contains("unreachable"), "{err}");
+        }
+        std::fs::remove_file(&dup_a).unwrap();
+        std::fs::remove_file(&dup_b).unwrap();
+
+        // 5. Server really down -> says "unreachable".
         drop(server);
         for (h, args) in [
             (&client_home, vec!["ls"]),
