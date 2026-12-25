@@ -4729,3 +4729,245 @@ fn undo_steps_over_a_renumbering_and_keeps_it_in_the_history() {
         renumbered
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn unwritable_note_during_adoption_is_held_with_warning_and_other_tasks_proceed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = fixture();
+    f.app.add("healthy").unwrap();
+    let ro = f.vault_path.join("ro");
+    std::fs::create_dir_all(&ro).unwrap();
+    let ro_note = ro.join("n.md");
+    std::fs::write(&ro_note, "---\ntitle: RO note\nstate: todo\n---\nx\n").unwrap();
+    std::fs::write(
+        f.vault_path.join("other.md"),
+        "---\ntitle: Other\nstate: todo\n---\ny\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let r0 = f.app.reconcile(0).unwrap();
+    assert_eq!(r0.pending_adoption, 2);
+
+    let r1 = f.app.reconcile(60_001).unwrap();
+    let warnings = f.app.drain_warnings();
+    assert_eq!(r1.adopted, 1, "healthy note must still adopt");
+    assert_eq!(r1.held_adoptions, 1);
+    assert_eq!(r1.held_writes.len(), 1);
+    assert_eq!(r1.held_writes[0].path, "ro/n.md");
+    assert!(
+        warnings.iter().any(|w| w.contains("ro/n.md")),
+        "expected warning naming ro/n.md: {warnings:?}"
+    );
+
+    let r2 = f.app.reconcile(120_002).unwrap();
+    assert_eq!(r2.held_adoptions, 1);
+    assert_eq!(r2.held_writes.len(), 1);
+
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r3 = f.app.reconcile(120_003).unwrap();
+    assert_eq!(r3.adopted, 1);
+    assert!(r3.held_writes.is_empty());
+}
+
+#[test]
+fn duplicate_uid_note_is_held_without_mutating_disk() {
+    let f = fixture();
+    f.app.add("healthy").unwrap();
+    let dup = f.vault_path.join("dup.md");
+    let raw = "---\nuid: bad\nuid: worse\ntitle: Dup\nstate: todo\n---\nbody\n";
+    std::fs::write(&dup, raw).unwrap();
+
+    let r0 = f.app.reconcile(0).unwrap();
+    assert_eq!(r0.pending_adoption, 1);
+
+    let r1 = f.app.reconcile(60_001).unwrap();
+    let warnings = f.app.drain_warnings();
+    assert_eq!(r1.held_adoptions, 1);
+    assert_eq!(r1.held_writes.len(), 1);
+    assert_eq!(r1.held_writes[0].path, "dup.md");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("dup.md") && w.contains("missing or invalid uid")),
+        "expected warning naming dup.md and reason: {warnings:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&dup).unwrap(), raw);
+}
+
+#[cfg(unix)]
+#[test]
+fn unwritable_duplicate_key_file_is_held_during_renumber() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = fixture();
+    plant_task_file(
+        &f,
+        "a.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5F50",
+        1,
+        "First",
+        "2026-01-01T00:00:00Z",
+    );
+    let ro = f.vault_path.join("ro");
+    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::write(
+        ro.join("b.md"),
+        task_file(
+            "01ARZ3NDEKTSV4RRFFQ69G5F51",
+            1,
+            "Second",
+            "2026-02-01T00:00:00Z",
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let r0 = f.app.reconcile(0).unwrap();
+    assert_eq!(r0.pending_renumber, 1);
+
+    let r1 = f.app.reconcile(60_001).unwrap();
+    let warnings = f.app.drain_warnings();
+    assert_eq!(r1.renumbered, 0);
+    assert_eq!(r1.held_writes.len(), 1);
+    assert_eq!(r1.held_writes[0].path, "ro/b.md");
+    assert!(
+        warnings.iter().any(|w| w.contains("ro/b.md")),
+        "expected warning naming ro/b.md: {warnings:?}"
+    );
+
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r2 = f.app.reconcile(60_002).unwrap();
+    assert_eq!(r2.renumbered, 1);
+    assert!(r2.held_writes.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn many_unwritable_notes_emit_one_summary_warning() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = fixture();
+    f.app.add("healthy").unwrap();
+    let ro = f.vault_path.join("ro");
+    std::fs::create_dir_all(&ro).unwrap();
+    for i in 1..=8 {
+        std::fs::write(
+            ro.join(format!("n{i}.md")),
+            format!("---\ntitle: Note {i}\nstate: todo\n---\nx\n"),
+        )
+        .unwrap();
+    }
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    f.app.reconcile(0).unwrap();
+    let r1 = f.app.reconcile(60_001).unwrap();
+    let warnings = f.app.drain_warnings();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(r1.held_adoptions, 8);
+    assert_eq!(r1.held_writes.len(), 8);
+    assert_eq!(
+        warnings.len(),
+        1,
+        "expected one summary warning: {warnings:?}"
+    );
+    assert!(
+        warnings[0].contains("could not write 8 file(s):") && warnings[0].contains("and 3 more"),
+        "unexpected warning format: {}",
+        warnings[0]
+    );
+}
+
+#[test]
+fn unreachable_backend_error_during_adopt_still_fails() {
+    struct UnavailableAdoptBackend {
+        inner: MarkdownBackend,
+    }
+    impl cadet_core::Backend for UnavailableAdoptBackend {
+        fn load_project(&self) -> Result<cadet_core::ProjectConfig, cadet_core::BackendError> {
+            self.inner.load_project()
+        }
+        fn save_project(
+            &self,
+            cfg: cadet_core::ProjectConfig,
+        ) -> Result<(), cadet_core::BackendError> {
+            self.inner.save_project(cfg)
+        }
+        fn get(
+            &self,
+            uid: cadet_core::TaskUid,
+        ) -> Result<Option<cadet_core::Task>, cadet_core::BackendError> {
+            self.inner.get(uid)
+        }
+        fn put(
+            &self,
+            task: cadet_core::Task,
+            expected: Option<cadet_core::Revision>,
+            options: cadet_core::PutOptions,
+        ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
+            self.inner.put(task, expected, options)
+        }
+        fn delete(
+            &self,
+            uid: cadet_core::TaskUid,
+            expected: Option<cadet_core::Revision>,
+        ) -> Result<(), cadet_core::BackendError> {
+            self.inner.delete(uid, expected)
+        }
+        fn adopt(
+            &self,
+            _path: String,
+            _uid: cadet_core::TaskUid,
+            _key: cadet_core::TaskKey,
+            _now: jiff::Timestamp,
+        ) -> Result<cadet_core::Task, cadet_core::BackendError> {
+            Err(cadet_core::BackendError::Unavailable(
+                "remote unreachable".into(),
+            ))
+        }
+        fn location_of(
+            &self,
+            uid: cadet_core::TaskUid,
+        ) -> Result<Option<String>, cadet_core::BackendError> {
+            self.inner.location_of(uid)
+        }
+        fn scan(
+            &self,
+            since: Option<cadet_core::Cursor>,
+        ) -> Result<cadet_core::ChangeSet, cadet_core::BackendError> {
+            self.inner.scan(since)
+        }
+    }
+
+    let vault = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(vault.path().join("project.toml"), CFG).unwrap();
+    std::fs::write(
+        vault.path().join("note.md"),
+        "---\ntitle: Note\nstate: todo\n---\n",
+    )
+    .unwrap();
+    let app = App::new(
+        Box::new(UnavailableAdoptBackend {
+            inner: MarkdownBackend::new(vault.path().to_path_buf()),
+        }),
+        SqliteIndex::open_in_memory().unwrap(),
+        Some(GitNet::new(
+            repo.path().to_path_buf(),
+            vault.path().to_path_buf(),
+        )),
+        "p".into(),
+    );
+    app.reconcile(0).unwrap();
+    let err = app.reconcile(60_001).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppError::Backend(cadet_core::BackendError::Unavailable(_))
+        ),
+        "expected Unavailable error, got: {err:?}"
+    );
+}

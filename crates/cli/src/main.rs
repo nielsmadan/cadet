@@ -2544,6 +2544,22 @@ fn run_in_project(
                     // "adopted 0 note(s)" over a run that held every note back is the
                     // same fake success the local-db gate above rules out.
                     if r.adopted + r.copies == 0 && r.held_adoptions > 0 {
+                        if r.held_write_adoptions == r.held_adoptions {
+                            return Err(format!(
+                                "no note could be adopted — {} note(s) could not be written \
+                                 (see the warnings above)",
+                                r.held_adoptions
+                            )
+                            .into());
+                        }
+                        if r.held_write_adoptions > 0 {
+                            return Err(format!(
+                                "no note could be adopted — {} note(s) are held back (key numbers \
+                                 exhausted or unwritable; see the warnings above)",
+                                r.held_adoptions
+                            )
+                            .into());
+                        }
                         return Err(format!(
                             "no note could be adopted — {} note(s) are held back until the key \
                              number(s) above are resolved",
@@ -2694,6 +2710,25 @@ fn run_in_project(
                             format_args!(
                                 "not downloaded yet: {}",
                                 cadet_app::format_path_list(&safe)
+                            ),
+                        );
+                    }
+                    for held in report.held_writes.iter().take(5) {
+                        output::push_line(
+                            &mut stdout,
+                            format_args!(
+                                "unwritable file: {} ({})",
+                                terminal_safe(&held.path),
+                                terminal_safe(&held.reason)
+                            ),
+                        );
+                    }
+                    if report.held_writes.len() > 5 {
+                        output::push_line(
+                            &mut stdout,
+                            format_args!(
+                                "  ... and {} more unwritable file(s)",
+                                report.held_writes.len() - 5
                             ),
                         );
                     }

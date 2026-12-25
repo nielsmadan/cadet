@@ -272,6 +272,10 @@ impl MarkdownBackend {
         BackendError::Io(format!("`{}` could not be read: {e}", path.display()))
     }
 
+    fn io_write_path(path: &Path, e: impl std::fmt::Display) -> BackendError {
+        BackendError::Io(format!("`{}` could not be written: {e}", path.display()))
+    }
+
     /// Cached project config: parsed from `project.toml` at most once per
     /// process, since `read_task` needs it (to coerce every custom field to
     /// its declared type) on every file read a scan touches.
@@ -416,11 +420,11 @@ impl MarkdownBackend {
             let mut file = match created {
                 Ok(file) => file,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(Self::io(e)),
+                Err(e) => return Err(Self::io_write_path(&path, e)),
             };
             return file.write_all(contents.as_bytes()).map_err(|e| {
                 let _ = std::fs::remove_file(&path);
-                Self::io(e)
+                Self::io_write_path(&path, e)
             });
         }
         Err(Self::io("no file name is left for this task"))
@@ -428,15 +432,17 @@ impl MarkdownBackend {
 
     /// Atomic: write to a temp file in the same directory, then rename.
     fn write_atomic(path: &Path, contents: &str) -> Result<(), BackendError> {
-        let mode = std::fs::metadata(path).map_err(Self::io)?.permissions();
+        let mode = std::fs::metadata(path)
+            .map_err(|e| Self::io_write_path(path, e))?
+            .permissions();
         let tmp = path.with_extension("md.tmp");
-        let mut file = std::fs::File::create(&tmp).map_err(Self::io)?;
+        let mut file = std::fs::File::create(&tmp).map_err(|e| Self::io_write_path(path, e))?;
         file.set_permissions(mode)
             .and_then(|()| file.write_all(contents.as_bytes()))
             .and_then(|()| std::fs::rename(&tmp, path))
             .map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);
-                Self::io(e)
+                Self::io_write_path(path, e)
             })
     }
 }
@@ -568,7 +574,7 @@ impl Backend for MarkdownBackend {
     ) -> Result<Revision, BackendError> {
         let existing = self.path_for(&task.uid)?;
         let base = match &existing {
-            Some(path) => std::fs::read_to_string(path).map_err(Self::io)?,
+            Some(path) => std::fs::read_to_string(path).map_err(|e| Self::io_path(path, e))?,
             None => String::new(),
         };
         let current = match &existing {
@@ -632,7 +638,7 @@ impl Backend for MarkdownBackend {
                 return Err(BackendError::RevisionMismatch);
             }
         }
-        std::fs::remove_file(path).map_err(Self::io)
+        std::fs::remove_file(&path).map_err(|e| Self::io_write_path(&path, e))
     }
 
     fn adopt(
@@ -643,7 +649,7 @@ impl Backend for MarkdownBackend {
         now: jiff::Timestamp,
     ) -> Result<Task, BackendError> {
         let full = self.root.join(&path);
-        let raw = std::fs::read_to_string(&full).map_err(Self::io)?;
+        let raw = std::fs::read_to_string(&full).map_err(|e| Self::io_path(&full, e))?;
         let mut edits = vec![
             ("uid", Some(uid.as_str().to_string())),
             ("key", Some(key.to_string())),
@@ -653,6 +659,16 @@ impl Backend for MarkdownBackend {
         }
         edits.push(("updated", Some(now.to_string())));
         let spliced = splice(&raw, &edits);
+        match self.parse_task(&full, &spliced)? {
+            Some((task, _)) if task.uid == uid => {}
+            Some(_) => {
+                return Err(BackendError::Malformed {
+                    path: full.display().to_string(),
+                    reason: "duplicate `uid` key".into(),
+                });
+            }
+            None => return Err(BackendError::NotFound),
+        }
         Self::write_atomic(&full, &spliced)?;
         self.read_task(&full)?.ok_or(BackendError::NotFound)
     }
