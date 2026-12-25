@@ -273,6 +273,7 @@ impl TestRig {
                     from_key: key.clone(),
                     source_revision: cadet_core::Revision::from_raw(intent.source_revision.clone()),
                     source_text: intent.source_text.clone(),
+                    source_text_hash: intent.source_text_hash.clone(),
                     source_path: intent.source_path.clone(),
                     dropped_frontmatter_keys: intent.dropped_frontmatter_keys.clone(),
                     title: target_task.title.clone(),
@@ -2107,6 +2108,7 @@ fn unreadable_target_or_source_file_refuses_cancel_and_source_removal_without_lo
             from_key: t2.key.clone(),
             source_revision: cadet_core::Revision::from_raw(intent2.source_revision.clone()),
             source_text: intent2.source_text.clone(),
+            source_text_hash: intent2.source_text_hash.clone(),
             source_path: intent2.source_path.clone(),
             dropped_frontmatter_keys: intent2.dropped_frontmatter_keys.clone(),
             title: target_task2.title.clone(),
@@ -2637,4 +2639,244 @@ fn shell_quoting_and_cancel_leave_copy_work_when_target_is_gone() {
     rig.open_app("src")
         .move_task(&task.key, "doing", false)
         .unwrap();
+}
+
+#[test]
+fn unmanaged_markdown_edits_while_open_are_never_lost_across_all_four_cases_and_md_to_local_db() {
+    let mut rig = TestRig::new();
+    let src_dir = rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig.add_markdown("dst", "DST", "");
+    rig.add_local_db("db", "DB", "");
+    let runner_md = rig.runner("src", "dst");
+
+    let write_extra = |dir: &Path, uid: &TaskUid, extra_line: &str| {
+        let path = find_md_by_uid(dir, uid);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let updated = raw.replace(
+            "priority: normal",
+            &format!("priority: normal\n{extra_line}"),
+        );
+        assert_ne!(updated, raw);
+        std::fs::write(&path, updated).unwrap();
+        path
+    };
+
+    // Case 1 (md -> md): source `estimate: 1` -> `estimate: 100` while stopped at Written.
+    let t1 = rig.open_app("src").add("Case one").unwrap();
+    let src1 = write_extra(&src_dir, &t1.uid, "estimate: 1");
+    let plan1 = rig.plan_for("src", "dst", std::slice::from_ref(&t1.key));
+    assert!(
+        execute_transfer_plan(
+            &runner_md,
+            &plan1,
+            &options("dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    let raw1 = std::fs::read_to_string(&src1).unwrap();
+    std::fs::write(&src1, raw1.replace("estimate: 1", "estimate: 100")).unwrap();
+    let resume1 = rig.plan_for("src", "dst", std::slice::from_ref(&t1.key));
+    let done1 = execute_transfer_plan(&runner_md, &resume1, &options("dst", None), |_| {});
+    assert_eq!(done1.failed, None);
+    assert!(!src1.exists());
+    let dst1_raw = std::fs::read_to_string(find_md_by_uid(&dst_dir, &t1.uid)).unwrap();
+    assert!(dst1_raw.contains("estimate: 100"), "{dst1_raw}");
+
+    // Case 2 (md -> md): source `estimate: 2` -> `estimate: 2 # agreed with Eva` while at Written.
+    let t2 = rig.open_app("src").add("Case two").unwrap();
+    let src2 = write_extra(&src_dir, &t2.uid, "estimate: 2");
+    let plan2 = rig.plan_for("src", "dst", std::slice::from_ref(&t2.key));
+    assert!(
+        execute_transfer_plan(
+            &runner_md,
+            &plan2,
+            &options("dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    let raw2 = std::fs::read_to_string(&src2).unwrap();
+    std::fs::write(
+        &src2,
+        raw2.replace("estimate: 2", "estimate: 2 # agreed with Eva"),
+    )
+    .unwrap();
+    let resume2 = rig.plan_for("src", "dst", std::slice::from_ref(&t2.key));
+    let done2 = execute_transfer_plan(&runner_md, &resume2, &options("dst", None), |_| {});
+    assert_eq!(done2.failed, None);
+    assert!(!src2.exists());
+    let dst2_raw = std::fs::read_to_string(find_md_by_uid(&dst_dir, &t2.uid)).unwrap();
+    assert!(
+        dst2_raw.contains("estimate: 2 # agreed with Eva"),
+        "{dst2_raw}"
+    );
+
+    // Case 3 (md -> md): copy `estimate: 4` -> `estimate: 400`, then `--cancel` MUST refuse.
+    let t3 = rig.open_app("src").add("Case three").unwrap();
+    write_extra(&src_dir, &t3.uid, "estimate: 4");
+    let plan3 = rig.plan_for("src", "dst", std::slice::from_ref(&t3.key));
+    assert!(
+        execute_transfer_plan(
+            &runner_md,
+            &plan3,
+            &options("dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    let dst3 = find_md_by_uid(&dst_dir, &t3.uid);
+    let dst3_raw = std::fs::read_to_string(&dst3).unwrap();
+    std::fs::write(&dst3, dst3_raw.replace("estimate: 4", "estimate: 400")).unwrap();
+    let intent3 = load_open_transfer(&rig.transfers_dir, &t3.uid)
+        .unwrap()
+        .unwrap();
+    let cancel_err = cancel_open_transfer(&runner_md, &intent3)
+        .expect_err("cancel must refuse when copy unmanaged key was edited")
+        .to_string();
+    assert!(
+        cancel_err.contains("was changed after the transfer wrote it"),
+        "{cancel_err}"
+    );
+    assert!(dst3.exists());
+    assert!(
+        std::fs::read_to_string(&dst3)
+            .unwrap()
+            .contains("estimate: 400")
+    );
+    // Clean up intent3 via --leave-copy so it doesn't interfere with later steps.
+    cancel_open_transfer_with_options(&runner_md, &intent3, true).unwrap();
+
+    // Case 4 (md -> md): copy `estimate: 5` -> `estimate: 500` AND source title changed -> MUST refuse.
+    let t4 = rig.open_app("src").add("Case four").unwrap();
+    let src4 = write_extra(&src_dir, &t4.uid, "estimate: 5");
+    let plan4 = rig.plan_for("src", "dst", std::slice::from_ref(&t4.key));
+    assert!(
+        execute_transfer_plan(
+            &runner_md,
+            &plan4,
+            &options("dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    let dst4 = find_md_by_uid(&dst_dir, &t4.uid);
+    let dst4_raw = std::fs::read_to_string(&dst4).unwrap();
+    std::fs::write(&dst4, dst4_raw.replace("estimate: 5", "estimate: 500")).unwrap();
+    let src4_raw = std::fs::read_to_string(&src4).unwrap();
+    std::fs::write(
+        &src4,
+        src4_raw.replace("title: \"Case four\"", "title: \"Case four edited\""),
+    )
+    .unwrap();
+    let resume4 = rig.plan_for("src", "dst", std::slice::from_ref(&t4.key));
+    let res4 = execute_transfer_plan(&runner_md, &resume4, &options("dst", None), |_| {});
+    let err4 = res4
+        .failed
+        .expect("both source title and target unmanaged key changed must refuse")
+        .error;
+    assert!(err4.contains("both"), "{err4}");
+    assert!(src4.exists(), "source must not be deleted");
+    assert!(
+        std::fs::read_to_string(&dst4)
+            .unwrap()
+            .contains("estimate: 500"),
+        "target edit estimate: 500 must not be overwritten"
+    );
+
+    // Case 1 (md -> local-db): no source_text in intent, only source_text_hash.
+    // Adding `estimate: 100` to source while stopped at Written without --drop-fields MUST refuse!
+    let runner_db = rig.runner("src", "db");
+    let t5 = rig.open_app("src").add("Case five md to db").unwrap();
+    let plan5 = rig.plan_for("src", "db", std::slice::from_ref(&t5.key));
+    assert!(
+        execute_transfer_plan(
+            &runner_db,
+            &plan5,
+            &options("db", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    let intent5 = load_open_transfer(&rig.transfers_dir, &t5.uid)
+        .unwrap()
+        .unwrap();
+    assert!(intent5.source_text.is_none());
+    assert!(intent5.source_text_hash.is_some());
+
+    let src5 = write_extra(&src_dir, &t5.uid, "estimate: 100");
+    let resume5 = rig.plan_for("src", "db", std::slice::from_ref(&t5.key));
+    let res5 = execute_transfer_plan(&runner_db, &resume5, &options("db", None), |_| {});
+    let err5 = res5
+        .failed
+        .expect("md->local-db must refuse when source gains an extra key without --drop-fields")
+        .error;
+    assert!(err5.contains("estimate"), "{err5}");
+    assert!(src5.exists(), "source must not be deleted");
+
+    // Same for md -> local-db WITH --drop-fields: editing `estimate: 1` -> `estimate: 100`
+    // triggers source-changed check, accepts dropping `estimate`, and finishes cleanly.
+    let t6 = rig.open_app("src").add("Case six md to db drop").unwrap();
+    let src6 = write_extra(&src_dir, &t6.uid, "estimate: 1");
+    let src_app = rig.open_app("src");
+    src_app.reconcile(now_ms()).unwrap();
+    let db_app = rig.open_app("db");
+    db_app.reconcile(now_ms()).unwrap();
+    let live6 = src_app.get_by_key(&t6.key).unwrap();
+    let mut item6 = check_task_compatibility_with_extras(
+        &live6,
+        &src_app.load_project().unwrap(),
+        &db_app.load_project().unwrap(),
+        None,
+        true,
+        &src_app.transfer_extras(&live6.uid).unwrap(),
+        db_app.supports_raw_markdown(),
+        src_app.read_task_text(&live6.uid).unwrap(),
+    );
+    item6.source_path = src_app.task_location_path(&live6.uid).unwrap();
+    let plan6 = TransferPlan {
+        from_project: "src".into(),
+        to_project: "db".into(),
+        target_is_remote: false,
+        items: vec![item6],
+    };
+    let opts_drop_stop = TransferOptions {
+        state_override: None,
+        drop_fields: true,
+        stop_after: Some(TransferStopPoint::AfterWritten),
+    };
+    assert!(
+        execute_transfer_plan(&runner_db, &plan6, &opts_drop_stop, |_| {})
+            .failed
+            .is_some()
+    );
+    let raw6 = std::fs::read_to_string(&src6).unwrap();
+    std::fs::write(
+        &src6,
+        raw6.replace("estimate: 1", "estimate: 100\nextra_added: hi"),
+    )
+    .unwrap();
+    let opts_drop_go = TransferOptions {
+        state_override: None,
+        drop_fields: true,
+        stop_after: None,
+    };
+    let done6 = execute_transfer_plan(&runner_db, &plan6, &opts_drop_go, |_| {});
+    assert_eq!(done6.failed, None);
+    assert!(!src6.exists());
+    assert!(
+        done6.moved[0]
+            .dropped_fields
+            .contains(&"estimate".to_string())
+            && done6.moved[0]
+                .dropped_fields
+                .contains(&"extra_added".to_string()),
+        "{:?}",
+        done6.moved[0].dropped_fields
+    );
 }

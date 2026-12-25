@@ -166,10 +166,14 @@ pub struct OpenTransfer {
     pub target_is_remote: bool,
     pub target_key: Option<String>,
     pub target_written_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_written_text_hash: Option<String>,
     #[serde(default)]
     pub target_committed: bool,
     #[serde(default)]
     pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_text_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_text: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -183,6 +187,10 @@ pub struct OpenTransfer {
     pub batch_uids: Vec<String>,
     pub target_task: Option<SerializedTask>,
     pub created_at: String,
+}
+
+pub fn text_hash(raw: &str) -> String {
+    blake3::hash(raw.as_bytes()).to_hex().to_string()
 }
 
 pub fn shell_quote_arg(s: &str) -> String {
@@ -565,6 +573,7 @@ pub struct TaskPlan {
     pub source_revision: Revision,
     pub source_task: Task,
     pub source_text: Option<String>,
+    pub source_text_hash: Option<String>,
     pub source_path: Option<String>,
     pub dropped_frontmatter_keys: Vec<String>,
     pub title: String,
@@ -836,6 +845,7 @@ pub fn check_task_compatibility_with_extras(
         }
     }
 
+    let source_text_hash = source_text.as_deref().map(text_hash);
     let preserve_raw_markdown = target_supports_raw_markdown && source_text.is_some();
     for extra in source_extras {
         if preserve_raw_markdown {
@@ -960,6 +970,7 @@ pub fn check_task_compatibility_with_extras(
         } else {
             None
         },
+        source_text_hash,
         source_path: None,
         dropped_frontmatter_keys,
         title: task.title.clone(),
@@ -1528,8 +1539,10 @@ fn execute_one_local_locked(
                 target_is_remote: plan.target_is_remote,
                 target_key: None,
                 target_written_revision: None,
+                target_written_text_hash: None,
                 target_committed: false,
                 source_path: item.source_path.clone(),
+                source_text_hash: item.source_text_hash.clone(),
                 source_text: item.source_text.clone(),
                 dropped_frontmatter_keys: item.dropped_frontmatter_keys.clone(),
                 stage: TransferStage::Started,
@@ -1585,7 +1598,7 @@ fn execute_one_local_locked(
             std::slice::from_ref(&target_key),
         );
         let cancel_cmd = intent.cancel_command();
-        let (stored, written_rev) = runner.with_target(|target_app| {
+        let (stored, written_rev, written_text_hash) = runner.with_target(|target_app| {
             target_app.write_transfer_target(
                 &target_task,
                 intent.source_text.as_deref(),
@@ -1606,6 +1619,7 @@ fn execute_one_local_locked(
             target_task = stored.clone();
             intent.target_task = Some(SerializedTask::from_task(&stored));
             intent.target_written_revision = Some(rev.as_str().to_string());
+            intent.target_written_text_hash = written_text_hash;
         } else {
             target_task.key = stored.key.clone();
             if let Some(saved) = &mut intent.target_task {
@@ -1613,6 +1627,9 @@ fn execute_one_local_locked(
             }
             if intent.target_written_revision.is_none() {
                 intent.target_written_revision = Some(planned_rev.as_str().to_string());
+            }
+            if intent.target_written_text_hash.is_none() {
+                intent.target_written_text_hash = written_text_hash;
             }
         }
         intent.stage = TransferStage::Written;
@@ -1688,21 +1705,24 @@ fn execute_one_local_locked(
                         let extras = source_app.transfer_extras(&item.uid)?;
                         Ok((cfg, text, extras))
                     })?;
-                let (dst_cfg, target_supports_raw, current_target) =
-                    runner.with_target(|target_app| {
+                let (dst_cfg, target_supports_raw, current_target, current_target_text) = runner
+                    .with_target(|target_app| {
                         let cfg = target_app.load_project()?;
                         let supports_raw = target_app.supports_raw_markdown();
                         target_app.seed_path_hint(&item.uid);
                         let cur = target_app.backend.get(item.uid.clone())?;
-                        if let Some(ref existing) = cur {
+                        let cur_text = if let Some(ref existing) = cur {
                             target_app.ensure_target_key_fits(
                                 existing,
                                 &cfg,
                                 intent.source_path.as_deref(),
                                 "update transferred copy",
                             )?;
-                        }
-                        Ok((cfg, supports_raw, cur))
+                            target_app.read_task_text(&item.uid)?
+                        } else {
+                            None
+                        };
+                        Ok((cfg, supports_raw, cur, cur_text))
                     })?;
                 let Some(current_target) = current_target else {
                     return Err(AppError::Refused(format!(
@@ -1710,7 +1730,14 @@ fn execute_one_local_locked(
                         item.from_key, plan.from_project, plan.to_project
                     )));
                 };
-                if revision(&current_target) != expected_target_rev {
+                let target_text_changed =
+                    intent
+                        .target_written_text_hash
+                        .as_deref()
+                        .is_some_and(|exp| {
+                            current_target_text.as_deref().map(text_hash).as_deref() != Some(exp)
+                        });
+                if revision(&current_target) != expected_target_rev || target_text_changed {
                     return Err(AppError::Refused(format!(
                         "both `{}/{}` and `{}/{}` changed while transfer was open — nothing was deleted; resolve the difference manually and remove one copy",
                         plan.from_project, item.from_key, plan.to_project, current_target.key
@@ -1727,8 +1754,29 @@ fn execute_one_local_locked(
                     changed_source_text,
                 );
                 if recomputed.has_blockers() {
+                    let mut reasons: Vec<String> = Vec::new();
+                    if let Some(err) = &recomputed.state_error {
+                        reasons.push(err.clone());
+                    }
+                    if let Some(err) = &recomputed.due_error {
+                        reasons.push(err.clone());
+                    }
+                    if let Some(err) = &recomputed.validation_error {
+                        reasons.push(err.clone());
+                    }
+                    for m in &recomputed.field_errors {
+                        reasons.push(format!("`{}` ({})", m.name, m.reason));
+                    }
+                    for req in &recomputed.missing_required_fields {
+                        reasons.push(format!("missing required field `{req}`"));
+                    }
+                    let detail = if reasons.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", reasons.join("; "))
+                    };
                     return Err(AppError::Refused(format!(
-                        "{} changed in `{}` and no longer fits `{}` — source was not deleted",
+                        "{} changed in `{}` and no longer fits `{}`{detail} — source was not deleted",
                         item.from_key, plan.from_project, plan.to_project
                     )));
                 }
@@ -1745,10 +1793,11 @@ fn execute_one_local_locked(
                     &plan.to_project,
                     std::slice::from_ref(&current_target.key),
                 );
-                let stored = runner.with_target(|target_app| {
+                let (stored, stored_text_hash) = runner.with_target(|target_app| {
                     target_app.update_transfer_target(
                         &updated_target,
                         &expected_target_rev,
+                        intent.target_written_text_hash.as_deref(),
                         recomputed.source_text.as_deref(),
                         &recomputed.dropped_frontmatter_keys,
                         recomputed.state_mapped,
@@ -1760,9 +1809,11 @@ fn execute_one_local_locked(
                 target_task = stored.clone();
                 record.to_key = target_key.clone();
                 intent.source_revision = new_source_rev.as_str().to_string();
+                intent.source_text_hash = recomputed.source_text_hash;
                 intent.source_text = recomputed.source_text;
                 intent.dropped_frontmatter_keys = recomputed.dropped_frontmatter_keys;
                 intent.target_written_revision = Some(revision(&stored).as_str().to_string());
+                intent.target_written_text_hash = stored_text_hash;
                 intent.target_task = Some(SerializedTask::from_task(&stored));
                 intent.dropped_fields = recomputed
                     .dropped_fields
@@ -1949,6 +2000,7 @@ pub fn cancel_open_transfer_with_options(
                 target_app.cancel_transfer_target(
                     &uid,
                     expected_target_rev.as_ref(),
+                    intent.target_written_text_hash.as_deref(),
                     intent.source_path.as_deref(),
                     &cancel_notice,
                 )
@@ -2026,6 +2078,19 @@ impl App {
             )));
         }
         Ok(())
+    }
+
+    fn source_text_changed(&self, uid: &TaskUid, intent: &OpenTransfer) -> Result<bool, AppError> {
+        let expected = intent
+            .source_text_hash
+            .as_deref()
+            .map(str::to_owned)
+            .or_else(|| intent.source_text.as_deref().map(text_hash));
+        let Some(expected) = expected else {
+            return Ok(false);
+        };
+        let current = self.read_task_text(uid)?;
+        Ok(current.as_deref().map(text_hash).as_deref() != Some(expected.as_str()))
     }
 
     pub fn list_transfers(&self) -> Result<TransferRecords, AppError> {
@@ -2181,7 +2246,7 @@ impl App {
         cancel_cmd: &str,
         is_resume: bool,
         transfer_notice: &str,
-    ) -> Result<(Task, Option<Revision>), AppError> {
+    ) -> Result<(Task, Option<Revision>, Option<String>), AppError> {
         let cfg = self.backend.load_project()?;
         let cfg_toml = cfg.render_toml();
         let planned_rev = revision(task);
@@ -2195,6 +2260,7 @@ impl App {
                         self.project, existing.key
                     )));
                 }
+                let existing_text_hash = self.read_task_text(&existing.uid)?.map(|t| text_hash(&t));
                 self.index
                     .bump_high_water(&self.project, existing.key.number)?;
                 self.commit_target_if_untracked(
@@ -2203,7 +2269,7 @@ impl App {
                     transfer_notice,
                 );
                 let _ = self.upsert_index_task(&existing, &cfg_toml);
-                return Ok((existing, None));
+                return Ok((existing, None, existing_text_hash));
             }
             self.ensure_no_unreadable_files("resume transfer")?;
         } else if self.target_holds_uid_on_disk(&task.uid)? {
@@ -2254,6 +2320,7 @@ impl App {
                 self.project, stored.key
             )));
         }
+        let written_text_hash = self.read_task_text(&stored.uid)?.map(|t| text_hash(&t));
         write.record_transfer(&message, self.location(&task.uid), None, transfer_notice);
         if let Err(e) = self.upsert_index_task(&stored, &cfg_toml) {
             self.warn(format!(
@@ -2261,7 +2328,7 @@ impl App {
                 stored.key
             ));
         }
-        Ok((stored, Some(stored_rev)))
+        Ok((stored, Some(stored_rev), written_text_hash))
     }
 
     fn untracked_target_paths(&self, uid: &TaskUid) -> Result<Vec<String>, crate::git::GitError> {
@@ -2323,18 +2390,29 @@ impl App {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_transfer_target(
         &self,
         task: &Task,
         expected_rev: &Revision,
+        expected_text_hash: Option<&str>,
         source_text: Option<&str>,
         dropped_frontmatter_keys: &[String],
         state_mapped: bool,
         transfer_notice: &str,
-    ) -> Result<Task, AppError> {
+    ) -> Result<(Task, Option<String>), AppError> {
         let cfg = self.backend.load_project()?;
         let cfg_toml = cfg.render_toml();
         self.seed_path_hint(&task.uid);
+        if let Some(exp_hash) = expected_text_hash {
+            let current_raw = self.read_task_text(&task.uid)?;
+            if current_raw.as_deref().map(text_hash).as_deref() != Some(exp_hash) {
+                return Err(AppError::Refused(format!(
+                    "{}/{} changed while transfer was open — nothing was overwritten",
+                    self.project, task.key
+                )));
+            }
+        }
         validate_due(&task.due)?;
         validate_task(task, &cfg)?;
         validate_blocked_entry(&cfg, None, &task.state, &task.fields)?;
@@ -2365,6 +2443,7 @@ impl App {
             .backend
             .get(task.uid.clone())?
             .ok_or(BackendError::NotFound)?;
+        let stored_text_hash = self.read_task_text(&stored.uid)?.map(|t| text_hash(&t));
         write.record_transfer(&message, self.location(&task.uid), None, transfer_notice);
         if let Err(e) = self.upsert_index_task(&stored, &cfg_toml) {
             self.warn(format!(
@@ -2372,7 +2451,7 @@ impl App {
                 stored.key
             ));
         }
-        Ok(stored)
+        Ok((stored, stored_text_hash))
     }
 
     pub fn ensure_transfer_source_committed(
@@ -2440,7 +2519,7 @@ impl App {
                 record.from_key, record.from_key, self.project, current.key
             )));
         }
-        if revision(&current) != *expected_rev {
+        if revision(&current) != *expected_rev || self.source_text_changed(&record.uid, intent)? {
             return Ok(SourceRemovalOutcome::SourceChanged(Box::new(current)));
         }
         let path = self.location(&record.uid);
@@ -2582,8 +2661,10 @@ impl App {
                         target_is_remote: plan.target_is_remote,
                         target_key: None,
                         target_written_revision: None,
+                        target_written_text_hash: None,
                         target_committed: false,
                         source_path: item.source_path.clone(),
+                        source_text_hash: item.source_text_hash.clone(),
                         source_text: item.source_text.clone(),
                         dropped_frontmatter_keys: item.dropped_frontmatter_keys.clone(),
                         stage: TransferStage::Started,
@@ -2690,6 +2771,10 @@ impl App {
                                 intent.target_written_revision =
                                     Some(planned_rev.as_str().to_string());
                             }
+                            if intent.target_written_text_hash.is_none() {
+                                intent.target_written_text_hash =
+                                    self.read_task_text(&existing.uid)?.map(|t| text_hash(&t));
+                            }
                             intent.stage = TransferStage::Written;
                             save_open_transfer(transfers_dir, &intent)?;
                             written_tasks.push(existing);
@@ -2767,6 +2852,8 @@ impl App {
                     intent.target_key = Some(stored.key.to_string());
                     intent.target_task = Some(SerializedTask::from_task(&stored));
                     intent.target_written_revision = Some(stored_rev.as_str().to_string());
+                    intent.target_written_text_hash =
+                        self.read_task_text(&stored.uid)?.map(|t| text_hash(&t));
                     intent.stage = TransferStage::Written;
                     save_open_transfer(transfers_dir, &intent)?;
                     written_tasks.push(stored);
@@ -2985,7 +3072,10 @@ impl App {
                     });
                     break;
                 }
-                Some(current) if revision(&current) != expected_rev => {
+                Some(current)
+                    if revision(&current) != expected_rev
+                        || self.source_text_changed(&record.uid, intent)? =>
+                {
                     outcomes[idx] = Some(SourceRemovalOutcome::SourceChanged(Box::new(current)));
                 }
                 Some(_) => {
@@ -3058,6 +3148,12 @@ impl App {
                 path,
             } in ready
             {
+                if self.source_text_changed(&record.uid, &intents[idx])?
+                    && let Some(current) = self.backend.get(record.uid.clone())?
+                {
+                    outcomes[idx] = Some(SourceRemovalOutcome::SourceChanged(Box::new(current)));
+                    continue;
+                }
                 let step = (|| -> Result<(), AppError> {
                     self.backend.record_transfer(record.clone())?;
                     max_from_num = max_from_num.max(record.from_key.number);
@@ -3180,6 +3276,7 @@ impl App {
         &self,
         uid: &TaskUid,
         expected_rev: Option<&Revision>,
+        expected_text_hash: Option<&str>,
         source_path: Option<&str>,
         transfer_notice: &str,
     ) -> Result<bool, AppError> {
@@ -3190,9 +3287,16 @@ impl App {
             return Ok(false);
         };
         self.ensure_target_key_fits(&current, &cfg, source_path, "cancel transfer")?;
-        if let Some(expected) = expected_rev
-            && &revision(&current) != expected
-        {
+        let text_changed = if let Some(exp_hash) = expected_text_hash {
+            self.read_task_text(uid)?
+                .as_deref()
+                .map(text_hash)
+                .as_deref()
+                != Some(exp_hash)
+        } else {
+            false
+        };
+        if text_changed || expected_rev.is_some_and(|expected| &revision(&current) != expected) {
             return Err(AppError::Refused(format!(
                 "cannot cancel transfer: {}/{} was changed after the transfer wrote it",
                 self.project, current.key

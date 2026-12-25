@@ -436,6 +436,15 @@ impl MarkdownBackend {
     }
 
     fn create(&self, task: &Task, contents: &str) -> Result<PathBuf, BackendError> {
+        self.create_with_linker(task, contents, |a, b| std::fs::hard_link(a, b))
+    }
+
+    fn create_with_linker(
+        &self,
+        task: &Task,
+        contents: &str,
+        link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<PathBuf, BackendError> {
         let base = slugify(&task.title);
         let tmp = self.root.join(format!(
             ".{}.{}.{}.md.tmp",
@@ -463,12 +472,16 @@ impl MarkdownBackend {
             .chain((2u32..).map(|n| format!("{base}-{}-{n}.md", task.key)));
         for name in names {
             let path = self.root.join(name);
-            match std::fs::hard_link(&tmp, &path) {
+            match link(&tmp, &path) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&tmp);
                     return Ok(path);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if hard_link_unsupported(&e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return self.create_direct(task, contents);
+                }
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(Self::io_write_path(&path, e));
@@ -476,6 +489,35 @@ impl MarkdownBackend {
             }
         }
         let _ = std::fs::remove_file(&tmp);
+        Err(Self::io("no file name is left for this task"))
+    }
+
+    fn create_direct(&self, task: &Task, contents: &str) -> Result<PathBuf, BackendError> {
+        let base = slugify(&task.title);
+        let names = [format!("{base}.md"), format!("{base}-{}.md", task.key)]
+            .into_iter()
+            .chain((2u32..).map(|n| format!("{base}-{}-{n}.md", task.key)));
+        for name in names {
+            let path = self.root.join(name);
+            let created = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path);
+            let mut file = match created {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Self::io_write_path(&path, e)),
+            };
+            if let Err(e) = file
+                .write_all(contents.as_bytes())
+                .and_then(|()| file.sync_all())
+            {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(Self::io_write_path(&path, e));
+            }
+            return Ok(path);
+        }
         Err(Self::io("no file name is left for this task"))
     }
 
@@ -1246,6 +1288,12 @@ impl Backend for MarkdownBackend {
     }
 }
 
+fn hard_link_unsupported(e: &std::io::Error) -> bool {
+    // ENOTSUP/EOPNOTSUPP map to ErrorKind::Unsupported; Linux FAT/exFAT also returns EPERM (1)
+    // after the temp file in the same directory already succeeded.
+    e.kind() == std::io::ErrorKind::Unsupported || (cfg!(unix) && e.raw_os_error() == Some(1))
+}
+
 fn ensure_safe_transferred_dir(dir: &Path, create: bool) -> Result<bool, BackendError> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -1381,5 +1429,88 @@ mod tests {
         );
         assert!(!rendered.contains("project config"), "{rendered}");
         assert!(matches!(err, BackendError::Malformed { .. }));
+    }
+
+    fn sample_task(key_num: u32, title: &str) -> cadet_core::Task {
+        cadet_core::Task {
+            uid: cadet_core::TaskUid::generate(),
+            key: cadet_core::TaskKey::new("EX", key_num),
+            title: title.to_string(),
+            state: "todo".to_string(),
+            created: jiff::Timestamp::UNIX_EPOCH,
+            updated: jiff::Timestamp::UNIX_EPOCH,
+            due: None,
+            priority: cadet_core::Priority::Normal,
+            tags: Vec::new(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: Vec::new(),
+            fields: std::collections::BTreeMap::new(),
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn create_falls_back_to_create_new_when_hard_link_is_unsupported() {
+        let d = tempfile::tempdir().unwrap();
+        let backend = MarkdownBackend::new(d.path().to_path_buf());
+
+        // Pre-create the slug file to verify fallback never overwrites an existing file.
+        let existing = d.path().join("on-exfat.md");
+        std::fs::write(&existing, "pre-existing contents").unwrap();
+
+        let t1 = sample_task(1, "on exfat");
+        let created = backend
+            .create_with_linker(&t1, "new task 1", |_, _| {
+                Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+            })
+            .unwrap();
+        assert_eq!(created, d.path().join("on-exfat-EX-1.md"));
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "pre-existing contents"
+        );
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "new task 1");
+
+        // Also cover Linux FAT/exFAT EPERM (raw os error 1).
+        #[cfg(unix)]
+        {
+            let t2 = sample_task(2, "on fat");
+            let created2 = backend
+                .create_with_linker(&t2, "new task 2", |_, _| {
+                    Err(std::io::Error::from_raw_os_error(1))
+                })
+                .unwrap();
+            assert_eq!(created2, d.path().join("on-fat.md"));
+            assert_eq!(std::fs::read_to_string(&created2).unwrap(), "new task 2");
+        }
+
+        // No temporary files left behind.
+        let leftover_tmp: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "{leftover_tmp:?}");
+    }
+
+    #[test]
+    fn create_does_not_fall_back_on_unrelated_hard_link_error() {
+        let d = tempfile::tempdir().unwrap();
+        let backend = MarkdownBackend::new(d.path().to_path_buf());
+        let t = sample_task(1, "io failure");
+        let err = backend
+            .create_with_linker(&t, "content", |_, _| {
+                Err(std::io::Error::other("simulated disk error"))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated disk error"), "{err}");
+        assert!(!d.path().join("io-failure.md").exists());
+        let leftover_tmp: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "{leftover_tmp:?}");
     }
 }
