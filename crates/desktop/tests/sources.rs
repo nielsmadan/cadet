@@ -6,82 +6,12 @@ use cadet_desktop::remote::ProblemKind;
 use cadet_desktop::service::CadetService;
 use cadet_desktop::shortcuts::WindowCommand;
 use cadet_desktop::state::{NavTarget, Route, SmartView};
-use cadet_desktop::views::sources::SourcesView;
-use gpui::{Entity, KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
+use gpui::TestAppContext;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use support::desk::{BASE, Desk, WORK, draft, find, form, state_of, today};
+use support::preferences::Preferences;
 use support::{Machines, Mode, TOKEN};
-
-struct Preferences {
-    view: Entity<SourcesView>,
-    cx: VisualTestContext,
-}
-
-impl Preferences {
-    fn open(desk: &mut Desk, cx: &mut TestAppContext, command: WindowCommand) -> Self {
-        desk.act(|w, window, cx| w.dispatch_window_command(command, Some(window), cx));
-        let settings = desk
-            .read(|w| w.settings_view())
-            .expect("Preferences to open");
-        let view = settings.read_with(&desk.cx, |settings, _| settings.sources_view().clone());
-        let main = desk.cx.update(|window, _| window.window_handle());
-        let handle = cx
-            .read(|cx| cx.windows())
-            .into_iter()
-            .find(|handle| *handle != main)
-            .unwrap();
-        Self {
-            view,
-            cx: VisualTestContext::from_window(handle, cx),
-        }
-    }
-
-    fn keys(&mut self, keys: &str) {
-        self.cx.simulate_keystrokes(keys);
-        self.cx.run_until_parked();
-    }
-
-    // A button is clicked when the key comes up again.
-    fn press_enter(&mut self) {
-        let keystroke = Keystroke::parse("enter").unwrap();
-        self.cx.simulate_event(KeyDownEvent {
-            keystroke: keystroke.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        self.cx.simulate_event(KeyUpEvent { keystroke });
-        self.cx.run_until_parked();
-    }
-
-    fn type_text(&mut self, text: &str) {
-        self.cx.simulate_input(text);
-        self.cx.run_until_parked();
-    }
-
-    fn form_error(&self) -> Option<String> {
-        self.view.read_with(&self.cx, |view, _| {
-            view.editor().and_then(|editor| editor.error.clone())
-        })
-    }
-
-    fn is_editing(&self) -> bool {
-        self.view
-            .read_with(&self.cx, |view, _| view.editor().is_some())
-    }
-
-    fn wait(&mut self, what: &str, pred: impl Fn(&Self) -> bool) {
-        let started = Instant::now();
-        loop {
-            self.cx.run_until_parked();
-            if pred(self) {
-                return;
-            }
-            assert!(started.elapsed() < Duration::from_secs(20), "{what}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
 
 #[gpui::test]
 fn a_source_is_added_repaired_and_removed_in_preferences(cx: &mut TestAppContext) {

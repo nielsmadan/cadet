@@ -11,8 +11,16 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const REMOVAL_WAIT: Duration = Duration::from_secs(45);
-const CLOSING_WAIT: Duration = Duration::from_secs(2);
-const LOCAL_CLOSING_WAIT: Duration = Duration::from_secs(15);
+const CLOSING_WAITS: ClosingWaits = ClosingWaits {
+    source: Duration::from_secs(2),
+    local: Duration::from_secs(15),
+};
+
+// How long closing holds on for changes that are on their way.
+struct ClosingWaits {
+    source: Duration,
+    local: Duration,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerEnqueue {
@@ -69,7 +77,35 @@ impl WorkerCommand {
                 | Self::RemoveDependency { .. }
                 | Self::UndoProject { .. }
                 | Self::AdoptPending { .. }
+                | Self::SaveSource { .. }
+                | Self::RemoveSource(_)
         )
+    }
+
+    // The task whose stored copy will differ after this. A save of the open page is not listed: the
+    // window follows those one by one.
+    pub(crate) fn changed_task(&self) -> Option<(String, String)> {
+        match self {
+            Self::ChangeTask {
+                project_id, uid, ..
+            }
+            | Self::MoveTask {
+                project_id, uid, ..
+            }
+            | Self::CompleteTask {
+                project_id, uid, ..
+            }
+            | Self::DeleteTask {
+                project_id, uid, ..
+            }
+            | Self::AddDependency {
+                project_id, uid, ..
+            }
+            | Self::RemoveDependency {
+                project_id, uid, ..
+            } => Some((project_id.clone(), uid.clone())),
+            _ => None,
+        }
     }
 
     // The answer to a command that is not going to be tried.
@@ -278,8 +314,19 @@ impl WorkerEvent {
     }
 
     // What came of a change: `None` for the answer to anything else.
-    pub(crate) fn write_result(&self) -> Option<Result<(), &ServiceError>> {
-        Some(match self {
+    pub(crate) fn write_result(&self) -> Option<Result<(), String>> {
+        let result = match self {
+            Self::SourceSaved { name, result } => {
+                return Some(result.as_ref().map(drop).map_err(|problem| {
+                    format!("The source {name} was not saved: {}", problem.detail)
+                }));
+            }
+            Self::SourceRemoved { name, result } => {
+                return Some(result.as_ref().map(drop).map_err(|problem| {
+                    format!("The source {name} was not removed: {}", problem.detail)
+                }));
+            }
+            Self::SourceSaveCancelled { .. } => return Some(Ok(())),
             Self::TaskCreated { result, .. } => result.as_ref().map(drop),
             Self::TaskUpdated { result, .. } | Self::DependencyChanged { result, .. } => {
                 result.as_ref().map(drop)
@@ -289,7 +336,30 @@ impl WorkerEvent {
             Self::ProjectUndone { result, .. } => result.as_ref().map(drop),
             Self::PendingAdopted { result, .. } => result.as_ref().map(drop),
             _ => return None,
-        })
+        };
+        Some(result.map_err(ToString::to_string))
+    }
+
+    // The answer to a command with the same `changed_task`.
+    pub(crate) fn changed_task(&self) -> Option<(String, String)> {
+        match self {
+            Self::TaskUpdated {
+                project_id,
+                uid,
+                detail_generation: None,
+                ..
+            }
+            | Self::TaskMoved {
+                project_id, uid, ..
+            }
+            | Self::TaskDeleted {
+                project_id, uid, ..
+            }
+            | Self::DependencyChanged {
+                project_id, uid, ..
+            } => Some((project_id.clone(), uid.clone())),
+            _ => None,
+        }
     }
 
     fn problem_mut(&mut self) -> Option<&mut RemoteProblem> {
@@ -641,6 +711,7 @@ pub struct CadetWorker {
     ended: mpsc::Receiver<()>,
     abandoned: bool,
     finished: bool,
+    waits: ClosingWaits,
 }
 
 fn spawn(
@@ -684,6 +755,7 @@ impl CadetWorker {
             ended,
             abandoned: false,
             finished: false,
+            waits: CLOSING_WAITS,
         }
     }
 
@@ -760,7 +832,7 @@ impl CadetWorker {
         let (remote_wait, local_wait) = if self.abandoned {
             (Duration::ZERO, Duration::ZERO)
         } else {
-            (CLOSING_WAIT, LOCAL_CLOSING_WAIT)
+            (self.waits.source, self.waits.local)
         };
         let deadline = Instant::now() + remote_wait;
         let lanes: Vec<_> = self.shared.lanes().values().cloned().collect();
@@ -770,7 +842,7 @@ impl CadetWorker {
         }
         self.local.wait_while(local_wait, WorkerQueue::has_writes);
         let still_runs = Err(mpsc::RecvTimeoutError::Timeout);
-        if self.ended.recv_timeout(CLOSING_WAIT) != still_runs
+        if self.ended.recv_timeout(self.waits.source) != still_runs
             && let Some(handle) = self.handle.take()
         {
             let _ = handle.join();
@@ -792,6 +864,38 @@ mod tests {
 
     fn today() -> jiff::civil::Date {
         jiff::civil::date(2026, 8, 10)
+    }
+
+    #[test]
+    fn closing_waits_for_a_local_change_even_when_it_waits_for_no_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let (release, held) = mpsc::channel();
+        let (saved_tx, saved) = mpsc::channel();
+        let mut worker = CadetWorker::with_local_thread(dir.path().into(), move |_, queue| {
+            while queue.next().is_some() {
+                held.recv().unwrap();
+                saved_tx.send(()).unwrap();
+            }
+        });
+        worker.waits = ClosingWaits {
+            source: Duration::ZERO,
+            local: Duration::from_secs(600),
+        };
+        assert!(worker.send(WorkerCommand::UndoProject {
+            project_id: "own".into(),
+            today: today(),
+            generation: 1,
+        }));
+        let local = Arc::clone(&worker.local);
+        let releasing = std::thread::spawn(move || {
+            local.wait_while(Duration::from_secs(600), |state| !state.closing);
+            release.send(()).unwrap();
+        });
+
+        worker.finish();
+
+        assert_eq!(saved.try_recv(), Ok(()));
+        releasing.join().unwrap();
     }
 
     #[test]

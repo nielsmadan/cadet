@@ -1,7 +1,7 @@
 use cadet_sources::credentials::insecure_url_warning;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
     prelude::FluentBuilder as _, px,
 };
@@ -26,6 +26,7 @@ pub struct SourceEditor {
     pub token_env: Entity<InputState>,
     pub projects: Entity<InputState>,
     from_variable: bool,
+    opened_with: [SharedString; 5],
     saving: Option<(String, SaveClaim)>,
     pub error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -41,6 +42,17 @@ impl Drop for SourceEditor {
 }
 
 impl SourceEditor {
+    fn has_text(&self, cx: &App) -> bool {
+        let inputs = [
+            &self.name,
+            &self.url,
+            &self.token,
+            &self.token_env,
+            &self.projects,
+        ];
+        self.saving.is_none() && inputs.map(|input| input.read(cx).value()) != self.opened_with
+    }
+
     fn is_insecure(&self, cx: &App) -> bool {
         insecure_url_warning(self.url.read(cx).value().trim()).is_some()
     }
@@ -137,6 +149,17 @@ impl SourcesView {
         self.editor.as_ref()
     }
 
+    // Whether leaving would lose something the user typed.
+    pub fn has_text(&self, cx: &App) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| editor.has_text(cx))
+    }
+
+    pub fn refusal(&self) -> Option<&str> {
+        self.editor.as_ref()?.error.as_deref()
+    }
+
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
@@ -211,6 +234,8 @@ impl SourcesView {
                 )
             })
             .into();
+        let opened_with =
+            [&name, &url, &token, &token_env, &projects].map(|input| input.read(cx).value());
         let first = if editing.is_none() {
             &name
         } else if from_variable {
@@ -229,6 +254,7 @@ impl SourcesView {
             token_env,
             projects,
             from_variable,
+            opened_with,
             saving: None,
             error: None,
             _subscriptions: subscriptions,

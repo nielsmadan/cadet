@@ -1,4 +1,5 @@
 pub mod desk;
+pub mod preferences;
 
 use axum::extract::Request;
 use axum::http::StatusCode;
@@ -51,6 +52,7 @@ pub struct Machines {
     addr: SocketAddr,
     mode: Arc<Mutex<Mode>>,
     pub creates: Arc<AtomicUsize>,
+    pub requests: Arc<AtomicUsize>,
     before_put: BeforePut,
 }
 
@@ -119,6 +121,7 @@ impl Machines {
             server: None,
             mode: Arc::new(Mutex::new(Mode::Serve)),
             creates: Arc::default(),
+            requests: Arc::default(),
             before_put: Arc::default(),
         };
         machines.serve(listener);
@@ -130,6 +133,7 @@ impl Machines {
         listener.set_nonblocking(true).unwrap();
         let (mode, creates) = (Arc::clone(&self.mode), Arc::clone(&self.creates));
         let before_put = Arc::clone(&self.before_put);
+        let requests = Arc::clone(&self.requests);
         let (shutdown, stopped) = oneshot::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
@@ -141,6 +145,7 @@ impl Machines {
             rt.block_on(async move {
                 let router = build_router(AppState::new(storage, TOKEN.into(), 2 << 20)).layer(
                     from_fn(move |request: Request, next: Next| {
+                        requests.fetch_add(1, Ordering::SeqCst);
                         let mode = Arc::clone(&mode);
                         let creates = Arc::clone(&creates);
                         let before_put = Arc::clone(&before_put);
