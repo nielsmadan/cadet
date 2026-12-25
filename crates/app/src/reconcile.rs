@@ -14,6 +14,7 @@ pub struct MissingTask {
 pub struct MissingInspection {
     pub missing: Vec<MissingTask>,
     pub total: usize,
+    pub notes_without_uid: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,7 +298,14 @@ impl AppError {
     }
 
     pub fn is_unavailable(&self) -> bool {
-        matches!(self, Self::Backend(BackendError::Unavailable(_)))
+        matches!(
+            self,
+            Self::Backend(BackendError::Unavailable(_) | BackendError::ProjectUnavailable(_))
+        )
+    }
+
+    pub fn is_project_unavailable(&self) -> bool {
+        matches!(self, Self::Backend(BackendError::ProjectUnavailable(_)))
     }
 }
 
@@ -1978,8 +1986,13 @@ impl App {
     }
 
     pub fn inspect_missing(&self) -> Result<MissingInspection, AppError> {
-        let (_, _, missing, total) = self.scan_for_accept_missing()?;
-        Ok(MissingInspection { missing, total })
+        let (snap, _, missing, total) = self.scan_for_accept_missing()?;
+        let notes_without_uid = snap.observed.iter().filter(|o| o.uid.is_none()).count();
+        Ok(MissingInspection {
+            missing,
+            total,
+            notes_without_uid,
+        })
     }
 
     pub fn accept_missing(

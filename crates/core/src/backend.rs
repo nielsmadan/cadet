@@ -39,6 +39,8 @@ pub enum BackendError {
     Io(String),
     #[error("backend unavailable: {0}")]
     Unavailable(String),
+    #[error("{0}")]
+    ProjectUnavailable(String),
     #[error("authentication failed — check your remote token")]
     TokenRejected,
     #[error("revision mismatch — the file changed underneath us")]

@@ -254,6 +254,7 @@ impl RemoteServer {
             }
             400 if code == Some(ErrorCode::BadRequest) => BackendError::Refused(message),
             409 if code == Some(ErrorCode::Conflict) => BackendError::Refused(message),
+            503 if code.is_some() => BackendError::ProjectUnavailable(message),
             502..=504 => BackendError::Unavailable(message),
             _ => BackendError::Io(message),
         }
@@ -999,6 +1000,22 @@ mod tests {
         let plain_io = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
         assert!(matches!(
             server.map_transport_error(ureq::Error::Io(plain_io)),
+            BackendError::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn error_for_status_distinguishes_cadet_503_from_proxy_503() {
+        let server = RemoteServer::new("http://127.0.0.1:8080", "secret").unwrap();
+        let cadet_body = br#"{"code":"internal","message":"6 of 10 task files are missing"}"#;
+        assert!(matches!(
+            server.error_for_status(503, cadet_body),
+            BackendError::ProjectUnavailable(msg) if msg.contains("6 of 10 task files are missing")
+        ));
+
+        let proxy_body = b"<html><body>503 Service Unavailable</body></html>";
+        assert!(matches!(
+            server.error_for_status(503, proxy_body),
             BackendError::Unavailable(_)
         ));
     }

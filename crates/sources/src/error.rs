@@ -16,6 +16,8 @@ pub enum SourceError {
     #[error("{0}")]
     Unreachable(String),
     #[error("{0}")]
+    ProjectUnavailable(String),
+    #[error("{0}")]
     NotServed(String),
     #[error("{0}")]
     Failed(String),
@@ -48,11 +50,10 @@ impl SourceError {
     pub fn from_backend(source: &str, err: &BackendError) -> Self {
         match err {
             BackendError::Unavailable(reason) => {
-                if reason.contains("accept-missing") || reason.contains("task files are missing") {
-                    Self::Unreachable(format!("source `{source}`: {reason}"))
-                } else {
-                    Self::Unreachable(format!("source `{source}` is unreachable: {reason}"))
-                }
+                Self::Unreachable(format!("source `{source}` is unreachable: {reason}"))
+            }
+            BackendError::ProjectUnavailable(reason) => {
+                Self::ProjectUnavailable(format!("source `{source}`: {reason}"))
             }
             BackendError::TokenRejected => Self::TokenRejected(format!(
                 "source `{source}` rejected its token — run `cadet source token {source}`"

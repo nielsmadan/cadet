@@ -483,6 +483,26 @@ fn one_project_that_is_not_available_leaves_the_others_editable(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn a_save_answered_with_cadet_503_says_not_saved(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    let task = desk.task(WORK, "first of work");
+    desk.open_task(&task);
+    desk.type_title("typed while refused");
+    machines.set_mode(Mode::WorkBusy);
+    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
+    desk.wait_for("the save refusal toast", Duration::from_secs(10), |w| {
+        w.model()
+            .transient_toast
+            .as_ref()
+            .is_some_and(|toast| toast.contains("Not saved"))
+    });
+    assert_eq!(desk.toast(), "Not saved, not available: project is busy");
+    assert_eq!(desk.typed_title(), "typed while refused");
+    assert!(desk.read(|w| w.detail_editor().unwrap().title_dirty));
+}
+
+#[gpui::test]
 fn a_create_without_an_answer_is_sent_once(cx: &mut TestAppContext) {
     let machines = Machines::new();
     let mut desk = Desk::with_source(&machines, cx);

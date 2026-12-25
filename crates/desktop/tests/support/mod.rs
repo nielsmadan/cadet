@@ -254,9 +254,15 @@ async fn answer(mode: Mode, creates: &AtomicUsize, request: Request, next: Next)
     match mode {
         Mode::Silent => std::future::pending().await,
         Mode::Reject => StatusCode::UNAUTHORIZED.into_response(),
-        Mode::WorkBusy if path.starts_with("/v1/projects/work") => {
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
+        Mode::WorkBusy if path.starts_with("/v1/projects/work") => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            )],
+            r#"{"code":"internal","message":"project is busy"}"#,
+        )
+            .into_response(),
         Mode::CreateUnanswered if is_put => {
             next.run(request).await;
             std::future::pending().await

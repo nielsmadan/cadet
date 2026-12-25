@@ -106,6 +106,9 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 - A file that cannot be written during reconciliation (read-only folder, locked file, or multiple
   `uid:` lines) is held back with its path and reason logged once per distinct set, while the
   server keeps serving healthy tasks and `add`.
+- When the server answers with `503` and Cadet's own JSON error body (such as a mass disappearance
+  or held-back duplicate keys), the client shows the server's reason as-is instead of calling the
+  server or source "unreachable"; "unreachable" is reserved for a server that did not answer.
 - Deletion, adoption and renumbering wait out the usual grace period
   ([reconcile.md](reconcile.md)).
 - An update or delete needs the current revision, and a claim or release also the current key. Workflow, fields, prerequisites, ownership and

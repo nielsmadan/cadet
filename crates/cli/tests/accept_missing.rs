@@ -126,7 +126,11 @@ mod unix_tests {
             "{ls_err}"
         );
 
+        // Also verify notes_without_uid is reported when a uid-less note is present.
+        let loose = folder.join("loose.md");
+        std::fs::write(&loose, "---\ntitle: Loose\nstate: todo\n---\n").unwrap();
         let no_count = run(&home, &["doctor", "accept-missing"]);
+        std::fs::remove_file(&loose).unwrap();
         assert!(!no_count.status.success());
         let list_out = String::from_utf8_lossy(&no_count.stdout);
         let list_err = String::from_utf8_lossy(&no_count.stderr);
@@ -138,6 +142,11 @@ mod unix_tests {
                 "missing P-{i} in stdout: {list_out:?}; stderr: {list_err:?}"
             );
         }
+        assert!(
+            list_out
+                .contains("1 note(s) in the folder have no uid; they may be some of these tasks"),
+            "{list_out}"
+        );
         assert!(list_out.contains("cadet undo cannot take back this removal"));
 
         let wrong_count = run(&home, &["doctor", "accept-missing", "--count", "5"]);
@@ -255,5 +264,160 @@ mod unix_tests {
         let client_add_after = run(&client_home, &["add", "After"]);
         assert!(client_add_after.status.success());
         assert!(String::from_utf8_lossy(&client_add_after.stdout).contains("P-11"));
+    }
+
+    #[test]
+    fn remote_and_source_distinguish_server_holds_from_unreachable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server_home = tmp.path().join("server-home");
+        let client_home = tmp.path().join("client-home");
+        let source_home = tmp.path().join("source-home");
+        let folder = tmp.path().join("vault");
+        init_local_project(&server_home, &folder);
+
+        let storage = ConfiguredStorage::open(server_home.clone(), None).unwrap();
+        let server = Server::start(Arc::new(storage));
+
+        assert!(
+            run(
+                &client_home,
+                &[
+                    "project",
+                    "add",
+                    "p",
+                    "--backend",
+                    "remote",
+                    "--url",
+                    &server.url,
+                    "--token",
+                    TOKEN,
+                ],
+            )
+            .status
+            .success()
+        );
+        assert!(run(&client_home, &["ls"]).status.success());
+
+        assert!(
+            cadet(&source_home)
+                .args([
+                    "source",
+                    "add",
+                    "srv",
+                    "--url",
+                    &server.url,
+                    "--token-stdin"
+                ])
+                .write_stdin(format!("{TOKEN}\n"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            run(&source_home, &["--project", "srv/p", "ls"])
+                .status
+                .success()
+        );
+
+        // 1. Many missing (6 of 10): neither project nor source says "unreachable".
+        let mut saved = Vec::new();
+        for i in 1..=6 {
+            let p = folder.join(format!("task-{i}.md"));
+            saved.push((p.clone(), std::fs::read_to_string(&p).unwrap()));
+            std::fs::remove_file(&p).unwrap();
+        }
+        for (h, args) in [
+            (&client_home, vec!["ls"]),
+            (&source_home, vec!["--project", "srv/p", "ls"]),
+        ] {
+            let out = run(h, &args);
+            assert!(out.status.success());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("6 of 10 task files are missing"), "{err}");
+            assert!(!err.contains("unreachable"), "{err}");
+        }
+
+        // 2. All gone (10 of 10): neither says "unreachable".
+        for i in 7..=10 {
+            let p = folder.join(format!("task-{i}.md"));
+            saved.push((p.clone(), std::fs::read_to_string(&p).unwrap()));
+            std::fs::remove_file(&p).unwrap();
+        }
+        for (h, args) in [
+            (&client_home, vec!["ls"]),
+            (&source_home, vec!["--project", "srv/p", "ls"]),
+        ] {
+            let out = run(h, &args);
+            assert!(out.status.success());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("none of the 10 task files is there"), "{err}");
+            assert!(!err.contains("unreachable"), "{err}");
+        }
+
+        // 3. Only damaged (conflict markers on 6 of 10): neither says "unreachable".
+        for (p, raw) in &saved[6..] {
+            std::fs::write(p, raw).unwrap();
+        }
+        for (p, raw) in &saved[..6] {
+            std::fs::write(p, format!("<<<<<<< HEAD\n{raw}")).unwrap();
+        }
+        for (h, args) in [
+            (&client_home, vec!["ls"]),
+            (&source_home, vec!["--project", "srv/p", "ls"]),
+        ] {
+            let out = run(h, &args);
+            assert!(out.status.success());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("still there, but without a readable uid"),
+                "{err}"
+            );
+            assert!(!err.contains("unreachable"), "{err}");
+        }
+
+        // 4. Held-back duplicate keys at u32::MAX: neither says "unreachable".
+        for (p, raw) in &saved {
+            std::fs::write(p, raw).unwrap();
+        }
+        let dup_a = folder.join("dup-a.md");
+        let dup_b = folder.join("dup-b.md");
+        std::fs::write(
+            &dup_a,
+            "---\nuid: 01ARZ3NDEKTSV4RRFFQ69G5FA1\nkey: P-4294967295\ntitle: Dup A\nstate: todo\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &dup_b,
+            "---\nuid: 01ARZ3NDEKTSV4RRFFQ69G5FA2\nkey: P-4294967295\ntitle: Dup B\nstate: todo\n---\n",
+        )
+        .unwrap();
+        for (h, args) in [
+            (&client_home, vec!["ls"]),
+            (&source_home, vec!["--project", "srv/p", "ls"]),
+        ] {
+            let out = run(h, &args);
+            assert!(out.status.success());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("tasks with conflicting keys or identities are held back"),
+                "{err}"
+            );
+            assert!(!err.contains("unreachable"), "{err}");
+        }
+        std::fs::remove_file(&dup_a).unwrap();
+        std::fs::remove_file(&dup_b).unwrap();
+
+        // 5. Server really down -> says "unreachable".
+        drop(server);
+        for (h, args) in [
+            (&client_home, vec!["ls"]),
+            (&source_home, vec!["--project", "srv/p", "ls"]),
+        ] {
+            let out = run(h, &args);
+            assert!(out.status.success());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("unreachable"), "{err}");
+        }
     }
 }
