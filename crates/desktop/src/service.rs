@@ -1,10 +1,10 @@
 use cadet_app::{
-    App, AppError, CachedList, GitError, LastWrite, ReconcileReport, TaskChanges, TaskDraft,
+    App, AppError, CachedList, Draft, GitError, LastWrite, ReconcileReport, TaskChanges, TaskDraft,
     TaskEligibility, UndoneChange, check_title, parse_message, resolve_default_terminal_state,
 };
 use cadet_core::{
     BackendError, Dependency, FieldValue, Priority, ProjectConfig, Revision, Task, TaskKey,
-    TaskUid, canonical_due_date, resolve_due, resolve_due_for_new_task, revision,
+    TaskText, TaskUid, canonical_due_date, resolve_due, resolve_due_for_new_task, revision,
 };
 use cadet_registry::{
     BackendKind, CadetSource, MissingStore, Project, Registry, load_project_config,
@@ -25,6 +25,55 @@ use crate::remote::{
 
 // How often a tag change is tried again when somebody writes the task in between.
 const CHANGE_TRIES: usize = 3;
+const EXTERNAL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[derive(Debug, Clone)]
+pub enum PreparedExternalEdit {
+    Unsupported,
+    Reuse {
+        draft: Draft,
+        gone_drafts: Vec<PathBuf>,
+    },
+    Ready {
+        key: TaskKey,
+        original: TaskText,
+        draft: Draft,
+        others: Vec<PathBuf>,
+        gone_drafts: Vec<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalMergeOutcome {
+    pub snapshot: Option<ProjectSnapshot>,
+    pub detail: Option<TaskDetailData>,
+    pub can_undo: bool,
+    pub pre_revision: Option<Revision>,
+    pub new_base: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalMergeError {
+    LockBusy { path: PathBuf },
+    Conflict { message: String },
+    Other { message: String },
+}
+
+impl fmt::Display for ExternalMergeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LockBusy { path } => write!(
+                f,
+                "Project is locked; your edit is kept in {}.",
+                path.display()
+            ),
+            Self::Conflict { message } | Self::Other { message } => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ExternalMergeError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TaskRef {
@@ -78,6 +127,7 @@ pub struct WorkspaceSnapshot {
     pub sources: Vec<SourceSnapshot>,
     pub sources_error: Option<String>,
     pub registry_error: Option<String>,
+    pub pending_external_edits: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -578,6 +628,10 @@ impl CadetService {
             sources.push(load.source);
             projects.extend(load.projects);
         }
+        let pending_external_edits = Draft::pending_edits(&self.cadet_home)
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
         WorkspaceSnapshot {
             cadet_home: self.cadet_home.clone(),
             default_project: reg.default.clone(),
@@ -586,6 +640,7 @@ impl CadetService {
             sources,
             sources_error: reg.sources_error.clone().or(known_error),
             registry_error: None,
+            pending_external_edits,
         }
     }
 
@@ -1155,6 +1210,15 @@ impl CadetService {
 
     fn open_in(&self, reg: &Registry, project: &Project) -> Result<Opened, ServiceError> {
         let lock = reg.lock_tasks(project, |_| {})?;
+        self.open_with_lock(reg, project, lock)
+    }
+
+    fn open_with_lock(
+        &self,
+        reg: &Registry,
+        project: &Project,
+        lock: File,
+    ) -> Result<Opened, ServiceError> {
         let local_config = match project.backend {
             BackendKind::Remote => None,
             _ => Some(load_project_config(project)?.0),
@@ -1180,6 +1244,155 @@ impl CadetService {
             },
             own_writes: self.own_writes.clone(),
             _lock: lock,
+        })
+    }
+
+    pub fn pending_external_edits(&self) -> Vec<(TaskUid, PathBuf)> {
+        Draft::pending_edits(&self.cadet_home)
+    }
+
+    pub fn prepare_external_edit(
+        &self,
+        project_id: &str,
+        uid: &str,
+        watched_for_task: &[(Draft, TaskText)],
+        watched_dirs: &[PathBuf],
+    ) -> Result<PreparedExternalEdit, ServiceError> {
+        let (reg, project) = self.find_project(project_id)?;
+        if project.backend != BackendKind::Markdown {
+            return Ok(PreparedExternalEdit::Unsupported);
+        }
+        let task_uid = TaskUid::parse(uid).ok_or(ServiceError::TaskGone)?;
+        let mut opened = self.open_in(&reg, &project)?;
+        opened.reconcile()?;
+        let task = opened
+            .app
+            .get_by_uid(&task_uid)
+            .map_err(|err| opened.error(Step::Read, err))?
+            .ok_or(ServiceError::TaskGone)?;
+        let original = opened
+            .app
+            .edit_text(&task.key)
+            .map_err(|err| opened.error(Step::Read, err))?;
+        Draft::sweep_excluding(&reg.root, std::time::SystemTime::now(), watched_dirs);
+
+        let mut gone_drafts = Vec::new();
+        let mut reusable = None;
+        for (draft, base) in watched_for_task {
+            if !draft.path().exists() {
+                gone_drafts.push(draft.path().to_path_buf());
+                continue;
+            }
+            if reusable.is_none()
+                && base.text == original.text
+                && draft.read().ok().as_deref() == Some(base.text.as_str())
+            {
+                reusable = Some(draft.clone());
+            }
+        }
+        if let Some(draft) = reusable {
+            return Ok(PreparedExternalEdit::Reuse { draft, gone_drafts });
+        }
+
+        let others = Draft::others(&reg.root, &original.uid);
+        let draft = Draft::create(&reg.root, &original)
+            .map_err(|err| ServiceError::Message(format!("Could not create edit copy: {err}")))?;
+        Ok(PreparedExternalEdit::Ready {
+            key: task.key,
+            original,
+            draft,
+            others,
+            gone_drafts,
+        })
+    }
+
+    pub fn merge_external_edit(
+        &self,
+        project_id: &str,
+        uid: &str,
+        original: TaskText,
+        draft: &Draft,
+        edited: String,
+        today: jiff::civil::Date,
+    ) -> Result<ExternalMergeOutcome, ExternalMergeError> {
+        let kept = |msg: String| ExternalMergeError::Other {
+            message: format!("{msg} Your edit is kept in {}.", draft.path().display()),
+        };
+        let (reg, project) = self
+            .find_project(project_id)
+            .map_err(|err| kept(err.to_string()))?;
+        if project.backend != BackendKind::Markdown {
+            return Err(kept(
+                "External editor is only available for Markdown tasks.".to_string(),
+            ));
+        }
+        let task_uid = TaskUid::parse(uid).ok_or_else(|| kept("Task no longer exists.".into()))?;
+        let lock = match reg.lock_tasks_for(&project, EXTERNAL_LOCK_WAIT, |_| {}) {
+            Ok(lock) => lock,
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(ExternalMergeError::LockBusy {
+                    path: draft.path().to_path_buf(),
+                });
+            }
+            Err(err) => return Err(kept(format!("Could not lock project: {err}."))),
+        };
+        let mut opened = self
+            .open_with_lock(&reg, &project, lock)
+            .map_err(|err| kept(err.to_string()))?;
+        opened.reconcile().map_err(|err| kept(err.to_string()))?;
+        let current = opened
+            .app
+            .get_by_uid(&task_uid)
+            .map_err(|err| kept(opened.error(Step::Read, err).to_string()))?
+            .ok_or_else(|| kept("Task no longer exists.".into()))?;
+        let pre_revision = revision(&current);
+        let key = current.key.clone();
+        match opened.app.save_edit(&key, original, edited.clone()) {
+            Ok(()) => {}
+            Err(AppError::EditConflict { key, both }) => {
+                return Err(ExternalMergeError::Conflict {
+                    message: format!(
+                        "Conflict merging {key} ({}); your edit is kept in {}.",
+                        both.join(", "),
+                        draft.path().display()
+                    ),
+                });
+            }
+            Err(AppError::Backend(BackendError::NotFound)) => {
+                return Err(kept(format!("{key} no longer exists.")));
+            }
+            Err(err) => return Err(kept(format!("Could not save {key}: {err}."))),
+        }
+        // Task is saved first; .original follows so a crash between the two never loses the edit.
+        let mut warnings = Vec::new();
+        if let Err(err) = draft.update_original(&edited) {
+            warnings.push(format!(
+                "Saved {key}, but could not update base copy {}: {err}",
+                draft.path().display()
+            ));
+        }
+        let can_undo = opened.app.can_undo();
+        let (snapshot, detail) = match opened.reconcile().and_then(|report| {
+            let cfg = opened.config()?;
+            let detail = opened.written_detail(cfg.clone(), &task_uid, None)?;
+            let snapshot = opened.snapshot(cfg, &report, today);
+            Ok((snapshot, detail))
+        }) {
+            Ok((snapshot, detail)) => (Some(snapshot), Some(detail)),
+            Err(err) => {
+                warnings.push(format!(
+                    "Saved {key}, but could not refresh the task list: {err}"
+                ));
+                (None, None)
+            }
+        };
+        Ok(ExternalMergeOutcome {
+            snapshot,
+            detail,
+            can_undo,
+            pre_revision: Some(pre_revision),
+            new_base: edited,
+            warnings,
         })
     }
 
@@ -1749,9 +1962,21 @@ pub enum WorkerCommand {
         generation: u64,
         today: jiff::civil::Date,
     },
-    ResolveEditorPath {
+    PrepareExternalEdit {
         project_id: String,
         uid: String,
+        watched_for_task: Vec<(Draft, TaskText)>,
+        watched_dirs: Vec<PathBuf>,
+    },
+    MergeExternalEdit {
+        draft_path: PathBuf,
+        project_id: String,
+        uid: String,
+        original: TaskText,
+        draft: Draft,
+        edited: String,
+        generation: u64,
+        today: jiff::civil::Date,
     },
 }
 
@@ -1836,10 +2061,17 @@ pub enum WorkerEvent {
         generation: u64,
         result: Result<AdoptOutcome, ServiceError>,
     },
-    EditorPathResolved {
+    ExternalEditPrepared {
         project_id: String,
         uid: String,
-        result: Result<Option<String>, ServiceError>,
+        result: Result<PreparedExternalEdit, ServiceError>,
+    },
+    ExternalEditMerged {
+        draft_path: PathBuf,
+        project_id: String,
+        uid: String,
+        generation: u64,
+        result: Result<ExternalMergeOutcome, ExternalMergeError>,
     },
 }
 
@@ -2023,12 +2255,36 @@ pub(crate) fn execute_command(
             project_id,
             generation,
         },
-        WorkerCommand::ResolveEditorPath { project_id, uid } => WorkerEvent::EditorPathResolved {
-            result: service
-                .load_task_detail(&project_id, &uid)
-                .map(|detail| detail.file_path),
+        WorkerCommand::PrepareExternalEdit {
             project_id,
             uid,
+            watched_for_task,
+            watched_dirs,
+        } => WorkerEvent::ExternalEditPrepared {
+            result: service.prepare_external_edit(
+                &project_id,
+                &uid,
+                &watched_for_task,
+                &watched_dirs,
+            ),
+            project_id,
+            uid,
+        },
+        WorkerCommand::MergeExternalEdit {
+            draft_path,
+            project_id,
+            uid,
+            original,
+            draft,
+            edited,
+            generation,
+            today,
+        } => WorkerEvent::ExternalEditMerged {
+            result: service.merge_external_edit(&project_id, &uid, original, &draft, edited, today),
+            draft_path,
+            project_id,
+            uid,
+            generation,
         },
     }
 }
@@ -2763,5 +3019,231 @@ mod tests {
             .unwrap();
         assert_eq!(updated.detail.task.key, row.summary.key);
         assert_ne!(updated.detail.task.key, TaskKey::new("MD", 1));
+    }
+
+    #[test]
+    fn external_edit_crash_recovery_does_not_duplicate_inserted_lines() {
+        let (_dir, home, _md_dir, _) = seed_workspace(std_workflow(), "", None);
+        let svc = CadetService::new(home);
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Crash test".into(),
+                    body: "line one\nline three".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        let PreparedExternalEdit::Ready {
+            original, draft, ..
+        } = svc
+            .prepare_external_edit("md", &created.created.uid, &[], &[])
+            .unwrap()
+        else {
+            panic!("expected Ready");
+        };
+
+        let edited = original.text.replace("line one\n", "line one\ninserted\n");
+        std::fs::write(&original.path, &edited).unwrap();
+        std::fs::write(draft.path(), &edited).unwrap();
+
+        let outcome = svc
+            .merge_external_edit(
+                "md",
+                &created.created.uid,
+                original.clone(),
+                &draft,
+                edited.clone(),
+                today(),
+            )
+            .unwrap();
+        let detail = outcome.detail.unwrap();
+        assert_eq!(
+            detail.task.body.matches("inserted").count(),
+            1,
+            "body was: {:?}",
+            detail.task.body
+        );
+
+        let with_other = edited
+            .replace("state: todo", "state: doing")
+            .replace("line three", "LINE THREE");
+        std::fs::write(&original.path, &with_other).unwrap();
+        let outcome2 = svc
+            .merge_external_edit(
+                "md",
+                &created.created.uid,
+                original,
+                &draft,
+                edited,
+                today(),
+            )
+            .unwrap();
+        let detail2 = outcome2.detail.unwrap();
+        assert_eq!(detail2.task.state, "doing");
+        assert_eq!(
+            detail2.task.body.matches("inserted").count(),
+            1,
+            "body was: {:?}",
+            detail2.task.body
+        );
+        assert!(detail2.task.body.contains("LINE THREE"));
+    }
+
+    #[test]
+    fn external_edit_follows_moved_task_by_uid_and_never_recreates_old_path() {
+        let (_dir, home, md_dir, _) = seed_workspace(std_workflow(), "", None);
+        let svc = CadetService::new(home);
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Move me".into(),
+                    body: "initial".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        let PreparedExternalEdit::Ready {
+            original, draft, ..
+        } = svc
+            .prepare_external_edit("md", &created.created.uid, &[], &[])
+            .unwrap()
+        else {
+            panic!("expected Ready");
+        };
+
+        let old_path = PathBuf::from(&original.path);
+        let new_path = md_dir.join("moved-task.md");
+        std::fs::rename(&old_path, &new_path).unwrap();
+
+        let edited = original.text.replace("initial", "updated after move");
+        std::fs::write(draft.path(), &edited).unwrap();
+        let outcome = svc
+            .merge_external_edit(
+                "md",
+                &created.created.uid,
+                original,
+                &draft,
+                edited,
+                today(),
+            )
+            .unwrap();
+        assert!(!old_path.exists());
+        assert!(new_path.exists());
+        assert!(
+            outcome
+                .detail
+                .unwrap()
+                .task
+                .body
+                .contains("updated after move")
+        );
+    }
+
+    #[test]
+    fn external_edit_busy_lock_returns_lock_busy_and_keeps_copy() {
+        let (_dir, home, _md_dir, _) = seed_workspace(std_workflow(), "", None);
+        let svc = CadetService::new(home.clone());
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Lock test".into(),
+                    body: "initial".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        let PreparedExternalEdit::Ready {
+            original, draft, ..
+        } = svc
+            .prepare_external_edit("md", &created.created.uid, &[], &[])
+            .unwrap()
+        else {
+            panic!("expected Ready");
+        };
+
+        let edited = original.text.replace("initial", "saved while locked");
+        std::fs::write(draft.path(), &edited).unwrap();
+
+        let reg = Registry::load_from(home).unwrap();
+        let project = reg.find("md").unwrap().clone();
+        let _lock = reg.lock_tasks(&project, |_| {}).unwrap();
+
+        let err = svc
+            .merge_external_edit(
+                "md",
+                &created.created.uid,
+                original,
+                &draft,
+                edited.clone(),
+                today(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ExternalMergeError::LockBusy {
+                path: draft.path().to_path_buf()
+            }
+        );
+        assert_eq!(draft.read().unwrap(), edited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_edit_base_error_still_returns_ok_with_warning_and_new_base() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, home, _md_dir, _) = seed_workspace(std_workflow(), "", None);
+        let svc = CadetService::new(home);
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Base error test".into(),
+                    body: "initial".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        let PreparedExternalEdit::Ready {
+            original, draft, ..
+        } = svc
+            .prepare_external_edit("md", &created.created.uid, &[], &[])
+            .unwrap()
+        else {
+            panic!("expected Ready");
+        };
+
+        let edited = original.text.replace("initial", "saved despite ro dir");
+        std::fs::write(draft.path(), &edited).unwrap();
+        std::fs::set_permissions(draft.dir(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let outcome = svc.merge_external_edit(
+            "md",
+            &created.created.uid,
+            original,
+            &draft,
+            edited.clone(),
+            today(),
+        );
+        std::fs::set_permissions(draft.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let outcome = outcome.expect("save_edit succeeded so outcome must be Ok");
+        assert_eq!(outcome.new_base, edited);
+        assert!(!outcome.warnings.is_empty());
+        assert!(
+            outcome
+                .detail
+                .unwrap()
+                .task
+                .body
+                .contains("saved despite ro dir")
+        );
     }
 }

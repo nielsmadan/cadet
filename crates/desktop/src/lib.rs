@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub mod draft_watcher;
 pub mod menus;
 pub mod prefs;
 pub mod remote;

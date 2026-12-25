@@ -181,12 +181,22 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   of their own task. Interactive add prompts and `--body-file` reads (including `-` from standard
   input) finish before locking, and `cadet edit` releases
   the lock while the editor runs.
-- `cadet edit` without `--body-file` opens a copy of the task's file, `<cadet home>/edits/<uid>-<id>/<file name>`, readable
-  only by its owner. When the editor exits, Cadet takes the lock and merges the copy into the file as
-  it is by then: per frontmatter key, and per changed stretch of the body. A change made by another
-  command or program meanwhile is kept, whether to a field or to the text. If both changed the same
-  key or the same lines, the merged text is no longer the same task, or the task is gone, nothing is
-  written, the command fails, and the copy stays with its path in the error.
+- `cadet edit` without `--body-file`, and "Open in External Editor" in `cadet-desktop`, open a copy of the task's file, `<cadet home>/edits/<uid>-<id>/<file name>`, readable
+  only by its owner, with `.original` beside it holding the merge base. When `cadet edit` exits, or
+  when `cadet-desktop` sees a saved, non-empty change in the copy, Cadet takes the lock and merges
+  the copy into the file as it is by then: per frontmatter key, and per changed stretch of the
+  body. A change made by another command or program meanwhile is kept, whether to a field or to the
+  text. If both changed the same key or the same lines, the merged text is no longer the same task,
+  or the task is gone, nothing is written, the error names the copy, and the copy stays.
+- In `cadet-desktop`, each successful merge updates `.original` after the task is saved so the next
+  save merges against what was last taken from the copy, while keeping the copy on disk for further
+  edits and watching it for as long as the app runs (including after closing the window without
+  quitting). Opening the same task again reuses the existing copy only when the copy still matches
+  `.original` and the task's file still has that text; otherwise it opens and watches a fresh copy.
+  Pending changes in watched copies are merged before quitting when possible, and unmerged copies
+  left in `<cadet home>/edits/` are named at every start and when opening the task again without
+  auto-merging. Because the copy lives outside the project folder, an editor that only opens files
+  inside its own folder (such as a vault-based notes app) will not find it.
 - `cadet edit <KEY> --body-file <path>` (with `-` for standard input, up to 1 MiB) reads the
   text before taking the lock and replaces only the description on the revision read under the
   lock, leaving fields, tags, dates, unknown frontmatter keys, and comments as they are. A leading

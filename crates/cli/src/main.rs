@@ -2,7 +2,6 @@
 
 mod add;
 mod dirmatch;
-mod draft;
 mod json;
 mod lookup;
 mod output;
@@ -11,7 +10,7 @@ mod prompt;
 mod source;
 
 use cadet_app::{
-    App, AppError, ReconcileReport, RejectReason, TaskChanges, check_title, parse_priority,
+    App, AppError, Draft, ReconcileReport, RejectReason, TaskChanges, check_title, parse_priority,
     parse_tag, render_field_value,
 };
 use cadet_backend_remote::RemoteBackend;
@@ -23,7 +22,6 @@ use cadet_registry::{BackendKind, MissingStore, Project, Registry};
 use cadet_sources::{KnownSource, SourceError};
 use cadet_store_sqlite::TaskSummary;
 use clap::{Parser, Subcommand};
-use draft::Draft;
 use lookup::{Titles, check_not_blank, parse_key, parse_key_cached, resolve_keys};
 use std::collections::BTreeMap;
 

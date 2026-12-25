@@ -1624,3 +1624,57 @@ fn ownership_checks_skip_unrelated_unreadable_files_and_name_target_if_unreadabl
     let err = check_bad.unwrap_err().to_string();
     assert!(err.contains("bad.md"), "expected bad.md in error: {err}");
 }
+
+#[test]
+fn merge_text_refuses_non_task_and_changed_uid_with_and_without_concurrent_change() {
+    let (_d, b) = setup();
+    let mut t = task("valid");
+    t.key = TaskKey::new("T", 1);
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
+    let original = b.read_text(t.uid.clone()).unwrap().unwrap();
+    let disk_before = std::fs::read(&original.path).unwrap();
+
+    for bad in [
+        "just some words, no frontmatter\n".to_string(),
+        original.text.replacen("\n---\n", "\n", 1),
+    ] {
+        let err = b.merge_text(original.clone(), bad.clone()).unwrap_err();
+        assert!(matches!(err, BackendError::Refused(_)), "{err:?}");
+        assert_eq!(std::fs::read(&original.path).unwrap(), disk_before);
+    }
+
+    let other_uid = TaskUid::generate();
+    let changed_uid = original.text.replace(t.uid.as_str(), other_uid.as_str());
+    let err = b
+        .merge_text(original.clone(), changed_uid.clone())
+        .unwrap_err();
+    assert!(matches!(err, BackendError::Refused(_)), "{err:?}");
+    assert_eq!(std::fs::read(&original.path).unwrap(), disk_before);
+
+    let concurrent = original.text.replace("state: todo", "state: doing");
+    std::fs::write(&original.path, &concurrent).unwrap();
+    let concurrent_bytes = std::fs::read(&original.path).unwrap();
+
+    let merge_res = b
+        .merge_text(
+            original.clone(),
+            "just some words, no frontmatter\n".to_string(),
+        )
+        .unwrap();
+    assert!(matches!(merge_res, TextMerge::Conflict(_)), "{merge_res:?}");
+    assert_eq!(std::fs::read(&original.path).unwrap(), concurrent_bytes);
+
+    let err = b.merge_text(original.clone(), changed_uid).unwrap_err();
+    assert!(matches!(err, BackendError::Refused(_)), "{err:?}");
+    assert_eq!(std::fs::read(&original.path).unwrap(), concurrent_bytes);
+
+    let crlf_path = std::path::PathBuf::from(&original.path);
+    let crlf = concurrent.replace('\n', "\r\n");
+    std::fs::write(&crlf_path, &crlf).unwrap();
+    let crlf_orig = b.read_text(t.uid).unwrap().unwrap();
+    let err = b
+        .merge_text(crlf_orig.clone(), crlf.replacen("\r\n---\r\n", "\r\n", 1))
+        .unwrap_err();
+    assert!(matches!(err, BackendError::Refused(_)), "{err:?}");
+    assert_eq!(std::fs::read(&crlf_path).unwrap(), crlf.as_bytes());
+}

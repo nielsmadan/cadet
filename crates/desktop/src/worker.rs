@@ -57,7 +57,8 @@ impl WorkerCommand {
             | Self::RemoveDependency { project_id, .. }
             | Self::UndoProject { project_id, .. }
             | Self::AdoptPending { project_id, .. }
-            | Self::ResolveEditorPath { project_id, .. } => Some(project_id),
+            | Self::PrepareExternalEdit { project_id, .. }
+            | Self::MergeExternalEdit { project_id, .. } => Some(project_id),
             Self::RefreshWorkspace { .. }
             | Self::RefreshSource { .. }
             | Self::SaveSource { .. }
@@ -78,6 +79,7 @@ impl WorkerCommand {
                 | Self::RemoveDependency { .. }
                 | Self::UndoProject { .. }
                 | Self::AdoptPending { .. }
+                | Self::MergeExternalEdit { .. }
                 | Self::SaveSource { .. }
                 | Self::RemoveSource(_)
         )
@@ -242,10 +244,32 @@ impl WorkerCommand {
                 generation,
                 result: Err(err()),
             },
-            Self::ResolveEditorPath { project_id, uid } => WorkerEvent::EditorPathResolved {
+            Self::PrepareExternalEdit {
+                project_id, uid, ..
+            } => WorkerEvent::ExternalEditPrepared {
                 project_id,
                 uid,
                 result: Err(err()),
+            },
+            Self::MergeExternalEdit {
+                draft_path,
+                project_id,
+                uid,
+                generation,
+                draft,
+                ..
+            } => WorkerEvent::ExternalEditMerged {
+                draft_path,
+                project_id,
+                uid,
+                generation,
+                result: Err(crate::service::ExternalMergeError::Other {
+                    message: format!(
+                        "{}; your edit is kept in {}.",
+                        err(),
+                        draft.path().display()
+                    ),
+                }),
             },
             Self::RefreshWorkspace { .. } | Self::SaveSource { .. } | Self::RemoveSource(_) => {
                 return None;
@@ -275,6 +299,15 @@ impl WorkerEvent {
                 result: Ok(outcome),
                 ..
             } => vec![own(project_id, uid, Some(&outcome.detail.task.state))],
+            Self::ExternalEditMerged {
+                project_id,
+                uid,
+                result: Ok(outcome),
+                ..
+            } => {
+                let state = outcome.detail.as_ref().map(|d| &d.task.state);
+                vec![own(project_id, uid, state)]
+            }
             Self::TaskMoved {
                 project_id,
                 uid,
@@ -310,7 +343,8 @@ impl WorkerEvent {
             | Self::SourceSaveCancelled { .. }
             | Self::TaskCreated { .. }
             | Self::PendingAdopted { .. }
-            | Self::EditorPathResolved { .. } => Vec::new(),
+            | Self::ExternalEditPrepared { .. }
+            | Self::ExternalEditMerged { .. } => Vec::new(),
         }
     }
 
@@ -336,6 +370,9 @@ impl WorkerEvent {
             Self::TaskDeleted { result, .. } => result.as_ref().map(drop),
             Self::ProjectUndone { result, .. } => result.as_ref().map(drop),
             Self::PendingAdopted { result, .. } => result.as_ref().map(drop),
+            Self::ExternalEditMerged { result, .. } => {
+                return Some(result.as_ref().map(drop).map_err(ToString::to_string));
+            }
             _ => return None,
         };
         Some(result.map_err(ToString::to_string))
@@ -350,7 +387,8 @@ impl WorkerEvent {
             | Self::TaskMoved { project_id, .. }
             | Self::TaskDeleted { project_id, .. }
             | Self::ProjectUndone { project_id, .. }
-            | Self::PendingAdopted { project_id, .. } => Some(project_id),
+            | Self::PendingAdopted { project_id, .. }
+            | Self::ExternalEditMerged { project_id, .. } => Some(project_id),
             _ => None,
         }
     }

@@ -278,6 +278,11 @@ warning says when one is used. It cannot read one sent over `https://`.
 - **`desktop-shortcuts.toml`** (`crates/desktop/src/shortcuts.rs`): stores user overrides
   managed by `gpui-shortcutkit` and configured in Preferences (`Cmd+,`). Global quick capture
   (`QuickCapture` in `cadet.global`) is unbound by default and can be assigned there.
+- **`CADET_GUI_EDITOR`**: overrides the command used by "Open in External Editor" in
+  `cadet-desktop` (falling back to `open` on macOS or `xdg-open` elsewhere). Because the app opens
+  a copy under `<cadet home>/edits/` outside the project folder and merges each save back into the
+  task, an editor that only opens files inside its own folder (such as a vault-based notes app)
+  will not find it.
 
 ## Project selection
 

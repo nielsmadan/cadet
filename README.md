@@ -55,7 +55,10 @@ just run-app      # cargo run -q -p cadet-desktop
 ```
 
 Set `CADET_HOME` to a scratch directory before `just run-app` to try a dev build without
-touching real projects.
+touching real projects. "Open in External Editor" (`Cmd+Shift+E`, overridden with
+`CADET_GUI_EDITOR`) opens a copy under `<cadet home>/edits/` and merges each save back into the
+task; because the copy lies outside the project folder, an editor that only opens files inside its
+own folder (such as a vault-based notes app) will not find it.
 
 To work on another machine's tasks, add it under Preferences (`Cmd+,`) > Sources with the address
 and token of its `cadet-server`. Its projects then appear in the sidebar under its name. While it
