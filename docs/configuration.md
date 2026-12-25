@@ -102,9 +102,11 @@ remote server data.
 
 `cadet project add <id> --force` registers an id or a place that is already in use:
 
-- At the place where the id is registered, it changes only what you name. `dirs` stays unless you
-  pass `--dir`. A remote project also keeps `remote_project` and `token_env` unless you pass
-  `--remote-project`, `--token-env` or `--token`.
+- Without `--backend`, `--path` or `--url` it stays at the place where the id is registered and
+  changes only what you name. If the folder, database or `project.toml` is missing there, as when a
+  drive is not mounted, the command stops and creates nothing; name the place with `--path` to
+  create it. `dirs` stays unless you pass `--dir`. A remote project also keeps `remote_project`
+  and `token_env` unless you pass `--remote-project`, `--token-env` or `--token`.
 - At another place (another path, backend, server or remote project) it points the id there and
   prints where it was. Nothing is changed or moved at the old place. Without `--force` this is
   refused.

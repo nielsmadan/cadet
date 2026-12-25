@@ -44,12 +44,14 @@ pub enum ProjectCmd {
         id: String,
         /// Where this project's tasks live: `markdown` (a folder of files),
         /// `local-db` (a single SQLite file), or `remote` (a cadet-server).
-        /// Defaults to `markdown`.
+        /// Defaults to what `<id>` is registered with, else `markdown`.
         #[arg(long, value_enum, ignore_case = true)]
         backend: Option<BackendArg>,
+        /// Defaults to where `<id>` is registered
         #[arg(long)]
         path: Option<String>,
-        /// Base URL of the remote server (with `--backend remote`)
+        /// Base URL of the remote server (with `--backend remote`). Defaults
+        /// to the one `<id>` is registered with.
         #[arg(long)]
         url: Option<String>,
         /// Project id on the remote server if different from `<id>`
@@ -246,6 +248,10 @@ fn parse_project_toml(src: &str, display: &str) -> Result<(DocumentMut, ProjectC
     Ok((doc, config))
 }
 
+fn not_written(path: &Path, e: &std::io::Error) -> String {
+    format!("could not write {}: {e}", path.display())
+}
+
 fn set_text(table: &mut dyn TableLike, key: &str, text: &str) {
     let mut value = toml_edit::Value::from(text);
     match table.get_mut(key) {
@@ -396,7 +402,9 @@ fn write_workflow(f: &mut WorkflowFile, wf: &Workflow) -> Result<(), String> {
         WorkflowSource::Local(path) => {
             let place = f.project.place();
             let place = place.ok_or_else(|| format!("{} has no folder", path.display()))?;
-            place.write_config(&body).map_err(|e| e.to_string())?;
+            place
+                .write_config(&body)
+                .map_err(|e| not_written(&place.config, &e))?;
         }
         WorkflowSource::Remote {
             backend, version, ..
@@ -1074,16 +1082,19 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     // default means (a folder of notes vs. a single database file) and
     // where the generated config is written, so every later default has to
     // be computed after this, not before it.
+    let default_backend = registered
+        .as_ref()
+        .map_or(BackendKind::Markdown, |p| p.backend);
     let backend: BackendKind = match backend {
         Some(b) => b.into(),
         None if interactive => {
-            let got = prompt::ask("backend", Some(BackendKind::Markdown.as_str()))
+            let got = prompt::ask("backend", Some(default_backend.as_str()))
                 .map_err(|e| e.to_string())?;
             BackendKind::parse(&got).ok_or_else(|| {
                 format!("unknown backend `{got}` — expected `markdown`, `local-db`, or `remote`")
             })?
         }
-        None => BackendKind::Markdown,
+        None => default_backend,
     };
 
     if backend == BackendKind::Remote {
@@ -1118,7 +1129,12 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         }
     }
 
-    let default_path = match backend {
+    let registered_path = registered
+        .as_ref()
+        .filter(|p| p.backend == backend)
+        .and_then(|p| Some(p.path.as_ref()?.display().to_string()));
+    let names_a_path = path.is_some();
+    let default_path = registered_path.clone().or_else(|| match backend {
         BackendKind::Markdown => reg
             .project_root()
             .map(|r| r.join(&id).join("tasks").display().to_string()),
@@ -1133,7 +1149,7 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
                 .to_string(),
         ),
         BackendKind::Remote => unreachable!("handled above"),
-    };
+    });
 
     let path = match (path, interactive) {
         (Some(p), _) => p,
@@ -1150,7 +1166,11 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         })?,
     };
 
-    let root = resolve_path(&path)?;
+    let stays = !names_a_path && registered_path.as_ref() == Some(&path);
+    let root = match stays {
+        true => PathBuf::from(&path),
+        false => resolve_path(&path)?,
+    };
     // `Project::place` is the single place that knows where a
     // project's config lives for each backend — shared with `load_config`
     // in `main.rs` so the two can't drift apart. `id` doesn't matter for
@@ -1187,6 +1207,18 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     };
     let existing_src = read_existing()?;
     let is_readd = existing_src.is_some();
+    // The folder may be on a drive that is not mounted: an empty one in its place would hide that.
+    let missing = [(store, store.exists()), (project_toml, is_readd)]
+        .into_iter()
+        .find_map(|(path, is_there)| (!is_there).then_some(path));
+    if let Some(missing) = missing.filter(|_| stays) {
+        return Err(format!(
+            "project `{id}` is registered at {} ({}), but {} is missing — bring it back, or pass --path to create it there or use another place",
+            root.display(),
+            backend.as_str(),
+            missing.display()
+        ));
+    }
     if is_readd && !force {
         return Err(format!(
             "{} already exists — pass --force to use it",
@@ -1288,6 +1320,8 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         ));
     }
 
+    // Line endings and a byte order mark do not survive parsing, so the file itself never compares.
+    let unchanged = existing_doc.as_ref().map(ToString::to_string);
     let body = render_project_toml(existing_doc, &id, &name, &prefix, reg.workflow.as_ref());
     ProjectConfig::parse(&body)
         .map_err(|e| format!("{} would not be valid: {e}", project_toml.display()))?;
@@ -1309,8 +1343,9 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         }
         BackendKind::Remote => unreachable!("handled above"),
     };
-    if existing_src.as_ref() != Some(&body) {
-        made.write_config(&body).map_err(|e| e.to_string())?;
+    if unchanged.as_ref() != Some(&body) {
+        made.write_config(&body)
+            .map_err(|e| not_written(project_toml, &e))?;
     }
     register(
         reg,
@@ -1361,21 +1396,25 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
         interactive,
     } = args;
     if path.is_some() {
-        return Err("--path does not apply to `--backend remote`; use --url".into());
+        return Err(
+            "--path does not apply to a remote project — use --url, or name a local --backend"
+                .into(),
+        );
     }
+    let registered = reg.find(&id).cloned();
+    let registered_url = registered.as_ref().and_then(|p| p.url.clone());
     let raw_url = match (url, interactive) {
         (Some(u), _) => u,
         (None, true) => {
-            let got = prompt::ask("url", None).map_err(|e| e.to_string())?;
+            let got = prompt::ask("url", registered_url.as_deref()).map_err(|e| e.to_string())?;
             if got.is_empty() {
                 return Err("a remote URL is required — pass --url".into());
             }
             got
         }
-        (None, false) => return Err("a remote URL is required — pass --url".into()),
+        (None, false) => registered_url.ok_or("a remote URL is required — pass --url")?,
     };
     let url = normalize_base_url(&raw_url)?;
-    let registered = reg.find(&id).cloned();
     let is_here = |p: &&Project| p.url.as_ref().is_some_and(|at| is_same_address(at, &url));
     let at_same_url = registered.as_ref().filter(is_here);
     let url = at_same_url.and_then(|p| p.url.clone()).unwrap_or(url);
