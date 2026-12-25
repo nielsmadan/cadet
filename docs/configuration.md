@@ -190,8 +190,10 @@ notes and opening the file in an editor work only on local Markdown projects.
 A single remote project registers with:
 
 ```bash
-cadet project add work --backend remote --url https://cadet.example.com --token "$TOKEN"
-# or reference an environment variable instead of storing the token on disk:
+cadet project add work --backend remote --url https://cadet.example.com
+# in a script:
+cadet project add work --backend remote --url https://cadet.example.com --token-stdin < token.txt
+# or name an environment variable instead of storing the token on disk:
 cadet project add work --backend remote --url https://cadet.example.com --token-env CADET_WORK_TOKEN
 ```
 
@@ -200,11 +202,16 @@ attaches to the existing remote project (pass `--force` with `--name`/`--prefix`
 existing remote project's metadata). Pass `--remote-project <remote-id>` when the local alias
 differs from the server's project id.
 
-When `--token` is passed, Cadet stores it in `<cadet home>/credentials.toml` written atomically
-with Unix mode `0600`:
+Without either option Cadet uses a token it already has for this address, or asks for one without
+showing it. `--token <token>` works too, but anyone on the machine can read it with `ps` while the
+command runs, and the shell keeps it in its history.
+
+Cadet stores the token in `<cadet home>/credentials.toml`, written atomically with Unix mode
+`0600`. If that file is a symbolic link, the file it leads to is replaced and the link stays:
 
 ```toml
 [projects.work]
+url = "https://cadet.example.com"
 token = "..."
 
 [servers."https://cadet.example.com"]
@@ -219,9 +226,20 @@ Token resolution order for a remote project:
 
 1. `project.token_env` in `config.toml` (if configured, fails loudly when unset or empty; never
    falls through)
-2. `CADET_REMOTE_TOKEN` (if set and non-empty)
-3. `credentials.toml` `[projects.<id>]`
-4. `credentials.toml` `[servers."<normalized_url>"]`
+2. `credentials.toml` `[projects.<id>]`, only while its `url` matches the project's
+3. `credentials.toml` `[servers."<normalized_url>"]`
+4. `CADET_REMOTE_TOKEN` (if set and non-empty)
+
+`CADET_REMOTE_TOKEN` names no server, so it goes to every remote project that has no token of its
+own. When it is set and another token is used instead, Cadet says so on stderr. In versions up to
+0.1.0 it came before the stored tokens.
+
+After the address of a project in `config.toml` changes, its stored token is refused until you run
+`cadet project add <id> --backend remote --url <url>`, which asks for one for the new address. A
+different spelling of the same address (upper case, a trailing slash, the default port) changes
+nothing. An entry without `url`, as versions up to 0.1.0 wrote it, gets the project's address the
+first time the server accepts the token, with a note on stderr. A token from `token_env` is sent
+to whatever address `url` names.
 
 For a source:
 
@@ -237,6 +255,10 @@ them.
 
 Cadet warns on stderr if an existing `credentials.toml` exposes group or other permissions
 (`mode & 0o077 != 0`) or if a token is sent over non-loopback `http://`.
+
+Cadet uses the proxy set in `ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY`, except for a loopback
+address, which it always reaches directly. A proxy can read a token sent over `http://`, and the
+warning says when one is used. It cannot read one sent over `https://`.
 
 ## Desktop preferences and shortcuts
 

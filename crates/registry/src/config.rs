@@ -1,6 +1,6 @@
 use crate::Source;
 use crate::sources::parse_sources;
-use cadet_backend_local_db::Place;
+use cadet_backend_local_db::{Place, replace_file};
 use std::fs::TryLockError;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -94,7 +94,10 @@ pub fn validate_token_env(raw: &str) -> Result<String, String> {
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || c == '=')
     {
-        return Err(format!("invalid token environment variable name `{raw}`"));
+        return Err(
+            "invalid name of a token environment variable — give the name of a variable, not the token"
+                .into(),
+        );
     }
     Ok(raw.to_string())
 }
@@ -307,17 +310,6 @@ impl Registry {
 
     pub(crate) fn file(root: &Path) -> PathBuf {
         root.join("config.toml")
-    }
-
-    // Process-unique so two `cadet` processes saving against the same root
-    // don't clobber each other's in-flight write: without the pid, one of
-    // them renames the other's content into place and reports `Ok(())` for
-    // data that was never its own. This doesn't make concurrent saves
-    // coordinated — last-rename-wins is still the outcome, and that's fine
-    // for a single-user CLI — it just stops a save from silently reporting
-    // success while persisting someone else's write.
-    fn tmp_file(root: &Path) -> PathBuf {
-        Self::file(root).with_extension(format!("toml.tmp.{}", std::process::id()))
     }
 
     pub fn load() -> std::io::Result<Self> {
@@ -546,16 +538,6 @@ impl Registry {
     /// of being silently erased. Reinserting a project id overwrites its
     /// `path` in place, so two entries sharing one id can never render as
     /// two `[projects.<id>]` tables.
-    ///
-    /// Writes to a process-unique temp file next to the target and renames
-    /// it into place — the same pattern `backend-markdown` uses for its
-    /// (disposable) task files — rather than truncating `config.toml`
-    /// directly: a crash mid-write must never leave this file half-written
-    /// and unparseable, which would lock the user out of every project at
-    /// once. The pid in the temp name keeps two concurrent `cadet`
-    /// processes from clobbering each other's in-flight write (see
-    /// `tmp_file`); if the rename fails, the temp file is removed rather
-    /// than left behind.
     pub fn save(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.root)?;
         let mut doc = self.doc.clone().unwrap_or_default();
@@ -630,16 +612,7 @@ impl Registry {
             }
         }
 
-        let target = Self::file(&self.root);
-        let tmp = Self::tmp_file(&self.root);
-        std::fs::write(&tmp, doc.to_string())?;
-        match std::fs::rename(&tmp, &target) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(e)
-            }
-        }
+        replace_file(&Self::file(&self.root), &doc.to_string(), false)
     }
 
     pub fn project_root(&self) -> Option<&Path> {
@@ -741,14 +714,28 @@ impl Registry {
         &mut self,
         change: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
-        let _lock = lock_file(&self.root, "registry", |_| {})
-            .map_err(|e| e.to_string())?
-            .ok_or("the project registry is still locked; run this again")?;
-        let mut current = Self::load_from(self.root.clone()).map_err(|e| e.to_string())?;
+        let (_lock, mut current) = self.lock_current()?;
         let result = change(&mut current)?;
         current.save().map_err(|e| e.to_string())?;
         *self = current;
         Ok(result)
+    }
+
+    // For a change to credentials.toml that depends on config.toml and leaves it as it is.
+    pub fn with_current<T>(
+        &self,
+        run: impl FnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let (_lock, current) = self.lock_current()?;
+        run(&current)
+    }
+
+    fn lock_current(&self) -> Result<(std::fs::File, Self), String> {
+        let lock = lock_file(&self.root, "registry", |_| {})
+            .map_err(|e| e.to_string())?
+            .ok_or("the project registry is still locked; run this again")?;
+        let current = Self::load_from(self.root.clone()).map_err(|e| e.to_string())?;
+        Ok((lock, current))
     }
 
     pub fn index_path(&self) -> PathBuf {
@@ -968,7 +955,7 @@ mod tests {
 
         // Simulate a crash between the temp write and the rename: a
         // truncated, unparseable `.tmp` sibling left next to a valid file.
-        std::fs::write(dir.path().join("config.toml.tmp"), "default = \"a").unwrap();
+        std::fs::write(dir.path().join(".config.toml.tmp.1"), "default = \"a").unwrap();
 
         let loaded = Registry::load_from(dir.path().to_path_buf()).unwrap();
         assert_eq!(loaded.default.as_deref(), Some("a"));
@@ -1005,20 +992,32 @@ mod tests {
         );
     }
 
-    /// Two `cadet` processes saving against the same root must not share a
-    /// temp file name — a shared name lets one process's rename silently
-    /// carry the other's content into `config.toml` while both `save()`
-    /// calls report success (see the coordinator's interleaving probe on
-    /// the prior fix round).
+    #[cfg(unix)]
     #[test]
-    fn the_temp_file_name_contains_the_current_process_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let tmp = Registry::tmp_file(dir.path());
+    fn a_save_goes_through_a_link_and_keeps_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let kept = tempfile::tempdir().unwrap();
+        let real = kept.path().join("cadet.toml");
+        std::fs::write(&real, "# mine\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&real, home.path().join("config.toml")).unwrap();
+
+        let mut reg = Registry::load_from(home.path().to_path_buf()).unwrap();
+        reg.update(|reg| {
+            reg.upsert_project(local_project("a", "/tmp/a", BackendKind::Markdown));
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(home.path().join("config.toml").is_symlink());
+        let text = std::fs::read_to_string(&real).unwrap();
         assert!(
-            tmp.to_string_lossy()
-                .contains(&std::process::id().to_string()),
-            "tmp path was {tmp:?}"
+            text.contains("# mine") && text.contains("[projects.a]"),
+            "{text}"
         );
+        assert_eq!(real.metadata().unwrap().permissions().mode() & 0o777, 0o640);
     }
 
     #[test]

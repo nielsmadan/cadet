@@ -64,8 +64,11 @@ serves, or attach to one existing project by its id:
 
 ```bash
 cadet source add studio --url https://cadet.example.com
-cadet project add work --backend remote --url https://cadet.example.com --token "$TOKEN"
+cadet project add work --backend remote --url https://cadet.example.com
 ```
+
+Both ask for the token without showing it. In a script, pass `--token-stdin` and send the token on
+standard input.
 
 To let other machines connect, put a TLS proxy or a private network in front, or set `--bind`.
 `PORT` changes only the port. Run the server as the user who owns the task files, with the same
@@ -142,7 +145,7 @@ Every option can be passed as a CLI flag or environment variable:
 | `--bind` | `CADET_SERVER_BIND` | Port `$PORT`, else `8080`, on the address under [What it serves](#what-it-serves) | Socket address to listen on |
 | `--db` | `CADET_SERVER_DB` | — (`/data/cadet.db` in Docker) | Standalone SQLite database to serve |
 | `--config` | `CADET_SERVER_CONFIG` | `<cadet home>/server.toml` if present | Server config for configured projects |
-| `--token` | `CADET_SERVER_TOKEN` | *(required)* | Static bearer token; server refuses to start if unset, empty, or padded with whitespace |
+| `--token` | `CADET_SERVER_TOKEN` | *(required)* | Static bearer token; server refuses to start if unset, empty, or padded with whitespace. Prefer the variable: anyone on the machine can read an option with `ps` |
 | `--tombstone-retention-secs` | `CADET_TOMBSTONE_RETENTION_SECS` | `2592000` (30 days) | Seconds a standalone database keeps delete tombstones before pruning (`0` retains forever) |
 | `--max-body-bytes` | `CADET_MAX_BODY_BYTES` | `2097152` (2 MiB) | Maximum request body size in bytes (must be `> 0`) |
 | `--version` | — | — | Prints `cadet-server <version>` and exits |
@@ -168,18 +171,22 @@ curl -sS http://127.0.0.1:8080/healthz
 ```
 
 Register a remote project from the CLI (creates the project on the server if it does not exist,
-or attaches to it if it already does):
+or attaches to it if it already does), and enter `dev-secret` when it asks for the token:
 
 ```bash
-cadet project add work \
-  --backend remote \
-  --url http://127.0.0.1:8080 \
-  --token dev-secret
+cadet project add work --backend remote --url http://127.0.0.1:8080
 ```
 
 ## Deploying
 
 These deployments serve a standalone database; the image sets `CADET_SERVER_DB`.
+
+Keep the token in a file that only you can read. An option such as `-e CADET_SERVER_TOKEN=…` would
+show it to anyone who runs `ps`, and leave it in the shell's history:
+
+```bash
+(umask 077 && printf 'CADET_SERVER_TOKEN=%s\n' "$(openssl rand -hex 32)" > cadet-server.env)
+```
 
 ### Docker
 
@@ -191,7 +198,7 @@ drops privileges via `setpriv` before execing `/usr/local/bin/cadet-server`.
 docker build -t cadet-server .
 docker run --rm -p 8080:8080 \
   -v cadet-data:/data \
-  -e CADET_SERVER_TOKEN="$(openssl rand -hex 32)" \
+  --env-file cadet-server.env \
   cadet-server
 ```
 
@@ -217,7 +224,7 @@ Use the repository `Dockerfile` with a persistent volume mounted at `/data`:
 ```bash
 fly launch --no-deploy --dockerfile Dockerfile
 fly volumes create cadet_data --size 1
-fly secrets set CADET_SERVER_TOKEN="$(openssl rand -hex 32)"
+fly secrets import < cadet-server.env
 ```
 
 Mount `cadet_data` at `/data` in `fly.toml`, set `internal_port = 8080`, configure an HTTP
@@ -254,7 +261,7 @@ replace `cadet.db` with the backup, and start `cadet-server` again.
 
 - **Always terminate TLS in front of `cadet-server`** for any non-loopback deployment (Railway,
   Render, Fly.io, Cloudflare, or a reverse proxy such as Caddy/Nginx). The CLI warns on stderr
-  whenever a token is sent over non-loopback `http://`.
+  whenever a token is sent over non-loopback `http://`, and says so when that goes through a proxy.
 - **Fail-closed auth**: `cadet-server` refuses to start if `CADET_SERVER_TOKEN` is unset or
   empty. All `/v1/*` endpoints require `Authorization: Bearer <token>` (RFC 6750
   case-insensitive scheme) checked with constant-time comparison.

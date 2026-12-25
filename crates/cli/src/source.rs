@@ -39,7 +39,7 @@ pub enum SourceCmd {
     Rm { name: String },
 }
 
-fn read_token(from_stdin: bool, name: &str) -> Result<Option<String>, String> {
+pub(crate) fn read_token(from_stdin: bool, name: &str) -> Result<Option<String>, String> {
     let raw = if from_stdin {
         let mut raw = String::new();
         std::io::stdin()
@@ -125,7 +125,8 @@ fn add(
 
     let new_token = if token_stdin {
         read_token(true, name)?
-    } else if config.token_env.is_some() {
+    } else if let Some(var) = &config.token_env {
+        credentials::resolve_token_option(var)?;
         None
     } else {
         match credentials::resolve_source_token(&reg.root, name, &config.url, None) {

@@ -19,6 +19,8 @@ pub struct Cli {
     /// Server config file selecting the Cadet home and projects to serve
     #[arg(long, env = "CADET_SERVER_CONFIG")]
     pub config: Option<PathBuf>,
+    /// Token that clients must send. Prefer the variable: anyone on this
+    /// machine can read an option with `ps`
     #[arg(long, env = "CADET_SERVER_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
     #[arg(

@@ -469,7 +469,7 @@ fn a_warning_about_the_connection_comes_before_the_token_is_sent() {
 }
 
 fn config_tmp(home: &Path) -> std::path::PathBuf {
-    home.join(format!("config.toml.tmp.{}", std::process::id()))
+    home.join(format!(".config.toml.tmp.{}", std::process::id()))
 }
 
 #[test]
@@ -546,4 +546,64 @@ fn a_removal_that_fails_at_any_step_can_be_run_again() {
         let credentials = std::fs::read_to_string(home.path().join("credentials.toml")).unwrap();
         assert_eq!(credentials, "", "{step}");
     }
+}
+
+#[test]
+fn a_new_token_is_not_sent_to_an_address_the_source_moved_to_meanwhile() {
+    let home = tempfile::tempdir().unwrap();
+    let mut seen = registry(home.path());
+    let old = Server::cadet(&["fleet"]);
+    add(&mut seen, "studio", &old.url(), 1);
+    let config = home.path().join("config.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    let credentials = || std::fs::read_to_string(home.path().join("credentials.toml")).unwrap();
+    let stored = credentials();
+
+    let asked = Arc::new(Mutex::new(0));
+    let count = asked.clone();
+    let new = Server::start(Router::new().fallback(move || {
+        *count.lock().unwrap() += 1;
+        async { Json(serde_json::json!([])) }
+    }));
+    let moved = before.replace(&old.url(), &new.url());
+    let variable = format!("{before}token_env = \"MINE\"\n");
+    for (now, told) in [
+        (
+            moved.as_str(),
+            format!("moved from {} to {}", old.url(), new.url()),
+        ),
+        (&variable, "`token_env` of source `studio` changed".into()),
+        ("", "unknown source `studio`".into()),
+    ] {
+        std::fs::write(&config, now).unwrap();
+        let err = replace_source_token(&mut seen.clone(), "studio", TOKEN.into(), 2, QUIET)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&told), "{err}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), now);
+        assert_eq!(credentials(), stored);
+    }
+    assert_eq!(*asked.lock().unwrap(), 0);
+}
+
+#[test]
+fn a_source_that_moves_while_its_new_token_is_checked_keeps_the_new_address() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config.toml");
+    let moved = "[sources.studio]\ntype = \"cadet\"\nurl = \"https://elsewhere.example\"\n";
+    let written = config.clone();
+    let server = Server::start(Router::new().fallback(move || {
+        std::fs::write(&written, moved).unwrap();
+        async { Json(serde_json::json!([])) }
+    }));
+    let before = moved.replace("https://elsewhere.example", &server.url());
+    std::fs::write(&config, before).unwrap();
+    let err = replace_source_token(&mut registry(home.path()), "studio", TOKEN.into(), 1, QUIET)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("to https://elsewhere.example"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), moved);
+    assert!(!home.path().join("credentials.toml").exists());
 }

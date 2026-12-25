@@ -358,6 +358,13 @@ pub(crate) fn open_remote(reg: &Registry, p: &Project) -> Result<RemoteBackend, 
     Ok(opened.backend)
 }
 
+// For a backend that is used on its own; `print_warnings` reports those of an `App`.
+pub(crate) fn print_remote_warnings(remote: &RemoteBackend) {
+    for warning in remote.drain_warnings() {
+        print_note(&format!("⚠ {warning}"));
+    }
+}
+
 pub(crate) fn project_error(project: &Project, err: BackendError) -> Box<dyn std::error::Error> {
     match SourceError::from_project(project, &err) {
         Some(err) => err.into(),
@@ -584,7 +591,12 @@ fn load_config_with_remote(
         BackendKind::Remote => {
             let cfg = match remote {
                 Some(r) => r.load_project(),
-                None => open_remote(reg, project)?.load_project(),
+                None => {
+                    let remote = open_remote(reg, project)?;
+                    let loaded = remote.load_project();
+                    print_remote_warnings(&remote);
+                    loaded
+                }
             }
             .map_err(|err| project_error(project, err))?;
             Ok((cfg, project.config_display()))

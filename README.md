@@ -184,8 +184,10 @@ forgets it here and changes nothing on the server. To attach a single project un
 own, use `cadet project add <id> --backend remote --url <url>`. See
 [docs/configuration.md](docs/configuration.md#sources).
 
-It listens on loopback unless you pass `--bind`. With `--db <file>` it serves a standalone
-database instead, which is what `Dockerfile`, `railway.toml` and `render.yaml` deploy.
+It listens on loopback unless you pass `--bind`. With `--db <file>`, with `CADET_SERVER_DB`, or
+when `./cadet.db` exists, it serves a standalone database instead, which is what `Dockerfile`,
+`railway.toml` and `render.yaml` deploy. It then listens on every network interface (`0.0.0.0`)
+over plain HTTP, with only the token to protect it: put TLS in front, or pass `--bind`.
 
 When the server is unreachable, `cadet ls` and `cadet show` warn on stderr and serve from the
 local `index.db` cache; writes, `--unowned`, and `--eligible` fail fast. See

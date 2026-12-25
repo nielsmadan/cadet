@@ -34,6 +34,15 @@ fn may_match(one: &Option<FolderId>, other: &Option<FolderId>) -> bool {
     one.is_none() || other.is_none() || one == other
 }
 
+// Replaces a file in one step, through a link if it is one. Its mode stays, except that a secret
+// file is never readable to others, not even while it is written.
+pub fn replace_file(path: &Path, text: &str, secret: bool) -> io::Result<()> {
+    let (folder, name) = split(path)?;
+    Folder::open(folder, None)
+        .and_then(|folder| folder.write(name, text, secret))
+        .map_err(|e| io::Error::new(e.kind(), format!("could not write {}: {e}", path.display())))
+}
+
 impl Place {
     pub fn new(store: PathBuf, config: PathBuf) -> Self {
         Self {
@@ -87,7 +96,8 @@ impl Place {
 
     pub fn write_config(&self, text: &str) -> io::Result<()> {
         let (folder, name) = self.config_folder()?;
-        folder.write(name, text)
+        folder.check_writable(name)?;
+        folder.write(name, text, false)
     }
 
     pub(crate) fn open(&self) -> io::Result<OpenPlace> {

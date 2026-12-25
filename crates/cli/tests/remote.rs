@@ -986,7 +986,7 @@ fn rejects_mismatched_backend_flags_and_missing_token_env() {
         ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("CADET_TEST_UNSET_ADD_TOKEN"));
+        .stderr(predicate::str::contains("--token-env is not set or empty"));
 }
 
 #[test]
@@ -1033,7 +1033,7 @@ fn readding_remote_project_against_new_url_does_not_leak_old_token_and_purges_ca
         ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("no remote token found"));
+        .stderr(predicate::str::contains("a token is required"));
 
     let creds_path = home.path().join("credentials.toml");
     let mut creds = std::fs::read_to_string(&creds_path).unwrap();
