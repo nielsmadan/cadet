@@ -563,3 +563,37 @@ fn leftover_tmp_file_is_swept_on_next_contended_use() {
 
     assert_locks_dir_clean(home.path(), "p");
 }
+
+#[cfg(unix)]
+#[test]
+fn live_waiters_behind_a_stopped_head_keep_their_order() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = queue_dir(home.path(), "p");
+    let out = home.path().join("order.txt");
+    let main_lock = lock_project_for(home.path(), "p", Duration::from_secs(5), |_| {}).unwrap();
+
+    let mut stopped = spawn_helper(home.path(), "p", &out, "stopped");
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 1);
+    let stop_status = Command::new("/bin/kill")
+        .arg("-STOP")
+        .arg(stopped.id().to_string())
+        .status()
+        .unwrap();
+    assert!(stop_status.success());
+
+    let mut first = spawn_helper(home.path(), "p", &out, "first");
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 2);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut second = spawn_helper(home.path(), "p", &out, "second");
+    wait_until(Duration::from_secs(5), || live_ticket_count(&queue) == 3);
+    // Released just after `first` last found the lock busy and before `second` looks again.
+    std::thread::sleep(Duration::from_millis(850));
+    drop(main_lock);
+
+    let first_done = first.wait().unwrap().success();
+    let second_done = second.wait().unwrap().success();
+    stopped.kill().unwrap();
+    stopped.wait().unwrap();
+    assert!(first_done && second_done);
+    assert_eq!(read_lines(&out), vec!["first", "second"]);
+}

@@ -181,8 +181,9 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   where each waiter holds an OS lock on its own ticket file, and gives up after ten seconds.
   A dead waiter's lock is released by the OS and its ticket is removed by the next waiter; a
   stopped or stalled head waiter is passed after the main lock is found free twice at least
-  500 ms apart with the same head (removing its ticket so later waiters do not pause again,
-  and re-queuing it at the end if it resumes). If the queue directory cannot
+  500 ms apart with the same head. Only that ticket is removed, so the waiters behind it keep
+  their order and each stopped waiter costs up to about a second once; one that resumes queues
+  again at the end. If the queue directory cannot
   be written, Cadet falls back to polling the lock file directly; if the system clock is set
   back, ticket order by name is momentarily out of order while mutual exclusion still holds.
   Concurrent adds each return the key of their own task. Interactive add prompts and

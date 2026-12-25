@@ -988,18 +988,15 @@ fn scan_ahead(queue_dir: &Path, own_name: &str) -> io::Result<(bool, Vec<String>
     Ok((own_present, ahead))
 }
 
-fn try_pass_stalled_waiters(
+fn drop_stalled_head(
     file: &std::fs::File,
     queue_dir: &Path,
-    ahead: &[String],
     tracker: &mut StallTracker,
-) -> io::Result<bool> {
+) -> io::Result<()> {
     match tracker.first_free {
         None => {
-            let grace =
-                QUEUE_STALL_GRACE.saturating_mul(u32::try_from(ahead.len()).unwrap_or(u32::MAX));
-            if tracker.since.elapsed() < grace {
-                return Ok(false);
+            if tracker.since.elapsed() < QUEUE_STALL_GRACE {
+                return Ok(());
             }
             match file.try_lock() {
                 Ok(()) => {
@@ -1009,24 +1006,23 @@ fn try_pass_stalled_waiters(
                 Err(TryLockError::WouldBlock) => tracker.since = Instant::now(),
                 Err(TryLockError::Error(error)) => return Err(error),
             }
-            Ok(false)
+            Ok(())
         }
         Some(first_free) => {
             if first_free.elapsed() < QUEUE_STALL_GRACE {
-                return Ok(false);
+                return Ok(());
             }
             match file.try_lock() {
                 Ok(()) => {
-                    // Remove passed tickets while holding the main lock so a stopped waiter costs one pause.
-                    for passed in ahead {
-                        let _ = std::fs::remove_file(queue_dir.join(passed));
-                    }
-                    Ok(true)
+                    // Only the head is known to be stalled; the waiters behind it keep their places.
+                    let _ = std::fs::remove_file(queue_dir.join(&tracker.head));
+                    let _ = file.unlock();
+                    Ok(())
                 }
                 Err(TryLockError::WouldBlock) => {
                     tracker.since = Instant::now();
                     tracker.first_free = None;
-                    Ok(false)
+                    Ok(())
                 }
                 Err(TryLockError::Error(error)) => Err(error),
             }
@@ -1129,16 +1125,9 @@ fn lock_file_for(
                     first_free: None,
                 }),
             };
-            match try_pass_stalled_waiters(&file, &queue_dir, &ahead, tracker) {
-                Ok(true) => {
-                    drop(ticket);
-                    return Ok(Some(file));
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    drop(ticket);
-                    return Err(error);
-                }
+            if let Err(error) = drop_stalled_head(&file, &queue_dir, tracker) {
+                drop(ticket);
+                return Err(error);
             }
             WAITER_POLL_INTERVAL
         };
