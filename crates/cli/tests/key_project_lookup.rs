@@ -170,6 +170,32 @@ impl Drop for LockedDir {
     }
 }
 
+#[cfg(unix)]
+struct LockedFile(PathBuf);
+
+#[cfg(unix)]
+impl LockedFile {
+    fn lock(path: PathBuf, content: &str) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&path, content).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = Self(path);
+        if std::fs::read_to_string(&guard.0).is_ok() {
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[test]
 fn folder_of_a_operates_on_key_of_b_across_all_commands_and_preserves_current_output() {
     let env = Env::new();
@@ -948,4 +974,216 @@ fn unreachable_source_does_not_break_local_project_and_cached_source_key_resolve
             && write_stderr.contains("nothing was changed"),
         "{write_stderr}"
     );
+}
+
+#[test]
+fn current_markdown_project_live_task_with_foreign_prefix_refuses_ambiguously() {
+    let env = Env::new();
+    let (cur_tasks, cur_repo) = env.add_markdown("cur", "CUR");
+    let (_old_tasks, old_repo) = env.add_markdown("old", "OLD");
+    env.ok(&old_repo, &["add", "Old project task"]);
+
+    let carried_uid = TaskUid::generate();
+    std::fs::write(
+        cur_tasks.join("OLD-1.md"),
+        format!(
+            "---\nuid: {}\nkey: OLD-1\ntitle: Carried in cur\nstate: todo\ncreated: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\n---\n",
+            carried_uid.as_str()
+        ),
+    )
+    .unwrap();
+
+    for args in [
+        vec!["show", "OLD-1"],
+        vec!["set", "OLD-1", "title=Should not change"],
+        vec!["done", "OLD-1"],
+        vec!["rm", "OLD-1"],
+    ] {
+        let err = env.fail(&cur_repo, &args, "OLD-1 matches multiple projects");
+        assert!(err.contains("cur/OLD-1"), "{err}");
+        assert!(err.contains("old/OLD-1"), "{err}");
+    }
+
+    assert_eq!(
+        env.show_json(&cur_repo, "cur/OLD-1")["task"]["title"],
+        "Carried in cur"
+    );
+    assert_eq!(
+        env.show_json(&cur_repo, "cur/OLD-1")["task"]["state"],
+        "todo"
+    );
+    assert_eq!(
+        env.show_json(&old_repo, "OLD-1")["task"]["title"],
+        "Old project task"
+    );
+    assert_eq!(env.show_json(&old_repo, "OLD-1")["task"]["state"], "todo");
+
+    std::fs::write(
+        cur_tasks.join("OLD-2.md"),
+        "---\nkey: OLD-2\ntitle: Unadopted dropped file\nstate: todo\n---\n",
+    )
+    .unwrap();
+    let unadopted_err = env.fail(
+        &cur_repo,
+        &["show", "OLD-2"],
+        "OLD-2 matches multiple projects",
+    );
+    assert!(
+        unadopted_err.contains("cur/OLD-2") && unadopted_err.contains("old/OLD-2"),
+        "{unadopted_err}"
+    );
+    std::fs::remove_file(cur_tasks.join("OLD-2.md")).unwrap();
+
+    let lone_uid = TaskUid::generate();
+    std::fs::write(
+        cur_tasks.join("LONE-1.md"),
+        format!(
+            "---\nuid: {}\nkey: LONE-1\ntitle: Unique carried task\nstate: todo\ncreated: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\n---\n",
+            lone_uid.as_str()
+        ),
+    )
+    .unwrap();
+    assert!(
+        env.ok(&cur_repo, &["show", "LONE-1"])
+            .contains("Unique carried task")
+    );
+    assert_eq!(env.ok(&cur_repo, &["done", "LONE-1"]), "LONE-1 done\n");
+
+    let old2_tasks = env.dir.path().join("old2-tasks");
+    std::fs::create_dir_all(&old2_tasks).unwrap();
+    std::fs::write(
+        old2_tasks.join("project.toml"),
+        "[project]\nid = \"old2\"\nname = \"Old2\"\nprefix = \"OLD\"\n\n[workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    env.ok(
+        &env.neutral_dir,
+        &[
+            "project",
+            "add",
+            "old2",
+            "--backend",
+            "markdown",
+            "--path",
+            old2_tasks.to_str().unwrap(),
+            "--force",
+        ],
+    );
+    let multi_err = env.fail(
+        &cur_repo,
+        &["show", "OLD-1"],
+        "OLD-1 matches multiple projects",
+    );
+    assert!(
+        multi_err.contains("cur/OLD-1")
+            && multi_err.contains("old/OLD-1")
+            && multi_err.contains("old2/OLD-1"),
+        "{multi_err}"
+    );
+
+    assert!(
+        env.ok(&cur_repo, &["show", "cur/OLD-1"])
+            .contains("Carried in cur")
+    );
+    assert!(
+        env.ok(&cur_repo, &["--project", "cur", "show", "OLD-1"])
+            .contains("Carried in cur")
+    );
+    assert_eq!(env.ok(&cur_repo, &["done", "cur/OLD-1"]), "OLD-1 done\n");
+    assert_eq!(
+        env.show_json(&cur_repo, "cur/OLD-1")["task"]["state"],
+        "done"
+    );
+    assert_eq!(env.show_json(&old_repo, "OLD-1")["task"]["state"], "todo");
+    assert_eq!(
+        env.ok(&cur_repo, &["--project", "cur", "rm", "OLD-1"]),
+        "OLD-1 removed\n"
+    );
+    assert_eq!(
+        env.show_json(&old_repo, "OLD-1")["task"]["title"],
+        "Old project task"
+    );
+    assert_eq!(env.show_json(&old_repo, "OLD-1")["task"]["state"], "todo");
+
+    env.ok(&env.neutral_dir, &["project", "rm", "old2"]);
+    #[cfg(unix)]
+    if let Some(_locked) = LockedFile::lock(
+        cur_tasks.join("LOCKED-1.md"),
+        "---\nkey: OLD-1\ntitle: Locked\nstate: todo\n---\n",
+    ) {
+        env.fail(
+            &cur_repo,
+            &["rm", "OLD-1"],
+            "cannot check whether OLD-1 belongs to current project `cur`",
+        );
+        assert_eq!(
+            env.show_json(&old_repo, "OLD-1")["task"]["title"],
+            "Old project task"
+        );
+    }
+}
+
+#[test]
+fn current_local_db_project_live_task_with_foreign_prefix_refuses_ambiguously() {
+    let env = Env::new();
+    let (db_path, cur_repo) = env.add_local_db("curdb", "OLD");
+    env.ok(&cur_repo, &["add", "Carried in local db"]);
+
+    let cfg_path = db_path.with_extension("toml");
+    let cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    let updated_cfg = cfg.replace("prefix = \"OLD\"", "prefix = \"CUR\"");
+    assert_ne!(cfg, updated_cfg);
+    std::fs::write(&cfg_path, updated_cfg).unwrap();
+
+    let (_old_tasks, old_repo) = env.add_markdown("old", "OLD");
+    env.ok(&old_repo, &["add", "Old project task"]);
+
+    for args in [
+        vec!["show", "OLD-1"],
+        vec!["set", "OLD-1", "title=Should not change"],
+        vec!["done", "OLD-1"],
+        vec!["rm", "OLD-1"],
+    ] {
+        let err = env.fail(&cur_repo, &args, "OLD-1 matches multiple projects");
+        assert!(err.contains("curdb/OLD-1"), "{err}");
+        assert!(err.contains("old/OLD-1"), "{err}");
+    }
+
+    assert_eq!(
+        env.show_json(&cur_repo, "curdb/OLD-1")["task"]["title"],
+        "Carried in local db"
+    );
+    assert_eq!(
+        env.show_json(&cur_repo, "curdb/OLD-1")["task"]["state"],
+        "todo"
+    );
+    assert_eq!(
+        env.show_json(&old_repo, "OLD-1")["task"]["title"],
+        "Old project task"
+    );
+    assert_eq!(env.show_json(&old_repo, "OLD-1")["task"]["state"], "todo");
+
+    assert!(
+        env.ok(&cur_repo, &["show", "curdb/OLD-1"])
+            .contains("Carried in local db")
+    );
+    assert!(
+        env.ok(&cur_repo, &["--project", "curdb", "show", "OLD-1"])
+            .contains("Carried in local db")
+    );
+    assert_eq!(env.ok(&cur_repo, &["done", "curdb/OLD-1"]), "OLD-1 done\n");
+    assert_eq!(
+        env.show_json(&cur_repo, "curdb/OLD-1")["task"]["state"],
+        "done"
+    );
+    assert_eq!(env.show_json(&old_repo, "OLD-1")["task"]["state"], "todo");
+    assert_eq!(
+        env.ok(&cur_repo, &["--project", "curdb", "rm", "OLD-1"]),
+        "OLD-1 removed\n"
+    );
+    assert_eq!(
+        env.show_json(&old_repo, "OLD-1")["task"]["title"],
+        "Old project task"
+    );
+    assert_eq!(env.show_json(&old_repo, "OLD-1")["task"]["state"], "todo");
 }

@@ -4,7 +4,7 @@ use cadet_backend_markdown::MarkdownBackend;
 use cadet_core::{Backend, ChangeSet, ProjectConfig, TaskFilter, TaskKey, TransferRecords};
 use cadet_registry::{BackendKind, Project, Registry};
 use cadet_store_sqlite::{SqliteIndex, TaskSummary};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Error = Box<dyn std::error::Error>;
 
@@ -70,12 +70,18 @@ struct PrefixScan {
     unreadable: Vec<String>,
 }
 
+struct CurrentLiveKeys {
+    keys: BTreeSet<TaskKey>,
+    incomplete: Option<String>,
+}
+
 struct LookupCache<'a> {
     reg: &'a Registry,
     index: Option<Option<SqliteIndex>>,
     source_projects: Option<(Vec<Project>, Vec<String>)>,
     current_prefix: Option<Result<Option<String>, String>>,
     current_transfers: Option<Result<TransferRecords, String>>,
+    current_live_keys: Option<Result<CurrentLiveKeys, String>>,
     prefix_scans: BTreeMap<(Option<String>, String), PrefixScan>,
     qualified_projects: BTreeMap<String, Project>,
 }
@@ -88,6 +94,7 @@ impl<'a> LookupCache<'a> {
             source_projects: None,
             current_prefix: None,
             current_transfers: None,
+            current_live_keys: None,
             prefix_scans: BTreeMap::new(),
             qualified_projects: BTreeMap::new(),
         }
@@ -127,6 +134,33 @@ impl<'a> LookupCache<'a> {
         }
         match self.current_transfers.as_ref().expect("populated above") {
             Ok(transfers) => Ok(transfers_contain_key(transfers, key)),
+            Err(err) => Err(err.clone()),
+        }
+    }
+
+    fn current_has_live_key(&mut self, cur: &Project, key: &TaskKey) -> Result<bool, String> {
+        if cur.backend == BackendKind::Remote {
+            let Some(index) = self.index().map_err(|e| e.to_string())? else {
+                return Ok(false);
+            };
+            return index
+                .find_by_key(&cur.id, key)
+                .map(|found| found.is_some())
+                .map_err(|e| e.to_string());
+        }
+        if self.current_live_keys.is_none() {
+            self.current_live_keys = Some(load_project_live_keys(cur));
+        }
+        match self.current_live_keys.as_ref().expect("populated above") {
+            Ok(loaded) => {
+                if loaded.keys.contains(key) {
+                    Ok(true)
+                } else if let Some(detail) = &loaded.incomplete {
+                    Err(detail.clone())
+                } else {
+                    Ok(false)
+                }
+            }
             Err(err) => Err(err.clone()),
         }
     }
@@ -281,27 +315,30 @@ fn load_project_transfers(project: &Project) -> Result<TransferRecords, String> 
     }
 }
 
-fn project_has_live_key(
-    cache: &mut LookupCache<'_>,
-    project: &Project,
-    key: &TaskKey,
-) -> Result<bool, String> {
-    let place = match project.backend {
-        BackendKind::Remote => {
-            let Some(index) = cache.index().map_err(|e| e.to_string())? else {
-                return Ok(false);
-            };
-            return index
-                .find_by_key(&project.id, key)
-                .map(|found| found.is_some())
-                .map_err(|e| e.to_string());
+fn frontmatter_key(raw: &str) -> Option<TaskKey> {
+    let mut lines = raw.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
         }
-        BackendKind::Markdown | BackendKind::LocalDb => project
-            .place()
-            .ok_or_else(|| format!("project `{}` has no path", project.id))?,
-    };
+        if let Some(rest) = trimmed.strip_prefix("key:") {
+            let val = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+            return TaskKey::parse(val);
+        }
+    }
+    None
+}
+
+fn load_project_live_keys(project: &Project) -> Result<CurrentLiveKeys, String> {
+    let place = project
+        .place()
+        .ok_or_else(|| format!("project `{}` has no path", project.id))?;
     let scan = match project.backend {
-        BackendKind::Markdown => MarkdownBackend::new(place.store)
+        BackendKind::Markdown => MarkdownBackend::new(place.store.clone())
             .scan(None)
             .map_err(|e| e.to_string())?,
         BackendKind::LocalDb => LocalDbBackend::open_read_only(&place)
@@ -310,10 +347,38 @@ fn project_has_live_key(
             .map_err(|e| e.to_string())?,
         BackendKind::Remote => unreachable!(),
     };
-    let ChangeSet::Snapshot { tasks, .. } = scan else {
-        return Ok(false);
+    let ChangeSet::Snapshot {
+        snapshot, tasks, ..
+    } = scan
+    else {
+        return Ok(CurrentLiveKeys {
+            keys: BTreeSet::new(),
+            incomplete: None,
+        });
     };
-    Ok(tasks.values().any(|task| task.key == *key))
+    let mut keys: BTreeSet<TaskKey> = tasks.values().map(|task| task.key.clone()).collect();
+    keys.extend(snapshot.unreadable_keys);
+    let mut incomplete = (!snapshot.complete).then(|| {
+        format!(
+            "project `{}` has unreadable or unmaterialised files",
+            project.id
+        )
+    });
+    if project.backend == BackendKind::Markdown {
+        for obs in snapshot.observed.iter().filter(|o| o.uid.is_none()) {
+            match std::fs::read_to_string(place.store.join(&obs.path)) {
+                Ok(raw) => {
+                    if let Some(k) = frontmatter_key(&raw) {
+                        keys.insert(k);
+                    }
+                }
+                Err(err) => {
+                    incomplete.get_or_insert_with(|| format!("{}: {err}", obs.path));
+                }
+            }
+        }
+    }
+    Ok(CurrentLiveKeys { keys, incomplete })
 }
 
 fn cached_prefix_matches(
@@ -511,7 +576,7 @@ fn resolve_explicit_project(
         });
     }
     let scan = cache.scan_projects_for_prefix(&key.prefix, Some(&cur.id))?;
-    if scan.matches.is_empty() || !matches!(project_has_live_key(cache, cur, key), Ok(false)) {
+    if scan.matches.is_empty() || !matches!(cache.current_has_live_key(cur, key), Ok(false)) {
         return Ok(ResolvedProjectKey {
             project: cur.clone(),
             key: raw_key.to_string(),
@@ -607,6 +672,24 @@ fn resolve_by_prefix(
 ) -> Result<ResolvedProjectKey, Error> {
     let exclude = current.map(|p| p.id.as_str());
     let scan = cache.scan_projects_for_prefix(&key.prefix, exclude)?;
+    if !scan.matches.is_empty()
+        && let Some(cur) = current
+    {
+        match cache.current_has_live_key(cur, key) {
+            Ok(true) => {
+                let mut ways = Vec::with_capacity(scan.matches.len() + 1);
+                ways.push(format!("{}/{key}", cur.id));
+                ways.extend(scan.matches.iter().map(|p| format!("{}/{key}", p.id)));
+                return Err(format!(
+                    "{key} matches multiple projects — write {}",
+                    ways.join(", ")
+                )
+                .into());
+            }
+            Ok(false) => {}
+            Err(err) => return Err(unreadable_current_error(key, &cur.id, &err)),
+        }
+    }
     match scan.matches.as_slice() {
         [only] => Ok(ResolvedProjectKey {
             project: only.clone(),

@@ -132,14 +132,6 @@ fn specificity(pattern: &Path) -> (usize, usize) {
     (literal, parts.len())
 }
 
-/// The single place project selection is decided. `main.rs` and
-/// `cadet project which` both call this rather than each implementing the
-/// precedence — two copies of one rule is the defect this codebase has
-/// produced twenty-one times.
-///
-/// Precedence: `--project`, then `CADET_PROJECT`, then a directory match,
-/// then the registry default. A flag the user typed always beats a directory
-/// they merely happen to be standing in.
 pub fn no_project_error(reg: &Registry) -> String {
     if reg.projects.is_empty() && reg.sources.is_empty() {
         "no project configured — run `cadet project add <id>`".to_string()
@@ -151,6 +143,14 @@ pub fn no_project_error(reg: &Registry) -> String {
     }
 }
 
+/// The single place project selection is decided. `main.rs` and
+/// `cadet project which` both call this rather than each implementing the
+/// precedence — two copies of one rule is the defect this codebase has
+/// produced twenty-one times.
+///
+/// Precedence: `--project`, then `CADET_PROJECT`, then a directory match,
+/// then the registry default. A flag the user typed always beats a directory
+/// they merely happen to be standing in.
 pub fn resolve(
     reg: &Registry,
     project_flag: Option<&str>,
