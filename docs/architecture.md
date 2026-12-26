@@ -42,7 +42,7 @@ the same thing as the disposable index.
 | `sources` | Other machines' projects: asking a source what it serves, the saved listing, `credentials.toml`, adding and removing sources, and opening any project as an `App` | `app`, `registry`, `backend-remote`, `store-sqlite` |
 | `cli` | The `cadet` binary: project selection, argument parsing, output | all client crates |
 | `server` | The `cadet-server` HTTP server (`axum`, `tokio`), bearer auth middleware, async `Storage` trait, standalone WAL SQLite storage, and storage over the machine's configured projects | `core`, `remote-protocol`, `registry`, `app`, `rusqlite`, `axum`, `tokio` |
-| `desktop` | The `cadet-desktop` GPUI app: a worker thread for local projects and one for each source (`CadetWorker`), debounced Markdown watcher, list/detail/create views, `gpui-shortcutkit` bindings | `core`, `app`, `registry`, `sources`, `store-sqlite`, GPUI |
+| `desktop` | The `cadet-desktop` GPUI app: a bounded worker pool for local projects and per-source threads (`CadetWorker`), a debounced Markdown watcher and local-db stamp checks, list/detail/create views, `gpui-shortcutkit` bindings | `core`, `app`, `registry`, `sources`, `store-sqlite`, GPUI |
 
 `App` sees backends only through `Box<dyn Backend>`. The index has no trait: `App` holds the
 concrete `SqliteIndex`, and `core` defines only the `IndexView` and `IndexEntry` it reads
@@ -87,15 +87,36 @@ otherwise stays a thin caller of `App`. The server applies client writes through
   back to the cached `project_configs` row in `index.db` via `App::load_cached_project`
   (`list_project_offline` and `show_task_cached`).
 - **Desktop runs no Cadet I/O on the UI thread.** `CadetWorker` (`crates/desktop/src/worker.rs`)
-  runs all local projects on one FIFO thread and each `backend = "remote"` entry on a thread of its
-  own. A source has two, one for its projects and one that asks what it serves, so a request that
-  hangs does not hold up finding out that the source is gone. Changes to sources run on another.
-  Task changes go ahead of coalesced refreshes. A source that does not answer delays only itself.
-  Reading its last known state (`App::cached_list`, `App::cached_detail`) needs neither the
-  source nor its project lock and runs on the local thread. When a request about a project gets no
+  runs local projects on a bounded thread pool (up to 4 threads, spawned on demand) and each
+  `backend = "remote"` entry on a thread of its own. Within one local project jobs stay in FIFO
+  order and never overlap, while different local projects run side by side so one locked project
+  does not hold up the others; a cross-project link reserves both named projects without deadlock,
+  while undo and single-project commands reserve only their own project. Workspace refreshes probe unlocked projects
+  sequentially in Phase 1 to limit `index.db` write contention and probe locked ones in parallel
+  in Phase 2; any local refresh that times out on a project lock retries automatically with
+  growing pauses (1 s up to 30 s) and clears its error banner once the lock frees. Every worker
+  job runs inside `catch_unwind`: a crashed write is never tried twice, reports whether it was not
+  saved (before the write began) or may not have been saved (during or after the write) with the
+  task's name in a persistent banner that stays until dismissed (with a repeat count so no loss is
+  dropped or hidden, and in Preferences for source settings) while keeping typed form text,
+  refreshes that project, and continues with the next job. A crashed refresh does not start another
+  refresh.
+  A source has two threads, one for its projects and one that asks what it serves, so a request
+  that hangs does not hold up finding out that the source is gone. Changes to sources run on
+  another. Task changes go ahead of coalesced refreshes. A source that does not answer delays only
+  itself. Reading its last known state (`App::cached_list`, `App::cached_detail`) needs neither the
+  source nor its project lock and runs on the local pool. When a request about a project gets no
   answer, the thread asks the source for its list once, which tells one unavailable project from
   a source that is gone. In that case the commands waiting for it are answered with the
   error; none is sent again by itself.
+- **Desktop watches Markdown projects and compares `local-db` stamps.** `ProjectWatcher`
+  (`crates/desktop/src/watcher.rs`) watches Markdown project folders recursively. `local-db`
+  projects are compared every 2 seconds off the UI thread rather than watched with FSEvents,
+  because FSEvents drops events under load: when at least one `local-db` project is configured, a
+  background timer reads `DbStamp` (`crates/desktop/src/db_stamp.rs`: device, inode, size, and
+  modification time of the database, non-empty `-wal`, and sibling `.toml`) and requests one
+  refresh per newly observed stamp so the app's own writes, read-only opens, and persistently
+  broken or locked databases do not cause refresh loops.
 - **Closing the desktop window or quitting asks about what would be lost.** Unsaved text in the
   window, the New Task form or the source form in Preferences can be saved, dropped or kept open.
   A change without an answer, adding or removing a source included, is shown until it has one or
@@ -113,7 +134,8 @@ otherwise stays a thin caller of `App`. The server applies client writes through
   since, or undo refuses, the worker changes nothing and answers with a question
   (`crates/desktop/src/views/undo.rs`), and the reply names the change that was shown. The window
   refuses to undo while a change has no answer yet, because behind a change that fails the undo
-  would take back the one before it.
+  would take back the one before it; in a smart view it follows the order in which the user made
+  changes rather than worker completion order.
 - **A desktop job holds a project lock only while it runs.** It takes `Registry::lock_tasks` for
   its project and drops it when it is done, so CLI commands wait for one job at most. Both `SqliteIndex` and `LocalDbBackend` enable
   `busy_timeout(5s)`, `PRAGMA journal_mode = WAL`, and `BEGIN IMMEDIATE` write transactions.
@@ -213,12 +235,14 @@ at least once, so command latency grows with the folder size.
   tasks with the same keys.
 - `crates/app/tests/reconcile.rs` and `crates/cli/tests/cli.rs`: end-to-end behaviour of
   reconciliation and of each command.
-- `crates/desktop/tests/e2e.rs` and `crates/desktop/src/`: headless GPUI (`#[gpui::test]`)
-  coverage for `gpui-shortcutkit` bindings (`CTX_LIST` / `CTX_DETAIL` mutual exclusion,
-  `shift+/` legend, `shift+cmd+backspace` delete, `WindowKeyboardOwnership`, `FocusGateConfig`,
-  rebind persistence), full-pane list/detail/quick-create flows, `CadetAssets` icon resolution,
-  corrupt-prefs save blocking, and live watcher refreshes (`ProjectWatcher::new_polling` for
-  deterministic test delivery).
+- `crates/desktop/tests/e2e.rs`, `crates/desktop/tests/worker_resilience.rs`, and
+  `crates/desktop/src/`: headless GPUI (`#[gpui::test]`) coverage for `gpui-shortcutkit` bindings
+  (`CTX_LIST` / `CTX_DETAIL` mutual exclusion, `shift+/` legend, `shift+cmd+backspace` delete,
+  `WindowKeyboardOwnership`, `FocusGateConfig`, rebind persistence), full-pane
+  list/detail/quick-create flows, `CadetAssets` icon resolution, corrupt-prefs save blocking,
+  worker crash isolation, lock-free cross-project concurrency and lock-timeout retries, and live
+  watcher refreshes (`ProjectWatcher::new_polling` for deterministic test delivery) and `local-db`
+  stamp comparisons.
 
 ## Why
 

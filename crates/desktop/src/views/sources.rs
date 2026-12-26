@@ -115,6 +115,12 @@ impl SourceEditor {
             ProblemKind::NoToken => {
                 "No token is stored for this address. Enter the token of its server.".into()
             }
+            _ if problem.may_be_saved => {
+                format!(
+                    "This source change may not have been saved: {}",
+                    problem.detail
+                )
+            }
             _ => problem.detail.clone(),
         }
     }
@@ -361,9 +367,14 @@ impl SourcesView {
     ) {
         if self.removing.as_deref() == Some(name) {
             self.removing = None;
-            self.error = result
-                .err()
-                .map(|problem| format!("{name} was not removed: {}", problem.detail));
+            self.error = result.err().map(|problem| {
+                let verb = if problem.may_be_saved {
+                    "may not have been removed"
+                } else {
+                    "was not removed"
+                };
+                format!("{name} {verb}: {}", problem.detail)
+            });
         } else if let Some(editor) = self.editor.as_mut().filter(|editor| {
             editor
                 .saving

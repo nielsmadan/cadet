@@ -22,6 +22,7 @@ pub enum ProblemKind {
 pub struct RemoteProblem {
     pub kind: ProblemKind,
     pub detail: String,
+    pub may_be_saved: bool,
 }
 
 impl RemoteProblem {
@@ -29,7 +30,13 @@ impl RemoteProblem {
         Self {
             kind,
             detail: detail.into(),
+            may_be_saved: false,
         }
+    }
+
+    pub fn with_may_be_saved(mut self, may_be_saved: bool) -> Self {
+        self.may_be_saved = may_be_saved;
+        self
     }
 
     // Problems of the connection or its settings, which every project of a source shares.
