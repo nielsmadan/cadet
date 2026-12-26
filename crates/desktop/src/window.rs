@@ -2284,10 +2284,10 @@ impl CadetWindow {
             .collect()
     }
 
-    fn sync_quick_create_projects(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_quick_create_projects(&self, cx: &mut Context<Self>) {
         if let Some(view) = self.quick_create_view() {
             let projects = self.create_project_options();
-            view.update(cx, |v, cx| v.sync_projects(projects, window, cx));
+            view.update(cx, |v, cx| v.sync_projects(projects, cx));
         }
     }
 
@@ -3831,7 +3831,7 @@ impl CadetWindow {
                 result,
             } => {
                 self.handle_source_refreshed(&name, requested, result, cx);
-                self.sync_quick_create_projects(window, cx);
+                self.sync_quick_create_projects(cx);
             }
             WorkerEvent::SourceSaved { name, result } => {
                 if result.is_ok() {
@@ -3860,7 +3860,7 @@ impl CadetWindow {
                     self.ask_new_sources(cx);
                     self.sync_watcher_roots();
                     self.schedule_grace_timer(window, cx);
-                    self.sync_quick_create_projects(window, cx);
+                    self.sync_quick_create_projects(cx);
                     if let Some(project_id) = self
                         .detail_editor
                         .as_ref()

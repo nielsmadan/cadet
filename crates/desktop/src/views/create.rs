@@ -328,6 +328,7 @@ pub fn open_quick_create_modal(
 pub struct QuickCreateView {
     projects: Vec<CreateProjectOption>,
     selected_project_idx: usize,
+    retained_unavailable_project: Option<String>,
     global_due_default: Option<String>,
     today: jiff::civil::Date,
     palette: CadetPalette,
@@ -496,6 +497,7 @@ impl QuickCreateView {
         let mut this = Self {
             projects: ctx.projects,
             selected_project_idx,
+            retained_unavailable_project: None,
             global_due_default: ctx.global_due_default,
             today: ctx.today,
             palette: ctx.palette,
@@ -587,24 +589,17 @@ impl QuickCreateView {
         &self.selected_tags
     }
 
-    pub fn sync_projects(
-        &mut self,
-        projects: Vec<CreateProjectOption>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if projects.is_empty() {
-            for proj in &mut self.projects {
-                proj.config = None;
-                proj.error = Some(format!("Project `{}` is no longer available.", proj.id));
-            }
-            cx.notify();
-            return;
-        }
-        let prev_id = self.selected_project().id.clone();
+    pub fn set_state(&mut self, state: impl Into<String>, cx: &mut Context<Self>) {
+        self.state = state.into();
+        cx.notify();
+    }
+
+    pub fn sync_projects(&mut self, projects: Vec<CreateProjectOption>, cx: &mut Context<Self>) {
+        let mut prev = self.selected_project().clone();
         self.projects = projects;
-        if let Some(idx) = self.projects.iter().position(|p| p.id == prev_id) {
+        if let Some(idx) = self.projects.iter().position(|p| p.id == prev.id) {
             self.selected_project_idx = idx;
+            self.retained_unavailable_project = None;
             if let Some(cfg) = self.projects[idx].config.as_ref()
                 && !cfg.workflow.states.iter().any(|s| s == &self.state)
             {
@@ -612,12 +607,12 @@ impl QuickCreateView {
             }
             self.refresh_due_preview(cx);
         } else {
-            let fallback = self
-                .projects
-                .iter()
-                .position(|p| p.config.is_some())
-                .unwrap_or(0);
-            self.select_project(fallback, window, cx);
+            let prev_id = prev.id.clone();
+            prev.config = None;
+            prev.error = Some(format!("Project `{prev_id}` is no longer available."));
+            self.projects.insert(0, prev);
+            self.selected_project_idx = 0;
+            self.retained_unavailable_project = Some(prev_id);
         }
         cx.notify();
     }
@@ -733,14 +728,16 @@ impl QuickCreateView {
         if self.selected_project_idx != project_idx {
             self.select_project(project_idx, window, cx);
         }
-        let valid_state = self.projects[project_idx]
+        let valid_state = self
+            .selected_project()
             .config
             .as_ref()
             .is_some_and(|c| c.workflow.states.iter().any(|s| s == &snapshot.state));
         if valid_state {
             self.state = snapshot.state;
         } else {
-            self.state = self.projects[project_idx]
+            self.state = self
+                .selected_project()
                 .config
                 .as_ref()
                 .map(|c| c.workflow.initial.clone())
@@ -999,9 +996,19 @@ impl QuickCreateView {
         &self.projects[self.selected_project_idx]
     }
 
-    fn select_project(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_project(&mut self, mut idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx >= self.projects.len() {
             return;
+        }
+        if let Some(retained_id) = self.retained_unavailable_project.as_deref()
+            && self.projects[idx].id != retained_id
+            && let Some(removed_idx) = self.projects.iter().position(|p| p.id == retained_id)
+        {
+            self.projects.remove(removed_idx);
+            if removed_idx < idx {
+                idx -= 1;
+            }
+            self.retained_unavailable_project = None;
         }
         self.selected_project_idx = idx;
         self.state = self.projects[idx]

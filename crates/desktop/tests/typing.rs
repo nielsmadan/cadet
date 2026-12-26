@@ -840,7 +840,7 @@ fn body_edit_cmd_enter_with_preferences_open_returns_focus_to_page(cx: &mut Test
 
 #[gpui::test]
 fn create_more_refuses_restore_when_project_is_removed(cx: &mut TestAppContext) {
-    let mut app = App::with_remote(cx);
+    let mut app = App::with_remote_required_field(cx, true);
     app.desk
         .act(|w, window, cx| w.open_quick_create(window, cx));
     let form = app
@@ -855,10 +855,24 @@ fn create_more_refuses_restore_when_project_is_removed(cx: &mut TestAppContext) 
     });
 
     app.type_text("Orphan draft");
+    app.desk.cx.update(|window, cx| {
+        form.update(cx, |f, cx| {
+            f.required_field_input("owner")
+                .unwrap()
+                .update(cx, |s, cx| s.set_value("alice", window, cx));
+        });
+    });
     app.machines.set_mode(Mode::Held);
     app.desk.keys("cmd-enter");
 
-    app.type_text("Local task");
+    app.type_text("Unsent work task");
+    app.desk.cx.update(|window, cx| {
+        form.update(cx, |f, cx| {
+            f.required_field_input("owner")
+                .unwrap()
+                .update(cx, |s, cx| s.set_value("bob", window, cx));
+        });
+    });
     app.machines.set_mode(Mode::WorkBusy);
     app.desk
         .wait("failing create to settle", |w| w.active_requests() == 0);
@@ -867,15 +881,41 @@ fn create_more_refuses_restore_when_project_is_removed(cx: &mut TestAppContext) 
         vec!["Orphan draft".to_string()]
     );
 
+    let own_count_before = app
+        .desk
+        .read(|w| w.model().project_snapshot(OWN).unwrap().tasks.len());
     let service = CadetService::new(app.machines.mac());
     service.remove_source("studio").unwrap();
     app.desk.act(|w, _, cx| w.request_refresh_workspace(cx));
     app.desk.wait("source removal reflected in workspace", |w| {
         w.model().project_snapshot(WORK).is_none()
     });
+
+    let (proj, title, owner) = form.read_with(&app.desk.cx, |f, cx| {
+        (
+            f.selected_project_id().to_string(),
+            f.title_input().read(cx).value().to_string(),
+            f.required_field_input("owner")
+                .unwrap()
+                .read(cx)
+                .value()
+                .to_string(),
+        )
+    });
+    assert_eq!(proj, WORK, "open form must keep its selected project");
+    assert_eq!(title, "Unsent work task");
+    assert_eq!(owner, "bob");
+
+    app.desk.keys("cmd-enter");
     assert_eq!(
-        form.read_with(&app.desk.cx, |f, _| f.selected_project_id().to_string()),
-        OWN
+        app.desk
+            .read(|w| w.model().project_snapshot(OWN).unwrap().tasks.len()),
+        own_count_before,
+        "Cmd+Enter must not create a task in another project"
+    );
+    assert!(
+        form.read_with(&app.desk.cx, |f, _| f.form_error().map(String::from))
+            .is_some_and(|e| e.contains("no longer available"))
     );
 
     app.desk.click("create-restore-draft-0");
@@ -885,7 +925,7 @@ fn create_more_refuses_restore_when_project_is_removed(cx: &mut TestAppContext) 
             .read(cx)
             .value()
             .to_string()),
-        "Local task",
+        "Unsent work task",
         "manual Restore must refuse and keep newer text untouched when project is gone"
     );
     assert_eq!(
@@ -896,4 +936,124 @@ fn create_more_refuses_restore_when_project_is_removed(cx: &mut TestAppContext) 
         form.read_with(&app.desk.cx, |f, _| f.form_error().map(String::from))
             .is_some_and(|e| e.contains("no longer available"))
     );
+
+    app.desk.cx.update(|window, cx| {
+        form.update(cx, |f, cx| f.select_project_by_id(OWN, window, cx));
+    });
+    assert_eq!(
+        form.read_with(&app.desk.cx, |f, _| f.selected_project_id().to_string()),
+        OWN
+    );
+}
+
+#[gpui::test]
+fn create_more_restores_other_project_draft_while_selected_project_is_removed(
+    cx: &mut TestAppContext,
+) {
+    let mut app = App::with_remote(cx);
+    app.desk
+        .act(|w, window, cx| w.open_quick_create(window, cx));
+    let form = app
+        .desk
+        .read(|w| w.quick_create_view())
+        .expect("quick create open");
+    app.desk.cx.update(|window, cx| {
+        form.update(cx, |f, cx| {
+            f.select_project_by_id(WORK, window, cx);
+            f.set_create_more(true, cx);
+        });
+    });
+
+    app.type_text("Work draft");
+    app.machines.set_mode(Mode::Held);
+    app.desk.keys("cmd-enter");
+
+    app.desk.cx.update(|window, cx| {
+        form.update(cx, |f, cx| f.select_project_by_id(OWN, window, cx));
+    });
+    app.type_text("Own draft");
+    app.machines.set_mode(Mode::WorkBusy);
+    app.desk
+        .wait("failing create to settle", |w| w.active_requests() == 0);
+
+    app.desk.click("create-restore-draft-0");
+    assert_eq!(
+        form.read_with(&app.desk.cx, |f, _| f.selected_project_id().to_string()),
+        WORK
+    );
+    assert_eq!(
+        form.read_with(&app.desk.cx, |f, _| f.failed_draft_titles()),
+        vec!["Own draft".to_string()]
+    );
+
+    let service = CadetService::new(app.machines.mac());
+    service.remove_source("studio").unwrap();
+    app.desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    app.desk.wait("source removal reflected in workspace", |w| {
+        w.model().project_snapshot(WORK).is_none()
+    });
+    assert_eq!(
+        form.read_with(&app.desk.cx, |f, _| f.selected_project_id().to_string()),
+        WORK
+    );
+
+    app.desk.click("create-restore-draft-0");
+    assert_eq!(
+        form.read_with(&app.desk.cx, |f, _| f.selected_project_id().to_string()),
+        OWN
+    );
+    assert_eq!(
+        form.read_with(&app.desk.cx, |f, cx| f
+            .title_input()
+            .read(cx)
+            .value()
+            .to_string()),
+        "Own draft"
+    );
+}
+
+#[gpui::test]
+fn create_form_keeps_fields_and_state_across_workspace_refresh(cx: &mut TestAppContext) {
+    let mut app = App::with_remote_required_field(cx, true);
+    app.desk
+        .act(|w, window, cx| w.open_quick_create(window, cx));
+    let form = app
+        .desk
+        .read(|w| w.quick_create_view())
+        .expect("quick create open");
+    app.desk.cx.update(|window, cx| {
+        form.update(cx, |f, cx| {
+            f.select_project_by_id(WORK, window, cx);
+            f.set_state("doing", cx);
+        });
+    });
+    app.type_text("Keep me");
+    app.desk.cx.update(|window, cx| {
+        form.update(cx, |f, cx| {
+            f.required_field_input("owner")
+                .unwrap()
+                .update(cx, |s, cx| s.set_value("alice", window, cx));
+        });
+    });
+
+    app.desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    app.desk
+        .wait("workspace refresh to settle", |w| w.active_requests() == 0);
+
+    let (proj, title, state, owner) = form.read_with(&app.desk.cx, |f, cx| {
+        (
+            f.selected_project_id().to_string(),
+            f.title_input().read(cx).value().to_string(),
+            f.selected_state().to_string(),
+            f.required_field_input("owner")
+                .unwrap()
+                .read(cx)
+                .value()
+                .to_string(),
+        )
+    });
+    assert_eq!(proj, WORK);
+    assert_eq!(title, "Keep me");
+    assert_eq!(state, "doing");
+    assert_eq!(owner, "alice");
 }
