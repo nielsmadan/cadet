@@ -1839,7 +1839,7 @@ mod tests {
             .map(|n| sample_row("p", &format!("u-{n}"), n, &format!("Task {n}"), "todo"))
             .collect();
         let mut ship_task = sample_row("p", "u-121", 121, "Ship desktop", "todo");
-        ship_task.summary.key = TaskKey::new("CADE", 12);
+        ship_task.summary.key = TaskKey::new("CADET", 12);
         ship_task
             .summary
             .fields
@@ -1899,12 +1899,12 @@ mod tests {
         let window_id = window.window_id();
         cx.read(|cx| {
             let palette = runtime.palette.read(cx);
-            for query in ["sd", "cade 12", "alice-unique", "Task 115"] {
+            for query in ["sd", "cadet 12", "alice-unique", "Task 115"] {
                 let scored = palette.scored_commands(query, window_id, cx);
                 let expected = if query == "Task 115" {
                     "PRJ-115 · Task 115"
                 } else {
-                    "CADE-12 · Ship desktop"
+                    "CADET-12 · Ship desktop"
                 };
                 assert!(
                     scored

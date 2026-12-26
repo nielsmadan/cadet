@@ -1,8 +1,6 @@
 target/
 .git/
 dist/
-.beads/
-.gc/
 docs/plans/
 __pycache__/
 .DS_Store

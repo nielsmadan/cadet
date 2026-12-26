@@ -100,10 +100,10 @@ cannot be reached, its tasks stay readable and editing them is off. See
 Link two tasks by key — either in the same project or in another local project on the same machine (pass `<project>/<key>` when a prefix is shared):
 
 ```bash
-cadet depends add FLEET-71 FLEET-52
-cadet depends add FLEET-71 CADET-4
-cadet show FLEET-71
-cadet depends remove FLEET-71 FLEET-52
+cadet depends add DEMO-71 DEMO-52
+cadet depends add DEMO-71 WORK-4
+cadet show DEMO-71
+cadet depends remove DEMO-71 DEMO-52
 ```
 
 A task waits until every direct prerequisite is in a state listed in the prerequisite's owning project's
@@ -200,8 +200,8 @@ and use its key and UID with the project's own state names. For a workflow with 
 and `doing`:
 
 ```bash
-cadet claim FLEET-1 --uid "$uid" --owner alice --from ready --to doing --json
-cadet release FLEET-1 --uid "$uid" --owner alice --from doing --to ready --json
+cadet claim DEMO-1 --uid "$uid" --owner alice --from ready --to doing --json
+cadet release DEMO-1 --uid "$uid" --owner alice --from doing --to ready --json
 ```
 
 Claim succeeds only when the UID and current state match, `owner` is absent, and the task

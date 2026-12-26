@@ -1,24 +1,7 @@
 /target
 .mise.local.toml
-
-# Beads / Dolt files (added by bd init)
-.dolt/
 *.db
-.beads-credential-key
-.beads/proxieddb/
-
-/.gc/
-.beads/formulas/
-.beads/routes.jsonl
-.claude/skills/.gc-skill-ownership.json
-.claude/skills/core.gc-*
-.claude/skills/gascity.*
 docs/superpowers/
-.codex/hooks.json
-.codex/skills/.gc-skill-ownership.json
-.codex/skills/core.gc-*
-.codex/skills/gascity.*
-.beads/interactions.jsonl
 /dist
 /.dist-stage.*
 /.dist-old.*

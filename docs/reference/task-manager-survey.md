@@ -10,7 +10,6 @@ Verified 2026-08-15 against official product and API documentation. This is a co
 | Todoist | Workspace -> project -> section -> task tree | Personal projects nest three indent levels. Team projects use flat, non-nestable folders. Sections are flat within a project. Tasks support deeper nesting than Cadet should artificially cap. |
 | Linear | Workspace -> initiative graph -> project -> milestone -> issue tree | Initiatives nest up to five levels and may have multiple parents. Projects themselves are flat. Milestones group issues within projects. |
 | GitHub Issues | Organization/repository -> issue tree; Projects collect issues across repositories | Sub-issues form a hierarchy. Projects are flexible views/collections rather than issue containers. Repository identity remains significant. |
-| Beads | Repository-scoped issue graph with parent-child, blocking, related, and discovered-from edges | No separate project field in the documented issue model. Parent-child structure and labels provide most grouping. Blocking dependencies are distinct from hierarchy. |
 
 These systems justify keeping four Cadet concepts separate:
 
@@ -81,7 +80,6 @@ Cadet should keep an expressive internal task model and make connector limitatio
 - [Linear milestones](https://linear.app/docs/project-milestones)
 - [GitHub sub-issues](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/adding-sub-issues)
 - [GitHub sub-issue REST API](https://docs.github.com/en/rest/issues/sub-issues)
-- [Beads issue model](https://github.com/gastownhall/beads/blob/d1e725d9f35ba307518551b4e61b3d504fb41ec5/docs/core-concepts/issues.md)
 - [GitLab Work Item migration guide](https://docs.gitlab.com/api/graphql/epic_work_items_api_migration_guide/)
 - [Asana webhooks](https://developers.asana.com/docs/webhooks-guide)
 - [Taskwarrior integration guidance](https://taskwarrior.org/docs/3rd-party/)

@@ -1,6 +1,5 @@
 # Cadet docs
 
-Open work is tracked as tasks in the Cadet project `cadet` (keys `CADE-n`), not in this tree.
 Current gaps in the code are listed in [limitations.md](limitations.md).
 
 | To understand | Read |
@@ -32,4 +31,4 @@ record that supersedes it.
 Verified findings about other products, kept for future connectors.
 
 - [jira.md](reference/jira.md): Jira's default workflows, work types and hierarchy
-- [task-manager-survey.md](reference/task-manager-survey.md): structural models of Trello, Todoist, Linear, GitHub Issues, Beads and others
+- [task-manager-survey.md](reference/task-manager-survey.md): structural models of Trello, Todoist, Linear, GitHub Issues and others
