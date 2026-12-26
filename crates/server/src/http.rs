@@ -179,6 +179,12 @@ fn payload_too_large(limit: usize) -> ApiError {
 }
 
 #[derive(Deserialize)]
+struct ConfigQuery {
+    #[serde(default)]
+    check_transfer: bool,
+}
+
+#[derive(Deserialize)]
 struct ScanQuery {
     since: Option<String>,
 }
@@ -186,6 +192,7 @@ struct ScanQuery {
 #[derive(Deserialize)]
 struct DeleteTaskQuery {
     expected_revision: Option<String>,
+    expected_key: Option<String>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -269,14 +276,25 @@ async fn get_project_config(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     headers: HeaderMap,
+    query: Result<Query<ConfigQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
+    let Query(query) = query.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BadRequest,
+            format!("invalid query parameters: {e}"),
+        )
+    })?;
     let record = state
         .storage
         .get_project(&project_id)
         .await?
-        .ok_or_else(|| ApiError::from_storage(StorageError::ProjectNotFound(project_id)))?;
+        .ok_or_else(|| ApiError::from_storage(StorageError::ProjectNotFound(project_id.clone())))?;
+    if query.check_transfer {
+        state.storage.check_transfer_readiness(&project_id).await?;
+    }
     let etag = format!("\"{}\"", record.config_version);
-    if if_none_match_hits(&headers, &etag) {
+    if !query.check_transfer && if_none_match_hits(&headers, &etag) {
         return Ok(etag_response(StatusCode::NOT_MODIFIED, &etag, None));
     }
     Ok(etag_response(
@@ -448,9 +466,35 @@ async fn delete_task(
         .expected_revision
         .filter(|s| !s.trim().is_empty())
         .map(Revision::from_raw);
+    let expected_key = match query.expected_key.filter(|s| !s.trim().is_empty()) {
+        Some(raw) => {
+            if !cadet_core::is_safe_transfer_key_raw(&raw) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::BadRequest,
+                    "invalid expected_key",
+                ));
+            }
+            let parsed = TaskKey::parse(&raw).ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::BadRequest,
+                    format!("invalid expected_key `{raw}`"),
+                )
+            })?;
+            Some(parsed)
+        }
+        None => None,
+    };
     let written = state
         .storage
-        .delete_task(&project_id, uid, expected, command_of(&headers))
+        .delete_task_with_key(
+            &project_id,
+            uid,
+            expected,
+            expected_key,
+            command_of(&headers),
+        )
         .await?;
     Ok((StatusCode::NO_CONTENT, headers_for(written)))
 }

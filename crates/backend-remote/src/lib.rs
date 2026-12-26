@@ -383,7 +383,7 @@ impl RemoteBackend {
     }
 
     pub fn load_project_config_fresh(&self) -> Result<(ProjectConfig, bool), BackendError> {
-        let (_, _, cfg, supports_transfer) = self.fetch_project_config_with(None, false)?;
+        let (_, _, cfg, supports_transfer) = self.fetch_project_config_with(None, false, true)?;
         let supports_transfer = supports_transfer.ok_or_else(|| {
             BackendError::Io("remote server did not return a fresh project config".into())
         })?;
@@ -442,13 +442,14 @@ impl RemoteBackend {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|c| c.version);
-        self.fetch_project_config_with(cached_version, true)
+        self.fetch_project_config_with(cached_version, true, false)
     }
 
     fn fetch_project_config_with(
         &self,
         if_none_match_version: Option<i64>,
         allow_retry: bool,
+        check_transfer: bool,
     ) -> Result<(String, i64, ProjectConfig, Option<bool>), BackendError> {
         let url = self.config_endpoint();
         let mut req = self
@@ -456,6 +457,9 @@ impl RemoteBackend {
             .agent
             .get(&url)
             .header("Authorization", self.server.bearer_header());
+        if check_transfer {
+            req = req.query("check_transfer", "true");
+        }
         if let Some(version) = if_none_match_version {
             req = req.header("If-None-Match", format!("\"{version}\""));
         }
@@ -477,7 +481,7 @@ impl RemoteBackend {
                     }
                 }
                 if allow_retry {
-                    return self.fetch_project_config_with(None, false);
+                    return self.fetch_project_config_with(None, false, check_transfer);
                 }
                 Err(BackendError::Io(
                     "remote server returned 304 without a matching cached config".into(),
@@ -761,53 +765,16 @@ impl Backend for RemoteBackend {
     }
 
     fn delete(&self, uid: TaskUid, expected: Option<Revision>) -> Result<(), BackendError> {
-        let url = self.task_url(&uid);
-        let mut req = self
-            .server
-            .agent
-            .delete(&url)
-            .header("Authorization", self.server.bearer_header());
-        if let Some(id) = &self.command {
-            req = req.header(COMMAND_HEADER, id.as_str());
-        }
-        if let Some(rev) = expected {
-            req = req.query("expected_revision", rev.as_str());
-        }
+        self.delete_inner(uid, expected, None)
+    }
 
-        let mut resp = match req.call() {
-            Ok(resp) => resp,
-            Err(err) => {
-                let uncertain = may_have_reached_server(&err);
-                let mapped = self.server.map_transport_error(err);
-                if uncertain {
-                    if self.confirm_delete(&uid) {
-                        return Ok(());
-                    }
-                    return Err(uncertain_delete_error(mapped));
-                }
-                return Err(mapped);
-            }
-        };
-        let status = resp.status().as_u16();
-        if !(200..=299).contains(&status) {
-            let bytes = read_error_body(&mut resp);
-            if status == 404 {
-                return Err(self.classify_delete_404(&bytes));
-            }
-            let mapped = self.classify_error_status(status, &bytes, false);
-            if status == 500 || (502..=504).contains(&status) {
-                if self.confirm_delete(&uid) {
-                    return Ok(());
-                }
-                if status == 503 && serde_json::from_slice::<ErrorResponse>(&bytes).is_ok() {
-                    return Err(mapped);
-                }
-                return Err(uncertain_delete_error(mapped));
-            }
-            return Err(mapped);
-        }
-        self.note_unrecorded(&resp);
-        Ok(())
+    fn delete_with_expected_key(
+        &self,
+        uid: TaskUid,
+        expected: Option<Revision>,
+        expected_key: Option<TaskKey>,
+    ) -> Result<(), BackendError> {
+        self.delete_inner(uid, expected, expected_key)
     }
 
     fn drain_warnings(&self) -> Vec<String> {
@@ -988,6 +955,65 @@ impl Backend for RemoteBackend {
 }
 
 impl RemoteBackend {
+    fn delete_inner(
+        &self,
+        uid: TaskUid,
+        expected: Option<Revision>,
+        expected_key: Option<TaskKey>,
+    ) -> Result<(), BackendError> {
+        let url = self.task_url(&uid);
+        let mut req = self
+            .server
+            .agent
+            .delete(&url)
+            .header("Authorization", self.server.bearer_header());
+        if let Some(id) = &self.command {
+            req = req.header(COMMAND_HEADER, id.as_str());
+        }
+        if let Some(rev) = expected {
+            req = req.query("expected_revision", rev.as_str());
+        }
+        let expected_key_str = expected_key.as_ref().map(TaskKey::to_string);
+        if let Some(key_str) = expected_key_str.as_deref() {
+            req = req.query("expected_key", key_str);
+        }
+
+        let mut resp = match req.call() {
+            Ok(resp) => resp,
+            Err(err) => {
+                let uncertain = may_have_reached_server(&err);
+                let mapped = self.server.map_transport_error(err);
+                if uncertain {
+                    if self.confirm_delete(&uid) {
+                        return Ok(());
+                    }
+                    return Err(uncertain_delete_error(mapped));
+                }
+                return Err(mapped);
+            }
+        };
+        let status = resp.status().as_u16();
+        if !(200..=299).contains(&status) {
+            let bytes = read_error_body(&mut resp);
+            if status == 404 {
+                return Err(self.classify_delete_404(&bytes));
+            }
+            let mapped = self.classify_error_status(status, &bytes, false);
+            if status == 500 || (502..=504).contains(&status) {
+                if self.confirm_delete(&uid) {
+                    return Ok(());
+                }
+                if status == 503 && serde_json::from_slice::<ErrorResponse>(&bytes).is_ok() {
+                    return Err(mapped);
+                }
+                return Err(uncertain_delete_error(mapped));
+            }
+            return Err(mapped);
+        }
+        self.note_unrecorded(&resp);
+        Ok(())
+    }
+
     fn parse_transfer_lookup(
         &self,
         payload: TransferLookupResponse,

@@ -165,6 +165,8 @@ pub struct OpenTransfer {
     pub source_revision: String,
     pub target_project: String,
     pub target_is_remote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_key: Option<String>,
     pub target_key: Option<String>,
     pub target_written_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -337,6 +339,11 @@ fn validate_loaded_intent(intent: &OpenTransfer, expected_uid: Option<&str>) -> 
             "uid `{}` does not match filename `{stem}.json`",
             intent.uid
         ));
+    }
+    if let Some(reserved_key) = &intent.reserved_key
+        && TaskKey::parse(reserved_key).is_none()
+    {
+        return Err(format!("invalid reserved_key `{reserved_key}`"));
     }
     if let Some(target_task) = &intent.target_task {
         if target_task.uid != intent.uid {
@@ -1629,6 +1636,7 @@ fn execute_one_local_locked(
                 source_revision: item.source_revision.as_str().to_string(),
                 target_project: plan.to_project.clone(),
                 target_is_remote: plan.target_is_remote,
+                reserved_key: None,
                 target_key: None,
                 target_written_revision: None,
                 target_written_text_hash: None,
@@ -1672,6 +1680,7 @@ fn execute_one_local_locked(
         intent.source_text = item.source_text.clone();
         intent.dropped_frontmatter_keys = item.dropped_frontmatter_keys.clone();
         intent.dropped_fields = item.dropped_fields.iter().map(|m| m.name.clone()).collect();
+        intent.reserved_key = Some(target_key.to_string());
         intent.target_key = Some(target_key.to_string());
         intent.target_task = Some(SerializedTask::from_task(&target_task));
         intent.stage = TransferStage::Reserved;
@@ -1692,18 +1701,21 @@ fn execute_one_local_locked(
         .ok_or_else(|| AppError::Refused("transfer intent is missing target_task".into()))?
         .to_task()?;
 
-    let mut just_put_remote = false;
+    let reserved_key = intent.reserved_key.as_deref().and_then(TaskKey::parse);
+    let mut remote_verified_this_run = false;
     if intent.stage == TransferStage::Reserved {
         if plan.target_is_remote {
             let planned_rev = revision(&target_task);
             let cancel_cmd = intent.cancel_command();
+            let cancel_leave_copy = intent.cancel_leave_copy_command();
             let put_outcome = runner.with_target(|target_app| {
                 target_app.write_remote_transfer_target(
                     &target_task,
                     runner.target_config(),
                     &plan.from_project,
                     &item.from_key,
-                    &cancel_cmd,
+                    reserved_key.as_ref(),
+                    &cancel_leave_copy,
                     is_resume,
                 )
             })?;
@@ -1716,10 +1728,34 @@ fn execute_one_local_locked(
                     intent.target_task = Some(SerializedTask::from_task(&target_task));
                     // Keep the planned revision so a source change still detects a server edit as "both changed".
                     intent.target_written_revision = Some(planned_rev.as_str().to_string());
+                    remote_verified_this_run = true;
                 }
                 RemoteWriteOutcome::Put { revision: put_rev } => {
-                    intent.target_written_revision = Some(put_rev.as_str().to_string());
-                    just_put_remote = true;
+                    let verified = runner.with_target(|target_app| {
+                        target_app.verify_remote_copy_before_source_delete(
+                            &item.uid,
+                            runner.target_config(),
+                            &target_task,
+                            true,
+                            reserved_key.as_ref(),
+                            &plan.from_project,
+                            &item.from_key,
+                            &cancel_cmd,
+                            &cancel_leave_copy,
+                        )
+                    })?;
+                    let same_as_planned =
+                        crate::serve::same_transferred_task_ignoring_key(&verified, &target_task);
+                    target_key = verified.key.clone();
+                    target_task = verified;
+                    intent.target_key = Some(target_key.to_string());
+                    intent.target_task = Some(SerializedTask::from_task(&target_task));
+                    intent.target_written_revision = Some(if same_as_planned {
+                        put_rev.as_str().to_string()
+                    } else {
+                        planned_rev.as_str().to_string()
+                    });
+                    remote_verified_this_run = true;
                 }
             }
             intent.stage = TransferStage::Written;
@@ -1799,18 +1835,20 @@ fn execute_one_local_locked(
     }
 
     if intent.stage == TransferStage::Written {
-        if plan.target_is_remote {
+        if plan.target_is_remote && !remote_verified_this_run {
             let cancel_cmd = intent.cancel_command();
+            let cancel_leave_copy = intent.cancel_leave_copy_command();
             let verified = runner.with_target(|target_app| {
                 target_app.verify_remote_copy_before_source_delete(
                     &item.uid,
                     runner.target_config(),
                     &target_task,
-                    intent.target_written_revision.as_deref(),
-                    just_put_remote,
+                    false,
+                    reserved_key.as_ref(),
                     &plan.from_project,
                     &item.from_key,
                     &cancel_cmd,
+                    &cancel_leave_copy,
                 )
             })?;
             let key_changed = verified.key != target_key;
@@ -1934,6 +1972,9 @@ fn execute_one_local_locked(
                 });
                 let already_applied_remote = intent.target_is_remote
                     && !target_text_changed
+                    && reserved_key
+                        .as_ref()
+                        .is_some_and(|rk| *rk == current_target.key)
                     && updated_target.as_ref().is_some_and(|upd| {
                         let mut probe = upd.clone();
                         probe.updated = current_target.updated;
@@ -2189,6 +2230,33 @@ pub fn cancel_open_transfer_with_options(
         if leave_copy {
             left_target_copy = true;
         } else {
+            let reserved_key = if intent.target_is_remote {
+                let Some(rk) = intent.reserved_key.as_deref().and_then(TaskKey::parse) else {
+                    return Err(AppError::Refused(format!(
+                        "cannot cancel {}: target copy in `{}` may come from another move — finish with `{}` or close without touching the target with `{}`",
+                        intent.source_key,
+                        intent.target_project,
+                        intent.resume_command(),
+                        intent.cancel_leave_copy_command()
+                    )));
+                };
+                if intent.stage == TransferStage::Written
+                    && target_key.as_ref().is_some_and(|tk| *tk != rk)
+                {
+                    let actual = target_key.as_ref().expect("checked is_some");
+                    return Err(AppError::Refused(format!(
+                        "cannot cancel {}: target copy `{}/{}` may come from another move (this transfer reserved {rk}) — finish with `{}` or close without touching the target with `{}`",
+                        intent.source_key,
+                        intent.target_project,
+                        actual,
+                        intent.resume_command(),
+                        intent.cancel_leave_copy_command()
+                    )));
+                }
+                Some(rk)
+            } else {
+                None
+            };
             let expected_target_rev = intent
                 .target_written_revision
                 .as_deref()
@@ -2208,6 +2276,7 @@ pub fn cancel_open_transfer_with_options(
                 target_app.cancel_transfer_target(
                     &uid,
                     expected_target_rev.as_ref(),
+                    reserved_key.as_ref(),
                     intent.target_written_text_hash.as_deref(),
                     intent.source_path.as_deref(),
                     &cancel_notice,
@@ -2215,6 +2284,15 @@ pub fn cancel_open_transfer_with_options(
             });
             removed_target_copy = match target_res {
                 Ok(removed) => removed,
+                Err(AppError::Backend(BackendError::Refused(reason))) => {
+                    return Err(AppError::Refused(format!(
+                        "cannot cancel {}: target copy in `{}` may come from another move ({reason}) — finish with `{}` or close without touching the target with `{}`",
+                        intent.source_key,
+                        intent.target_project,
+                        intent.resume_command(),
+                        intent.cancel_leave_copy_command()
+                    )));
+                }
                 Err(err) => {
                     return Err(AppError::Refused(format!(
                         "{err} (if `{}` is gone or unreachable, run `{}` to close the transfer and keep the source)",
@@ -2514,13 +2592,15 @@ impl App {
         Ok(TaskKey::new(cfg.prefix.clone(), next))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_remote_transfer_target(
         &self,
         task: &Task,
         cached_cfg: Option<&ProjectConfig>,
         from_project: &str,
         from_key: &TaskKey,
-        cancel_cmd: &str,
+        reserved_key: Option<&TaskKey>,
+        cancel_leave_copy_cmd: &str,
         is_resume: bool,
     ) -> Result<RemoteWriteOutcome, AppError> {
         let loaded_cfg;
@@ -2531,10 +2611,26 @@ impl App {
                 &loaded_cfg
             }
         };
-        let _ = cancel_cmd;
         if is_resume && let Some(existing) = self.backend.get(task.uid.clone())? {
             self.ensure_target_key_fits(&existing, cfg, None, "resume transfer")?;
-            return Ok(RemoteWriteOutcome::Existing(Box::new(existing)));
+            let is_provably_ours = reserved_key.is_some_and(|rk| *rk == existing.key);
+            let same_content = same_transferred_task_ignoring_key(&existing, task);
+            if is_provably_ours {
+                if !same_content && existing.updated == task.updated {
+                    return Err(AppError::Refused(format!(
+                        "written copy {}/{} does not match the planned transfer for {from_project}/{from_key} — source was not deleted; close this transfer with `{cancel_leave_copy_cmd}`",
+                        self.project, existing.key
+                    )));
+                }
+                return Ok(RemoteWriteOutcome::Existing(Box::new(existing)));
+            }
+            if same_content {
+                return Ok(RemoteWriteOutcome::Existing(Box::new(existing)));
+            }
+            return Err(AppError::Refused(format!(
+                "{}/{} already holds this task with different content — nothing was deleted; inspect both copies or close this transfer with `{cancel_leave_copy_cmd}`",
+                self.project, existing.key
+            )));
         }
         validate_due(&task.due)?;
         validate_task(task, cfg)?;
@@ -2557,11 +2653,12 @@ impl App {
         uid: &TaskUid,
         cached_cfg: Option<&ProjectConfig>,
         planned_task: &Task,
-        written_rev: Option<&str>,
         just_put: bool,
+        reserved_key: Option<&TaskKey>,
         from_project: &str,
         from_key: &TaskKey,
         cancel_cmd: &str,
+        cancel_leave_copy_cmd: &str,
     ) -> Result<Task, AppError> {
         let loaded_cfg;
         let cfg = match cached_cfg {
@@ -2578,14 +2675,22 @@ impl App {
             )));
         };
         self.ensure_target_key_fits(&existing, cfg, None, "finish transfer")?;
-        if just_put
-            && written_rev.is_some_and(|rev| revision(&existing).as_str() == rev)
-            && !same_transferred_task_ignoring_key(&existing, planned_task)
-        {
-            return Err(AppError::Refused(format!(
-                "written copy {}/{} does not match the planned transfer for {from_project}/{from_key} — source was not deleted",
-                self.project, existing.key
-            )));
+        let is_provably_ours = reserved_key.is_some_and(|rk| *rk == existing.key);
+        let same_content = same_transferred_task_ignoring_key(&existing, planned_task);
+        if !same_content {
+            if is_provably_ours {
+                if just_put && existing.updated == planned_task.updated {
+                    return Err(AppError::Refused(format!(
+                        "written copy {}/{} does not match the planned transfer for {from_project}/{from_key} — source was not deleted; close this transfer with `{cancel_leave_copy_cmd}`",
+                        self.project, existing.key
+                    )));
+                }
+            } else {
+                return Err(AppError::Refused(format!(
+                    "{}/{} already holds this task with different content — nothing was deleted; inspect both copies or close this transfer with `{cancel_leave_copy_cmd}`",
+                    self.project, existing.key
+                )));
+            }
         }
         let _ = self
             .index
@@ -3064,6 +3169,7 @@ impl App {
                         source_revision: item.source_revision.as_str().to_string(),
                         target_project: plan.to_project.clone(),
                         target_is_remote: plan.target_is_remote,
+                        reserved_key: None,
                         target_key: None,
                         target_written_revision: None,
                         target_written_text_hash: None,
@@ -3110,6 +3216,7 @@ impl App {
                         item.compatible_fields.clone(),
                         now,
                     );
+                    intent.reserved_key = Some(target_key.to_string());
                     intent.target_key = Some(target_key.to_string());
                     intent.target_task = Some(SerializedTask::from_task(&target_task));
                     intent.stage = TransferStage::Reserved;
@@ -3683,6 +3790,7 @@ impl App {
         &self,
         uid: &TaskUid,
         expected_rev: Option<&Revision>,
+        expected_key: Option<&TaskKey>,
         expected_text_hash: Option<&str>,
         source_path: Option<&str>,
         transfer_notice: &str,
@@ -3694,7 +3802,11 @@ impl App {
                     self.project
                 )));
             };
-            return match self.backend.delete(uid.clone(), Some(expected.clone())) {
+            return match self.backend.delete_with_expected_key(
+                uid.clone(),
+                Some(expected.clone()),
+                expected_key.cloned(),
+            ) {
                 Ok(()) => {
                     let _ = self.index.forget(&self.project, uid);
                     self.clear_cached_dependency_snapshot();

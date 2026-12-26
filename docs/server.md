@@ -308,13 +308,13 @@ replace `cadet.db` with the backup, and start `cadet-server` again.
 | `GET /healthz` | No | Standalone: checks storage is open read-write and acquirable (`is_readonly` + `BEGIN IMMEDIATE; ROLLBACK`). Configured: checks the registry can be read, not each project. Returns `200` `HealthResponse` or `503` |
 | `GET /v1/projects` | Bearer | Lists projects (`200` `Vec<ProjectSummaryDto>`) |
 | `POST /v1/projects` | Bearer | Creates a project (`201` `ProjectSummaryDto`, `400`, `409`) |
-| `GET /v1/projects/{project_id}/config` | Bearer | Returns `ProjectConfigResponse` with `ETag: "<version>"`; supports `If-None-Match` -> `304` |
+| `GET /v1/projects/{project_id}/config` | Bearer | Returns `ProjectConfigResponse` with `ETag: "<version>"`; supports `If-None-Match` -> `304`, and `?check_transfer=true` to verify server-wide duplicate-check readiness before transferring (`409` on unreadable projects) |
 | `PUT /v1/projects/{project_id}/config` | Bearer | Updates `project.toml` with optional `expected_version` CAS (`200`, `400`, `404`, `409`) |
 | `POST /v1/projects/{project_id}/next-key` | Bearer | Allocates next key number for project prefix (`200`, `400`, `404`, `409`) |
 | `GET /v1/projects/{project_id}/scan` | Bearer | Returns `Snapshot` or `Delta` given optional `?since=<cursor>` (`200`, `404`) |
 | `GET /v1/projects/{project_id}/tasks/{uid}` | Bearer | Fetches one task and its revision (`200`, `400`, `404`) |
 | `PUT /v1/projects/{project_id}/tasks/{uid}` | Bearer | Upserts a task with optional `expected_revision` CAS and optional `transfer_from` for idempotent transfers (`200`, `400`, `404`, `409`) |
-| `DELETE /v1/projects/{project_id}/tasks/{uid}` | Bearer | Deletes a task with optional `?expected_revision=<rev>` (`204`, `400`, `404`, `409`) |
+| `DELETE /v1/projects/{project_id}/tasks/{uid}` | Bearer | Deletes a task with optional `?expected_revision=<rev>` and `?expected_key=<key>` (`204`, `400`, `404`, `409`) |
 | `GET /v1/projects/{project_id}/unowned` | Bearer | Lists task UIDs missing optional string `owner` field (`200`, `404`, `422`) |
 | `GET /v1/projects/{project_id}/transfers/{key}` | Bearer | Resolves an old key recorded by a transfer (`200` `TransferLookupResponse`, `400`, `404`; unserved destinations return `hidden`) |
 

@@ -77,6 +77,12 @@ pub trait Storage: Send + Sync + 'static {
     fn supports_transfer(&self) -> bool {
         false
     }
+    fn check_transfer_readiness(
+        &self,
+        _project_id: &str,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn lookup_transfer(
         &self,
         _project_id: &str,
@@ -125,6 +131,16 @@ pub trait Storage: Send + Sync + 'static {
         expected: Option<Revision>,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>>;
+    fn delete_task_with_key(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+        expected: Option<Revision>,
+        _expected_key: Option<TaskKey>,
+        command: Option<TaskUid>,
+    ) -> BoxFuture<'_, Result<Written, StorageError>> {
+        self.delete_task(project_id, uid, expected, command)
+    }
     fn scan(
         &self,
         project_id: &str,

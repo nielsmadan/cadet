@@ -1734,6 +1734,13 @@ impl cadet_server::storage::Storage for FaultStorage {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn check_transfer_readiness(
+        &self,
+        project_id: &str,
+    ) -> cadet_server::storage::BoxFuture<'_, Result<(), cadet_server::storage::StorageError>> {
+        self.inner.check_transfer_readiness(project_id)
+    }
+
     fn lookup_transfer(
         &self,
         project_id: &str,
@@ -1844,6 +1851,21 @@ impl cadet_server::storage::Storage for FaultStorage {
         Result<cadet_server::storage::Written, cadet_server::storage::StorageError>,
     > {
         self.inner.delete_task(project_id, uid, expected, command)
+    }
+
+    fn delete_task_with_key(
+        &self,
+        project_id: &str,
+        uid: cadet_core::TaskUid,
+        expected: Option<cadet_core::Revision>,
+        expected_key: Option<cadet_core::TaskKey>,
+        command: Option<cadet_core::TaskUid>,
+    ) -> cadet_server::storage::BoxFuture<
+        '_,
+        Result<cadet_server::storage::Written, cadet_server::storage::StorageError>,
+    > {
+        self.inner
+            .delete_task_with_key(project_id, uid, expected, expected_key, command)
     }
 
     fn scan(
@@ -2728,6 +2750,7 @@ fn transfer_to_source_faults_drop_answer_before_and_after_put_and_kill_between_p
         source_revision: cadet_core::revision(&exact_own12).as_str().to_string(),
         target_project: "studio/work".into(),
         target_is_remote: true,
+        reserved_key: Some(squatter_key.clone()),
         target_key: Some(squatter_key.clone()),
         target_written_revision: None,
         target_written_text_hash: None,
@@ -2841,4 +2864,424 @@ fn transfer_300_tasks_to_source_counts_requests_and_preserves_all_tasks() {
     let src_ls: Value =
         serde_json::from_str(&ok(&m.mac(), &["--project", "bulk", "ls", "--json"])).unwrap();
     assert_eq!(src_ls["tasks"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn transfer_two_client_homes_provenance_and_cancel_at_reserved_and_written() {
+    let mut m = Machines::studio_only();
+    let faults = FaultState::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    m.addr = listener.local_addr().unwrap().to_string();
+    m.server = Some(start_fault_server(
+        m.studio(),
+        None,
+        Arc::clone(&faults),
+        listener,
+    ));
+    m.add_source("studio", &[]);
+
+    // Second client home (`mac_b`) configured against the exact same server & source `studio`.
+    let mac_b = m.dir.path().join("mac_b");
+    let own_b_dir = m.dir.path().join("own_b");
+    std::fs::create_dir_all(&mac_b).unwrap();
+    std::fs::create_dir_all(&own_b_dir).unwrap();
+    ok(
+        &mac_b,
+        &[
+            "project",
+            "add",
+            "own",
+            "--backend",
+            "markdown",
+            "--path",
+            own_b_dir.to_str().unwrap(),
+            "--prefix",
+            "OWN",
+        ],
+    );
+    let own_b_cfg = own_b_dir.join("project.toml");
+    let own_b_toml = std::fs::read_to_string(&own_b_cfg).unwrap();
+    std::fs::write(
+        &own_b_cfg,
+        format!("{own_b_toml}\n[[fields]]\nname = \"owner\"\ntype = \"str\"\n"),
+    )
+    .unwrap();
+    let add_src_b = finish(
+        cadet(&mac_b)
+            .args([
+                "source",
+                "add",
+                "studio",
+                "--url",
+                &m.url(),
+                "--token-stdin",
+            ])
+            .write_stdin(format!("{TOKEN}\n")),
+    );
+    assert!(add_src_b.ok, "{}", add_src_b.err);
+
+    // Helper: copy synced OWN-2 and OWN-3 files from mac_a's `own` into mac_b's `own`
+    // (studio_only() already created OWN-1 in mac_a's `own`).
+    let own_a_dir = m.path("own");
+    let copy_md_to_b = |name: &str, extra_body: Option<&str>| {
+        let mut raw = std::fs::read_to_string(own_a_dir.join(name)).unwrap();
+        if let Some(extra) = extra_body {
+            raw.push_str(extra);
+        }
+        std::fs::write(own_b_dir.join(name), raw).unwrap();
+    };
+
+    // Case 1 (Item 1, diverged text): mac_a has OWN-2, mac_b has OWN-2 with extra text.
+    // B stops at Reserved (drop_before_put), A moves OWN-2, B resumes -> REFUSED naming A's key & --cancel --leave-copy!
+    ok(&m.mac(), &["--project", "own", "add", "Diverged task"]);
+    copy_md_to_b("diverged-task.md", Some("\nExtra B-only text.\n"));
+    ok(&mac_b, &["--project", "own", "ls"]);
+
+    faults
+        .drop_after_next_key
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let b_stop1 = run(
+        &mac_b,
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-2",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(!b_stop1.ok);
+    faults
+        .offline
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let a_moved1: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-2",
+            "--to",
+            "studio/work",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    let a_key1 = a_moved1["moved"][0]["to_key"].as_str().unwrap().to_string();
+
+    // B resumes at Reserved -> refused!
+    let b_res1 = run(
+        &mac_b,
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-2",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(!b_res1.ok);
+    assert!(
+        b_res1.err.contains(&format!("studio/work/{a_key1}"))
+            && b_res1.err.contains("different content")
+            && b_res1.err.contains("--cancel --leave-copy"),
+        "{}",
+        b_res1.err
+    );
+    let b_show1 = ok(&mac_b, &["--project", "own", "show", "OWN-2"]);
+    assert!(b_show1.contains("Extra B-only text."), "{b_show1}");
+
+    // Same at Written (without reserved_key): B still refuses without deleting its source!
+    let uid1 = a_moved1["moved"][0]["uid"].as_str().unwrap();
+    let uid1_parsed = cadet_core::TaskUid::parse(uid1).unwrap();
+    let mut intent1 = cadet_app::load_open_transfer(&mac_b.join("transfers"), &uid1_parsed)
+        .unwrap()
+        .unwrap();
+    intent1.reserved_key = None;
+    intent1.stage = cadet_app::TransferStage::Written;
+    cadet_app::save_open_transfer(&mac_b.join("transfers"), &intent1).unwrap();
+    let b_res1_w = run(
+        &mac_b,
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-2",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(!b_res1_w.ok);
+    assert!(
+        b_res1_w.err.contains(&format!("studio/work/{a_key1}"))
+            && b_res1_w.err.contains("different content")
+            && b_res1_w.err.contains("--cancel --leave-copy"),
+        "{}",
+        b_res1_w.err
+    );
+    ok(
+        &mac_b,
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "--cancel",
+            "--leave-copy",
+            "OWN-2",
+        ],
+    );
+
+    // Case 2 (Item 2, identical content): B's --cancel must NOT delete A's copy at Reserved OR Written!
+    ok(&m.mac(), &["--project", "own", "add", "Identical task"]);
+    copy_md_to_b("identical-task.md", None);
+    ok(&mac_b, &["--project", "own", "ls"]);
+
+    // B stops at Reserved.
+    faults
+        .drop_after_next_key
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let b_stop2 = run(
+        &mac_b,
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-3",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(!b_stop2.ok);
+    faults
+        .offline
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // A moves its identical OWN-3.
+    let a_moved2: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-3",
+            "--to",
+            "studio/work",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    let a_key2 = a_moved2["moved"][0]["to_key"].as_str().unwrap().to_string();
+    let uid2 = a_moved2["moved"][0]["uid"].as_str().unwrap();
+
+    // At Reserved: B's --cancel sends 1 conditional DELETE with expected_key -> server rejects (A's key differs)!
+    faults.clear_requests();
+    let cancel_res = run(
+        &mac_b,
+        &["--project", "own", "transfer", "--cancel", "OWN-3"],
+    );
+    assert!(!cancel_res.ok);
+    assert!(
+        cancel_res.err.contains("another move")
+            && cancel_res.err.contains("transfer OWN-3 --to studio/work")
+            && cancel_res.err.contains("--cancel --leave-copy"),
+        "{}",
+        cancel_res.err
+    );
+    // A's copy is still alive on server!
+    ok(&m.studio(), &["--project", "work", "show", &a_key2]);
+
+    // At Written: mark B's intent as Written holding A's key (while reserved_key stays B's key).
+    let uid2_parsed = cadet_core::TaskUid::parse(uid2).unwrap();
+    let mut intent2 = cadet_app::load_open_transfer(&mac_b.join("transfers"), &uid2_parsed)
+        .unwrap()
+        .unwrap();
+    assert_ne!(intent2.reserved_key.as_deref(), Some(a_key2.as_str()));
+    intent2.stage = cadet_app::TransferStage::Written;
+    intent2.target_key = Some(a_key2.clone());
+    if let Some(ref mut tt) = intent2.target_task {
+        tt.key = a_key2.clone();
+    }
+    cadet_app::save_open_transfer(&mac_b.join("transfers"), &intent2).unwrap();
+
+    let cancel_wr = run(
+        &mac_b,
+        &["--project", "own", "transfer", "--cancel", "OWN-3"],
+    );
+    assert!(!cancel_wr.ok);
+    assert!(
+        cancel_wr.err.contains("another move")
+            && cancel_wr.err.contains("transfer OWN-3 --to studio/work")
+            && cancel_wr.err.contains("--cancel --leave-copy"),
+        "{}",
+        cancel_wr.err
+    );
+    ok(&m.studio(), &["--project", "work", "show", &a_key2]);
+
+    // Finishing B's identical transfer succeeds cleanly and points OWN-3 -> studio/work/<a_key2>!
+    let b_fin = ok(
+        &mac_b,
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-3",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(
+        b_fin.contains(&format!("OWN-3 -> studio/work/{a_key2}")),
+        "{b_fin}"
+    );
+}
+
+#[test]
+fn transfer_unreadable_server_project_refused_in_dry_run_with_neutral_unserved_message() {
+    let mut m = Machines::studio_only();
+    m.add_project(&m.studio(), "other", "markdown");
+    m.add_project(&m.studio(), "secret", "markdown");
+    let faults = FaultState::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    m.addr = listener.local_addr().unwrap().to_string();
+    m.server = Some(start_fault_server(
+        m.studio(),
+        Some(vec!["work".into(), "other".into()]),
+        Arc::clone(&faults),
+        listener,
+    ));
+    m.add_source("studio", &[]);
+    ok(
+        &m.mac(),
+        &["--project", "own", "add", "Wait for clean server"],
+    );
+
+    let transfers_dir = m.mac().join("transfers");
+    let transfers_empty =
+        || !transfers_dir.exists() || std::fs::read_dir(&transfers_dir).unwrap().next().is_none();
+
+    // 1) Served unreadable project `other`: refused in --dry-run AND real move naming `other`; transfers dir empty!
+    let other_toml_path = m.path("other").join("project.toml");
+    let saved_other = std::fs::read_to_string(&other_toml_path).unwrap();
+    std::fs::write(&other_toml_path, "broken = [[[").unwrap();
+
+    faults.clear_requests();
+    let dry_served = run(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-1",
+            "--to",
+            "studio/work",
+            "--dry-run",
+        ],
+    );
+    assert!(!dry_served.ok);
+    assert!(dry_served.err.contains("`other`"), "{}", dry_served.err);
+    let real_served = run(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-1",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(!real_served.ok);
+    assert!(real_served.err.contains("`other`"), "{}", real_served.err);
+    assert!(transfers_empty(), "transfers dir must stay empty");
+    let reqs = faults.take_requests();
+    assert!(
+        !reqs
+            .iter()
+            .any(|(method, _)| method == "POST" || method == "PUT"),
+        "must refuse before reserving or writing: {reqs:?}"
+    );
+    std::fs::write(&other_toml_path, saved_other).unwrap();
+
+    // 2) Unserved unreadable project `secret`: refused in --dry-run AND real move with NEUTRAL message
+    //    (zero mention of `secret` or another project); transfers dir empty!
+    let secret_toml_path = m.path("secret").join("project.toml");
+    let saved_secret = std::fs::read_to_string(&secret_toml_path).unwrap();
+    std::fs::write(&secret_toml_path, "broken = [[[").unwrap();
+
+    faults.clear_requests();
+    let dry_hidden = run(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-1",
+            "--to",
+            "studio/work",
+            "--dry-run",
+        ],
+    );
+    assert!(!dry_hidden.ok);
+    assert!(
+        dry_hidden
+            .err
+            .contains("the server cannot check for duplicate tasks right now — see the server log"),
+        "{}",
+        dry_hidden.err
+    );
+    assert!(
+        !dry_hidden.err.contains("secret") && !dry_hidden.err.contains("another project"),
+        "{}",
+        dry_hidden.err
+    );
+    let real_hidden = run(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-1",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(!real_hidden.ok);
+    assert!(
+        real_hidden
+            .err
+            .contains("the server cannot check for duplicate tasks right now — see the server log"),
+        "{}",
+        real_hidden.err
+    );
+    assert!(
+        !real_hidden.err.contains("secret") && !real_hidden.err.contains("another project"),
+        "{}",
+        real_hidden.err
+    );
+    assert!(transfers_empty(), "transfers dir must stay empty");
+    let reqs = faults.take_requests();
+    assert!(
+        !reqs
+            .iter()
+            .any(|(method, _)| method == "POST" || method == "PUT"),
+        "must refuse before reserving or writing: {reqs:?}"
+    );
+    std::fs::write(&secret_toml_path, saved_secret).unwrap();
+
+    // Once fixed, transfer succeeds cleanly!
+    let ok_out = ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-1",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(ok_out.contains("OWN-1 -> studio/work/"), "{ok_out}");
 }

@@ -287,6 +287,15 @@ pub trait Backend {
             capability: "writing raw markdown transfer".into(),
         })
     }
+
+    fn delete_with_expected_key(
+        &self,
+        uid: TaskUid,
+        expected: Option<Revision>,
+        _expected_key: Option<TaskKey>,
+    ) -> Result<(), BackendError> {
+        self.delete(uid, expected)
+    }
 }
 
 #[cfg(test)]

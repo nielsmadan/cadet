@@ -3631,6 +3631,7 @@ mod tests {
             source_revision: detail.revision.as_str().to_string(),
             target_project: "db".into(),
             target_is_remote: false,
+            reserved_key: None,
             target_key: None,
             target_written_revision: None,
             target_written_text_hash: None,

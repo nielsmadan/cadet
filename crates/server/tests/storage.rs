@@ -1243,6 +1243,38 @@ async fn sqlite_storage_transfer_put_is_idempotent_reallocates_taken_key_and_rej
     let dup_err = s.put_task("work", dup, None, intent).await.unwrap_err();
     assert!(matches!(dup_err, StorageError::Conflict(_)), "{dup_err:?}");
 
+    // delete_task_with_key refuses mismatched expected_key without deleting, succeeds when key matches.
+    let wrong_key = s
+        .delete_task_with_key(
+            "work",
+            stored2.uid.clone(),
+            Some(rev2.clone()),
+            Some(TaskKey::new("WRK", 99)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(wrong_key, StorageError::Conflict(_)),
+        "{wrong_key:?}"
+    );
+    assert!(
+        s.get_task("work", stored2.uid.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    s.delete_task_with_key(
+        "work",
+        stored2.uid.clone(),
+        Some(rev2),
+        Some(TaskKey::new("WRK", 3)),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(s.get_task("work", stored2.uid).await.unwrap().is_none());
+
     // Blank, oversized, or control-char transfer_from is refused with BadRequest.
     for bad_from in ["", "   ", "bad\nfrom", &"x".repeat(257)] {
         let mut bad = sample_task(5, "bad from");

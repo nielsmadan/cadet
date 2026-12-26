@@ -775,6 +775,17 @@ impl Storage for SqliteStorage {
         project_id: &str,
         uid: TaskUid,
         expected: Option<Revision>,
+        command: Option<TaskUid>,
+    ) -> BoxFuture<'_, Result<Written, StorageError>> {
+        self.delete_task_with_key(project_id, uid, expected, None, command)
+    }
+
+    fn delete_task_with_key(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+        expected: Option<Revision>,
+        expected_key: Option<TaskKey>,
         _command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
         let project_id = project_id.to_string();
@@ -799,6 +810,14 @@ impl Storage for SqliteStorage {
                 let cfg = parse_stored_config(&project_id, &config_toml)?;
                 let current = load_task_tx(&tx, &project_id, &uid, &cfg)?
                     .ok_or_else(|| StorageError::NotFound(uid.as_str().to_string()))?;
+                if let Some(want_key) = expected_key
+                    && current.key != want_key
+                {
+                    return Err(StorageError::Conflict(format!(
+                        "task is stored as {}, not {want_key} (it may come from another move)",
+                        current.key
+                    )));
+                }
                 if let Some(want) = expected
                     && revision(&current) != want
                 {

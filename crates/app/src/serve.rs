@@ -161,7 +161,17 @@ impl App {
         }
     }
 
+    pub fn check_transfer_readiness_on_server(&self) -> Result<(), AppError> {
+        self.check_server_projects_for_transfer(None)
+    }
+
     fn check_no_duplicate_uid_on_server(&self, uid: &TaskUid) -> Result<(), AppError> {
+        self.check_server_projects_for_transfer(Some(uid))
+    }
+
+    fn check_server_projects_for_transfer(&self, uid: Option<&TaskUid>) -> Result<(), AppError> {
+        const NEUTRAL_UNSERVED_MSG: &str =
+            "the server cannot check for duplicate tasks right now — see the server log";
         let Some(reader) = &self.foreign_reader else {
             return Ok(());
         };
@@ -171,30 +181,48 @@ impl App {
             }
             let snap = match reader.read_project_fresh(&info.id) {
                 Ok(snap) => snap,
-                Err(_) => {
+                Err(err) => {
                     if info.is_served {
-                        return refused(format!(
-                            "cannot transfer while project `{}` cannot be read",
-                            info.id
-                        ));
+                        return Err(AppError::TransferCheckFailed {
+                            client_message: format!(
+                                "cannot transfer while project `{}` cannot be read",
+                                info.id
+                            ),
+                            log_detail: format!("project `{}` cannot be read: {err}", info.id),
+                        });
                     }
-                    return refused(
-                        "cannot transfer while another project on this server cannot be read",
-                    );
+                    return Err(AppError::TransferCheckFailed {
+                        client_message: NEUTRAL_UNSERVED_MSG.into(),
+                        log_detail: format!("unserved project `{}` cannot be read: {err}", info.id),
+                    });
                 }
             };
             if !snap.complete {
                 if info.is_served {
-                    return refused(format!(
-                        "cannot transfer while project `{}` has incomplete files",
-                        info.id
-                    ));
+                    return Err(AppError::TransferCheckFailed {
+                        client_message: format!(
+                            "cannot transfer while project `{}` has incomplete files",
+                            info.id
+                        ),
+                        log_detail: format!(
+                            "project `{}` has incomplete files{}",
+                            info.id,
+                            snap.incomplete_suffix()
+                        ),
+                    });
                 }
-                return refused(
-                    "cannot transfer while another project on this server has incomplete files",
-                );
+                return Err(AppError::TransferCheckFailed {
+                    client_message: NEUTRAL_UNSERVED_MSG.into(),
+                    log_detail: format!(
+                        "unserved project `{}` has incomplete files{}",
+                        info.id,
+                        snap.incomplete_suffix()
+                    ),
+                });
             }
-            if let Some(dup) = snap.tasks.iter().find(|t| t.uid == *uid) {
+            if let Some(uid) = uid
+                && let Some(dup) = snap.tasks.iter().find(|t| t.uid == *uid)
+            {
                 if info.is_served {
                     return refused(format!(
                         "cannot transfer {}: task UID already exists in `{}` as {}",
@@ -515,12 +543,21 @@ impl App {
         &self,
         uid: &TaskUid,
         expected: Option<Revision>,
+        expected_key: Option<TaskKey>,
         command: Option<TaskUid>,
     ) -> Result<(), AppError> {
         let Some(expected) = expected else {
             return refused("a delete must name the revision it was based on");
         };
         let task = self.read_to_change(uid)?.ok_or(BackendError::NotFound)?;
+        if let Some(want_key) = expected_key
+            && task.key != want_key
+        {
+            return refused(format!(
+                "task is stored as {}, not {want_key} (it may come from another move)",
+                task.key
+            ));
+        }
         if revision(&task) != expected {
             return Err(BackendError::RevisionMismatch.into());
         }

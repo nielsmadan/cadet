@@ -1953,6 +1953,7 @@ fn cli_resume_refuses_mismatched_state_and_adopts_drop_fields() {
         source_revision: src_rev.as_str().into(),
         target_project: "dst".into(),
         target_is_remote: false,
+        reserved_key: Some("DST-1".into()),
         target_key: Some("DST-1".into()),
         target_written_revision: Some(src_rev.as_str().into()),
         target_written_text_hash: None,

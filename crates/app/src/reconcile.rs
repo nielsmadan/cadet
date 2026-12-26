@@ -269,6 +269,11 @@ pub enum AppError {
     Dependency(String),
     #[error("{0}")]
     Refused(String),
+    #[error("{client_message}")]
+    TransferCheckFailed {
+        client_message: String,
+        log_detail: String,
+    },
     #[error("the project cannot be read completely: {0}")]
     Incomplete(String),
     #[error("{cause} — {did}: {}; not {did}: {}", keys(.done), keys(.left))]

@@ -90,6 +90,13 @@ fn app_error(project: &str, uid: Option<&TaskUid>, err: AppError) -> StorageErro
         AppError::Refused(message) | AppError::Dependency(message) => {
             StorageError::Conflict(message)
         }
+        AppError::TransferCheckFailed {
+            client_message,
+            log_detail,
+        } => {
+            tracing::warn!(project, detail = %log_detail, "transfer duplicate check blocked");
+            StorageError::Conflict(client_message)
+        }
         err @ AppError::ClaimConflict => StorageError::Conflict(err.to_string()),
         AppError::Core(err) => StorageError::BadRequest(err.to_string()),
         err @ AppError::Incomplete(_) => unavailable(project, &err.to_string(), "incomplete scan"),
@@ -368,6 +375,15 @@ impl Storage for ConfiguredStorage {
         true
     }
 
+    fn check_transfer_readiness(
+        &self,
+        project_id: &str,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        self.on_project(project_id, move |served| {
+            served.with_reconciled(None, |app| app.check_transfer_readiness_on_server())
+        })
+    }
+
     fn lookup_transfer(
         &self,
         project_id: &str,
@@ -587,9 +603,20 @@ impl Storage for ConfiguredStorage {
         expected: Option<Revision>,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
+        self.delete_task_with_key(project_id, uid, expected, None, command)
+    }
+
+    fn delete_task_with_key(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+        expected: Option<Revision>,
+        expected_key: Option<TaskKey>,
+        command: Option<TaskUid>,
+    ) -> BoxFuture<'_, Result<Written, StorageError>> {
         self.on_project_write(project_id, move |served| {
             served.with_reconciled(Some(&uid), |app| {
-                app.delete_for_client(&uid, expected, command)?;
+                app.delete_for_client(&uid, expected, expected_key, command)?;
                 Ok(served.written(app))
             })
         })
@@ -1344,6 +1371,7 @@ mod tests {
             source_revision: rev.as_str().to_string(),
             target_project: "other".into(),
             target_is_remote: false,
+            reserved_key: Some("OTH-1".into()),
             target_key: Some("OTH-1".into()),
             target_written_revision: None,
             target_written_text_hash: None,
@@ -2027,5 +2055,176 @@ mod tests {
             .unwrap();
         let after = storage.get_task("work", t.uid).await.unwrap().unwrap();
         assert_eq!(after.state, "done");
+    }
+
+    #[tokio::test]
+    async fn configured_storage_transfer_readiness_and_delete_expected_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("cadet");
+        let work_dir = dir.path().join("work");
+        let served_broken = dir.path().join("broken");
+        let unserved_broken = dir.path().join("secret");
+        for (p, id, pref) in [
+            (&work_dir, "work", "WRK"),
+            (&served_broken, "broken", "BRK"),
+            (&unserved_broken, "secret", "SEC"),
+        ] {
+            std::fs::create_dir_all(p).unwrap();
+            std::fs::write(
+                p.join("project.toml"),
+                format!(
+                    "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"{pref}\"\n\
+                     [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[projects.work]\nbackend = \"markdown\"\npath = \"{}\"\n\
+                 [projects.broken]\nbackend = \"markdown\"\npath = \"{}\"\n\
+                 [projects.secret]\nbackend = \"markdown\"\npath = \"{}\"\n",
+                work_dir.display(),
+                served_broken.display(),
+                unserved_broken.display(),
+            ),
+        )
+        .unwrap();
+
+        let storage =
+            ConfiguredStorage::open(home, Some(&["work".into(), "broken".into()])).unwrap();
+
+        // Healthy: readiness passes.
+        storage.check_transfer_readiness("work").await.unwrap();
+
+        // Break served `broken`: readiness names `broken` (no raw server paths).
+        let broken_toml = std::fs::read_to_string(served_broken.join("project.toml")).unwrap();
+        std::fs::write(served_broken.join("project.toml"), "invalid toml [[[").unwrap();
+        let err_served = storage
+            .check_transfer_readiness("work")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_served.contains("`broken`")
+                && !err_served.contains(served_broken.to_str().unwrap()),
+            "{err_served}"
+        );
+        std::fs::write(served_broken.join("project.toml"), broken_toml).unwrap();
+        storage.check_transfer_readiness("work").await.unwrap();
+
+        // Break unserved `secret`: readiness AND PUT both return the neutral message (zero mention of `secret` or another project!).
+        let secret_toml = std::fs::read_to_string(unserved_broken.join("project.toml")).unwrap();
+        std::fs::write(unserved_broken.join("project.toml"), "invalid toml [[[").unwrap();
+        let err_unserved = match storage.check_transfer_readiness("work").await.unwrap_err() {
+            StorageError::Conflict(msg) => msg,
+            other => panic!("expected Conflict, got {other:?}"),
+        };
+        assert_eq!(
+            err_unserved,
+            "the server cannot check for duplicate tasks right now — see the server log"
+        );
+        assert!(
+            !err_unserved.contains("secret") && !err_unserved.contains("another project"),
+            "{err_unserved}"
+        );
+        let now = jiff::Timestamp::now();
+        let incoming = Task {
+            uid: TaskUid::generate(),
+            key: TaskKey::new("WRK", 1),
+            title: "Blocked incoming".into(),
+            state: "todo".into(),
+            created: now,
+            updated: now,
+            due: None,
+            priority: cadet_core::Priority::Normal,
+            tags: Vec::new(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: Vec::new(),
+            fields: BTreeMap::new(),
+            body: String::new(),
+        };
+        let err_put = match storage
+            .put_task(
+                "work",
+                incoming.clone(),
+                None,
+                WriteIntent {
+                    command: None,
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    normalize_due_spelling: true,
+                    set: BTreeSet::new(),
+                    transfer_from: Some("own".into()),
+                },
+            )
+            .await
+            .unwrap_err()
+        {
+            StorageError::Conflict(msg) => msg,
+            other => panic!("expected Conflict, got {other:?}"),
+        };
+        assert_eq!(
+            err_put,
+            "the server cannot check for duplicate tasks right now — see the server log"
+        );
+
+        // Fix `secret`, store task at WRK-1, verify delete_task_with_key refuses wrong key and deletes matching key.
+        std::fs::write(unserved_broken.join("project.toml"), secret_toml).unwrap();
+        let (rev, _) = storage
+            .put_task(
+                "work",
+                incoming.clone(),
+                None,
+                WriteIntent {
+                    command: None,
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    normalize_due_spelling: true,
+                    set: BTreeSet::new(),
+                    transfer_from: Some("own".into()),
+                },
+            )
+            .await
+            .unwrap();
+        let wrong_del = storage
+            .delete_task_with_key(
+                "work",
+                incoming.uid.clone(),
+                Some(rev.clone()),
+                Some(TaskKey::new("WRK", 99)),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(wrong_del, StorageError::Conflict(_)),
+            "{wrong_del:?}"
+        );
+        assert!(
+            storage
+                .get_task("work", incoming.uid.clone())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        storage
+            .delete_task_with_key(
+                "work",
+                incoming.uid.clone(),
+                Some(rev),
+                Some(TaskKey::new("WRK", 1)),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .get_task("work", incoming.uid)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
