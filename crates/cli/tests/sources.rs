@@ -3464,3 +3464,287 @@ fn key_alone_finds_cached_source_project_when_reachable_and_falls_back_when_unre
         "source `studio` is unreachable",
     );
 }
+
+fn add_markdown_with_prefix(m: &Machines, home: &Path, id: &str, prefix: &str) -> PathBuf {
+    let path = m.path(id);
+    ok(
+        home,
+        &[
+            "project",
+            "add",
+            id,
+            "--backend",
+            "markdown",
+            "--path",
+            path.to_str().unwrap(),
+            "--prefix",
+            prefix,
+        ],
+    );
+    path
+}
+
+#[test]
+fn remote_current_stale_cache_checks_server_and_stays_or_refuses_when_unreachable() {
+    let mut m = Machines::studio_only();
+    let pa_path = add_markdown_with_prefix(&m, &m.studio(), "proj_a", "NEW");
+    ok(&m.studio(), &["--project", "proj_a", "add", "Server one"]);
+    let pb_path = add_markdown_with_prefix(&m, &m.studio(), "proj_b", "OLD");
+    ok(
+        &m.studio(),
+        &["--project", "proj_b", "add", "Server pb one"],
+    );
+    add_markdown_with_prefix(&m, &m.studio(), "proj_c", "CCC");
+    ok(&m.studio(), &["--project", "proj_c", "add", "Server pc"]);
+
+    m.start();
+    m.add_source("studio", &[]);
+    ok(&m.mac(), &["ls", "--all-projects"]);
+
+    add_markdown_with_prefix(&m, &m.mac(), "loc_z", "ZZZ");
+    for n in 1..=4 {
+        ok(
+            &m.mac(),
+            &["--project", "loc_z", "add", &format!("Local ZZZ {n}")],
+        );
+    }
+    add_markdown_with_prefix(&m, &m.mac(), "loc_q", "QQQ");
+    ok(&m.mac(), &["--project", "loc_q", "add", "Local QQQ 1"]);
+    ok(&m.mac(), &["--project", "loc_q", "add", "Local QQQ 2"]);
+    add_markdown_with_prefix(&m, &m.mac(), "loc_d", "DDD");
+    ok(&m.mac(), &["--project", "loc_d", "add", "Local DDD 1"]);
+
+    let pa_cfg = std::fs::read_to_string(pa_path.join("project.toml")).unwrap();
+    let pa_updated = pa_cfg.replace("prefix = \"NEW\"", "prefix = \"ZZZ\"");
+    assert_ne!(pa_cfg, pa_updated);
+    std::fs::write(pa_path.join("project.toml"), pa_updated).unwrap();
+    ok(&m.studio(), &["--project", "proj_a", "add", "Server ZZZ 2"]);
+    ok(&m.studio(), &["--project", "proj_a", "add", "Server ZZZ 3"]);
+    ok(&m.studio(), &["--project", "proj_a", "add", "Server ZZZ 4"]);
+
+    let pb_cfg = std::fs::read_to_string(pb_path.join("project.toml")).unwrap();
+    let pb_updated = pb_cfg.replace("prefix = \"OLD\"", "prefix = \"QQQ\"");
+    assert_ne!(pb_cfg, pb_updated);
+    std::fs::write(pb_path.join("project.toml"), pb_updated).unwrap();
+    ok(&m.studio(), &["--project", "proj_b", "add", "Server QQQ 2"]);
+
+    let done_remote = finish(
+        cadet(&m.mac())
+            .env("CADET_PROJECT", "studio/proj_a")
+            .args(["done", "ZZZ-4"]),
+    );
+    assert!(done_remote.ok, "{}", done_remote.err);
+    assert_eq!(done_remote.out, "ZZZ-4 done\n");
+    let srv_z4: Value = serde_json::from_str(&ok(
+        &m.studio(),
+        &["--project", "proj_a", "show", "ZZZ-4", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(srv_z4["task"]["state"], "done");
+    let loc_z4: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "loc_z", "show", "ZZZ-4", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(loc_z4["task"]["state"], "todo");
+
+    let flag_show = ok(&m.mac(), &["--project", "studio/proj_b", "show", "QQQ-2"]);
+    assert!(flag_show.contains("Server QQQ 2"), "{flag_show}");
+
+    m.stop();
+
+    let blocked_write = finish(
+        cadet(&m.mac())
+            .env("CADET_PROJECT", "studio/proj_c")
+            .args(["done", "DDD-1"]),
+    );
+    assert!(!blocked_write.ok, "{}", blocked_write.out);
+    assert!(
+        blocked_write
+            .err
+            .contains("cannot check whether DDD-1 belongs to current project `studio/proj_c`"),
+        "{}",
+        blocked_write.err
+    );
+    assert!(
+        blocked_write.err.contains("loc_d/DDD-1"),
+        "{}",
+        blocked_write.err
+    );
+    let loc_d1: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "loc_d", "show", "DDD-1", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(loc_d1["task"]["state"], "todo");
+
+    let cached_show = finish(
+        cadet(&m.mac())
+            .env("CADET_PROJECT", "studio/proj_c")
+            .args(["show", "DDD-1"]),
+    );
+    assert!(cached_show.ok, "{}", cached_show.err);
+    assert!(
+        cached_show.out.contains("DDD-1  Local DDD 1"),
+        "{}",
+        cached_show.out
+    );
+    assert!(
+        cached_show.err.contains("source `studio` is unreachable"),
+        "{}",
+        cached_show.err
+    );
+}
+
+#[test]
+fn remote_current_moved_key_checks_server_before_leaving_for_local_prefix() {
+    let mut m = Machines::studio_only();
+    let src_path = add_markdown_with_prefix(&m, &m.studio(), "src_p", "PAA");
+    add_markdown_with_prefix(&m, &m.studio(), "dst_p", "PBB");
+    for n in 1..=3 {
+        ok(
+            &m.studio(),
+            &["--project", "src_p", "add", &format!("Server PAA {n}")],
+        );
+    }
+    ok(
+        &m.studio(),
+        &["--project", "src_p", "transfer", "PAA-3", "--to", "dst_p"],
+    );
+    let src_cfg = std::fs::read_to_string(src_path.join("project.toml")).unwrap();
+    let src_updated = src_cfg.replace("prefix = \"PAA\"", "prefix = \"NEW\"");
+    assert_ne!(src_cfg, src_updated);
+    std::fs::write(src_path.join("project.toml"), src_updated).unwrap();
+
+    m.start();
+    m.add_source("studio", &[]);
+    ok(&m.mac(), &["ls", "--all-projects"]);
+
+    add_markdown_with_prefix(&m, &m.mac(), "loc_p", "PAA");
+    for n in 1..=3 {
+        ok(
+            &m.mac(),
+            &["--project", "loc_p", "add", &format!("Local PAA {n}")],
+        );
+    }
+
+    let moved_done = finish(
+        cadet(&m.mac())
+            .env("CADET_PROJECT", "studio/src_p")
+            .args(["done", "PAA-3"]),
+    );
+    assert!(!moved_done.ok, "{}", moved_done.out);
+    assert!(
+        moved_done.err.contains("PAA-3 moved to"),
+        "{}",
+        moved_done.err
+    );
+    let loc_p3: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "loc_p", "show", "PAA-3", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(loc_p3["task"]["state"], "todo");
+
+    let moved_show = finish(
+        cadet(&m.mac())
+            .env("CADET_PROJECT", "studio/src_p")
+            .args(["show", "PAA-3"]),
+    );
+    assert!(moved_show.ok, "{}", moved_show.err);
+    assert!(
+        moved_show.out.contains("PAA-3 is now studio/dst_p/PBB-1"),
+        "{}",
+        moved_show.out
+    );
+}
+
+#[test]
+fn remote_target_stale_prefix_refuses_after_sync_without_changing_anything() {
+    let mut m = Machines::studio_only();
+    let pa_path = add_markdown_with_prefix(&m, &m.studio(), "proj_a", "PAA");
+    ok(&m.studio(), &["--project", "proj_a", "add", "PA one"]);
+    ok(&m.studio(), &["--project", "proj_a", "add", "PA two"]);
+
+    m.start();
+    m.add_source("studio", &[]);
+    ok(&m.mac(), &["ls", "--all-projects"]);
+
+    let pa_cfg = std::fs::read_to_string(pa_path.join("project.toml")).unwrap();
+    let pa_updated = pa_cfg.replace("prefix = \"PAA\"", "prefix = \"PAZ\"");
+    assert_ne!(pa_cfg, pa_updated);
+    std::fs::write(pa_path.join("project.toml"), pa_updated).unwrap();
+
+    add_markdown_with_prefix(&m, &m.studio(), "proj_b", "PAA");
+    ok(&m.studio(), &["--project", "proj_b", "add", "PB one"]);
+    ok(&m.studio(), &["--project", "proj_b", "add", "PB two"]);
+    let listener = m.stop_keeping_port();
+    m.start_on(listener);
+
+    let stale_rm = run(&m.mac(), &["rm", "PAA-2"]);
+    assert!(!stale_rm.ok, "{}", stale_rm.out);
+    assert!(
+        stale_rm
+            .err
+            .contains("project `studio/proj_a` now uses key prefix `PAZ`, not `PAA`"),
+        "{}",
+        stale_rm.err
+    );
+    assert!(
+        stale_rm.err.contains("studio/proj_a/PAA-2"),
+        "{}",
+        stale_rm.err
+    );
+    assert!(
+        stale_rm.err.contains("cadet ls --all-projects"),
+        "{}",
+        stale_rm.err
+    );
+
+    assert!(ok(&m.studio(), &["--project", "proj_a", "show", "PAA-2"]).contains("PA two"));
+    assert!(ok(&m.studio(), &["--project", "proj_b", "show", "PAA-2"]).contains("PB two"));
+
+    assert_eq!(
+        ok(&m.mac(), &["rm", "studio/proj_a/PAA-2"]),
+        "studio/proj_a/PAA-2 removed\n"
+    );
+    assert!(ok(&m.mac(), &["--project", "studio/proj_a", "show", "PAA-1"]).contains("PA one"));
+    assert!(ok(&m.studio(), &["--project", "proj_b", "show", "PAA-2"]).contains("PB two"));
+}
+
+#[test]
+fn unsynced_listed_source_project_warns_on_foreign_write_not_read() {
+    let m = Machines::new();
+    let other_path = m.path("other");
+    ok(
+        &m.mac(),
+        &[
+            "project",
+            "add",
+            "other",
+            "--backend",
+            "markdown",
+            "--path",
+            other_path.to_str().unwrap(),
+            "--prefix",
+            "OTH",
+        ],
+    );
+    ok(&m.mac(), &["--project", "other", "add", "Other task"]);
+    ok(&m.mac(), &["--project", "studio/work", "ls"]);
+
+    let read_out = run(&m.mac(), &["show", "OTH-1"]);
+    assert!(read_out.ok, "{}", read_out.err);
+    assert!(!read_out.err.contains("studio/base"), "{}", read_out.err);
+
+    let write_out = run(&m.mac(), &["done", "OTH-1"]);
+    assert!(write_out.ok, "{}", write_out.err);
+    assert_eq!(write_out.out, "other/OTH-1 done\n");
+    assert!(
+        write_out
+            .err
+            .contains("could not check project(s) for prefix `OTH`: studio/base"),
+        "{}",
+        write_out.err
+    );
+}

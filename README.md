@@ -40,7 +40,9 @@ cadet undo        # shows the last change and asks before taking it back
 such as `DEMO-1`; a full key finds its project in every task command (`show`, `set`, `mv`, `done`,
 `claim`, `release`, `edit`, `rm`, `depends`, `transfer`) from any directory without `--project`,
 including cached remote and source projects (`<project>/DEMO-1` or `<source>/<project>/DEMO-1`
-disambiguates when a prefix is shared; writes outside the current project print `<project>/<key>`). A command
+disambiguates when a prefix is shared; writes outside the current project print `<project>/<key>`,
+and `cadet undo` still offers the current project's last change, so use `cadet --project <id> undo`
+to revert a write in another project). A command
 also accepts a bare number in the current project and, except for `rm` and `transfer`, the start of
 a title (see [Naming a task](docs/configuration.md#naming-a-task)). The first project added becomes
 the default; `cadet project use <id>` changes it, `--project <id>` pins a single command to one

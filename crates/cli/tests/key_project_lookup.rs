@@ -808,7 +808,7 @@ fn unreadable_current_project_refuses_to_guess_another_project() {
         &["done", "BET-1"],
         "cannot check whether BET-1 belongs to current project `rem`",
     );
-    assert!(rem_err.contains("cadet --project rem ls"), "{rem_err}");
+    assert!(rem_err.contains("beta/BET-1"), "{rem_err}");
     assert_eq!(env.show_json(&beta_repo, "BET-1")["task"]["state"], "doing");
 }
 
@@ -831,8 +831,42 @@ fn broken_third_project_does_not_break_valid_projects_and_is_named_when_key_not_
     ));
     std::fs::write(&reg_path, reg_raw).unwrap();
 
-    assert_eq!(env.ok(&alpha_repo, &["done", "ALF-1"]), "ALF-1 done\n");
-    assert_eq!(env.ok(&alpha_repo, &["done", "BET-1"]), "beta/BET-1 done\n");
+    let own_done = env.run(&alpha_repo, &["done", "ALF-1"]);
+    assert!(own_done.status.success());
+    assert_eq!(String::from_utf8(own_done.stdout).unwrap(), "ALF-1 done\n");
+    assert!(
+        !String::from_utf8(own_done.stderr)
+            .unwrap()
+            .contains("broken")
+    );
+
+    let foreign_show = env.run(&alpha_repo, &["show", "BET-1"]);
+    assert!(foreign_show.status.success());
+    assert!(
+        !String::from_utf8(foreign_show.stderr)
+            .unwrap()
+            .contains("broken")
+    );
+
+    let foreign_done = env.run(&alpha_repo, &["done", "BET-1"]);
+    assert!(foreign_done.status.success());
+    assert_eq!(
+        String::from_utf8(foreign_done.stdout).unwrap(),
+        "beta/BET-1 done\n"
+    );
+    let foreign_stderr = String::from_utf8(foreign_done.stderr).unwrap();
+    assert!(
+        foreign_stderr.contains("could not check project(s) for prefix `BET`: broken"),
+        "{foreign_stderr}"
+    );
+
+    let qual_mv = env.run(&alpha_repo, &["mv", "beta/BET-1", "doing"]);
+    assert!(qual_mv.status.success());
+    assert!(
+        !String::from_utf8(qual_mv.stderr)
+            .unwrap()
+            .contains("broken")
+    );
 
     let err = env.fail(&alpha_repo, &["show", "BRK-1"], "no task with key BRK-1");
     assert!(err.contains("could not read project(s): broken"), "{err}");
@@ -1186,4 +1220,196 @@ fn current_local_db_project_live_task_with_foreign_prefix_refuses_ambiguously() 
         "Old project task"
     );
     assert_eq!(env.show_json(&old_repo, "OLD-1")["task"]["state"], "todo");
+}
+
+#[test]
+fn depends_outside_current_project_requires_full_key_or_uid_for_remove() {
+    let env = Env::new();
+    let (_cur_tasks, cur_repo) = env.add_markdown("cur", "CUR");
+    let (_wrk_tasks, wrk_repo) = env.add_markdown("wrk", "WRK");
+    env.ok(&cur_repo, &["add", "Current one"]);
+    env.ok(&cur_repo, &["add", "Current two"]);
+    env.ok(&wrk_repo, &["add", "Work one"]);
+    env.ok(&wrk_repo, &["add", "Work two"]);
+
+    for args in [
+        vec!["depends", "add", "WRK-1", "2"],
+        vec!["depends", "add", "WRK-1", "Work two"],
+        vec!["depends", "add", "wrk/WRK-1", "2"],
+    ] {
+        let err = env.fail(&cur_repo, &args, "outside the current project");
+        assert!(err.contains("full key"), "{err}");
+    }
+    assert_eq!(
+        env.show_json(&wrk_repo, "WRK-1")["task"]["depends_on"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    assert_eq!(
+        env.ok(&cur_repo, &["depends", "add", "WRK-1", "WRK-2"]),
+        "wrk/WRK-1  Work one\n"
+    );
+    assert_eq!(
+        env.ok(&cur_repo, &["depends", "add", "WRK-1", "CUR-2"]),
+        "wrk/WRK-1  Work one\n"
+    );
+    assert_eq!(
+        env.show_json(&wrk_repo, "WRK-1")["task"]["depends_on"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    for args in [
+        vec!["depends", "remove", "WRK-1", "2"],
+        vec!["depends", "remove", "WRK-1", "Work two"],
+        vec!["depends", "remove", "wrk/WRK-1", "2"],
+    ] {
+        let err = env.fail(&cur_repo, &args, "outside the current project");
+        assert!(err.contains("full key") && err.contains("UID"), "{err}");
+    }
+    assert_eq!(
+        env.show_json(&wrk_repo, "WRK-1")["task"]["depends_on"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let cur2_uid = env.show_json(&cur_repo, "CUR-2")["task"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        env.ok(&cur_repo, &["depends", "remove", "WRK-1", "WRK-2"]),
+        "wrk/WRK-1  Work one\n"
+    );
+    assert_eq!(
+        env.ok(&cur_repo, &["depends", "remove", "WRK-1", &cur2_uid]),
+        "wrk/WRK-1  Work one\n"
+    );
+    assert_eq!(
+        env.show_json(&wrk_repo, "WRK-1")["task"]["depends_on"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    assert_eq!(
+        env.ok(
+            &cur_repo,
+            &["--project", "wrk", "depends", "add", "WRK-1", "2"]
+        ),
+        "WRK-1  Work one\n"
+    );
+    assert_eq!(
+        env.ok(
+            &cur_repo,
+            &["--project", "wrk", "depends", "remove", "WRK-1", "2"]
+        ),
+        "WRK-1  Work one\n"
+    );
+}
+
+#[test]
+fn third_project_refuses_when_another_known_project_holds_cached_live_key() {
+    let env = Env::new();
+    let (aaa_tasks, aaa_repo) = env.add_markdown("aaa", "OLD");
+    env.ok(&aaa_repo, &["add", "Alpha old task"]);
+    let aaa_cfg = std::fs::read_to_string(aaa_tasks.join("project.toml")).unwrap();
+    std::fs::write(
+        aaa_tasks.join("project.toml"),
+        aaa_cfg.replace("prefix = \"OLD\"", "prefix = \"AAA\""),
+    )
+    .unwrap();
+
+    let (_bbb_tasks, bbb_repo) = env.add_markdown("bbb", "OLD");
+    env.ok(&bbb_repo, &["add", "Beta old task"]);
+
+    let (_ccc_tasks, ccc_repo) = env.add_markdown("ccc", "CCC");
+    env.ok(&ccc_repo, &["add", "Gamma task"]);
+
+    for args in [
+        vec!["show", "OLD-1"],
+        vec!["done", "OLD-1"],
+        vec!["rm", "OLD-1"],
+    ] {
+        let err = env.fail(&ccc_repo, &args, "OLD-1 matches multiple projects");
+        assert!(err.contains("aaa/OLD-1"), "{err}");
+        assert!(err.contains("bbb/OLD-1"), "{err}");
+    }
+    assert_eq!(
+        env.show_json(&aaa_repo, "aaa/OLD-1")["task"]["state"],
+        "todo"
+    );
+    assert_eq!(
+        env.show_json(&bbb_repo, "bbb/OLD-1")["task"]["state"],
+        "todo"
+    );
+
+    env.ok(&env.neutral_dir, &["project", "rm", "aaa"]);
+    assert_eq!(env.ok(&ccc_repo, &["done", "OLD-1"]), "bbb/OLD-1 done\n");
+    assert_eq!(env.show_json(&bbb_repo, "OLD-1")["task"]["state"], "done");
+}
+
+#[test]
+fn unsynced_listed_source_project_counts_as_unreadable_and_warns_on_foreign_write() {
+    let env = Env::new();
+    let (_alpha_tasks, alpha_repo) = env.add_markdown("alpha", "ALF");
+    let (_beta_tasks, beta_repo) = env.add_markdown("beta", "BET");
+    env.ok(&alpha_repo, &["add", "Alpha task"]);
+    env.ok(&beta_repo, &["add", "Beta task"]);
+
+    let reg_path = env.cadet_home.join("config.toml");
+    let mut reg_raw = std::fs::read_to_string(&reg_path).unwrap();
+    reg_raw.push_str(
+        "\n[sources.studio]\ntype = \"cadet\"\nurl = \"http://127.0.0.1:1\"\ntoken_env = \"TEST_SOURCE_TOKEN\"\n",
+    );
+    std::fs::write(&reg_path, reg_raw).unwrap();
+
+    let index = SqliteIndex::open(&env.cadet_home.join("index.db")).unwrap();
+    index
+        .record_listing(
+            "studio",
+            "http://127.0.0.1:1",
+            &["unsynced".into()],
+            1_766_700_000_000,
+        )
+        .unwrap();
+    drop(index);
+
+    let show_out = env.run(&alpha_repo, &["show", "BET-1"]);
+    assert!(show_out.status.success());
+    assert!(
+        !String::from_utf8(show_out.stderr)
+            .unwrap()
+            .contains("studio/unsynced")
+    );
+
+    let write_out = env.run(&alpha_repo, &["done", "BET-1"]);
+    assert!(write_out.status.success());
+    assert_eq!(
+        String::from_utf8(write_out.stdout).unwrap(),
+        "beta/BET-1 done\n"
+    );
+    let write_err = String::from_utf8(write_out.stderr).unwrap();
+    assert!(
+        write_err.contains("could not check project(s) for prefix `BET`: studio/unsynced"),
+        "{write_err}"
+    );
+
+    let missing_err = env.fail(
+        &alpha_repo,
+        &["show", "UNK-1"],
+        "could not read project(s): studio/unsynced",
+    );
+    assert!(
+        missing_err.contains("no task with key UNK-1"),
+        "{missing_err}"
+    );
 }

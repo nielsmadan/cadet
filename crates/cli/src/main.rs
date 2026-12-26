@@ -608,7 +608,8 @@ fn format_as_of(ms: Option<i64>) -> String {
     }
 }
 
-enum OfflineReason {
+#[derive(Clone)]
+pub(crate) enum OfflineReason {
     Unreachable(String),
     ProjectUnavailable(String),
     BusyLock,
@@ -634,7 +635,7 @@ impl OfflineReason {
     }
 }
 
-fn collect_offline_warning(
+pub(crate) fn collect_offline_warning(
     project: &Project,
     as_of_ms: Option<i64>,
     all_projects: bool,
@@ -1131,15 +1132,26 @@ enum ShowOutcome {
     Transferred(cadet_app::ResolvedTransfer),
 }
 
+struct ShowRequest<'a> {
+    raw_key: &'a str,
+    prefix_assumed_keys: &'a [TaskKey],
+    now: i64,
+    json: bool,
+}
+
 fn show_task(
     reg: &Registry,
     project: &Project,
     app: &App,
-    raw_key: &str,
-    now: i64,
-    json: bool,
+    req: ShowRequest<'_>,
     stderr: &mut Vec<String>,
 ) -> Result<ShowOutcome, Box<dyn std::error::Error>> {
+    let ShowRequest {
+        raw_key,
+        prefix_assumed_keys,
+        now,
+        json,
+    } = req;
     let allow_offline = project.backend == BackendKind::Remote;
     let report = match app.reconcile(now) {
         Ok(r) => r,
@@ -1155,6 +1167,7 @@ fn show_task(
         }
         Err(e) => return Err(reconcile_error(project, e)),
     };
+    check_fresh_remote_prefix(project, app, prefix_assumed_keys)?;
     let warnings = collect_reconcile_warnings(&report, stderr);
     collect_warnings(app, stderr);
     let online = (|| -> Result<ShowOutcome, Box<dyn std::error::Error>> {
@@ -2527,6 +2540,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let cwd = std::env::current_dir().ok();
     let selection = dirmatch::resolve_optional(&reg, cli.project.as_deref(), cwd.as_deref())?;
+    let explicit_flag = selection
+        .as_ref()
+        .is_some_and(|sel| sel.source == dirmatch::Source::Flag);
     let current = match &selection {
         Some(sel) if sel.source == dirmatch::Source::Flag => {
             lookup::CurrentProject::ExplicitFlag(&sel.project)
@@ -2534,26 +2550,102 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(sel) => lookup::CurrentProject::Implicit(&sel.project),
         None => lookup::CurrentProject::None,
     };
-    let (project, command, unreadable_projects) = resolve_command_project(&reg, command, current)?;
+    let resolved = resolve_command_project(&reg, command, current)?;
+    let project = resolved.project;
     let foreign_write =
         selection.as_ref().map(|s| s.project.id.as_str()) != Some(project.id.as_str());
-    run_in_project(&reg, project.clone(), command, foreign_write)
+    let run_ctx = RunContext {
+        foreign_write,
+        prefix_assumed_keys: resolved.prefix_assumed_keys,
+        unreadable_projects: resolved.unreadable_projects.clone(),
+        pre_warnings: resolved.pre_warnings,
+    };
+    run_in_project(&reg, project.clone(), resolved.command, run_ctx)
         .map_err(|err| explain(&project, err))
-        .map_err(|err| lookup::annotate_missing_key(err, &unreadable_projects))
+        .map_err(|err| {
+            if explicit_flag && let Some(spec) = resolved.spec {
+                lookup::annotate_explicit_project_missing_key(&reg, &project, spec, err)
+            } else {
+                lookup::annotate_missing_key(err, &resolved.unreadable_projects)
+            }
+        })
+}
+
+struct ResolvedCommand {
+    project: Project,
+    command: Cmd,
+    spec: Option<lookup::CommandSpec>,
+    unreadable_projects: Vec<String>,
+    prefix_assumed_keys: Vec<TaskKey>,
+    pre_warnings: Vec<String>,
+}
+
+struct RunContext {
+    foreign_write: bool,
+    prefix_assumed_keys: Vec<TaskKey>,
+    unreadable_projects: Vec<String>,
+    pre_warnings: Vec<String>,
+}
+
+fn check_fresh_remote_prefix(
+    project: &Project,
+    app: &App,
+    prefix_assumed_keys: &[TaskKey],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if project.backend != BackendKind::Remote || prefix_assumed_keys.is_empty() {
+        return Ok(());
+    }
+    let fresh_cfg = app.load_project()?;
+    if let Some(key) = prefix_assumed_keys
+        .iter()
+        .find(|k| !fresh_cfg.prefix.eq_ignore_ascii_case(&k.prefix))
+    {
+        return Err(format!(
+            "project `{}` now uses key prefix `{}`, not `{}` — nothing was changed; pass `{}/{key}` to act on `{}` or run `cadet ls --all-projects` to refresh other projects",
+            project.id, fresh_cfg.prefix, key.prefix, project.id, project.id
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn unchecked_projects_write_warning(
+    foreign_write: bool,
+    prefix_assumed_keys: &[TaskKey],
+    unreadable_projects: &[String],
+) -> Option<String> {
+    if !foreign_write || prefix_assumed_keys.is_empty() || unreadable_projects.is_empty() {
+        return None;
+    }
+    let mut prefixes: Vec<&str> = prefix_assumed_keys
+        .iter()
+        .map(|k| k.prefix.as_str())
+        .collect();
+    prefixes.sort_unstable();
+    prefixes.dedup();
+    let safe_unreadable: Vec<String> = unreadable_projects
+        .iter()
+        .map(|p| terminal_safe(p))
+        .collect();
+    Some(format!(
+        "⚠ could not check project(s) for prefix `{}`: {}",
+        prefixes.join("`, `"),
+        safe_unreadable.join(", ")
+    ))
 }
 
 fn resolve_command_project(
     reg: &Registry,
     mut command: Cmd,
     current: lookup::CurrentProject<'_>,
-) -> Result<(Project, Cmd, Vec<String>), Box<dyn std::error::Error>> {
+) -> Result<ResolvedCommand, Box<dyn std::error::Error>> {
     enum KeyTarget<'a> {
         Single(&'a mut String, lookup::CommandSpec),
         Many(&'a mut Vec<String>, lookup::CommandSpec),
         None,
     }
     let target = match &mut command {
-        Cmd::Show { key, .. } => KeyTarget::Single(key, lookup::CommandSpec::new("show")),
+        Cmd::Show { key, .. } => KeyTarget::Single(key, lookup::CommandSpec::read_only("show")),
         Cmd::Set { key, .. } => KeyTarget::Single(key, lookup::CommandSpec::new("set")),
         Cmd::Mv { key, .. } => KeyTarget::Single(key, lookup::CommandSpec::new("mv")),
         Cmd::Done { keys, .. } => KeyTarget::Many(keys, lookup::CommandSpec::new("done")),
@@ -2570,25 +2662,44 @@ fn resolve_command_project(
         Cmd::Transfer { keys, .. } => KeyTarget::Many(keys, lookup::CommandSpec::transfer()),
         _ => KeyTarget::None,
     };
-    let (project, unreadable_projects) = match target {
+    let (project, spec, unreadable_projects, prefix_assumed_keys, pre_warnings) = match target {
         KeyTarget::Single(key, spec) => {
             let resolved = lookup::resolve_project_for_key(reg, key, current, spec)?;
             *key = resolved.key;
-            (resolved.project, resolved.unreadable_projects)
+            (
+                resolved.project,
+                Some(spec),
+                resolved.unreadable_projects,
+                resolved.prefix_assumed_keys,
+                resolved.pre_warnings,
+            )
         }
         KeyTarget::Many(keys, spec) => {
             let resolved = lookup::resolve_project_for_keys(reg, keys, current, spec)?;
             *keys = resolved.keys;
-            (resolved.project, resolved.unreadable_projects)
+            (
+                resolved.project,
+                Some(spec),
+                resolved.unreadable_projects,
+                resolved.prefix_assumed_keys,
+                resolved.pre_warnings,
+            )
         }
         KeyTarget::None => match current {
             lookup::CurrentProject::ExplicitFlag(p) | lookup::CurrentProject::Implicit(p) => {
-                (p.clone(), Vec::new())
+                (p.clone(), None, Vec::new(), Vec::new(), Vec::new())
             }
             lookup::CurrentProject::None => return Err(dirmatch::no_project_error(reg).into()),
         },
     };
-    Ok((project, command, unreadable_projects))
+    Ok(ResolvedCommand {
+        project,
+        command,
+        spec,
+        unreadable_projects,
+        prefix_assumed_keys,
+        pre_warnings,
+    })
 }
 
 // Long enough to be unique among the changes of one project.
@@ -2640,8 +2751,14 @@ fn run_in_project(
     reg: &Registry,
     project: Project,
     command: Cmd,
-    foreign_write: bool,
+    ctx: RunContext,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let RunContext {
+        foreign_write,
+        prefix_assumed_keys,
+        unreadable_projects,
+        pre_warnings,
+    } = ctx;
     let started_at = jiff_now_ms();
     enum Prepared {
         Add(cadet_app::TaskDraft),
@@ -2739,7 +2856,17 @@ fn run_in_project(
         json,
     }) = prepared
     {
-        return transfer::run(
+        let unchecked_warning = (!dry_run)
+            .then(|| {
+                unchecked_projects_write_warning(
+                    foreign_write,
+                    &prefix_assumed_keys,
+                    &unreadable_projects,
+                )
+            })
+            .flatten();
+        output::write_stderr_lines(&pre_warnings);
+        transfer::run(
             reg,
             &project,
             transfer::TransferArgs {
@@ -2753,7 +2880,11 @@ fn run_in_project(
                 json,
                 foreign_write,
             },
-        );
+        )?;
+        if let Some(warning) = unchecked_warning {
+            output::write_stderr_line(&warning);
+        }
+        return Ok(());
     }
 
     if let Prepared::Other(Cmd::Doctor {
@@ -2813,7 +2944,7 @@ fn run_in_project(
     let (lock, has_cache) = match lock_for_read(reg, &project, allow_offline_read)? {
         ReadAccess::Locked(lock, has_cache) => (lock, has_cache),
         ReadAccess::Cached { app } => {
-            let mut stderr = Vec::new();
+            let mut stderr = pre_warnings;
             let stdout = match prepared {
                 Prepared::Other(Cmd::Ls {
                     all_projects: _,
@@ -2868,6 +2999,19 @@ fn run_in_project(
     };
 
     let project_ref = &project;
+    let is_read_only_cmd = matches!(
+        &prepared,
+        Prepared::Other(Cmd::Show { .. } | Cmd::Ls { .. })
+    );
+    let unchecked_warning = (!is_read_only_cmd)
+        .then(|| {
+            unchecked_projects_write_warning(
+                foreign_write,
+                &prefix_assumed_keys,
+                &unreadable_projects,
+            )
+        })
+        .flatten();
     let outcome = with_locked_app(
         reg,
         project_ref,
@@ -2876,6 +3020,7 @@ fn run_in_project(
         prepared_remote,
         move |app, stderr| {
             let project = project_ref;
+            stderr.extend(pre_warnings);
             match prepared {
                 Prepared::Other(Cmd::Ls {
                     all_projects: _,
@@ -2914,7 +3059,18 @@ fn run_in_project(
                     }));
                 }
                 Prepared::Other(Cmd::Show { key, json }) => {
-                    match show_task(reg, project, app, &key, now, json, stderr)? {
+                    match show_task(
+                        reg,
+                        project,
+                        app,
+                        ShowRequest {
+                            raw_key: &key,
+                            prefix_assumed_keys: &prefix_assumed_keys,
+                            now,
+                            json,
+                        },
+                        stderr,
+                    )? {
                         ShowOutcome::Rendered(stdout) => {
                             return Ok(LockedOutcome::Done(CommandOutput {
                                 stdout,
@@ -2938,6 +3094,7 @@ fn run_in_project(
                     reconcile_error(project, err)
                 }
             })?;
+            check_fresh_remote_prefix(project, app, &prefix_assumed_keys)?;
             collect_reconcile_warnings(&report, stderr);
             if matches!(&prepared, Prepared::Other(Cmd::Claim(_) | Cmd::Release(_))) {
                 require_complete_ownership_scan(&report)?;
@@ -3104,12 +3261,34 @@ fn run_in_project(
                     };
                     let key = parse_key(reg, app, &key)?;
                     check_not_blank(&prerequisite)?;
-                    let target = if !add
-                        && (TaskUid::parse(&prerequisite).is_some()
-                            || app.get_by_key(&key)?.depends_on.contains(&prerequisite))
+                    let req = prerequisite.trim();
+                    let is_remove_uid = !add
+                        && (TaskUid::parse(req).is_some()
+                            || app.get_by_key(&key)?.depends_on.contains(&prerequisite));
+                    if foreign_write
+                        && !is_remove_uid
+                        && lookup::split_qualified_key(req).is_none()
+                        && lookup::parse_bare_full_key(req).is_none()
                     {
-                        prerequisite
-                    } else if let Some((proj_id, key_str)) = prerequisite.trim().rsplit_once('/') {
+                        let expected = if add {
+                            "the full key (e.g. `PREFIX-1` or `<project>/PREFIX-1`)"
+                        } else {
+                            "the full key (e.g. `PREFIX-1` or `<project>/PREFIX-1`) or its UID"
+                        };
+                        return Err(format!(
+                            "cannot use `{}` as a prerequisite when `{}` is outside the current project — write {expected}",
+                            terminal_safe(req),
+                            format_write_key(&project.id, &key, true)
+                        )
+                        .into());
+                    }
+                    let target = if is_remove_uid {
+                        if TaskUid::parse(req).is_some() {
+                            req.to_string()
+                        } else {
+                            prerequisite
+                        }
+                    } else if let Some((proj_id, key_str)) = req.rsplit_once('/') {
                         let target_key = TaskKey::parse(key_str.trim()).ok_or_else(|| {
                             format!("`{}` is not a task key", prerequisite.trim())
                         })?;
@@ -3675,6 +3854,11 @@ fn run_in_project(
             }
             output::write_stderr_lines(&out.post_stderr);
             output::write_stderr_lines(&trailing_warnings);
+            if out.error.is_none()
+                && let Some(warning) = unchecked_warning
+            {
+                output::write_stderr_line(&warning);
+            }
             if let Some(err) = out.error {
                 return Err(err);
             }
@@ -3741,6 +3925,9 @@ fn run_in_project(
                         })?;
                     }
                     output::write_stderr_lines(&trailing_warnings);
+                    if let Some(warning) = unchecked_warning {
+                        output::write_stderr_line(&warning);
+                    }
                 }
                 LockedResult::Err { error, stderr } => {
                     output::write_stderr_lines(&stderr);

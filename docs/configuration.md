@@ -325,12 +325,16 @@ A command that takes a task acts on the one you named, or fails and changes noth
 
 Additional project-lookup rules:
 
-- With `--project <id>`, a command stays strictly in `<id>`: a bare full key whose prefix belongs to another known project is refused with the project name and a working command.
-- Without `--project`, `CADET_PROJECT`, directory matching, and the default all act as the current project. If the current project's config or transfer records cannot be read (or it is an unsynced remote project), Cadet refuses rather than guessing another project; pass `<project>/<key>` or `--project <id>` to name the target explicitly.
-- Remote and source projects participate using their locally cached config in `index.db` without making network requests to find the project.
-- If multiple projects share a prefix (including an unreadable project whose prefix is known from `index.db`), bare keys are refused unless the current project owns that prefix, and the error lists `<project>/<key>` for each. If the current project holds a live task with that exact key while another project owns its prefix, Cadet also refuses (for reads and writes) and lists both `<project>/<key>` forms. If no project matches a bare key and another project could not be read, the missing-key error names the unreadable project(s).
+- With `--project <id>`, a command runs directly in `<id>` without refusing beforehand; if a bare full key is missing there and its prefix belongs to another known project, the error names that project and a working command.
+- Without `--project`, `CADET_PROJECT`, directory matching, and the default all act as the current project. If the current project's config or transfer records cannot be read, Cadet refuses rather than guessing another project; pass `<project>/<key>` or `--project <id>` to name the target explicitly.
+- When the current project is remote and a bare key matches another project's prefix, Cadet checks the current project's server (config, transfer record, and live tasks) before leaving it; if the server is unreachable, writes are refused naming `<project>/<key>`, while `show` may proceed from cache with the usual unreachable warning.
+- Remote and source projects are discovered from `index.db` without extra network calls (a listed source project with no cached config counts as unchecked), and after syncing a remote target chosen by bare key alone, Cadet compares its fresh prefix against the key and refuses without changing anything if the prefix moved (naming `<project>/<key>` and `cadet ls --all-projects`).
+- If multiple projects share a prefix (including an unreadable project whose prefix is known from `index.db`), bare keys are refused unless the current project owns that prefix, and the error lists `<project>/<key>` for each. Cadet also refuses and lists every match when the current project holds a live task with that exact key (freshly checked) or when another known project holds that exact key in `index.db` (using what Cadet last saw).
+- If a write by bare key alone leaves the current project while another project could not be read or had no cached config, the write proceeds and warns on stderr which project(s) could not be checked for that prefix (reads print no warning; missing-key errors still name unreadable projects).
+- When `depends add` or `depends remove` targets a task outside the current project (without `--project`), the prerequisite must be a full key (or a UID for `remove`); plain numbers and titles are refused.
 - Multi-key commands (`done`, `rm`, `transfer`) refuse before changing anything when keys belong to different projects.
 - Plain-text output of a write outside the current project prefixes the key with `<project>/` (for example `work/DEMO-12 done`); JSON output keeps its existing schema, and plain-text output for the current project stays unchanged.
+- `cadet undo` after a write outside the current project still offers the current project's last change; pass `cadet --project <id> undo` to take back a write in another project.
 
 A key's prefix counts here if a task or the project uses it, in any case, or if it is written in
 capitals before a number.
