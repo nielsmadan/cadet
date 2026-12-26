@@ -1,4 +1,4 @@
-use notify::{Config, Event, EventKind, PollWatcher, RecursiveMode, Watcher};
+use notify::{Config, Event, EventKind, PathOp, PollWatcher, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -158,24 +158,38 @@ fn apply_sync_roots(
     let old_unique: HashSet<PathBuf> = watched_paths.values().cloned().collect();
     let new_unique: HashSet<PathBuf> = desired.values().map(|(c, _)| c.clone()).collect();
 
-    let paths_to_remove: Vec<PathBuf> = old_unique.difference(&new_unique).cloned().collect();
-    let paths_to_add: Vec<PathBuf> = new_unique.difference(&old_unique).cloned().collect();
+    let mut paths_to_remove: Vec<PathBuf> = old_unique.difference(&new_unique).cloned().collect();
+    let mut paths_to_add: Vec<PathBuf> = new_unique.difference(&old_unique).cloned().collect();
+    paths_to_remove.sort_by(|a, b| b.cmp(a));
+    paths_to_add.sort();
 
     let mut add_errors: HashMap<PathBuf, String> = HashMap::new();
     let mut commit_error: Option<String> = None;
 
     if !paths_to_remove.is_empty() || !paths_to_add.is_empty() {
-        let mut paths_mut = watcher.paths_mut();
-        for path in &paths_to_remove {
-            let _ = paths_mut.remove(path);
-        }
-        for path in &paths_to_add {
-            if let Err(err) = paths_mut.add(path, RecursiveMode::Recursive) {
-                add_errors.insert(path.clone(), err.to_string());
+        let mut ops: Vec<PathOp> = paths_to_remove
+            .iter()
+            .cloned()
+            .map(PathOp::unwatch)
+            .chain(paths_to_add.iter().cloned().map(PathOp::watch_recursive))
+            .collect();
+        while !ops.is_empty() {
+            match watcher.update_paths(ops) {
+                Ok(()) => break,
+                Err(err) => match err.origin {
+                    Some(PathOp::Watch(path, _)) => {
+                        add_errors.insert(path, err.source.to_string());
+                        ops = err.remaining;
+                    }
+                    Some(PathOp::Unwatch(_)) => {
+                        ops = err.remaining;
+                    }
+                    _ => {
+                        commit_error = Some(err.source.to_string());
+                        break;
+                    }
+                },
             }
-        }
-        if let Err(err) = paths_mut.commit() {
-            commit_error = Some(err.to_string());
         }
     }
 
@@ -183,6 +197,7 @@ fn apply_sync_roots(
     let mut changed_ids: Vec<String> = Vec::new();
     let mut next_sync_errors: HashMap<String, String> = HashMap::new();
 
+    let has_commit_error = commit_error.is_some();
     if let Some(err) = commit_error {
         next_sync_errors.insert("_watcher".into(), err);
     }
@@ -198,7 +213,9 @@ fn apply_sync_roots(
         }
     }
 
-    *watched_paths = next_watched;
+    if !has_commit_error {
+        *watched_paths = next_watched;
+    }
 
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     st.sync_errors = next_sync_errors;
@@ -343,6 +360,10 @@ fn record_watch_error(err: &notify::Error, state: &Arc<Mutex<WatchState>>) {
 }
 
 fn matched_projects(event: &Event, state: &Arc<Mutex<WatchState>>) -> Vec<String> {
+    if event.need_rescan() {
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        return st.roots.keys().cloned().collect();
+    }
     if matches!(event.kind, EventKind::Access(_)) {
         return Vec::new();
     }
@@ -566,6 +587,9 @@ mod tests {
         assert_eq!(matched_projects(&ev(wide_task), &state), vec!["proj"]);
         assert_eq!(matched_projects(&ev(cfg), &state), vec!["proj"]);
         assert_eq!(matched_projects(&ev(known), &state), vec!["proj"]);
+        let rescan = Event::new(EventKind::Any).set_flag(notify::event::Flag::Rescan);
+        assert_eq!(matched_projects(&rescan, &state), vec!["proj"]);
+
         assert!(
             state.lock().unwrap().roots["proj"]
                 .known_paths
@@ -760,7 +784,7 @@ mod tests {
 
     #[test]
     fn sync_roots_batches_path_mutations_and_skips_unchanged_syncs() {
-        use notify::{EventHandler, PathsMut, WatcherKind};
+        use notify::{EventHandler, RecursiveMode, UpdatePathsError, WatcherKind};
 
         #[derive(Default)]
         struct BatchStats {
@@ -768,35 +792,12 @@ mod tests {
             added: Vec<PathBuf>,
             removed: Vec<PathBuf>,
             fail_on: Option<PathBuf>,
+            fail_unwatch_on: Option<PathBuf>,
+            fail_commit_once: bool,
         }
 
         struct RecordingWatcher {
             stats: Arc<Mutex<BatchStats>>,
-        }
-
-        struct RecordingPathsMut<'a> {
-            stats: &'a Arc<Mutex<BatchStats>>,
-        }
-
-        impl PathsMut for RecordingPathsMut<'_> {
-            fn add(&mut self, path: &Path, _mode: RecursiveMode) -> notify::Result<()> {
-                let mut st = self.stats.lock().unwrap();
-                if st.fail_on.as_deref() == Some(path) {
-                    return Err(notify::Error::path_not_found().add_path(path.to_path_buf()));
-                }
-                st.added.push(path.to_path_buf());
-                Ok(())
-            }
-
-            fn remove(&mut self, path: &Path) -> notify::Result<()> {
-                self.stats.lock().unwrap().removed.push(path.to_path_buf());
-                Ok(())
-            }
-
-            fn commit(self: Box<Self>) -> notify::Result<()> {
-                self.stats.lock().unwrap().commits += 1;
-                Ok(())
-            }
         }
 
         impl Watcher for RecordingWatcher {
@@ -805,15 +806,53 @@ mod tests {
             }
 
             fn watch(&mut self, _path: &Path, _mode: RecursiveMode) -> notify::Result<()> {
-                panic!("sync_roots must batch via paths_mut instead of calling watch directly");
+                panic!("sync_roots must batch via update_paths instead of calling watch directly");
             }
 
             fn unwatch(&mut self, _path: &Path) -> notify::Result<()> {
-                panic!("sync_roots must batch via paths_mut instead of calling unwatch directly");
+                panic!(
+                    "sync_roots must batch via update_paths instead of calling unwatch directly"
+                );
             }
 
-            fn paths_mut<'me>(&'me mut self) -> Box<dyn PathsMut + 'me> {
-                Box::new(RecordingPathsMut { stats: &self.stats })
+            fn update_paths(&mut self, ops: Vec<PathOp>) -> Result<(), UpdatePathsError> {
+                let mut st = self.stats.lock().unwrap();
+                st.commits += 1;
+                if st.fail_commit_once {
+                    st.fail_commit_once = false;
+                    return Err(UpdatePathsError::new(
+                        notify::Error::generic("restart failed"),
+                        None,
+                        Vec::new(),
+                    ));
+                }
+                let mut iter = ops.into_iter();
+                while let Some(op) = iter.next() {
+                    match op {
+                        PathOp::Watch(ref path, _) => {
+                            if st.fail_on.as_deref() == Some(path.as_path()) {
+                                let err = notify::Error::path_not_found().add_path(path.clone());
+                                return Err(UpdatePathsError::new(err, Some(op), iter.collect()));
+                            }
+                            st.added.push(path.clone());
+                        }
+                        PathOp::Unwatch(ref path) => {
+                            if st.fail_unwatch_on.as_deref() == Some(path.as_path()) {
+                                let err = notify::Error::watch_not_found().add_path(path.clone());
+                                return Err(UpdatePathsError::new(err, Some(op), iter.collect()));
+                            }
+                            st.removed.push(path.clone());
+                        }
+                        other => {
+                            return Err(UpdatePathsError::new(
+                                notify::Error::generic("unsupported op"),
+                                Some(other),
+                                iter.collect(),
+                            ));
+                        }
+                    }
+                }
+                Ok(())
             }
 
             fn kind() -> WatcherKind {
@@ -824,10 +863,16 @@ mod tests {
         let dir1 = tempfile::tempdir().unwrap();
         let dir2 = tempfile::tempdir().unwrap();
         let dir3 = tempfile::tempdir().unwrap();
-        let missing = dir3.path().join("does-not-exist");
+        let dir4 = tempfile::tempdir().unwrap();
+        let dir1_canon = std::fs::canonicalize(dir1.path()).unwrap();
+        let dir3_root = std::fs::canonicalize(dir3.path()).unwrap();
+        let missing = dir3_root.join("a-missing");
+        let dir3_valid = dir3_root.join("z-valid");
+        std::fs::create_dir_all(&dir3_valid).unwrap();
 
         let stats = Arc::new(Mutex::new(BatchStats {
             fail_on: Some(missing.clone()),
+            fail_unwatch_on: Some(dir1_canon),
             ..Default::default()
         }));
         let stats_for_factory = Arc::clone(&stats);
@@ -841,7 +886,6 @@ mod tests {
         watcher.sync_roots(vec![
             ("p1".into(), dir1.path().to_path_buf()),
             ("p2".into(), dir2.path().to_path_buf()),
-            ("bad".into(), missing.clone()),
         ]);
         watcher.flush();
 
@@ -851,10 +895,7 @@ mod tests {
             assert_eq!(st.added.len(), 2);
             assert!(st.removed.is_empty());
         }
-        assert_eq!(
-            watcher.errors().keys().cloned().collect::<Vec<_>>(),
-            vec!["bad"]
-        );
+        assert!(watcher.errors().is_empty());
 
         watcher.sync_roots(vec![
             ("p1".into(), dir1.path().to_path_buf()),
@@ -867,19 +908,64 @@ mod tests {
             assert_eq!(st.commits, 1);
             assert!(st.removed.is_empty());
         }
-        assert!(watcher.errors().is_empty());
 
         watcher.sync_roots(vec![
             ("p2".into(), dir2.path().to_path_buf()),
-            ("p3".into(), dir3.path().to_path_buf()),
+            ("p3".into(), dir3_valid.clone()),
+            ("bad".into(), missing.clone()),
         ]);
         watcher.flush();
 
         {
             let st = stats.lock().unwrap();
-            assert_eq!(st.commits, 2);
-            assert_eq!(st.removed.len(), 1);
+            assert_eq!(st.commits, 4);
+            assert!(st.removed.is_empty());
             assert_eq!(st.added.len(), 3);
         }
+        assert_eq!(
+            watcher.errors().keys().cloned().collect::<Vec<_>>(),
+            vec!["bad"]
+        );
+
+        watcher.sync_roots(vec![
+            ("p2".into(), dir2.path().to_path_buf()),
+            ("p3".into(), dir3_valid.clone()),
+        ]);
+        watcher.flush();
+
+        {
+            let st = stats.lock().unwrap();
+            assert_eq!(st.commits, 4);
+        }
+        assert!(watcher.errors().is_empty());
+
+        stats.lock().unwrap().fail_commit_once = true;
+        watcher.sync_roots(vec![
+            ("p2".into(), dir2.path().to_path_buf()),
+            ("p3".into(), dir3_valid.clone()),
+            ("p4".into(), dir4.path().to_path_buf()),
+        ]);
+        watcher.flush();
+
+        assert!(
+            watcher
+                .errors()
+                .get("_watcher")
+                .is_some_and(|m| m.contains("restart failed"))
+        );
+
+        watcher.sync_roots(vec![
+            ("p2".into(), dir2.path().to_path_buf()),
+            ("p3".into(), dir3_valid),
+            ("p4".into(), dir4.path().to_path_buf()),
+        ]);
+        watcher.flush();
+
+        {
+            let st = stats.lock().unwrap();
+            assert_eq!(st.commits, 6);
+            assert_eq!(st.added.len(), 4);
+        }
+        assert!(watcher.errors().is_empty());
     }
 }

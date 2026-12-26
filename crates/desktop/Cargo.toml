@@ -24,7 +24,7 @@ gpui-kit-assets = "1.1.0"
 gpui-platform = { version = "=0.3.0", package = "gpui_platform", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 gpui-shortcutkit = "0.1.0"
 jiff.workspace = true
-notify = "8"
+notify = "9"
 toml_edit.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
