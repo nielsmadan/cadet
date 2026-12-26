@@ -68,26 +68,37 @@ fn open_storage(cfg: &ServerConfig) -> Result<Arc<dyn Storage>, String> {
         Source::Configured { server_config } => server_config,
     };
     let selection = Selection::load(server_config.as_deref(), Registry::home())?;
-    let storage = ConfiguredStorage::open(selection.home.clone(), selection.projects.as_deref())
-        .map_err(|err| {
-            format!(
-                "{err}\ncadet-server serves the Cadet projects configured on this machine — add one \
+    let storage = ConfiguredStorage::open_with_filter(
+        selection.home.clone(),
+        selection.filter.clone(),
+    )
+    .map_err(|err| {
+        format!(
+            "{err}\ncadet-server serves the Cadet projects configured on this machine — add one \
                  with `cadet project add`, or pass --db <file> to serve a standalone database"
-            )
-        })?;
-    let projects: Vec<&str> = storage.served().collect();
+        )
+    })?;
+    let projects: Vec<String> = storage.served().collect();
     if projects.is_empty() {
-        return Err(format!(
-            "no local project to serve in {} — add one with `cadet project add`, or pass --db \
-             <file> to serve a standalone database",
-            selection.home.display()
-        ));
+        if selection.allows_empty_start() {
+            tracing::warn!(
+                home = %selection.home.display(),
+                "serving configured projects (none matched yet)"
+            );
+        } else {
+            return Err(format!(
+                "no local project to serve in {} — add one with `cadet project add`, or pass --db \
+                 <file> to serve a standalone database",
+                selection.home.display()
+            ));
+        }
+    } else {
+        tracing::info!(
+            home = %selection.home.display(),
+            projects = projects.join(", "),
+            "serving configured projects"
+        );
     }
-    tracing::info!(
-        home = %selection.home.display(),
-        projects = projects.join(", "),
-        "serving configured projects"
-    );
     Ok(Arc::new(storage))
 }
 

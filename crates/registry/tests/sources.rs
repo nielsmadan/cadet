@@ -14,6 +14,7 @@ fn source(url: &str) -> CadetSource {
     CadetSource {
         url: url.into(),
         projects: None,
+        exclude: Vec::new(),
         token_env: None,
     }
 }
@@ -33,7 +34,15 @@ fn a_bad_source_leaves_local_projects_and_other_sources_usable() {
         ),
         (
             "type = \"cadet\"\nurl = \"http://h\"\nprojects = [\"a/b\"]",
-            "invalid project id",
+            "invalid project pattern `a/b`",
+        ),
+        (
+            "type = \"cadet\"\nurl = \"http://h\"\nexclude = [\"a/b\"]",
+            "invalid project pattern `a/b`",
+        ),
+        (
+            "type = \"cadet\"\nurl = \"http://h\"\nexclude = \"notes\"",
+            "`exclude` must be a list",
         ),
         (
             "type = \"cadet\"\nurl = \"http://h\"\ntoken_env = \"A B\"",
@@ -220,4 +229,62 @@ fn removing_a_source_moves_the_default_off_its_projects() {
     );
     reg.update(|reg| Ok(reg.remove_source("studio"))).unwrap();
     assert_eq!(reg.default.as_deref(), Some("notes"));
+}
+
+#[test]
+fn source_wildcards_and_exclusions_apply_and_refusals_name_the_setting() {
+    let home = tempfile::tempdir().unwrap();
+    let reg = load(
+        home.path(),
+        "[sources.studio]\ntype = \"cadet\"\nurl = \"http://h:1\"\nprojects = [\"*\"]\nexclude = [\"private-*\", \"secret\"]\n",
+    );
+    assert!(reg.source_project("studio", "work").is_ok());
+    assert!(reg.source_project("studio", "Private-work").is_ok());
+
+    let excluded_wild = reg.source_project("studio", "private-notes").unwrap_err();
+    assert!(
+        excluded_wild.contains("`exclude`") && excluded_wild.contains("private-*"),
+        "{excluded_wild}"
+    );
+    let excluded_exact = reg.source_project("studio", "secret").unwrap_err();
+    assert!(
+        excluded_exact.contains("`exclude`") && excluded_exact.contains("secret"),
+        "{excluded_exact}"
+    );
+
+    let reg2 = load(
+        home.path(),
+        "[sources.studio]\ntype = \"cadet\"\nurl = \"http://h:1\"\nprojects = [\"team-*\", \"solo\"]\nexclude = [\"solo\", \"team-private\"]\n",
+    );
+    assert!(reg2.source_project("studio", "team-open").is_ok());
+    let clash = reg2.source_project("studio", "solo").unwrap_err();
+    assert!(clash.contains("`exclude`"), "{clash}");
+    let hidden_wild = reg2.source_project("studio", "team-private").unwrap_err();
+    assert!(hidden_wild.contains("`exclude`"), "{hidden_wild}");
+    let not_included = reg2.source_project("studio", "other").unwrap_err();
+    assert!(not_included.contains("`projects`"), "{not_included}");
+}
+
+#[test]
+fn put_source_round_trips_wildcards_and_exclude() {
+    let home = tempfile::tempdir().unwrap();
+    let mut reg = Registry::load_from(home.path().to_path_buf()).unwrap();
+    let src = CadetSource {
+        url: "http://h:1".into(),
+        projects: Some(vec!["*".into()]),
+        exclude: vec!["private-*".into()],
+        token_env: None,
+    };
+    reg.update(|reg| reg.put_source("studio", &src, false))
+        .unwrap();
+    let reloaded = Registry::load_from(home.path().to_path_buf()).unwrap();
+    let got = reloaded.source("studio").unwrap();
+    assert_eq!(got.projects.as_deref(), Some(&["*".to_string()][..]));
+    assert_eq!(got.exclude, vec!["private-*".to_string()]);
+
+    reg.update(|reg| reg.put_source("studio", &source("http://h:1"), true))
+        .unwrap();
+    let text = saved(home.path());
+    assert!(!text.contains("exclude"), "{text}");
+    assert!(!text.contains("projects"), "{text}");
 }

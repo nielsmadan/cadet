@@ -245,13 +245,17 @@ On the other machine, add it as a source. Cadet asks for the token without showi
 project the server serves is then available as `<source>/<project>`:
 
 ```bash
-cadet source add studio --url http://127.0.0.1:8080
+cadet source add studio --url http://127.0.0.1:8080 --only '*' --exclude 'private-*'
 cadet project ls                       # local projects, then studio/work, studio/notes, …
 cadet --project studio/work add "Written from here"
 cadet ls --all-projects
 ```
 
-`cadet project ls` shows the projects each source listed last, without contacting it.
+Both `cadet-server` (`server.toml`) and client sources (`[sources.<name>]`, `--only` / `--exclude`,
+and Preferences > Sources) accept `projects` and `exclude` lists with `*` wildcards (exclusions
+always win). New matching projects added on the server appear on clients at the next refresh
+without restarting `cadet-server`. `cadet project ls` shows the projects each source listed last,
+without contacting it.
 `cadet source ls` asks every source again and shows whether it answers. `cadet source rm studio`
 forgets it here and changes nothing on the server. To attach a single project under an id of your
 own, use `cadet project add <id> --backend remote --url <url>`. See

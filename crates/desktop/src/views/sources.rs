@@ -25,8 +25,9 @@ pub struct SourceEditor {
     pub token: Entity<InputState>,
     pub token_env: Entity<InputState>,
     pub projects: Entity<InputState>,
+    pub exclude: Entity<InputState>,
     from_variable: bool,
-    opened_with: [SharedString; 5],
+    opened_with: [SharedString; 6],
     saving: Option<(String, SaveClaim)>,
     pub error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -49,6 +50,7 @@ impl SourceEditor {
             &self.token,
             &self.token_env,
             &self.projects,
+            &self.exclude,
         ];
         self.saving.is_none() && inputs.map(|input| input.read(cx).value()) != self.opened_with
     }
@@ -80,17 +82,22 @@ impl SourceEditor {
             }
             (token.map(Secret::new), None)
         };
-        let projects: Vec<String> = text(&self.projects)
-            .split([',', ' '])
-            .filter(|id| !id.is_empty())
-            .map(String::from)
-            .collect();
+        let split_patterns = |input: &Entity<InputState>| -> Vec<String> {
+            text(input)
+                .split([',', ' '])
+                .filter(|id| !id.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        let projects = split_patterns(&self.projects);
+        let exclude = split_patterns(&self.exclude);
         Ok(SourceForm {
             name,
             url,
             token,
             token_env,
             projects: Some(projects).filter(|ids| !ids.is_empty()),
+            exclude,
             replace: self.editing.is_some(),
         })
     }
@@ -221,7 +228,12 @@ impl SourcesView {
                 .unwrap_or_default(),
             false,
         );
-        let subscriptions = [&name, &url, &token, &token_env, &projects]
+        let exclude = input(
+            "None",
+            config.map(|c| c.exclude.join(", ")).unwrap_or_default(),
+            false,
+        );
+        let subscriptions = [&name, &url, &token, &token_env, &projects, &exclude]
             .map(|input| {
                 cx.subscribe_in(
                     input,
@@ -234,8 +246,8 @@ impl SourcesView {
                 )
             })
             .into();
-        let opened_with =
-            [&name, &url, &token, &token_env, &projects].map(|input| input.read(cx).value());
+        let opened_with = [&name, &url, &token, &token_env, &projects, &exclude]
+            .map(|input| input.read(cx).value());
         let first = if editing.is_none() {
             &name
         } else if from_variable {
@@ -253,6 +265,7 @@ impl SourcesView {
             token,
             token_env,
             projects,
+            exclude,
             from_variable,
             opened_with,
             saving: None,
@@ -619,6 +632,23 @@ impl SourcesView {
                     .into_any_element(),
             ))
             .child(row("Only projects", field(&editor.projects)))
+            .child(row("Exclude projects", field(&editor.exclude)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(div().w(px(110.)).flex_shrink_0())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                "Use * as a wildcard (for example team-* or private-*). Exclusions win.",
+                            ),
+                    ),
+            )
             .when(is_insecure, |el| {
                 el.child(div().text_xs().text_color(theme.warning).child(PLAIN_HTTP))
             })

@@ -742,6 +742,7 @@ impl CadetService {
         let config = CadetSource {
             url: form.url,
             projects: form.projects,
+            exclude: form.exclude,
             token_env: form.token_env,
         };
         let checked = cadet_sources::check_source(

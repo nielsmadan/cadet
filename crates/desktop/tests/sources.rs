@@ -124,7 +124,7 @@ fn a_token_goes_over_plain_http_only_when_asked_to(cx: &mut TestAppContext) {
     );
     assert!(desk.read(|w| w.active_requests() == 0));
 
-    prefs.keys("tab tab tab");
+    prefs.keys("tab tab tab tab");
     prefs.press_enter();
     prefs.wait("the unknown host to fail", |p| {
         p.form_error()
@@ -644,4 +644,81 @@ fn a_remote_project_with_its_own_entry_works_too(cx: &mut TestAppContext) {
             .is_some_and(|p| p.kind == ProblemKind::TokenRejected)
     });
     assert!(desk.read(|w| find(w, "legacy", "through the old entry").is_some()));
+}
+
+#[gpui::test]
+fn source_form_filters_with_wildcards_and_exclusions_and_discovers_new_server_projects(
+    cx: &mut TestAppContext,
+) {
+    let machines = Machines::new();
+    let mut desk = Desk::open(&machines, cx);
+    let mut prefs = Preferences::open(&mut desk, cx, WindowCommand::AddSource);
+
+    prefs.type_text("studio");
+    prefs.keys("tab");
+    prefs.type_text(&machines.url());
+    prefs.keys("tab tab");
+    prefs.type_text(TOKEN);
+    prefs.keys("tab");
+    prefs.type_text("*");
+    prefs.keys("tab");
+    prefs.type_text("base, private-*");
+    prefs.keys("enter");
+    prefs.wait("the source to be saved", |p| !p.is_editing());
+
+    desk.wait("studio/work to sync", |w| {
+        w.model()
+            .project_snapshot(WORK)
+            .is_some_and(|p| p.remote.as_ref().unwrap().synced_ms.is_some())
+            && w.model().sources.iter().all(|s| !s.asking)
+    });
+    assert!(desk.read(|w| w.model().project_snapshot(BASE).is_none()));
+
+    let cfg = std::fs::read_to_string(machines.mac().join("config.toml")).unwrap();
+    assert!(cfg.contains("projects = [\"*\"]"), "{cfg}");
+    assert!(cfg.contains("exclude = [\"base\", \"private-*\"]"), "{cfg}");
+
+    let extra_dir = machines.studio().join("../extra");
+    let priv_dir = machines.studio().join("../private-secret");
+    support::write_project(
+        &machines.studio(),
+        "extra",
+        "EXT",
+        cadet_registry::BackendKind::Markdown,
+        &extra_dir,
+    );
+    support::write_project(
+        &machines.studio(),
+        "private-secret",
+        "PRV",
+        cadet_registry::BackendKind::Markdown,
+        &priv_dir,
+    );
+
+    desk.act(|w, _, cx| w.request_refresh_source("studio", cx));
+    desk.wait("studio/extra to appear after refresh", |w| {
+        w.model()
+            .project_snapshot("studio/extra")
+            .is_some_and(|p| p.remote.as_ref().unwrap().synced_ms.is_some())
+            && w.model().sources.iter().all(|s| !s.asking)
+    });
+    assert!(desk.read(|w| {
+        w.model()
+            .project_snapshot("studio/private-secret")
+            .is_none()
+    }));
+    assert!(desk.read(|w| w.model().project_snapshot(BASE).is_none()));
+
+    let (projects_val, exclude_val) = prefs.cx.update(|window, cx| {
+        prefs.view.update(cx, |s, cx| {
+            s.open_source("studio", window, cx);
+            let ed = s.editor().unwrap();
+            (
+                ed.projects.read(cx).value().to_string(),
+                ed.exclude.read(cx).value().to_string(),
+            )
+        })
+    });
+    assert_eq!(projects_val, "*");
+    assert_eq!(exclude_val, "base, private-*");
 }

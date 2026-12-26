@@ -224,6 +224,7 @@ pub struct SourceForm {
     pub token: Option<Secret>,
     pub token_env: Option<String>,
     pub projects: Option<Vec<String>>,
+    pub exclude: Vec<String>,
     pub replace: bool,
 }
 

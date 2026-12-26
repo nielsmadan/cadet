@@ -19,6 +19,7 @@ pub struct KnownSource {
     pub projects: Vec<KnownProject>,
     // Ids that a local project of the same id takes precedence over.
     pub hidden: Vec<String>,
+    pub unmatched_excludes: Vec<String>,
 }
 
 pub fn known_source_projects_with_index(
@@ -44,7 +45,8 @@ pub fn known_source_projects_with_index(
         let Some(saved) = index.listing(&source.name, &config.url)? else {
             continue;
         };
-        for saved in saved.projects.iter().filter(|p| config.offers(&p.id)) {
+        let filter = config.filter().map_err(SourceError::Config)?;
+        for saved in saved.projects.iter().filter(|p| filter.matches(&p.id)) {
             let project = reg
                 .source_project(&source.name, &saved.id)
                 .map_err(SourceError::Config)?;
@@ -72,6 +74,7 @@ pub fn known_sources(reg: &Registry) -> Result<Vec<KnownSource>, SourceError> {
                 synced_ms: None,
                 projects: Vec::new(),
                 hidden: Vec::new(),
+                unmatched_excludes: Vec::new(),
             };
             let Ok(config) = &source.config else {
                 return Ok(known);
@@ -80,7 +83,19 @@ pub fn known_sources(reg: &Registry) -> Result<Vec<KnownSource>, SourceError> {
                 return Ok(known);
             };
             known.synced_ms = Some(saved.synced_ms);
-            for saved in saved.projects.iter().filter(|p| config.offers(&p.id)) {
+            let filter = config.filter().map_err(SourceError::Config)?;
+            known.unmatched_excludes = filter
+                .exclude
+                .iter()
+                .filter(|pat| {
+                    !saved
+                        .projects
+                        .iter()
+                        .any(|p| p.listed && pat.matches(&p.id))
+                })
+                .map(|pat| pat.as_str().to_string())
+                .collect();
+            for saved in saved.projects.iter().filter(|p| filter.matches(&p.id)) {
                 let project = reg
                     .source_project(&source.name, &saved.id)
                     .map_err(SourceError::Config)?;
@@ -220,9 +235,10 @@ pub fn find_project(
     if ids.iter().any(|served| served == wanted) {
         return Ok(Some(project));
     }
+    let filter = config.filter().map_err(SourceError::Config)?;
     let served: Vec<String> = ids
         .iter()
-        .filter(|served| config.offers(served))
+        .filter(|served| filter.matches(served))
         .map(|served| format!("{source}/{served}"))
         .collect();
     Err(SourceError::NotServed(format!(

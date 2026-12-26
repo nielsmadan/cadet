@@ -239,6 +239,12 @@ struct RegistryForeignReader {
 }
 
 impl ForeignProjectReader for RegistryForeignReader {
+    fn is_project_served(&self, project_id: &str) -> bool {
+        self.served
+            .as_ref()
+            .is_none_or(|served| served.contains(project_id))
+    }
+
     fn is_remote_project(&self, project_id: &str) -> bool {
         self.registry
             .find(project_id)

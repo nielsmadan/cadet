@@ -2663,13 +2663,26 @@ impl App {
             return Ok(());
         };
         if intent.source_project == self.project {
-            return Err(AppError::Refused(format!(
+            let full = format!(
                 "{} has an unfinished transfer to `{}` — finish it with `{}` (or cancel with `{}`)",
                 intent.source_key,
                 intent.target_project,
                 intent.resume_command(),
                 intent.cancel_command(),
-            )));
+            );
+            let target_served = self
+                .foreign_reader
+                .as_ref()
+                .is_none_or(|reader| reader.is_project_served(&intent.target_project));
+            if !target_served {
+                return Err(AppError::TransferCheckFailed {
+                    client_message:
+                        "this task has an unfinished transfer — finish or cancel it on the machine that stores it"
+                            .into(),
+                    log_detail: full,
+                });
+            }
+            return Err(AppError::Refused(full));
         }
         Ok(())
     }

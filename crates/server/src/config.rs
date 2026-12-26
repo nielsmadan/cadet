@@ -1,4 +1,5 @@
 use crate::http::DEFAULT_MAX_BODY_BYTES;
+use cadet_registry::ProjectFilter;
 use clap::Parser;
 use std::fmt;
 use std::net::SocketAddr;
@@ -84,7 +85,7 @@ pub fn select_source(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
     pub home: PathBuf,
-    pub projects: Option<Vec<String>>,
+    pub filter: ProjectFilter,
 }
 
 impl Selection {
@@ -97,21 +98,30 @@ impl Selection {
             Err(err) if server_config.is_none() && err.kind() == std::io::ErrorKind::NotFound => {
                 Ok(Self {
                     home: default_home,
-                    projects: None,
+                    filter: ProjectFilter::default(),
                 })
             }
             Err(err) => Err(format!("could not read {}: {err}", path.display())),
         }
     }
 
+    pub fn allows_empty_start(&self) -> bool {
+        !self.filter.exclude.is_empty()
+            || self
+                .filter
+                .projects
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|p| p.is_wildcard()))
+    }
+
     fn parse(src: &str, path: &Path, default_home: PathBuf) -> Result<Self, String> {
         let doc: toml_edit::DocumentMut = src.parse().map_err(|err| format!("{err}"))?;
         if let Some((key, _)) = doc
             .iter()
-            .find(|(key, _)| !matches!(*key, "cadet_config" | "projects"))
+            .find(|(key, _)| !matches!(*key, "cadet_config" | "projects" | "exclude"))
         {
             return Err(format!(
-                "unknown key `{key}` — expected `cadet_config` or `projects`"
+                "unknown key `{key}` — expected `cadet_config`, `projects`, or `exclude`"
             ));
         }
         let home = match doc.get("cadet_config") {
@@ -121,20 +131,8 @@ impl Selection {
                 cadet_home_of(&path.parent().unwrap_or(Path::new("")).join(raw))?
             }
         };
-        let projects = doc
-            .get("projects")
-            .map(|item| {
-                item.as_array()
-                    .and_then(|ids| {
-                        ids.iter()
-                            .map(|id| id.as_str().map(str::to_string))
-                            .collect::<Option<Vec<_>>>()
-                    })
-                    .filter(|ids| !ids.is_empty())
-                    .ok_or("`projects` must be a non-empty list of project ids")
-            })
-            .transpose()?;
-        Ok(Self { home, projects })
+        let filter = ProjectFilter::parse_toml(doc.get("projects"), doc.get("exclude"))?;
+        Ok(Self { home, filter })
     }
 }
 

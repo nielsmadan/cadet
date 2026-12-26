@@ -1,4 +1,4 @@
-use crate::{BackendKind, Project, Registry, validate_token_env};
+use crate::{BackendKind, FilterDecision, Project, ProjectFilter, Registry, validate_token_env};
 use cadet_remote_protocol::{normalize_base_url, validate_project_id};
 use std::path::Path;
 use toml_edit::{Item, TableLike};
@@ -9,14 +9,20 @@ pub const CADET_SOURCE: &str = "cadet";
 pub struct CadetSource {
     pub url: String,
     pub projects: Option<Vec<String>>,
+    pub exclude: Vec<String>,
     pub token_env: Option<String>,
 }
 
 impl CadetSource {
+    pub fn filter(&self) -> Result<ProjectFilter, String> {
+        ProjectFilter::parse(
+            self.projects.as_deref(),
+            (!self.exclude.is_empty()).then_some(self.exclude.as_slice()),
+        )
+    }
+
     pub fn offers(&self, project: &str) -> bool {
-        self.projects
-            .as_ref()
-            .is_none_or(|ids| ids.iter().any(|id| id == project))
+        self.filter().is_ok_and(|filter| filter.matches(project))
     }
 }
 
@@ -90,25 +96,11 @@ fn parse_source(name: &str, item: &Item) -> Result<CadetSource, String> {
     let url = normalize_base_url(text("url")?.ok_or("missing `url`")?)
         .map_err(|e| format!("invalid `url`: {e}"))?;
     let token_env = text("token_env")?.map(validate_token_env).transpose()?;
-    let projects = table
-        .get("projects")
-        .map(|item| {
-            item.as_array()
-                .and_then(|ids| {
-                    ids.iter()
-                        .map(|id| id.as_str().map(str::to_string))
-                        .collect::<Option<Vec<_>>>()
-                })
-                .filter(|ids| !ids.is_empty())
-                .ok_or("`projects` must be a non-empty list of project ids")
-        })
-        .transpose()?;
-    for id in projects.iter().flatten() {
-        validate_project_id(id)?;
-    }
+    let filter = ProjectFilter::parse_toml(table.get("projects"), table.get("exclude"))?;
     Ok(CadetSource {
         url,
-        projects,
+        projects: filter.project_patterns(),
+        exclude: filter.exclude_patterns(),
         token_env,
     })
 }
@@ -153,11 +145,20 @@ impl Registry {
     pub fn source_project(&self, source: &str, project: &str) -> Result<Project, String> {
         let config = self.source(source)?;
         validate_project_id(project)?;
-        if !config.offers(project) {
-            return Err(format!(
-                "source `{source}` is limited to {} by `projects` in config.toml",
-                config.projects.as_deref().unwrap_or_default().join(", ")
-            ));
+        let filter = config.filter()?;
+        match filter.decision(project) {
+            FilterDecision::Included => {}
+            FilterDecision::Excluded { pattern } => {
+                return Err(format!(
+                    "source `{source}` hides `{project}` via `exclude` (`{pattern}`) in config.toml"
+                ));
+            }
+            FilterDecision::NotIncluded => {
+                return Err(format!(
+                    "source `{source}` is limited to {} by `projects` in config.toml",
+                    config.projects.as_deref().unwrap_or_default().join(", ")
+                ));
+            }
         }
         Ok(Project {
             id: format!("{source}/{project}"),
@@ -237,6 +238,12 @@ impl Registry {
                 .projects
                 .as_ref()
                 .map(|ids| ids.iter().collect::<toml_edit::Array>().into()),
+        );
+        set(
+            table,
+            "exclude",
+            (!source.exclude.is_empty())
+                .then(|| source.exclude.iter().collect::<toml_edit::Array>().into()),
         );
         set(
             table,

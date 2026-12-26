@@ -99,6 +99,7 @@ fn source(url: &str) -> CadetSource {
     CadetSource {
         url: url.into(),
         projects: None,
+        exclude: Vec::new(),
         token_env: None,
     }
 }

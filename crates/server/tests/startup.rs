@@ -195,7 +195,8 @@ fn a_server_config_can_select_another_cadet_home() {
         std::fs::write(&config, format!("cadet_config = \"{target}\"")).unwrap();
         let selection = Selection::load(Some(&config), machine.path("home")).unwrap();
         assert_eq!(selection.home, machine.path("other"));
-        assert_eq!(selection.projects, None);
+        assert_eq!(selection.filter.projects, None);
+        assert!(selection.filter.exclude.is_empty());
     }
     let log = machine.started(&["--config", config.to_str().unwrap()], &[]);
     assert!(log.contains("projects=\"notes\""), "{log}");
@@ -332,4 +333,79 @@ fn a_server_whose_launch_directory_was_removed_still_records_writes() {
     child.kill().unwrap();
     child.wait().unwrap();
     assert_ne!(heads[0], heads[1], "the second write is not in the history");
+}
+
+#[test]
+fn wildcards_and_exclusions_in_server_config_control_startup() {
+    let machine = Machine::new();
+    for (id, prefix) in [
+        ("team-a", "TA"),
+        ("team-b", "TB"),
+        ("private-x", "PX"),
+        ("other", "OT"),
+    ] {
+        let dir = machine.path(id);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("project.toml"),
+            format!(
+                "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"{prefix}\"\n\n\
+                 [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+            ),
+        )
+        .unwrap();
+    }
+    let reg_toml = ["team-a", "team-b", "private-x", "other"]
+        .iter()
+        .map(|id| {
+            format!(
+                "[projects.{id}]\nbackend = \"markdown\"\npath = \"{}\"\n",
+                machine.path(id).display()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(machine.path("home/config.toml"), reg_toml).unwrap();
+
+    let server = machine.path("server.toml");
+    std::fs::write(
+        &server,
+        "projects = [\"*\"]\nexclude = [\"private-*\", \"other\"]\n",
+    )
+    .unwrap();
+    let log = machine.started(&["--config", server.to_str().unwrap()], &[]);
+    assert!(log.contains("projects=\"team-a, team-b\""), "{log}");
+
+    std::fs::write(&server, "projects = [\"future-*\"]\n").unwrap();
+    let log = machine.started(&["--config", server.to_str().unwrap()], &[]);
+    assert!(log.contains("future-*"), "{log}");
+    assert!(log.contains("cadet-server listening"), "{log}");
+
+    std::fs::write(
+        &server,
+        "projects = [\"team-a\"]\nexclude = [\"team-a\", \"typo\", \"ghost-*\"]\n",
+    )
+    .unwrap();
+    let log = machine.started(&["--config", server.to_str().unwrap()], &[]);
+    assert!(
+        log.contains("project in `projects` is excluded by `exclude`"),
+        "{log}"
+    );
+    assert!(log.contains("typo"), "{log}");
+    assert!(log.contains("ghost-*"), "{log}");
+    assert!(log.contains("cadet-server listening"), "{log}");
+
+    std::fs::write(&server, "projects = [\"team-*\", \"missing\"]\n").unwrap();
+    let err = machine.rejected(&["--config", server.to_str().unwrap()]);
+    assert!(err.contains("cannot serve `missing`"), "{err}");
+
+    for (contents, entry) in [
+        ("projects = [\"bad/pat\"]\n", "bad/pat"),
+        ("exclude = [\"bad?pat\"]\n", "bad?pat"),
+    ] {
+        std::fs::write(&server, contents).unwrap();
+        let err = machine.rejected(&["--config", server.to_str().unwrap()]);
+        assert!(err.contains("server.toml"), "{err}");
+        assert!(err.contains(entry), "{err}");
+    }
 }
