@@ -26,7 +26,7 @@ pub fn decode_field(kind: &str, raw: &str) -> FieldValue {
             .map(FieldValue::Int)
             .unwrap_or_else(|_| FieldValue::Str(raw.into())),
         "float" => parse_finite_float(raw),
-        "bool" => FieldValue::Bool(raw == "true"),
+        "bool" => parse_bool(raw),
         "date" => FieldValue::Date(raw.into()),
         "list" => {
             if raw.is_empty() {
@@ -40,17 +40,33 @@ pub fn decode_field(kind: &str, raw: &str) -> FieldValue {
     }
 }
 
-pub fn coerce_stored_field(ty: &FieldType, raw: &str) -> FieldValue {
+pub fn coerce_scalar_field(ty: &FieldType, raw: &str) -> FieldValue {
     match ty {
         FieldType::Int => raw
             .parse()
             .map(FieldValue::Int)
             .unwrap_or_else(|_| FieldValue::Str(raw.into())),
         FieldType::Float => parse_finite_float(raw),
-        FieldType::Bool => FieldValue::Bool(raw == "true"),
+        FieldType::Bool => parse_bool(raw),
         FieldType::Date | FieldType::DateTime => FieldValue::Date(raw.into()),
-        FieldType::Str | FieldType::Text | FieldType::Enum(_) => FieldValue::Str(raw.into()),
+        FieldType::Str | FieldType::Text | FieldType::Enum(_) | FieldType::ListStr => {
+            FieldValue::Str(raw.into())
+        }
+    }
+}
+
+pub fn coerce_stored_field(ty: &FieldType, raw: &str) -> FieldValue {
+    match ty {
         FieldType::ListStr => decode_field("list", raw),
+        _ => coerce_scalar_field(ty, raw),
+    }
+}
+
+fn parse_bool(raw: &str) -> FieldValue {
+    match raw {
+        "true" | "True" | "TRUE" => FieldValue::Bool(true),
+        "false" | "False" | "FALSE" => FieldValue::Bool(false),
+        _ => FieldValue::Str(raw.into()),
     }
 }
 
@@ -146,5 +162,37 @@ mod tests {
             coerce_stored_field(&FieldType::ListStr, ""),
             FieldValue::List(vec![])
         );
+    }
+
+    #[test]
+    fn bool_accepts_yaml_case_variants_and_keeps_unknown_as_string() {
+        for raw in ["true", "True", "TRUE"] {
+            assert_eq!(
+                coerce_stored_field(&FieldType::Bool, raw),
+                FieldValue::Bool(true),
+                "{raw}"
+            );
+            assert_eq!(decode_field("bool", raw), FieldValue::Bool(true), "{raw}");
+        }
+        for raw in ["false", "False", "FALSE"] {
+            assert_eq!(
+                coerce_stored_field(&FieldType::Bool, raw),
+                FieldValue::Bool(false),
+                "{raw}"
+            );
+            assert_eq!(decode_field("bool", raw), FieldValue::Bool(false), "{raw}");
+        }
+        for raw in ["maybe", "yes", "no", "1", "0", "tRuE", ""] {
+            assert_eq!(
+                coerce_stored_field(&FieldType::Bool, raw),
+                FieldValue::Str(raw.into()),
+                "{raw}"
+            );
+            assert_eq!(
+                decode_field("bool", raw),
+                FieldValue::Str(raw.into()),
+                "{raw}"
+            );
+        }
     }
 }

@@ -6340,3 +6340,449 @@ fn unreadable_project_does_not_block_project_add_and_existing_folder_keeps_prefi
         .success()
         .stdout(predicates::str::contains("done"));
 }
+
+#[test]
+fn bad_due_specs_and_defaults_exit_1_instead_of_panicking() {
+    let h = project_harness();
+    h.cadet(&["add", "ok"]).assert().success();
+
+    for spec in ["10é", "今日", "+99999999w", "99999999999d"] {
+        h.cadet(&["add", "bad", "--due", spec])
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("due"));
+        h.cadet(&["set", "T-1", &format!("due={spec}")])
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("due"));
+    }
+
+    let project_toml = h.vault.path().join("project.toml");
+    let orig_project = std::fs::read_to_string(&project_toml).unwrap();
+    std::fs::write(
+        &project_toml,
+        format!("{orig_project}\n[defaults]\ndue = \"10é\"\n"),
+    )
+    .unwrap();
+    h.cadet(&["ls"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("due"));
+    std::fs::write(&project_toml, &orig_project).unwrap();
+
+    let config_toml = h.home.path().join("config.toml");
+    let orig_config = std::fs::read_to_string(&config_toml).unwrap();
+    std::fs::write(
+        &config_toml,
+        format!("{orig_config}\n[defaults]\ndue = \"10é\"\n"),
+    )
+    .unwrap();
+    h.cadet(&["project", "ls"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("due"));
+    std::fs::write(&config_toml, &orig_config).unwrap();
+}
+
+#[test]
+fn odd_bad_and_missing_required_fields_do_not_block_local_writes_and_preserve_bytes() {
+    let h = project_harness();
+    std::fs::write(
+        h.vault.path().join("project.toml"),
+        r#"
+[project]
+id = "t"
+name = "Test"
+prefix = "T"
+
+[workflow]
+states = ["todo", "doing", "done"]
+initial = "todo"
+terminal = ["done"]
+
+[[fields]]
+name = "owner"
+type = "str"
+
+[[fields]]
+name = "estimate"
+type = "int"
+
+[[fields]]
+name = "size"
+type = "enum"
+values = ["s", "m", "l"]
+
+[[fields]]
+name = "flag"
+type = "bool"
+
+[[fields]]
+name = "flag_false"
+type = "bool"
+
+[[fields]]
+name = "score"
+type = "float"
+
+[[fields]]
+name = "target"
+type = "date"
+
+[[fields]]
+name = "note"
+type = "str"
+
+[[fields]]
+name = "labels"
+type = "list<string>"
+
+[[fields]]
+name = "req"
+type = "str"
+required = true
+"#,
+    )
+    .unwrap();
+
+    h.cadet(&["add", "prereq", "--set", "req=ok"])
+        .assert()
+        .success();
+    h.cadet(&["mv", "T-1", "done"]).assert().success();
+    h.cadet(&["add", "target", "--set", "req=ok"])
+        .assert()
+        .success();
+
+    let path = h.vault.path().join("target.md");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let uid = serde_json::from_slice::<serde_json::Value>(
+        &h.cadet(&["show", "T-2", "--json"]).output().unwrap().stdout,
+    )
+    .unwrap()["task"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let odd_lines = "estimate: 3h\n\
+size: xxl\n\
+flag: True # reviewed\n\
+flag_false: FALSE\n\
+score: null # unset\n\
+target: 2026-08-10 # Q3\n\
+note:\n\
+labels: ~\n";
+    let edited = raw
+        .replace("req: \"ok\"\n", "")
+        .replace("state: todo\n", &format!("state: todo\n{odd_lines}"));
+    std::fs::write(&path, &edited).unwrap();
+
+    let shown: serde_json::Value =
+        serde_json::from_slice(&h.cadet(&["show", "T-2", "--json"]).output().unwrap().stdout)
+            .unwrap();
+    assert_eq!(shown["task"]["fields"]["estimate"], "3h");
+    assert_eq!(shown["task"]["fields"]["flag"], true);
+    assert_eq!(shown["task"]["fields"]["flag_false"], false);
+    assert_eq!(shown["task"]["fields"]["target"], "2026-08-10");
+    assert!(shown["task"]["fields"].get("score").is_none());
+    assert!(shown["task"]["fields"].get("note").is_none());
+    assert!(shown["task"]["fields"].get("labels").is_none());
+    let listed = ls_json_tasks(&h, &[]);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["key"], "T-2");
+
+    h.cadet(&[
+        "claim", "T-2", "--uid", &uid, "--owner", "alice", "--from", "todo", "--to", "doing",
+    ])
+    .assert()
+    .success();
+    h.cadet(&[
+        "release", "T-2", "--uid", &uid, "--owner", "alice", "--from", "doing", "--to", "todo",
+    ])
+    .assert()
+    .success();
+    let before_mv = std::fs::read_to_string(&path).unwrap();
+    assert!(before_mv.contains("state: todo\n"), "{before_mv}");
+    h.cadet(&["mv", "T-2", "doing"]).assert().success();
+    let after_mv = std::fs::read_to_string(&path).unwrap();
+    let strip_updated = |s: &str| {
+        s.split_inclusive('\n')
+            .filter(|l| !l.starts_with("updated:"))
+            .collect::<String>()
+    };
+    assert_eq!(
+        strip_updated(&after_mv),
+        strip_updated(&before_mv.replace("state: todo\n", "state: doing\n"))
+    );
+
+    h.cadet(&["depends", "add", "T-2", "T-1"])
+        .assert()
+        .success();
+    h.cadet(&["depends", "remove", "T-2", "T-1"])
+        .assert()
+        .success();
+
+    h.cadet(&["set", "T-2", "priority=high"]).assert().success();
+
+    h.cadet(&["set", "T-2", "estimate=4h"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("estimate").and(predicates::str::contains("4h")));
+
+    h.cadet(&["set", "T-2", "estimate=5"]).assert().success();
+    let after_repair = std::fs::read_to_string(&path).unwrap();
+    assert!(after_repair.contains("estimate: 5\n"), "{after_repair}");
+    assert!(after_repair.contains("size: xxl\n"), "{after_repair}");
+    assert!(
+        after_repair.contains("flag: True # reviewed\n"),
+        "{after_repair}"
+    );
+    assert!(
+        after_repair.contains("target: 2026-08-10 # Q3\n"),
+        "{after_repair}"
+    );
+    assert!(
+        after_repair.contains("score: null # unset\n"),
+        "{after_repair}"
+    );
+    assert!(after_repair.contains("note:\n"), "{after_repair}");
+    assert!(after_repair.contains("labels: ~\n"), "{after_repair}");
+
+    h.cadet(&["set", "T-2", "req=filled"]).assert().success();
+    h.cadet(&["set", "T-2", "req="])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("req"));
+
+    h.cadet(&["done", "T-2"]).assert().success();
+
+    let final_disk = std::fs::read_to_string(&path).unwrap();
+    assert!(final_disk.contains("req: \"filled\"\n"), "{final_disk}");
+    assert!(final_disk.contains("state: done\n"), "{final_disk}");
+
+    let nested_disk = final_disk.replace("req: \"filled\"\n", "req:\n  nested: true\n");
+    std::fs::write(&path, &nested_disk).unwrap();
+    h.cadet(&["set", "T-2", "req="])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("req"));
+    let after_nested_clear = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(after_nested_clear, nested_disk);
+}
+
+#[test]
+fn quoted_strings_enum_hashes_nan_floats_empty_required_and_stale_index_work() {
+    let h = project_harness();
+    std::fs::write(
+        h.vault.path().join("project.toml"),
+        r#"
+[project]
+id = "t"
+name = "Test"
+prefix = "T"
+
+[workflow]
+states = ["todo", "doing", "done"]
+initial = "todo"
+terminal = ["done"]
+
+[[fields]]
+name = "owner"
+type = "str"
+
+[[fields]]
+name = "note"
+type = "str"
+
+[[fields]]
+name = "estimate"
+type = "int"
+
+[[fields]]
+name = "num"
+type = "float"
+
+[[fields]]
+name = "flag"
+type = "bool"
+
+[[fields]]
+name = "kind"
+type = "enum"
+values = ["foo #bar", "m"]
+
+[[fields]]
+name = "labels"
+type = "list<string>"
+
+[[fields]]
+name = "req_str"
+type = "str"
+required = true
+
+[[fields]]
+name = "req_int"
+type = "int"
+required = true
+"#,
+    )
+    .unwrap();
+
+    h.cadet(&["add", "missing required"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("req_str"));
+
+    h.cadet(&[
+        "add",
+        "quoted-roundtrip",
+        "--set",
+        "req_str=ok",
+        "--set",
+        "req_int=1",
+    ])
+    .assert()
+    .success();
+    for val in ["null", "~", "True", "fix #12"] {
+        h.cadet(&["set", "T-1", &format!("note={val}")])
+            .assert()
+            .success();
+        let shown: serde_json::Value =
+            serde_json::from_slice(&h.cadet(&["show", "T-1", "--json"]).output().unwrap().stdout)
+                .unwrap();
+        assert_eq!(shown["task"]["fields"]["note"], val, "round-trip `{val}`");
+    }
+    let path1 = h.vault.path().join("quoted-roundtrip.md");
+    let raw1 = std::fs::read_to_string(&path1).unwrap();
+    std::fs::write(&path1, raw1.replace("note: \"fix #12\"\n", "note: \"\"\n")).unwrap();
+    let shown_empty: serde_json::Value =
+        serde_json::from_slice(&h.cadet(&["show", "T-1", "--json"]).output().unwrap().stdout)
+            .unwrap();
+    assert_eq!(shown_empty["task"]["fields"]["note"], "");
+
+    h.cadet(&[
+        "add",
+        "nan-and-req",
+        "--set",
+        "req_str=ok",
+        "--set",
+        "req_int=1",
+    ])
+    .assert()
+    .success();
+    let path2 = h.vault.path().join("nan-and-req.md");
+    let raw2 = std::fs::read_to_string(&path2).unwrap();
+    let edited2 = raw2
+        .replace("req_str: \"ok\"\n", "req_str: null\n")
+        .replace("req_int: 1\n", "req_int:\n")
+        .replace(
+            "state: todo\n",
+            "state: todo\nnum: nan\nkind: foo #bar\nlabels:\n  - fix #12\n",
+        );
+    std::fs::write(&path2, &edited2).unwrap();
+
+    let shown2: serde_json::Value =
+        serde_json::from_slice(&h.cadet(&["show", "T-2", "--json"]).output().unwrap().stdout)
+            .unwrap();
+    let uid2 = shown2["task"]["uid"].as_str().unwrap().to_string();
+    assert_eq!(shown2["task"]["fields"]["num"], "nan");
+    assert_eq!(shown2["task"]["fields"]["kind"], "foo #bar");
+    assert_eq!(
+        shown2["task"]["fields"]["labels"],
+        serde_json::json!(["fix #12"])
+    );
+
+    h.cadet(&["set", "T-2", "priority=high"]).assert().success();
+    h.cadet(&[
+        "claim", "T-2", "--uid", &uid2, "--owner", "alice", "--from", "todo", "--to", "doing",
+    ])
+    .assert()
+    .success();
+    h.cadet(&["set", "T-2", "req_str="])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("req_str"));
+    h.cadet(&["set", "T-2", "req_int="])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("req_int"));
+    let disk2 = std::fs::read_to_string(&path2).unwrap();
+    assert!(disk2.contains("num: nan\n"), "{disk2}");
+    assert!(disk2.contains("req_str: null\n"), "{disk2}");
+    assert!(disk2.contains("req_int:\n"), "{disk2}");
+    assert!(disk2.contains("  - fix #12\n"), "{disk2}");
+
+    h.cadet(&[
+        "add",
+        "reindexed",
+        "--set",
+        "req_str=ok",
+        "--set",
+        "req_int=2",
+    ])
+    .assert()
+    .success();
+    let path3 = h.vault.path().join("reindexed.md");
+    let raw3 = std::fs::read_to_string(&path3).unwrap();
+    let edited3 = raw3.replace(
+        "state: todo\n",
+        "state: todo\nflag: True\nestimate: 5 # hours\nnote: null\n",
+    );
+    std::fs::write(&path3, &edited3).unwrap();
+    let shown3: serde_json::Value =
+        serde_json::from_slice(&h.cadet(&["show", "T-3", "--json"]).output().unwrap().stdout)
+            .unwrap();
+    let uid3 = shown3["task"]["uid"].as_str().unwrap().to_string();
+    let updated_before = shown3["task"]["updated"].as_str().unwrap().to_string();
+    let bytes_before = std::fs::read_to_string(&path3).unwrap();
+
+    let conn = rusqlite::Connection::open(h.home.path().join("index.db")).unwrap();
+    conn.execute(
+        "UPDATE entries SET revision = 'old-build-revision' WHERE project = 't' AND uid = ?1",
+        [&uid3],
+    )
+    .unwrap();
+    conn.execute(
+        "DELETE FROM task_fields WHERE project = 't' AND uid = ?1 AND name IN ('flag', 'estimate', 'note')",
+        [&uid3],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO task_fields (project, uid, name, kind, value) VALUES \
+         ('t', ?1, 'flag', 'bool', 'false'), \
+         ('t', ?1, 'estimate', 'str', '5 # hours'), \
+         ('t', ?1, 'note', 'str', 'null')",
+        [&uid3],
+    )
+    .unwrap();
+    drop(conn);
+
+    let ls_out = h.cadet(&["ls", "--json"]).output().unwrap();
+    assert!(
+        ls_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ls_out.stderr)
+    );
+    assert!(
+        ls_out.stderr.is_empty(),
+        "first ls after reader change must print no warning: {}",
+        String::from_utf8_lossy(&ls_out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&path3).unwrap(), bytes_before);
+    let ls_json: serde_json::Value = serde_json::from_slice(&ls_out.stdout).unwrap();
+    let task3 = ls_json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == "T-3")
+        .unwrap();
+    assert_eq!(task3["updated"], updated_before);
+    assert_eq!(task3["fields"]["flag"], true);
+    assert_eq!(task3["fields"]["estimate"], 5);
+    assert!(task3["fields"].get("note").is_none());
+
+    h.cadet(&[
+        "claim", "T-3", "--uid", &uid3, "--owner", "bob", "--from", "todo", "--to", "doing",
+    ])
+    .assert()
+    .success();
+}

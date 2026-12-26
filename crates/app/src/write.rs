@@ -783,7 +783,6 @@ impl App {
         operation: WriteOperation,
         changes: TaskChanges,
     ) -> Result<Task, AppError> {
-        let previous_state = task.state.clone();
         if let Some(state) = &changes.state {
             check_transition(&cfg.workflow, &task.state, state)?;
         }
@@ -805,10 +804,9 @@ impl App {
         // succeeding here reports success for a request that changed
         // nothing.
         for (name, value) in &changes.fields {
-            if value.is_none() && !cfg.fields.iter().any(|d| &d.name == name) {
-                return Err(CoreError::UnknownField(name.clone()).into());
-            }
+            validate_field(name, value.as_ref(), cfg)?;
         }
+        let previous = task.clone();
         let state_changed = changes.state.is_some();
         let normalize_due_spelling = changes.due.is_some();
         let set = changes.named();
@@ -843,8 +841,8 @@ impl App {
         }
         task.updated = Self::now();
 
-        validate_task(&task, cfg)?;
-        validate_blocked_entry(cfg, Some(&previous_state), &task.state, &task.fields)?;
+        validate_task_edit(&previous, &task, cfg)?;
+        validate_blocked_entry(cfg, Some(&previous.state), &task.state, &task.fields)?;
         let key = self.listed_key(&task)?;
         let message = if state_changed {
             format!("{key} -> {}", task.state)
@@ -1539,5 +1537,85 @@ mod desktop_helpers_tests {
             original_raw
         );
         assert_eq!(std::fs::read_to_string(&copy_path).unwrap(), original_raw);
+    }
+
+    #[test]
+    fn update_refuses_explicitly_setting_a_field_to_its_already_invalid_on_disk_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(
+            vault.join("project.toml"),
+            "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\n\
+             [tasks]\nmatch = \"frontmatter\"\n\n\
+             [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\n\
+             initial = \"todo\"\nterminal = [\"done\"]\n\n\
+             [[fields]]\nname = \"estimate\"\ntype = \"int\"\n",
+        )
+        .unwrap();
+        let index = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+        let git = GitNet::new(dir.path().join("p.git"), vault.clone());
+        let app = App::new(
+            Box::new(MarkdownBackend::new(vault.clone())),
+            index,
+            Some(git),
+            "p".into(),
+        );
+        app.reconcile(1_000).unwrap();
+        let task = app.add("Bad estimate").unwrap();
+        let path = vault.join("bad-estimate.md");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let with_bad = original.replace("state: todo\n", "state: todo\nestimate: 3h\n");
+        std::fs::write(&path, &with_bad).unwrap();
+        app.reconcile(2_000).unwrap();
+
+        let err = app
+            .update(
+                &task.key,
+                TaskChanges {
+                    fields: BTreeMap::from([(
+                        "estimate".into(),
+                        Some(FieldValue::Str("3h".into())),
+                    )]),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("estimate") && msg.contains("3h"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), with_bad);
+    }
+
+    #[test]
+    fn adding_a_tag_preserves_hand_written_hash_tags() {
+        let (_dir, vault, app) = markdown_fixture();
+        let task = app.add("Tagged").unwrap();
+        let path = vault.join("tagged.md");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let with_tags = original.replace(
+            "state: todo\n",
+            "state: todo\ntags:\n  - #urgent\n  - fix #12\n  - plain\n",
+        );
+        std::fs::write(&path, &with_tags).unwrap();
+        app.reconcile(2_000).unwrap();
+
+        let loaded = app.get_by_uid(&task.uid).unwrap().unwrap();
+        assert_eq!(loaded.tags, vec!["#urgent", "fix #12", "plain"]);
+
+        let mut next_tags = loaded.tags.clone();
+        next_tags.push("extra".into());
+        let updated = app
+            .update(
+                &task.key,
+                TaskChanges {
+                    tags: Some(next_tags),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.tags, vec!["#urgent", "fix #12", "plain", "extra"]);
+
+        let reloaded = app.get_by_uid(&task.uid).unwrap().unwrap();
+        assert_eq!(reloaded.tags, vec!["#urgent", "fix #12", "plain", "extra"]);
     }
 }

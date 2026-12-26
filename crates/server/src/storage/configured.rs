@@ -2227,4 +2227,326 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[tokio::test]
+    async fn list_projects_skips_project_with_malformed_due_default_instead_of_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let good = dir.path().join("good");
+        let bad = dir.path().join("bad");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[projects.good]\nbackend = \"markdown\"\npath = '{}'\n\
+                 [projects.bad]\nbackend = \"markdown\"\npath = '{}'\n",
+                good.display(),
+                bad.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            good.join("project.toml"),
+            "[project]\nid = \"good\"\nname = \"Good\"\nprefix = \"GD\"\n\
+             [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bad.join("project.toml"),
+            "[project]\nid = \"bad\"\nname = \"Bad\"\nprefix = \"BD\"\n\
+             [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n\
+             [defaults]\ndue = \"10é\"\n",
+        )
+        .unwrap();
+
+        let storage = ConfiguredStorage::open(home, None).unwrap();
+        let projects = storage.list_projects().await.unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, "good");
+    }
+
+    #[tokio::test]
+    async fn configured_put_allows_edits_on_tasks_with_bad_missing_and_odd_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[projects.work]\nbackend = \"markdown\"\npath = '{}'\n",
+                work.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            work.join("project.toml"),
+            "[project]\nid = \"work\"\nname = \"Work\"\nprefix = \"WRK\"\n\
+             [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n\
+             [[fields]]\nname = \"owner\"\ntype = \"str\"\n\
+             [[fields]]\nname = \"estimate\"\ntype = \"int\"\n\
+             [[fields]]\nname = \"size\"\ntype = \"enum\"\nvalues = [\"s\", \"m\"]\n\
+             [[fields]]\nname = \"flag\"\ntype = \"bool\"\n\
+             [[fields]]\nname = \"note\"\ntype = \"str\"\n\
+             [[fields]]\nname = \"req\"\ntype = \"str\"\nrequired = true\n",
+        )
+        .unwrap();
+
+        let uid_prereq = TaskUid::generate();
+        std::fs::write(
+            work.join("prereq.md"),
+            format!(
+                "---\nuid: {}\nkey: WRK-1\ntitle: \"Prereq\"\nstate: done\n\
+                 created: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\nreq: ok\n---\n",
+                uid_prereq.as_str()
+            ),
+        )
+        .unwrap();
+        let uid = TaskUid::generate();
+        let path = work.join("odd.md");
+        std::fs::write(
+            &path,
+            format!(
+                "---\nuid: {}\nkey: WRK-2\ntitle: \"Odd\"\nstate: todo\n\
+                 created: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\n\
+                 estimate: 3h\nsize: xxl\nflag: True # checked\nnote: null\n---\n",
+                uid.as_str()
+            ),
+        )
+        .unwrap();
+
+        let storage = ConfiguredStorage::open(home, None).unwrap();
+        let current = storage
+            .get_task("work", uid.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            current.fields.get("flag"),
+            Some(&cadet_core::FieldValue::Bool(true))
+        );
+        assert!(!current.fields.contains_key("note"));
+
+        let mut claimed = current.clone();
+        claimed.state = "doing".into();
+        claimed
+            .fields
+            .insert("owner".into(), cadet_core::FieldValue::Str("alice".into()));
+        let (rev, _) = storage
+            .put_task(
+                "work",
+                claimed.clone(),
+                Some(cadet_core::revision(&current)),
+                WriteIntent {
+                    operation: Some(cadet_core::WriteOperation::Claim),
+                    set: BTreeSet::from(["state".into(), "owner".into()]),
+                    ..WriteIntent::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut released = claimed.clone();
+        released.state = "todo".into();
+        released.fields.remove("owner");
+        let (rev, _) = storage
+            .put_task(
+                "work",
+                released.clone(),
+                Some(rev),
+                WriteIntent {
+                    operation: Some(cadet_core::WriteOperation::Release),
+                    set: BTreeSet::from(["state".into(), "owner".into()]),
+                    ..WriteIntent::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut linked = released.clone();
+        linked.depends_on.push(uid_prereq.as_str().to_string());
+        let (rev, _) = storage
+            .put_task(
+                "work",
+                linked.clone(),
+                Some(rev),
+                WriteIntent {
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    ..WriteIntent::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut done = linked.clone();
+        done.state = "done".into();
+        let (rev, _) = storage
+            .put_task(
+                "work",
+                done.clone(),
+                Some(rev),
+                WriteIntent {
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    ..WriteIntent::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut bad_edit = done.clone();
+        bad_edit
+            .fields
+            .insert("size".into(), cadet_core::FieldValue::Str("giant".into()));
+        let err = storage
+            .put_task(
+                "work",
+                bad_edit,
+                Some(rev.clone()),
+                WriteIntent {
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    set: BTreeSet::from(["size".into()]),
+                    ..WriteIntent::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("size") && msg.contains("giant"), "{msg}");
+
+        let unchanged_bad_set = storage
+            .put_task(
+                "work",
+                done.clone(),
+                Some(rev.clone()),
+                WriteIntent {
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    set: BTreeSet::from(["estimate".into()]),
+                    ..WriteIntent::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let msg = unchanged_bad_set.to_string();
+        assert!(msg.contains("estimate") && msg.contains("3h"), "{msg}");
+
+        let absent_req_set = storage
+            .put_task(
+                "work",
+                done.clone(),
+                Some(rev.clone()),
+                WriteIntent {
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    set: BTreeSet::from(["req".into()]),
+                    ..WriteIntent::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            absent_req_set.to_string().contains("req"),
+            "{absent_req_set}"
+        );
+
+        let transfer_err = storage
+            .put_task(
+                "work",
+                done.clone(),
+                Some(rev.clone()),
+                WriteIntent {
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    transfer_from: Some("other".into()),
+                    ..WriteIntent::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(transfer_err, StorageError::BadRequest(ref msg) if msg.contains("req")),
+            "transfer update must keep full validation: {transfer_err:?}"
+        );
+
+        let mut repaired = done.clone();
+        repaired
+            .fields
+            .insert("estimate".into(), cadet_core::FieldValue::Int(4));
+        storage
+            .put_task(
+                "work",
+                repaired,
+                Some(rev),
+                WriteIntent {
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    set: BTreeSet::from(["estimate".into()]),
+                    ..WriteIntent::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("state: done\n"), "{disk}");
+        assert!(disk.contains(uid_prereq.as_str()), "{disk}");
+        assert!(disk.contains("estimate: 4\n"), "{disk}");
+        assert!(disk.contains("size: xxl\n"), "{disk}");
+        assert!(disk.contains("flag: True # checked\n"), "{disk}");
+        assert!(disk.contains("note: null\n"), "{disk}");
+
+        let uid_due = TaskUid::generate();
+        let due_path = work.join("bad-due.md");
+        std::fs::write(
+            &due_path,
+            format!(
+                "---\nuid: {}\nkey: WRK-3\ntitle: \"Bad due\"\nstate: todo\n\
+                 due: \"2026-08-10\\nstate: done\"\n\
+                 req:\n  nested: true\n---\n",
+                uid_due.as_str()
+            ),
+        )
+        .unwrap();
+        let bad_due_task = storage
+            .get_task("work", uid_due.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let bad_due_rev = cadet_core::revision(&bad_due_task);
+
+        let due_err = storage
+            .put_task(
+                "work",
+                bad_due_task.clone(),
+                Some(bad_due_rev.clone()),
+                WriteIntent {
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    normalize_due_spelling: false,
+                    set: BTreeSet::from(["due".into()]),
+                    ..WriteIntent::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(due_err.to_string().contains("due"), "{due_err}");
+
+        let nested_req_err = storage
+            .put_task(
+                "work",
+                bad_due_task,
+                Some(bad_due_rev),
+                WriteIntent {
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    set: BTreeSet::from(["req".into()]),
+                    ..WriteIntent::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            nested_req_err.to_string().contains("req"),
+            "{nested_req_err}"
+        );
+        let due_disk = std::fs::read_to_string(&due_path).unwrap();
+        assert!(due_disk.contains("req:\n  nested: true\n"), "{due_disk}");
+    }
 }

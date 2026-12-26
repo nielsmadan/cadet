@@ -759,7 +759,8 @@ fn validate_single_field(def: &FieldDef, value: &FieldValue) -> Result<(), Strin
     match (&def.ty, value) {
         (FieldType::Str | FieldType::Text, FieldValue::Str(_)) => Ok(()),
         (FieldType::Int, FieldValue::Int(_)) => Ok(()),
-        (FieldType::Float, FieldValue::Float(_) | FieldValue::Int(_)) => Ok(()),
+        (FieldType::Float, FieldValue::Float(f)) if f.is_finite() => Ok(()),
+        (FieldType::Float, FieldValue::Int(_)) => Ok(()),
         (FieldType::Bool, FieldValue::Bool(_)) => Ok(()),
         (FieldType::Date, FieldValue::Date(s)) => s
             .parse::<jiff::civil::Date>()
@@ -4763,4 +4764,26 @@ fn find_next_hop(
             (matching.len() == 1).then(|| matching[0])
         })
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_single_field_accepts_finite_float_and_rejects_non_finite() {
+        let def = FieldDef {
+            name: "score".into(),
+            ty: FieldType::Float,
+            required: false,
+        };
+        assert!(validate_single_field(&def, &FieldValue::Float(1.5)).is_ok());
+        assert!(validate_single_field(&def, &FieldValue::Int(2)).is_ok());
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                validate_single_field(&def, &FieldValue::Float(bad)).is_err(),
+                "non-finite {bad} must be rejected"
+            );
+        }
+    }
 }

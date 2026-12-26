@@ -1303,3 +1303,79 @@ async fn sqlite_storage_transfer_put_is_idempotent_reallocates_taken_key_and_rej
         .unwrap_err();
     assert!(matches!(missing, StorageError::ProjectNotFound(_)));
 }
+
+#[tokio::test]
+async fn sqlite_rejects_malformed_due_defaults_and_coerces_bool_and_float_consistently() {
+    let s = SqliteStorage::open_in_memory(3600).unwrap();
+    for bad_due in ["10é", "7日", "+99999999w", "99999999999d"] {
+        let cfg = format!("{}\n[defaults]\ndue = \"{bad_due}\"\n", base_config("bad"));
+        let err = s.create_project("bad".into(), cfg).await.unwrap_err();
+        assert!(
+            matches!(err, StorageError::BadRequest(ref msg) if msg.contains("due")),
+            "create_project({bad_due}): {err:?}"
+        );
+    }
+
+    s.create_project(
+        "work".into(),
+        config_with_fields(
+            "work",
+            "WRK",
+            &["todo", "doing", "done"],
+            "[[fields]]\nname = \"flag\"\ntype = \"string\"\n\n\
+             [[fields]]\nname = \"bad_bool\"\ntype = \"string\"\n\n\
+             [[fields]]\nname = \"score\"\ntype = \"string\"\n",
+        ),
+    )
+    .await
+    .unwrap();
+
+    for bad_due in ["10é", "7日", "+99999999w"] {
+        let cfg = format!("{}\n[defaults]\ndue = \"{bad_due}\"\n", base_config("work"));
+        let err = s
+            .save_project_config("work", cfg, Some(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StorageError::BadRequest(ref msg) if msg.contains("due")),
+            "save_project_config({bad_due}): {err:?}"
+        );
+    }
+
+    let mut t = sample_task(1, "typed later");
+    t.fields
+        .insert("flag".into(), FieldValue::Str("TRUE".into()));
+    t.fields
+        .insert("bad_bool".into(), FieldValue::Str("maybe".into()));
+    t.fields
+        .insert("score".into(), FieldValue::Str("NaN".into()));
+    s.put_task("work", t.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
+
+    s.save_project_config(
+        "work",
+        config_with_fields(
+            "work",
+            "WRK",
+            &["todo", "doing", "done"],
+            "[[fields]]\nname = \"flag\"\ntype = \"bool\"\n\n\
+             [[fields]]\nname = \"bad_bool\"\ntype = \"bool\"\n\n\
+             [[fields]]\nname = \"score\"\ntype = \"float\"\n",
+        ),
+        Some(1),
+    )
+    .await
+    .unwrap();
+
+    let got = s.get_task("work", t.uid).await.unwrap().unwrap();
+    assert_eq!(got.fields.get("flag"), Some(&FieldValue::Bool(true)));
+    assert_eq!(
+        got.fields.get("bad_bool"),
+        Some(&FieldValue::Str("maybe".into()))
+    );
+    assert_eq!(
+        got.fields.get("score"),
+        Some(&FieldValue::Str("NaN".into()))
+    );
+}

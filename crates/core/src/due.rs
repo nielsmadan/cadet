@@ -28,9 +28,8 @@ pub fn resolve_due(spec: &str, today: jiff::civil::Date) -> Result<String, CoreE
         rest => {
             if let Some((n, unit)) = parse_offset(rest) {
                 let span = match unit {
-                    'd' => jiff::Span::new().days(n),
-                    'w' => jiff::Span::new().weeks(n),
-                    _ => return Err(bad()),
+                    OffsetUnit::Days => jiff::Span::new().try_days(n).map_err(|_| bad())?,
+                    OffsetUnit::Weeks => jiff::Span::new().try_weeks(n).map_err(|_| bad())?,
                 };
                 today.checked_add(span).map_err(|_| bad())?
             } else if let Some((month, day)) = parse_month_day(rest) {
@@ -69,14 +68,18 @@ pub fn select_due_for_new_task<'a>(
     }
 }
 
-fn parse_offset(spec: &str) -> Option<(i64, char)> {
+enum OffsetUnit {
+    Days,
+    Weeks,
+}
+
+fn parse_offset(spec: &str) -> Option<(i64, OffsetUnit)> {
     let spec = spec.strip_prefix('+').unwrap_or(spec);
-    let (number, unit) = spec.split_at(spec.len().checked_sub(1)?);
+    let (number, unit) = spec
+        .strip_suffix('d')
+        .map(|n| (n, OffsetUnit::Days))
+        .or_else(|| spec.strip_suffix('w').map(|n| (n, OffsetUnit::Weeks)))?;
     if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let unit = unit.chars().next()?;
-    if !matches!(unit, 'd' | 'w') {
         return None;
     }
     Some((number.parse().ok()?, unit))
@@ -315,6 +318,14 @@ mod tests {
             "2026-02-31",
             "10/8",
             "aug 1 0",
+            "10é",
+            "今日",
+            "10 Mä",
+            "7日",
+            "é",
+            "+99999999w",
+            "99999999999d",
+            "+999999999999999999999d",
         ] {
             assert_rejected(resolve_due(spec, d("2026-08-05")), spec);
         }

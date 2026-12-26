@@ -2585,3 +2585,171 @@ fn remote_project_add_refuses_creating_or_changing_to_taken_prefix_but_attaches_
 
     server.stop();
 }
+
+#[test]
+fn standalone_remote_allows_edits_on_bad_missing_required_and_odd_bool_fields() {
+    let mut server = LiveServer::start();
+    let home = tempfile::tempdir().unwrap();
+
+    cadet(home.path())
+        .args([
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &server.base_url,
+            "--prefix",
+            "WRK",
+            "--token",
+            TEST_TOKEN,
+        ])
+        .assert()
+        .success();
+
+    let remote = RemoteBackend::new(&server.base_url, "work", TEST_TOKEN).unwrap();
+    let (base_toml, version) = remote.load_project_toml().unwrap();
+    let initial_toml = format!(
+        "{base_toml}\n\
+[[fields]]\nname = \"owner\"\ntype = \"str\"\n\
+[[fields]]\nname = \"estimate\"\ntype = \"str\"\n\
+[[fields]]\nname = \"size\"\ntype = \"str\"\n\
+[[fields]]\nname = \"flag\"\ntype = \"str\"\n"
+    );
+    remote
+        .save_project_toml(&initial_toml, Some(version))
+        .unwrap();
+
+    cadet(home.path())
+        .args(["add", "prereq"])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["mv", "WRK-1", "done"])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args([
+            "add",
+            "target",
+            "--set",
+            "estimate=3h",
+            "--set",
+            "size=xxl",
+            "--set",
+            "flag=True",
+        ])
+        .assert()
+        .success();
+
+    let (_, version2) = remote.load_project_toml().unwrap();
+    let strict_toml = format!(
+        "{base_toml}\n\
+[[fields]]\nname = \"owner\"\ntype = \"str\"\n\
+[[fields]]\nname = \"estimate\"\ntype = \"int\"\n\
+[[fields]]\nname = \"size\"\ntype = \"enum\"\nvalues = [\"s\", \"m\", \"l\"]\n\
+[[fields]]\nname = \"flag\"\ntype = \"bool\"\n\
+[[fields]]\nname = \"req\"\ntype = \"str\"\nrequired = true\n"
+    );
+    remote
+        .save_project_toml(&strict_toml, Some(version2))
+        .unwrap();
+
+    let shown: Value = serde_json::from_slice(
+        &cadet(home.path())
+            .args(["show", "WRK-2", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    let uid = shown["task"]["uid"].as_str().unwrap().to_string();
+    assert_eq!(shown["task"]["fields"]["flag"], true);
+    assert_eq!(shown["task"]["fields"]["estimate"], "3h");
+
+    cadet(home.path())
+        .args([
+            "claim", "WRK-2", "--uid", &uid, "--owner", "alice", "--from", "todo", "--to", "doing",
+        ])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args([
+            "release", "WRK-2", "--uid", &uid, "--owner", "alice", "--from", "doing", "--to",
+            "todo",
+        ])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["mv", "WRK-2", "doing"])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["depends", "add", "WRK-2", "WRK-1"])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["depends", "remove", "WRK-2", "WRK-1"])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["set", "WRK-2", "priority=high"])
+        .assert()
+        .success();
+
+    cadet(home.path())
+        .args(["set", "WRK-2", "estimate=4h"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("estimate").and(predicate::str::contains("4h")));
+
+    cadet(home.path())
+        .args(["set", "WRK-2", "estimate=5"])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["set", "WRK-2", "req=filled"])
+        .assert()
+        .success();
+    cadet(home.path())
+        .args(["set", "WRK-2", "req="])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("req"));
+
+    cadet(home.path())
+        .args(["done", "WRK-2"])
+        .assert()
+        .success();
+
+    let after: Value = serde_json::from_slice(
+        &cadet(home.path())
+            .args(["show", "WRK-2", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(after["task"]["state"], "done");
+    assert_eq!(after["task"]["priority"], "high");
+    assert_eq!(after["task"]["fields"]["estimate"], 5);
+    assert_eq!(after["task"]["fields"]["req"], "filled");
+    assert_eq!(after["task"]["fields"]["size"], "xxl");
+    assert_eq!(after["task"]["fields"]["flag"], true);
+
+    cadet(home.path())
+        .args(["add", "bad due", "--set", "req=x", "--due", "10é"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("due"));
+    cadet(home.path())
+        .args(["set", "WRK-2", "due=10é"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("due"));
+
+    server.stop();
+}

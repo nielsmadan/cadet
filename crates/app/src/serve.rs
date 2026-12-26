@@ -413,11 +413,21 @@ impl App {
         if next.state != current.state && write.transfer_from.is_none() {
             check_transition(&cfg.workflow, &current.state, &next.state)?;
         }
-        let normalize_due_spelling = write.normalize_due_spelling || next.due != current.due;
+        let normalize_due_spelling =
+            write.normalize_due_spelling || next.due != current.due || write.set.contains("due");
         if normalize_due_spelling {
             validate_due(&next.due)?;
         }
-        validate_task(&next, &cfg)?;
+        if write.transfer_from.is_some() {
+            validate_task(&next, &cfg)?;
+        } else {
+            validate_task_edit(&current, &next, &cfg)?;
+            for def in &cfg.fields {
+                if write.set.contains(&def.name) {
+                    validate_field(&def.name, next.fields.get(&def.name), &cfg)?;
+                }
+            }
+        }
         validate_blocked_entry(&cfg, Some(&current.state), &next.state, &next.fields)?;
         let relinked = next.depends_on != current.depends_on;
         if relinked {

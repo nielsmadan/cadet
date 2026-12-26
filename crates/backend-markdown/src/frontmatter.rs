@@ -1,4 +1,14 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+
+pub(crate) struct FieldScalar<'a> {
+    pub(crate) text: Cow<'a, str>,
+    pub(crate) is_null: bool,
+}
+
+fn is_yaml_null(raw: &str) -> bool {
+    raw.is_empty() || raw == "~" || raw.eq_ignore_ascii_case("null")
+}
 
 /// A frontmatter field's parsed shape.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,30 +59,53 @@ impl Frontmatter {
     /// A scalar item wrapped in double quotes is decoded as a YAML string.
     /// Splitting itself ignores commas inside a quoted item.
     pub fn list(&self, key: &str) -> Vec<String> {
-        match self.values.get(key) {
-            Some(Value::List(items)) => items
-                .iter()
-                .map(|item| decode_quoted_string(item).unwrap_or_else(|| item.clone()))
-                .collect(),
-            Some(Value::Scalar { raw, .. }) => {
-                let uncommented = dependency_comment(raw);
-                let trimmed = if uncommented.ends_with(']') {
-                    uncommented
-                } else {
-                    raw.trim()
-                };
-                let inner = trimmed
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .unwrap_or(trimmed);
-                split_respecting_quotes(inner)
-                    .iter()
-                    .map(|s| unquote_list_item(s))
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            }
-            Some(Value::Nested) | None => Vec::new(),
+        self.values
+            .get(key)
+            .map(list_from_value)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
+        self.values.contains_key(key)
+    }
+
+    pub(crate) fn is_non_empty_string_scalar(&self, key: &str) -> bool {
+        let Some(Value::Scalar { raw, .. }) = self.values.get(key) else {
+            return false;
+        };
+        let uncommented = strip_scalar_comment(raw);
+        if is_yaml_null(uncommented) || uncommented.starts_with(['[', '{', '|', '>']) {
+            return false;
         }
+        decode_quoted_string(uncommented).is_none_or(|s| !s.is_empty())
+    }
+
+    pub(crate) fn field_scalar(&self, key: &str, strip_comment: bool) -> Option<FieldScalar<'_>> {
+        let Value::Scalar { raw, decoded } = self.values.get(key)? else {
+            return None;
+        };
+        if strip_comment {
+            let uncommented = strip_scalar_comment(raw);
+            let is_null = is_yaml_null(uncommented);
+            let text = match decode_quoted_string(uncommented) {
+                Some(s) => Cow::Owned(s),
+                None => Cow::Borrowed(uncommented),
+            };
+            Some(FieldScalar { text, is_null })
+        } else {
+            Some(FieldScalar {
+                text: Cow::Borrowed(decoded.as_str()),
+                is_null: is_yaml_null(raw.trim()),
+            })
+        }
+    }
+
+    pub(crate) fn field_list(&self, key: &str, omit_if_null: bool) -> Option<Vec<String>> {
+        let value = self.values.get(key)?;
+        if omit_if_null && matches!(value, Value::Scalar { raw, .. } if is_yaml_null(raw.trim())) {
+            return None;
+        }
+        Some(list_from_value(value))
     }
 
     pub fn dependencies(&self) -> Vec<String> {
@@ -81,6 +114,33 @@ impl Frontmatter {
 
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.values.keys().map(String::as_str)
+    }
+}
+
+fn list_from_value(value: &Value) -> Vec<String> {
+    match value {
+        Value::List(items) => items
+            .iter()
+            .map(|item| decode_quoted_string(item).unwrap_or_else(|| item.clone()))
+            .collect(),
+        Value::Scalar { raw, .. } => {
+            let uncommented = dependency_comment(raw);
+            let trimmed = if uncommented.ends_with(']') {
+                uncommented
+            } else {
+                raw.trim()
+            };
+            let inner = trimmed
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(trimmed);
+            split_respecting_quotes(inner)
+                .iter()
+                .map(|s| unquote_list_item(s))
+                .filter(|s| !s.is_empty())
+                .collect()
+        }
+        Value::Nested => Vec::new(),
     }
 }
 
@@ -373,7 +433,14 @@ fn has_unquoted_mapping_colon(s: &str) -> bool {
 }
 
 pub(crate) fn is_readable_one_line_scalar(raw: &str) -> bool {
-    let trimmed = raw.trim();
+    is_readable_one_line_scalar_trimmed(raw.trim())
+}
+
+pub(crate) fn is_readable_typed_scalar(raw: &str) -> bool {
+    is_readable_one_line_scalar_trimmed(strip_scalar_comment(raw))
+}
+
+fn is_readable_one_line_scalar_trimmed(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
@@ -583,18 +650,80 @@ fn compute_value(header_value: &str, continuation: &[(&str, &str)]) -> Value {
     }
 }
 
+fn slice_before_comment(trimmed: &str, close_end: usize) -> &str {
+    let rest = &trimmed[close_end..];
+    let rest_trimmed = rest.trim_start();
+    if rest_trimmed.is_empty()
+        || (rest.len() != rest_trimmed.len() && rest_trimmed.starts_with('#'))
+    {
+        &trimmed[..close_end]
+    } else {
+        trimmed
+    }
+}
+
+fn strip_scalar_comment(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        let mut escaped = false;
+        for (offset, ch) in after_open.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return slice_before_comment(trimmed, 1 + offset + 1);
+            }
+        }
+        return trimmed;
+    }
+    if let Some(after_open) = trimmed.strip_prefix('\'') {
+        let mut chars = after_open.char_indices().peekable();
+        while let Some((offset, ch)) = chars.next() {
+            if ch == '\'' {
+                if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                    chars.next();
+                } else {
+                    return slice_before_comment(trimmed, 1 + offset + 1);
+                }
+            }
+        }
+        return trimmed;
+    }
+    let mut prev_space = true;
+    for (offset, ch) in trimmed.char_indices() {
+        if ch == '#' && prev_space {
+            return trimmed[..offset].trim_end();
+        }
+        prev_space = ch.is_whitespace();
+    }
+    trimmed
+}
+
 fn dependency_comment(line: &str) -> &str {
     let mut quote = None;
     let mut escaped = false;
     let mut previous_space = true;
-    for (offset, character) in line.char_indices() {
+    let mut chars = line.char_indices().peekable();
+    while let Some((offset, character)) = chars.next() {
         if escaped {
             escaped = false;
         } else if quote == Some('"') && character == '\\' {
             escaped = true;
+        } else if quote == Some('\'') && character == '\'' {
+            if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                chars.next();
+            } else {
+                quote = None;
+            }
         } else if quote == Some(character) {
             quote = None;
-        } else if quote.is_none() && matches!(character, '\'' | '"') {
+        } else if quote.is_none()
+            && matches!(character, '\'' | '"')
+            && (offset == 0
+                || previous_space
+                || matches!(line.as_bytes()[..offset].last(), Some(b'[' | b',')))
+        {
             quote = Some(character);
         } else if quote.is_none() && character == '#' && previous_space {
             return line[..offset].trim_end();
@@ -617,7 +746,7 @@ fn consistent_dependency_indentation(lines: &[(&str, &str)]) -> bool {
 
 fn dependency_list(value: &Value) -> Vec<String> {
     let decode = |item: &str| {
-        let item = dependency_comment(item).trim();
+        let item = strip_scalar_comment(item);
         decode_quoted_string(item).unwrap_or_else(|| item.to_string())
     };
     match value {
@@ -1014,5 +1143,48 @@ Body text here.\n";
         let out = splice(NESTED_MAP_DOC, &[("state", Some("doing".into()))]);
         assert!(out.contains("state: doing"));
         assert!(out.contains("meta:\n  owner: alice\n  weight: 3\n"));
+    }
+
+    #[test]
+    fn strips_trailing_yaml_comments_across_quoted_and_plain_scalars() {
+        assert_eq!(strip_scalar_comment("5 # hours"), "5");
+        assert_eq!(strip_scalar_comment("# comment only"), "");
+        assert_eq!(strip_scalar_comment("foo#bar"), "foo#bar");
+        assert_eq!(strip_scalar_comment("foo#bar # comment"), "foo#bar");
+        assert_eq!(strip_scalar_comment("\"a # b\" # note"), "\"a # b\"");
+        assert_eq!(
+            strip_scalar_comment("\"a\\\"b\\\\\" # note"),
+            "\"a\\\"b\\\\\""
+        );
+        assert_eq!(
+            strip_scalar_comment("'it''s # fine' # note"),
+            "'it''s # fine'"
+        );
+        assert_eq!(
+            strip_scalar_comment("\"foo\"bar # note"),
+            "\"foo\"bar # note"
+        );
+        assert_eq!(
+            strip_scalar_comment("\"unclosed # note"),
+            "\"unclosed # note"
+        );
+        assert_eq!(strip_scalar_comment("'unclosed # note"), "'unclosed # note");
+        assert_eq!(strip_scalar_comment("it's # note"), "it's");
+    }
+
+    #[test]
+    fn list_preserves_hash_in_block_and_unbracketed_items_and_strips_after_bracket() {
+        let doc = "---\n\
+tags:\n\
+  - #urgent\n\
+  - fix #12\n\
+  - plain\n\
+inline_bracket: [it's, 'it''s # kept'] # comment\n\
+labels: a, b #3\n\
+---\n";
+        let fm = parse_frontmatter(doc).unwrap();
+        assert_eq!(fm.list("tags"), vec!["#urgent", "fix #12", "plain"]);
+        assert_eq!(fm.list("inline_bracket"), vec!["it's", "it's # kept"]);
+        assert_eq!(fm.list("labels"), vec!["a", "b #3"]);
     }
 }

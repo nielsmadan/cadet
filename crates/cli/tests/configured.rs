@@ -1922,3 +1922,112 @@ fn claim_passes_through_when_served_prereq_waits_for_unserved_prereq() {
         ],
     );
 }
+
+#[test]
+fn configured_server_allows_edits_on_odd_bad_and_missing_required_fields() {
+    let f = Fixture::new("markdown");
+    f.edit_config(|toml| {
+        format!(
+            "{toml}\n\
+[[fields]]\nname = \"estimate\"\ntype = \"int\"\n\
+[[fields]]\nname = \"size\"\ntype = \"enum\"\nvalues = [\"s\", \"m\", \"l\"]\n\
+[[fields]]\nname = \"flag\"\ntype = \"bool\"\n\
+[[fields]]\nname = \"score\"\ntype = \"float\"\n\
+[[fields]]\nname = \"note\"\ntype = \"str\"\n\
+[[fields]]\nname = \"req\"\ntype = \"str\"\nrequired = true\n"
+        )
+    });
+
+    ok(&f.studio(), &["add", "prereq", "--set", "req=ok"]);
+    ok(&f.studio(), &["mv", "WOR-1", "done"]);
+    ok(&f.studio(), &["add", "target", "--set", "req=ok"]);
+
+    let path = f.store().join("target.md");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let odd_lines = "estimate: 3h\n\
+size: xxl\n\
+flag: True # reviewed\n\
+score: null # unset\n\
+note:\n";
+    let edited = raw
+        .replace("req: \"ok\"\n", "")
+        .replace("state: todo\n", &format!("state: todo\n{odd_lines}"));
+    std::fs::write(&path, &edited).unwrap();
+
+    let uid = f.uid("WOR-2");
+    let uid_str = uid.as_str().to_string();
+
+    ok(
+        &f.mac(),
+        &[
+            "claim", "WOR-2", "--uid", &uid_str, "--owner", "bob", "--from", "todo", "--to",
+            "doing",
+        ],
+    );
+    ok(
+        &f.mac(),
+        &[
+            "release", "WOR-2", "--uid", &uid_str, "--owner", "bob", "--from", "doing", "--to",
+            "todo",
+        ],
+    );
+    ok(&f.mac(), &["mv", "WOR-2", "doing"]);
+    ok(&f.mac(), &["depends", "add", "WOR-2", "WOR-1"]);
+    ok(&f.mac(), &["depends", "remove", "WOR-2", "WOR-1"]);
+    ok(&f.mac(), &["set", "WOR-2", "priority=high"]);
+
+    cadet(&f.mac())
+        .args(["set", "WOR-2", "estimate=4h"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("estimate").and(predicate::str::contains("4h")));
+
+    ok(&f.mac(), &["set", "WOR-2", "estimate=5"]);
+    ok(&f.mac(), &["set", "WOR-2", "req=filled"]);
+    cadet(&f.mac())
+        .args(["set", "WOR-2", "req="])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("req"));
+
+    ok(&f.mac(), &["done", "WOR-2"]);
+
+    let disk = std::fs::read_to_string(&path).unwrap();
+    assert!(disk.contains("state: done\n"), "{disk}");
+    assert!(disk.contains("req: \"filled\"\n"), "{disk}");
+    assert!(disk.contains("estimate: 5\n"), "{disk}");
+    assert!(disk.contains("size: xxl\n"), "{disk}");
+    assert!(disk.contains("flag: True # reviewed\n"), "{disk}");
+    assert!(disk.contains("score: null # unset\n"), "{disk}");
+    assert!(disk.contains("note:\n"), "{disk}");
+}
+
+#[test]
+fn configured_server_lists_healthy_projects_when_one_has_a_bad_due_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let studio = dir.path().join("studio");
+    add_local(&studio, "good", "markdown", &dir.path().join("good"));
+    add_local(&studio, "broken", "markdown", &dir.path().join("broken"));
+    let broken_cfg = dir.path().join("broken").join("project.toml");
+    let raw = std::fs::read_to_string(&broken_cfg).unwrap();
+    std::fs::write(&broken_cfg, format!("{raw}\n[defaults]\ndue = \"10é\"\n")).unwrap();
+
+    let storage = ConfiguredStorage::open(studio, None).unwrap();
+    let server = Server::start(Arc::new(storage));
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let req = ureq::http::Request::builder()
+        .method("GET")
+        .uri(format!("{}/v1/projects", server.url))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .body("")
+        .unwrap();
+    let mut resp = agent.run(req).unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: Value = serde_json::from_str(&resp.body_mut().read_to_string().unwrap()).unwrap();
+    let list = body.as_array().unwrap();
+    assert_eq!(list.len(), 1, "{body}");
+    assert_eq!(list[0]["id"], "good");
+}

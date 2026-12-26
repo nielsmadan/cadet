@@ -1,7 +1,7 @@
 use crate::frontmatter::{
     Frontmatter, find_fences, has_ambiguous_keys, has_duplicate_uid, is_readable_list_entry,
-    is_readable_one_line_scalar, is_trivia_line, parse_entries, parse_frontmatter, render_list,
-    render_string, replace_body, splice, split_lines, unquote_key,
+    is_readable_one_line_scalar, is_readable_typed_scalar, is_trivia_line, parse_entries,
+    parse_frontmatter, render_list, render_string, replace_body, splice, split_lines, unquote_key,
 };
 use crate::merge::merge;
 use crate::probe::{Probe, probe};
@@ -9,7 +9,8 @@ use crate::slug::slugify;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldDef, FieldType, FieldValue, Observed, Priority,
     ProjectConfig, PutOptions, Revision, Snapshot, StoredTask, Task, TaskKey, TaskText, TaskUid,
-    TextMerge, TransferExtra, TransferRecord, TransferRecords, canonical_due_date, revision,
+    TextMerge, TransferExtra, TransferRecord, TransferRecords, canonical_due_date,
+    coerce_scalar_field, revision,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -99,11 +100,19 @@ pub fn markdown_files_under(
     }
 }
 
+fn render_single_line_scalar(s: &str) -> String {
+    if s.contains(['\n', '\r']) {
+        render_string(s)
+    } else {
+        s.to_string()
+    }
+}
+
 /// Renders a `FieldValue` to its frontmatter text form.
 fn render_field_value(v: &FieldValue) -> String {
     match v {
         FieldValue::Str(s) => render_string(s),
-        FieldValue::Date(s) => s.clone(),
+        FieldValue::Date(s) => render_single_line_scalar(s),
         FieldValue::Int(i) => i.to_string(),
         FieldValue::Float(f) => f.to_string(),
         FieldValue::Bool(b) => b.to_string(),
@@ -111,32 +120,29 @@ fn render_field_value(v: &FieldValue) -> String {
     }
 }
 
-/// Coerces a raw frontmatter scalar to the `FieldValue` variant its declared
-/// `FieldType` demands. A value that does not parse as its declared type is
-/// left as `FieldValue::Str` so the file stays readable and `validate_task`
-/// reports the type error, rather than the read failing outright.
-///
-/// `FieldType::ListStr` is handled by the caller (it needs `Frontmatter`,
-/// not just the raw scalar, to read a block-list form), so it is never
-/// passed here.
-fn coerce_field(ty: &FieldType, raw: &str) -> FieldValue {
-    match ty {
-        FieldType::Int => raw
-            .parse::<i64>()
-            .map(FieldValue::Int)
-            .unwrap_or_else(|_| FieldValue::Str(raw.to_string())),
-        FieldType::Float => raw
-            .parse::<f64>()
-            .map(FieldValue::Float)
-            .unwrap_or_else(|_| FieldValue::Str(raw.to_string())),
-        FieldType::Bool => raw
-            .parse::<bool>()
-            .map(FieldValue::Bool)
-            .unwrap_or_else(|_| FieldValue::Str(raw.to_string())),
-        FieldType::Date | FieldType::DateTime => FieldValue::Date(raw.to_string()),
-        FieldType::Str | FieldType::Text | FieldType::Enum(_) => FieldValue::Str(raw.to_string()),
-        FieldType::ListStr => FieldValue::Str(raw.to_string()),
+fn decode_declared_field(fm: &Frontmatter, def: &FieldDef) -> Option<FieldValue> {
+    let k = def.name.as_str();
+    let omit_if_null = !def.required && k != "owner";
+    if matches!(def.ty, FieldType::ListStr) {
+        return fm.field_list(k, omit_if_null).map(FieldValue::List);
     }
+    if let FieldType::Enum(allowed) = &def.ty {
+        let whole = fm.field_scalar(k, false)?;
+        if !whole.is_null && allowed.iter().any(|v| v == whole.text.as_ref()) {
+            return Some(FieldValue::Str(whole.text.into_owned()));
+        }
+        let stripped = fm.field_scalar(k, true)?;
+        if omit_if_null && stripped.is_null {
+            return None;
+        }
+        return Some(FieldValue::Str(stripped.text.into_owned()));
+    }
+    let strip_comment = !matches!(def.ty, FieldType::Str | FieldType::Text);
+    let scalar = fm.field_scalar(k, strip_comment)?;
+    if omit_if_null && scalar.is_null {
+        return None;
+    }
+    Some(coerce_scalar_field(&def.ty, &scalar.text))
 }
 
 fn render_state(state: &str) -> String {
@@ -165,7 +171,7 @@ fn edits(
             ("state", Some(render_state(&t.state))),
             ("created", Some(t.created.to_string())),
             ("updated", Some(t.updated.to_string())),
-            ("due", t.due.clone()),
+            ("due", t.due.as_deref().map(render_single_line_scalar)),
             ("depends_on", list(&t.depends_on)),
             ("priority", Some(t.priority.as_str().to_string())),
             ("tags", list(&t.tags)),
@@ -233,16 +239,8 @@ impl MarkdownBackend {
                 "state is not a scalar".into(),
             ));
         }
-        if fm.keys().any(|key| key == "owner") {
-            let value = fm.raw("owner");
-            if value.is_none_or(|value| {
-                let value = value.trim();
-                value.is_empty()
-                    || value == "~"
-                    || value.eq_ignore_ascii_case("null")
-                    || value.starts_with(['[', '{', '|', '>'])
-            }) || fm.get("owner").is_some_and(|value| value.is_empty())
-            {
+        if fm.contains_key("owner") {
+            if !fm.is_non_empty_string_scalar("owner") {
                 return Err(BackendError::UnsafeOwnership(
                     "owner is empty or not a string".into(),
                 ));
@@ -339,17 +337,11 @@ impl MarkdownBackend {
         // or nested map). It also means a hand-added note-to-self key can
         // never trip `validate_task`'s `UnknownField`, since it never
         // becomes a field at all.
-        let mut fields = BTreeMap::new();
-        for def in &cfg.fields {
-            let k = def.name.as_str();
-            if matches!(def.ty, FieldType::ListStr) {
-                if fm.keys().any(|fk| fk == k) {
-                    fields.insert(k.to_string(), FieldValue::List(fm.list(k)));
-                }
-            } else if let Some(v) = fm.get(k) {
-                fields.insert(k.to_string(), coerce_field(&def.ty, v));
-            }
-        }
+        let fields: BTreeMap<String, FieldValue> = cfg
+            .fields
+            .iter()
+            .filter_map(|def| decode_declared_field(&fm, def).map(|v| (def.name.clone(), v)))
+            .collect();
         let unsafe_dependency_target = has_ambiguous_keys(raw, &["uid", "key", "state"])
             || fm.get("state").is_none_or(str::is_empty);
         Ok(Some((
@@ -1359,7 +1351,11 @@ impl Backend for MarkdownBackend {
                         });
                     }
                 } else if has_non_trivia_cont
-                    || !is_readable_one_line_scalar(&entry.header_value)
+                    || !if matches!(def.ty, FieldType::Str | FieldType::Text) {
+                        is_readable_one_line_scalar(&entry.header_value)
+                    } else {
+                        is_readable_typed_scalar(&entry.header_value)
+                    }
                     || fm.get(&canonical).is_none()
                 {
                     extras.push(TransferExtra {
