@@ -58,6 +58,7 @@ pub struct TaskSummary {
     pub priority: Priority,
     pub tags: Vec<String>,
     pub depends_on: Vec<String>,
+    pub parent: Option<TaskUid>,
     pub fields: BTreeMap<String, FieldValue>,
 }
 
@@ -169,6 +170,11 @@ impl SqliteIndex {
             [],
             |row| row.get(0),
         )?;
+        let had_parents_table: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_parents')",
+            [],
+            |row| row.get(0),
+        )?;
         let had_tasks_table: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks')",
             [],
@@ -183,7 +189,7 @@ impl SqliteIndex {
             }
         }
         tx.execute_batch(schema::DDL)?;
-        if !had_dependency_table || !had_priorities_table {
+        if !had_dependency_table || !had_priorities_table || !had_parents_table {
             tx.execute("DELETE FROM cursors", [])?;
         }
         if had_tasks_table {
@@ -207,6 +213,7 @@ impl SqliteIndex {
                 tx.execute("DELETE FROM task_tags", [])?;
                 tx.execute("DELETE FROM task_fields", [])?;
                 tx.execute("DELETE FROM task_dependencies", [])?;
+                tx.execute("DELETE FROM task_parents", [])?;
                 tx.execute("DELETE FROM cursors", [])?;
             }
         }
@@ -880,9 +887,19 @@ impl SqliteIndex {
                 "DELETE FROM task_dependencies WHERE project = ?1 AND uid = ?2",
                 params![project, t.uid.as_str()],
             )?;
+            conn.execute(
+                "DELETE FROM task_parents WHERE project = ?1 AND uid = ?2",
+                params![project, t.uid.as_str()],
+            )?;
         }
         for (i, prerequisite) in t.depends_on.iter().enumerate() {
             conn.execute("INSERT INTO task_dependencies (project, uid, ord, prerequisite) VALUES (?1, ?2, ?3, ?4)", params![project, t.uid.as_str(), i as i64, prerequisite])?;
+        }
+        if let Some(parent) = &t.parent {
+            conn.execute(
+                "INSERT OR REPLACE INTO task_parents (project, uid, parent_uid) VALUES (?1, ?2, ?3)",
+                params![project, t.uid.as_str(), parent.as_str()],
+            )?;
         }
         // A plain INSERT, not `INSERT OR REPLACE`: with `tasks_unique_key`
         // in place, `OR REPLACE` would silently delete whichever task
@@ -989,6 +1006,10 @@ impl SqliteIndex {
             params![project],
         )?;
         conn.execute(
+            "DELETE FROM task_parents WHERE project = ?1",
+            params![project],
+        )?;
+        conn.execute(
             "DELETE FROM task_fields WHERE project = ?1",
             params![project],
         )?;
@@ -1026,6 +1047,7 @@ impl SqliteIndex {
                 "task_tags",
                 "task_fields",
                 "task_dependencies",
+                "task_parents",
             ] {
                 conn.execute(
                     &format!("DELETE FROM {table} WHERE project = ?1 AND uid = ?2"),
@@ -1232,6 +1254,7 @@ impl SqliteIndex {
             ),
             tags: Vec::new(),
             depends_on: Vec::new(),
+            parent: None,
             fields: BTreeMap::new(),
         })
     }
@@ -1316,6 +1339,7 @@ impl SqliteIndex {
                 renumbered_from,
                 possible_duplicate_of,
                 depends_on: Vec::new(),
+                parent: None,
                 fields: BTreeMap::new(),
                 body,
             },
@@ -1327,6 +1351,7 @@ impl SqliteIndex {
         Ok(Self::row_to_cached_task(r, false, priorities)?.task)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn hydrate_children<T>(
         &self,
         project: &str,
@@ -1334,6 +1359,7 @@ impl SqliteIndex {
         uid_of: impl Fn(&T) -> &str,
         mut push_tag: impl FnMut(&mut T, String),
         mut push_dep: impl FnMut(&mut T, String),
+        mut set_parent: impl FnMut(&mut T, TaskUid),
         mut insert_field: impl FnMut(&mut T, String, FieldValue),
     ) -> Result<(), IndexError> {
         if out.is_empty() {
@@ -1369,6 +1395,20 @@ impl SqliteIndex {
         }
         let mut st = self
             .conn
+            .prepare("SELECT uid, parent_uid FROM task_parents WHERE project = ?1")?;
+        let rows = st.query_map(params![project], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (uid, parent_raw) = row?;
+            if let Some(&i) = by_uid.get(uid.as_str())
+                && let Some(parent) = TaskUid::parse(&parent_raw)
+            {
+                set_parent(&mut out[i], parent);
+            }
+        }
+        let mut st = self
+            .conn
             .prepare("SELECT uid, name, kind, value FROM task_fields WHERE project = ?1")?;
         let rows = st.query_map(params![project], |r| {
             Ok((
@@ -1394,6 +1434,7 @@ impl SqliteIndex {
             |s| s.uid.as_str(),
             |s, tag| s.tags.push(tag),
             |s, dep| s.depends_on.push(dep),
+            |s, parent| s.parent = Some(parent),
             |s, name, val| {
                 s.fields.insert(name, val);
             },
@@ -1407,6 +1448,7 @@ impl SqliteIndex {
             |t| t.uid.as_str(),
             |t, tag| t.tags.push(tag),
             |t, dep| t.depends_on.push(dep),
+            |t, parent| t.parent = Some(parent),
             |t, name, val| {
                 t.fields.insert(name, val);
             },
@@ -1427,6 +1469,15 @@ impl SqliteIndex {
         for row in st.query_map(params![project, uid], |r| r.get::<_, String>(0))? {
             task.depends_on.push(row?);
         }
+        let parent_raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT parent_uid FROM task_parents WHERE project = ?1 AND uid = ?2",
+                params![project, uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        task.parent = parent_raw.as_deref().and_then(TaskUid::parse);
         let mut st = self
             .conn
             .prepare("SELECT name, kind, value FROM task_fields WHERE project = ?1 AND uid = ?2")?;
@@ -1514,6 +1565,7 @@ impl SqliteIndex {
             |c| c.task.uid.as_str(),
             |c, tag| c.task.tags.push(tag),
             |c, dep| c.task.depends_on.push(dep),
+            |c, parent| c.task.parent = Some(parent),
             |c, name, val| {
                 c.task.fields.insert(name, val);
             },
@@ -1616,6 +1668,78 @@ impl SqliteIndex {
         Ok(map)
     }
 
+    pub fn any_cached_parents(&self) -> Result<bool, IndexError> {
+        Ok(self
+            .conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM task_parents)", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    pub fn projects_with_cached_parents(&self) -> Result<Vec<String>, IndexError> {
+        let mut st = self
+            .conn
+            .prepare("SELECT DISTINCT project FROM task_parents ORDER BY project")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn all_cached_parent_links(&self) -> Result<Vec<(String, TaskUid, TaskUid)>, IndexError> {
+        let mut st = self
+            .conn
+            .prepare("SELECT project, uid, parent_uid FROM task_parents")?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (project, uid, parent_uid) = row?;
+            if let (Some(uid), Some(parent_uid)) =
+                (TaskUid::parse(&uid), TaskUid::parse(&parent_uid))
+            {
+                out.push((project, uid, parent_uid));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_parent_link(
+        &self,
+        project: &str,
+        uid: &TaskUid,
+        parent: Option<&TaskUid>,
+    ) -> Result<(), IndexError> {
+        match parent {
+            Some(parent_uid) => {
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO task_parents (project, uid, parent_uid) VALUES (?1, ?2, ?3)",
+                    params![project, uid.as_str(), parent_uid.as_str()],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM task_parents WHERE project = ?1 AND uid = ?2",
+                    params![project, uid.as_str()],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn indexed_projects(&self) -> Result<std::collections::HashSet<String>, IndexError> {
+        let mut st = self.conn.prepare("SELECT project FROM project_configs")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
     /// Removes a single uid from every table that names it — the narrow, uid-scoped
     /// counterpart to `clear` (which is project-wide). For when the caller
     /// already knows, with certainty, that this exact task is gone (an
@@ -1667,6 +1791,7 @@ impl SqliteIndex {
             "task_tags",
             "task_fields",
             "task_dependencies",
+            "task_parents",
         ] {
             conn.execute(
                 &format!("DELETE FROM {table} WHERE project = ?1 AND uid = ?2"),
@@ -1706,6 +1831,7 @@ impl SqliteIndex {
             "task_tags",
             "task_fields",
             "task_dependencies",
+            "task_parents",
             "cursors",
             "project_configs",
             "syncs",
@@ -1732,6 +1858,7 @@ impl SqliteIndex {
             "task_tags",
             "task_fields",
             "task_dependencies",
+            "task_parents",
             "cursors",
             "high_water",
             "project_configs",
@@ -2100,6 +2227,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: None,
             fields: Default::default(),
             body: String::new(),
         }
@@ -2511,6 +2639,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: None,
             fields: BTreeMap::new(),
             body: String::new(),
         };
@@ -2551,6 +2680,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: None,
             fields: BTreeMap::new(),
             body: String::new(),
         };
@@ -2753,6 +2883,7 @@ mod tests {
             renumbered_from: Some(TaskKey::new("OLD", 2)),
             possible_duplicate_of: Some(dup),
             depends_on: vec![dep.as_str().to_string()],
+            parent: None,
             fields: BTreeMap::new(),
             body: "line 1\nline 2\n".into(),
         };
@@ -3051,6 +3182,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: None,
             fields: BTreeMap::new(),
             body: String::new(),
         };
@@ -3077,6 +3209,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: None,
             fields: BTreeMap::new(),
             body: String::new(),
         };
@@ -3118,6 +3251,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: None,
             fields: BTreeMap::new(),
             body: String::new(),
         };
@@ -3208,6 +3342,7 @@ default = "p1"
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: None,
             fields: BTreeMap::new(),
             body: String::new(),
         };

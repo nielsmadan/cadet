@@ -15,6 +15,7 @@ pub const RESERVED_FIELDS: &[&str] = &[
     "renumbered_from",
     "possible_duplicate_of",
     "depends_on",
+    "parent",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -232,6 +233,9 @@ pub fn validate_priority_name(name: &str) -> Result<(), CoreError> {
 
 pub const UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE: &str =
     "this server does not support custom priority values; update `cadet-server` on the server";
+
+pub const UNSUPPORTED_PARENT_MESSAGE: &str =
+    "this server does not support task parents; update `cadet-server` on the server";
 
 pub fn priority_to_legacy_i64(p: &Priority, priorities: &Priorities) -> i64 {
     match priorities.legacy_priority(p).as_str() {
@@ -459,6 +463,9 @@ impl ProjectConfig {
                     .to_string();
                 if name == "depends_on" {
                     return Err(CoreError::LegacyDependencyField);
+                }
+                if name == "parent" {
+                    return Err(CoreError::LegacyParentField);
                 }
                 if RESERVED_FIELDS.contains(&name.as_str()) {
                     return Err(CoreError::ReservedFieldName(name));

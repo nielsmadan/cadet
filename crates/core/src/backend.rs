@@ -92,6 +92,13 @@ pub enum WriteOperation {
     MoveUnchecked,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanSubTaskMeta {
+    pub sub_task_projects: Vec<String>,
+    pub hidden_sub_task_uids: BTreeSet<TaskUid>,
+    pub sub_tasks_incomplete: bool,
+}
+
 /// Per-write policy: how a backend should reconcile the given `Task` against
 /// what its storage already holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -105,6 +112,7 @@ pub struct PutOptions {
     pub operation: WriteOperation,
     pub create_new: bool,
     pub transfer_from: Option<String>,
+    pub allow_open_sub_tasks: bool,
 }
 
 impl BackendError {
@@ -217,6 +225,14 @@ pub trait Backend {
         Ok(true)
     }
 
+    fn supports_parent(&self) -> Result<bool, BackendError> {
+        Ok(true)
+    }
+
+    fn has_unrecognized_parent(&self, _uid: TaskUid) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
     fn is_remote(&self) -> bool {
         false
     }
@@ -306,6 +322,10 @@ pub trait Backend {
         _expected_key: Option<TaskKey>,
     ) -> Result<(), BackendError> {
         self.delete(uid, expected)
+    }
+
+    fn last_scan_sub_task_meta(&self) -> ScanSubTaskMeta {
+        ScanSubTaskMeta::default()
     }
 }
 

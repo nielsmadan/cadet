@@ -57,4 +57,9 @@ CREATE TABLE IF NOT EXISTS task_priorities (
     priority_name   TEXT NOT NULL,
     legacy_priority INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_parents (
+    uid        TEXT PRIMARY KEY,
+    parent_uid TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_parents_parent ON task_parents (parent_uid);
 "#;

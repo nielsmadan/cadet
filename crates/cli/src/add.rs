@@ -21,6 +21,7 @@ pub struct Options {
     pub tags: Vec<String>,
     pub priority: Option<String>,
     pub state: Option<String>,
+    pub parent: Option<String>,
     pub set: Vec<String>,
     pub body_file: Option<String>,
 }
@@ -169,6 +170,7 @@ fn resolve_seed(
             ),
             ("priority", "`--priority`", options.priority.is_some()),
             ("state", "`--state`", options.state.is_some()),
+            ("parent", "`--parent`", options.parent.is_some()),
         ],
     )?;
 
@@ -472,6 +474,7 @@ fn build_draft(seed: Seed, due: Option<String>, tags: Vec<String>) -> TaskDraft 
         due,
         priority: seed.priority,
         tags,
+        parent: None,
         state: seed.state,
         fields: seed.fields,
         body: match seed.body_from_file {
@@ -555,6 +558,7 @@ terminal = ["done"]
             tags: Vec::new(),
             priority: None,
             state: None,
+            parent: None,
             set: Vec::new(),
             body_file: None,
         }

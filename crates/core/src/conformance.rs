@@ -84,6 +84,14 @@ pub fn assert_stale_revision_is_rejected(b: &dyn Backend, mut task: Task) {
 /// hand-written `title: "x"` to disambiguate — or declaring the divergence
 /// acceptable at the trait level. Neither belongs in a review-fix wave.
 pub fn assert_round_trip(b: &dyn Backend, mut task: Task) {
+    let mut parent_task = task.clone();
+    parent_task.uid = TaskUid::generate();
+    parent_task.key = TaskKey::new(task.key.prefix.clone(), task.key.number.wrapping_add(100));
+    parent_task.title = "Round-trip parent".to_string();
+    parent_task.parent = None;
+    b.put(parent_task.clone(), None, PutOptions::default())
+        .unwrap();
+
     task.renumbered_from = Some(TaskKey::new(
         task.key.prefix.clone(),
         task.key.number.wrapping_add(1),
@@ -93,6 +101,7 @@ pub fn assert_round_trip(b: &dyn Backend, mut task: Task) {
         TaskUid::generate().as_str().into(),
         TaskUid::generate().as_str().into(),
     ];
+    task.parent = Some(parent_task.uid);
     task.due = Some("2026-8-10".to_string());
     task.title = r#"- "Ship: v2" #1 -- [now]"#.to_string();
     task.tags = vec![
@@ -130,6 +139,7 @@ pub fn assert_round_trip(b: &dyn Backend, mut task: Task) {
     );
     assert_eq!(got.tags, task.tags, "tags must survive a round trip");
     assert_eq!(got.depends_on, task.depends_on);
+    assert_eq!(got.parent, task.parent, "parent must survive a round trip");
     assert_eq!(
         got.fields, task.fields,
         "custom fields must survive a round trip"
@@ -253,10 +263,6 @@ pub fn assert_deltas_reconstruct_the_snapshot(b: &dyn Backend, seed: Task, serve
         ChangeSet::Delta { .. } => panic!("scan(None) must not return a Delta"),
     };
 
-    let mut changed = seed.clone();
-    changed.depends_on = vec![TaskUid::generate().as_str().to_string()];
-    b.put(changed.clone(), None, PutOptions::default()).unwrap();
-
     let added = {
         let mut t = seed.clone();
         t.uid = TaskUid::generate();
@@ -265,6 +271,11 @@ pub fn assert_deltas_reconstruct_the_snapshot(b: &dyn Backend, seed: Task, serve
         b.put(t.clone(), None, PutOptions::default()).unwrap();
         t
     };
+
+    let mut changed = seed.clone();
+    changed.depends_on = vec![TaskUid::generate().as_str().to_string()];
+    changed.parent = Some(added.uid.clone());
+    b.put(changed.clone(), None, PutOptions::default()).unwrap();
 
     let removed = {
         let mut t = seed.clone();
@@ -284,9 +295,9 @@ pub fn assert_deltas_reconstruct_the_snapshot(b: &dyn Backend, seed: Task, serve
     };
 
     assert!(
-        upserts
-            .iter()
-            .any(|t| t.uid == changed.uid && t.depends_on == changed.depends_on),
+        upserts.iter().any(|t| t.uid == changed.uid
+            && t.depends_on == changed.depends_on
+            && t.parent == changed.parent),
         "an edit after the cursor must appear in the delta"
     );
     assert!(
@@ -317,6 +328,10 @@ pub fn assert_deltas_reconstruct_the_snapshot(b: &dyn Backend, seed: Task, serve
         assert_eq!(
             full.depends_on, t.depends_on,
             "the delta and the full scan must agree on dependencies"
+        );
+        assert_eq!(
+            full.parent, t.parent,
+            "the delta and the full scan must agree on parent"
         );
     }
 }

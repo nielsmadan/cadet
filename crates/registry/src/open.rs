@@ -252,6 +252,31 @@ impl ForeignProjectReader for RegistryForeignReader {
             || self.registry.split_source_id(project_id).is_some()
     }
 
+    fn unserved_local_project_ids(&self, served: &BTreeSet<String>) -> Vec<String> {
+        self.registry
+            .projects
+            .iter()
+            .filter(|p| {
+                p.source.is_none()
+                    && matches!(p.backend, BackendKind::Markdown | BackendKind::LocalDb)
+                    && !served.contains(&p.id)
+            })
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    fn is_project_config_readable(&self, project_id: &str) -> bool {
+        self.registry
+            .find(project_id)
+            .is_some_and(|p| load_project_config(p).is_ok())
+    }
+
+    fn lock_parent_links(&self) -> Result<Option<std::fs::File>, AppError> {
+        let file =
+            crate::lock_parent_links(&self.registry.root, |_| {}).map_err(map_parent_lock_error)?;
+        Ok(Some(file))
+    }
+
     fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
         let index = self
             .registry
@@ -336,12 +361,26 @@ impl ForeignProjectReader for RegistryForeignReader {
         Ok(ForeignProjectSnapshot {
             complete: snapshot.complete,
             incomplete_paths,
+            states: cfg.workflow.states,
             terminal: cfg.workflow.terminal,
+            priorities: cfg.priorities,
             tasks: tasks.into_values().collect(),
             unsafe_uids,
             unidentified,
+            unidentified_parents: snapshot.unidentified_parents,
+            hidden_sub_task_uids: snapshot.hidden_sub_task_uids,
+            sub_tasks_incomplete: snapshot.sub_tasks_incomplete,
+            sub_task_projects: snapshot.sub_task_projects,
             transfers,
         })
+    }
+}
+
+fn map_parent_lock_error(err: std::io::Error) -> AppError {
+    if err.kind() == std::io::ErrorKind::TimedOut {
+        AppError::Busy
+    } else {
+        AppError::Backend(BackendError::Io(err.to_string()))
     }
 }
 
@@ -501,5 +540,21 @@ mod tests {
             Some("rem")
         );
         assert_eq!(reg.find_prefix_owner("SRC", None).owner, None);
+    }
+
+    #[test]
+    fn parent_lock_timeout_maps_to_app_error_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let _held = crate::lock_parent_links(&home, |_| {}).unwrap();
+        let io_err =
+            crate::lock_parent_links_for(&home, std::time::Duration::from_millis(10), |_| {})
+                .unwrap_err();
+        let mapped = map_parent_lock_error(io_err);
+        assert!(
+            matches!(mapped, AppError::Busy),
+            "unexpected error: {mapped:?}"
+        );
     }
 }

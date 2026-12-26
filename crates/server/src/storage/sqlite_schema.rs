@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_project_seq ON tasks (project_id, seq);
+CREATE INDEX IF NOT EXISTS idx_tasks_uid ON tasks (uid);
 
 CREATE TABLE IF NOT EXISTS task_tags (
     project_id TEXT NOT NULL,
@@ -67,6 +68,15 @@ CREATE TABLE IF NOT EXISTS task_priorities (
     PRIMARY KEY (project_id, uid),
     FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS task_parents (
+    project_id TEXT NOT NULL,
+    uid        TEXT NOT NULL,
+    parent_uid TEXT NOT NULL,
+    PRIMARY KEY (project_id, uid),
+    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_task_parents_parent ON task_parents (parent_uid);
 
 CREATE TABLE IF NOT EXISTS deleted (
     project_id TEXT NOT NULL,

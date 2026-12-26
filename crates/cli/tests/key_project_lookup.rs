@@ -352,6 +352,7 @@ fn folder_of_a_operates_on_key_of_b_across_all_commands_and_preserves_current_ou
         state_override: None,
         priority_override: None,
         drop_fields: false,
+        with_sub_tasks: false,
         dropped_fields: Vec::new(),
         state_mapped_from: None,
         priority_mapped_from: None,
@@ -952,6 +953,7 @@ fn unreachable_source_does_not_break_local_project_and_cached_source_key_resolve
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: Vec::new(),
+        parent: None,
         fields: BTreeMap::new(),
         body: String::new(),
     };

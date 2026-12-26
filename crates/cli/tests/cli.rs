@@ -1652,6 +1652,7 @@ fn task_from_show_json(task: &Value, due: &str) -> Task {
             .as_str()
             .and_then(TaskUid::parse),
         depends_on: Vec::new(),
+        parent: None,
         fields: BTreeMap::new(),
         body: task["body"].as_str().unwrap().to_string(),
     }

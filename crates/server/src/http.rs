@@ -195,6 +195,8 @@ struct DeleteTaskQuery {
     expected_key: Option<String>,
     #[serde(default)]
     strict_revision: bool,
+    #[serde(default)]
+    parent_aware: bool,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -308,6 +310,7 @@ async fn get_project_config(
             checks_operations: state.storage.checks_operations(),
             supports_transfer: state.storage.supports_transfer(),
             supports_custom_priorities: state.storage.supports_custom_priorities(),
+            supports_parent: state.storage.supports_parent(),
         }),
     ))
 }
@@ -331,6 +334,7 @@ async fn update_project_config(
             checks_operations: state.storage.checks_operations(),
             supports_transfer: state.storage.supports_transfer(),
             supports_custom_priorities: state.storage.supports_custom_priorities(),
+            supports_parent: state.storage.supports_parent(),
         }),
     ))
 }
@@ -367,19 +371,29 @@ async fn scan(
             tasks,
             priorities,
             cursor,
+            hidden_sub_task_uids,
+            sub_tasks_incomplete,
+            sub_task_projects,
         } => ScanResponse::Snapshot {
             complete,
             tasks: tasks
                 .iter()
-                .map(|t| TaskDto::from_task(t, &priorities))
+                .map(|t| {
+                    TaskDto::from_task(t, &priorities)
+                        .with_hidden_sub_tasks(hidden_sub_task_uids.contains(&t.uid))
+                })
                 .collect(),
             cursor,
+            sub_tasks_incomplete,
+            sub_task_projects,
         },
         ScanResult::Delta {
             upserts,
             deletes,
             priorities,
             cursor,
+            sub_tasks_incomplete,
+            sub_task_projects,
         } => ScanResponse::Delta {
             upserts: upserts
                 .iter()
@@ -390,6 +404,8 @@ async fn scan(
                 .map(|u| u.as_str().to_string())
                 .collect(),
             cursor,
+            sub_tasks_incomplete,
+            sub_task_projects,
         },
     };
     Ok(Json(body))
@@ -451,6 +467,8 @@ async fn put_task(
         set: body.set,
         transfer_from: body.transfer_from,
         priority_from_client_name,
+        parent_aware: body.parent_aware,
+        allow_open_sub_tasks: body.allow_open_sub_tasks,
     };
     let (rev, written) = state
         .storage
@@ -509,6 +527,7 @@ async fn delete_task(
             expected,
             expected_key,
             query.strict_revision,
+            query.parent_aware,
             command_of(&headers),
         )
         .await?;

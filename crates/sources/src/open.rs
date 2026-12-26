@@ -196,6 +196,20 @@ impl ForeignProjectReader for SourceForeignReader {
             .is_some_and(|remote_id| self.allowed(remote_id))
     }
 
+    fn has_unshown_projects(&self) -> bool {
+        let Some(filter) = &self.filter else {
+            return false;
+        };
+        if filter.projects.is_none() && filter.exclude.is_empty() {
+            return false;
+        }
+        let Some(server) = &self.server else {
+            return false;
+        };
+        self.project_ids_cached(server)
+            .is_ok_and(|ids| ids.iter().any(|id| !self.allowed(id)))
+    }
+
     fn lookup_transfer(
         &self,
         project_id: &str,
@@ -362,10 +376,16 @@ impl ForeignProjectReader for SourceForeignReader {
         let out = ForeignProjectSnapshot {
             complete,
             incomplete_paths,
+            states: cfg.workflow.states,
             terminal: cfg.workflow.terminal,
+            priorities: cfg.priorities,
             tasks: tasks.into_values().collect(),
             unsafe_uids,
             unidentified,
+            unidentified_parents: snapshot.unidentified_parents,
+            hidden_sub_task_uids: snapshot.hidden_sub_task_uids,
+            sub_tasks_incomplete: snapshot.sub_tasks_incomplete,
+            sub_task_projects: snapshot.sub_task_projects,
             transfers: Vec::new(),
         };
         self.snapshot_cache

@@ -64,6 +64,8 @@ pub struct ProjectConfigResponse {
     pub supports_transfer: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_custom_priorities: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_parent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +176,10 @@ pub struct TaskDto {
     pub renumbered_from: Option<String>,
     pub possible_duplicate_of: Option<String>,
     pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_hidden_sub_tasks: bool,
     pub fields: BTreeMap<String, FieldValueDto>,
     pub body: String,
 }
@@ -197,6 +203,8 @@ impl TaskDto {
                 .as_ref()
                 .map(|u| u.as_str().to_string()),
             depends_on: t.depends_on.clone(),
+            parent: t.parent.as_ref().map(|u| u.as_str().to_string()),
+            has_hidden_sub_tasks: false,
             fields: t
                 .fields
                 .iter()
@@ -212,6 +220,11 @@ impl TaskDto {
             PriorityDto::from_priority(&t.priority, priorities),
             Some(t.priority.as_str().to_string()),
         )
+    }
+
+    pub fn with_hidden_sub_tasks(mut self, has_hidden_sub_tasks: bool) -> Self {
+        self.has_hidden_sub_tasks = has_hidden_sub_tasks;
+        self
     }
 
     pub fn from_task_legacy(t: &Task) -> Result<Self, CoreError> {
@@ -255,6 +268,11 @@ impl TryFrom<TaskDto> for Task {
                 TaskUid::parse(s).ok_or_else(|| format!("invalid possible_duplicate_of `{s}`"))
             })
             .transpose()?;
+        let parent = dto
+            .parent
+            .as_deref()
+            .map(|s| TaskUid::parse(s).ok_or_else(|| format!("invalid parent `{s}`")))
+            .transpose()?;
         let mut fields = BTreeMap::new();
         for (name, val) in dto.fields {
             fields.insert(
@@ -283,6 +301,7 @@ impl TryFrom<TaskDto> for Task {
             renumbered_from,
             possible_duplicate_of,
             depends_on: dto.depends_on,
+            parent,
             fields,
             body: dto.body,
         })
@@ -332,6 +351,10 @@ pub struct PutTaskRequest {
     pub set: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_from: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parent_aware: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_open_sub_tasks: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,11 +378,19 @@ pub enum ScanResponse {
         complete: bool,
         tasks: Vec<TaskDto>,
         cursor: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sub_tasks_incomplete: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sub_task_projects: Vec<String>,
     },
     Delta {
         upserts: Vec<TaskDto>,
         deletes: Vec<String>,
         cursor: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sub_tasks_incomplete: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sub_task_projects: Vec<String>,
     },
 }
 
@@ -474,6 +505,7 @@ mod tests {
                 TaskUid::generate().as_str().to_string(),
                 "legacy-ref".into(),
             ],
+            parent: None,
             fields,
             body: "---\nfrontmatter: fake\n---\nbody with\ttabs and \u{1f} separators\n".into(),
         }
@@ -577,6 +609,8 @@ mod tests {
             complete: true,
             tasks: vec![dto.clone()],
             cursor: "01ABC:12".into(),
+            sub_tasks_incomplete: false,
+            sub_task_projects: Vec::new(),
         };
         let snap_json = serde_json::to_string(&snap).unwrap();
         let snap_val: serde_json::Value = serde_json::from_str(&snap_json).unwrap();
@@ -592,6 +626,8 @@ mod tests {
             upserts: vec![dto],
             deletes: vec![TaskUid::generate().as_str().to_string()],
             cursor: "01ABC:13".into(),
+            sub_tasks_incomplete: false,
+            sub_task_projects: Vec::new(),
         };
         let delta_json = serde_json::to_string(&delta).unwrap();
         let delta_val: serde_json::Value = serde_json::from_str(&delta_json).unwrap();
@@ -640,6 +676,7 @@ mod tests {
         assert!(!old_cfg.checks_operations);
         assert!(!old_cfg.supports_transfer);
         assert!(!old_cfg.supports_custom_priorities);
+        assert!(!old_cfg.supports_parent);
 
         let new_cfg = ProjectConfigResponse {
             config_toml: "[project]".into(),
@@ -647,6 +684,7 @@ mod tests {
             checks_operations: true,
             supports_transfer: true,
             supports_custom_priorities: true,
+            supports_parent: true,
         };
         let cfg_json = serde_json::to_string(&new_cfg).unwrap();
         assert_eq!(
@@ -662,6 +700,8 @@ mod tests {
             normalize_due_spelling: true,
             set: BTreeSet::new(),
             transfer_from: Some("work/WRK-1".into()),
+            parent_aware: true,
+            allow_open_sub_tasks: false,
         };
         let put_json = serde_json::to_string(&put).unwrap();
         assert_eq!(

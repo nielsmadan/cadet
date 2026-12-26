@@ -162,6 +162,7 @@ fn task(title: &str) -> Task {
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: Vec::new(),
+        parent: None,
         fields: BTreeMap::new(),
         body: "notes\n".into(),
     }
@@ -2110,5 +2111,119 @@ fn date_and_due_values_with_newlines_are_quoted_instead_of_injecting_lines() {
     assert!(
         raw.contains(r#"start: "2026-08-10\npriority: high""#),
         "{raw}"
+    );
+}
+
+#[test]
+fn non_ulid_parent_lines_are_preserved_and_ignored_while_valid_ulid_round_trips() {
+    let (d, b) = setup();
+    let parent_uid = TaskUid::generate();
+
+    for (idx, line) in [
+        "parent: [[Project Note]]",
+        "parent: \"My Epic\"",
+        "parent: 42",
+        "parent: [a, b]",
+        "parent:\n  nested: value",
+        &format!("\"parent\": {}", parent_uid.as_str()),
+        &format!(
+            "parent: {}\nparent: {}",
+            parent_uid.as_str(),
+            TaskUid::generate().as_str()
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let uid = TaskUid::generate();
+        let path = d.path().join(format!("user-parent-{idx}.md"));
+        let original = format!(
+            "---\nuid: {}\nkey: T-{}\ntitle: \"Task {idx}\"\nstate: todo\n{line}\n---\nbody\n",
+            uid.as_str(),
+            idx + 10
+        );
+        std::fs::write(&path, &original).unwrap();
+
+        let loaded = b.get(uid.clone()).unwrap().unwrap();
+        assert_eq!(
+            loaded.parent, None,
+            "line `{line}` must not parse as parent"
+        );
+        assert!(
+            b.has_unrecognized_parent(uid.clone()).unwrap(),
+            "line `{line}` must report has_unrecognized_parent"
+        );
+
+        let mut edited = loaded.clone();
+        edited.title = format!("Edited {idx}");
+        b.put(edited, Some(revision(&loaded)), PutOptions::default())
+            .unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            after.contains(line),
+            "unrelated edit must preserve `{line}` byte-for-byte:\n{after}"
+        );
+    }
+
+    let mut child = task("Valid parent child");
+    child.parent = Some(parent_uid.clone());
+    b.put(child.clone(), None, PutOptions::default()).unwrap();
+    let loaded_child = b.get(child.uid.clone()).unwrap().unwrap();
+    assert_eq!(loaded_child.parent, Some(parent_uid.clone()));
+    assert!(!b.has_unrecognized_parent(child.uid.clone()).unwrap());
+    let file_with_parent = std::fs::read_to_string(d.path().join("valid-parent-child.md")).unwrap();
+    assert!(
+        file_with_parent.contains(&format!("parent: {}\n", parent_uid.as_str())),
+        "{file_with_parent}"
+    );
+
+    let mut cleared = loaded_child.clone();
+    cleared.parent = None;
+    let mut set = std::collections::BTreeSet::new();
+    set.insert("parent".to_string());
+    b.put(
+        cleared,
+        Some(revision(&loaded_child)),
+        PutOptions {
+            set,
+            ..PutOptions::default()
+        },
+    )
+    .unwrap();
+    let file_cleared = std::fs::read_to_string(d.path().join("valid-parent-child.md")).unwrap();
+    assert!(!file_cleared.contains("parent:"), "{file_cleared}");
+}
+
+#[test]
+fn scan_records_unidentified_parents_and_legacy_parent_field_config_is_refused() {
+    let (d, b) = setup();
+    let parent_uid = TaskUid::generate();
+    std::fs::write(
+        d.path().join("loose-child.md"),
+        format!(
+            "---\ntitle: \"Loose child\"\nstate: todo\nparent: {}\n---\n",
+            parent_uid.as_str()
+        ),
+    )
+    .unwrap();
+    let ChangeSet::Snapshot { snapshot, .. } = b.scan(None).unwrap() else {
+        panic!("expected snapshot");
+    };
+    assert_eq!(
+        snapshot.unidentified_parents,
+        vec![("loose-child.md".to_string(), parent_uid)]
+    );
+
+    std::fs::write(
+        d.path().join("project.toml"),
+        "[project]\nid = \"t\"\nname = \"Test\"\nprefix = \"T\"\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\n\
+         [[fields]]\nname = \"parent\"\ntype = \"string\"\n",
+    )
+    .unwrap();
+    let err = b.load_project().unwrap_err().to_string();
+    assert!(
+        err.contains("parent") && err.contains("reserved"),
+        "expected reserved parent field message: {err}"
     );
 }

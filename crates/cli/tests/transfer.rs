@@ -1941,6 +1941,7 @@ fn cli_resume_refuses_mismatched_state_and_adopts_drop_fields() {
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: Vec::new(),
+        parent: None,
         fields: std::collections::BTreeMap::new(),
         body: String::new(),
     };
@@ -1958,6 +1959,7 @@ fn cli_resume_refuses_mismatched_state_and_adopts_drop_fields() {
         target_written_revision: Some(src_rev.as_str().into()),
         target_written_text_hash: None,
         target_committed: true,
+        with_sub_tasks: false,
         source_path: Some(src_file.display().to_string()),
         source_text_hash: None,
         source_text: None,

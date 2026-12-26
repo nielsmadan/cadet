@@ -784,6 +784,26 @@ pub fn lock_transfer_for(
     })
 }
 
+pub fn lock_parent_links(
+    home: &Path,
+    on_wait: impl FnOnce(Duration),
+) -> std::io::Result<std::fs::File> {
+    lock_parent_links_for(home, LOCK_WAIT_LIMIT, on_wait)
+}
+
+pub fn lock_parent_links_for(
+    home: &Path,
+    limit: Duration,
+    on_wait: impl FnOnce(Duration),
+) -> std::io::Result<std::fs::File> {
+    lock_file_for(home, "parent-links", limit, on_wait)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "parent-link lock is still held by another Cadet command; retry when it finishes",
+        )
+    })
+}
+
 pub fn lock_project_for(
     home: &Path,
     id: &str,

@@ -15,6 +15,8 @@ pub struct ClientWrite {
     pub set: BTreeSet<String>,
     pub transfer_from: Option<String>,
     pub priority_from_client_name: bool,
+    pub parent_aware: bool,
+    pub allow_open_sub_tasks: bool,
 }
 
 fn has_link(links: &[String], wanted: &str) -> bool {
@@ -64,7 +66,11 @@ fn check_owner_change(
         WriteOperation::Claim => owner_of(current).is_none() && holds_owner(next),
         _ => owner_of(current).is_some() && owner_of(next).is_none(),
     };
-    if !owner_moves || current.state == next.state || current.depends_on != next.depends_on {
+    if !owner_moves
+        || current.state == next.state
+        || current.depends_on != next.depends_on
+        || current.parent != next.parent
+    {
         return Err(AppError::ClaimConflict);
     }
     Ok(())
@@ -145,13 +151,14 @@ impl App {
             };
         };
         match write.expected.as_ref() {
-            Some(expected) if *expected == revision(&current) => {
-                self.edit_for_client(current, write)
-            }
             Some(expected)
-                if !write.priority_from_client_name
-                    && *expected
-                        == legacy_revision(&current, &self.backend.load_project()?.priorities) =>
+                if matches_client_revision(
+                    &current,
+                    expected,
+                    &self.backend.load_project()?.priorities,
+                    write.priority_from_client_name,
+                    write.parent_aware,
+                ) =>
             {
                 self.edit_for_client(current, write)
             }
@@ -312,13 +319,25 @@ impl App {
             }
             self.index.bump_high_water(&self.project, number)?;
             self.check_links_for_client(None, &task, &cfg)?;
+            let _parent_lock = if task.parent.is_some() {
+                self.acquire_parent_links_lock()?
+            } else {
+                None
+            };
+            if let Some(parent_uid) = &task.parent {
+                self.validate_parent_assignment(&task.uid, &task.key, parent_uid, &cfg, true)?;
+            }
             let message = format!("transfer in {} from {from}: {}", task.key, task.title);
             let notice = format!(
                 "the last change received task(s) transferred from `{from}` and cannot be undone here — remove or move {} manually if needed",
                 task.key
             );
             let write = self.begin_create(&message, &task.uid);
-            self.backend.put(
+            if let Some(p) = &task.parent {
+                self.index
+                    .upsert_parent_link(&self.project, &task.uid, Some(p))?;
+            }
+            if let Err(err) = self.backend.put(
                 task.clone(),
                 None,
                 PutOptions {
@@ -326,7 +345,16 @@ impl App {
                     create_new: true,
                     ..Default::default()
                 },
-            )?;
+            ) {
+                if task.parent.is_some() {
+                    let _ = self
+                        .index
+                        .upsert_parent_link(&self.project, &task.uid, None);
+                }
+                return Err(err.into());
+            }
+            self.clear_cached_dependency_snapshot();
+            drop(_parent_lock);
             let _ = self.index.release_key(&self.project, number);
             if number != original_number {
                 let _ = self.index.release_key(&self.project, original_number);
@@ -350,16 +378,37 @@ impl App {
             ));
         }
         self.check_links_for_client(None, &task, &cfg)?;
+        let _parent_lock = if task.parent.is_some() {
+            self.acquire_parent_links_lock()?
+        } else {
+            None
+        };
+        if let Some(parent_uid) = &task.parent {
+            self.validate_parent_assignment(&task.uid, &task.key, parent_uid, &cfg, true)?;
+        }
         let message = format!("add {}: {}", task.key, task.title);
         let write = self.begin_create(&message, &task.uid);
-        self.backend.put(
+        if let Some(p) = &task.parent {
+            self.index
+                .upsert_parent_link(&self.project, &task.uid, Some(p))?;
+        }
+        if let Err(err) = self.backend.put(
             task.clone(),
             None,
             PutOptions {
                 normalize_due_spelling: true,
                 ..Default::default()
             },
-        )?;
+        ) {
+            if task.parent.is_some() {
+                let _ = self
+                    .index
+                    .upsert_parent_link(&self.project, &task.uid, None);
+            }
+            return Err(err.into());
+        }
+        self.clear_cached_dependency_snapshot();
+        drop(_parent_lock);
         if let Err(e) = self.index.release_key(&self.project, number) {
             self.warn(format!(
                 "{} was added, but its key reservation remains: {e}",
@@ -403,6 +452,9 @@ impl App {
             possible_duplicate_of: current.possible_duplicate_of.clone(),
             ..write.task
         };
+        if !write.parent_aware {
+            next.parent = current.parent.clone();
+        }
         if !write.priority_from_client_name
             && !write.set.contains("priority")
             && next.priority == cfg.priorities.legacy_priority(&current.priority)
@@ -447,18 +499,60 @@ impl App {
         if relinked {
             self.check_links_for_client(Some(&current), &next, &cfg)?;
         }
+        let closing = next.state != current.state
+            && write.transfer_from.is_none()
+            && !write.allow_open_sub_tasks
+            && !cfg.workflow.terminal.contains(&current.state)
+            && cfg.workflow.terminal.contains(&next.state);
+        let reparented = next.parent != current.parent;
+        let setting_parent = reparented && next.parent.is_some();
+        let _parent_lock = if closing || setting_parent {
+            self.acquire_parent_links_lock()?
+        } else {
+            None
+        };
+        if closing {
+            self.check_close_sub_tasks(
+                std::slice::from_ref(&current),
+                &next.state,
+                write.allow_open_sub_tasks,
+                &cfg,
+                true,
+            )?;
+        }
+        if reparented {
+            if next.parent.is_some() && self.backend.has_unrecognized_parent(current.uid.clone())? {
+                return refused(format!(
+                    "{} already has a non-task `parent` line in frontmatter; rename or remove it first",
+                    current.key
+                ));
+            }
+            if let Some(parent_uid) = &next.parent {
+                self.validate_parent_assignment(&next.uid, &next.key, parent_uid, &cfg, true)?;
+            }
+        }
         let key = self.listed_key(&current)?;
         let message = if let Some(from) = write.transfer_from.as_deref() {
             format!("transfer update {key} from {from}: {}", next.title)
         } else if next.state != current.state {
             format!("{key} -> {}", next.state)
+        } else if reparented {
+            if next.parent.is_some() {
+                format!("set parent of {key}")
+            } else {
+                format!("remove parent of {key}")
+            }
         } else if relinked {
             format!("update {key} prerequisites")
         } else {
             format!("update {key}")
         };
         let open = self.begin_write(&message, self.location(&current.uid));
-        self.backend.put(
+        if setting_parent && let Some(p) = &next.parent {
+            self.index
+                .upsert_parent_link(&self.project, &next.uid, Some(p))?;
+        }
+        if let Err(err) = self.backend.put(
             next.clone(),
             Some(revision(&current)),
             PutOptions {
@@ -467,7 +561,26 @@ impl App {
                 operation,
                 ..Default::default()
             },
-        )?;
+        ) {
+            if setting_parent {
+                let _ = self.index.upsert_parent_link(
+                    &self.project,
+                    &next.uid,
+                    current.parent.as_ref(),
+                );
+            }
+            return Err(err.into());
+        }
+        self.clear_cached_dependency_snapshot();
+        if reparented
+            && next.parent.is_none()
+            && let Err(err) = self
+                .index
+                .upsert_parent_link(&self.project, &next.uid, None)
+        {
+            self.warn(format!("parent index could not be updated: {err}"));
+        }
+        drop(_parent_lock);
         if let Some(from) = write.transfer_from.as_deref() {
             let notice = format!(
                 "the last change received task(s) transferred from `{from}` and cannot be undone here — remove or move {key} manually if needed"
@@ -569,6 +682,7 @@ impl App {
         expected: Option<Revision>,
         expected_key: Option<TaskKey>,
         strict_revision: bool,
+        parent_aware: bool,
         command: Option<TaskUid>,
     ) -> Result<(), AppError> {
         let Some(expected) = expected else {
@@ -583,13 +697,16 @@ impl App {
                 task.key
             ));
         }
-        if revision(&task) != expected
-            && (strict_revision
-                || legacy_revision(&task, &self.backend.load_project()?.priorities) != expected)
-        {
+        if !matches_client_revision(
+            &task,
+            &expected,
+            &self.backend.load_project()?.priorities,
+            strict_revision,
+            parent_aware,
+        ) {
             return Err(BackendError::RevisionMismatch.into());
         }
-        let report = self.delete_tasks(&[task], command.as_ref())?;
+        let report = self.delete_tasks_with_origin(&[task], command.as_ref(), true)?;
         report.error.map_or(Ok(()), Err)
     }
 }

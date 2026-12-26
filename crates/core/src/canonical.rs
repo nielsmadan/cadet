@@ -73,10 +73,10 @@ fn put_list(out: &mut String, key: &str, items: &[String]) {
 /// (or a field value containing `\n` and two separate fields) would render to
 /// byte-identical output despite representing different tasks.
 pub fn canonical_projection(t: &Task) -> String {
-    canonical_projection_with_priority(t, t.priority.as_str())
+    canonical_projection_inner(t, t.priority.as_str(), true)
 }
 
-fn canonical_projection_with_priority(t: &Task, priority: &str) -> String {
+fn canonical_projection_inner(t: &Task, priority: &str, include_parent: bool) -> String {
     let mut out = String::new();
     put(&mut out, "uid", t.uid.as_str());
     put(&mut out, "title", &normalise(&t.title));
@@ -90,6 +90,9 @@ fn canonical_projection_with_priority(t: &Task, priority: &str) -> String {
     put_list(&mut out, "tags", &tags);
     if !t.depends_on.is_empty() {
         put_list(&mut out, "depends_on", &t.depends_on);
+    }
+    if include_parent && let Some(parent) = &t.parent {
+        put(&mut out, "parent", parent.as_str());
     }
     put(&mut out, "fields", &t.fields.len().to_string());
     for (k, v) in &t.fields {
@@ -115,10 +118,58 @@ pub fn legacy_revision(t: &Task, priorities: &Priorities) -> Revision {
         return revision(t);
     }
     Revision(
-        blake3::hash(canonical_projection_with_priority(t, legacy.as_str()).as_bytes())
+        blake3::hash(canonical_projection_inner(t, legacy.as_str(), true).as_bytes())
             .to_hex()
             .to_string(),
     )
+}
+
+pub fn revision_without_parent(t: &Task) -> Revision {
+    if t.parent.is_none() {
+        return revision(t);
+    }
+    Revision(
+        blake3::hash(canonical_projection_inner(t, t.priority.as_str(), false).as_bytes())
+            .to_hex()
+            .to_string(),
+    )
+}
+
+pub fn legacy_revision_without_parent(t: &Task, priorities: &Priorities) -> Revision {
+    let legacy = priorities.legacy_priority(&t.priority);
+    if legacy == t.priority && t.parent.is_none() {
+        return revision(t);
+    }
+    Revision(
+        blake3::hash(canonical_projection_inner(t, legacy.as_str(), false).as_bytes())
+            .to_hex()
+            .to_string(),
+    )
+}
+
+pub fn matches_client_revision(
+    current: &Task,
+    expected: &Revision,
+    priorities: &Priorities,
+    priority_from_client_name: bool,
+    parent_aware: bool,
+) -> bool {
+    if &revision(current) == expected {
+        return true;
+    }
+    if !parent_aware && &revision_without_parent(current) == expected {
+        return true;
+    }
+    if !priority_from_client_name && &legacy_revision(current, priorities) == expected {
+        return true;
+    }
+    if !priority_from_client_name
+        && !parent_aware
+        && &legacy_revision_without_parent(current, priorities) == expected
+    {
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -141,6 +192,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: None,
             fields: BTreeMap::new(),
             body: "notes\n".into(),
         }

@@ -5,10 +5,12 @@ use crate::{
     open_app_with_remote, open_remote, output, terminal_safe,
 };
 use cadet_app::{
-    AlreadyMoved, App, AppError, CancelResult, OpenTransfer, TaskPlan, TransferDestination,
-    TransferExecutionReport, TransferOptions, TransferPlan, TransferRunner, TransferStage,
-    TransferredItem, cancel_open_transfer_with_options, check_task_compatibility_with_priority,
-    execute_transfer_plan, load_all_open_transfers, topological_order,
+    AlreadyMoved, App, AppError, CancelResult, OpenTransfer, OpenTransferBatch, TaskPlan,
+    TransferDestination, TransferExecutionReport, TransferOptions, TransferPlan, TransferRunner,
+    TransferStage, TransferredItem, cancel_open_transfer_with_options,
+    check_task_compatibility_with_priority, execute_transfer_plan, format_malformed_batch_error,
+    load_all_open_transfers, load_open_transfer_batches, malformed_batch_concerns_project,
+    remove_open_transfer_batch, topological_order,
 };
 use cadet_backend_remote::RemoteBackend;
 use cadet_core::{
@@ -26,6 +28,7 @@ pub(crate) struct TransferArgs {
     pub state: Option<String>,
     pub priority: Option<String>,
     pub drop_fields: bool,
+    pub with_sub_tasks: bool,
     pub cancel: bool,
     pub leave_copy: bool,
     pub json: bool,
@@ -302,6 +305,7 @@ pub(crate) fn run(
             reg,
             source,
             &args.keys,
+            args.with_sub_tasks,
             args.leave_copy,
             args.json,
             args.foreign_write,
@@ -351,15 +355,22 @@ pub(crate) fn run(
         None
     };
 
-    let source_data =
-        match read_source_for_transfer(reg, source, &target, &args.keys, &transfers_dir, now) {
-            Ok(data) => data,
-            Err(err) => {
-                let hint = leave_copy_hint_for_target(&transfers_dir, &source.id, &target.id)
-                    .unwrap_or_default();
-                return Err(format!("{err}{hint}").into());
-            }
-        };
+    let source_data = match read_source_for_transfer(
+        reg,
+        source,
+        &target,
+        &args.keys,
+        args.with_sub_tasks,
+        &transfers_dir,
+        now,
+    ) {
+        Ok(data) => data,
+        Err(err) => {
+            let hint = leave_copy_hint_for_target(&transfers_dir, &source.id, &target.id)
+                .unwrap_or_default();
+            return Err(format!("{err}{hint}").into());
+        }
+    };
 
     let external_dep_uids: BTreeSet<TaskUid> = if target.backend == BackendKind::Remote {
         let mut moving_and_done: BTreeSet<TaskUid> = BTreeSet::new();
@@ -376,20 +387,45 @@ pub(crate) fn run(
                 SourceItem::AlreadyMoved { .. } => {}
             }
         }
-        source_data
-            .resolved
-            .iter()
-            .filter_map(|item| match item {
-                SourceItem::Live { task, .. } => Some(&task.depends_on),
-                _ => None,
-            })
-            .flatten()
-            .filter_map(|dep| TaskUid::parse(dep))
-            .filter(|uid| !moving_and_done.contains(uid))
-            .collect()
+        let mut external = BTreeSet::new();
+        for item in &source_data.resolved {
+            if let SourceItem::Live { task, .. } = item {
+                for dep in &task.depends_on {
+                    if let Some(uid) = TaskUid::parse(dep)
+                        && !moving_and_done.contains(&uid)
+                    {
+                        external.insert(uid);
+                    }
+                }
+                if let Some(parent_uid) = &task.parent
+                    && !moving_and_done.contains(parent_uid)
+                {
+                    external.insert(parent_uid.clone());
+                }
+            }
+        }
+        external
     } else {
         BTreeSet::new()
     };
+
+    let any_with_parent = source_data.resolved.iter().any(|item| match item {
+        SourceItem::Live { task, .. } => task.parent.is_some(),
+        SourceItem::ResumeSourceRemoved { intent } => intent
+            .target_task
+            .as_ref()
+            .is_some_and(|t| t.parent.is_some()),
+        SourceItem::AlreadyMoved { .. } => false,
+    });
+    if target.backend == BackendKind::Remote && any_with_parent {
+        let rb = match &target_remote {
+            Some(r) => r.clone(),
+            None => open_remote(reg, &target)?,
+        };
+        if !cadet_core::Backend::supports_parent(&rb)? {
+            return Err(cadet_core::UNSUPPORTED_PARENT_MESSAGE.into());
+        }
+    }
 
     let target_preflight =
         match read_target_config(reg, &target, target_remote.clone(), &external_dep_uids, now) {
@@ -473,6 +509,42 @@ pub(crate) fn run(
         None => None,
     };
 
+    if let Some(batch) = &source_data.resuming_batch {
+        if let Some(req_state) = args.state.as_deref()
+            && batch.state_override.as_deref() != Some(req_state)
+        {
+            let note_state = match batch.state_override.as_deref() {
+                Some(saved) => format!("`--state {saved}`"),
+                None => "no `--state`".to_string(),
+            };
+            return Err(format!(
+                "{} has an unfinished transfer started with {note_state}, not `--state {req_state}` — finish it with `{}` or cancel with `{}`",
+                batch.primary_key(),
+                batch.resume_command(),
+                batch.cancel_command()
+            )
+            .into());
+        }
+        if let Some(req_prio) = target_priority_override.as_deref()
+            && !batch
+                .priority_override
+                .as_deref()
+                .is_some_and(|saved| cadet_core::Priorities::eq_name(saved, req_prio))
+        {
+            let note_prio = match batch.priority_override.as_deref() {
+                Some(saved) => format!("`--priority {saved}`"),
+                None => "no `--priority`".to_string(),
+            };
+            return Err(format!(
+                "{} has an unfinished transfer started with {note_prio}, not `--priority {req_prio}` — finish it with `{}` or cancel with `{}`",
+                batch.primary_key(),
+                batch.resume_command(),
+                batch.cancel_command()
+            )
+            .into());
+        }
+    }
+
     let mut items = Vec::new();
     for resolved in source_data.resolved {
         match resolved {
@@ -489,19 +561,41 @@ pub(crate) fn run(
                         intent,
                         target_priority_override.as_deref(),
                     )?;
+                    cadet_app::check_resume_with_sub_tasks_option(intent, args.with_sub_tasks)?;
                 }
-                let effective_state = args.state.as_deref().or_else(|| {
-                    resuming
-                        .as_deref()
-                        .and_then(|i| i.state_override.as_deref())
-                });
-                let effective_priority = target_priority_override.as_deref().or_else(|| {
-                    resuming
-                        .as_deref()
-                        .and_then(|i| i.priority_override.as_deref())
-                });
-                let effective_drop =
-                    args.drop_fields || resuming.as_deref().is_some_and(|i| i.drop_fields);
+                let effective_state = args
+                    .state
+                    .as_deref()
+                    .or_else(|| {
+                        resuming
+                            .as_deref()
+                            .and_then(|i| i.state_override.as_deref())
+                    })
+                    .or_else(|| {
+                        source_data
+                            .resuming_batch
+                            .as_ref()
+                            .and_then(|b| b.state_override.as_deref())
+                    });
+                let effective_priority = target_priority_override
+                    .as_deref()
+                    .or_else(|| {
+                        resuming
+                            .as_deref()
+                            .and_then(|i| i.priority_override.as_deref())
+                    })
+                    .or_else(|| {
+                        source_data
+                            .resuming_batch
+                            .as_ref()
+                            .and_then(|b| b.priority_override.as_deref())
+                    });
+                let effective_drop = args.drop_fields
+                    || resuming.as_deref().is_some_and(|i| i.drop_fields)
+                    || source_data
+                        .resuming_batch
+                        .as_ref()
+                        .is_some_and(|b| b.drop_fields);
                 let mut plan = check_task_compatibility_with_priority(
                     &task,
                     &source_data.src_cfg,
@@ -524,6 +618,7 @@ pub(crate) fn run(
                     &intent,
                     target_priority_override.as_deref(),
                 )?;
+                cadet_app::check_resume_with_sub_tasks_option(&intent, args.with_sub_tasks)?;
                 let target_task = match intent.target_task.as_ref() {
                     Some(saved) => saved.to_task()?,
                     None => {
@@ -595,6 +690,7 @@ pub(crate) fn run(
                     renumbered_from: None,
                     possible_duplicate_of: None,
                     depends_on: Vec::new(),
+                    parent: None,
                     fields: BTreeMap::new(),
                     body: String::new(),
                 };
@@ -684,6 +780,23 @@ pub(crate) fn run(
         return Ok(());
     }
 
+    if plan.items.is_empty()
+        && let Some(batch) = &source_data.resuming_batch
+    {
+        let _lock = cadet_registry::lock_transfer(&reg.root, |_| {})?;
+        remove_open_transfer_batch(&transfers_dir, &batch.id)?;
+        if args.json {
+            let empty_report = TransferExecutionReport {
+                from_project: source.id.clone(),
+                to_project: target.id.clone(),
+                moved: Vec::new(),
+                failed: None,
+            };
+            print_run_json(&empty_report)?;
+        }
+        return Ok(());
+    }
+
     let runner = CliTransferRunner {
         reg,
         source,
@@ -693,9 +806,28 @@ pub(crate) fn run(
         transfers_dir,
     };
     let options = TransferOptions {
-        state_override: args.state,
-        priority_override: target_priority_override,
-        drop_fields: args.drop_fields,
+        state_override: args.state.or_else(|| {
+            source_data
+                .resuming_batch
+                .as_ref()
+                .and_then(|b| b.state_override.clone())
+        }),
+        priority_override: target_priority_override.or_else(|| {
+            source_data
+                .resuming_batch
+                .as_ref()
+                .and_then(|b| b.priority_override.clone())
+        }),
+        drop_fields: args.drop_fields
+            || source_data
+                .resuming_batch
+                .as_ref()
+                .is_some_and(|b| b.drop_fields),
+        with_sub_tasks: args.with_sub_tasks
+            || source_data
+                .resuming_batch
+                .as_ref()
+                .is_some_and(|b| b.with_sub_tasks),
         stop_after: None,
     };
 
@@ -797,6 +929,7 @@ enum LockedSourceItem {
 struct SourcePreflight {
     src_cfg: ProjectConfig,
     resolved: Vec<SourceItem>,
+    resuming_batch: Option<OpenTransferBatch>,
 }
 
 fn malformed_intent_for_uid<'a>(
@@ -816,6 +949,7 @@ fn read_source_for_transfer(
     source: &Project,
     target: &Project,
     raw_keys: &[String],
+    with_sub_tasks: bool,
     transfers_dir: &Path,
     now: i64,
 ) -> Result<SourcePreflight, Box<dyn std::error::Error>> {
@@ -825,6 +959,7 @@ fn read_source_for_transfer(
         items: Vec<LockedSourceItem>,
         moving_uids: BTreeSet<TaskUid>,
         resuming_uids: BTreeSet<TaskUid>,
+        resuming_batch: Option<OpenTransferBatch>,
     }
 
     let lock = lock_project(reg, source)?;
@@ -843,6 +978,13 @@ fn read_source_for_transfer(
         }
         let src_cfg = app.load_project()?;
         let (open_all, malformed_intents) = load_all_open_transfers(transfers_dir)?;
+        let (open_batches, malformed_batches) = load_open_transfer_batches(transfers_dir)?;
+        if let Some((path, reason)) = malformed_batches.iter().find(|(path, _)| {
+            malformed_batch_concerns_project(path, &source.id)
+                || malformed_batch_concerns_project(path, &target.id)
+        }) {
+            return Err(format_malformed_batch_error("transfer", path, reason).into());
+        }
         let transfers = app.list_transfers()?;
         let summaries = app.cached_task_summaries()?;
 
@@ -868,6 +1010,95 @@ fn read_source_for_transfer(
             }
             parsed_keys.push(candidate_key);
         }
+        let mut parsed_set: BTreeSet<TaskKey> = parsed_keys.iter().cloned().collect();
+        let mut expected_batch_uids: HashMap<TaskKey, TaskUid> = HashMap::new();
+        let mut resuming_batch: Option<OpenTransferBatch> = None;
+        for batch in &open_batches {
+            if batch.source_project != source.id {
+                continue;
+            }
+            let hits = parsed_keys
+                .iter()
+                .any(|k| batch.matches_key(&source.id, &k.to_string()));
+            if !hits {
+                continue;
+            }
+            if resuming_batch.is_some() {
+                return Err(
+                    "these tasks match multiple unfinished transfer batches — resume or cancel each batch separately".into(),
+                );
+            }
+            if batch.target_project != target.id {
+                return Err(format!(
+                    "{} has an unfinished transfer to `{}` — finish it with `{}` (or cancel with `{}`)",
+                    batch.primary_key(),
+                    batch.target_project,
+                    batch.resume_command(),
+                    batch.cancel_command(),
+                )
+                .into());
+            }
+            if batch.with_sub_tasks && !with_sub_tasks {
+                return Err(format!(
+                    "{} has an unfinished transfer with `--with-sub-tasks` — finish it with `{}` or cancel with `{}`",
+                    batch.primary_key(),
+                    batch.resume_command(),
+                    batch.cancel_command(),
+                )
+                .into());
+            }
+            for item in &batch.items {
+                if let Some(k) = TaskKey::parse(&item.source_key) {
+                    if let Some(uid) = TaskUid::parse(&item.uid) {
+                        expected_batch_uids.insert(k.clone(), uid);
+                    }
+                    if parsed_set.insert(k.clone()) {
+                        if summary_by_key.contains_key(&k) {
+                            candidate_live_keys.push(k.clone());
+                        }
+                        parsed_keys.push(k);
+                    }
+                }
+            }
+            resuming_batch = Some(batch.clone());
+        }
+        if with_sub_tasks {
+            let sub_keys = app.same_project_sub_task_keys(&parsed_keys)?;
+            for sk in sub_keys {
+                if parsed_set.insert(sk.clone()) {
+                    if summary_by_key.contains_key(&sk) {
+                        candidate_live_keys.push(sk.clone());
+                    }
+                    parsed_keys.push(sk);
+                }
+            }
+            // Also pick up any open sub-task transfers from an interrupted `--with-sub-tasks` batch.
+            let initial_key_strs: BTreeSet<String> =
+                parsed_keys.iter().map(TaskKey::to_string).collect();
+            let mut extra_batch_uids: BTreeSet<String> = BTreeSet::new();
+            for intent in &open_all {
+                if intent.source_project == source.id
+                    && intent.target_project == target.id
+                    && intent.with_sub_tasks
+                    && initial_key_strs.contains(&intent.source_key)
+                {
+                    extra_batch_uids.extend(intent.batch_uids.iter().cloned());
+                }
+            }
+            for intent in &open_all {
+                if intent.source_project == source.id
+                    && intent.target_project == target.id
+                    && extra_batch_uids.contains(&intent.uid)
+                    && let Some(k) = TaskKey::parse(&intent.source_key)
+                    && parsed_set.insert(k.clone())
+                {
+                    if summary_by_key.contains_key(&k) {
+                        candidate_live_keys.push(k.clone());
+                    }
+                    parsed_keys.push(k);
+                }
+            }
+        }
         let mut live_by_key = app.read_tasks_for_transfer_allowing_missing(&candidate_live_keys)?;
 
         let mut seen_keys: BTreeSet<TaskKey> = BTreeSet::new();
@@ -875,15 +1106,39 @@ fn read_source_for_transfer(
         let mut items: Vec<LockedSourceItem> = Vec::new();
         let mut moving_uids: BTreeSet<TaskUid> = BTreeSet::new();
         let mut resuming_uids: BTreeSet<TaskUid> = BTreeSet::new();
+        let resuming_batch_id = resuming_batch.as_ref().map(|b| b.id.as_str());
 
         for candidate_key in parsed_keys {
             if !seen_keys.insert(candidate_key.clone()) {
                 continue;
             }
-            if let Some(task) = live_by_key.remove(&candidate_key) {
+            let expected_uid = expected_batch_uids.get(&candidate_key).cloned();
+            let matched_live = match live_by_key.remove(&candidate_key) {
+                Some(task) if expected_uid.as_ref().is_none_or(|exp| exp == &task.uid) => {
+                    Some(task)
+                }
+                _ => match expected_uid.as_ref() {
+                    Some(exp) => app.get_by_uid(exp)?,
+                    None => None,
+                },
+            };
+            if let Some(task) = matched_live {
                 let uid = task.uid.clone();
                 if !seen_uids.insert(uid.clone()) {
                     continue;
+                }
+                if let Some(other_batch) = open_batches.iter().find(|b| {
+                    resuming_batch_id != Some(b.id.as_str())
+                        && b.matches_uid(&source.id, uid.as_str())
+                }) {
+                    return Err(format!(
+                        "{} is part of an unfinished transfer to `{}` — finish it with `{}` (or cancel with `{}`)",
+                        other_batch.primary_key(),
+                        other_batch.target_project,
+                        other_batch.resume_command(),
+                        other_batch.cancel_command(),
+                    )
+                    .into());
                 }
                 if let Some((path, reason)) = malformed_intent_for_uid(&malformed_intents, &uid) {
                     return Err(format!("malformed transfer intent `{path}`: {reason}").into());
@@ -946,6 +1201,18 @@ fn read_source_for_transfer(
                 continue;
             }
 
+            if let Some(exp_uid) = expected_batch_uids.get(&candidate_key) {
+                if let Some((path, reason)) = malformed_intent_for_uid(&malformed_intents, exp_uid)
+                {
+                    return Err(format!("malformed transfer intent `{path}`: {reason}").into());
+                }
+                stderr.push(format!(
+                    "note: skipping {candidate_key} from unfinished transfer batch (task no longer exists in `{}`)",
+                    source.id
+                ));
+                continue;
+            }
+
             return Err(AppError::NoSuchKey(candidate_key.to_string()).into());
         }
 
@@ -955,6 +1222,7 @@ fn read_source_for_transfer(
             items,
             moving_uids,
             resuming_uids,
+            resuming_batch,
         })
     })();
     drop(lock);
@@ -965,6 +1233,7 @@ fn read_source_for_transfer(
         items,
         moving_uids,
         resuming_uids,
+        resuming_batch,
     } = res?;
 
     let mut resolved = Vec::with_capacity(items.len());
@@ -1037,7 +1306,11 @@ fn read_source_for_transfer(
     }
 
     app.check_all_other_local_projects_readable(&moving_uids, &target.id, &resuming_uids)?;
-    Ok(SourcePreflight { src_cfg, resolved })
+    Ok(SourcePreflight {
+        src_cfg,
+        resolved,
+        resuming_batch,
+    })
 }
 
 struct TargetPreflight {
@@ -1139,12 +1412,24 @@ fn run_cancel(
     reg: &Registry,
     source: &Project,
     raw_keys: &[String],
+    with_sub_tasks: bool,
     leave_copy: bool,
     json: bool,
     foreign_write: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let transfers_dir = reg.root.join("transfers");
-    let (open_all, malformed) = load_all_open_transfers(&transfers_dir)?;
+    let (open_all, malformed, open_batches) = {
+        let _lock = cadet_registry::lock_transfer(&reg.root, |_| {})?;
+        let (open_all, malformed) = load_all_open_transfers(&transfers_dir)?;
+        let (open_batches, malformed_batches) = load_open_transfer_batches(&transfers_dir)?;
+        if let Some((path, reason)) = malformed_batches
+            .iter()
+            .find(|(path, _)| malformed_batch_concerns_project(path, &source.id))
+        {
+            return Err(format_malformed_batch_error("cancel transfer", path, reason).into());
+        }
+        (open_all, malformed, open_batches)
+    };
 
     struct CancelSourceState {
         prefix: String,
@@ -1152,11 +1437,7 @@ fn run_cancel(
         records: Vec<TransferRecord>,
     }
 
-    let CancelSourceState {
-        prefix: src_prefix,
-        summaries,
-        records: finished_transfers,
-    } = {
+    let source_state_res: Result<CancelSourceState, Box<dyn std::error::Error>> = (|| {
         let lock = lock_project(reg, source)?;
         let mut stderr = Vec::new();
         let res = (|| -> Result<CancelSourceState, Box<dyn std::error::Error>> {
@@ -1172,36 +1453,99 @@ fn run_cancel(
         })();
         drop(lock);
         output::write_stderr_lines(&stderr);
-        res?
+        res
+    })();
+
+    let source_missing = source.path.as_deref().is_some_and(|p| !p.exists());
+    let (src_prefix, summaries, finished_transfers, source_open_err) = match source_state_res {
+        Ok(state) => (Some(state.prefix), state.summaries, state.records, None),
+        Err(err) if source_missing => (None, Vec::new(), Vec::new(), Some(err)),
+        Err(err) => return Err(err),
     };
 
     let mut matched: Vec<OpenTransfer> = Vec::new();
+    let mut matched_batches: Vec<OpenTransferBatch> = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut seen_batch_ids = BTreeSet::new();
     for raw in raw_keys {
-        let key = crate::lookup::parse_key_refusing_titles(raw, &src_prefix, &summaries)?;
+        let key_str = match src_prefix.as_deref() {
+            Some(prefix) => {
+                crate::lookup::parse_key_refusing_titles(raw, prefix, &summaries)?.to_string()
+            }
+            None => TaskKey::parse(raw.trim())
+                .map(|k| k.to_string())
+                .unwrap_or_else(|| raw.trim().to_string()),
+        };
+        let parsed_key = TaskKey::parse(&key_str);
+        let mut hit = false;
         if let Some(intent) = open_all
             .iter()
-            .find(|i| i.source_project == source.id && i.source_key == key.to_string())
+            .find(|i| i.source_project == source.id && i.source_key == key_str)
         {
+            hit = true;
             if seen.insert(intent.uid.clone()) {
                 matched.push(intent.clone());
             }
+            if (with_sub_tasks || intent.with_sub_tasks) && !intent.batch_uids.is_empty() {
+                let batch_set: BTreeSet<&str> =
+                    intent.batch_uids.iter().map(String::as_str).collect();
+                for other in &open_all {
+                    if other.source_project == source.id
+                        && other.target_project == intent.target_project
+                        && batch_set.contains(other.uid.as_str())
+                        && seen.insert(other.uid.clone())
+                    {
+                        matched.push(other.clone());
+                    }
+                }
+            }
+        }
+        for batch in &open_batches {
+            if batch.matches_key(&source.id, &key_str) {
+                hit = true;
+                if seen_batch_ids.insert(batch.id.clone()) {
+                    matched_batches.push(batch.clone());
+                }
+                let batch_uids: BTreeSet<&str> =
+                    batch.items.iter().map(|i| i.uid.as_str()).collect();
+                for other in &open_all {
+                    if other.source_project == source.id
+                        && other.target_project == batch.target_project
+                        && batch_uids.contains(other.uid.as_str())
+                        && seen.insert(other.uid.clone())
+                    {
+                        matched.push(other.clone());
+                    }
+                }
+            }
+        }
+        if hit {
             continue;
         }
-        if let Some(summary) = summaries.iter().find(|s| s.key == key)
-            && let Some(uid) = TaskUid::parse(&summary.uid)
-            && let Some((path, reason)) = malformed_intent_for_uid(&malformed, &uid)
-        {
-            return Err(format!("malformed transfer intent `{path}`: {reason}").into());
+        if let Some(err) = source_open_err {
+            return Err(err);
         }
-        if let Some(rec) = finished_transfers.iter().find(|r| r.from_key == key) {
-            return Err(format!(
-                "cannot cancel {key}: transfer to {}/{} already finished",
-                rec.to_project, rec.to_key
-            )
-            .into());
+        if let Some(ref key) = parsed_key {
+            if let Some(summary) = summaries.iter().find(|s| s.key == *key)
+                && let Some(uid) = TaskUid::parse(&summary.uid)
+                && let Some((path, reason)) = malformed_intent_for_uid(&malformed, &uid)
+            {
+                return Err(format!("malformed transfer intent `{path}`: {reason}").into());
+            }
+            if let Some(rec) = finished_transfers.iter().find(|r| r.from_key == *key) {
+                return Err(format!(
+                    "cannot cancel {key}: transfer to {}/{} already finished",
+                    rec.to_project, rec.to_key
+                )
+                .into());
+            }
         }
-        return Err(format!("no unfinished transfer for {key} in `{}`", source.id).into());
+        return Err(format!("no unfinished transfer for {key_str} in `{}`", source.id).into());
+    }
+    if !matched.is_empty()
+        && let Some(err) = source_open_err
+    {
+        return Err(err);
     }
 
     let mut results: Vec<CancelResult> = Vec::new();
@@ -1319,20 +1663,71 @@ fn run_cancel(
         results.push(done);
     }
 
+    let mut finished_uids: std::collections::HashSet<String> = finished_transfers
+        .iter()
+        .map(|r| r.uid.as_str().to_string())
+        .collect();
+    if source_missing
+        && json
+        && let Ok(Some(index)) = reg.open_index_if_present()
+    {
+        for batch in &matched_batches {
+            if let Ok(target_tasks) = index.list_cached_tasks(&batch.target_project) {
+                for t in target_tasks {
+                    finished_uids.insert(t.uid.as_str().to_string());
+                }
+            }
+        }
+    }
+    let mut batch_only_cancelled: Vec<CancelledItemOutput> = Vec::new();
+    if !matched_batches.is_empty() {
+        let _lock = cadet_registry::lock_transfer(&reg.root, |_| {})?;
+        for batch in &matched_batches {
+            remove_open_transfer_batch(&transfers_dir, &batch.id)?;
+            if results.is_empty() {
+                if !json {
+                    output::write_stdout_line(&format!(
+                        "cancelled unfinished transfer batch of {} to {} (remaining tasks stay in `{}`)",
+                        terminal_safe(batch.primary_key()),
+                        terminal_safe(&batch.target_project),
+                        terminal_safe(&source.id),
+                    ))
+                    .map_err(|e| output::stdout_write_error(e, None))?;
+                } else {
+                    for item in &batch.items {
+                        if finished_uids.contains(&item.uid) {
+                            continue;
+                        }
+                        batch_only_cancelled.push(CancelledItemOutput {
+                            uid: item.uid.clone(),
+                            source_key: item.source_key.clone(),
+                            target_project: batch.target_project.clone(),
+                            target_key: None,
+                            removed_target_copy: false,
+                            left_target_copy: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     if json {
+        let mut cancelled: Vec<CancelledItemOutput> = results
+            .into_iter()
+            .map(|r| CancelledItemOutput {
+                uid: r.uid.as_str().to_string(),
+                source_key: r.source_key.to_string(),
+                target_project: r.target_project,
+                target_key: r.target_key.map(|k| k.to_string()),
+                removed_target_copy: r.removed_target_copy,
+                left_target_copy: r.left_target_copy,
+            })
+            .collect();
+        cancelled.extend(batch_only_cancelled);
         let payload = CancelOutput {
             schema_version: SCHEMA_VERSION,
-            cancelled: results
-                .into_iter()
-                .map(|r| CancelledItemOutput {
-                    uid: r.uid.as_str().to_string(),
-                    source_key: r.source_key.to_string(),
-                    target_project: r.target_project,
-                    target_key: r.target_key.map(|k| k.to_string()),
-                    removed_target_copy: r.removed_target_copy,
-                    left_target_copy: r.left_target_copy,
-                })
-                .collect(),
+            cancelled,
         };
         output::write_stdout_line(&serde_json::to_string(&payload)?)
             .map_err(|e| output::stdout_write_error(e, None))?;

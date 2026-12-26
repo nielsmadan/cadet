@@ -1,4 +1,5 @@
-use cadet_core::{Dependency, FieldValue, Task};
+use cadet_app::{CompletedParent, TaskHierarchy};
+use cadet_core::{Dependency, FieldValue, ParentLink, SubTaskCounts, SubTaskItem, Task};
 use cadet_store_sqlite::TaskSummary;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -95,10 +96,17 @@ pub struct TaskSummaryOutput {
     fields: BTreeMap<String, JsonFieldValue>,
     depends_on: Vec<DependencyOutput>,
     waits: Vec<DependencyOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sub_tasks: Option<SubTaskCountsOutput>,
 }
 
 impl TaskSummaryOutput {
-    pub fn from_summary(project: &str, task: &TaskSummary, dependencies: &[Dependency]) -> Self {
+    pub fn from_summary(
+        project: &str,
+        task: &TaskSummary,
+        dependencies: &[Dependency],
+        counts: Option<SubTaskCounts>,
+    ) -> Self {
         Self {
             project: project.to_string(),
             uid: task.uid.clone(),
@@ -116,6 +124,9 @@ impl TaskSummaryOutput {
                 .filter(|d| d.reason.is_some())
                 .map(DependencyOutput::from)
                 .collect(),
+            sub_tasks: counts
+                .filter(|c| c.total > 0)
+                .map(SubTaskCountsOutput::from),
         }
     }
 }
@@ -133,6 +144,12 @@ pub struct TaskOutput {
     fields: BTreeMap<String, JsonFieldValue>,
     depends_on: Vec<DependencyOutput>,
     waits: Vec<DependencyOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<ParentOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sub_tasks: Option<SubTaskCountsOutput>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    children: Vec<SubTaskOutput>,
     created: String,
     updated: String,
     renumbered_from: Option<String>,
@@ -141,7 +158,12 @@ pub struct TaskOutput {
 }
 
 impl TaskOutput {
-    pub fn from_task(project: &str, task: &Task, dependencies: &[Dependency]) -> Self {
+    pub fn from_task(
+        project: &str,
+        task: &Task,
+        dependencies: &[Dependency],
+        hierarchy: Option<&TaskHierarchy>,
+    ) -> Self {
         Self {
             project: project.to_string(),
             uid: task.uid.as_str().to_string(),
@@ -158,6 +180,16 @@ impl TaskOutput {
                 .filter(|d| d.reason.is_some())
                 .map(DependencyOutput::from)
                 .collect(),
+            parent: hierarchy
+                .and_then(|h| h.parent.as_ref())
+                .map(ParentOutput::from),
+            sub_tasks: hierarchy
+                .and_then(|h| h.counts)
+                .filter(|c| c.total > 0)
+                .map(SubTaskCountsOutput::from),
+            children: hierarchy
+                .map(|h| h.sub_tasks.iter().map(SubTaskOutput::from).collect())
+                .unwrap_or_default(),
             created: task.created.to_string(),
             updated: task.updated.to_string(),
             renumbered_from: task.renumbered_from.as_ref().map(ToString::to_string),
@@ -175,6 +207,8 @@ pub struct StateChangeOutput {
     schema_version: u8,
     tasks: Vec<StateChangeTask>,
     unblocked: Option<Vec<StateChangeTask>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parents_completed: Vec<CompletedParentOutput>,
 }
 
 impl StateChangeOutput {
@@ -186,6 +220,99 @@ impl StateChangeOutput {
                 .unblocked
                 .as_ref()
                 .map(|tasks| tasks.iter().map(StateChangeTask::from).collect()),
+            parents_completed: report
+                .completed_parents
+                .iter()
+                .map(CompletedParentOutput::from)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ParentOutput {
+    uid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    key: Option<String>,
+    title: Option<String>,
+    state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+impl From<&ParentLink> for ParentOutput {
+    fn from(value: &ParentLink) -> Self {
+        Self {
+            uid: value.uid.clone(),
+            project: value.project.clone(),
+            key: value.key.clone(),
+            title: value.title.clone(),
+            state: value.state.clone(),
+            reason: value.reason,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct SubTaskCountsOutput {
+    done: usize,
+    total: usize,
+    incomplete: bool,
+}
+
+impl From<SubTaskCounts> for SubTaskCountsOutput {
+    fn from(value: SubTaskCounts) -> Self {
+        Self {
+            done: value.done,
+            total: value.total,
+            incomplete: value.incomplete,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SubTaskOutput {
+    uid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    key: String,
+    title: String,
+    state: String,
+    is_terminal: bool,
+}
+
+impl From<&SubTaskItem> for SubTaskOutput {
+    fn from(value: &SubTaskItem) -> Self {
+        Self {
+            uid: value.uid.clone(),
+            project: value.project.clone(),
+            key: value.key.clone(),
+            title: value.title.clone(),
+            state: value.state.clone(),
+            is_terminal: value.is_terminal,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CompletedParentOutput {
+    uid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    key: String,
+    title: String,
+    state: String,
+}
+
+impl From<&CompletedParent> for CompletedParentOutput {
+    fn from(value: &CompletedParent) -> Self {
+        Self {
+            uid: value.uid.as_str().to_string(),
+            project: value.project.clone(),
+            key: value.key.to_string(),
+            title: value.title.clone(),
+            state: value.state.clone(),
         }
     }
 }

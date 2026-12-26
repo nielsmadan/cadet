@@ -156,6 +156,8 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 | Current | Before `transfer` was added (`supports_transfer = false`) | Normal commands work. `cadet transfer` checks `supports_transfer` fresh (without `If-None-Match`) and refuses before writing anything, asking to update `cadet-server` on the server |
 | Before configurable priorities | Current | Works. The server sends the nearest of `high`, `normal`, `low` (above default -> `high`, default -> `normal`, below default -> `low`) in `priority` and the real name in `priority_name`. Edits and deletes from an older client that do not change priority preserve the real value; attempts to set a legacy priority the project does not declare are refused before writing |
 | Current | Before configurable priorities (`supports_custom_priorities = false`) | Works as before for `high`, `normal` and `low`. Writing a custom priority value or a custom `[priorities]` config refuses cleanly before allocating a key or changing anything, asking to update `cadet-server` on the server |
+| Before sub-tasks | Current | Works. An older client that edits, moves, or deletes a sub-task preserves its parent (the server accepts the revision computed without `parent`). Closing a parent with open sub-tasks or deleting a task with sub-tasks is refused with HTTP 409 naming the blocking sub-tasks (without naming unserved projects) |
+| Current | Before sub-tasks (`supports_parent = false`) | Works as before for tasks without a parent. Setting a parent or transferring a task with a parent refuses cleanly before allocating a key or changing anything, asking to update `cadet-server` on the server |
 
 ## Architecture
 
@@ -352,7 +354,7 @@ With configured projects, any project route can answer `503`, `POST /v1/projects
 sent with a task `PUT`, and `ProjectConfigResponse.supports_transfer` tells a client that the
 server handles `PutTaskRequest.transfer_from` (idempotent create ignoring key number, key
 reallocation if the reserved key was taken meanwhile, duplicate-UID rejection across projects,
-and `cadet-transfer` safety-net commits) and `GET …/transfers/{key}`.
+and `cadet-transfer` safety-net commits) and `GET …/transfers/{key}`. `ProjectConfigResponse.supports_parent` tells a client that the server stores and validates `parent` links (with `parent_aware` and `allow_open_sub_tasks` on `PUT`, and `parent_aware` on `DELETE`); a standalone database stores parent links in a `task_parents` side table so rolling back to an older server binary keeps parent rows intact on edits.
 
 A client may send `X-Cadet-Command: <ULID>` with a task `PUT` or `DELETE`, using one value for all
 requests of one command. Configured Markdown projects record it, so one `cadet undo` on the

@@ -4,6 +4,7 @@ mod draft;
 mod files;
 mod folder;
 pub mod git;
+mod parent;
 mod pending;
 pub mod reconcile;
 pub mod serve;
@@ -17,6 +18,7 @@ pub use dependency::{
 };
 pub use draft::Draft;
 pub use git::*;
+pub use parent::*;
 pub use reconcile::*;
 pub use serve::ClientWrite;
 pub use shorthand::*;

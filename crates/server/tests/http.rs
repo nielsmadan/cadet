@@ -182,6 +182,7 @@ fn sample_task(key_num: u32, title: &str) -> Task {
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: vec![],
+        parent: None,
         fields: BTreeMap::new(),
         body: "notes".into(),
     }
@@ -483,6 +484,8 @@ async fn full_http_lifecycle_and_error_contracts() {
         normalize_due_spelling: false,
         set: Default::default(),
         transfer_from: None,
+        parent_aware: true,
+        allow_open_sub_tasks: false,
     })
     .unwrap();
     let resp = send(
@@ -562,6 +565,8 @@ async fn full_http_lifecycle_and_error_contracts() {
         normalize_due_spelling: false,
         set: Default::default(),
         transfer_from: None,
+        parent_aware: true,
+        allow_open_sub_tasks: false,
     })
     .unwrap();
     let resp = send(
@@ -588,6 +593,7 @@ async fn full_http_lifecycle_and_error_contracts() {
         complete,
         tasks,
         cursor,
+        ..
     } = resp.json()
     else {
         panic!("expected snapshot");
@@ -608,6 +614,7 @@ async fn full_http_lifecycle_and_error_contracts() {
         upserts,
         deletes,
         cursor: empty_delta_cursor,
+        ..
     } = resp.json()
     else {
         panic!("expected delta");
@@ -623,6 +630,8 @@ async fn full_http_lifecycle_and_error_contracts() {
         normalize_due_spelling: false,
         set: Default::default(),
         transfer_from: None,
+        parent_aware: true,
+        allow_open_sub_tasks: false,
     })
     .unwrap();
     let resp = send(
@@ -648,6 +657,7 @@ async fn full_http_lifecycle_and_error_contracts() {
         upserts,
         deletes,
         cursor: after_upsert_cursor,
+        ..
     } = resp.json()
     else {
         panic!("expected delta after upsert");
@@ -713,6 +723,7 @@ async fn full_http_lifecycle_and_error_contracts() {
         upserts,
         deletes,
         cursor: after_delete_cursor,
+        ..
     } = resp.json()
     else {
         panic!("expected delta after delete");
@@ -884,6 +895,8 @@ async fn http_transfer_config_flag_put_idempotency_and_lookup_route() {
         normalize_due_spelling: true,
         set: Default::default(),
         transfer_from: Some("laptop/LAP-1".into()),
+        parent_aware: true,
+        allow_open_sub_tasks: false,
     })
     .unwrap();
     let resp = send(
@@ -918,6 +931,8 @@ async fn http_transfer_config_flag_put_idempotency_and_lookup_route() {
         normalize_due_spelling: true,
         set: Default::default(),
         transfer_from: Some("   ".into()),
+        parent_aware: true,
+        allow_open_sub_tasks: false,
     })
     .unwrap();
     let resp = send(
@@ -947,6 +962,8 @@ async fn http_transfer_config_flag_put_idempotency_and_lookup_route() {
         normalize_due_spelling: true,
         set: Default::default(),
         transfer_from: None,
+        parent_aware: true,
+        allow_open_sub_tasks: false,
     })
     .unwrap();
     let resp = send(
@@ -1247,6 +1264,8 @@ async fn assert_project_looks_absent(
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: vec![],
+            parent: None,
+            has_hidden_sub_tasks: false,
             fields: std::collections::BTreeMap::new(),
             body: String::new(),
         },
@@ -1255,6 +1274,8 @@ async fn assert_project_looks_absent(
         normalize_due_spelling: false,
         set: std::collections::BTreeSet::new(),
         transfer_from: None,
+        parent_aware: false,
+        allow_open_sub_tasks: false,
     })
     .unwrap();
 
@@ -1432,6 +1453,8 @@ async fn excluded_project_looks_absent_on_every_route_including_transfers_and_pr
         normalize_due_spelling: false,
         set: std::collections::BTreeSet::new(),
         transfer_from: None,
+        parent_aware: false,
+        allow_open_sub_tasks: false,
     })
     .unwrap();
     let claim_resp = send(
@@ -1528,6 +1551,8 @@ async fn excluded_project_looks_absent_on_every_route_including_transfers_and_pr
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: vec![],
+            parent: None,
+            has_hidden_sub_tasks: false,
             fields: std::collections::BTreeMap::new(),
             body: String::new(),
         },
@@ -1536,6 +1561,8 @@ async fn excluded_project_looks_absent_on_every_route_including_transfers_and_pr
         normalize_due_spelling: false,
         set: std::collections::BTreeSet::new(),
         transfer_from: Some("elsewhere/ELS-1".into()),
+        parent_aware: false,
+        allow_open_sub_tasks: false,
     })
     .unwrap();
     let dup_resp = send(

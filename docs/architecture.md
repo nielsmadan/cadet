@@ -219,6 +219,15 @@ otherwise stays a thin caller of `App`. The server applies client writes through
    - `undo` plans first (`App::next_undo`), acts on the change with the expected id
      (`App::undo_change`), and then reconciles with immediate deletion
      (`App::reconcile_after_undo`).
+   - Sub-task hierarchy (`crates/core/src/hierarchy.rs`, `crates/app/src/parent.rs`):
+     parent-setting writes, closes without `--force`, deletes, `save_edit` when setting a
+     parent or closing, and `undo` of hierarchy-affecting writes acquire
+     `<cadet home>/locks/parent-links` inside `crates/app` as the **innermost** lock —
+     strictly after the per-project lock, just around check plus write, never waiting for
+     another lock while holding it — so a busy project never delays unrelated projects while
+     concurrent cross-project cycles and close races serialize without deadlocks. Display
+     counts (`ls`, `show`, `tree`) read `index.db` `task_parents` without reconciling
+     unrelated local projects.
 
 For a Markdown project each command walks and probes every `.md` file under the project folder
 at least once, so command latency grows with the folder size.

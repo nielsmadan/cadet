@@ -9,15 +9,16 @@ mod project;
 mod prompt;
 mod source;
 mod transfer;
+mod tree;
 
 use cadet_app::{
-    App, AppError, Draft, ReconcileReport, RejectReason, TaskChanges, check_title,
+    App, AppError, Draft, ReconcileReport, RejectReason, TaskChanges, TaskHierarchy, check_title,
     parse_priority_for, parse_tag, render_field_value,
 };
 use cadet_backend_remote::RemoteBackend;
 use cadet_core::{
-    Backend, BackendError, Dependency, DueBucket, FieldType, FieldValue, Priority, ProjectConfig,
-    Task, TaskFilter, TaskKey, TaskUid,
+    Backend, BackendError, Dependency, DueBucket, FieldType, FieldValue, ParentLink, Priority,
+    ProjectConfig, SubTaskCounts, Task, TaskFilter, TaskKey, TaskUid,
 };
 use cadet_registry::{BackendKind, Project, Registry};
 use cadet_sources::{KnownSource, SourceError};
@@ -108,6 +109,9 @@ enum Cmd {
         /// Initial state, defaults to the workflow's initial state
         #[arg(long)]
         state: Option<String>,
+        /// Parent task key (e.g. EPIC-1 or project/EPIC-1)
+        #[arg(long)]
+        parent: Option<String>,
         /// name=value, repeatable. Only declared fields (or the reserved
         /// names handled by their own flags) are accepted.
         #[arg(long = "set")]
@@ -132,6 +136,25 @@ enum Cmd {
     Depends {
         #[command(subcommand)]
         cmd: DependsCmd,
+    },
+    /// Set or remove a task's parent
+    Parent {
+        #[command(subcommand)]
+        cmd: ParentCmd,
+    },
+    /// Show tasks as a hierarchy tree
+    Tree {
+        /// Optional root task key (e.g. EPIC-1 or project/EPIC-1); shows full tree when omitted
+        key: Option<String>,
+        /// Include completed root tasks and completed sub-trees
+        #[arg(long)]
+        all: bool,
+        /// Show the hierarchy across every configured project
+        #[arg(long, conflicts_with = "project", conflicts_with = "key")]
+        all_projects: bool,
+        /// Emit stable machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// List tasks
     Ls {
@@ -201,6 +224,9 @@ enum Cmd {
         /// Task keys (e.g. DEMO-1 or project/DEMO-1), their numbers, or the starts of titles
         #[arg(required = true)]
         keys: Vec<String>,
+        /// Close even if the task still has open sub-tasks
+        #[arg(long)]
+        force: bool,
         /// Emit the completed and newly unblocked tasks as JSON
         #[arg(long)]
         json: bool,
@@ -210,6 +236,9 @@ enum Cmd {
         /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
         key: String,
         state: String,
+        /// Move to a terminal state even if the task still has open sub-tasks
+        #[arg(long)]
+        force: bool,
         /// Emit the moved and newly unblocked tasks as JSON
         #[arg(long)]
         json: bool,
@@ -234,6 +263,9 @@ enum Cmd {
         /// Drop custom fields whose name, type, or value does not fit the target project
         #[arg(long, conflicts_with = "cancel")]
         drop_fields: bool,
+        /// Include all sub-tasks in the same source project at every depth (including through other projects)
+        #[arg(long)]
+        with_sub_tasks: bool,
         /// Cancel an unfinished transfer and restore the source task if the target copy is unchanged
         #[arg(long)]
         cancel: bool,
@@ -291,6 +323,23 @@ enum DependsCmd {
         key: String,
         /// Prerequisite key (e.g. OTHER-1 or project/OTHER-1) or UID
         prerequisite: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ParentCmd {
+    /// Set or change a task's parent
+    Set {
+        /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
+        key: String,
+        /// Parent key (e.g. EPIC-1 or project/EPIC-1)
+        parent: String,
+    },
+    /// Remove a task's parent
+    #[command(alias = "rm")]
+    Remove {
+        /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
+        key: String,
     },
 }
 
@@ -857,10 +906,19 @@ fn nothing_cached(
 struct ListedTasks {
     rows: Vec<TaskSummary>,
     dependencies: BTreeMap<String, Vec<Dependency>>,
+    sub_task_counts: BTreeMap<String, SubTaskCounts>,
     default_priority: Priority,
     cached: bool,
     as_of_ms: Option<i64>,
     warnings: Vec<String>,
+    hierarchy_hint: Option<ProjectHierarchyHint>,
+}
+
+#[derive(Debug)]
+struct ProjectHierarchyHint {
+    id: String,
+    incomplete: bool,
+    meta: cadet_core::ScanSubTaskMeta,
 }
 
 fn filtered_tasks(
@@ -868,8 +926,9 @@ fn filtered_tasks(
     app: &App,
     options: &ListOptions,
     filter: &TaskFilter,
-    warnings: Vec<String>,
+    mut warnings: Vec<String>,
     all_projects: bool,
+    stderr: &mut Vec<String>,
 ) -> Result<ListedTasks, Box<dyn std::error::Error>> {
     let mut tasks = app.list_filtered(options.all, filter)?;
     if options.unowned {
@@ -881,7 +940,8 @@ fn filtered_tasks(
                     && let Ok((cfg, _)) = load_config_for_app(project, app)
                     && !cfg.fields.iter().any(|field| field.name == "owner")
                 {
-                    return Err(UnmatchedFilter(err.to_string()).into());
+                    let hint = build_hierarchy_hint(project, app, false);
+                    return Err(UnmatchedFilter::with_hint(err.to_string(), hint).into());
                 }
                 return Err(err.into());
             }
@@ -889,14 +949,31 @@ fn filtered_tasks(
         tasks.retain(|task| TaskUid::parse(&task.uid).is_some_and(|uid| uids.contains(&uid)));
     }
     let dependencies = app.list_dependencies(&mut tasks, options.eligible)?;
+    let (sub_task_counts, hierarchy_hint) = if all_projects {
+        (
+            BTreeMap::new(),
+            Some(build_hierarchy_hint(project, app, false)),
+        )
+    } else {
+        let hierarchy = app.list_hierarchy(&tasks)?;
+        for w in &hierarchy.warnings {
+            collect_note(&format!("⚠ {w}"), stderr);
+            if !warnings.contains(w) {
+                warnings.push(w.clone());
+            }
+        }
+        (hierarchy.counts, None)
+    };
     let default_priority = project_default_priority(app);
     Ok(ListedTasks {
         rows: tasks,
         dependencies,
+        sub_task_counts,
         default_priority,
         cached: false,
         as_of_ms: None,
         warnings,
+        hierarchy_hint,
     })
 }
 
@@ -933,12 +1010,43 @@ fn list_filter(
     list_filter_with_config(options, today, cfg.as_ref().map(|(c, d)| (c, d.as_str())))
 }
 
+fn build_hierarchy_hint(project: &Project, app: &App, cached_only: bool) -> ProjectHierarchyHint {
+    ProjectHierarchyHint {
+        id: project.id.clone(),
+        incomplete: cached_only || app.scan_incomplete(),
+        meta: if cached_only {
+            cadet_core::ScanSubTaskMeta::default()
+        } else {
+            app.last_scan_sub_task_meta()
+        },
+    }
+}
+
 #[derive(Debug)]
-struct UnmatchedFilter(String);
+struct UnmatchedFilter {
+    message: String,
+    hierarchy_hint: Option<ProjectHierarchyHint>,
+}
+
+impl UnmatchedFilter {
+    fn new(message: String) -> Self {
+        Self {
+            message,
+            hierarchy_hint: None,
+        }
+    }
+
+    fn with_hint(message: String, hierarchy_hint: ProjectHierarchyHint) -> Self {
+        Self {
+            message,
+            hierarchy_hint: Some(hierarchy_hint),
+        }
+    }
+}
 
 impl std::fmt::Display for UnmatchedFilter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -980,7 +1088,7 @@ fn list_filter_with_config(
         (Some((cfg, _)), raw) => {
             for state in &options.states {
                 if !cfg.workflow.states.contains(state) {
-                    return Err(UnmatchedFilter(format!(
+                    return Err(UnmatchedFilter::new(format!(
                         "unknown state `{state}` — declared state(s): {}",
                         cfg.workflow.states.join(", ")
                     ))
@@ -989,8 +1097,9 @@ fn list_filter_with_config(
             }
             raw.as_deref()
                 .map(|raw| {
-                    parse_priority_for(raw, &cfg.priorities)
-                        .map_err(|err| Box::<dyn std::error::Error>::from(UnmatchedFilter(err)))
+                    parse_priority_for(raw, &cfg.priorities).map_err(|err| {
+                        Box::<dyn std::error::Error>::from(UnmatchedFilter::new(err))
+                    })
                 })
                 .transpose()?
         }
@@ -1008,7 +1117,7 @@ fn list_filter_with_config(
         for pair in &options.fields {
             let parsed = cadet_core::parse_assignment(cfg, pair).map_err(|e| match e {
                 cadet_core::CoreError::UnknownField(name) => Box::<dyn std::error::Error>::from(
-                    UnmatchedFilter(unknown_field_error(&name, config_path)),
+                    UnmatchedFilter::new(unknown_field_error(&name, config_path)),
                 ),
                 other => Box::<dyn std::error::Error>::from(other),
             })?;
@@ -1067,11 +1176,25 @@ fn list_project(
                 stderr,
             );
         }
-        Err(e) if e.is::<UnmatchedFilter>() => return Err(e),
+        Err(e) if e.is::<UnmatchedFilter>() => {
+            if all_projects {
+                let hint = build_hierarchy_hint(project, app, false);
+                return Err(UnmatchedFilter::with_hint(e.to_string(), hint).into());
+            }
+            return Err(e);
+        }
         Err(e) if all_projects => return Err(format!("project `{}`: {e}", project.id).into()),
         Err(e) => return Err(e),
     };
-    match filtered_tasks(project, app, options, &filter, warnings, all_projects) {
+    match filtered_tasks(
+        project,
+        app,
+        options,
+        &filter,
+        warnings,
+        all_projects,
+        stderr,
+    ) {
         Ok(tasks) => Ok(tasks),
         Err(e) if allow_offline && is_unavailable_err(&*e) => list_project_offline(
             project,
@@ -1099,10 +1222,13 @@ fn list_project_offline(
         OfflineReason::Unreachable(s) | OfflineReason::ProjectUnavailable(s) => s.as_str(),
         OfflineReason::BusyLock => "project is in use by another Cadet command",
     };
-    let mut tasks = list_cached(project, app, options, today)
+    let mut tasks = list_cached(project, app, options, today, all_projects)
         .map_err(|err| nothing_cached(project, reason_text, err))?;
     tasks.cached = true;
     collect_offline_warning(project, tasks.as_of_ms, all_projects, reason, stderr);
+    for w in &tasks.warnings {
+        collect_note(&format!("⚠ {w}"), stderr);
+    }
     Ok(tasks)
 }
 
@@ -1111,21 +1237,50 @@ fn list_cached(
     app: &App,
     options: &ListOptions,
     today: jiff::civil::Date,
+    all_projects: bool,
 ) -> Result<ListedTasks, Box<dyn std::error::Error>> {
     app.read_together(|| {
         let cfg = app.load_cached_project()?;
         let config_display = project.config_display();
-        let filter = list_filter_with_config(options, today, Some((&cfg, &config_display)))?;
+        let filter = match list_filter_with_config(options, today, Some((&cfg, &config_display))) {
+            Ok(f) => f,
+            Err(e) if all_projects && e.is::<UnmatchedFilter>() => {
+                let hint = ProjectHierarchyHint {
+                    id: project.id.clone(),
+                    incomplete: true,
+                    meta: cadet_core::ScanSubTaskMeta::default(),
+                };
+                return Err(UnmatchedFilter::with_hint(e.to_string(), hint).into());
+            }
+            Err(e) => return Err(e),
+        };
         let mut rows = app.list_cached_filtered(options.all, &filter)?;
         let dependencies = app.cached_list_dependencies(&mut rows)?;
+        let default_priority = cfg.priorities.default_priority();
+        let (sub_task_counts, warnings, hierarchy_hint) = if all_projects {
+            (
+                BTreeMap::new(),
+                Vec::new(),
+                Some(ProjectHierarchyHint {
+                    id: project.id.clone(),
+                    incomplete: true,
+                    meta: cadet_core::ScanSubTaskMeta::default(),
+                }),
+            )
+        } else {
+            let hierarchy = app.cached_list_hierarchy(&rows)?;
+            (hierarchy.counts, hierarchy.warnings, None)
+        };
         let as_of_ms = app.last_sync_ms()?;
         Ok(ListedTasks {
             rows,
             dependencies,
-            default_priority: cfg.priorities.default_priority(),
+            sub_task_counts,
+            default_priority,
             cached: false,
             as_of_ms,
-            warnings: Vec::new(),
+            warnings,
+            hierarchy_hint,
         })
     })
 }
@@ -1198,12 +1353,21 @@ fn show_task(
             ..live
         };
         let dependencies = app.task_dependencies(&t)?;
+        let hierarchy = app.task_hierarchy(&t)?;
+        let mut warnings = warnings;
+        for w in &hierarchy.warnings {
+            collect_note(&format!("⚠ {w}"), stderr);
+            if !warnings.contains(w) {
+                warnings.push(w.clone());
+            }
+        }
         let default_priority = project_default_priority(app);
         Ok(ShowOutcome::Rendered(format_show(
             &project.id,
             &t,
             &default_priority,
             &dependencies,
+            Some(&hierarchy),
             json,
             false,
             None,
@@ -1239,7 +1403,7 @@ fn show_task_cached(
         OfflineReason::Unreachable(s) | OfflineReason::ProjectUnavailable(s) => s.as_str(),
         OfflineReason::BusyLock => "project is in use by another Cadet command",
     };
-    let (t, default_priority, dependencies, as_of_ms) = app.read_together(|| {
+    let (t, default_priority, dependencies, hierarchy, as_of_ms) = app.read_together(|| {
         // Check cached config first so a never-synced project reports NoCachedProject instead of NoSuchKey.
         let cfg = app
             .load_cached_project()
@@ -1247,24 +1411,30 @@ fn show_task_cached(
         let k = parse_key_cached(app, raw_key)?;
         let t = app.get_cached_by_key(&k)?;
         let dependencies = app.cached_task_dependencies(&t)?;
+        let hierarchy = app.cached_task_hierarchy(&t)?;
         let as_of_ms = app.last_sync_ms()?;
         Ok::<_, Box<dyn std::error::Error>>((
             t,
             cfg.priorities.default_priority(),
             dependencies,
+            hierarchy,
             as_of_ms,
         ))
     })?;
     collect_offline_warning(project, as_of_ms, false, reason, stderr);
+    for w in &hierarchy.warnings {
+        collect_note(&format!("⚠ {w}"), stderr);
+    }
     format_show(
         &project.id,
         &t,
         &default_priority,
         &dependencies,
+        Some(&hierarchy),
         json,
         true,
         as_of_ms.and_then(rfc3339_ms),
-        Vec::new(),
+        hierarchy.warnings.clone(),
         None,
     )
 }
@@ -1286,13 +1456,19 @@ fn render_transferred_show(
             task,
         } => {
             let mut stderr = Vec::new();
-            let (live_task, default_priority, deps, warnings) = if resolved.from_standalone_remote {
-                (*task, Priority::Normal, Vec::new(), Vec::new())
+            let (live_task, default_priority, deps, hierarchy, warnings) = if resolved.from_standalone_remote {
+                (*task, Priority::Normal, Vec::new(), None, Vec::new())
             } else {
                 match find_project(reg, &target_id)? {
                     Some(target_project) => {
                         let lock = lock_project(reg, &target_project)?;
-                        type LiveDetail = (Task, Priority, Vec<Dependency>, Vec<String>);
+                        type LiveDetail = (
+                            Task,
+                            Priority,
+                            Vec<Dependency>,
+                            Option<TaskHierarchy>,
+                            Vec<String>,
+                        );
                         let res = (|| -> Result<LiveDetail, Box<dyn std::error::Error>> {
                             let app = open_app_with_remote(
                                 reg,
@@ -1302,18 +1478,25 @@ fn render_transferred_show(
                                 &mut stderr,
                             )?;
                             let report = app.reconcile(now)?;
-                            let warnings = collect_reconcile_warnings(&report, &mut stderr);
+                            let mut warnings = collect_reconcile_warnings(&report, &mut stderr);
                             collect_warnings(&app, &mut stderr);
                             let live = app.get_by_uid(&resolved.uid)?.unwrap_or(*task);
                             let deps = app.task_dependencies(&live)?;
+                            let hierarchy = app.task_hierarchy(&live)?;
+                            for w in &hierarchy.warnings {
+                                collect_note(&format!("⚠ {w}"), &mut stderr);
+                                if !warnings.contains(w) {
+                                    warnings.push(w.clone());
+                                }
+                            }
                             let default_priority = project_default_priority(&app);
-                            Ok((live, default_priority, deps, warnings))
+                            Ok((live, default_priority, deps, Some(hierarchy), warnings))
                         })();
                         drop(lock);
                         output::write_stderr_lines(&stderr);
                         res?
                     }
-                    None => (*task, Priority::Normal, Vec::new(), Vec::new()),
+                    None => (*task, Priority::Normal, Vec::new(), None, Vec::new()),
                 }
             };
             let _ = target_key;
@@ -1322,6 +1505,7 @@ fn render_transferred_show(
                 &live_task,
                 &default_priority,
                 &deps,
+                hierarchy.as_ref(),
                 json,
                 false,
                 None,
@@ -1354,12 +1538,21 @@ fn render_transferred_show(
                 collect_warnings(&app, &mut stderr);
                 if let Some(live) = app.get_by_uid(&resolved.uid)? {
                     let deps = app.task_dependencies(&live)?;
+                    let hierarchy = app.task_hierarchy(&live)?;
+                    let mut warnings = warnings;
+                    for w in &hierarchy.warnings {
+                        collect_note(&format!("⚠ {w}"), &mut stderr);
+                        if !warnings.contains(w) {
+                            warnings.push(w.clone());
+                        }
+                    }
                     let default_priority = project_default_priority(&app);
                     return Ok(RemoteHopOutcome::Rendered(format_show(
                         &target_id,
                         &live,
                         &default_priority,
                         &deps,
+                        Some(&hierarchy),
                         json,
                         false,
                         None,
@@ -1424,12 +1617,37 @@ fn render_transferred_show(
     }
 }
 
+fn parent_label(parent: &ParentLink) -> String {
+    let raw_target = parent.key.as_deref().unwrap_or(&parent.uid);
+    let target = match &parent.project {
+        Some(project) => format!("{project}/{raw_target}"),
+        None => raw_target.to_string(),
+    };
+    if let Some(reason) = parent.reason {
+        let title = parent
+            .title
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("  {t}"))
+            .unwrap_or_default();
+        let reason_text = match reason {
+            "unshared_project" => "in another project not shared by this server",
+            other => other,
+        };
+        return format!("{target}{title} ({reason_text})");
+    }
+    let title = parent.title.as_deref().unwrap_or("");
+    let state = parent.state.as_deref().unwrap_or("unknown");
+    format!("{target}  {title} ({state})")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_show(
     project_id: &str,
     t: &Task,
     default_priority: &Priority,
     dependencies: &[Dependency],
+    hierarchy: Option<&TaskHierarchy>,
     json: bool,
     cached: bool,
     as_of: Option<String>,
@@ -1438,9 +1656,13 @@ fn format_show(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let mut out = String::new();
     if json {
-        let mut payload =
-            json::ShowOutput::new(json::TaskOutput::from_task(project_id, t, dependencies))
-                .with_meta(cached, as_of, warnings);
+        let mut payload = json::ShowOutput::new(json::TaskOutput::from_task(
+            project_id,
+            t,
+            dependencies,
+            hierarchy,
+        ))
+        .with_meta(cached, as_of, warnings);
         if let Some((from_proj, from_key)) = moved_from {
             payload = payload.with_moved_from(from_proj.to_string(), from_key.to_string());
         }
@@ -1476,10 +1698,24 @@ fn format_show(
     if !t.tags.is_empty() {
         rows.push(("tags".to_string(), t.tags.join(", ")));
     }
+    if let Some(parent) = hierarchy.and_then(|h| h.parent.as_ref()) {
+        rows.push(("parent".to_string(), parent_label(parent)));
+    }
     // `fields` is a `BTreeMap`, so this order is already stable
     // across runs without a sort.
     for (name, value) in &t.fields {
         rows.push((name.clone(), render_field_value(value)));
+    }
+    if let Some(counts) = hierarchy.and_then(|h| h.counts).filter(|c| c.total > 0) {
+        let suffix = if counts.incomplete {
+            " (incomplete)"
+        } else {
+            ""
+        };
+        rows.push((
+            "sub-tasks".to_string(),
+            format!("{}/{} done{suffix}", counts.done, counts.total),
+        ));
     }
     // Every label and value here is hand-written frontmatter, which
     // nothing validates at read time.
@@ -1488,6 +1724,23 @@ fn format_show(
         .map(|(label, value)| (terminal_safe(&label), terminal_safe(&value)))
         .collect();
     push_labelled(&mut out, &rows);
+    if let Some(h) = hierarchy {
+        for child in &h.sub_tasks {
+            let key = match &child.project {
+                Some(project) => format!("{project}/{}", child.key),
+                None => child.key.clone(),
+            };
+            output::push_line(
+                &mut out,
+                format_args!(
+                    "  {}  {}  {}",
+                    terminal_safe(&key),
+                    terminal_safe(&child.state),
+                    terminal_safe(&child.title)
+                ),
+            );
+        }
+    }
     for dependency in dependencies {
         output::push_line(
             &mut out,
@@ -1587,6 +1840,7 @@ fn format_list(
                         .get(&task.uid)
                         .map(Vec::as_slice)
                         .unwrap_or_default(),
+                    tasks.sub_task_counts.get(&task.uid).copied(),
                 )
             })
             .collect();
@@ -1616,7 +1870,15 @@ fn push_task_rows(out: &mut String, tasks: &ListedTasks) {
         .into_iter()
         .zip(&tasks.rows)
     {
-        output::push_line(out, format_args!("{row}"));
+        if let Some(counts) = tasks.sub_task_counts.get(&task.uid).filter(|c| c.total > 0) {
+            let plus = if counts.incomplete { "+" } else { "" };
+            output::push_line(
+                out,
+                format_args!("{row} [{}/{}{plus}]", counts.done, counts.total),
+            );
+        } else {
+            output::push_line(out, format_args!("{row}"));
+        }
         if let Some(dependencies) = tasks.dependencies.get(&task.uid) {
             for dependency in dependencies {
                 output::push_line(
@@ -1633,6 +1895,7 @@ fn push_source_warning(warnings: &mut Vec<String>, message: String) {
     warnings.push(message);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list_sources(
     reg: &Registry,
     options: &ListOptions,
@@ -1641,8 +1904,11 @@ fn list_sources(
     warnings: &mut Vec<String>,
     any_matched: &mut bool,
     first_unmatched: &mut Option<String>,
+    extra_hints: &mut Vec<ProjectHierarchyHint>,
+    had_broken: &mut bool,
 ) -> Result<Vec<(String, ListedTasks)>, Box<dyn std::error::Error>> {
     if let Some(error) = &reg.sources_error {
+        *had_broken = true;
         push_source_warning(
             warnings,
             format!("{error}; tasks of every source are left out"),
@@ -1669,20 +1935,29 @@ fn list_sources(
                         Err(err) if err.is::<UnmatchedFilter>() => {
                             first_unmatched
                                 .get_or_insert_with(|| format!("project `{}`: {err}", project.id));
+                            if let Ok(unmatched) = err.downcast::<UnmatchedFilter>()
+                                && let Some(hint) = unmatched.hierarchy_hint
+                            {
+                                extra_hints.push(hint);
+                            }
                         }
-                        Err(err) => push_source_warning(
-                            warnings,
-                            format!(
-                                "source `{}`: tasks of `{}` are left out: {err}",
-                                source.name, project.id
-                            ),
-                        ),
+                        Err(err) => {
+                            *had_broken = true;
+                            push_source_warning(
+                                warnings,
+                                format!(
+                                    "source `{}`: tasks of `{}` are left out: {err}",
+                                    source.name, project.id
+                                ),
+                            );
+                        }
                     }
                 }
             }
             Err(err @ (SourceError::Unreachable(_) | SourceError::ProjectUnavailable(_)))
                 if !options.unowned && !options.eligible =>
             {
+                *had_broken = true;
                 push_source_warning(warnings, format!("{err}; showing its cached tasks"));
                 groups.extend(cached_source_tasks(
                     reg,
@@ -1692,9 +1967,14 @@ fn list_sources(
                     warnings,
                     any_matched,
                     first_unmatched,
+                    extra_hints,
+                    had_broken,
                 ));
             }
-            Err(err) => push_source_warning(warnings, format!("{err}; its tasks are left out")),
+            Err(err) => {
+                *had_broken = true;
+                push_source_warning(warnings, format!("{err}; its tasks are left out"));
+            }
         }
     }
     Ok(groups)
@@ -1735,6 +2015,7 @@ fn list_source_project(
 }
 
 // The source has just failed to answer, so asking it again for each project would only add waiting.
+#[allow(clippy::too_many_arguments)]
 fn cached_source_tasks(
     reg: &Registry,
     source: &KnownSource,
@@ -1743,6 +2024,8 @@ fn cached_source_tasks(
     warnings: &mut Vec<String>,
     any_matched: &mut bool,
     first_unmatched: &mut Option<String>,
+    extra_hints: &mut Vec<ProjectHierarchyHint>,
+    had_broken: &mut bool,
 ) -> Vec<(String, ListedTasks)> {
     if source.projects.is_empty() {
         output::write_stderr_line(&format!(
@@ -1753,7 +2036,7 @@ fn cached_source_tasks(
     let cached = |project: &Project| -> Result<_, Box<dyn std::error::Error>> {
         let app = cadet_sources::open_cached(reg, project)?
             .ok_or_else(|| AppError::NoCachedProject(project.id.clone()))?;
-        let mut tasks = list_cached(project, &app, options, today)?;
+        let mut tasks = list_cached(project, &app, options, today, true)?;
         tasks.cached = true;
         let as_of = format_as_of(tasks.as_of_ms);
         Ok((tasks, as_of))
@@ -1767,13 +2050,22 @@ fn cached_source_tasks(
                 Ok((tasks, as_of)) => {
                     *any_matched = true;
                     output::write_stderr_line(&format!("  `{id}` {as_of}"));
+                    for w in &tasks.warnings {
+                        output::write_stderr_line(&format!("⚠ {}", terminal_safe(w)));
+                    }
                     Some((id.clone(), tasks))
                 }
                 Err(err) if err.is::<UnmatchedFilter>() => {
                     first_unmatched.get_or_insert_with(|| format!("project `{id}`: {err}"));
+                    if let Ok(unmatched) = err.downcast::<UnmatchedFilter>()
+                        && let Some(hint) = unmatched.hierarchy_hint
+                    {
+                        extra_hints.push(hint);
+                    }
                     None
                 }
                 Err(err) => {
+                    *had_broken = true;
                     warnings.push(format!("`{id}` is left out: {err}"));
                     output::write_stderr_line(&format!(
                         "  `{id}` is left out: {}",
@@ -1784,6 +2076,318 @@ fn cached_source_tasks(
             }
         })
         .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tree_task(
+    reg: &Registry,
+    project: &Project,
+    app: &App,
+    raw_key: Option<&str>,
+    all: bool,
+    all_projects: bool,
+    prefix_assumed_keys: &[TaskKey],
+    now: i64,
+    json: bool,
+    stderr: &mut Vec<String>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let allow_offline = project.backend == BackendKind::Remote;
+    let report = match app.reconcile(now) {
+        Ok(r) => r,
+        Err(e) if allow_offline && e.is_unavailable() => {
+            return tree_task_cached(
+                project,
+                app,
+                raw_key,
+                all,
+                all_projects,
+                json,
+                OfflineReason::from_app(&e),
+                stderr,
+            );
+        }
+        Err(e) => return Err(reconcile_error(project, e)),
+    };
+    check_fresh_remote_prefix(project, app, prefix_assumed_keys)?;
+    let warnings = collect_reconcile_warnings(&report, stderr);
+    collect_warnings(app, stderr);
+    let online = (|| -> Result<String, Box<dyn std::error::Error>> {
+        let root_key = raw_key.map(|k| parse_key(reg, app, k)).transpose()?;
+        let result = app.build_tree(root_key.as_ref(), all, all_projects)?;
+        for w in &result.warnings {
+            collect_note(&format!("⚠ {w}"), stderr);
+        }
+        tree::format_tree(&result, Some(&project.id), json, false, None, warnings)
+    })();
+    match online {
+        Ok(out) => Ok(out),
+        Err(e) if allow_offline && is_unavailable_err(&*e) => tree_task_cached(
+            project,
+            app,
+            raw_key,
+            all,
+            all_projects,
+            json,
+            OfflineReason::from_err(&*e),
+            stderr,
+        ),
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tree_task_cached(
+    project: &Project,
+    app: &App,
+    raw_key: Option<&str>,
+    all: bool,
+    all_projects: bool,
+    json: bool,
+    reason: OfflineReason,
+    stderr: &mut Vec<String>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let reason_text = match &reason {
+        OfflineReason::Unreachable(s) | OfflineReason::ProjectUnavailable(s) => s.as_str(),
+        OfflineReason::BusyLock => "project is in use by another Cadet command",
+    };
+    let (result, as_of_ms) = app.read_together(|| {
+        let _ = app
+            .load_cached_project()
+            .map_err(|err| nothing_cached(project, reason_text, err.into()))?;
+        let root_key = raw_key.map(|k| parse_key_cached(app, k)).transpose()?;
+        let result = app.build_cached_tree(root_key.as_ref(), all, all_projects)?;
+        let as_of_ms = app.last_sync_ms()?;
+        Ok::<_, Box<dyn std::error::Error>>((result, as_of_ms))
+    })?;
+    collect_offline_warning(project, as_of_ms, false, reason, stderr);
+    for w in &result.warnings {
+        collect_note(&format!("⚠ {w}"), stderr);
+    }
+    tree::format_tree(
+        &result,
+        Some(&project.id),
+        json,
+        true,
+        as_of_ms.and_then(rfc3339_ms),
+        Vec::new(),
+    )
+}
+
+fn tree_all_projects(
+    reg: &Registry,
+    all: bool,
+    now: i64,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut collected: Vec<cadet_app::MultiProjectInput> = Vec::new();
+    let mut global_incomplete = false;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut had_broken = false;
+    let mut any_cached = false;
+    let mut oldest_as_of_ms: Option<i64> = None;
+
+    let mut all_projects_list: Vec<Project> = reg.projects.clone();
+    if let Some(error) = &reg.sources_error {
+        global_incomplete = true;
+        push_source_warning(
+            &mut warnings,
+            format!("{error}; tasks of every source are left out"),
+        );
+    }
+    if !reg.sources.is_empty() {
+        let mut answers: BTreeMap<_, _> = cadet_sources::refresh_sources(reg, now, &print_note)
+            .into_iter()
+            .collect();
+        for source in cadet_sources::known_sources(reg)? {
+            match answers.remove(&source.name).unwrap_or(Ok(())) {
+                Ok(()) => {
+                    for known in source.projects {
+                        all_projects_list.push(known.project);
+                    }
+                }
+                Err(err) => {
+                    global_incomplete = true;
+                    push_source_warning(&mut warnings, format!("{err}; its tasks are left out"));
+                }
+            }
+        }
+    }
+
+    for project in &all_projects_list {
+        let mut stderr = Vec::new();
+        let allow_offline = project.backend == BackendKind::Remote;
+        let res = match lock_for_read(reg, project, allow_offline) {
+            Ok(ReadAccess::Locked(lock, has_cache)) => {
+                let res = open_app_for_read(reg, project, &lock, has_cache, None, &mut stderr)
+                    .and_then(|app| match app.reconcile(now) {
+                        Ok(report) => {
+                            let rw = collect_reconcile_warnings(&report, &mut stderr);
+                            collect_warnings(&app, &mut stderr);
+                            let cfg = app.load_cached_project().or_else(|_| app.load_project())?;
+                            let tasks = app.reconciled_tasks()?;
+                            let meta = app.last_scan_sub_task_meta();
+                            Ok((cfg, tasks, report.incomplete_scan, meta, rw, false, None))
+                        }
+                        Err(err) if allow_offline && err.is_unavailable() => {
+                            let reason = OfflineReason::from_app(&err);
+                            let (cfg, tasks, as_of_ms) = app.read_together(|| {
+                                let cfg = app.load_cached_project()?;
+                                let tasks = app.reconciled_tasks()?;
+                                let as_of_ms = app.last_sync_ms()?;
+                                Ok::<_, cadet_app::AppError>((cfg, tasks, as_of_ms))
+                            })?;
+                            collect_offline_warning(project, as_of_ms, true, reason, &mut stderr);
+                            Ok((
+                                cfg,
+                                tasks,
+                                true,
+                                cadet_core::ScanSubTaskMeta::default(),
+                                Vec::new(),
+                                true,
+                                as_of_ms,
+                            ))
+                        }
+                        Err(err) => Err(err.into()),
+                    });
+                drop(lock);
+                res
+            }
+            Ok(ReadAccess::Cached { app }) => {
+                let loaded = app.read_together(|| -> Result<_, cadet_app::AppError> {
+                    let cfg = app.load_cached_project()?;
+                    let tasks = app.reconciled_tasks()?;
+                    let as_of_ms = app.last_sync_ms()?;
+                    Ok((cfg, tasks, as_of_ms))
+                });
+                match loaded {
+                    Ok((cfg, tasks, as_of_ms)) => {
+                        collect_offline_warning(
+                            project,
+                            as_of_ms,
+                            true,
+                            OfflineReason::BusyLock,
+                            &mut stderr,
+                        );
+                        Ok((
+                            cfg,
+                            tasks,
+                            true,
+                            cadet_core::ScanSubTaskMeta::default(),
+                            Vec::new(),
+                            true,
+                            as_of_ms,
+                        ))
+                    }
+                    Err(err) => Err(err.into()),
+                }
+            }
+            Err(err) => Err(err),
+        };
+        output::write_stderr_lines(&stderr);
+        match res {
+            Ok((cfg, tasks, incomplete, meta, rw, cached, as_of_ms)) => {
+                if cached {
+                    any_cached = true;
+                    if let Some(ms) = as_of_ms {
+                        oldest_as_of_ms = Some(oldest_as_of_ms.map_or(ms, |cur| cur.min(ms)));
+                    }
+                }
+                for w in rw {
+                    if !warnings.contains(&w) {
+                        warnings.push(w);
+                    }
+                }
+                collected.push(cadet_app::MultiProjectInput {
+                    id: project.id.clone(),
+                    cfg,
+                    tasks,
+                    incomplete,
+                    meta,
+                });
+            }
+            Err(err) => {
+                had_broken = true;
+                global_incomplete = true;
+                let msg = format_broken_project_warning(&project.id, &err);
+                output::write_stderr_line(&format!("⚠ {}", escaped(&msg, "\n\t")));
+                warnings.push(msg);
+            }
+        }
+    }
+
+    let mut result = cadet_app::multi_project_tree(&collected, global_incomplete, all);
+    for w in &result.warnings {
+        output::write_stderr_line(&format!("⚠ {w}"));
+    }
+    warnings.extend(result.warnings);
+    result.warnings = warnings;
+    let stdout = tree::format_tree(
+        &result,
+        None,
+        json,
+        any_cached,
+        oldest_as_of_ms.and_then(rfc3339_ms),
+        Vec::new(),
+    )?;
+    output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None))?;
+    if had_broken {
+        return Err(SilentFailure.into());
+    }
+    Ok(())
+}
+
+fn resolve_parent_arg(
+    reg: &Registry,
+    project: &Project,
+    app: &App,
+    raw_parent: &str,
+    foreign_write: bool,
+) -> Result<TaskUid, Box<dyn std::error::Error>> {
+    let req = raw_parent.trim();
+    if foreign_write
+        && lookup::split_qualified_key(req).is_none()
+        && lookup::parse_bare_full_key(req).is_none()
+    {
+        return Err(format!(
+            "cannot use `{}` as a parent when the target task is outside the current project — write the full key (e.g. `PREFIX-1` or `<project>/PREFIX-1`)",
+            terminal_safe(req),
+        )
+        .into());
+    }
+    if let Some((proj_id, key_str)) = req.rsplit_once('/') {
+        let target_key =
+            TaskKey::parse(key_str.trim()).ok_or_else(|| format!("`{req}` is not a task key"))?;
+        return Ok(app.parent_target_in_project(proj_id.trim(), &target_key)?);
+    }
+    if let Some(target_key) = TaskKey::parse(req)
+        && !app.has_key(&target_key)?
+        && (!target_key
+            .prefix
+            .eq_ignore_ascii_case(&app.load_project()?.prefix)
+            || project.backend == BackendKind::Remote
+            || app
+                .list_transfers()?
+                .records
+                .iter()
+                .any(|r| r.from_key == target_key))
+    {
+        return Ok(app.parent_target(&target_key)?);
+    }
+    if let Some(num_str) = lookup::parse_number(req)
+        && let Ok(num) = num_str.parse::<u32>()
+        && let target_key = TaskKey::new(app.load_project()?.prefix, num)
+        && !app.has_key(&target_key)?
+        && (project.backend == BackendKind::Remote
+            || app
+                .list_transfers()?
+                .records
+                .iter()
+                .any(|r| r.from_key == target_key))
+    {
+        return Ok(app.parent_target(&target_key)?);
+    }
+    let target = parse_key(reg, app, req)?;
+    Ok(app.parent_target(&target)?)
 }
 
 fn format_broken_project_warning(id: &str, err: &dyn std::fmt::Display) -> String {
@@ -1809,6 +2413,7 @@ fn list_all_projects(
     let mut had_broken = false;
     let mut any_matched = false;
     let mut first_unmatched: Option<String> = None;
+    let mut extra_hints: Vec<ProjectHierarchyHint> = Vec::new();
     let allow_offline = !options.unowned && !options.eligible;
     for project in &reg.projects {
         let mut stderr = Vec::new();
@@ -1847,6 +2452,11 @@ fn list_all_projects(
             }
             Err(err) if err.is::<UnmatchedFilter>() => {
                 first_unmatched.get_or_insert_with(|| format!("project `{}`: {err}", project.id));
+                if let Ok(unmatched) = err.downcast::<UnmatchedFilter>()
+                    && let Some(hint) = unmatched.hierarchy_hint
+                {
+                    extra_hints.push(hint);
+                }
             }
             Err(err) => {
                 had_broken = true;
@@ -1856,6 +2466,7 @@ fn list_all_projects(
             }
         }
     }
+    let mut had_incomplete_hierarchy = false;
     groups.extend(list_sources(
         reg,
         options,
@@ -1864,7 +2475,67 @@ fn list_all_projects(
         &mut warnings,
         &mut any_matched,
         &mut first_unmatched,
+        &mut extra_hints,
+        &mut had_incomplete_hierarchy,
     )?);
+    let mut hints: Vec<ProjectHierarchyHint> = extra_hints;
+    for (_, tasks) in &mut groups {
+        match tasks.hierarchy_hint.take() {
+            Some(hint) => hints.push(hint),
+            None => had_incomplete_hierarchy = true,
+        }
+    }
+    if !hints.is_empty()
+        && let Ok(Some(index)) = reg.open_index_if_present()
+    {
+        let any_links = index.any_cached_parents().unwrap_or(true)
+            || hints.iter().any(|h| {
+                !h.meta.hidden_sub_task_uids.is_empty() || !h.meta.sub_task_projects.is_empty()
+            });
+        if any_links {
+            let mut multi_inputs: Vec<cadet_app::MultiProjectInput> =
+                Vec::with_capacity(hints.len());
+            for hint in hints {
+                match index
+                    .cached_project_config(&hint.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|toml| ProjectConfig::parse(&toml).ok())
+                    .zip(index.list_cached_tasks(&hint.id).ok())
+                {
+                    Some((cfg, tasks)) => multi_inputs.push(cadet_app::MultiProjectInput {
+                        id: hint.id,
+                        cfg,
+                        tasks,
+                        incomplete: hint.incomplete,
+                        meta: hint.meta,
+                    }),
+                    None => had_incomplete_hierarchy = true,
+                }
+            }
+            let extra_incomplete =
+                had_broken || had_incomplete_hierarchy || reg.sources_error.is_some();
+            let displayed_uids: std::collections::HashSet<&str> = groups
+                .iter()
+                .flat_map(|(_, tasks)| tasks.rows.iter().map(|r| r.uid.as_str()))
+                .collect();
+            let (all_counts, hier_warnings) =
+                cadet_app::multi_project_counts(&multi_inputs, &displayed_uids, extra_incomplete);
+            for (_, tasks) in &mut groups {
+                for row in &tasks.rows {
+                    if let Some(&c) = all_counts.get(&row.uid) {
+                        tasks.sub_task_counts.insert(row.uid.clone(), c);
+                    }
+                }
+            }
+            for w in hier_warnings {
+                output::write_stderr_line(&format!("⚠ {w}"));
+                if !warnings.contains(&w) {
+                    warnings.push(w);
+                }
+            }
+        }
+    }
     if !any_matched && let Some(unmatched) = first_unmatched {
         return Err(unmatched.into());
     }
@@ -1906,6 +2577,7 @@ fn list_all_projects(
                             .get(&task.uid)
                             .map(Vec::as_slice)
                             .unwrap_or_default(),
+                        tasks.sub_task_counts.get(&task.uid).copied(),
                     )
                 })
             })
@@ -1946,6 +2618,9 @@ fn unknown_field_error(name: &str, config_path: &str) -> String {
     if name == "depends_on" {
         return "`depends_on` is reserved for prerequisites; use cadet depends add/remove".into();
     }
+    if name == "parent" {
+        return "`parent` is reserved for sub-tasks; use `cadet add --parent` or `cadet parent set/remove`".into();
+    }
     format!("unknown field `{name}` — declare it in {config_path} under [[fields]]")
 }
 
@@ -1967,6 +2642,7 @@ fn reserved_field_redirect(name: &str) -> Option<&'static str> {
         "depends_on" => {
             Some("`depends_on` is reserved for prerequisites; use --eligible to filter waits")
         }
+        "parent" => Some("`parent` is not filterable via --field — use `cadet tree` instead"),
         _ => None,
     }
 }
@@ -2451,6 +3127,23 @@ fn format_state_change(
                 );
             }
         }
+        for parent in &report.completed_parents {
+            let label = match &parent.project {
+                Some(p) => format!(
+                    "{}/{}",
+                    terminal_safe(p),
+                    terminal_safe(&parent.key.to_string())
+                ),
+                None => format_write_key(project_id, &parent.key, foreign_write),
+            };
+            output::push_line(
+                &mut out,
+                format_args!(
+                    "all sub-tasks of {label} are done (parent stays {})",
+                    terminal_safe(&parent.state)
+                ),
+            );
+        }
     }
     let mut post_stderr = Vec::new();
     collect_warnings(app, &mut post_stderr);
@@ -2538,6 +3231,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 jiff_now_ms(),
                 json,
             );
+        }
+        Cmd::Tree {
+            key: None,
+            all,
+            all_projects: true,
+            json,
+        } => {
+            return tree_all_projects(&reg, all, jiff_now_ms(), json);
         }
         command => command,
     };
@@ -2680,6 +3381,15 @@ fn resolve_command_project(
         Cmd::Depends {
             cmd: DependsCmd::Remove { key, .. },
         } => KeyTarget::Single(key, lookup::CommandSpec::new("depends remove")),
+        Cmd::Parent {
+            cmd: ParentCmd::Set { key, .. },
+        } => KeyTarget::Single(key, lookup::CommandSpec::new("parent set")),
+        Cmd::Parent {
+            cmd: ParentCmd::Remove { key },
+        } => KeyTarget::Single(key, lookup::CommandSpec::new("parent remove")),
+        Cmd::Tree { key: Some(key), .. } => {
+            KeyTarget::Single(key, lookup::CommandSpec::read_only("tree"))
+        }
         Cmd::Transfer { keys, .. } => KeyTarget::Many(keys, lookup::CommandSpec::transfer()),
         _ => KeyTarget::None,
     };
@@ -2782,9 +3492,15 @@ fn run_in_project(
     } = ctx;
     let started_at = jiff_now_ms();
     enum Prepared {
-        Add(cadet_app::TaskDraft),
+        Add {
+            draft: cadet_app::TaskDraft,
+            parent: Option<String>,
+        },
         AddError(Box<dyn std::error::Error>),
-        EditBody { key: String, body: String },
+        EditBody {
+            key: String,
+            body: String,
+        },
         Other(Cmd),
     }
     let mut prepared_remote: Option<RemoteBackend> = None;
@@ -2798,9 +3514,11 @@ fn run_in_project(
             tags,
             priority,
             state,
+            parent,
             set,
             body_file,
         } => {
+            let parent_arg = parent.clone();
             let options = add::Options {
                 title,
                 interactive,
@@ -2810,6 +3528,7 @@ fn run_in_project(
                 tags,
                 priority,
                 state,
+                parent,
                 set,
                 body_file,
             };
@@ -2823,7 +3542,10 @@ fn run_in_project(
                 prepared_remote.as_ref(),
                 today(started_at)?,
             ) {
-                Ok(Some(draft)) => Prepared::Add(draft),
+                Ok(Some(draft)) => Prepared::Add {
+                    draft,
+                    parent: parent_arg,
+                },
                 Ok(None) => return Ok(()),
                 Err(error) if project.backend == BackendKind::Remote => return Err(error),
                 Err(error) => Prepared::AddError(error),
@@ -2873,6 +3595,7 @@ fn run_in_project(
         state,
         priority,
         drop_fields,
+        with_sub_tasks,
         cancel,
         leave_copy,
         json,
@@ -2898,6 +3621,7 @@ fn run_in_project(
                 state,
                 priority,
                 drop_fields,
+                with_sub_tasks,
                 cancel,
                 leave_copy,
                 json,
@@ -2961,6 +3685,7 @@ fn run_in_project(
                     eligible: false,
                     ..
                 } | Cmd::Show { .. }
+                    | Cmd::Tree { .. }
             )
         );
     let now = jiff_now_ms();
@@ -3014,7 +3739,22 @@ fn run_in_project(
                     OfflineReason::BusyLock,
                     &mut stderr,
                 )?,
-                _ => unreachable!("allow_offline_read only matches Ls and Show"),
+                Prepared::Other(Cmd::Tree {
+                    key,
+                    all,
+                    all_projects,
+                    json,
+                }) => tree_task_cached(
+                    &project,
+                    &app,
+                    key.as_deref(),
+                    all,
+                    all_projects,
+                    json,
+                    OfflineReason::BusyLock,
+                    &mut stderr,
+                )?,
+                _ => unreachable!("allow_offline_read only matches Ls, Show, and Tree"),
             };
             output::write_stderr_lines(&stderr);
             return output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None));
@@ -3024,7 +3764,7 @@ fn run_in_project(
     let project_ref = &project;
     let is_read_only_cmd = matches!(
         &prepared,
-        Prepared::Other(Cmd::Show { .. } | Cmd::Ls { .. })
+        Prepared::Other(Cmd::Show { .. } | Cmd::Ls { .. } | Cmd::Tree { .. })
     );
     let unchecked_warning = (!is_read_only_cmd)
         .then(|| {
@@ -3107,6 +3847,31 @@ fn run_in_project(
                         }
                     }
                 }
+                Prepared::Other(Cmd::Tree {
+                    key,
+                    all,
+                    all_projects,
+                    json,
+                }) => {
+                    let stdout = tree_task(
+                        reg,
+                        project,
+                        app,
+                        key.as_deref(),
+                        all,
+                        all_projects,
+                        &prefix_assumed_keys,
+                        now,
+                        json,
+                        stderr,
+                    )?;
+                    return Ok(LockedOutcome::Done(CommandOutput {
+                        stdout,
+                        post_stderr: Vec::new(),
+                        saved_notice: None,
+                        error: None,
+                    }));
+                }
                 _ => {}
             }
 
@@ -3122,11 +3887,13 @@ fn run_in_project(
             if matches!(&prepared, Prepared::Other(Cmd::Claim(_) | Cmd::Release(_))) {
                 require_complete_ownership_scan(&report)?;
             }
-            if (matches!(&prepared, Prepared::Other(Cmd::Depends { .. }))
-                && report.held_from_list > 0)
+            if (matches!(
+                &prepared,
+                Prepared::Other(Cmd::Depends { .. } | Cmd::Parent { .. })
+            ) && report.held_from_list > 0)
                 || (matches!(
                     &prepared,
-                    Prepared::Other(Cmd::Depends { .. } | Cmd::Rm { .. })
+                    Prepared::Other(Cmd::Depends { .. } | Cmd::Parent { .. } | Cmd::Rm { .. })
                 ) && report.scan_rejected.is_some())
             {
                 let mut paths = report.unreadable_paths.clone();
@@ -3149,10 +3916,24 @@ fn run_in_project(
             collect_warnings(app, stderr);
 
             let command = match prepared {
-                Prepared::Add(draft) => {
-                    let t = app.add_with(draft)?;
+                Prepared::Add { mut draft, parent } => {
+                    if let Some(raw_parent) = parent {
+                        check_not_blank(&raw_parent)?;
+                        draft.parent =
+                            Some(resolve_parent_arg(reg, project, app, &raw_parent, false)?);
+                    }
+                    let outcome = app.add_with_outcome(draft)?;
+                    let t = outcome.task;
                     let stdout = format!("{}  {}\n", t.key, terminal_safe(&t.title));
                     let mut post_stderr = Vec::new();
+                    if let Some((parent_label, state)) = outcome.parent_terminal {
+                        post_stderr.push(format!(
+                            "note: parent {} is already {} (it stays {})",
+                            terminal_safe(&parent_label),
+                            terminal_safe(&state),
+                            terminal_safe(&state),
+                        ));
+                    }
                     collect_warnings(app, &mut post_stderr);
                     return Ok(LockedOutcome::Done(CommandOutput {
                         stdout,
@@ -3255,11 +4036,34 @@ fn run_in_project(
                                 })
                                 .collect()
                         });
+                        let mut warnings = Vec::new();
+                        let hierarchy = match app.task_hierarchy(&task) {
+                            Ok(h) => {
+                                for w in &h.warnings {
+                                    post_stderr.push(format!("warning: {}", terminal_safe(w)));
+                                }
+                                warnings.extend(h.warnings.clone());
+                                Some(h)
+                            }
+                            Err(error) => {
+                                post_stderr.push(format!(
+                                    "warning: {}",
+                                    terminal_safe(&error.to_string())
+                                ));
+                                None
+                            }
+                        };
                         format!(
                             "{}\n",
-                            serde_json::to_string(&json::ShowOutput::new(
-                                json::TaskOutput::from_task(&project.id, &task, &deps)
-                            ))?
+                            serde_json::to_string(
+                                &json::ShowOutput::new(json::TaskOutput::from_task(
+                                    &project.id,
+                                    &task,
+                                    &deps,
+                                    hierarchy.as_ref(),
+                                ))
+                                .with_meta(false, None, warnings)
+                            )?
                         )
                     } else {
                         format!(
@@ -3387,6 +4191,54 @@ fn run_in_project(
                         error: None,
                     }))
                 }
+                Cmd::Parent { cmd } => match cmd {
+                    ParentCmd::Set { key, parent } => {
+                        let key = parse_key(reg, app, &key)?;
+                        check_not_blank(&parent)?;
+                        let parent_uid =
+                            resolve_parent_arg(reg, project, app, &parent, foreign_write)?;
+                        let outcome = app.set_parent(&key, &parent_uid)?;
+                        let stdout = format!(
+                            "{}  {}\n",
+                            format_write_key(&project.id, &outcome.task.key, foreign_write),
+                            terminal_safe(&outcome.task.title)
+                        );
+                        let mut post_stderr = Vec::new();
+                        if let Some((parent_label, state)) = outcome.parent_terminal {
+                            post_stderr.push(format!(
+                                "note: parent {} is already {} (it stays {})",
+                                terminal_safe(&parent_label),
+                                terminal_safe(&state),
+                                terminal_safe(&state),
+                            ));
+                        }
+                        collect_warnings(app, &mut post_stderr);
+                        Ok(LockedOutcome::Done(CommandOutput {
+                            stdout,
+                            post_stderr,
+                            saved_notice: Some("the change was saved"),
+                            error: None,
+                        }))
+                    }
+                    ParentCmd::Remove { key } => {
+                        let key = parse_key(reg, app, &key)?;
+                        let task = app.remove_parent(&key)?;
+                        let stdout = format!(
+                            "{}  {}\n",
+                            format_write_key(&project.id, &task.key, foreign_write),
+                            terminal_safe(&task.title)
+                        );
+                        let mut post_stderr = Vec::new();
+                        collect_warnings(app, &mut post_stderr);
+                        Ok(LockedOutcome::Done(CommandOutput {
+                            stdout,
+                            post_stderr,
+                            saved_notice: Some("the change was saved"),
+                            error: None,
+                        }))
+                    }
+                },
+                Cmd::Tree { .. } => unreachable!("handled above"),
                 Cmd::Project { .. } | Cmd::Source { .. } => unreachable!("handled above"),
                 Cmd::Add { .. } => unreachable!("prepared before opening the app"),
                 Cmd::Set { key, assignments } => {
@@ -3443,10 +4295,11 @@ fn run_in_project(
                     body_file: Some(_), ..
                 } => unreachable!("prepared before locking"),
                 Cmd::Show { .. } => unreachable!("handled above"),
-                Cmd::Done { keys, json } => {
-                    let report = app.complete_tasks(
+                Cmd::Done { keys, force, json } => {
+                    let report = app.complete_tasks_with_force(
                         &resolve_keys(reg, app, &keys, Titles::Match)?,
                         reconciled,
+                        force,
                     )?;
                     Ok(LockedOutcome::Done(format_state_change(
                         &project.id,
@@ -3457,9 +4310,14 @@ fn run_in_project(
                         foreign_write,
                     )?))
                 }
-                Cmd::Mv { key, state, json } => {
+                Cmd::Mv {
+                    key,
+                    state,
+                    force,
+                    json,
+                } => {
                     let k = parse_key(reg, app, &key)?;
-                    let report = app.move_task(&k, &state, reconciled)?;
+                    let report = app.move_task_with_force(&k, &state, reconciled, force)?;
                     Ok(LockedOutcome::Done(format_state_change(
                         &project.id,
                         app,
@@ -3785,6 +4643,44 @@ fn run_in_project(
                             );
                         }
                     }
+                    match app.open_transfer_batches_for_project() {
+                        Ok((batches, malformed_batches)) => {
+                            for b in batches {
+                                output::push_line(
+                                    &mut stdout,
+                                    format_args!(
+                                        "open transfer batch: {}/{} -> {} ({} task(s)) — finish with `{}` or cancel with `{}`",
+                                        terminal_safe(&b.source_project),
+                                        terminal_safe(b.primary_key()),
+                                        terminal_safe(&b.target_project),
+                                        b.items.len(),
+                                        terminal_safe(&b.resume_command()),
+                                        terminal_safe(&b.cancel_command()),
+                                    ),
+                                );
+                            }
+                            for (path, reason) in malformed_batches {
+                                let first = reason.lines().next().unwrap_or(&reason).trim();
+                                output::push_line(
+                                    &mut stdout,
+                                    format_args!(
+                                        "malformed transfer batch: {} ({}) — if no sub-task transfer is in progress, delete this file to clear the blocker",
+                                        terminal_safe(&path),
+                                        terminal_safe(first),
+                                    ),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            output::push_line(
+                                &mut stdout,
+                                format_args!(
+                                    "open transfer batch check failed: {}",
+                                    terminal_safe(&e.to_string())
+                                ),
+                            );
+                        }
+                    }
                     match app.list_transfers() {
                         Ok(transfers) => {
                             for (path, reason) in transfers.malformed {
@@ -4089,6 +4985,7 @@ mod tests {
             priority,
             tags: Vec::new(),
             depends_on: Vec::new(),
+            parent: None,
             fields: BTreeMap::<String, FieldValue>::new(),
         }
     }
