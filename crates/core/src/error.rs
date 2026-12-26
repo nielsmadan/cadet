@@ -12,6 +12,14 @@ pub enum CoreError {
     LegacyDependencyField,
     #[error("state `{0}` is not declared in the workflow")]
     UnknownState(String),
+    #[error(
+        "priority `{value}` is not declared (expected one of: {})",
+        declared.join(", ")
+    )]
+    UnknownPriority {
+        value: String,
+        declared: Vec<String>,
+    },
     #[error("cannot move from `{from}` to `{to}`")]
     IllegalTransition { from: String, to: String },
     #[error("unknown field `{0}`")]

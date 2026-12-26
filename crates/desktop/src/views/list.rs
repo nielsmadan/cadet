@@ -12,8 +12,9 @@ use crate::service::{ProjectSnapshot, TaskRow, project_display_name};
 use crate::state::{AppModel, NavTarget, SmartView, TaskGroup};
 use crate::theme::CadetPalette;
 use crate::views::glyphs::{
-    backend_pill, clickable, due_color, format_due_label, kbd_hint, priority_icon, priority_label,
-    project_monogram, state_status_category, status_glyph, svg_icon, task_status_category,
+    backend_pill, clickable, due_color, format_due_label, kbd_hint, priority_label,
+    priority_list_mark, project_monogram, state_status_category, status_glyph, svg_icon,
+    task_status_category,
 };
 use crate::window::CadetWindow;
 
@@ -338,7 +339,7 @@ fn render_filter_bar(
     };
 
     let is_project_view = matches!(model.nav, NavTarget::Project(_));
-    let priority_text = match model.filter.priority {
+    let priority_text = match &model.filter.priority {
         Some(p) => format!("Priority: {}", priority_label(p)),
         None => "Priority".to_string(),
     };
@@ -841,7 +842,10 @@ fn render_task_row(
         .as_deref()
         .map(|raw| format_due_label(raw, today));
     let due_tint = due_color(row, palette);
-    let priority = row.summary.priority;
+    let priorities = cfg
+        .map(|c| &c.priorities)
+        .unwrap_or_else(|| cadet_core::Priorities::standard());
+    let priority = &row.summary.priority;
 
     let row_id = format!("task-row-{}-{}", row.project_id, row.summary.uid);
     h_flex()
@@ -1015,7 +1019,7 @@ fn render_task_row(
                             .child(label),
                     )
                 })
-                .child(priority_icon(priority, palette, 13.)),
+                .child(priority_list_mark(priority, priorities, palette)),
         )
         .into_any_element()
 }

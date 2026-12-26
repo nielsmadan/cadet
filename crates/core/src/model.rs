@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -47,20 +48,61 @@ impl fmt::Display for TaskKey {
 
 pub type State = String;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub enum Priority {
-    High,
-    #[default]
-    Normal,
-    Low,
-}
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Priority(Cow<'static, str>);
 
 impl Priority {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::High => "high",
-            Self::Normal => "normal",
-            Self::Low => "low",
+    #[allow(non_upper_case_globals)]
+    pub const High: Self = Self(Cow::Borrowed("high"));
+    #[allow(non_upper_case_globals)]
+    pub const Normal: Self = Self(Cow::Borrowed("normal"));
+    #[allow(non_upper_case_globals)]
+    pub const Low: Self = Self(Cow::Borrowed("low"));
+
+    pub fn new(name: impl Into<String>) -> Self {
+        let name = name.into();
+        match name.as_str() {
+            "high" => Self::High,
+            "normal" => Self::Normal,
+            "low" => Self::Low,
+            _ => Self(Cow::Owned(name)),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_legacy(&self) -> bool {
+        matches!(self.as_str(), "high" | "normal" | "low")
+    }
+}
+
+impl Default for Priority {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+impl fmt::Display for Priority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<String> for Priority {
+    fn from(s: String) -> Self {
+        Self::new(s)
+    }
+}
+
+impl From<&str> for Priority {
+    fn from(s: &str) -> Self {
+        match s {
+            "high" => Self::High,
+            "normal" => Self::Normal,
+            "low" => Self::Low,
+            other => Self(Cow::Owned(other.to_string())),
         }
     }
 }

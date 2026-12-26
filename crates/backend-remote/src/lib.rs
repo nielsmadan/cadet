@@ -1,6 +1,7 @@
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, Observed, ProjectConfig, PutOptions,
-    RemoteTransferLookup, Revision, Snapshot, Task, TaskKey, TaskUid, revision,
+    RemoteTransferLookup, Revision, Snapshot, Task, TaskKey, TaskUid,
+    UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE, revision,
 };
 use cadet_remote_protocol::{
     COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
@@ -34,6 +35,15 @@ struct CachedConfig {
     version: i64,
     toml: String,
     config: ProjectConfig,
+    supports_custom_priorities: Option<bool>,
+}
+
+struct FetchedConfig {
+    toml: String,
+    version: i64,
+    config: ProjectConfig,
+    supports_transfer: Option<bool>,
+    supports_custom_priorities: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -331,7 +341,12 @@ impl RemoteBackend {
                 self.checks_operations
                     .store(payload.checks_operations, Ordering::Relaxed);
                 let cfg = self.parse_config(&payload.config_toml)?;
-                self.store_cached_config(payload.version, payload.config_toml, cfg);
+                self.store_cached_config(
+                    payload.version,
+                    payload.config_toml,
+                    cfg,
+                    Some(payload.supports_custom_priorities),
+                );
                 Ok(true)
             }
             404 => {
@@ -373,21 +388,21 @@ impl RemoteBackend {
 
         let summary: ProjectSummaryDto = self.server.read_json(resp)?;
         let cfg = self.parse_config(&summary.config_toml)?;
-        self.store_cached_config(summary.config_version, summary.config_toml, cfg);
+        self.store_cached_config(summary.config_version, summary.config_toml, cfg, None);
         Ok(())
     }
 
     pub fn load_project_toml(&self) -> Result<(String, i64), BackendError> {
-        let (toml, version, _, _) = self.fetch_project_config()?;
-        Ok((toml, version))
+        let fetched = self.fetch_project_config()?;
+        Ok((fetched.toml, fetched.version))
     }
 
     pub fn load_project_config_fresh(&self) -> Result<(ProjectConfig, bool), BackendError> {
-        let (_, _, cfg, supports_transfer) = self.fetch_project_config_with(None, false, true)?;
-        let supports_transfer = supports_transfer.ok_or_else(|| {
+        let fetched = self.fetch_project_config_with(None, false, true)?;
+        let supports_transfer = fetched.supports_transfer.ok_or_else(|| {
             BackendError::Io("remote server did not return a fresh project config".into())
         })?;
-        Ok((cfg, supports_transfer))
+        Ok((fetched.config, supports_transfer))
     }
 
     pub fn save_project_toml(
@@ -395,6 +410,16 @@ impl RemoteBackend {
         config_toml: &str,
         expected_version: Option<i64>,
     ) -> Result<i64, BackendError> {
+        if let Ok(cfg) = ProjectConfig::parse(config_toml)
+            && !cfg.priorities.is_default()
+        {
+            let fetched = self.fetch_project_config_with(None, false, false)?;
+            if !fetched.supports_custom_priorities.unwrap_or(false) {
+                return Err(BackendError::Refused(
+                    UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE.into(),
+                ));
+            }
+        }
         let url = self.config_endpoint();
         let body = UpdateProjectConfigRequest {
             config_toml: config_toml.to_string(),
@@ -418,7 +443,12 @@ impl RemoteBackend {
         self.checks_operations
             .store(payload.checks_operations, Ordering::Relaxed);
         let cfg = self.parse_config(&payload.config_toml)?;
-        self.store_cached_config(payload.version, payload.config_toml, cfg);
+        self.store_cached_config(
+            payload.version,
+            payload.config_toml,
+            cfg,
+            Some(payload.supports_custom_priorities),
+        );
         Ok(payload.version)
     }
 
@@ -433,9 +463,7 @@ impl RemoteBackend {
         .map_err(|err| self.server.map_transport_error(err))
     }
 
-    fn fetch_project_config(
-        &self,
-    ) -> Result<(String, i64, ProjectConfig, Option<bool>), BackendError> {
+    fn fetch_project_config(&self) -> Result<FetchedConfig, BackendError> {
         let cached_version = self
             .config_cache
             .read()
@@ -450,7 +478,7 @@ impl RemoteBackend {
         if_none_match_version: Option<i64>,
         allow_retry: bool,
         check_transfer: bool,
-    ) -> Result<(String, i64, ProjectConfig, Option<bool>), BackendError> {
+    ) -> Result<FetchedConfig, BackendError> {
         let url = self.config_endpoint();
         let mut req = self
             .server
@@ -472,12 +500,13 @@ impl RemoteBackend {
                     if let Some(cached) = cache.as_ref()
                         && cached.version == expected
                     {
-                        return Ok((
-                            cached.toml.clone(),
-                            cached.version,
-                            cached.config.clone(),
-                            None,
-                        ));
+                        return Ok(FetchedConfig {
+                            toml: cached.toml.clone(),
+                            version: cached.version,
+                            config: cached.config.clone(),
+                            supports_transfer: None,
+                            supports_custom_priorities: cached.supports_custom_priorities,
+                        });
                     }
                 }
                 if allow_retry {
@@ -492,13 +521,19 @@ impl RemoteBackend {
                 self.checks_operations
                     .store(payload.checks_operations, Ordering::Relaxed);
                 let cfg = self.parse_config(&payload.config_toml)?;
-                self.store_cached_config(payload.version, payload.config_toml.clone(), cfg.clone());
-                Ok((
-                    payload.config_toml,
+                self.store_cached_config(
                     payload.version,
-                    cfg,
-                    Some(payload.supports_transfer),
-                ))
+                    payload.config_toml.clone(),
+                    cfg.clone(),
+                    Some(payload.supports_custom_priorities),
+                );
+                Ok(FetchedConfig {
+                    toml: payload.config_toml,
+                    version: payload.version,
+                    config: cfg,
+                    supports_transfer: Some(payload.supports_transfer),
+                    supports_custom_priorities: Some(payload.supports_custom_priorities),
+                })
             }
             _ => {
                 let bytes = read_error_body(&mut resp);
@@ -519,7 +554,13 @@ impl RemoteBackend {
         format!("{}/tasks/{}", self.project_url(), uid.as_str())
     }
 
-    fn store_cached_config(&self, version: i64, toml: String, config: ProjectConfig) {
+    fn store_cached_config(
+        &self,
+        version: i64,
+        toml: String,
+        config: ProjectConfig,
+        supports_custom_priorities: Option<bool>,
+    ) {
         let mut cache = self.config_cache.write().unwrap_or_else(|e| e.into_inner());
         if cache
             .as_ref()
@@ -531,11 +572,29 @@ impl RemoteBackend {
             version,
             toml,
             config,
+            supports_custom_priorities,
         });
     }
 
     fn clear_cached_config(&self) {
         *self.config_cache.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn cached_config_and_support(&self) -> Result<(ProjectConfig, bool), BackendError> {
+        if let Some(cached) = self
+            .config_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && let Some(supported) = cached.supports_custom_priorities
+        {
+            return Ok((cached.config.clone(), supported));
+        }
+        let fetched = self.fetch_project_config_with(None, false, false)?;
+        Ok((
+            fetched.config,
+            fetched.supports_custom_priorities.unwrap_or(false),
+        ))
     }
 
     fn parse_config(&self, toml: &str) -> Result<ProjectConfig, BackendError> {
@@ -545,11 +604,11 @@ impl RemoteBackend {
         })
     }
 
-    fn get_with_timeout(
+    fn get_response_with_timeout(
         &self,
         uid: TaskUid,
         timeout: Option<Duration>,
-    ) -> Result<Option<Task>, BackendError> {
+    ) -> Result<Option<(Task, bool)>, BackendError> {
         let url = self.task_url(&uid);
         let req = self
             .server
@@ -579,11 +638,22 @@ impl RemoteBackend {
 
         let payload: GetTaskResponse = self.server.read_json(resp)?;
         let path = payload.task.uid.clone();
+        let priority_undeclared = payload.priority_undeclared;
         let task = Task::try_from(payload.task).map_err(|reason| BackendError::Malformed {
             path,
             reason: self.server.redact(&reason),
         })?;
-        Ok(Some(task))
+        Ok(Some((task, priority_undeclared)))
+    }
+
+    fn get_with_timeout(
+        &self,
+        uid: TaskUid,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Task>, BackendError> {
+        Ok(self
+            .get_response_with_timeout(uid, timeout)?
+            .map(|(t, _)| t))
     }
 
     fn confirm_put(&self, sent: &Task, allow_reallocated_key: bool) -> Option<Revision> {
@@ -647,8 +717,7 @@ impl RemoteBackend {
 
 impl Backend for RemoteBackend {
     fn load_project(&self) -> Result<ProjectConfig, BackendError> {
-        let (_, _, cfg, _) = self.fetch_project_config()?;
-        Ok(cfg)
+        Ok(self.fetch_project_config()?.config)
     }
 
     fn load_project_fresh_for_transfer(&self) -> Result<(ProjectConfig, bool), BackendError> {
@@ -662,6 +731,12 @@ impl Backend for RemoteBackend {
 
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
         self.get_with_timeout(uid, self.read_timeout)
+    }
+
+    fn raw_priority(&self, uid: TaskUid) -> Result<Option<Option<String>>, BackendError> {
+        Ok(self
+            .get_response_with_timeout(uid, self.read_timeout)?
+            .map(|(task, undeclared)| (!undeclared).then(|| task.priority.as_str().to_string())))
     }
 
     fn check_ownership(&self, _uid: TaskUid) -> Result<(), BackendError> {
@@ -703,10 +778,22 @@ impl Backend for RemoteBackend {
         expected: Option<Revision>,
         options: PutOptions,
     ) -> Result<Revision, BackendError> {
+        let (cfg, supports_custom) = self.cached_config_and_support()?;
+        if !supports_custom && !task.priority.is_legacy() {
+            return Err(BackendError::Refused(
+                UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE.into(),
+            ));
+        }
         let url = self.task_url(&task.uid);
         let is_transfer = options.transfer_from.is_some();
+        let dto = if supports_custom {
+            TaskDto::from_task(&task, &cfg.priorities)
+        } else {
+            TaskDto::from_task_legacy(&task)
+                .map_err(|_| BackendError::Refused(UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE.into()))?
+        };
         let body = PutTaskRequest {
-            task: TaskDto::from(&task),
+            task: dto,
             expected_revision: expected.map(|r| r.as_str().to_string()),
             operation: Some(WriteOperationDto::from(options.operation)),
             normalize_due_spelling: options.normalize_due_spelling,
@@ -915,6 +1002,10 @@ impl Backend for RemoteBackend {
         self.checks_operations.load(Ordering::Relaxed)
     }
 
+    fn supports_custom_priorities(&self) -> Result<bool, BackendError> {
+        Ok(self.cached_config_and_support()?.1)
+    }
+
     fn is_remote(&self) -> bool {
         true
     }
@@ -971,7 +1062,9 @@ impl RemoteBackend {
             req = req.header(COMMAND_HEADER, id.as_str());
         }
         if let Some(rev) = expected {
-            req = req.query("expected_revision", rev.as_str());
+            req = req
+                .query("expected_revision", rev.as_str())
+                .query("strict_revision", "true");
         }
         let expected_key_str = expected_key.as_ref().map(TaskKey::to_string);
         if let Some(key_str) = expected_key_str.as_deref() {
@@ -1284,8 +1377,8 @@ mod tests {
         let cfg_v1 = ProjectConfig::parse(toml_v1).unwrap();
         let cfg_v2 = ProjectConfig::parse(toml_v2).unwrap();
 
-        backend.store_cached_config(2, toml_v2.into(), cfg_v2);
-        backend.store_cached_config(1, toml_v1.into(), cfg_v1);
+        backend.store_cached_config(2, toml_v2.into(), cfg_v2, Some(true));
+        backend.store_cached_config(1, toml_v1.into(), cfg_v1, Some(false));
 
         let guard = backend.config_cache.read().unwrap();
         let cached = guard.as_ref().unwrap();
@@ -1417,7 +1510,7 @@ mod tests {
             from_key: "WRK-1".into(),
             project: "../evil".into(),
             key: "EVL-1".into(),
-            task: Box::new(TaskDto::from(&sample)),
+            task: Box::new(TaskDto::from_task_legacy(&sample).unwrap()),
             hops: Vec::new(),
         };
         assert!(matches!(

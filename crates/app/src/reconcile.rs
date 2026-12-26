@@ -256,6 +256,14 @@ pub enum AppError {
     )]
     UndeclaredState { tasks: Vec<TaskKey>, state: String },
     #[error(
+        "undo would give {} the priority `{priority}`, which this project does not have — nothing \
+         was changed", keys(.tasks)
+    )]
+    UndeclaredPriority {
+        tasks: Vec<TaskKey>,
+        priority: String,
+    },
+    #[error(
         "project `{project}` has no task key numbers left: the next key would have to be above {exhausted}, the largest a key number can be"
     )]
     KeySpaceExhausted { project: String, exhausted: u32 },
@@ -298,7 +306,9 @@ impl AppError {
         use crate::git::GitError::{ChangedSince, Unrecorded};
         matches!(
             self,
-            Self::UndeclaredState { .. } | Self::Git(ChangedSince(_) | Unrecorded { .. })
+            Self::UndeclaredState { .. }
+                | Self::UndeclaredPriority { .. }
+                | Self::Git(ChangedSince(_) | Unrecorded { .. })
         )
     }
 

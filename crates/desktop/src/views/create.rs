@@ -494,6 +494,13 @@ impl QuickCreateView {
             },
         ));
 
+        let initial_priority = ctx
+            .projects
+            .get(selected_project_idx)
+            .and_then(|p| p.config.as_ref())
+            .map(|c| c.priorities.default_priority())
+            .unwrap_or(Priority::Normal);
+
         let mut this = Self {
             projects: ctx.projects,
             selected_project_idx,
@@ -510,7 +517,7 @@ impl QuickCreateView {
             shorthand_preview: Ok((String::new(), String::new(), Vec::new())),
             title_error: None,
             state: initial_state,
-            priority: Priority::Normal,
+            priority: initial_priority,
             due_input,
             no_due: false,
             due_preview: Ok(None),
@@ -594,16 +601,25 @@ impl QuickCreateView {
         cx.notify();
     }
 
+    pub fn set_priority(&mut self, priority: Priority, cx: &mut Context<Self>) {
+        self.priority = priority;
+        cx.notify();
+    }
+
     pub fn sync_projects(&mut self, projects: Vec<CreateProjectOption>, cx: &mut Context<Self>) {
         let mut prev = self.selected_project().clone();
         self.projects = projects;
         if let Some(idx) = self.projects.iter().position(|p| p.id == prev.id) {
             self.selected_project_idx = idx;
             self.retained_unavailable_project = None;
-            if let Some(cfg) = self.projects[idx].config.as_ref()
-                && !cfg.workflow.states.iter().any(|s| s == &self.state)
-            {
-                self.state = cfg.workflow.initial.clone();
+            if let Some(cfg) = self.projects[idx].config.as_ref() {
+                if !cfg.workflow.states.iter().any(|s| s == &self.state) {
+                    self.state = cfg.workflow.initial.clone();
+                }
+                self.priority = cfg
+                    .priorities
+                    .resolve(self.priority.as_str())
+                    .unwrap_or_else(|| cfg.priorities.default_priority());
             }
             self.refresh_due_preview(cx);
         } else {
@@ -679,7 +695,7 @@ impl QuickCreateView {
             body: self.body_textarea.read(cx).value().to_string(),
             literal: self.literal,
             state: self.state.clone(),
-            priority: self.priority,
+            priority: self.priority.clone(),
             due_raw: self.due_input.read(cx).value().to_string(),
             no_due: self.no_due,
             selected_tags: self.selected_tags.clone(),
@@ -743,7 +759,16 @@ impl QuickCreateView {
                 .map(|c| c.workflow.initial.clone())
                 .unwrap_or_else(|| "todo".to_string());
         }
-        self.priority = snapshot.priority;
+        self.priority = self
+            .selected_project()
+            .config
+            .as_ref()
+            .map(|c| {
+                c.priorities
+                    .resolve(snapshot.priority.as_str())
+                    .unwrap_or_else(|| c.priorities.default_priority())
+            })
+            .unwrap_or(Priority::Normal);
         self.literal = snapshot.literal;
         self.no_due = snapshot.no_due;
         self.selected_tags = snapshot.selected_tags;
@@ -792,7 +817,7 @@ impl QuickCreateView {
     }
 
     pub fn selected_priority(&self) -> Priority {
-        self.priority
+        self.priority.clone()
     }
 
     pub fn no_due(&self) -> bool {
@@ -1000,6 +1025,11 @@ impl QuickCreateView {
         if idx >= self.projects.len() {
             return;
         }
+        let prev_default = self.projects[self.selected_project_idx]
+            .config
+            .as_ref()
+            .map(|c| c.priorities.default_priority())
+            .unwrap_or(Priority::Normal);
         if let Some(retained_id) = self.retained_unavailable_project.as_deref()
             && self.projects[idx].id != retained_id
             && let Some(removed_idx) = self.projects.iter().position(|p| p.id == retained_id)
@@ -1016,6 +1046,13 @@ impl QuickCreateView {
             .as_ref()
             .map(|c| c.workflow.initial.clone())
             .unwrap_or_else(|| "todo".to_string());
+        self.priority = match self.projects[idx].config.as_ref().map(|c| &c.priorities) {
+            Some(p) if self.priority != prev_default => p
+                .resolve(self.priority.as_str())
+                .unwrap_or_else(|| p.default_priority()),
+            Some(p) => p.default_priority(),
+            None => Priority::Normal,
+        };
         self.active_popover = None;
         self.form_error = None;
         self.rebuild_required_fields(window, cx);
@@ -1365,7 +1402,7 @@ impl QuickCreateView {
             state: Some(self.state.clone()),
             due,
             no_due: self.no_due,
-            priority: Some(self.priority),
+            priority: Some(self.priority.clone()),
             tags: self.selected_tags.iter().cloned().collect(),
             fields,
         };
@@ -1577,19 +1614,27 @@ impl QuickCreateView {
                     });
                 },
             ))
-            .child(pill_button(
-                "create-priority-pill",
-                self.active_popover == Some(CreatePopover::Priority),
-                palette,
-                priority_icon(self.priority, palette, 12.),
-                priority_label(self.priority).to_string(),
-                palette.text_primary,
-                move |window, cx| {
-                    let _ = weak_prio.update(cx, |this, cx| {
-                        this.toggle_popover(CreatePopover::Priority, window, cx);
-                    });
-                },
-            ))
+            .child({
+                let priorities = self
+                    .selected_project()
+                    .config
+                    .as_ref()
+                    .map(|c| &c.priorities)
+                    .unwrap_or_else(|| cadet_core::Priorities::standard());
+                pill_button(
+                    "create-priority-pill",
+                    self.active_popover == Some(CreatePopover::Priority),
+                    palette,
+                    priority_icon(&self.priority, priorities, palette, 12.),
+                    priority_label(&self.priority).to_string(),
+                    palette.text_primary,
+                    move |window, cx| {
+                        let _ = weak_prio.update(cx, |this, cx| {
+                            this.toggle_popover(CreatePopover::Priority, window, cx);
+                        });
+                    },
+                )
+            })
             .child(pill_button(
                 "create-due-pill",
                 self.active_popover == Some(CreatePopover::Due),
@@ -1722,12 +1767,19 @@ impl QuickCreateView {
                     .into_any_element()
             }
             CreatePopover::Priority => {
-                const PRIOS: [Priority; 3] = [Priority::High, Priority::Normal, Priority::Low];
+                let priorities = self
+                    .selected_project()
+                    .config
+                    .as_ref()
+                    .map(|c| &c.priorities)
+                    .unwrap_or_else(|| cadet_core::Priorities::standard());
                 v_flex()
                     .gap(px(2.))
-                    .children(PRIOS.iter().map(|&prio| {
+                    .children(priorities.values.iter().map(|value| {
+                        let prio = Priority::from(value.clone());
                         let is_selected = prio == self.priority;
-                        let label = priority_label(prio);
+                        let label = priority_label(&prio);
+                        let prio_click = prio.clone();
                         let weak = cx.weak_entity();
                         h_flex()
                             .id(format!("create-priority-opt-{label}"))
@@ -1745,12 +1797,12 @@ impl QuickCreateView {
                             .hover(|s| s.bg(palette.surface_hover))
                             .on_click(move |_, _, cx| {
                                 let _ = weak.update(cx, |this, cx| {
-                                    this.priority = prio;
+                                    this.priority = prio_click.clone();
                                     this.active_popover = None;
                                     cx.notify();
                                 });
                             })
-                            .child(priority_icon(prio, palette, 13.))
+                            .child(priority_icon(&prio, priorities, palette, 13.))
                             .child(
                                 div()
                                     .text_size(px(12.))

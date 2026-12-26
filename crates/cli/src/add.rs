@@ -1,14 +1,14 @@
 use super::{
-    AssignmentMode, Priority, Project, Registry, apply_assignment, load_config_with_remote,
-    priority_label, reject_duplicate_names, reject_flag_collisions,
+    AssignmentMode, Project, Registry, apply_assignment, load_config_with_remote,
+    reject_duplicate_names, reject_flag_collisions,
 };
 use crate::prompt::{self, PromptInput};
 use cadet_app::{
     TaskChanges, TaskDraft, check_title, extract_description_tags, extract_tags, parse_message,
-    parse_priority, parse_tag,
+    parse_priority_for, parse_tag,
 };
 use cadet_backend_remote::RemoteBackend;
-use cadet_core::{FieldValue, ProjectConfig, resolve_due};
+use cadet_core::{FieldValue, Priority, ProjectConfig, resolve_due};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
@@ -19,7 +19,7 @@ pub struct Options {
     pub due: Option<String>,
     pub no_due: bool,
     pub tags: Vec<String>,
-    pub priority: Option<Priority>,
+    pub priority: Option<String>,
     pub state: Option<String>,
     pub set: Vec<String>,
     pub body_file: Option<String>,
@@ -186,7 +186,12 @@ fn resolve_seed(
     let description = scratch.body.take().unwrap_or(description);
     check_title(&title)?;
     let state = scratch.state.take().or(options.state);
-    let priority = scratch.priority.take().or(options.priority);
+    let flag_priority = options
+        .priority
+        .as_deref()
+        .map(|raw| parse_priority_for(raw, &cfg.priorities))
+        .transpose()?;
+    let priority = scratch.priority.take().or(flag_priority);
     let explicit_tags = scratch.tags.take().unwrap_or(options.tags);
     let assigned_due = match scratch.due.take() {
         Some(Some(spec)) => Some(spec),
@@ -342,18 +347,24 @@ fn collect<R: BufRead, W: Write>(
     seed.due_spec = due.clone();
 
     if due.is_none() {
-        let mut default = priority_label(seed.priority.unwrap_or_default()).to_string();
+        let mut default = seed
+            .priority
+            .as_ref()
+            .map(|p| p.as_str())
+            .unwrap_or(&cfg.priorities.default)
+            .to_string();
         loop {
             match ask(reader, writer, "Priority", Some(&default))? {
                 PromptInput::Eof => return cancelled(writer),
-                PromptInput::DefaultAccepted => match parse_priority(&default) {
+                PromptInput::DefaultAccepted => match parse_priority_for(&default, &cfg.priorities)
+                {
                     Ok(priority) => {
                         seed.priority = Some(priority);
                         break;
                     }
                     Err(error) => show_error(writer, &error)?,
                 },
-                PromptInput::Value(raw) => match parse_priority(&raw) {
+                PromptInput::Value(raw) => match parse_priority_for(&raw, &cfg.priorities) {
                     Ok(priority) => {
                         seed.priority = Some(priority);
                         break;
@@ -501,7 +512,7 @@ fn ask<R: BufRead, W: Write>(
 }
 
 fn show_error<W: Write>(writer: &mut W, error: &str) -> Result<(), String> {
-    writeln!(writer, "  error: {error}").map_err(|e| e.to_string())
+    writeln!(writer, "  error: {}", crate::terminal_safe(error)).map_err(|e| e.to_string())
 }
 
 fn cancelled<W: Write, T>(writer: &mut W) -> Result<Option<T>, String> {
@@ -648,7 +659,7 @@ terminal = ["done"]
     fn command_line_values_are_editable_wizard_defaults() {
         let mut input = options(&["[bug] Original | Old description"]);
         input.interactive = true;
-        input.priority = Some(Priority::Low);
+        input.priority = Some("low".into());
         input.tags = vec!["frontend".into()];
         let (result, shown) = run(
             input,

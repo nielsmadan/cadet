@@ -11,8 +11,8 @@ mod source;
 mod transfer;
 
 use cadet_app::{
-    App, AppError, Draft, ReconcileReport, RejectReason, TaskChanges, check_title, parse_priority,
-    parse_tag, render_field_value,
+    App, AppError, Draft, ReconcileReport, RejectReason, TaskChanges, check_title,
+    parse_priority_for, parse_tag, render_field_value,
 };
 use cadet_backend_remote::RemoteBackend;
 use cadet_core::{
@@ -34,23 +34,6 @@ struct Cli {
     project: Option<String>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
-}
-
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
-enum PriorityArg {
-    High,
-    Normal,
-    Low,
-}
-
-impl From<PriorityArg> for Priority {
-    fn from(p: PriorityArg) -> Self {
-        match p {
-            PriorityArg::High => Priority::High,
-            PriorityArg::Normal => Priority::Normal,
-            PriorityArg::Low => Priority::Low,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -119,9 +102,9 @@ enum Cmd {
         /// Tag to attach, repeatable
         #[arg(long = "tag", value_parser = parse_tag)]
         tags: Vec<String>,
-        /// Priority
-        #[arg(long, value_enum, ignore_case = true)]
-        priority: Option<PriorityArg>,
+        /// Priority, defaults to the project's default priority (by default: high, normal, low)
+        #[arg(long)]
+        priority: Option<String>,
         /// Initial state, defaults to the workflow's initial state
         #[arg(long)]
         state: Option<String>,
@@ -164,9 +147,9 @@ enum Cmd {
         /// Only tasks with this tag, repeatable (AND'd)
         #[arg(long = "tag", value_parser = parse_tag)]
         tags: Vec<String>,
-        /// Only tasks at this priority
-        #[arg(long, value_enum, ignore_case = true)]
-        priority: Option<PriorityArg>,
+        /// Only tasks at this priority (by default: high, normal, low)
+        #[arg(long)]
+        priority: Option<String>,
         /// Only tasks due today, in the next week, or already overdue
         #[arg(long, value_enum, ignore_case = true)]
         due: Option<DueArg>,
@@ -245,6 +228,9 @@ enum Cmd {
         /// State to use in the target project for tasks whose state does not fit there
         #[arg(long, conflicts_with = "cancel")]
         state: Option<String>,
+        /// Priority to use in the target project for tasks whose priority does not fit there
+        #[arg(long, conflicts_with = "cancel")]
+        priority: Option<String>,
         /// Drop custom fields whose name, type, or value does not fit the target project
         #[arg(long, conflicts_with = "cancel")]
         drop_fields: bool,
@@ -825,10 +811,6 @@ fn parse_project_config(
     ProjectConfig::parse(src).map_err(|e| BackendError::malformed_project_config(config_path, e))
 }
 
-fn priority_label(p: Priority) -> &'static str {
-    p.as_str()
-}
-
 #[derive(Clone, Copy)]
 enum AssignmentMode {
     NewTask,
@@ -850,7 +832,7 @@ struct ListOptions {
     all: bool,
     states: Vec<String>,
     tags: Vec<String>,
-    priority: Option<PriorityArg>,
+    priority: Option<String>,
     due: Option<DueArg>,
     due_before: Option<String>,
     due_after: Option<String>,
@@ -875,6 +857,7 @@ fn nothing_cached(
 struct ListedTasks {
     rows: Vec<TaskSummary>,
     dependencies: BTreeMap<String, Vec<Dependency>>,
+    default_priority: Priority,
     cached: bool,
     as_of_ms: Option<i64>,
     warnings: Vec<String>,
@@ -906,13 +889,22 @@ fn filtered_tasks(
         tasks.retain(|task| TaskUid::parse(&task.uid).is_some_and(|uid| uids.contains(&uid)));
     }
     let dependencies = app.list_dependencies(&mut tasks, options.eligible)?;
+    let default_priority = project_default_priority(app);
     Ok(ListedTasks {
         rows: tasks,
         dependencies,
+        default_priority,
         cached: false,
         as_of_ms: None,
         warnings,
     })
+}
+
+fn project_default_priority(app: &App) -> Priority {
+    app.load_cached_project()
+        .or_else(|_| app.load_project())
+        .map(|cfg| cfg.priorities.default_priority())
+        .unwrap_or(Priority::Normal)
 }
 
 fn require_complete_ownership_scan(report: &ReconcileReport) -> Result<(), &'static str> {
@@ -932,11 +924,12 @@ fn list_filter(
     options: &ListOptions,
     today: jiff::civil::Date,
 ) -> Result<TaskFilter, Box<dyn std::error::Error>> {
-    let cfg = if options.states.is_empty() && options.fields.is_empty() {
-        None
-    } else {
-        Some(load_config_for_app(project, app)?)
-    };
+    let cfg =
+        if options.states.is_empty() && options.fields.is_empty() && options.priority.is_none() {
+            None
+        } else {
+            Some(load_config_for_app(project, app)?)
+        };
     list_filter_with_config(options, today, cfg.as_ref().map(|(c, d)| (c, d.as_str())))
 }
 
@@ -983,21 +976,30 @@ fn list_filter_with_config(
             return Err(msg.into());
         }
     }
-    if let Some((cfg, _)) = cfg {
-        for state in &options.states {
-            if !cfg.workflow.states.contains(state) {
-                return Err(UnmatchedFilter(format!(
-                    "unknown state `{state}` — declared state(s): {}",
-                    cfg.workflow.states.join(", ")
-                ))
-                .into());
+    let resolved_priority = match (cfg, &options.priority) {
+        (Some((cfg, _)), raw) => {
+            for state in &options.states {
+                if !cfg.workflow.states.contains(state) {
+                    return Err(UnmatchedFilter(format!(
+                        "unknown state `{state}` — declared state(s): {}",
+                        cfg.workflow.states.join(", ")
+                    ))
+                    .into());
+                }
             }
+            raw.as_deref()
+                .map(|raw| {
+                    parse_priority_for(raw, &cfg.priorities)
+                        .map_err(|err| Box::<dyn std::error::Error>::from(UnmatchedFilter(err)))
+                })
+                .transpose()?
         }
-    }
+        (None, _) => None,
+    };
     let mut filter = TaskFilter {
         states: options.states.clone(),
         tags: options.tags.clone(),
-        priority: options.priority.map(Priority::from),
+        priority: resolved_priority,
         due_before,
         due_after,
         fields: Vec::new(),
@@ -1120,6 +1122,7 @@ fn list_cached(
         Ok(ListedTasks {
             rows,
             dependencies,
+            default_priority: cfg.priorities.default_priority(),
             cached: false,
             as_of_ms,
             warnings: Vec::new(),
@@ -1195,9 +1198,11 @@ fn show_task(
             ..live
         };
         let dependencies = app.task_dependencies(&t)?;
+        let default_priority = project_default_priority(app);
         Ok(ShowOutcome::Rendered(format_show(
             &project.id,
             &t,
+            &default_priority,
             &dependencies,
             json,
             false,
@@ -1234,20 +1239,27 @@ fn show_task_cached(
         OfflineReason::Unreachable(s) | OfflineReason::ProjectUnavailable(s) => s.as_str(),
         OfflineReason::BusyLock => "project is in use by another Cadet command",
     };
-    let (t, dependencies, as_of_ms) = app.read_together(|| {
+    let (t, default_priority, dependencies, as_of_ms) = app.read_together(|| {
         // Check cached config first so a never-synced project reports NoCachedProject instead of NoSuchKey.
-        app.load_cached_project()
+        let cfg = app
+            .load_cached_project()
             .map_err(|err| nothing_cached(project, reason_text, err.into()))?;
         let k = parse_key_cached(app, raw_key)?;
         let t = app.get_cached_by_key(&k)?;
         let dependencies = app.cached_task_dependencies(&t)?;
         let as_of_ms = app.last_sync_ms()?;
-        Ok::<_, Box<dyn std::error::Error>>((t, dependencies, as_of_ms))
+        Ok::<_, Box<dyn std::error::Error>>((
+            t,
+            cfg.priorities.default_priority(),
+            dependencies,
+            as_of_ms,
+        ))
     })?;
     collect_offline_warning(project, as_of_ms, false, reason, stderr);
     format_show(
         &project.id,
         &t,
+        &default_priority,
         &dependencies,
         json,
         true,
@@ -1274,13 +1286,13 @@ fn render_transferred_show(
             task,
         } => {
             let mut stderr = Vec::new();
-            let (live_task, deps, warnings) = if resolved.from_standalone_remote {
-                (*task, Vec::new(), Vec::new())
+            let (live_task, default_priority, deps, warnings) = if resolved.from_standalone_remote {
+                (*task, Priority::Normal, Vec::new(), Vec::new())
             } else {
                 match find_project(reg, &target_id)? {
                     Some(target_project) => {
                         let lock = lock_project(reg, &target_project)?;
-                        type LiveDetail = (Task, Vec<Dependency>, Vec<String>);
+                        type LiveDetail = (Task, Priority, Vec<Dependency>, Vec<String>);
                         let res = (|| -> Result<LiveDetail, Box<dyn std::error::Error>> {
                             let app = open_app_with_remote(
                                 reg,
@@ -1294,19 +1306,21 @@ fn render_transferred_show(
                             collect_warnings(&app, &mut stderr);
                             let live = app.get_by_uid(&resolved.uid)?.unwrap_or(*task);
                             let deps = app.task_dependencies(&live)?;
-                            Ok((live, deps, warnings))
+                            let default_priority = project_default_priority(&app);
+                            Ok((live, default_priority, deps, warnings))
                         })();
                         drop(lock);
                         output::write_stderr_lines(&stderr);
                         res?
                     }
-                    None => (*task, Vec::new(), Vec::new()),
+                    None => (*task, Priority::Normal, Vec::new(), Vec::new()),
                 }
             };
             let _ = target_key;
             let stdout = format_show(
                 &target_id,
                 &live_task,
+                &default_priority,
                 &deps,
                 json,
                 false,
@@ -1340,9 +1354,11 @@ fn render_transferred_show(
                 collect_warnings(&app, &mut stderr);
                 if let Some(live) = app.get_by_uid(&resolved.uid)? {
                     let deps = app.task_dependencies(&live)?;
+                    let default_priority = project_default_priority(&app);
                     return Ok(RemoteHopOutcome::Rendered(format_show(
                         &target_id,
                         &live,
+                        &default_priority,
                         &deps,
                         json,
                         false,
@@ -1412,6 +1428,7 @@ fn render_transferred_show(
 fn format_show(
     project_id: &str,
     t: &Task,
+    default_priority: &Priority,
     dependencies: &[Dependency],
     json: bool,
     cached: bool,
@@ -1449,13 +1466,9 @@ fn format_show(
         format_args!("{}  {}", t.key, terminal_safe(&t.title)),
     );
     let mut rows = vec![("state".to_string(), t.state.clone())];
-    // `normal` is every task's default, so a line for it would appear
-    // on every task and say nothing.
-    if t.priority != Priority::Normal {
-        rows.push((
-            "priority".to_string(),
-            priority_label(t.priority).to_string(),
-        ));
+    // Omit the project's default priority so it does not repeat on every task.
+    if &t.priority != default_priority {
+        rows.push(("priority".to_string(), t.priority.as_str().to_string()));
     }
     if let Some(d) = &t.due {
         rows.push(("due".to_string(), d.clone()));
@@ -1498,15 +1511,20 @@ fn column_width<'a>(min: usize, values: impl Iterator<Item = &'a str>) -> usize 
         .max(min)
 }
 
+#[cfg(test)]
 fn task_rows(tasks: &[TaskSummary]) -> Vec<String> {
-    let show_priority = tasks.iter().any(|t| t.priority != Priority::Normal);
+    task_rows_with_default(tasks, &Priority::Normal)
+}
+
+fn task_rows_with_default(tasks: &[TaskSummary], default_priority: &Priority) -> Vec<String> {
+    let show_priority = tasks.iter().any(|t| &t.priority != default_priority);
     let rows = tasks
         .iter()
         .map(|t| {
-            let priority = if t.priority == Priority::Normal {
-                ""
+            let priority = if &t.priority == default_priority {
+                String::new()
             } else {
-                priority_label(t.priority)
+                terminal_safe(t.priority.as_str())
             };
             (
                 t.key.to_string(),
@@ -1518,7 +1536,7 @@ fn task_rows(tasks: &[TaskSummary]) -> Vec<String> {
         .collect::<Vec<_>>();
     let key_width = column_width(10, rows.iter().map(|(key, _, _, _)| key.as_str()));
     let state_width = column_width(8, rows.iter().map(|(_, state, _, _)| state.as_str()));
-    let priority_width = column_width(5, rows.iter().map(|(_, _, priority, _)| *priority));
+    let priority_width = column_width(5, rows.iter().map(|(_, _, priority, _)| priority.as_str()));
 
     rows.into_iter()
         .map(|(key, state, priority, title)| {
@@ -1594,7 +1612,10 @@ fn format_list(
 }
 
 fn push_task_rows(out: &mut String, tasks: &ListedTasks) {
-    for (row, task) in task_rows(&tasks.rows).into_iter().zip(&tasks.rows) {
+    for (row, task) in task_rows_with_default(&tasks.rows, &tasks.default_priority)
+        .into_iter()
+        .zip(&tasks.rows)
+    {
         output::push_line(out, format_args!("{row}"));
         if let Some(dependencies) = tasks.dependencies.get(&task.uid) {
             for dependency in dependencies {
@@ -2058,7 +2079,7 @@ fn apply_assignment(
             changes.title = Some(raw.to_string());
         }
         "state" => changes.state = Some(raw.to_string()),
-        "priority" => changes.priority = Some(parse_priority(raw)?),
+        "priority" => changes.priority = Some(parse_priority_for(raw, &cfg.priorities)?),
         "due" => {
             if raw.is_empty() {
                 changes.due = Some(None);
@@ -2787,7 +2808,7 @@ fn run_in_project(
                 due,
                 no_due,
                 tags,
-                priority: priority.map(Priority::from),
+                priority,
                 state,
                 set,
                 body_file,
@@ -2850,6 +2871,7 @@ fn run_in_project(
         to,
         dry_run,
         state,
+        priority,
         drop_fields,
         cancel,
         leave_copy,
@@ -2874,6 +2896,7 @@ fn run_in_project(
                 to,
                 dry_run,
                 state,
+                priority,
                 drop_fields,
                 cancel,
                 leave_copy,

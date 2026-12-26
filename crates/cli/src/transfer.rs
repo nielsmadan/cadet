@@ -7,7 +7,7 @@ use crate::{
 use cadet_app::{
     AlreadyMoved, App, AppError, CancelResult, OpenTransfer, TaskPlan, TransferDestination,
     TransferExecutionReport, TransferOptions, TransferPlan, TransferRunner, TransferStage,
-    TransferredItem, cancel_open_transfer_with_options, check_task_compatibility_with_extras,
+    TransferredItem, cancel_open_transfer_with_options, check_task_compatibility_with_priority,
     execute_transfer_plan, load_all_open_transfers, topological_order,
 };
 use cadet_backend_remote::RemoteBackend;
@@ -24,6 +24,7 @@ pub(crate) struct TransferArgs {
     pub to: Option<String>,
     pub dry_run: bool,
     pub state: Option<String>,
+    pub priority: Option<String>,
     pub drop_fields: bool,
     pub cancel: bool,
     pub leave_copy: bool,
@@ -108,6 +109,9 @@ struct PreviewTaskOutput {
     state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     state_from: Option<String>,
+    priority: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority_from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     owner: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -120,6 +124,8 @@ struct PreviewTaskOutput {
     missing_required_fields: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     state_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     due_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,6 +163,9 @@ struct MovedItemOutput {
     state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     state_from: Option<String>,
+    priority: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority_from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     owner: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -449,6 +458,20 @@ pub(crate) fn run(
         )
         .into());
     }
+    let target_priority_override = match &args.priority {
+        Some(raw) => match dst_cfg.priorities.resolve(raw) {
+            Some(resolved) => Some(resolved.to_string()),
+            None => {
+                return Err(format!(
+                    "priority `{raw}` is not declared in target project `{}` (declared: {})",
+                    target.id,
+                    dst_cfg.priorities.values.join(", ")
+                )
+                .into());
+            }
+        },
+        None => None,
+    };
 
     let mut items = Vec::new();
     for resolved in source_data.resolved {
@@ -462,19 +485,29 @@ pub(crate) fn run(
             } => {
                 if let Some(intent) = resuming.as_deref() {
                     cadet_app::check_resume_state_option(intent, args.state.as_deref())?;
+                    cadet_app::check_resume_priority_option(
+                        intent,
+                        target_priority_override.as_deref(),
+                    )?;
                 }
                 let effective_state = args.state.as_deref().or_else(|| {
                     resuming
                         .as_deref()
                         .and_then(|i| i.state_override.as_deref())
                 });
+                let effective_priority = target_priority_override.as_deref().or_else(|| {
+                    resuming
+                        .as_deref()
+                        .and_then(|i| i.priority_override.as_deref())
+                });
                 let effective_drop =
                     args.drop_fields || resuming.as_deref().is_some_and(|i| i.drop_fields);
-                let mut plan = check_task_compatibility_with_extras(
+                let mut plan = check_task_compatibility_with_priority(
                     &task,
                     &source_data.src_cfg,
                     &dst_cfg,
                     effective_state,
+                    effective_priority,
                     effective_drop,
                     &source_extras,
                     target_supports_raw,
@@ -487,6 +520,10 @@ pub(crate) fn run(
             SourceItem::ResumeSourceRemoved { intent } => {
                 let intent = *intent;
                 cadet_app::check_resume_state_option(&intent, args.state.as_deref())?;
+                cadet_app::check_resume_priority_option(
+                    &intent,
+                    target_priority_override.as_deref(),
+                )?;
                 let target_task = match intent.target_task.as_ref() {
                     Some(saved) => saved.to_task()?,
                     None => {
@@ -523,6 +560,14 @@ pub(crate) fn run(
                     target_state: target_task.state.clone(),
                     state_mapped: intent.state_mapped_from.is_some(),
                     state_error: None,
+                    source_priority: intent
+                        .priority_mapped_from
+                        .clone()
+                        .map(cadet_core::Priority::from)
+                        .unwrap_or_else(|| target_task.priority.clone()),
+                    target_priority: target_task.priority.clone(),
+                    priority_mapped: intent.priority_mapped_from.is_some(),
+                    priority_error: None,
                     owner,
                     compatible_fields: target_task.fields.clone(),
                     dropped_fields: Vec::new(),
@@ -567,6 +612,10 @@ pub(crate) fn run(
                     target_state: String::new(),
                     state_mapped: false,
                     state_error: None,
+                    source_priority: cadet_core::Priority::Normal,
+                    target_priority: cadet_core::Priority::Normal,
+                    priority_mapped: false,
+                    priority_error: None,
                     owner: None,
                     compatible_fields: BTreeMap::new(),
                     dropped_fields: Vec::new(),
@@ -645,6 +694,7 @@ pub(crate) fn run(
     };
     let options = TransferOptions {
         state_override: args.state,
+        priority_override: target_priority_override,
         drop_fields: args.drop_fields,
         stop_after: None,
     };
@@ -1312,6 +1362,10 @@ fn print_preview(
                     title: item.title.clone(),
                     state: item.target_state.clone(),
                     state_from: item.state_mapped.then(|| item.source_state.clone()),
+                    priority: item.target_priority.as_str().to_string(),
+                    priority_from: item
+                        .priority_mapped
+                        .then(|| item.source_priority.as_str().to_string()),
                     owner: item.owner.clone(),
                     dropped_fields: item
                         .dropped_fields
@@ -1342,6 +1396,7 @@ fn print_preview(
                         .collect(),
                     missing_required_fields: item.missing_required_fields.clone(),
                     state_error: item.state_error.clone(),
+                    priority_error: item.priority_error.clone(),
                     due_error: item.due_error.clone(),
                     validation_error: item.validation_error.clone(),
                     already_moved_to: item
@@ -1382,6 +1437,13 @@ fn print_preview(
                 terminal_safe(&item.target_state),
             ));
         }
+        if item.priority_mapped && item.priority_error.is_none() {
+            notes.push(format!(
+                "priority: {} -> {}",
+                terminal_safe(item.source_priority.as_str()),
+                terminal_safe(item.target_priority.as_str()),
+            ));
+        }
         if let Some(owner) = &item.owner {
             notes.push(format!("claimed by {}", terminal_safe(owner)));
         }
@@ -1408,6 +1470,9 @@ fn print_preview(
         );
         if let Some(err) = &item.state_error {
             output::push_line(&mut out, format_args!("  state: {}", terminal_safe(err)));
+        }
+        if let Some(err) = &item.priority_error {
+            output::push_line(&mut out, format_args!("  priority: {}", terminal_safe(err)));
         }
         if let Some(err) = &item.due_error {
             output::push_line(&mut out, format_args!("  due: {}", terminal_safe(err)));
@@ -1466,6 +1531,13 @@ fn format_transferred_line(
             terminal_safe(&item.state)
         ));
     }
+    if let Some(from) = &item.priority_from {
+        notes.push(format!(
+            "priority: {} -> {}",
+            terminal_safe(from),
+            terminal_safe(item.priority.as_str())
+        ));
+    }
     if let Some(owner) = &item.owner {
         notes.push(format!("claimed by {}", terminal_safe(owner)));
     }
@@ -1511,6 +1583,8 @@ fn print_run_json(report: &TransferExecutionReport) -> Result<(), Box<dyn std::e
                 title: item.title.clone(),
                 state: item.state.clone(),
                 state_from: item.state_from.clone(),
+                priority: item.priority.as_str().to_string(),
+                priority_from: item.priority_from.clone(),
                 owner: item.owner.clone(),
                 dropped_fields: item.dropped_fields.clone(),
                 already_moved: item.already_moved,

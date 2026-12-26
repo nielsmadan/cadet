@@ -129,6 +129,11 @@ pub trait Backend {
     fn save_project(&self, cfg: ProjectConfig) -> Result<(), BackendError>;
 
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError>;
+    fn raw_priority(&self, uid: TaskUid) -> Result<Option<Option<String>>, BackendError> {
+        Ok(self
+            .get(uid)?
+            .map(|task| Some(task.priority.as_str().to_string())))
+    }
     // Every place that holds one of these tasks. A file that was copied is there twice.
     fn find_all(&self, uids: Vec<TaskUid>) -> Result<Vec<StoredTask>, BackendError> {
         let found = uids.into_iter().map(|uid| {
@@ -208,6 +213,10 @@ pub trait Backend {
         true
     }
 
+    fn supports_custom_priorities(&self) -> Result<bool, BackendError> {
+        Ok(true)
+    }
+
     fn is_remote(&self) -> bool {
         false
     }
@@ -262,6 +271,7 @@ pub trait Backend {
         _source_text: &str,
         _dropped_fields: &[String],
         _state_mapped: bool,
+        _priority_mapped: bool,
     ) -> Result<Option<Task>, BackendError> {
         Ok(None)
     }
@@ -280,6 +290,7 @@ pub trait Backend {
         _source_text: String,
         _dropped_fields: Vec<String>,
         _state_mapped: bool,
+        _priority_mapped: bool,
         _expected: Option<Revision>,
         _create_new: bool,
     ) -> Result<Revision, BackendError> {

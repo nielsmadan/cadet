@@ -1,4 +1,5 @@
 use crate::error::CoreError;
+use crate::model::Priority;
 
 pub const RESERVED_FIELDS: &[&str] = &[
     "uid",
@@ -195,6 +196,207 @@ fn str_vec(item: &toml_edit::Item, k: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Priorities {
+    pub values: Vec<String>,
+    pub default: String,
+}
+
+impl Default for Priorities {
+    fn default() -> Self {
+        Self {
+            values: vec!["high".into(), "normal".into(), "low".into()],
+            default: "normal".into(),
+        }
+    }
+}
+
+pub fn validate_priority_name(name: &str) -> Result<(), CoreError> {
+    if name.trim().is_empty() {
+        return Err(CoreError::ConfigParse(
+            "priority name must not be empty".into(),
+        ));
+    }
+    if name.trim() != name {
+        return Err(CoreError::ConfigParse(format!(
+            "priority name `{name}` must not have leading or trailing whitespace"
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(CoreError::ConfigParse(format!(
+            "priority name `{name}` must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+pub const UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE: &str =
+    "this server does not support custom priority values; update `cadet-server` on the server";
+
+pub fn priority_to_legacy_i64(p: &Priority, priorities: &Priorities) -> i64 {
+    match priorities.legacy_priority(p).as_str() {
+        "high" => 0,
+        "low" => 2,
+        _ => 1,
+    }
+}
+
+pub fn priority_from_legacy_i64(v: i64) -> Priority {
+    match v {
+        0 => Priority::High,
+        2 => Priority::Low,
+        _ => Priority::Normal,
+    }
+}
+
+pub fn raw_stored_priority(legacy_col: i64, side: Option<(&str, i64)>) -> Priority {
+    match side {
+        Some((name, recorded_legacy)) if recorded_legacy == legacy_col => Priority::from(name),
+        _ => priority_from_legacy_i64(legacy_col),
+    }
+}
+
+pub fn resolve_stored_priority(
+    legacy_col: i64,
+    side: Option<(&str, i64)>,
+    priorities: &Priorities,
+) -> Priority {
+    let raw = raw_stored_priority(legacy_col, side);
+    priorities
+        .resolve(raw.as_str())
+        .unwrap_or_else(|| priorities.default_priority())
+}
+
+impl Priorities {
+    pub fn standard() -> &'static Self {
+        static STANDARD: std::sync::OnceLock<Priorities> = std::sync::OnceLock::new();
+        STANDARD.get_or_init(Self::default)
+    }
+
+    pub fn eq_name(a: &str, b: &str) -> bool {
+        if a.is_ascii() && b.is_ascii() {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a.to_lowercase() == b.to_lowercase()
+        }
+    }
+
+    pub fn from_toml_item(item: &toml_edit::Item) -> Result<Self, CoreError> {
+        let Some(tbl) = item.as_table_like() else {
+            return Err(CoreError::ConfigParse("priorities must be a table".into()));
+        };
+        let values_item = tbl
+            .get("values")
+            .ok_or_else(|| CoreError::ConfigParse("priorities.values is required".into()))?;
+        let arr = values_item.as_array().ok_or_else(|| {
+            CoreError::ConfigParse("priorities.values must be an array of strings".into())
+        })?;
+        let values: Vec<String> = arr
+            .iter()
+            .map(|entry| {
+                entry.as_str().map(str::to_string).ok_or_else(|| {
+                    CoreError::ConfigParse("priorities.values must contain only strings".into())
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let default = tbl
+            .get("default")
+            .ok_or_else(|| CoreError::ConfigParse("priorities.default is required".into()))?
+            .as_str()
+            .ok_or_else(|| CoreError::ConfigParse("priorities.default must be a string".into()))?
+            .to_string();
+        let priorities = Self { values, default };
+        priorities.validate()?;
+        Ok(priorities)
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.values.is_empty() {
+            return Err(CoreError::ConfigParse(
+                "priorities.values must not be empty".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for value in &self.values {
+            validate_priority_name(value)?;
+            let folded = value.to_lowercase();
+            if !seen.insert(folded) {
+                return Err(CoreError::ConfigParse(format!(
+                    "duplicate priority `{value}` (names must be unique ignoring case)"
+                )));
+            }
+        }
+        validate_priority_name(&self.default)?;
+        if !self.values.contains(&self.default) {
+            return Err(CoreError::ConfigParse(format!(
+                "priorities.default `{}` is not listed in priorities.values ({})",
+                self.default,
+                self.values.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.values == ["high", "normal", "low"] && self.default == "normal"
+    }
+
+    pub fn default_priority(&self) -> Priority {
+        Priority::from(self.default.as_str())
+    }
+
+    pub fn resolve(&self, input: &str) -> Option<Priority> {
+        self.values
+            .iter()
+            .find(|v| Self::eq_name(v, input))
+            .map(|v| Priority::from(v.as_str()))
+    }
+
+    pub fn position_ignore_case(&self, input: &str) -> Option<usize> {
+        self.values.iter().position(|v| Self::eq_name(v, input))
+    }
+
+    pub fn contains(&self, p: &Priority) -> bool {
+        self.values.iter().any(|v| v == p.as_str())
+    }
+
+    pub fn contains_str(&self, name: &str) -> bool {
+        self.values.iter().any(|v| v == name)
+    }
+
+    pub fn position(&self, p: &Priority) -> Option<usize> {
+        self.values.iter().position(|v| v == p.as_str())
+    }
+
+    pub fn default_index(&self) -> usize {
+        self.values
+            .iter()
+            .position(|v| v == &self.default)
+            .unwrap_or(0)
+    }
+
+    pub fn rank(&self, p: &Priority) -> i64 {
+        let default_idx = self.default_index() as i64;
+        match self.position(p) {
+            Some(idx) => (idx as i64) - default_idx,
+            None => 0,
+        }
+    }
+
+    pub fn legacy_priority(&self, p: &Priority) -> Priority {
+        match self.rank(p).cmp(&0) {
+            std::cmp::Ordering::Less => Priority::High,
+            std::cmp::Ordering::Equal => Priority::Normal,
+            std::cmp::Ordering::Greater => Priority::Low,
+        }
+    }
+
+    pub fn write_into(&self, tbl: &mut toml_edit::Table) {
+        tbl["values"] = toml_edit::value(to_array(&self.values));
+        tbl["default"] = toml_edit::value(self.default.as_str());
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectConfig {
     pub id: String,
@@ -204,6 +406,7 @@ pub struct ProjectConfig {
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub workflow: Workflow,
+    pub priorities: Priorities,
     pub defaults: Defaults,
     pub fields: Vec<FieldDef>,
     pub require_hold_reason: bool,
@@ -228,6 +431,10 @@ impl ProjectConfig {
             .ok_or_else(|| CoreError::ConfigParse("missing [workflow] table".into()))?;
 
         let workflow = Workflow::from_toml_item(wf_item)?;
+        let priorities = match doc.get("priorities") {
+            Some(item) => Priorities::from_toml_item(item)?,
+            None => Priorities::default(),
+        };
         let defaults = match doc.get("defaults") {
             Some(item) => Defaults::from_toml_item(item)?,
             None => Defaults::default(),
@@ -340,6 +547,7 @@ impl ProjectConfig {
             include: tasks.map(|t| str_vec(t, "include")).unwrap_or_default(),
             exclude: tasks.map(|t| str_vec(t, "exclude")).unwrap_or_default(),
             workflow,
+            priorities,
             defaults,
             fields,
             require_hold_reason,
@@ -371,6 +579,12 @@ impl ProjectConfig {
         let mut workflow = toml_edit::Table::new();
         self.workflow.write_into(&mut workflow);
         doc["workflow"] = toml_edit::Item::Table(workflow);
+
+        if !self.priorities.is_default() {
+            let mut priorities = toml_edit::Table::new();
+            self.priorities.write_into(&mut priorities);
+            doc["priorities"] = toml_edit::Item::Table(priorities);
+        }
 
         if !self.defaults.is_empty() {
             let mut defaults = toml_edit::Table::new();
@@ -681,6 +895,7 @@ doing = ["done"]
                 terminal: vec!["done".into()],
                 transitions,
             },
+            priorities: Priorities::default(),
             defaults: Defaults {
                 due: Some("+7d".into()),
             },
@@ -758,6 +973,7 @@ doing = ["done"]
                 terminal: vec!["closed".into()],
                 transitions: Default::default(),
             },
+            priorities: Priorities::default(),
             defaults: Defaults::default(),
             fields: vec![],
             require_hold_reason: false,
@@ -767,6 +983,81 @@ doing = ["done"]
         assert!(!rendered.contains("[defaults]"), "{rendered}");
         assert!(!rendered.contains("[[fields]]"), "{rendered}");
         assert!(!rendered.contains("[rules]"), "{rendered}");
+        assert!(!rendered.contains("[priorities]"), "{rendered}");
         assert_eq!(ProjectConfig::parse(&rendered).unwrap(), cfg);
+    }
+
+    #[test]
+    fn priorities_config_parses_ranks_projects_and_validates() {
+        let cfg = ProjectConfig::parse(
+            r#"
+[project]
+id = "p"
+name = "P"
+prefix = "P"
+[workflow]
+states = ["todo", "done"]
+initial = "todo"
+terminal = ["done"]
+[priorities]
+values = ["max", "high", "normal", "low", "someday"]
+default = "normal"
+"#,
+        )
+        .unwrap();
+        assert!(!cfg.priorities.is_default());
+        assert_eq!(cfg.priorities.default_priority(), Priority::Normal);
+        assert_eq!(cfg.priorities.resolve("MAX"), Some(Priority::from("max")));
+        assert_eq!(cfg.priorities.resolve("unknown"), None);
+
+        let three = Priorities::default();
+        assert_eq!(cfg.priorities.rank(&Priority::from("max")), -2);
+        assert_eq!(cfg.priorities.rank(&Priority::High), -1);
+        assert_eq!(three.rank(&Priority::High), -1);
+        assert_eq!(cfg.priorities.rank(&Priority::Normal), 0);
+        assert_eq!(cfg.priorities.rank(&Priority::Low), 1);
+        assert_eq!(cfg.priorities.rank(&Priority::from("someday")), 2);
+
+        assert_eq!(
+            cfg.priorities.legacy_priority(&Priority::from("max")),
+            Priority::High
+        );
+        assert_eq!(
+            cfg.priorities.legacy_priority(&Priority::Normal),
+            Priority::Normal
+        );
+        assert_eq!(
+            cfg.priorities.legacy_priority(&Priority::from("someday")),
+            Priority::Low
+        );
+
+        let rendered = cfg.render_toml();
+        assert!(rendered.contains("[priorities]"), "{rendered}");
+        assert_eq!(ProjectConfig::parse(&rendered).unwrap(), cfg);
+
+        for bad in [
+            "values = []\ndefault = \"normal\"",
+            "values = [\"high\", \"HIGH\"]\ndefault = \"high\"",
+            "values = [\"Höchste\", \"HÖCHSTE\"]\ndefault = \"Höchste\"",
+            "values = [\"high\", \"low\"]\ndefault = \"normal\"",
+            "values = [\" high \"]\ndefault = \" high \"",
+            "values = [\"high\\nlow\"]\ndefault = \"high\\nlow\"",
+        ] {
+            let src = format!(
+                "[project]\nid = \"p\"\nprefix = \"P\"\n[workflow]\nstates = [\"todo\"]\ninitial = \"todo\"\n[priorities]\n{bad}\n"
+            );
+            assert!(
+                ProjectConfig::parse(&src).is_err(),
+                "expected invalid priorities to fail: {bad}"
+            );
+        }
+
+        let unicode = Priorities {
+            values: vec!["Höchste".into(), "Normal".into()],
+            default: "Normal".into(),
+        };
+        assert_eq!(unicode.resolve("HÖCHSTE"), Some(Priority::from("Höchste")));
+        assert_eq!(unicode.position_ignore_case("höchste"), Some(0));
+        assert!(Priorities::eq_name("Höchste", "HÖCHSTE"));
     }
 }

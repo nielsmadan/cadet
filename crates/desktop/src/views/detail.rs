@@ -2505,12 +2505,12 @@ fn render_properties_sidebar(
                             h_flex()
                                 .gap(px(6.))
                                 .items_center()
-                                .child(priority_icon(task.priority, palette, 13.))
+                                .child(priority_icon(&task.priority, &cfg.priorities, palette, 13.))
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .text_color(palette.text_primary)
-                                        .child(priority_label(task.priority)),
+                                        .child(priority_label(&task.priority)),
                                 )
                                 .into_any_element(),
                             !blocked,

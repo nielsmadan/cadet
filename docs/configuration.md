@@ -387,6 +387,15 @@ required = false
   tasks; `terminal` states are hidden from `cadet ls` unless `--all` or `--state` is given.
   Without a `[workflow.transitions]` table any move is allowed; with one, a state missing
   from it can move nowhere. Creating a task in a declared state is allowed, subject to project rules.
+- **`[priorities]`** *(optional)*: `values` (highest first) and `default` (must appear in
+  `values`). Omitting the table gives `values = ["high", "normal", "low"]` with
+  `default = "normal"`. Names follow the same rules as state names and must be unique ignoring
+  case; input ignores case and stores the declared spelling. Unknown priority values in task files
+  or databases read as the project's default and stay untouched until priority is explicitly set.
+  Across projects (such as the desktop app's cross-project views), priorities order
+  by distance from each project's own default (`high` one step above default ties across projects,
+  and a value two steps above default sorts above both). An invalid `[priorities]` table fails to
+  load and names the config file.
 - **`[rules] require_hold_reason = true`** requires a nonblank `hold_reason` when a task is created in or moves into the state named `blocked`. Declare `hold_reason` as an optional `string` or `text` custom field, and set it with `--set hold_reason=...` on creation or `cadet set` before moving. The rule is off by default. Existing blocked tasks remain editable and can leave that state without a reason. Administrative batch moves check all affected tasks before writing.
 
   ```toml
@@ -459,3 +468,25 @@ leaves the workflow unchanged. Within one Cadet home, a workflow edit holds the 
 checks the workflow, finds and moves affected tasks, and writes the final state list.
 Interactive removal releases the lock while asking for a destination and checks the
 workflow and tasks again after the answer.
+
+## Changing priorities
+
+Use `cadet project priority ls|add|rm|rename|set-default` to manage a project's `[priorities]`
+table:
+
+- `add <value> [--after <p> | --before <p>]` inserts a priority value in the list (defaulting to
+  last / lowest).
+- `rm <value> [--move-to <p>]` refuses while tasks hold `<value>` unless `--move-to` is given
+  (or answered at a terminal). The project's default priority cannot be removed until another
+  default is set.
+- `rename <from> <to>` updates every task that holds `<from>` (leaving Markdown files without a
+  `priority:` line and tasks with undeclared priorities untouched).
+- `set-default <value>` changes this project's default priority for new tasks and for tasks with an
+  omitted or undeclared priority (unlike `cadet project state set-default`, it affects only this
+  project, not future projects).
+
+As with states, priority commands run on the machine that stores the project (local backends and
+standalone servers; configured servers refuse remote config edits). `cadet undo` does not take back
+changes to `project.toml`, so after `rename` or `rm --move-to` it refuses to put tasks on a priority
+the project no longer has; declare the priority again first (or pass `--force` as the message says)
+to undo the move.

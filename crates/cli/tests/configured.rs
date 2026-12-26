@@ -1395,7 +1395,7 @@ fn a_client_that_cannot_say_it_sets_a_priority_leaves_an_unreadable_one() {
     let f = Fixture::new("markdown");
     let (file, text) = note_with_unreadable_values(&f);
     let read = f.fetch("WOR-1");
-    let mut next = cadet_remote_protocol::TaskDto::from(&read);
+    let mut next = cadet_remote_protocol::TaskDto::from_task_legacy(&read).unwrap();
     next.state = "doing".into();
     let sent = json!({
         "task": next,
@@ -1555,7 +1555,7 @@ fn write_whose_client_left_while_waiting_for_lock_is_not_started() {
     let mut put_task = before.clone();
     put_task.title = "should never land".into();
     let put_body = serde_json::to_vec(&cadet_remote_protocol::PutTaskRequest {
-        task: cadet_remote_protocol::TaskDto::from(&put_task),
+        task: cadet_remote_protocol::TaskDto::from_task_legacy(&put_task).unwrap(),
         expected_revision: Some(rev.as_str().to_string()),
         operation: Some(cadet_remote_protocol::WriteOperationDto::from(
             WriteOperation::Edit,

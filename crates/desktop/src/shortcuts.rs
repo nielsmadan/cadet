@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use cadet_app::{render_field_value, resolve_default_terminal_state};
-use cadet_core::{Priority, ProjectConfig};
+use cadet_core::{Priorities, Priority, ProjectConfig};
 use cadet_registry::BackendKind;
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, EntityId,
@@ -378,6 +378,7 @@ pub struct CommandFocusTask {
     pub info: CommandTaskInfo,
     pub allowed_transitions: Vec<String>,
     pub default_terminal_state: Option<String>,
+    pub priorities: Priorities,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -512,7 +513,7 @@ fn task_info_from_row(row: &TaskRow) -> CommandTaskInfo {
         project_prefix: row.project_prefix.clone(),
         title: row.summary.title.clone(),
         state: row.summary.state.clone(),
-        priority: row.summary.priority,
+        priority: row.summary.priority.clone(),
         tags: row.summary.tags.clone(),
         field_values: row
             .summary
@@ -541,7 +542,7 @@ fn focus_task_from_detail(detail: &TaskDetailData) -> CommandFocusTask {
         project_prefix: detail.config.prefix.clone(),
         title: detail.task.title.clone(),
         state: detail.task.state.clone(),
-        priority: detail.task.priority,
+        priority: detail.task.priority.clone(),
         tags: detail.task.tags.clone(),
         field_values: detail
             .task
@@ -557,17 +558,19 @@ fn focus_task_from_detail(detail: &TaskDetailData) -> CommandFocusTask {
 }
 
 fn focus_task(info: CommandTaskInfo, cfg: Option<&ProjectConfig>) -> CommandFocusTask {
-    let (allowed, default_terminal_state) = match cfg {
+    let (allowed, default_terminal_state, priorities) = match cfg {
         Some(cfg) => (
             allowed_transitions(cfg, &info.state),
             resolve_default_terminal_state(cfg).map(String::from),
+            cfg.priorities.clone(),
         ),
-        None => (Vec::new(), None),
+        None => (Vec::new(), None, Priorities::default()),
     };
     CommandFocusTask {
         info,
         allowed_transitions: allowed,
         default_terminal_state,
+        priorities,
     }
 }
 
@@ -750,16 +753,18 @@ impl CommandProvider for CadetCommandProvider {
                 ));
             }
 
-            for priority in [Priority::High, Priority::Normal, Priority::Low] {
+            for value in &focused.priorities.values {
+                let priority = Priority::from(value.clone());
                 if priority == task.priority {
                     continue;
                 }
-                let label = priority_label(priority);
+                let label = crate::views::glyphs::priority_label(&priority);
+                let label_lower = label.to_lowercase();
                 commands.push(make_command(
-                    format!("priority:{base_id}:{}", label.to_ascii_lowercase()),
+                    format!("priority:{base_id}:{label_lower}"),
                     format!("Set {key} Priority: {label}"),
                     Some(task.title.clone()),
-                    vec!["priority".into(), key.clone(), label.to_ascii_lowercase()],
+                    vec!["priority".into(), key.clone(), label_lower],
                     handler.clone(),
                     WindowCommand::SetTaskPriority {
                         task: task.task_ref.clone(),
@@ -847,14 +852,6 @@ impl CommandProvider for CadetCommandProvider {
         }
 
         commands
-    }
-}
-
-fn priority_label(priority: Priority) -> &'static str {
-    match priority {
-        Priority::High => "High",
-        Priority::Normal => "Normal",
-        Priority::Low => "Low",
     }
 }
 
@@ -2377,7 +2374,7 @@ mod tests {
             key: other.summary.key.clone(),
             state: other.summary.state.clone(),
             title: other.summary.title.clone(),
-            priority: other.summary.priority,
+            priority: other.summary.priority.clone(),
             due: other.summary.due.clone(),
             tags: other.summary.tags.clone(),
             depends_on: other.summary.depends_on.clone(),

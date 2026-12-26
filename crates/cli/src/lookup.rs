@@ -108,7 +108,7 @@ struct CurrentLiveKeys {
 
 enum RemoteProbeState {
     Ready {
-        backend: RemoteBackend,
+        backend: Box<RemoteBackend>,
         fresh_prefix: String,
         live_keys: Option<CurrentLiveKeys>,
     },
@@ -283,7 +283,7 @@ impl<'a> LookupCache<'a> {
                     };
                     match backend.load_project() {
                         Ok(cfg) => RemoteProbeState::Ready {
-                            backend,
+                            backend: Box::new(backend),
                             fresh_prefix: cfg.prefix,
                             live_keys: None,
                         },

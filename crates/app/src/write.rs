@@ -92,6 +92,13 @@ pub(crate) fn validate_blocked_entry(
     Ok(())
 }
 
+fn should_change_priority(raw_stored: Option<&str>, from: &Priority, to: &Priority) -> bool {
+    let Some(raw) = raw_stored else {
+        return false;
+    };
+    Priorities::eq_name(raw, from.as_str()) && raw != to.as_str()
+}
+
 /// `TaskFilter` compares `due` as a plain string, so every `due` Cadet writes
 /// must be its own canonical form. This is the only gate on that: `add_with`
 /// and `update` are the only places Cadet chooses a new `due`.
@@ -524,6 +531,12 @@ impl App {
 
     pub fn add_with(&self, draft: TaskDraft) -> Result<Task, AppError> {
         let cfg = self.backend.load_project()?;
+        let priority = draft
+            .priority
+            .unwrap_or_else(|| cfg.priorities.default_priority());
+        if !priority.is_legacy() && !self.backend.supports_custom_priorities()? {
+            return Err(BackendError::Refused(UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE.into()).into());
+        }
         let next = self.mint_next(&cfg.prefix, self.last_key_number()?)?;
         let now = Self::now();
         let task = Task {
@@ -538,7 +551,7 @@ impl App {
             created: now,
             updated: now,
             due: draft.due,
-            priority: draft.priority.unwrap_or_default(),
+            priority,
             tags: draft.tags,
             renumbered_from: None,
             possible_duplicate_of: None,
@@ -806,6 +819,12 @@ impl App {
         for (name, value) in &changes.fields {
             validate_field(name, value.as_ref(), cfg)?;
         }
+        if let Some(priority) = &changes.priority
+            && !priority.is_legacy()
+            && !self.backend.supports_custom_priorities()?
+        {
+            return Err(BackendError::Refused(UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE.into()).into());
+        }
         let previous = task.clone();
         let state_changed = changes.state.is_some();
         let normalize_due_spelling = changes.due.is_some();
@@ -935,6 +954,78 @@ impl App {
         match error {
             Some(error) => Err(error),
             None => Ok(moved),
+        }
+    }
+
+    pub fn task_holds_raw_priority(
+        &self,
+        uid: &TaskUid,
+        priority: &Priority,
+    ) -> Result<bool, AppError> {
+        let Some(raw) = self.backend.raw_priority(uid.clone())? else {
+            return Ok(false);
+        };
+        Ok(raw.is_some_and(|stored| Priorities::eq_name(&stored, priority.as_str())))
+    }
+
+    pub fn change_priorities(
+        &self,
+        keys: &[TaskKey],
+        from: &Priority,
+        to: &Priority,
+    ) -> Result<usize, AppError> {
+        let cfg = self.backend.load_project()?;
+        if !cfg.priorities.contains(to) {
+            return Err(CoreError::UnknownPriority {
+                value: to.as_str().to_string(),
+                declared: cfg.priorities.values.clone(),
+            }
+            .into());
+        }
+        if !to.is_legacy() && !self.backend.supports_custom_priorities()? {
+            return Err(BackendError::Refused(UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE.into()).into());
+        }
+        let resolved = self.resolve_batch(keys)?;
+        let mut tasks = Vec::new();
+        for task in resolved {
+            let raw = self.backend.raw_priority(task.uid.clone())?;
+            if raw.is_some_and(|stored| should_change_priority(stored.as_deref(), from, to)) {
+                tasks.push(task);
+            }
+        }
+        if tasks.is_empty() {
+            return Ok(0);
+        }
+        let keys = self.listed_keys(&tasks)?;
+        let what = format!("set priority {} -> {to}", joined(&keys));
+        let write = self.begin_write(&what, self.locations(&tasks));
+        let now = Self::now();
+        let mut updated = 0;
+        let mut error = None;
+        for task in &tasks {
+            let next = Task {
+                priority: to.clone(),
+                updated: now,
+                ..task.clone()
+            };
+            let options = PutOptions {
+                set: ["priority".to_string()].into(),
+                ..Default::default()
+            };
+            if let Err(e) = self.backend.put(next, Some(revision(task)), options) {
+                error = Some(partial("updated", &keys, updated, e.into()));
+                break;
+            }
+            updated += 1;
+        }
+        if updated > 0 {
+            let message = format!("set priority {updated} task(s) -> {to}");
+            write.record(&message, self.locations(&tasks[..updated]), None);
+            self.refresh_cache_or_warn();
+        }
+        match error {
+            Some(error) => Err(error),
+            None => Ok(updated),
         }
     }
 
@@ -1250,23 +1341,34 @@ impl App {
                 filter.matches(&FilterTarget {
                     state: &s.state,
                     due: s.due.as_deref(),
-                    priority: s.priority,
+                    priority: &s.priority,
                     tags: &s.tags,
                     fields: &s.fields,
                 })
             });
         }
-        // The declared state order is the column order, Trello-style. The
-        // sort is stable, so SQL's due/priority/key ordering survives inside
-        // each group; a state the workflow no longer declares sorts last,
-        // where `doctor` tells you to go looking for it. The store stays
-        // workflow-agnostic — it has no idea states are ordered.
-        rows.sort_by_key(|s| {
-            cfg.workflow
+        rows.sort_by(|a, b| {
+            let sa = cfg
+                .workflow
                 .states
                 .iter()
-                .position(|st| st == &s.state)
-                .unwrap_or(cfg.workflow.states.len())
+                .position(|st| st == &a.state)
+                .unwrap_or(cfg.workflow.states.len());
+            let sb = cfg
+                .workflow
+                .states
+                .iter()
+                .position(|st| st == &b.state)
+                .unwrap_or(cfg.workflow.states.len());
+            sa.cmp(&sb)
+                .then_with(|| a.due.is_none().cmp(&b.due.is_none()))
+                .then_with(|| a.due.cmp(&b.due))
+                .then_with(|| {
+                    cfg.priorities
+                        .rank(&a.priority)
+                        .cmp(&cfg.priorities.rank(&b.priority))
+                })
+                .then_with(|| a.key.number.cmp(&b.key.number))
         });
         Ok(rows)
     }
@@ -1317,30 +1419,60 @@ impl App {
         };
         let undo = git.plan_undo(force)?;
         if !force {
-            self.check_restored_states(&undo)?;
+            let cfg = self.backend.load_project()?;
+            check_restored_states(&undo, &cfg.workflow.states)?;
+            check_restored_priorities(&undo, &cfg.priorities)?;
         }
         Ok((git, undo))
     }
+}
 
-    // `project state rename` and `rm` change the workflow, which is not in the history.
-    fn check_restored_states(&self, undo: &Undo) -> Result<(), AppError> {
-        let declared = self.backend.load_project()?.workflow.states;
-        let mut stranded = undo.files().filter_map(|(next, _)| {
-            let state = front_value(next, "state")?;
-            let key = TaskKey::parse(&front_value(next, "key")?)?;
-            (!declared.contains(&state)).then_some((key, state))
-        });
-        let Some((key, state)) = stranded.next() else {
-            return Ok(());
-        };
-        let others = stranded.filter(|(_, other)| *other == state);
-        Err(AppError::UndeclaredState {
-            tasks: std::iter::once(key)
-                .chain(others.map(|(key, _)| key))
-                .collect(),
-            state,
-        })
-    }
+// `project state rename` and `rm` change the workflow, which is not in the history.
+fn check_restored_states(undo: &Undo, declared: &[String]) -> Result<(), AppError> {
+    let mut stranded = undo.files().filter_map(|(next, _)| {
+        let state = front_value(next, "state")?;
+        let key = TaskKey::parse(&front_value(next, "key")?)?;
+        (!declared.contains(&state)).then_some((key, state))
+    });
+    let Some((key, state)) = stranded.next() else {
+        return Ok(());
+    };
+    let others = stranded.filter(|(_, other)| *other == state);
+    Err(AppError::UndeclaredState {
+        tasks: std::iter::once(key)
+            .chain(others.map(|(key, _)| key))
+            .collect(),
+        state,
+    })
+}
+
+// `project priority rename` and `rm` change `[priorities]`, which is not in the history.
+fn check_restored_priorities(
+    undo: &Undo,
+    priorities: &cadet_core::Priorities,
+) -> Result<(), AppError> {
+    let mut stranded = undo.files().filter_map(|(next, now)| {
+        let priority = front_value(next, "priority").filter(|p| !p.trim().is_empty())?;
+        if priorities.resolve(&priority).is_some() {
+            return None;
+        }
+        if front_value(now, "priority")
+            .is_some_and(|current| cadet_core::Priorities::eq_name(&current, &priority))
+        {
+            return None;
+        }
+        let key = TaskKey::parse(&front_value(next, "key")?)?;
+        Some((key, priority))
+    });
+    let Some((key, priority)) = stranded.next() else {
+        return Ok(());
+    };
+    let others = stranded.filter(|(_, other)| cadet_core::Priorities::eq_name(other, &priority));
+    let mut tasks: Vec<TaskKey> = std::iter::once(key)
+        .chain(others.map(|(key, _)| key))
+        .collect();
+    tasks.sort();
+    Err(AppError::UndeclaredPriority { tasks, priority })
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@ pub mod configured;
 pub mod sqlite;
 mod sqlite_schema;
 
-use cadet_core::{Revision, Task, TaskKey, TaskUid, WriteOperation};
+use cadet_core::{Priorities, Revision, Task, TaskKey, TaskUid, WriteOperation};
 use cadet_remote_protocol::TransferLookupResponse;
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -19,15 +19,24 @@ pub struct ProjectRecord {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TaskWithPriorities {
+    pub task: Task,
+    pub priorities: Priorities,
+    pub priority_undeclared: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ScanResult {
     Snapshot {
         complete: bool,
         tasks: Vec<Task>,
+        priorities: Priorities,
         cursor: String,
     },
     Delta {
         upserts: Vec<Task>,
         deletes: Vec<TaskUid>,
+        priorities: Priorities,
         cursor: String,
     },
 }
@@ -39,6 +48,7 @@ pub struct WriteIntent {
     pub normalize_due_spelling: bool,
     pub set: BTreeSet<String>,
     pub transfer_from: Option<String>,
+    pub priority_from_client_name: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +87,9 @@ pub trait Storage: Send + Sync + 'static {
     fn supports_transfer(&self) -> bool {
         false
     }
+    fn supports_custom_priorities(&self) -> bool {
+        true
+    }
     fn check_transfer_readiness(
         &self,
         _project_id: &str,
@@ -112,6 +125,33 @@ pub trait Storage: Send + Sync + 'static {
         project_id: &str,
         prefix: &str,
     ) -> BoxFuture<'_, Result<u32, StorageError>>;
+    fn get_task_with_priorities(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+    ) -> BoxFuture<'_, Result<Option<TaskWithPriorities>, StorageError>> {
+        let project_id = project_id.to_string();
+        Box::pin(async move {
+            let task = self.get_task(&project_id, uid).await?;
+            let Some(task) = task else {
+                return Ok(None);
+            };
+            let record = self
+                .get_project(&project_id)
+                .await?
+                .ok_or_else(|| StorageError::ProjectNotFound(project_id.clone()))?;
+            let cfg = cadet_core::ProjectConfig::parse(&record.config_toml).map_err(|e| {
+                StorageError::Internal(format!(
+                    "invalid stored config for project `{project_id}`: {e}"
+                ))
+            })?;
+            Ok(Some(TaskWithPriorities {
+                task,
+                priorities: cfg.priorities,
+                priority_undeclared: false,
+            }))
+        })
+    }
     fn get_task(
         &self,
         project_id: &str,
@@ -137,6 +177,7 @@ pub trait Storage: Send + Sync + 'static {
         uid: TaskUid,
         expected: Option<Revision>,
         _expected_key: Option<TaskKey>,
+        _strict_revision: bool,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
         self.delete_task(project_id, uid, expected, command)

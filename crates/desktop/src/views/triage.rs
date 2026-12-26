@@ -349,6 +349,7 @@ impl Render for StatePickerView {
 pub fn open_priority_picker(
     ctx: TriageContext,
     row: TaskRow,
+    priorities: cadet_core::Priorities,
     on_pick: impl Fn(Priority, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -357,6 +358,7 @@ pub fn open_priority_picker(
     let view = cx.new(|cx| {
         PriorityPickerView::new(
             row.summary.priority,
+            priorities,
             ctx.palette,
             Rc::clone(&close_slot),
             Rc::new(on_pick),
@@ -384,6 +386,7 @@ pub fn open_priority_picker(
 
 pub struct PriorityPickerView {
     current: Priority,
+    priorities: cadet_core::Priorities,
     selected: usize,
     palette: CadetPalette,
     close: CloseSlot,
@@ -391,19 +394,21 @@ pub struct PriorityPickerView {
     focus_handle: FocusHandle,
 }
 
-const PRIORITIES: [Priority; 3] = [Priority::High, Priority::Normal, Priority::Low];
-
 impl PriorityPickerView {
     fn new(
         current: Priority,
+        priorities: cadet_core::Priorities,
         palette: CadetPalette,
         close: CloseSlot,
         on_pick: PickerCallback<Priority>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let selected = PRIORITIES.iter().position(|p| *p == current).unwrap_or(1);
+        let selected = priorities
+            .position_ignore_case(current.as_str())
+            .unwrap_or_else(|| priorities.default_index());
         Self {
             current,
+            priorities,
             selected,
             palette,
             close,
@@ -413,13 +418,13 @@ impl PriorityPickerView {
     }
 
     fn confirm(&self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(&priority) = PRIORITIES.get(idx) else {
+        let Some(value) = self.priorities.values.get(idx) else {
             return;
         };
         if let Some(close) = self.close.borrow().clone() {
             close(window, cx);
         }
-        (self.on_pick)(priority, window, cx);
+        (self.on_pick)(Priority::from(value.clone()), window, cx);
     }
 
     fn cancel(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -452,7 +457,8 @@ impl Render for PriorityPickerView {
                 let key = event.keystroke.key.as_str();
                 let _ = weak.update(cx, |this, cx| match key {
                     "j" | "down" => {
-                        this.selected = (this.selected + 1).min(PRIORITIES.len() - 1);
+                        this.selected =
+                            (this.selected + 1).min(this.priorities.values.len().saturating_sub(1));
                         cx.notify();
                         cx.stop_propagation();
                     }
@@ -472,52 +478,60 @@ impl Render for PriorityPickerView {
                     _ => {}
                 });
             })
-            .children(PRIORITIES.iter().enumerate().map(|(idx, &priority)| {
-                let is_selected = idx == self.selected;
-                let is_current = priority == self.current;
-                let weak_click = cx.weak_entity();
-                h_flex()
-                    .id(format!("priority-opt-{}", priority_label(priority)))
-                    .h(px(32.))
-                    .w_full()
-                    .px(px(10.))
-                    .gap(px(8.))
-                    .items_center()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .bg(if is_selected {
-                        palette.surface_selected
-                    } else {
-                        palette.surface_elevated
-                    })
-                    .hover(|s| s.bg(palette.surface_hover))
-                    .on_click(move |_, window, cx| {
-                        let _ = weak_click.update(cx, |this, cx| {
-                            this.confirm(idx, window, cx);
-                        });
-                    })
-                    .child(priority_icon(priority, &palette, 14.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(13.))
-                            .font_weight(if is_selected {
-                                FontWeight::MEDIUM
+            .children(
+                self.priorities
+                    .values
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, value)| {
+                        let priority = Priority::from(value.clone());
+                        let is_selected = idx == self.selected;
+                        let is_current = priority == self.current;
+                        let label = priority_label(&priority);
+                        let weak_click = cx.weak_entity();
+                        h_flex()
+                            .id(format!("priority-opt-{label}"))
+                            .h(px(32.))
+                            .w_full()
+                            .px(px(10.))
+                            .gap(px(8.))
+                            .items_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                palette.surface_selected
                             } else {
-                                FontWeight::NORMAL
+                                palette.surface_elevated
                             })
-                            .text_color(palette.text_primary)
-                            .child(priority_label(priority)),
-                    )
-                    .when(is_current, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(palette.text_muted)
-                                .child("Current"),
-                        )
-                    })
-            }))
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_click.update(cx, |this, cx| {
+                                    this.confirm(idx, window, cx);
+                                });
+                            })
+                            .child(priority_icon(&priority, &self.priorities, &palette, 14.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(13.))
+                                    .font_weight(if is_selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(palette.text_primary)
+                                    .child(label),
+                            )
+                            .when(is_current, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_muted)
+                                        .child("Current"),
+                                )
+                            })
+                    }),
+            )
     }
 }
 

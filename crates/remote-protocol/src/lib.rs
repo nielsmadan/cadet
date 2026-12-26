@@ -1,4 +1,6 @@
-use cadet_core::{FieldValue, Priority, Task, TaskKey, TaskUid, WriteOperation};
+use cadet_core::{
+    CoreError, FieldValue, Priorities, Priority, Task, TaskKey, TaskUid, WriteOperation,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,6 +62,8 @@ pub struct ProjectConfigResponse {
     pub checks_operations: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_transfer: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_custom_priorities: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,12 +90,16 @@ pub enum PriorityDto {
     Low,
 }
 
-impl From<Priority> for PriorityDto {
-    fn from(p: Priority) -> Self {
-        match p {
-            Priority::High => Self::High,
-            Priority::Normal => Self::Normal,
-            Priority::Low => Self::Low,
+impl PriorityDto {
+    pub fn from_priority(p: &Priority, priorities: &Priorities) -> Self {
+        Self::from_legacy(&priorities.legacy_priority(p))
+    }
+
+    pub fn from_legacy(p: &Priority) -> Self {
+        match p.as_str() {
+            "high" => Self::High,
+            "low" => Self::Low,
+            _ => Self::Normal,
         }
     }
 }
@@ -160,6 +168,8 @@ pub struct TaskDto {
     pub updated: String,
     pub due: Option<String>,
     pub priority: PriorityDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_name: Option<String>,
     pub tags: Vec<String>,
     pub renumbered_from: Option<String>,
     pub possible_duplicate_of: Option<String>,
@@ -168,8 +178,8 @@ pub struct TaskDto {
     pub body: String,
 }
 
-impl From<&Task> for TaskDto {
-    fn from(t: &Task) -> Self {
+impl TaskDto {
+    fn from_parts(t: &Task, priority: PriorityDto, priority_name: Option<String>) -> Self {
         Self {
             uid: t.uid.as_str().to_string(),
             key: t.key.to_string(),
@@ -178,7 +188,8 @@ impl From<&Task> for TaskDto {
             created: t.created.to_string(),
             updated: t.updated.to_string(),
             due: t.due.clone(),
-            priority: t.priority.into(),
+            priority,
+            priority_name,
             tags: t.tags.clone(),
             renumbered_from: t.renumbered_from.as_ref().map(TaskKey::to_string),
             possible_duplicate_of: t
@@ -193,6 +204,28 @@ impl From<&Task> for TaskDto {
                 .collect(),
             body: t.body.clone(),
         }
+    }
+
+    pub fn from_task(t: &Task, priorities: &Priorities) -> Self {
+        Self::from_parts(
+            t,
+            PriorityDto::from_priority(&t.priority, priorities),
+            Some(t.priority.as_str().to_string()),
+        )
+    }
+
+    pub fn from_task_legacy(t: &Task) -> Result<Self, CoreError> {
+        if !t.priority.is_legacy() {
+            return Err(CoreError::UnknownPriority {
+                value: t.priority.as_str().to_string(),
+                declared: vec!["high".into(), "normal".into(), "low".into()],
+            });
+        }
+        Ok(Self::from_parts(
+            t,
+            PriorityDto::from_legacy(&t.priority),
+            None,
+        ))
     }
 }
 
@@ -229,6 +262,14 @@ impl TryFrom<TaskDto> for Task {
                 FieldValue::try_from(val).map_err(|e| format!("field `{name}`: {e}"))?,
             );
         }
+        let priority = match dto.priority_name {
+            Some(name) => {
+                cadet_core::validate_priority_name(&name)
+                    .map_err(|e| format!("invalid priority_name `{name}`: {e}"))?;
+                Priority::from(name)
+            }
+            None => Priority::from(dto.priority),
+        };
         Ok(Self {
             uid,
             key,
@@ -237,7 +278,7 @@ impl TryFrom<TaskDto> for Task {
             created,
             updated,
             due: dto.due,
-            priority: dto.priority.into(),
+            priority,
             tags: dto.tags,
             renumbered_from,
             possible_duplicate_of,
@@ -303,6 +344,8 @@ pub struct PutTaskResponse {
 pub struct GetTaskResponse {
     pub task: TaskDto,
     pub revision: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub priority_undeclared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -439,7 +482,7 @@ mod tests {
     #[test]
     fn task_dto_json_round_trips_all_fields() {
         let original = full_task();
-        let dto = TaskDto::from(&original);
+        let dto = TaskDto::from_task_legacy(&original).unwrap();
         let json = serde_json::to_string(&dto).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["priority"], serde_json::json!("high"));
@@ -479,7 +522,7 @@ mod tests {
 
     #[test]
     fn task_dto_rejects_invalid_identifiers_timestamps_and_non_finite_floats() {
-        let base = TaskDto::from(&full_task());
+        let base = TaskDto::from_task_legacy(&full_task()).unwrap();
 
         let mut bad_uid = base.clone();
         bad_uid.uid = "not-a-ulid".into();
@@ -529,7 +572,7 @@ mod tests {
 
     #[test]
     fn scan_response_and_error_response_round_trip_json() {
-        let dto = TaskDto::from(&full_task());
+        let dto = TaskDto::from_task_legacy(&full_task()).unwrap();
         let snap = ScanResponse::Snapshot {
             complete: true,
             tasks: vec![dto.clone()],
@@ -596,12 +639,14 @@ mod tests {
             serde_json::from_str(r#"{"config_toml":"[project]","version":1}"#).unwrap();
         assert!(!old_cfg.checks_operations);
         assert!(!old_cfg.supports_transfer);
+        assert!(!old_cfg.supports_custom_priorities);
 
         let new_cfg = ProjectConfigResponse {
             config_toml: "[project]".into(),
             version: 2,
             checks_operations: true,
             supports_transfer: true,
+            supports_custom_priorities: true,
         };
         let cfg_json = serde_json::to_string(&new_cfg).unwrap();
         assert_eq!(
@@ -609,7 +654,7 @@ mod tests {
             new_cfg
         );
 
-        let dto = TaskDto::from(&full_task());
+        let dto = TaskDto::from_task_legacy(&full_task()).unwrap();
         let put = PutTaskRequest {
             task: dto.clone(),
             expected_revision: None,
@@ -668,5 +713,23 @@ mod tests {
             let decoded: TransferLookupResponse = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, resp);
         }
+    }
+
+    #[test]
+    fn from_task_legacy_rejects_custom_priority_and_omits_priority_name_for_legacy() {
+        let legacy_task = full_task();
+        let dto = TaskDto::from_task_legacy(&legacy_task).unwrap();
+        assert_eq!(dto.priority, PriorityDto::High);
+        assert_eq!(dto.priority_name, None);
+        let json = serde_json::to_string(&dto).unwrap();
+        assert!(!json.contains("priority_name"), "{json}");
+
+        let mut custom_task = full_task();
+        custom_task.priority = Priority::from("max");
+        let err = TaskDto::from_task_legacy(&custom_task).unwrap_err();
+        assert!(
+            matches!(err, CoreError::UnknownPriority { ref value, .. } if value == "max"),
+            "{err:?}"
+        );
     }
 }

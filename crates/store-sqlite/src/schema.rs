@@ -92,6 +92,13 @@ CREATE TABLE IF NOT EXISTS task_fields (
     value     TEXT NOT NULL,
     PRIMARY KEY (project, uid, name)
 );
+CREATE TABLE IF NOT EXISTS task_priorities (
+    project         TEXT NOT NULL,
+    uid             TEXT NOT NULL,
+    priority_name   TEXT NOT NULL,
+    legacy_priority INTEGER NOT NULL,
+    PRIMARY KEY (project, uid)
+);
 -- The delta cursor for a backend that serves them. Disposable with the rest
 -- of the index: losing it forces a full snapshot, which is exactly the
 -- recovery path, not a failure.

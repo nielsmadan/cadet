@@ -1861,13 +1861,20 @@ impl cadet_server::storage::Storage for FaultStorage {
         uid: cadet_core::TaskUid,
         expected: Option<cadet_core::Revision>,
         expected_key: Option<cadet_core::TaskKey>,
+        strict_revision: bool,
         command: Option<cadet_core::TaskUid>,
     ) -> cadet_server::storage::BoxFuture<
         '_,
         Result<cadet_server::storage::Written, cadet_server::storage::StorageError>,
     > {
-        self.inner
-            .delete_task_with_key(project_id, uid, expected, expected_key, command)
+        self.inner.delete_task_with_key(
+            project_id,
+            uid,
+            expected,
+            expected_key,
+            strict_revision,
+            command,
+        )
     }
 
     fn scan(
@@ -2770,9 +2777,11 @@ fn transfer_to_source_faults_drop_answer_before_and_after_put_and_kill_between_p
         dropped_frontmatter_keys: vec![],
         stage: cadet_app::TransferStage::Reserved,
         state_override: None,
+        priority_override: None,
         drop_fields: false,
         dropped_fields: vec![],
         state_mapped_from: None,
+        priority_mapped_from: None,
         batch_uids: vec![uid12],
         target_task: Some(cadet_app::SerializedTask::from_task(&planned_target)),
         created_at: now.to_string(),

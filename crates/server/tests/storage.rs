@@ -806,6 +806,7 @@ async fn multi_client_cursors_tombstone_retention_and_epoch_fallback() {
         upserts: revived,
         deletes: revived_deletes,
         cursor: cursor_after_revive,
+        ..
     } = storage.scan("sync", Some(&cursor_a)).await.unwrap()
     else {
         panic!("expected delta after revive");
@@ -1250,6 +1251,7 @@ async fn sqlite_storage_transfer_put_is_idempotent_reallocates_taken_key_and_rej
             stored2.uid.clone(),
             Some(rev2.clone()),
             Some(TaskKey::new("WRK", 99)),
+            false,
             None,
         )
         .await
@@ -1269,6 +1271,7 @@ async fn sqlite_storage_transfer_put_is_idempotent_reallocates_taken_key_and_rej
         stored2.uid.clone(),
         Some(rev2),
         Some(TaskKey::new("WRK", 3)),
+        false,
         None,
     )
     .await

@@ -1,11 +1,12 @@
 use super::{
-    BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, WriteIntent, Written,
-    sqlite_schema,
+    BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, TaskWithPriorities, WriteIntent,
+    Written, sqlite_schema,
 };
 use cadet_core::{
-    FieldType, FieldValue, Priority, ProjectConfig, Revision, Task, TaskKey, TaskUid,
+    CoreError, FieldType, FieldValue, ProjectConfig, Revision, Task, TaskKey, TaskUid,
     fieldcodec::{coerce_stored_field, encode_field},
-    is_valid_transfer_from, revision, validate_task,
+    is_valid_transfer_from, legacy_revision, priority_from_legacy_i64, priority_to_legacy_i64,
+    raw_stored_priority, resolve_stored_priority, revision, validate_task,
 };
 use cadet_remote_protocol::{TransferLookupResponse, validate_project_id};
 use rusqlite::{
@@ -75,6 +76,8 @@ struct RawTaskRow {
     updated: String,
     due: Option<String>,
     priority: i64,
+    custom_priority_name: Option<String>,
+    custom_priority_legacy: Option<i64>,
     body: String,
     renumbered_from: Option<String>,
     possible_duplicate_of: Option<String>,
@@ -405,11 +408,11 @@ impl Storage for SqliteStorage {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(internal_err)?;
-                let (current_version, current_seq): (i64, i64) = tx
+                let (current_toml, current_version, current_seq): (String, i64, i64) = tx
                     .query_row(
-                        "SELECT config_version, change_seq FROM projects WHERE id = ?1",
+                        "SELECT config_toml, config_version, change_seq FROM projects WHERE id = ?1",
                         params![project_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()
                     .map_err(internal_err)?
@@ -419,6 +422,7 @@ impl Storage for SqliteStorage {
                 {
                     return Err(StorageError::RevisionMismatch);
                 }
+                let old_cfg = parse_stored_config(&project_id, &current_toml)?;
                 let cfg = ProjectConfig::parse(&config_toml)
                     .map_err(|e| StorageError::BadRequest(e.to_string()))?;
                 if cfg.id != project_id {
@@ -443,8 +447,101 @@ impl Storage for SqliteStorage {
                         }
                     }
                 }
+                {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT DISTINCT t.priority, tp.priority_name, tp.legacy_priority
+                             FROM tasks t
+                             LEFT JOIN task_priorities tp
+                               ON tp.project_id = t.project_id AND tp.uid = t.uid
+                             WHERE t.project_id = ?1",
+                        )
+                        .map_err(internal_err)?;
+                    let rows = stmt
+                        .query_map(params![project_id], |r| {
+                            let legacy: i64 = r.get(0)?;
+                            let name: Option<String> = r.get(1)?;
+                            let side_legacy: Option<i64> = r.get(2)?;
+                            Ok(raw_stored_priority(legacy, name.as_deref().zip(side_legacy)))
+                        })
+                        .map_err(internal_err)?;
+                    for row in rows {
+                        let priority = row.map_err(internal_err)?;
+                        if cfg.priorities.resolve(priority.as_str()).is_none()
+                            && old_cfg.priorities.resolve(priority.as_str()).is_some()
+                        {
+                            return Err(StorageError::Conflict(format!(
+                                "cannot remove priority `{priority}` while tasks still use it"
+                            )));
+                        }
+                    }
+                }
                 let new_version = current_version + 1;
                 let new_seq = current_seq + 1;
+                if old_cfg.priorities != cfg.priorities {
+                    type StoredPriorityEntry = (String, i64, Option<(String, i64)>);
+                    let stored: Vec<StoredPriorityEntry> = {
+                        let mut stmt = tx
+                            .prepare(
+                                "SELECT t.uid, t.priority, tp.priority_name, tp.legacy_priority
+                                 FROM tasks t
+                                 LEFT JOIN task_priorities tp
+                                   ON tp.project_id = t.project_id AND tp.uid = t.uid
+                                 WHERE t.project_id = ?1",
+                            )
+                            .map_err(internal_err)?;
+                        let rows = stmt
+                            .query_map(params![project_id], |r| {
+                                let uid: String = r.get(0)?;
+                                let legacy: i64 = r.get(1)?;
+                                let name: Option<String> = r.get(2)?;
+                                let side_legacy: Option<i64> = r.get(3)?;
+                                Ok((uid, legacy, name.zip(side_legacy)))
+                            })
+                            .map_err(internal_err)?;
+                        rows.collect::<Result<Vec<_>, _>>().map_err(internal_err)?
+                    };
+                    for (uid, old_legacy, old_side) in stored {
+                        let raw = raw_stored_priority(
+                            old_legacy,
+                            old_side.as_ref().map(|(n, l)| (n.as_str(), *l)),
+                        );
+                        let Some(canonical) = cfg.priorities.resolve(raw.as_str()) else {
+                            continue;
+                        };
+                        let new_legacy = priority_to_legacy_i64(&canonical, &cfg.priorities);
+                        let desired_side = (canonical != priority_from_legacy_i64(new_legacy))
+                            .then(|| (canonical.as_str().to_string(), new_legacy));
+                        if old_legacy != new_legacy || old_side != desired_side {
+                            tx.execute(
+                                "UPDATE tasks SET priority = ?1, seq = ?2
+                                 WHERE project_id = ?3 AND uid = ?4",
+                                params![new_legacy, new_seq, project_id, uid],
+                            )
+                            .map_err(internal_err)?;
+                            match desired_side {
+                                Some((name, legacy)) => {
+                                    tx.execute(
+                                        "INSERT INTO task_priorities (project_id, uid, priority_name, legacy_priority)
+                                         VALUES (?1, ?2, ?3, ?4)
+                                         ON CONFLICT(project_id, uid) DO UPDATE SET
+                                             priority_name = excluded.priority_name,
+                                             legacy_priority = excluded.legacy_priority",
+                                        params![project_id, uid, name, legacy],
+                                    )
+                                    .map_err(internal_err)?;
+                                }
+                                None => {
+                                    tx.execute(
+                                        "DELETE FROM task_priorities WHERE project_id = ?1 AND uid = ?2",
+                                        params![project_id, uid],
+                                    )
+                                    .map_err(internal_err)?;
+                                }
+                            }
+                        }
+                    }
+                }
                 tx.execute(
                     "UPDATE projects
                      SET config_toml = ?1,
@@ -518,6 +615,39 @@ impl Storage for SqliteStorage {
         })
     }
 
+    fn get_task_with_priorities(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+    ) -> BoxFuture<'_, Result<Option<TaskWithPriorities>, StorageError>> {
+        let project_id = project_id.to_string();
+        Box::pin(async move {
+            self.with_reader(move |conn| {
+                let tx = conn.unchecked_transaction().map_err(internal_err)?;
+                let config_toml: String = tx
+                    .query_row(
+                        "SELECT config_toml FROM projects WHERE id = ?1",
+                        params![project_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(internal_err)?
+                    .ok_or_else(|| StorageError::ProjectNotFound(project_id.clone()))?;
+                let cfg = parse_stored_config(&project_id, &config_toml)?;
+                Ok(
+                    load_task_with_undeclared_tx(&tx, &project_id, &uid, &cfg)?.map(
+                        |(task, priority_undeclared)| TaskWithPriorities {
+                            task,
+                            priorities: cfg.priorities,
+                            priority_undeclared,
+                        },
+                    ),
+                )
+            })
+            .await
+        })
+    }
+
     fn get_task(
         &self,
         project_id: &str,
@@ -571,8 +701,27 @@ impl Storage for SqliteStorage {
                 if let Some(want) = &expected {
                     let current = load_task_tx(&tx, &project_id, &task.uid, &cfg)?
                         .ok_or(StorageError::RevisionMismatch)?;
-                    if &revision(&current) != want {
+                    let matches_exact = &revision(&current) == want;
+                    let matches_legacy = !intent.priority_from_client_name
+                        && &legacy_revision(&current, &cfg.priorities) == want;
+                    if !matches_exact && !matches_legacy {
                         return Err(StorageError::RevisionMismatch);
+                    }
+                    if !intent.priority_from_client_name
+                        && !intent.set.contains("priority")
+                        && task.priority == cfg.priorities.legacy_priority(&current.priority)
+                    {
+                        task.priority = current.priority.clone();
+                    }
+                    if task.priority != current.priority && !cfg.priorities.contains(&task.priority)
+                    {
+                        return Err(StorageError::BadRequest(
+                            CoreError::UnknownPriority {
+                                value: task.priority.as_str().to_string(),
+                                declared: cfg.priorities.values.clone(),
+                            }
+                            .to_string(),
+                        ));
                     }
                 } else if let Some(from) = intent.transfer_from.as_deref() {
                     if !is_valid_transfer_from(from) {
@@ -649,10 +798,47 @@ impl Storage for SqliteStorage {
                         })?;
                         task.key = TaskKey::new(cfg.prefix.clone(), next);
                     }
+                } else if !cfg.priorities.contains(&task.priority) {
+                    return Err(StorageError::BadRequest(
+                        CoreError::UnknownPriority {
+                            value: task.priority.as_str().to_string(),
+                            declared: cfg.priorities.values.clone(),
+                        }
+                        .to_string(),
+                    ));
                 }
 
                 let uid_str = task.uid.as_str();
                 let new_seq = change_seq + 1;
+                let existing_raw: Option<(i64, Option<(String, i64)>)> = tx
+                    .query_row(
+                        "SELECT t.priority, tp.priority_name, tp.legacy_priority
+                         FROM tasks t
+                         LEFT JOIN task_priorities tp
+                           ON tp.project_id = t.project_id AND tp.uid = t.uid
+                         WHERE t.project_id = ?1 AND t.uid = ?2",
+                        params![project_id, uid_str],
+                        |r| {
+                            let legacy: i64 = r.get(0)?;
+                            let name: Option<String> = r.get(1)?;
+                            let side_legacy: Option<i64> = r.get(2)?;
+                            Ok((legacy, name.zip(side_legacy)))
+                        },
+                    )
+                    .optional()
+                    .map_err(internal_err)?;
+                let preserve_undeclared_legacy = existing_raw.as_ref().and_then(|(old_legacy, old_side)| {
+                    let raw = raw_stored_priority(
+                        *old_legacy,
+                        old_side.as_ref().map(|(n, l)| (n.as_str(), *l)),
+                    );
+                    let is_undeclared = cfg.priorities.resolve(raw.as_str()).is_none();
+                    let unchanged = !intent.set.contains("priority")
+                        && task.priority == cfg.priorities.default_priority();
+                    (is_undeclared && unchanged).then_some(*old_legacy)
+                });
+                let legacy_priority = preserve_undeclared_legacy
+                    .unwrap_or_else(|| priority_to_legacy_i64(&task.priority, &cfg.priorities));
 
                 // ON CONFLICT DO UPDATE avoids INSERT OR REPLACE's implicit DELETE, which would cascade-delete undeclared task_fields.
                 tx.execute(
@@ -683,7 +869,7 @@ impl Storage for SqliteStorage {
                         task.created.to_string(),
                         task.updated.to_string(),
                         task.due,
-                        priority_to_i64(task.priority),
+                        legacy_priority,
                         task.body,
                         task.renumbered_from.as_ref().map(TaskKey::to_string),
                         task.possible_duplicate_of.as_ref().map(TaskUid::as_str),
@@ -691,6 +877,31 @@ impl Storage for SqliteStorage {
                     ],
                 )
                 .map_err(internal_err)?;
+
+                if preserve_undeclared_legacy.is_none() {
+                    if task.priority != priority_from_legacy_i64(legacy_priority) {
+                        tx.execute(
+                            "INSERT INTO task_priorities (project_id, uid, priority_name, legacy_priority)
+                             VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT(project_id, uid) DO UPDATE SET
+                                 priority_name = excluded.priority_name,
+                                 legacy_priority = excluded.legacy_priority",
+                            params![
+                                project_id,
+                                uid_str,
+                                task.priority.as_str(),
+                                legacy_priority,
+                            ],
+                        )
+                        .map_err(internal_err)?;
+                    } else {
+                        tx.execute(
+                            "DELETE FROM task_priorities WHERE project_id = ?1 AND uid = ?2",
+                            params![project_id, uid_str],
+                        )
+                        .map_err(internal_err)?;
+                    }
+                }
 
                 tx.execute(
                     "DELETE FROM task_tags WHERE project_id = ?1 AND uid = ?2",
@@ -777,7 +988,7 @@ impl Storage for SqliteStorage {
         expected: Option<Revision>,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
-        self.delete_task_with_key(project_id, uid, expected, None, command)
+        self.delete_task_with_key(project_id, uid, expected, None, false, command)
     }
 
     fn delete_task_with_key(
@@ -786,6 +997,7 @@ impl Storage for SqliteStorage {
         uid: TaskUid,
         expected: Option<Revision>,
         expected_key: Option<TaskKey>,
+        strict_revision: bool,
         _command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
         let project_id = project_id.to_string();
@@ -820,11 +1032,17 @@ impl Storage for SqliteStorage {
                 }
                 if let Some(want) = expected
                     && revision(&current) != want
+                    && (strict_revision || legacy_revision(&current, &cfg.priorities) != want)
                 {
                     return Err(StorageError::RevisionMismatch);
                 }
 
                 let uid_str = uid.as_str();
+                tx.execute(
+                    "DELETE FROM task_priorities WHERE project_id = ?1 AND uid = ?2",
+                    params![project_id, uid_str],
+                )
+                .map_err(internal_err)?;
                 tx.execute(
                     "DELETE FROM tasks WHERE project_id = ?1 AND uid = ?2",
                     params![project_id, uid_str],
@@ -889,6 +1107,7 @@ impl Storage for SqliteStorage {
                         Ok(ScanResult::Delta {
                             upserts,
                             deletes,
+                            priorities: cfg.priorities,
                             cursor,
                         })
                     }
@@ -897,6 +1116,7 @@ impl Storage for SqliteStorage {
                         Ok(ScanResult::Snapshot {
                             complete: true,
                             tasks,
+                            priorities: cfg.priorities,
                             cursor,
                         })
                     }
@@ -1025,13 +1245,25 @@ fn load_task_tx(
     uid: &TaskUid,
     cfg: &ProjectConfig,
 ) -> Result<Option<Task>, StorageError> {
+    Ok(load_task_with_undeclared_tx(tx, project_id, uid, cfg)?.map(|(t, _)| t))
+}
+
+fn load_task_with_undeclared_tx(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    uid: &TaskUid,
+    cfg: &ProjectConfig,
+) -> Result<Option<(Task, bool)>, StorageError> {
     let uid_str = uid.as_str();
     let row = tx
         .query_row(
-            "SELECT uid, key_prefix, key_num, title, state, created, updated, due,
-                    priority, body, renumbered_from, possible_duplicate_of
-             FROM tasks
-             WHERE project_id = ?1 AND uid = ?2",
+            "SELECT t.uid, t.key_prefix, t.key_num, t.title, t.state, t.created, t.updated, t.due,
+                    t.priority, t.body, t.renumbered_from, t.possible_duplicate_of,
+                    tp.priority_name, tp.legacy_priority
+             FROM tasks t
+             LEFT JOIN task_priorities tp
+               ON tp.project_id = t.project_id AND tp.uid = t.uid
+             WHERE t.project_id = ?1 AND t.uid = ?2",
             params![project_id, uid_str],
             read_raw_task_row,
         )
@@ -1040,6 +1272,13 @@ fn load_task_tx(
     let Some(row) = row else {
         return Ok(None);
     };
+    let raw = raw_stored_priority(
+        row.priority,
+        row.custom_priority_name
+            .as_deref()
+            .zip(row.custom_priority_legacy),
+    );
+    let priority_undeclared = cfg.priorities.resolve(raw.as_str()).is_none();
 
     let tags = {
         let mut stmt = tx
@@ -1087,7 +1326,7 @@ fn load_task_tx(
         map
     };
 
-    build_task(row, tags, depends_on, &raw_fields, cfg).map(Some)
+    build_task(row, tags, depends_on, &raw_fields, cfg).map(|t| Some((t, priority_undeclared)))
 }
 
 fn hydrate_tasks(
@@ -1100,11 +1339,14 @@ fn hydrate_tasks(
         None => {
             let mut stmt = tx
                 .prepare(
-                    "SELECT uid, key_prefix, key_num, title, state, created, updated, due,
-                            priority, body, renumbered_from, possible_duplicate_of
-                     FROM tasks
-                     WHERE project_id = ?1
-                     ORDER BY uid",
+                    "SELECT t.uid, t.key_prefix, t.key_num, t.title, t.state, t.created, t.updated,
+                            t.due, t.priority, t.body, t.renumbered_from, t.possible_duplicate_of,
+                            tp.priority_name, tp.legacy_priority
+                     FROM tasks t
+                     LEFT JOIN task_priorities tp
+                       ON tp.project_id = t.project_id AND tp.uid = t.uid
+                     WHERE t.project_id = ?1
+                     ORDER BY t.uid",
                 )
                 .map_err(internal_err)?;
             let rows = stmt
@@ -1115,11 +1357,14 @@ fn hydrate_tasks(
         Some(seq) => {
             let mut stmt = tx
                 .prepare(
-                    "SELECT uid, key_prefix, key_num, title, state, created, updated, due,
-                            priority, body, renumbered_from, possible_duplicate_of
-                     FROM tasks
-                     WHERE project_id = ?1 AND seq > ?2
-                     ORDER BY uid",
+                    "SELECT t.uid, t.key_prefix, t.key_num, t.title, t.state, t.created, t.updated,
+                            t.due, t.priority, t.body, t.renumbered_from, t.possible_duplicate_of,
+                            tp.priority_name, tp.legacy_priority
+                     FROM tasks t
+                     LEFT JOIN task_priorities tp
+                       ON tp.project_id = t.project_id AND tp.uid = t.uid
+                     WHERE t.project_id = ?1 AND t.seq > ?2
+                     ORDER BY t.uid",
                 )
                 .map_err(internal_err)?;
             let rows = stmt
@@ -1314,6 +1559,8 @@ fn read_raw_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawTaskRow> {
         body: r.get(9)?,
         renumbered_from: r.get(10)?,
         possible_duplicate_of: r.get(11)?,
+        custom_priority_name: r.get(12)?,
+        custom_priority_legacy: r.get(13)?,
     })
 }
 
@@ -1382,7 +1629,13 @@ fn build_task(
         created,
         updated,
         due: row.due,
-        priority: priority_from_i64(row.priority),
+        priority: resolve_stored_priority(
+            row.priority,
+            row.custom_priority_name
+                .as_deref()
+                .zip(row.custom_priority_legacy),
+            &cfg.priorities,
+        ),
         tags,
         renumbered_from,
         possible_duplicate_of,
@@ -1390,22 +1643,6 @@ fn build_task(
         fields,
         body: row.body,
     })
-}
-
-fn priority_to_i64(p: Priority) -> i64 {
-    match p {
-        Priority::High => 0,
-        Priority::Normal => 1,
-        Priority::Low => 2,
-    }
-}
-
-fn priority_from_i64(v: i64) -> Priority {
-    match v {
-        0 => Priority::High,
-        2 => Priority::Low,
-        _ => Priority::Normal,
-    }
 }
 
 fn internal_err<E: std::fmt::Display>(err: E) -> StorageError {

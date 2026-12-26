@@ -477,7 +477,7 @@ async fn full_http_lifecycle_and_error_contracts() {
     let mut task = sample_task(1, "first task");
     let uid = task.uid.as_str().to_string();
     let put_body = serde_json::to_string(&PutTaskRequest {
-        task: TaskDto::from(&task),
+        task: TaskDto::from_task_legacy(&task).unwrap(),
         expected_revision: None,
         operation: None,
         normalize_due_spelling: false,
@@ -556,7 +556,7 @@ async fn full_http_lifecycle_and_error_contracts() {
 
     task.title = "updated".into();
     let stale_put = serde_json::to_string(&PutTaskRequest {
-        task: TaskDto::from(&task),
+        task: TaskDto::from_task_legacy(&task).unwrap(),
         expected_revision: Some("wrong-rev".into()),
         operation: None,
         normalize_due_spelling: false,
@@ -617,7 +617,7 @@ async fn full_http_lifecycle_and_error_contracts() {
     assert_eq!(empty_delta_cursor, cursor);
 
     let update_put = serde_json::to_string(&PutTaskRequest {
-        task: TaskDto::from(&task),
+        task: TaskDto::from_task_legacy(&task).unwrap(),
         expected_revision: Some(rev1),
         operation: None,
         normalize_due_spelling: false,
@@ -878,7 +878,7 @@ async fn http_transfer_config_flag_put_idempotency_and_lookup_route() {
     task.possible_duplicate_of = None;
     let uid = task.uid.as_str().to_string();
     let put_body = serde_json::to_string(&PutTaskRequest {
-        task: TaskDto::from(&task),
+        task: TaskDto::from_task_legacy(&task).unwrap(),
         expected_revision: None,
         operation: None,
         normalize_due_spelling: true,
@@ -912,7 +912,7 @@ async fn http_transfer_config_flag_put_idempotency_and_lookup_route() {
     // Blank / unsafe transfer_from is rejected with 400 BadRequest.
     let bad_task = sample_task(2, "bad from");
     let bad_from_body = serde_json::to_string(&PutTaskRequest {
-        task: TaskDto::from(&bad_task),
+        task: TaskDto::from_task_legacy(&bad_task).unwrap(),
         expected_revision: None,
         operation: None,
         normalize_due_spelling: true,
@@ -941,7 +941,7 @@ async fn http_transfer_config_flag_put_idempotency_and_lookup_route() {
     let mut edited = task.clone();
     edited.title = "edited on server".into();
     let edit_body = serde_json::to_string(&PutTaskRequest {
-        task: TaskDto::from(&edited),
+        task: TaskDto::from_task_legacy(&edited).unwrap(),
         expected_revision: Some(rev1.clone()),
         operation: None,
         normalize_due_spelling: true,

@@ -44,7 +44,7 @@ impl DueBucket {
 pub struct FilterTarget<'a> {
     pub state: &'a str,
     pub due: Option<&'a str>,
-    pub priority: Priority,
+    pub priority: &'a Priority,
     pub tags: &'a [String],
     pub fields: &'a BTreeMap<String, FieldValue>,
 }
@@ -71,7 +71,7 @@ impl TaskFilter {
         {
             return false;
         }
-        if let Some(p) = self.priority
+        if let Some(p) = &self.priority
             && p != m.priority
         {
             return false;
@@ -115,7 +115,7 @@ mod tests {
         FilterTarget {
             state,
             due,
-            priority: Priority::Normal,
+            priority: &Priority::Normal,
             tags,
             fields,
         }
@@ -235,7 +235,7 @@ mod due_bucket_tests {
         f.matches(&FilterTarget {
             state: "todo",
             due: Some(due),
-            priority: Priority::default(),
+            priority: &Priority::Normal,
             tags: &[],
             fields: &BTreeMap::new(),
         })
@@ -275,7 +275,7 @@ mod due_bucket_tests {
             assert!(!f.matches(&FilterTarget {
                 state: "todo",
                 due: None,
-                priority: Priority::default(),
+                priority: &Priority::Normal,
                 tags: &[],
                 fields: &BTreeMap::new(),
             }));

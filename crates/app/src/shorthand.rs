@@ -1,4 +1,4 @@
-use cadet_core::{FieldValue, Priority, ProjectConfig};
+use cadet_core::{FieldValue, Priorities, Priority, ProjectConfig};
 
 pub fn resolve_default_terminal_state(cfg: &ProjectConfig) -> Option<&str> {
     if cfg.workflow.terminal.iter().any(|state| state == "done") {
@@ -27,15 +27,19 @@ pub fn parse_message(
     Ok((title, description, title_tags, description_tags))
 }
 
+#[cfg(test)]
 pub fn parse_priority(s: &str) -> Result<Priority, String> {
-    match s.to_ascii_lowercase().as_str() {
-        "high" => Ok(Priority::High),
-        "normal" => Ok(Priority::Normal),
-        "low" => Ok(Priority::Low),
-        other => Err(format!(
-            "unknown priority `{other}` — expected high, normal or low"
-        )),
-    }
+    parse_priority_for(s, &Priorities::default())
+}
+
+pub fn parse_priority_for(s: &str, priorities: &Priorities) -> Result<Priority, String> {
+    priorities.resolve(s.trim()).ok_or_else(|| {
+        format!(
+            "unknown priority `{}` — declared priority values: {}",
+            s.trim(),
+            priorities.values.join(", ")
+        )
+    })
 }
 
 pub fn render_field_value(v: &FieldValue) -> String {

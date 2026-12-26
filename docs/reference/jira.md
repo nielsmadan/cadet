@@ -43,6 +43,7 @@ Cadet can represent more Jira data than a minimal fixed-field mapping suggests:
 
 - `State` is an arbitrary string.
 - A project workflow defines arbitrary states, initial and terminal states, and a static transition graph.
+- A project can declare its own ordered `[priorities]` values and default (defaulting to `high`, `normal`, `low`).
 - Custom fields support string, text, integer, float, boolean, date, datetime, enum, and string-list values.
 - Field definitions can be required.
 
@@ -53,7 +54,7 @@ The canonical implementations are `crates/core/src/model.rs` and `crates/core/sr
 | Summary | Title | Direct mapping |
 | Description | Body | Jira uses Atlassian Document Format, so conversion is required |
 | Status | State | Custom names and static branches are representable |
-| Priority | Priority plus an optional exact Jira field | Jira has more priority values than Cadet's canonical three |
+| Priority | Priority | Projects can declare their own ordered `[priorities]` values in `project.toml` to match Jira's priority names |
 | Due date | Due | Jira may require the field to be enabled per work type |
 | Labels | Tags | Direct many-valued mapping |
 | Components | String-list custom field | Preserve Jira component IDs in connector metadata so renames remain stable |

@@ -1,4 +1,5 @@
-use crate::model::{FieldValue, Priority, Task};
+use crate::config::Priorities;
+use crate::model::{FieldValue, Task};
 use std::fmt::Write as _;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -72,6 +73,10 @@ fn put_list(out: &mut String, key: &str, items: &[String]) {
 /// (or a field value containing `\n` and two separate fields) would render to
 /// byte-identical output despite representing different tasks.
 pub fn canonical_projection(t: &Task) -> String {
+    canonical_projection_with_priority(t, t.priority.as_str())
+}
+
+fn canonical_projection_with_priority(t: &Task, priority: &str) -> String {
     let mut out = String::new();
     put(&mut out, "uid", t.uid.as_str());
     put(&mut out, "title", &normalise(&t.title));
@@ -79,15 +84,7 @@ pub fn canonical_projection(t: &Task) -> String {
     let _ = writeln!(out, "created:{}", t.created);
     let due = t.due.as_deref().map(normalise);
     put_opt(&mut out, "due", due.as_deref());
-    put(
-        &mut out,
-        "priority",
-        match t.priority {
-            Priority::High => "high",
-            Priority::Normal => "normal",
-            Priority::Low => "low",
-        },
-    );
+    put(&mut out, "priority", &normalise(priority));
     let mut tags: Vec<String> = t.tags.iter().map(|s| normalise(s)).collect();
     tags.sort();
     put_list(&mut out, "tags", &tags);
@@ -107,6 +104,18 @@ pub fn canonical_projection(t: &Task) -> String {
 pub fn revision(t: &Task) -> Revision {
     Revision(
         blake3::hash(canonical_projection(t).as_bytes())
+            .to_hex()
+            .to_string(),
+    )
+}
+
+pub fn legacy_revision(t: &Task, priorities: &Priorities) -> Revision {
+    let legacy = priorities.legacy_priority(&t.priority);
+    if legacy == t.priority {
+        return revision(t);
+    }
+    Revision(
+        blake3::hash(canonical_projection_with_priority(t, legacy.as_str()).as_bytes())
             .to_hex()
             .to_string(),
     )

@@ -5,7 +5,7 @@ use crate::service::{
     project_display_name,
 };
 use cadet_app::render_field_value;
-use cadet_core::{Priority, ProjectConfig, State, TaskKey, canonical_due_date};
+use cadet_core::{Priorities, Priority, ProjectConfig, State, TaskKey, canonical_due_date};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -646,6 +646,24 @@ impl AppModel {
                     })
                     .cloned()
                     .collect();
+                let priorities_by_project: HashMap<&str, &Priorities> = self
+                    .snapshot
+                    .projects
+                    .iter()
+                    .filter_map(|p| {
+                        p.config
+                            .as_ref()
+                            .map(|c| (p.project.id.as_str(), &c.priorities))
+                    })
+                    .collect();
+                let standard = Priorities::standard();
+                let rank_of = |row: &TaskRow| {
+                    priorities_by_project
+                        .get(row.project_id.as_str())
+                        .copied()
+                        .unwrap_or(standard)
+                        .rank(&row.summary.priority)
+                };
                 tasks.sort_by(|a, b| {
                     let da = a
                         .summary
@@ -660,7 +678,7 @@ impl AppModel {
                         .and_then(|d| canonical_due_date(d).ok())
                         .or_else(|| b.summary.due.clone());
                     da.cmp(&db)
-                        .then_with(|| a.summary.priority.cmp(&b.summary.priority))
+                        .then_with(|| rank_of(a).cmp(&rank_of(b)))
                         .then_with(|| a.summary.key.cmp(&b.summary.key))
                 });
                 if tasks.is_empty() {
@@ -707,6 +725,63 @@ impl AppModel {
             .filter(|group| !self.collapsed_groups.contains(&group.id))
             .flat_map(|group| group.tasks)
             .collect()
+    }
+
+    pub fn project_priorities(&self, project_id: &str) -> Priorities {
+        self.project_snapshot(project_id)
+            .and_then(|p| p.config.as_ref())
+            .map(|c| c.priorities.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn priority_rank(&self, project_id: &str, priority: &Priority) -> i64 {
+        self.project_snapshot(project_id)
+            .and_then(|p| p.config.as_ref())
+            .map(|c| &c.priorities)
+            .unwrap_or_else(|| Priorities::standard())
+            .rank(priority)
+    }
+
+    pub fn available_priorities(&self) -> Vec<Priority> {
+        match &self.nav {
+            NavTarget::Project(id) => self
+                .project_priorities(id)
+                .values
+                .into_iter()
+                .map(Priority::from)
+                .collect(),
+            NavTarget::Smart(_) => {
+                let mut entries: Vec<(i64, usize, Priority)> = Vec::new();
+                let mut seen: HashMap<String, usize> = HashMap::new();
+                let standard = Priorities::standard();
+                for proj in &self.snapshot.projects {
+                    let priorities = proj
+                        .config
+                        .as_ref()
+                        .map(|c| &c.priorities)
+                        .unwrap_or(standard);
+                    for value in &priorities.values {
+                        let p = Priority::from(value.clone());
+                        let rank = priorities.rank(&p);
+                        let key = value.to_lowercase();
+                        if let Some(&idx) = seen.get(&key) {
+                            if rank < entries[idx].0 {
+                                entries[idx].0 = rank;
+                            }
+                        } else {
+                            let idx = entries.len();
+                            seen.insert(key, idx);
+                            entries.push((rank, idx, p));
+                        }
+                    }
+                }
+                if entries.is_empty() {
+                    return vec![Priority::High, Priority::Normal, Priority::Low];
+                }
+                entries.sort_by_key(|(rank, order, _)| (*rank, *order));
+                entries.into_iter().map(|(_, _, p)| p).collect()
+            }
+        }
     }
 
     pub fn select_next(&mut self) -> Option<TaskRef> {
@@ -1096,7 +1171,7 @@ fn task_row_from_detail(detail: &TaskDetailData, today: jiff::civil::Date) -> Ta
             state: detail.task.state.clone(),
             updated: Some(detail.task.updated.to_string()),
             due: detail.task.due.clone(),
-            priority: detail.task.priority,
+            priority: detail.task.priority.clone(),
             tags: detail.task.tags.clone(),
             depends_on: detail.task.depends_on.clone(),
             fields: detail.task.fields.clone(),
@@ -1189,8 +1264,8 @@ fn matches_filter(
     {
         return false;
     }
-    if let Some(priority) = filter.priority
-        && row.summary.priority != priority
+    if let Some(ref priority) = filter.priority
+        && !Priorities::eq_name(row.summary.priority.as_str(), priority.as_str())
     {
         return false;
     }
@@ -1597,5 +1672,94 @@ mod tests {
         model.filter.show_terminal = true;
         model.nav = NavTarget::Project("a".into());
         assert!(model.is_filter_active());
+    }
+
+    #[test]
+    fn cross_project_overdue_orders_by_distance_from_each_projects_default() {
+        let mut model = AppModel::new(PathBuf::from("/tmp/cadet"), ThemeMode::Dark);
+        let cfg_four = cfg(
+            "[priorities]\nvalues = [\"Höchste\", \"high\", \"normal\", \"low\"]\ndefault = \"normal\"\n",
+        );
+        let cfg_three = cfg("");
+
+        let mut p_zeta = project_snap(
+            "zeta",
+            vec![
+                {
+                    let mut r = row("zeta", "z1", 1, "Zeta high", "todo");
+                    r.summary.due = Some("2026-08-01".into());
+                    r.summary.priority = Priority::High;
+                    r.is_overdue = true;
+                    r
+                },
+                {
+                    let mut r = row("zeta", "z2", 2, "Zeta top", "todo");
+                    r.summary.due = Some("2026-08-01".into());
+                    r.summary.priority = Priority::from("Höchste");
+                    r.is_overdue = true;
+                    r
+                },
+            ],
+            None,
+        );
+        p_zeta.config = Some(cfg_four);
+
+        let mut p_alpha = project_snap(
+            "alpha",
+            vec![{
+                let mut r = row("alpha", "a1", 1, "Alpha high", "todo");
+                r.summary.due = Some("2026-08-01".into());
+                r.summary.priority = Priority::High;
+                r.is_overdue = true;
+                r
+            }],
+            None,
+        );
+        p_alpha.config = Some(cfg_three);
+
+        assert!(model.apply_workspace_snapshot(
+            1,
+            WorkspaceSnapshot {
+                cadet_home: PathBuf::from("/tmp/cadet"),
+                default_project: Some("zeta".into()),
+                global_due_default: None,
+                projects: vec![p_zeta, p_alpha],
+                ..Default::default()
+            },
+        ));
+
+        model.nav = NavTarget::Smart(SmartView::Overdue);
+        // ZETA-2 (rank -2) must sort before ALPHA-1 and ZETA-1 (both rank -1), which tie-break by key (ALPHA-1 < ZETA-1).
+        let keys: Vec<String> = model
+            .flat_visible_tasks()
+            .into_iter()
+            .map(|r| r.summary.key.to_string())
+            .collect();
+        assert_eq!(keys, vec!["ZETA-2", "ALPHA-1", "ZETA-1"]);
+
+        let avail_smart: Vec<String> = model
+            .available_priorities()
+            .into_iter()
+            .map(|p| p.as_str().to_string())
+            .collect();
+        assert_eq!(avail_smart, vec!["Höchste", "high", "normal", "low"]);
+
+        // Unicode case-insensitive priority filter matches `Höchste` when filtering for `HÖCHSTE`.
+        model.filter.priority = Some(Priority::from("HÖCHSTE"));
+        let filtered_keys: Vec<String> = model
+            .flat_visible_tasks()
+            .into_iter()
+            .map(|r| r.summary.key.to_string())
+            .collect();
+        assert_eq!(filtered_keys, vec!["ZETA-2"]);
+
+        model.filter.priority = None;
+        model.nav = NavTarget::Project("alpha".into());
+        let avail_alpha: Vec<String> = model
+            .available_priorities()
+            .into_iter()
+            .map(|p| p.as_str().to_string())
+            .collect();
+        assert_eq!(avail_alpha, vec!["high", "normal", "low"]);
     }
 }
