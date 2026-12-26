@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub mod app_icon;
+pub mod app_identity;
 pub mod assets;
 pub mod draft_watcher;
 pub mod menus;
