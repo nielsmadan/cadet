@@ -122,16 +122,13 @@ impl SerializedTask {
         let updated = self.updated.parse().map_err(|e| {
             AppError::Refused(format!("invalid updated timestamp in transfer intent: {e}"))
         })?;
-        let priority = match self.priority.as_str() {
-            "high" => Priority::High,
-            "normal" => Priority::Normal,
-            "low" => Priority::Low,
-            other => {
-                return Err(AppError::Refused(format!(
-                    "invalid priority in transfer intent: `{other}`"
-                )));
-            }
-        };
+        validate_priority_name(&self.priority).map_err(|_| {
+            AppError::Refused(format!(
+                "invalid priority in transfer intent: `{}`",
+                self.priority
+            ))
+        })?;
+        let priority = Priority::from(self.priority.as_str());
         let fields = self
             .fields
             .iter()
@@ -183,9 +180,13 @@ pub struct OpenTransfer {
     pub dropped_frontmatter_keys: Vec<String>,
     pub stage: TransferStage,
     pub state_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_override: Option<String>,
     pub drop_fields: bool,
     pub dropped_fields: Vec<String>,
     pub state_mapped_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_mapped_from: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub batch_uids: Vec<String>,
     pub target_task: Option<SerializedTask>,
@@ -218,6 +219,9 @@ impl OpenTransfer {
         );
         if let Some(state) = &self.state_override {
             cmd.push_str(&format!(" --state {}", shell_quote_arg(state)));
+        }
+        if let Some(priority) = &self.priority_override {
+            cmd.push_str(&format!(" --priority {}", shell_quote_arg(priority)));
         }
         if self.drop_fields {
             cmd.push_str(" --drop-fields");
@@ -589,6 +593,10 @@ pub struct TaskPlan {
     pub target_state: String,
     pub state_mapped: bool,
     pub state_error: Option<String>,
+    pub source_priority: Priority,
+    pub target_priority: Priority,
+    pub priority_mapped: bool,
+    pub priority_error: Option<String>,
     pub owner: Option<String>,
     pub compatible_fields: BTreeMap<String, FieldValue>,
     pub dropped_fields: Vec<FieldMismatch>,
@@ -604,6 +612,7 @@ pub struct TaskPlan {
 impl TaskPlan {
     pub fn has_blockers(&self) -> bool {
         self.state_error.is_some()
+            || self.priority_error.is_some()
             || !self.field_errors.is_empty()
             || !self.frontmatter_errors.is_empty()
             || !self.missing_required_fields.is_empty()
@@ -629,6 +638,7 @@ impl TransferPlan {
 #[derive(Debug, Clone, Default)]
 pub struct TransferOptions {
     pub state_override: Option<String>,
+    pub priority_override: Option<String>,
     pub drop_fields: bool,
     pub stop_after: Option<TransferStopPoint>,
 }
@@ -641,6 +651,8 @@ pub struct TransferredItem {
     pub title: String,
     pub state: String,
     pub state_from: Option<String>,
+    pub priority: Priority,
+    pub priority_from: Option<String>,
     pub owner: Option<String>,
     pub dropped_fields: Vec<String>,
     pub already_moved: bool,
@@ -829,6 +841,31 @@ pub fn check_task_compatibility_with_extras(
     target_supports_raw_markdown: bool,
     source_text: Option<String>,
 ) -> TaskPlan {
+    check_task_compatibility_with_priority(
+        task,
+        src_cfg,
+        dst_cfg,
+        state_override,
+        None,
+        drop_fields,
+        source_extras,
+        target_supports_raw_markdown,
+        source_text,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_task_compatibility_with_priority(
+    task: &Task,
+    src_cfg: &ProjectConfig,
+    dst_cfg: &ProjectConfig,
+    state_override: Option<&str>,
+    priority_override: Option<&str>,
+    drop_fields: bool,
+    source_extras: &[TransferExtra],
+    target_supports_raw_markdown: bool,
+    source_text: Option<String>,
+) -> TaskPlan {
     let mut compatible_fields = BTreeMap::new();
     let mut dropped_fields = Vec::new();
     let mut field_errors = Vec::new();
@@ -968,15 +1005,50 @@ pub fn check_task_compatibility_with_extras(
             )
     };
 
+    let (target_priority, priority_mapped, priority_error) = if let Some(resolved) =
+        dst_cfg.priorities.resolve(task.priority.as_str())
+    {
+        let mapped = resolved != task.priority;
+        (resolved, mapped, None)
+    } else if let Some(override_prio) = priority_override {
+        match dst_cfg.priorities.resolve(override_prio) {
+            Some(resolved) => (resolved, true, None),
+            None => (
+                Priority::from(override_prio),
+                true,
+                Some(format!(
+                    "priority `{override_prio}` is not declared in target project (target priorities: {})",
+                    dst_cfg.priorities.values.join(", ")
+                )),
+            ),
+        }
+    } else {
+        (
+            task.priority.clone(),
+            false,
+            Some(format!(
+                "priority `{}` is not declared in target project (target priorities: {}; pass `--priority <priority>`)",
+                task.priority,
+                dst_cfg.priorities.values.join(", ")
+            )),
+        )
+    };
+
     let preview_state = if state_error.is_none() {
         target_state.clone()
     } else {
         dst_cfg.workflow.initial.clone()
     };
+    let preview_priority = if priority_error.is_none() {
+        target_priority.clone()
+    } else {
+        dst_cfg.priorities.default_priority()
+    };
     let preview_task = build_target_task(
         task,
         TaskKey::new(dst_cfg.prefix.clone(), 1),
         preview_state,
+        preview_priority,
         compatible_fields.clone(),
         task.updated,
     );
@@ -1011,6 +1083,10 @@ pub fn check_task_compatibility_with_extras(
         target_state,
         state_mapped,
         state_error,
+        source_priority: task.priority.clone(),
+        target_priority,
+        priority_mapped,
+        priority_error,
         owner,
         compatible_fields,
         dropped_fields,
@@ -1028,6 +1104,7 @@ pub fn build_target_task(
     source_task: &Task,
     target_key: TaskKey,
     target_state: String,
+    target_priority: Priority,
     compatible_fields: BTreeMap<String, FieldValue>,
     now: jiff::Timestamp,
 ) -> Task {
@@ -1039,7 +1116,7 @@ pub fn build_target_task(
         created: source_task.created,
         updated: now,
         due: source_task.due.clone(),
-        priority: source_task.priority,
+        priority: target_priority,
         tags: source_task.tags.clone(),
         renumbered_from: None,
         possible_duplicate_of: None,
@@ -1216,6 +1293,8 @@ pub fn execute_transfer_plan(
                 title: item.title.clone(),
                 state: item.target_state.clone(),
                 state_from: None,
+                priority: item.target_priority.clone(),
+                priority_from: None,
                 owner: item.owner.clone(),
                 dropped_fields: Vec::new(),
                 already_moved: true,
@@ -1468,6 +1547,8 @@ fn run_local_chunk(
                         title: target_task.title,
                         state: target_task.state,
                         state_from: intent.state_mapped_from,
+                        priority: target_task.priority,
+                        priority_from: intent.priority_mapped_from,
                         owner,
                         dropped_fields: intent.dropped_fields,
                         already_moved: false,
@@ -1560,6 +1641,38 @@ pub fn check_resume_state_option(
     ))
 }
 
+pub fn check_resume_priority_option(
+    existing: &OpenTransfer,
+    requested_priority: Option<&str>,
+) -> Result<(), String> {
+    let Some(requested) = requested_priority else {
+        return Ok(());
+    };
+    if existing
+        .priority_override
+        .as_deref()
+        .is_some_and(|prev| Priorities::eq_name(prev, requested))
+    {
+        return Ok(());
+    }
+    let resume = existing.resume_command();
+    if existing.stage == TransferStage::SourceRemoved {
+        return Err(format!(
+            "{} already has an unfinished transfer to `{}` whose priority cannot be changed with `--priority` — finish with `{resume}`",
+            existing.source_key, existing.target_project
+        ));
+    }
+    let cancel = existing.cancel_command();
+    let note_prio = match existing.priority_override.as_deref() {
+        Some(prev) => format!("`--priority {prev}`"),
+        None => "no `--priority`".to_string(),
+    };
+    Err(format!(
+        "{} already has an unfinished transfer to `{}` started with {note_prio}, not `--priority {requested}` — finish it as started with `{resume}` or cancel first with `{cancel}`",
+        existing.source_key, existing.target_project
+    ))
+}
+
 fn execute_one_local_locked(
     runner: &impl TransferRunner,
     transfers_dir: &Path,
@@ -1582,6 +1695,8 @@ fn execute_one_local_locked(
                 )));
             }
             check_resume_state_option(&existing, options.state_override.as_deref())
+                .map_err(AppError::Refused)?;
+            check_resume_priority_option(&existing, options.priority_override.as_deref())
                 .map_err(AppError::Refused)?;
             let mut changed = false;
             if options.drop_fields && !existing.drop_fields {
@@ -1621,6 +1736,17 @@ fn execute_one_local_locked(
                     item.from_key, plan.from_project
                 )));
             }
+            if !item.target_priority.is_legacy() {
+                runner.with_target(|target_app| {
+                    if !target_app.backend.supports_custom_priorities()? {
+                        return Err(BackendError::Refused(
+                            UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE.into(),
+                        )
+                        .into());
+                    }
+                    Ok(())
+                })?;
+            }
             if item.source_text.is_some() {
                 runner.with_target(|target_app| {
                     let dst_cfg = target_app.load_project()?;
@@ -1648,9 +1774,13 @@ fn execute_one_local_locked(
                 dropped_frontmatter_keys: item.dropped_frontmatter_keys.clone(),
                 stage: TransferStage::Started,
                 state_override: options.state_override.clone(),
+                priority_override: options.priority_override.clone(),
                 drop_fields: options.drop_fields,
                 dropped_fields: item.dropped_fields.iter().map(|m| m.name.clone()).collect(),
                 state_mapped_from: item.state_mapped.then(|| item.source_state.clone()),
+                priority_mapped_from: item
+                    .priority_mapped
+                    .then(|| item.source_priority.as_str().to_string()),
                 batch_uids: batch_uids.to_vec(),
                 target_task: None,
                 created_at: now.to_string(),
@@ -1663,6 +1793,13 @@ fn execute_one_local_locked(
 
     if intent.stage == TransferStage::Started {
         let target_key = runner.with_target(|target_app| {
+            if !item.target_priority.is_legacy()
+                && !target_app.backend.supports_custom_priorities()?
+            {
+                return Err(
+                    BackendError::Refused(UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE.into()).into(),
+                );
+            }
             if let Some(cfg) = runner.target_config() {
                 target_app.reserve_transfer_key_with_cfg(cfg)
             } else {
@@ -1673,6 +1810,7 @@ fn execute_one_local_locked(
             &item.source_task,
             target_key.clone(),
             item.target_state.clone(),
+            item.target_priority.clone(),
             item.compatible_fields.clone(),
             now,
         );
@@ -1778,6 +1916,7 @@ fn execute_one_local_locked(
                     intent.source_text.as_deref(),
                     &intent.dropped_frontmatter_keys,
                     intent.state_mapped_from.is_some(),
+                    intent.priority_mapped_from.is_some(),
                     intent.source_path.as_deref(),
                     &plan.from_project,
                     &item.from_key,
@@ -1945,11 +2084,12 @@ fn execute_one_local_locked(
                         item.from_key, plan.from_project, plan.to_project
                     )));
                 };
-                let recomputed = check_task_compatibility_with_extras(
+                let recomputed = check_task_compatibility_with_priority(
                     &changed_source,
                     &src_cfg,
                     &dst_cfg,
                     intent.state_override.as_deref(),
+                    intent.priority_override.as_deref(),
                     intent.drop_fields,
                     &changed_source_extras,
                     target_supports_raw,
@@ -1967,6 +2107,7 @@ fn execute_one_local_locked(
                         &changed_source,
                         current_target.key.clone(),
                         recomputed.target_state.clone(),
+                        recomputed.target_priority.clone(),
                         recomputed.compatible_fields.clone(),
                         jiff::Timestamp::now(),
                     )
@@ -1992,6 +2133,9 @@ fn execute_one_local_locked(
                 if recomputed.has_blockers() {
                     let mut reasons: Vec<String> = Vec::new();
                     if let Some(err) = &recomputed.state_error {
+                        reasons.push(err.clone());
+                    }
+                    if let Some(err) = &recomputed.priority_error {
                         reasons.push(err.clone());
                     }
                     if let Some(err) = &recomputed.due_error {
@@ -2040,6 +2184,7 @@ fn execute_one_local_locked(
                             recomputed.source_text.as_deref(),
                             &recomputed.dropped_frontmatter_keys,
                             recomputed.state_mapped,
+                            recomputed.priority_mapped,
                             transfer_from.as_deref(),
                             &target_notice,
                         )
@@ -2072,6 +2217,9 @@ fn execute_one_local_locked(
                 intent.state_mapped_from = recomputed
                     .state_mapped
                     .then(|| recomputed.source_state.clone());
+                intent.priority_mapped_from = recomputed
+                    .priority_mapped
+                    .then(|| recomputed.source_priority.as_str().to_string());
                 save_open_transfer(transfers_dir, &intent)?;
 
                 expected_source_rev = new_source_rev;
@@ -2139,6 +2287,8 @@ fn execute_one_local_locked(
         title: target_task.title,
         state: target_task.state,
         state_from: intent.state_mapped_from,
+        priority: target_task.priority,
+        priority_from: intent.priority_mapped_from,
         owner,
         dropped_fields: intent.dropped_fields,
         already_moved: false,
@@ -2361,6 +2511,7 @@ impl App {
             &plan.source_task,
             TaskKey::new(dst_cfg.prefix.clone(), 1),
             plan.target_state.clone(),
+            plan.target_priority.clone(),
             plan.compatible_fields.clone(),
             plan.source_task.updated,
         );
@@ -2371,6 +2522,7 @@ impl App {
                 raw,
                 &plan.dropped_frontmatter_keys,
                 plan.state_mapped,
+                plan.priority_mapped,
             )
             .map_err(|e| format!("cannot splice Markdown for {}: {e}", plan.from_key))?;
         let Some(parsed) = parsed else {
@@ -2708,6 +2860,7 @@ impl App {
         source_text: Option<&str>,
         dropped_frontmatter_keys: &[String],
         state_mapped: bool,
+        priority_mapped: bool,
         source_path: Option<&str>,
         from_project: &str,
         from_key: &TaskKey,
@@ -2762,6 +2915,7 @@ impl App {
                 raw.to_string(),
                 dropped_frontmatter_keys.to_vec(),
                 state_mapped,
+                priority_mapped,
                 None,
                 !is_resume,
             )?;
@@ -2867,6 +3021,7 @@ impl App {
         source_text: Option<&str>,
         dropped_frontmatter_keys: &[String],
         state_mapped: bool,
+        priority_mapped: bool,
         transfer_from: Option<&str>,
         transfer_notice: &str,
     ) -> Result<(Task, Option<String>), AppError> {
@@ -2895,6 +3050,7 @@ impl App {
                 raw.to_string(),
                 dropped_frontmatter_keys.to_vec(),
                 state_mapped,
+                priority_mapped,
                 Some(expected_rev.clone()),
                 false,
             )?;
@@ -3127,6 +3283,17 @@ impl App {
                         });
                         break;
                     }
+                    if let Err(reason) = check_resume_priority_option(
+                        &existing,
+                        options.priority_override.as_deref(),
+                    ) {
+                        batch_failed = Some(TransferFailure {
+                            from_key: item.from_key.clone(),
+                            uid: item.uid.clone(),
+                            error: reason,
+                        });
+                        break;
+                    }
                     if options.drop_fields && !existing.drop_fields {
                         existing.drop_fields = true;
                         if let Err(err) = save_open_transfer(transfers_dir, &existing) {
@@ -3151,6 +3318,27 @@ impl App {
                             ),
                         });
                         break;
+                    }
+                    if !item.target_priority.is_legacy() {
+                        match self.backend.supports_custom_priorities() {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                batch_failed = Some(TransferFailure {
+                                    from_key: item.from_key.clone(),
+                                    uid: item.uid.clone(),
+                                    error: UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE.into(),
+                                });
+                                break;
+                            }
+                            Err(err) => {
+                                batch_failed = Some(TransferFailure {
+                                    from_key: item.from_key.clone(),
+                                    uid: item.uid.clone(),
+                                    error: err.to_string(),
+                                });
+                                break;
+                            }
+                        }
                     }
                     if item.source_text.is_some()
                         && let Err(reason) = self.verify_markdown_transfer_plan(item, &cfg)
@@ -3181,6 +3369,7 @@ impl App {
                         dropped_frontmatter_keys: item.dropped_frontmatter_keys.clone(),
                         stage: TransferStage::Started,
                         state_override: options.state_override.clone(),
+                        priority_override: options.priority_override.clone(),
                         drop_fields: options.drop_fields,
                         dropped_fields: item
                             .dropped_fields
@@ -3188,6 +3377,9 @@ impl App {
                             .map(|m| m.name.clone())
                             .collect(),
                         state_mapped_from: item.state_mapped.then(|| item.source_state.clone()),
+                        priority_mapped_from: item
+                            .priority_mapped
+                            .then(|| item.source_priority.as_str().to_string()),
                         batch_uids: batch_uids.to_vec(),
                         target_task: None,
                         created_at: now.to_string(),
@@ -3214,6 +3406,7 @@ impl App {
                         &item.source_task,
                         target_key.clone(),
                         item.target_state.clone(),
+                        item.target_priority.clone(),
                         item.compatible_fields.clone(),
                         now,
                     );
@@ -3315,6 +3508,7 @@ impl App {
                             raw.to_string(),
                             intent.dropped_frontmatter_keys.clone(),
                             intent.state_mapped_from.is_some(),
+                            intent.priority_mapped_from.is_some(),
                             None,
                             !is_resume,
                         )?;

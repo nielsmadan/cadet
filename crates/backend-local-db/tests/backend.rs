@@ -367,3 +367,54 @@ fn scan_reports_the_uid_as_the_locator() {
         cadet_core::ChangeSet::Delta { .. } => panic!("scan(None) must return a Snapshot"),
     }
 }
+
+#[test]
+fn custom_priority_side_table_survives_older_title_edit_and_yields_to_older_priority_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("t.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "{CONFIG}\n[priorities]\nvalues = [\"max\", \"high\", \"normal\", \"low\"]\ndefault = \"normal\"\n"
+        ),
+    )
+    .unwrap();
+    let db_path = dir.path().join("t.db");
+    let b = LocalDbBackend::open(&db_path).unwrap();
+
+    let mut t = task(1, "Urgent item");
+    t.priority = Priority::from("max");
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let legacy_int: i64 = conn
+        .query_row(
+            "SELECT priority FROM tasks WHERE uid = ?1",
+            [t.uid.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        legacy_int, 0,
+        "max above high must project to legacy high (0)"
+    );
+
+    // Simulate an older Cadet editing title without knowing task_priorities.
+    conn.execute(
+        "UPDATE tasks SET title = 'Edited by old client', seq = seq + 1 WHERE uid = ?1",
+        [t.uid.as_str()],
+    )
+    .unwrap();
+    let after_title = b.get(t.uid.clone()).unwrap().unwrap();
+    assert_eq!(after_title.title, "Edited by old client");
+    assert_eq!(after_title.priority.as_str(), "max");
+
+    // Simulate an older Cadet changing tasks.priority directly to low (2).
+    conn.execute(
+        "UPDATE tasks SET priority = 2, seq = seq + 1 WHERE uid = ?1",
+        [t.uid.as_str()],
+    )
+    .unwrap();
+    let after_prio = b.get(t.uid.clone()).unwrap().unwrap();
+    assert_eq!(after_prio.priority, Priority::Low);
+}

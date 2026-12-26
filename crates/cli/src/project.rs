@@ -3,7 +3,9 @@ use crate::prompt;
 use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::markdown_files_under;
 use cadet_backend_remote::{RemoteBackend, is_same_address, normalize_base_url};
-use cadet_core::{BackendError, ProjectConfig, TaskFilter, TaskKey, Workflow};
+use cadet_core::{
+    BackendError, Priorities, Priority, ProjectConfig, TaskFilter, TaskKey, Workflow,
+};
 use cadet_registry::{BackendKind, Place, Project, Registry};
 use cadet_remote_protocol::validate_project_id;
 use cadet_sources::credentials::{self, Token, TokenError};
@@ -14,7 +16,7 @@ use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, TableLike};
 
 /// The `--backend` flag's own type, kept separate from `cadet_registry::BackendKind`
-/// the same way `PriorityArg` is kept separate from `cadet_core::Priority` in
+/// the same way `DueArg` is kept separate from `cadet_core::DueBucket` in
 /// `main.rs`: clap derives `--help`'s choice list and the "invalid value"
 /// rejection straight off this enum, so the type clap renders from must be
 /// the one the flag is declared with, not one converted into later.
@@ -111,6 +113,11 @@ pub enum ProjectCmd {
         #[command(subcommand)]
         cmd: StateCmd,
     },
+    /// Show or change the priority values a task can have
+    Priority {
+        #[command(subcommand)]
+        cmd: PriorityCmd,
+    },
 }
 
 /// The workflow's states are edited here rather than by hand so that removing
@@ -152,6 +159,39 @@ pub enum StateCmd {
     },
     /// Use this project's workflow for every project created from now on
     SetDefault { id: Option<String> },
+}
+
+#[derive(Subcommand)]
+pub enum PriorityCmd {
+    /// List the priority values, highest first
+    Ls { id: Option<String> },
+    /// Add a priority value
+    Add {
+        priority: String,
+        id: Option<String>,
+        /// Place it after this priority (lower). Defaults to last.
+        #[arg(long, conflicts_with = "before")]
+        after: Option<String>,
+        /// Place it before this priority (higher)
+        #[arg(long)]
+        before: Option<String>,
+    },
+    /// Remove a priority value
+    Rm {
+        priority: String,
+        id: Option<String>,
+        /// Move tasks with this priority here first
+        #[arg(long = "move-to")]
+        move_to: Option<String>,
+    },
+    /// Rename a priority value, moving every task that holds it
+    Rename {
+        from: String,
+        to: String,
+        id: Option<String>,
+    },
+    /// Set this project's default priority for new tasks (unlike `state set-default`, this affects only this project)
+    SetDefault { value: String, id: Option<String> },
 }
 
 pub fn derive_prefix(id: &str) -> String {
@@ -318,6 +358,7 @@ struct WorkflowFile {
     source: WorkflowSource,
     doc: toml_edit::DocumentMut,
     workflow: Workflow,
+    priorities: Priorities,
 }
 
 impl WorkflowFile {
@@ -388,12 +429,18 @@ fn read_workflow(
         .get("workflow")
         .ok_or_else(|| format!("{display} has no [workflow] table"))?;
     let workflow = Workflow::from_toml_item(item).map_err(|e| e.to_string())?;
+    let priorities = match doc.get("priorities") {
+        Some(item) => Priorities::from_toml_item(item)
+            .map_err(|e| format!("{display} is not a valid project config: {e}"))?,
+        None => Priorities::default(),
+    };
     Ok(WorkflowFile {
         lock,
         project,
         source,
         doc,
         workflow,
+        priorities,
     })
 }
 
@@ -441,6 +488,61 @@ fn write_workflow(f: &mut WorkflowFile, wf: &Workflow) -> Result<(), String> {
     }
     f.workflow = wf.clone();
     Ok(())
+}
+
+fn write_priorities(f: &mut WorkflowFile, priorities: &Priorities) -> Result<(), String> {
+    priorities.validate().map_err(|e| e.to_string())?;
+    let mut doc = f.doc.clone();
+    if !priorities.is_default() || doc.contains_key("priorities") {
+        if !doc.get("priorities").is_some_and(|p| p.is_table()) {
+            doc["priorities"] = toml_edit::Item::Table(toml_edit::Table::new());
+        }
+        priorities.write_into(
+            doc["priorities"]
+                .as_table_mut()
+                .expect("just ensured a table"),
+        );
+    }
+    let body = doc.to_string();
+    let display = f.display();
+    ProjectConfig::parse(&body)
+        .map_err(|e| format!("that edit would make {display} invalid: {e}"))?;
+    match &mut f.source {
+        WorkflowSource::Local(path) => {
+            let place = f.project.place();
+            let place = place.ok_or_else(|| format!("{} has no folder", path.display()))?;
+            place
+                .write_config(&body)
+                .map_err(|e| not_written(&place.config, &e))?;
+        }
+        WorkflowSource::Remote {
+            backend, version, ..
+        } => {
+            let new_version =
+                backend
+                    .save_project_toml(&body, Some(*version))
+                    .map_err(|e| match e {
+                        BackendError::RevisionMismatch => {
+                            "remote project config changed concurrently — retry the command"
+                                .to_string()
+                        }
+                        other => other.to_string(),
+                    })?;
+            *version = new_version;
+        }
+    }
+    f.doc = doc;
+    f.priorities = priorities.clone();
+    Ok(())
+}
+
+fn known_priorities(priorities: &Priorities) -> String {
+    priorities
+        .values
+        .iter()
+        .map(|v| crate::terminal_safe(v))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn known_states(wf: &Workflow) -> String {
@@ -889,9 +991,536 @@ fn resolve_destination(
     Ok(dest)
 }
 
+fn tasks_with_priority(
+    reg: &Registry,
+    f: &WorkflowFile,
+    priority: &str,
+    stderr: &mut Vec<String>,
+) -> Result<(cadet_app::App, Vec<TaskKey>), String> {
+    let app = open_workflow_app(reg, f, stderr)?;
+    let report = app
+        .reconcile(crate::jiff_now_ms())
+        .map_err(|e| e.to_string())?;
+    crate::collect_warnings(&app, stderr);
+    if report.held_from_list > 0 {
+        return Err(format!(
+            "{} task(s) are held back from the list, so the tasks with priority `{priority}` \
+             cannot be enumerated — resolve the duplicate key(s) above first and run this again",
+            report.held_from_list
+        ));
+    }
+    if report.scan_rejected.is_some() {
+        return Err(format!(
+            "the scan was rejected, so the tasks with priority `{priority}` cannot be \
+             enumerated — fix the unreadable file(s) named above and run this again"
+        ));
+    }
+    let target = Priority::from(priority);
+    let filter = TaskFilter {
+        priority: Some(target.clone()),
+        ..Default::default()
+    };
+    let listed = app
+        .list_filtered(true, &filter)
+        .map_err(|e| e.to_string())?;
+    let mut keys = Vec::new();
+    for summary in listed {
+        let Some(uid) = cadet_core::TaskUid::parse(&summary.uid) else {
+            continue;
+        };
+        if app
+            .task_holds_raw_priority(&uid, &target)
+            .map_err(|e| e.to_string())?
+        {
+            keys.push(summary.key);
+        }
+    }
+    Ok((app, keys))
+}
+
+fn update_task_priorities(
+    app: &cadet_app::App,
+    keys: &[TaskKey],
+    from: &str,
+    to: &str,
+    stdout: &mut String,
+    stderr: &mut Vec<String>,
+) -> Result<(), String> {
+    let _warnings = crate::CollectWarnings(app, stderr);
+    let moved = app
+        .change_priorities(keys, &Priority::from(from), &Priority::from(to))
+        .map_err(|e| e.to_string())?;
+    if moved > 0 {
+        crate::output::push_line(
+            stdout,
+            format_args!(
+                "moved {moved} task(s) to priority `{}`",
+                crate::terminal_safe(to)
+            ),
+        );
+    }
+    Ok(())
+}
+
+fn shell_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '+'))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn rename_recovery_advice(from: &str, to: &str, is_default: bool) -> String {
+    let from_arg = shell_arg(from);
+    let to_arg = shell_arg(to);
+    if is_default {
+        format!(
+            "`{to}` is now declared alongside `{from}`; finish with `cadet project priority set-default {to_arg}` and `cadet project priority rm {from_arg} --move-to {to_arg}`"
+        )
+    } else {
+        format!(
+            "`{to}` is now declared alongside `{from}`; finish with `cadet project priority rm {from_arg} --move-to {to_arg}`"
+        )
+    }
+}
+
+fn resolve_priority_destination(
+    priorities: &Priorities,
+    removing: &str,
+    move_to: Option<String>,
+    count: usize,
+) -> Result<String, String> {
+    let candidates: Vec<&str> = priorities
+        .values
+        .iter()
+        .map(String::as_str)
+        .filter(|v| !Priorities::eq_name(v, removing))
+        .collect();
+    let dest = match move_to {
+        Some(d) => d,
+        None if prompt::is_interactive() => {
+            crate::output::write_stdout_line(&format!(
+                "{count} task(s) have priority `{}`. Move them to which priority? ({})",
+                crate::terminal_safe(removing),
+                candidates
+                    .iter()
+                    .map(|c| crate::terminal_safe(c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .map_err(|e| crate::output::stdout_write_error(e, None).to_string())?;
+            prompt::ask("priority", candidates.first().copied()).map_err(|e| e.to_string())?
+        }
+        None => {
+            return Err(format!(
+                "{count} task(s) still have priority `{removing}` — pass --move-to <priority> ({})",
+                candidates.join(", ")
+            ));
+        }
+    };
+    candidates
+        .iter()
+        .find(|c| Priorities::eq_name(c, &dest))
+        .map(|c| (*c).to_string())
+        .ok_or_else(|| {
+            format!(
+                "unknown priority `{dest}` — declared priority value(s): {}",
+                candidates.join(", ")
+            )
+        })
+}
+
+fn priority_cmd(reg: &Registry, cmd: PriorityCmd) -> Result<(), String> {
+    match cmd {
+        PriorityCmd::Ls { id } => {
+            let mut stderr = Vec::new();
+            let f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+                Ok(f) => f,
+                Err(e) => {
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
+            let mut out = String::new();
+            for v in &f.priorities.values {
+                let safe = crate::terminal_safe(v);
+                if *v == f.priorities.default {
+                    crate::output::push_line(&mut out, format_args!("{safe}  (default)"));
+                } else {
+                    crate::output::push_line(&mut out, format_args!("{safe}"));
+                }
+            }
+            drop(f);
+            crate::output::write_stderr_lines(&stderr);
+            crate::output::write_stdout(&out)
+                .map_err(|e| crate::output::stdout_write_error(e, None).to_string())
+        }
+        PriorityCmd::SetDefault { value, id } => {
+            let mut stderr = Vec::new();
+            let mut f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+                Ok(f) => f,
+                Err(e) => {
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
+            let Some(canonical) = f.priorities.resolve(&value).map(|p| p.as_str().to_string())
+            else {
+                let declared = known_priorities(&f.priorities);
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                return Err(format!(
+                    "unknown priority `{value}` — declared priority value(s): {declared}"
+                ));
+            };
+            let mut next = f.priorities.clone();
+            next.default = canonical.clone();
+            if let Err(e) = write_priorities(&mut f, &next) {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                return Err(e);
+            }
+            let project_id = f.project.id.clone();
+            drop(f);
+            crate::output::write_stderr_lines(&stderr);
+            crate::output::write_stdout_line(&format!(
+                "default priority for `{}` is now `{}`",
+                crate::terminal_safe(&project_id),
+                crate::terminal_safe(&canonical),
+            ))
+            .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
+        }
+        PriorityCmd::Add {
+            priority,
+            id,
+            after,
+            before,
+        } => {
+            let mut stderr = Vec::new();
+            let mut f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+                Ok(f) => f,
+                Err(e) => {
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
+            let mut next = f.priorities.clone();
+            if let Some(existing) = next.resolve(&priority) {
+                let existing = existing.to_string();
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                if existing == priority {
+                    return Err(format!("`{priority}` is already a priority"));
+                }
+                return Err(format!(
+                    "`{priority}` is already a priority (declared as `{existing}`)"
+                ));
+            }
+            let anchor = after.as_ref().or(before.as_ref());
+            let at = match anchor {
+                None => next.values.len(),
+                Some(a) => {
+                    let Some(i) = next.position_ignore_case(a) else {
+                        let declared = known_priorities(&next);
+                        drop(f);
+                        crate::output::write_stderr_lines(&stderr);
+                        return Err(format!(
+                            "unknown priority `{a}` — declared priority value(s): {declared}"
+                        ));
+                    };
+                    if after.is_some() { i + 1 } else { i }
+                }
+            };
+            next.values.insert(at, priority.clone());
+            if let Err(e) = write_priorities(&mut f, &next) {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                return Err(e);
+            }
+            drop(f);
+            crate::output::write_stderr_lines(&stderr);
+            crate::output::write_stdout_line(&format!(
+                "added `{}` — priorities are now: {}",
+                crate::terminal_safe(&priority),
+                known_priorities(&next)
+            ))
+            .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
+        }
+        PriorityCmd::Rm {
+            priority,
+            id,
+            mut move_to,
+        } => loop {
+            let mut stderr = Vec::new();
+            let mut f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+                Ok(f) => f,
+                Err(e) => {
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
+            let mut next = f.priorities.clone();
+            let Some(canonical) = next.resolve(&priority).map(|p| p.as_str().to_string()) else {
+                let declared = known_priorities(&next);
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                return Err(format!(
+                    "unknown priority `{priority}` — declared priority value(s): {declared}"
+                ));
+            };
+            if Priorities::eq_name(&next.default, &canonical) {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                return Err(format!(
+                    "`{canonical}` is this project's default priority — run `cadet project priority set-default <value>` first"
+                ));
+            }
+            let mut stdout = String::new();
+            let (app, holders) = match tasks_with_priority(reg, &f, &canonical, &mut stderr) {
+                Ok(h) => h,
+                Err(e) => {
+                    drop(f);
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
+            if !holders.is_empty() {
+                if move_to.is_none() && prompt::is_interactive() {
+                    drop(app);
+                    drop(f);
+                    crate::output::write_stderr_lines(&stderr);
+                    move_to = Some(resolve_priority_destination(
+                        &next,
+                        &canonical,
+                        None,
+                        holders.len(),
+                    )?);
+                    continue;
+                }
+                let dest =
+                    match resolve_priority_destination(&next, &canonical, move_to, holders.len()) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            drop(app);
+                            drop(f);
+                            crate::output::write_stderr_lines(&stderr);
+                            return Err(e);
+                        }
+                    };
+                if let Err(err) = update_task_priorities(
+                    &app,
+                    &holders,
+                    &canonical,
+                    &dest,
+                    &mut stdout,
+                    &mut stderr,
+                ) {
+                    drop(app);
+                    drop(f);
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(err);
+                }
+            }
+            drop(app);
+            next.values.retain(|v| v != &canonical);
+            if let Err(err) = write_priorities(&mut f, &next) {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                if let Err(out_err) = crate::output::write_stdout(&stdout) {
+                    crate::output::write_stderr_line(&format!(
+                        "error: {}",
+                        crate::output::stdout_write_error(
+                            out_err,
+                            crate::output::SAVED.filter(|_| !stdout.is_empty())
+                        )
+                    ));
+                }
+                return Err(err);
+            }
+            drop(f);
+            crate::output::write_stderr_lines(&stderr);
+            crate::output::push_line(
+                &mut stdout,
+                format_args!(
+                    "removed `{}` — priorities are now: {}",
+                    crate::terminal_safe(&canonical),
+                    known_priorities(&next)
+                ),
+            );
+            crate::output::write_stdout(&stdout).map_err(|e| {
+                crate::output::stdout_write_error(e, crate::output::SAVED).to_string()
+            })?;
+            break Ok(());
+        },
+        PriorityCmd::Rename { from, to, id } => {
+            let mut stderr = Vec::new();
+            let mut f = match read_workflow(reg, id.as_deref(), &mut stderr) {
+                Ok(f) => f,
+                Err(e) => {
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
+            let Some(canonical_from) = f.priorities.resolve(&from).map(|p| p.as_str().to_string())
+            else {
+                let declared = known_priorities(&f.priorities);
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                return Err(format!(
+                    "unknown priority `{from}` — declared priority value(s): {declared}"
+                ));
+            };
+            let case_only = Priorities::eq_name(&to, &canonical_from);
+            if case_only && to == canonical_from {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                return Err(format!("`{to}` already exists"));
+            }
+            if !case_only && let Some(existing) = f.priorities.resolve(&to) {
+                let existing = existing.to_string();
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                return Err(format!(
+                    "`{existing}` already exists — use `cadet project priority rm {canonical_from} --move-to {existing}` to merge them"
+                ));
+            }
+            let renaming_default = Priorities::eq_name(&f.priorities.default, &canonical_from);
+            let mut final_priorities = f.priorities.clone();
+            let at = final_priorities
+                .values
+                .iter()
+                .position(|v| v == &canonical_from)
+                .expect("checked above");
+            final_priorities.values[at] = to.clone();
+            if renaming_default {
+                final_priorities.default = to.clone();
+            }
+            if let Err(e) = final_priorities.validate() {
+                drop(f);
+                crate::output::write_stderr_lines(&stderr);
+                return Err(e.to_string());
+            }
+
+            let (app, holders) = match tasks_with_priority(reg, &f, &canonical_from, &mut stderr) {
+                Ok(h) => h,
+                Err(e) => {
+                    drop(f);
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+            };
+
+            let mut stdout = String::new();
+            let is_remote = matches!(f.source, WorkflowSource::Remote { .. });
+            if case_only {
+                if let Err(e) = write_priorities(&mut f, &final_priorities) {
+                    drop(app);
+                    drop(f);
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+                if !is_remote && !holders.is_empty() {
+                    // Reopen local app so it reads the updated project config.
+                    drop(app);
+                    let updated_app = match open_workflow_app(reg, &f, &mut stderr) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            drop(f);
+                            crate::output::write_stderr_lines(&stderr);
+                            return Err(format!(
+                                "{e} — `{to}` is now declared in the project config, but tasks still hold `{canonical_from}`"
+                            ));
+                        }
+                    };
+                    if let Err(e) = update_task_priorities(
+                        &updated_app,
+                        &holders,
+                        &canonical_from,
+                        &to,
+                        &mut stdout,
+                        &mut stderr,
+                    ) {
+                        drop(updated_app);
+                        drop(f);
+                        crate::output::write_stderr_lines(&stderr);
+                        return Err(format!(
+                            "{e} — `{to}` is now declared in the project config, but some tasks still hold `{canonical_from}`"
+                        ));
+                    }
+                } else {
+                    drop(app);
+                }
+            } else {
+                drop(app);
+                let mut widened = f.priorities.clone();
+                widened.values.insert(at + 1, to.clone());
+                if let Err(e) = write_priorities(&mut f, &widened) {
+                    drop(f);
+                    crate::output::write_stderr_lines(&stderr);
+                    return Err(e);
+                }
+                let advice = rename_recovery_advice(&canonical_from, &to, renaming_default);
+                if !holders.is_empty() {
+                    let widened_app = match open_workflow_app(reg, &f, &mut stderr) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            drop(f);
+                            crate::output::write_stderr_lines(&stderr);
+                            return Err(format!("{e} — {advice}"));
+                        }
+                    };
+                    if let Err(e) = update_task_priorities(
+                        &widened_app,
+                        &holders,
+                        &canonical_from,
+                        &to,
+                        &mut stdout,
+                        &mut stderr,
+                    ) {
+                        drop(widened_app);
+                        drop(f);
+                        crate::output::write_stderr_lines(&stderr);
+                        return Err(format!("{e} — {advice}"));
+                    }
+                }
+                if let Err(e) = write_priorities(&mut f, &final_priorities) {
+                    drop(f);
+                    crate::output::write_stderr_lines(&stderr);
+                    if let Err(out_err) = crate::output::write_stdout(&stdout) {
+                        crate::output::write_stderr_line(&format!(
+                            "error: {}",
+                            crate::output::stdout_write_error(
+                                out_err,
+                                crate::output::SAVED.filter(|_| !stdout.is_empty())
+                            )
+                        ));
+                    }
+                    return Err(format!("{e} — {advice}"));
+                }
+            }
+            drop(f);
+            crate::output::write_stderr_lines(&stderr);
+            crate::output::push_line(
+                &mut stdout,
+                format_args!(
+                    "renamed `{}` to `{}`",
+                    crate::terminal_safe(&canonical_from),
+                    crate::terminal_safe(&to),
+                ),
+            );
+            crate::output::write_stdout(&stdout)
+                .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
+        }
+    }
+}
+
 pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
     match cmd {
         ProjectCmd::State { cmd } => state_cmd(&mut reg, cmd),
+        ProjectCmd::Priority { cmd } => priority_cmd(&reg, cmd),
         ProjectCmd::Ls => list(&reg),
         ProjectCmd::Dirs { id, add, rm } => dirs_cmd(&mut reg, &id, &add, &rm),
         ProjectCmd::Which => which(&reg),

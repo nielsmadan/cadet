@@ -6,7 +6,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use cadet_app::{Draft, GRACE_MS, TaskChanges};
-use cadet_core::{FieldValue, Priority, TaskText};
+#[cfg(test)]
+use cadet_core::Priority;
+use cadet_core::{FieldValue, TaskText};
 use cadet_registry::BackendKind;
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncWindowContext, Bounds, Context,
@@ -2122,11 +2124,13 @@ impl CadetWindow {
     }
 
     pub fn cycle_priority_filter(&mut self, cx: &mut Context<Self>) {
-        self.model.filter.priority = match self.model.filter.priority {
-            None => Some(Priority::High),
-            Some(Priority::High) => Some(Priority::Normal),
-            Some(Priority::Normal) => Some(Priority::Low),
-            Some(Priority::Low) => None,
+        let available = self.model.available_priorities();
+        self.model.filter.priority = match &self.model.filter.priority {
+            None => available.first().cloned(),
+            Some(cur) => available
+                .iter()
+                .position(|p| cadet_core::Priorities::eq_name(p.as_str(), cur.as_str()))
+                .and_then(|idx| available.get(idx + 1).cloned()),
         };
         self.model.restart_selection();
         cx.notify();
@@ -3313,6 +3317,7 @@ impl CadetWindow {
             return;
         }
         let task_ref = AppModel::task_ref(&row);
+        let priorities = self.model.project_priorities(&row.project_id);
         let weak = cx.weak_entity();
         open_priority_picker(
             TriageContext {
@@ -3320,6 +3325,7 @@ impl CadetWindow {
                 palette: self.palette,
             },
             row,
+            priorities,
             move |priority, _, app| {
                 let _ = weak.update(app, |this, cx| {
                     this.request_triage_update(
@@ -4623,6 +4629,7 @@ impl CadetWindow {
         }
         self.sync_watcher_project(&project_id);
         self.schedule_grace_timer(window, cx);
+        self.sync_quick_create_projects(cx);
         self.refresh_dependents_if_changed(&project_id, &prev_states, cx);
         true
     }

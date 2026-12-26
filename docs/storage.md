@@ -62,7 +62,7 @@ Users land on a blank page
 | `state` | A state from the project's workflow; quoted when needed to preserve its spelling |
 | `created`, `updated` | RFC 3339 UTC timestamps |
 | `due` | Optional calendar date; read and written as described in the [contract](#read) |
-| `priority` | `high`, `normal` or `low`; any other value reads as `normal` |
+| `priority` | A value from the project's `[priorities]` (defaults to `high`, `normal`, `low`, matched ignoring case); any undeclared value reads as the project's default |
 | `tags` | Inline list of quoted strings; block lists and bare comma lists are read too; the key is removed when there are no tags |
 | `depends_on` | List of permanent prerequisite UIDs; absent means empty |
 | `renumbered_from` | The key this task held before a collision renumbered it |
@@ -95,8 +95,8 @@ The body is everything after the closing fence, kept verbatim.
 When a task is transferred out of a Markdown project, Cadet writes a forwarding record to
 `transferred/<KEY>.toml` beside `project.toml` (written atomically via a hidden `.tmp` file and
 renamed into place). Markdown-to-Markdown transfers preserve the source file's raw frontmatter
-(including unmanaged keys, nested maps, comments, and non-standard priorities) by splicing only the
-fields the move changes (`key`, `updated`, a mapped `state`, and any dropped declared fields) into
+(including unmanaged keys, nested maps, comments, and undeclared priorities) by splicing only the
+fields the move changes (`key`, `updated`, a mapped `state` or `priority`, and any dropped declared fields) into
 a temporary file before linking it into place without overwriting existing files (falling back to
 `create_new` + write + `sync_all` when the filesystem does not support hard links). Before any
 intent is written, Cadet refuses duplicate or quoted built-in keys and verifies the spliced
@@ -171,10 +171,10 @@ is deleted.
   names is the one already in the file.
 - A write changes only the fields it is about, and `updated`. Every other key keeps its exact
   bytes: quoting, spacing, a comment on the line, a folded or literal block. That holds for a value
-  Cadet cannot read too, such as `priority: High`, `created: 2026-12-01` or a text field written as
-  a `|` block. Cadet shows its default for it (`normal`, the Unix epoch) until someone sets it.
+  Cadet cannot read too, such as `priority: urgent` (when undeclared), `created: 2026-12-01` or a text field written as
+  a `|` block. Cadet shows its default for it (the project's default priority, the Unix epoch) until someone sets it.
 - A field that a command names is always written, even if the value on file already reads the same:
-  `cadet set P-1 priority=normal` replaces `priority: High`, and `cadet set P-1 tags=` removes tags
+  `cadet set P-1 priority=normal` replaces an undeclared `priority: urgent` (or a different-case spelling), and `cadet set P-1 tags=` removes tags
   Cadet cannot read (`PutOptions::set`).
 - Cadet edits only the lines of the frontmatter keys it owns and of declared fields. It
   preserves comments, field ordering, unknown and nested fields, line endings and the Markdown
@@ -332,8 +332,9 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   before it. Other files stay as they are. It refuses, and changes nothing, in three cases:
   - the last change was not recorded ([below](#changes-that-were-not-recorded));
   - a file it would restore was changed, moved or removed since;
-  - a task would return to a state that `project.toml` no longer lists, as after
-    `cadet project state rename`. The workflow itself is not part of the history.
+  - a task would return to a state or priority that `project.toml` no longer lists, as after
+    `cadet project state rename` or `cadet project priority rename`/`rm`. Neither `[workflow]` nor
+    `[priorities]` is part of the history.
 - `--force` goes ahead in these cases. The message names the command to run, with the id. It does not
   replace the question or `--op`. Newer text in the files it restores is committed first and stays
   reachable in the repository's reflog.
@@ -425,6 +426,17 @@ path to `<cadet home>/projects/<id>.db`.
 - `task_dependencies` stores ordered UID links alongside tasks. Existing databases gain an
   empty relation table when opened, and existing records have no prerequisites. The task
   revision includes nonempty prerequisite lists.
+- `task_priorities` stores custom priority names `(uid, priority_name, legacy_priority)` alongside
+  `tasks.priority`. `tasks.priority` stays an integer (`0`/`1`/`2`, the nearest of `high`/`normal`/`low`
+  by rank relative to the project's default), so existing databases open without rewriting rows and
+  older Cadet builds can still open, list, and edit the same database. When an older build changes
+  `tasks.priority` directly, `legacy_priority` no longer matches `tasks.priority` and the integer
+  value wins on the next read. A standalone server refreshes the stored `tasks.priority` and
+  `task_priorities.legacy_priority` values immediately when `[priorities]` changes; in `local-db`
+  (where `[priorities]` lives in the sibling `.toml`), existing rows keep their prior legacy integer
+  for older builds until rewritten while current builds read the stored name and compute rank from
+  the live config. Undeclared stored values read as the project's default and remain untouched in
+  the database until priority is explicitly set.
 - Every write runs in one transaction and stamps the row with the next value of a monotonic
   `change_seq`; a delete leaves a tombstone so a later delta can remove the indexed task.
 - `scan(cursor)` returns a delta of everything with a higher sequence. It falls back to a
@@ -481,7 +493,7 @@ fully recovered for local backends ([reconcile.md](reconcile.md#gotchas)).
 | `pending`, `pending_deletions`, `pending_renumbers` | Grace-period bookkeeping for reconcile |
 | `shown_keys` | Key number the list shows for a task whose file still has the old one. Other tasks do not get it |
 | `high_water` | Highest key number allocated per project |
-| `tasks`, `task_tags`, `task_fields`, `task_dependencies` | Full task cache (`body`, `created`, `updated`, `renumbered_from`, `possible_duplicate_of`, tags, fields, dependencies) read by `ls` and offline `show`; unique per project and key |
+| `tasks`, `task_tags`, `task_fields`, `task_dependencies`, `task_priorities` | Full task cache (`body`, `created`, `updated`, `renumbered_from`, `possible_duplicate_of`, tags, fields, dependencies, custom priority names) read by `ls` and offline `show`; unique per project and key |
 | `project_configs` | Last reconciled `project.toml` per project, used for offline remote `ls`/`show` |
 | `cursors` | Last delta cursor per project |
 | `sources` | Location and database id the project's rows came from |
@@ -503,7 +515,9 @@ immediately.
 `project_configs` when `cadet project rm` forgets a project. Deleting `index.db` is the
 user-facing rebuild.
 
-`ls` sorts in SQL by due date (empty last, compared as text), then priority, then key number;
+`ls` sorts by due date (empty last, compared as text), then priority rank (distance from the
+project's default priority, computed from the live `project_configs` entry so priority list changes
+never leave stale sort order), then key number;
 `App::list_filtered` then groups the rows stably by the workflow's state order, with undeclared
 states last. Text order is date order only for canonical fixed-width values
 ([limitations.md](limitations.md#highest-priority)).

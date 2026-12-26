@@ -1057,3 +1057,109 @@ fn create_form_keeps_fields_and_state_across_workspace_refresh(cx: &mut TestAppC
     assert_eq!(state, "doing");
     assert_eq!(owner, "alice");
 }
+
+#[gpui::test]
+fn create_form_and_failed_draft_fall_back_to_default_priority_when_removed(
+    cx: &mut TestAppContext,
+) {
+    let machines = Machines::new();
+    let work_cfg = machines.root().join("work/project.toml");
+    let base_cfg = std::fs::read_to_string(&work_cfg).unwrap();
+    std::fs::write(
+        &work_cfg,
+        format!(
+            "{base_cfg}\n[priorities]\nvalues = [\"urgent\", \"high\", \"normal\", \"low\"]\ndefault = \"normal\"\n"
+        ),
+    )
+    .unwrap();
+    let service = CadetService::new(machines.mac());
+    service.save_source(form(&machines), &|_| {}).unwrap();
+    service
+        .create_task(
+            WORK,
+            CreateDraft {
+                title: "remote task".into(),
+                body: "initial body".into(),
+                ..Default::default()
+            },
+            today(),
+        )
+        .unwrap();
+    let mut desk = Desk::open_app(&machines, cx);
+    desk.wait_synced();
+    let mut app = App { machines, desk };
+
+    app.desk
+        .act(|w, window, cx| w.open_quick_create(window, cx));
+    let form = app
+        .desk
+        .read(|w| w.quick_create_view())
+        .expect("quick create open");
+    app.desk.cx.update(|window, cx| {
+        form.update(cx, |f, cx| {
+            f.select_project_by_id(WORK, window, cx);
+            f.set_create_more(true, cx);
+            f.set_priority(cadet_core::Priority::from("urgent"), cx);
+        });
+    });
+
+    app.type_text("Draft with removed priority");
+    app.machines.set_mode(Mode::Held);
+    app.desk.keys("cmd-enter");
+
+    app.type_text("Live form with removed priority");
+    app.machines.set_mode(Mode::WorkBusy);
+    app.desk
+        .wait("failing create to settle", |w| w.active_requests() == 0);
+    assert_eq!(
+        form.read_with(&app.desk.cx, |f, _| f.failed_draft_titles()),
+        vec!["Draft with removed priority".to_string()]
+    );
+    assert_eq!(
+        form.read_with(&app.desk.cx, |f, _| f.selected_priority()),
+        cadet_core::Priority::from("urgent")
+    );
+
+    std::fs::write(
+        &work_cfg,
+        format!(
+            "{base_cfg}\n[priorities]\nvalues = [\"high\", \"normal\", \"low\"]\ndefault = \"high\"\n"
+        ),
+    )
+    .unwrap();
+    app.machines.set_mode(Mode::Serve);
+    app.desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    app.desk
+        .wait("updated priorities reflected in workspace", |w| {
+            w.active_requests() == 0
+                && w.model()
+                    .project_snapshot(WORK)
+                    .and_then(|p| p.config.as_ref())
+                    .is_some_and(|c| c.priorities.default == "high")
+        });
+
+    assert_eq!(
+        form.read_with(&app.desk.cx, |f, _| f.selected_priority()),
+        cadet_core::Priority::from("high"),
+        "sync_projects must fall back a removed priority to the project's default"
+    );
+
+    app.desk.cx.update(|_, cx| {
+        form.update(cx, |f, cx| {
+            f.set_priority(cadet_core::Priority::from("low"), cx);
+        });
+    });
+    app.desk.click("create-restore-draft-0");
+    let (title, priority) = form.read_with(&app.desk.cx, |f, cx| {
+        (
+            f.title_input().read(cx).value().to_string(),
+            f.selected_priority(),
+        )
+    });
+    assert_eq!(title, "Draft with removed priority");
+    assert_eq!(
+        priority,
+        cadet_core::Priority::from("high"),
+        "restoring a failed draft must fall back a removed priority to the project's default"
+    );
+}

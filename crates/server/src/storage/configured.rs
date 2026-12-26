@@ -1,6 +1,9 @@
-use super::{BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, WriteIntent, Written};
+use super::{
+    BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, TaskWithPriorities, WriteIntent,
+    Written,
+};
 use cadet_app::{App, AppError, ClientWrite, TransferDestination};
-use cadet_core::{BackendError, ProjectConfig, Revision, Task, TaskKey, TaskUid};
+use cadet_core::{BackendError, Priorities, ProjectConfig, Revision, Task, TaskKey, TaskUid};
 use cadet_registry::{BackendKind, Project, Registry};
 use cadet_remote_protocol::{TaskDto, TransferHopDto, TransferLookupResponse, validate_project_id};
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,8 +76,15 @@ fn config_version(location: &str, config_toml: &str) -> i64 {
     (u64::from_le_bytes(head) & VERSION_MASK) as i64
 }
 
-fn snapshot_hash(location: &str, tasks: &[Task]) -> Result<String, StorageError> {
-    let tasks: Vec<TaskDto> = tasks.iter().map(TaskDto::from).collect();
+fn snapshot_hash(
+    location: &str,
+    tasks: &[Task],
+    priorities: &Priorities,
+) -> Result<String, StorageError> {
+    let tasks: Vec<TaskDto> = tasks
+        .iter()
+        .map(|task| TaskDto::from_task(task, priorities))
+        .collect();
     let body = serde_json::to_vec(&(location, tasks))
         .map_err(|err| StorageError::Internal(err.to_string()))?;
     Ok(blake3::hash(&body).to_hex().to_string())
@@ -210,19 +220,23 @@ impl Served<'_> {
         result
     }
 
-    fn snapshot(&self, app: &App) -> Result<(Vec<Task>, String, i64, bool), StorageError> {
+    fn snapshot(
+        &self,
+        app: &App,
+    ) -> Result<(Vec<Task>, String, i64, bool, Priorities), StorageError> {
         let failed = |err| app_error(&self.project.id, None, err);
+        let priorities = app.load_project().map_err(failed)?.priorities;
         let tasks = app.reconciled_tasks().map_err(failed)?;
-        let hash = snapshot_hash(&self.project.location(), &tasks)?;
+        let hash = snapshot_hash(&self.project.location(), &tasks, &priorities)?;
         let seq = app.record_snapshot(&hash).map_err(failed)?;
         let complete = !app.scan_incomplete();
-        Ok((tasks, format!("snapshot:{hash}"), seq, complete))
+        Ok((tasks, format!("snapshot:{hash}"), seq, complete, priorities))
     }
 
     // The write has landed, so nothing after it may turn the answer into a failure.
     fn written(&self, app: &App) -> Written {
         let seq = match self.snapshot(app) {
-            Ok((_, _, seq, _)) => seq,
+            Ok((_, _, seq, _, _)) => seq,
             Err(err) => {
                 tracing::warn!(project = %self.project.id, error = %err, "change not recorded");
                 app.change_seq().unwrap_or_default()
@@ -431,12 +445,31 @@ impl Storage for ConfiguredStorage {
             let out = match resolved.destination {
                 TransferDestination::Live { project, key, task } => {
                     if is_served_now(&project) {
+                        let target_project = served.registry.find(&project).ok_or_else(|| {
+                            unavailable(
+                                &project,
+                                "the project's configuration cannot be read",
+                                "target project missing from registry",
+                            )
+                        })?;
+                        let src = target_project.read_config().map_err(|err| {
+                            unavailable(&project, "the project's configuration cannot be read", err)
+                        })?;
+                        let priorities = ProjectConfig::parse(&src)
+                            .map_err(|err| {
+                                unavailable(
+                                    &project,
+                                    "the project's configuration cannot be read",
+                                    err,
+                                )
+                            })?
+                            .priorities;
                         TransferLookupResponse::Live {
                             uid,
                             from_key,
                             project,
                             key: key.to_string(),
-                            task: Box::new(TaskDto::from(task.as_ref())),
+                            task: Box::new(TaskDto::from_task(task.as_ref(), &priorities)),
                             hops: served_hops(&resolved.hops),
                         }
                     } else {
@@ -562,6 +595,26 @@ impl Storage for ConfiguredStorage {
         })
     }
 
+    fn get_task_with_priorities(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+    ) -> BoxFuture<'_, Result<Option<TaskWithPriorities>, StorageError>> {
+        self.on_project(project_id, move |served| {
+            served.with_reconciled(Some(&uid), |app| {
+                let Some(task) = app.get_by_uid(&uid)? else {
+                    return Ok(None);
+                };
+                let priorities = app.load_project()?.priorities;
+                Ok(Some(TaskWithPriorities {
+                    task,
+                    priorities,
+                    priority_undeclared: false,
+                }))
+            })
+        })
+    }
+
     fn get_task(
         &self,
         project_id: &str,
@@ -590,6 +643,7 @@ impl Storage for ConfiguredStorage {
                     normalize_due_spelling: intent.normalize_due_spelling,
                     set: intent.set,
                     transfer_from: intent.transfer_from,
+                    priority_from_client_name: intent.priority_from_client_name,
                 })?;
                 Ok((revision, served.written(app)))
             })
@@ -603,7 +657,7 @@ impl Storage for ConfiguredStorage {
         expected: Option<Revision>,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
-        self.delete_task_with_key(project_id, uid, expected, None, command)
+        self.delete_task_with_key(project_id, uid, expected, None, false, command)
     }
 
     fn delete_task_with_key(
@@ -612,11 +666,12 @@ impl Storage for ConfiguredStorage {
         uid: TaskUid,
         expected: Option<Revision>,
         expected_key: Option<TaskKey>,
+        strict_revision: bool,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
         self.on_project_write(project_id, move |served| {
             served.with_reconciled(Some(&uid), |app| {
-                app.delete_for_client(&uid, expected, expected_key, command)?;
+                app.delete_for_client(&uid, expected, expected_key, strict_revision, command)?;
                 Ok(served.written(app))
             })
         })
@@ -628,11 +683,12 @@ impl Storage for ConfiguredStorage {
         _since: Option<&str>,
     ) -> BoxFuture<'_, Result<ScanResult, StorageError>> {
         self.on_project(project_id, |served| {
-            let (tasks, cursor, _, complete) =
+            let (tasks, cursor, _, complete, priorities) =
                 served.with_reconciled(None, |app| Ok(served.snapshot(app)))??;
             Ok(ScanResult::Snapshot {
                 complete,
                 tasks,
+                priorities,
                 cursor,
             })
         })
@@ -1172,6 +1228,7 @@ mod tests {
                     normalize_due_spelling: false,
                     set: std::collections::BTreeSet::new(),
                     transfer_from: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -1203,6 +1260,7 @@ mod tests {
                     normalize_due_spelling: false,
                     set: std::collections::BTreeSet::new(),
                     transfer_from: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -1278,6 +1336,7 @@ mod tests {
                     normalize_due_spelling: false,
                     set: std::collections::BTreeSet::new(),
                     transfer_from: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -1304,6 +1363,7 @@ mod tests {
                     normalize_due_spelling: false,
                     set: std::collections::BTreeSet::new(),
                     transfer_from: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -1382,9 +1442,11 @@ mod tests {
             dropped_frontmatter_keys: Vec::new(),
             stage: cadet_app::TransferStage::Written,
             state_override: None,
+            priority_override: None,
             drop_fields: false,
             dropped_fields: Vec::new(),
             state_mapped_from: None,
+            priority_mapped_from: None,
             batch_uids: vec![uid.as_str().to_string()],
             target_task: None,
             created_at: jiff::Timestamp::now().to_string(),
@@ -1404,6 +1466,7 @@ mod tests {
                     normalize_due_spelling: false,
                     set: std::collections::BTreeSet::new(),
                     transfer_from: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -1512,6 +1575,7 @@ mod tests {
             normalize_due_spelling: true,
             set: BTreeSet::new(),
             transfer_from: Some("laptop/LAP-1".into()),
+            ..Default::default()
         };
         let (rev1, _) = storage
             .put_task("target", moved.clone(), None, transfer_intent.clone())
@@ -1551,6 +1615,7 @@ mod tests {
                     normalize_due_spelling: false,
                     set: BTreeSet::from(["title".into()]),
                     transfer_from: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -1983,6 +2048,7 @@ mod tests {
                     normalize_due_spelling: true,
                     set: BTreeSet::new(),
                     transfer_from: Some("   ".into()),
+                    ..Default::default()
                 },
             )
             .await
@@ -2002,6 +2068,7 @@ mod tests {
             normalize_due_spelling: true,
             set: BTreeSet::new(),
             transfer_from: Some("own".into()),
+            ..Default::default()
         };
         let (rev, _) = storage
             .put_task("work", t.clone(), None, transfer_intent.clone())
@@ -2041,6 +2108,7 @@ mod tests {
                     normalize_due_spelling: true,
                     set: BTreeSet::new(),
                     transfer_from: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -2158,6 +2226,7 @@ mod tests {
                     normalize_due_spelling: true,
                     set: BTreeSet::new(),
                     transfer_from: Some("own".into()),
+                    ..Default::default()
                 },
             )
             .await
@@ -2184,6 +2253,7 @@ mod tests {
                     normalize_due_spelling: true,
                     set: BTreeSet::new(),
                     transfer_from: Some("own".into()),
+                    ..Default::default()
                 },
             )
             .await
@@ -2194,6 +2264,7 @@ mod tests {
                 incoming.uid.clone(),
                 Some(rev.clone()),
                 Some(TaskKey::new("WRK", 99)),
+                false,
                 None,
             )
             .await
@@ -2215,6 +2286,7 @@ mod tests {
                 incoming.uid.clone(),
                 Some(rev),
                 Some(TaskKey::new("WRK", 1)),
+                false,
                 None,
             )
             .await

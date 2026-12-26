@@ -52,4 +52,9 @@ CREATE TABLE IF NOT EXISTS transfers (
     transferred_at TEXT NOT NULL,
     PRIMARY KEY (key_prefix, key_num)
 );
+CREATE TABLE IF NOT EXISTS task_priorities (
+    uid             TEXT PRIMARY KEY,
+    priority_name   TEXT NOT NULL,
+    legacy_priority INTEGER NOT NULL
+);
 "#;

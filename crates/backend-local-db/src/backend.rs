@@ -1,9 +1,10 @@
 use crate::place::{OpenPlace, Place};
 use crate::schema;
 use cadet_core::{
-    Backend, BackendError, ChangeSet, Cursor, FieldValue, Observed, Priority, ProjectConfig,
-    PutOptions, Revision, Snapshot, Task, TaskKey, TaskUid, TransferRecord, TransferRecords,
+    Backend, BackendError, ChangeSet, Cursor, FieldValue, Observed, ProjectConfig, PutOptions,
+    Revision, Snapshot, Task, TaskKey, TaskUid, TransferRecord, TransferRecords,
     fieldcodec::{coerce_stored_field, encode_field},
+    priority_from_legacy_i64, priority_to_legacy_i64, raw_stored_priority, resolve_stored_priority,
     revision,
 };
 use rusqlite::{
@@ -19,23 +20,10 @@ pub struct LocalDbBackend {
     config_path: PathBuf,
     place: Option<OpenPlace>,
     config: OnceLock<ProjectConfig>,
+    has_task_priorities: bool,
 }
 
-fn priority_to_i64(p: Priority) -> i64 {
-    match p {
-        Priority::High => 0,
-        Priority::Normal => 1,
-        Priority::Low => 2,
-    }
-}
-
-fn priority_from_i64(v: i64) -> Priority {
-    match v {
-        0 => Priority::High,
-        2 => Priority::Low,
-        _ => Priority::Normal,
-    }
-}
+type StoredPriorityRow = (i64, Option<(String, i64)>);
 
 impl LocalDbBackend {
     /// `db_path` is the SQLite file. The project config is read from the
@@ -104,11 +92,19 @@ impl LocalDbBackend {
         if Self::is_blank(&conn)? {
             return Err(Self::empty_store(&place.store));
         }
+        let has_task_priorities: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_priorities')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Self::io)?;
         let backend = Self {
             conn,
             config_path: place.config.clone(),
             place: Some(open),
             config: OnceLock::new(),
+            has_task_priorities,
         };
         let is_stand_in: bool = backend
             .conn
@@ -279,6 +275,7 @@ impl LocalDbBackend {
             config_path,
             place,
             config: OnceLock::new(),
+            has_task_priorities: true,
         })
     }
 
@@ -314,6 +311,39 @@ impl LocalDbBackend {
             |r| r.get::<_, i64>(0),
         )
         .map_err(Self::io)
+    }
+
+    fn query_raw_priority(
+        conn: &Connection,
+        has_task_priorities: bool,
+        uid: &TaskUid,
+    ) -> Result<Option<StoredPriorityRow>, BackendError> {
+        let row = if has_task_priorities {
+            conn.query_row(
+                "SELECT t.priority, tp.priority_name, tp.legacy_priority
+                 FROM tasks t
+                 LEFT JOIN task_priorities tp ON tp.uid = t.uid
+                 WHERE t.uid = ?1",
+                params![uid.as_str()],
+                |r| {
+                    let legacy: i64 = r.get(0)?;
+                    let name: Option<String> = r.get(1)?;
+                    let side_legacy: Option<i64> = r.get(2)?;
+                    Ok((legacy, name.zip(side_legacy)))
+                },
+            )
+            .optional()
+            .map_err(Self::io)?
+        } else {
+            conn.query_row(
+                "SELECT priority FROM tasks WHERE uid = ?1",
+                params![uid.as_str()],
+                |r| Ok((r.get::<_, i64>(0)?, None)),
+            )
+            .optional()
+            .map_err(Self::io)?
+        };
+        Ok(row)
     }
 
     fn load_dependencies(&self, uid: &TaskUid) -> Result<Vec<String>, BackendError> {
@@ -574,27 +604,57 @@ impl Backend for LocalDbBackend {
     }
 
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
-        let row = self.conn.query_row(
-            "SELECT key_prefix, key_num, title, state, created, updated, due, priority, body,
-                    renumbered_from, possible_duplicate_of
-             FROM tasks WHERE uid = ?1",
-            params![uid.as_str()],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                ))
-            },
-        );
+        let row = if self.has_task_priorities {
+            self.conn.query_row(
+                "SELECT t.key_prefix, t.key_num, t.title, t.state, t.created, t.updated, t.due,
+                        t.priority, t.body, t.renumbered_from, t.possible_duplicate_of,
+                        tp.priority_name, tp.legacy_priority
+                 FROM tasks t
+                 LEFT JOIN task_priorities tp ON tp.uid = t.uid
+                 WHERE t.uid = ?1",
+                params![uid.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?
+                            .zip(r.get::<_, Option<i64>>(12)?),
+                    ))
+                },
+            )
+        } else {
+            self.conn.query_row(
+                "SELECT key_prefix, key_num, title, state, created, updated, due, priority, body,
+                        renumbered_from, possible_duplicate_of
+                 FROM tasks WHERE uid = ?1",
+                params![uid.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        None,
+                    ))
+                },
+            )
+        };
         let (
             key_prefix,
             key_num,
@@ -607,11 +667,13 @@ impl Backend for LocalDbBackend {
             body,
             renumbered_from,
             possible_duplicate_of,
+            custom_priority,
         ) = match row {
             Ok(v) => v,
             Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
             Err(e) => return Err(Self::io(e)),
         };
+        let cfg = self.config()?;
         let created = created.parse().map_err(|e| BackendError::Malformed {
             path: uid.as_str().to_string(),
             reason: format!("invalid `created` timestamp: {e}"),
@@ -649,7 +711,11 @@ impl Backend for LocalDbBackend {
             created,
             updated,
             due,
-            priority: priority_from_i64(priority),
+            priority: resolve_stored_priority(
+                priority,
+                custom_priority.as_ref().map(|(n, l)| (n.as_str(), *l)),
+                &cfg.priorities,
+            ),
             tags,
             renumbered_from,
             possible_duplicate_of,
@@ -659,13 +725,21 @@ impl Backend for LocalDbBackend {
         }))
     }
 
-    /// `options` is ignored: rows carry no author-written text, so
-    /// `normalize_due_spelling` has nothing to preserve either way.
+    fn raw_priority(&self, uid: TaskUid) -> Result<Option<Option<String>>, BackendError> {
+        let Some((legacy, side)) =
+            Self::query_raw_priority(&self.conn, self.has_task_priorities, &uid)?
+        else {
+            return Ok(None);
+        };
+        let raw = raw_stored_priority(legacy, side.as_ref().map(|(n, l)| (n.as_str(), *l)));
+        Ok(Some(Some(raw.as_str().to_string())))
+    }
+
     fn put(
         &self,
         task: Task,
         expected: Option<Revision>,
-        _options: PutOptions,
+        options: PutOptions,
     ) -> Result<Revision, BackendError> {
         if let Some(want) = &expected {
             let current = self
@@ -702,6 +776,20 @@ impl Backend for LocalDbBackend {
         // threads, so the lack of a compile-time exclusivity check is safe
         // in practice.
         let tx = self.begin()?;
+        let existing_raw = Self::query_raw_priority(&tx, self.has_task_priorities, &task.uid)?;
+        let preserve_undeclared_legacy =
+            existing_raw.as_ref().and_then(|(old_legacy, old_side)| {
+                let raw = raw_stored_priority(
+                    *old_legacy,
+                    old_side.as_ref().map(|(n, l)| (n.as_str(), *l)),
+                );
+                let is_undeclared = cfg.priorities.resolve(raw.as_str()).is_none();
+                let unchanged = !options.set.contains("priority")
+                    && task.priority == cfg.priorities.default_priority();
+                (is_undeclared && unchanged).then_some(*old_legacy)
+            });
+        let legacy_priority = preserve_undeclared_legacy
+            .unwrap_or_else(|| priority_to_legacy_i64(&task.priority, &cfg.priorities));
         let seq = Self::bump_seq(&tx)?;
         tx.execute(
             "INSERT OR REPLACE INTO tasks
@@ -717,7 +805,7 @@ impl Backend for LocalDbBackend {
                 task.created.to_string(),
                 task.updated.to_string(),
                 task.due,
-                priority_to_i64(task.priority),
+                legacy_priority,
                 task.body,
                 task.renumbered_from.as_ref().map(TaskKey::to_string),
                 task.possible_duplicate_of.as_ref().map(TaskUid::as_str),
@@ -725,6 +813,23 @@ impl Backend for LocalDbBackend {
             ],
         )
         .map_err(Self::io)?;
+
+        if preserve_undeclared_legacy.is_none() {
+            if task.priority != priority_from_legacy_i64(legacy_priority) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO task_priorities (uid, priority_name, legacy_priority)
+                     VALUES (?1, ?2, ?3)",
+                    params![task.uid.as_str(), task.priority.as_str(), legacy_priority],
+                )
+                .map_err(Self::io)?;
+            } else {
+                tx.execute(
+                    "DELETE FROM task_priorities WHERE uid = ?1",
+                    params![task.uid.as_str()],
+                )
+                .map_err(Self::io)?;
+            }
+        }
 
         tx.execute(
             "DELETE FROM task_tags WHERE uid = ?1",
@@ -791,6 +896,11 @@ impl Backend for LocalDbBackend {
         let seq = Self::bump_seq(&tx)?;
         tx.execute(
             "DELETE FROM task_dependencies WHERE uid = ?1",
+            params![uid.as_str()],
+        )
+        .map_err(Self::io)?;
+        tx.execute(
+            "DELETE FROM task_priorities WHERE uid = ?1",
             params![uid.as_str()],
         )
         .map_err(Self::io)?;
@@ -1052,6 +1162,7 @@ mod tests {
     }
 
     fn task(n: u32) -> Task {
+        use cadet_core::Priority;
         Task {
             uid: TaskUid::generate(),
             key: TaskKey::new("T", n),
@@ -1272,5 +1383,78 @@ mod tests {
             .unwrap();
         assert_eq!(mode.to_ascii_lowercase(), "wal");
         assert_eq!(timeout, 5_000);
+    }
+
+    #[test]
+    fn undeclared_stored_priority_reads_as_default_and_stays_untouched_until_priority_is_set() {
+        let (_dir, b) = backend();
+        let mut t = task(1);
+        b.put(t.clone(), None, PutOptions::default()).unwrap();
+        b.conn
+            .execute(
+                "UPDATE tasks SET priority = 0 WHERE uid = ?1",
+                params![t.uid.as_str()],
+            )
+            .unwrap();
+        b.conn
+            .execute(
+                "INSERT INTO task_priorities (uid, priority_name, legacy_priority) VALUES (?1, 'ghost', 0)",
+                params![t.uid.as_str()],
+            )
+            .unwrap();
+
+        let read = b.get(t.uid.clone()).unwrap().unwrap();
+        assert_eq!(read.priority, cadet_core::Priority::Normal);
+        assert_eq!(
+            b.raw_priority(t.uid.clone()).unwrap(),
+            Some(Some("ghost".into()))
+        );
+
+        // Editing only the title must keep the undeclared stored priority and legacy integer untouched.
+        t.title = "renamed title".into();
+        t.priority = read.priority.clone();
+        b.put(
+            t.clone(),
+            Some(revision(&read)),
+            PutOptions {
+                set: ["title".to_string()].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let stored_after_title: (i64, Option<String>, Option<i64>) = b
+            .conn
+            .query_row(
+                "SELECT t.priority, tp.priority_name, tp.legacy_priority
+                 FROM tasks t LEFT JOIN task_priorities tp ON tp.uid = t.uid
+                 WHERE t.uid = ?1",
+                params![t.uid.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_after_title, (0, Some("ghost".into()), Some(0)));
+
+        // Explicitly setting priority replaces the undeclared stored row and removes the side row for `normal`.
+        let read2 = b.get(t.uid.clone()).unwrap().unwrap();
+        b.put(
+            t.clone(),
+            Some(revision(&read2)),
+            PutOptions {
+                set: ["priority".to_string()].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let stored_after_set: (i64, Option<String>, Option<i64>) = b
+            .conn
+            .query_row(
+                "SELECT t.priority, tp.priority_name, tp.legacy_priority
+                 FROM tasks t LEFT JOIN task_priorities tp ON tp.uid = t.uid
+                 WHERE t.uid = ?1",
+                params![t.uid.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_after_set, (1, None, None));
     }
 }

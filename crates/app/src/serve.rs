@@ -14,6 +14,7 @@ pub struct ClientWrite {
     pub normalize_due_spelling: bool,
     pub set: BTreeSet<String>,
     pub transfer_from: Option<String>,
+    pub priority_from_client_name: bool,
 }
 
 fn has_link(links: &[String], wanted: &str) -> bool {
@@ -145,6 +146,13 @@ impl App {
         };
         match write.expected.as_ref() {
             Some(expected) if *expected == revision(&current) => {
+                self.edit_for_client(current, write)
+            }
+            Some(expected)
+                if !write.priority_from_client_name
+                    && *expected
+                        == legacy_revision(&current, &self.backend.load_project()?.priorities) =>
+            {
                 self.edit_for_client(current, write)
             }
             None if write.transfer_from.is_some()
@@ -387,7 +395,7 @@ impl App {
             }
         }
         let cfg = self.backend.load_project()?;
-        let next = Task {
+        let mut next = Task {
             uid: current.uid.clone(),
             key: current.key.clone(),
             created: current.created,
@@ -395,6 +403,12 @@ impl App {
             possible_duplicate_of: current.possible_duplicate_of.clone(),
             ..write.task
         };
+        if !write.priority_from_client_name
+            && !write.set.contains("priority")
+            && next.priority == cfg.priorities.legacy_priority(&current.priority)
+        {
+            next.priority = current.priority.clone();
+        }
         if ownership {
             self.backend.check_ownership(current.uid.clone())?;
             check_owner_change(&cfg, &current, &next, operation)?;
@@ -554,6 +568,7 @@ impl App {
         uid: &TaskUid,
         expected: Option<Revision>,
         expected_key: Option<TaskKey>,
+        strict_revision: bool,
         command: Option<TaskUid>,
     ) -> Result<(), AppError> {
         let Some(expected) = expected else {
@@ -568,7 +583,10 @@ impl App {
                 task.key
             ));
         }
-        if revision(&task) != expected {
+        if revision(&task) != expected
+            && (strict_revision
+                || legacy_revision(&task, &self.backend.load_project()?.priorities) != expected)
+        {
             return Err(BackendError::RevisionMismatch.into());
         }
         let report = self.delete_tasks(&[task], command.as_ref())?;

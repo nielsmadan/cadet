@@ -193,6 +193,8 @@ struct ScanQuery {
 struct DeleteTaskQuery {
     expected_revision: Option<String>,
     expected_key: Option<String>,
+    #[serde(default)]
+    strict_revision: bool,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -305,6 +307,7 @@ async fn get_project_config(
             version: record.config_version,
             checks_operations: state.storage.checks_operations(),
             supports_transfer: state.storage.supports_transfer(),
+            supports_custom_priorities: state.storage.supports_custom_priorities(),
         }),
     ))
 }
@@ -327,6 +330,7 @@ async fn update_project_config(
             version: record.config_version,
             checks_operations: state.storage.checks_operations(),
             supports_transfer: state.storage.supports_transfer(),
+            supports_custom_priorities: state.storage.supports_custom_priorities(),
         }),
     ))
 }
@@ -361,18 +365,26 @@ async fn scan(
         ScanResult::Snapshot {
             complete,
             tasks,
+            priorities,
             cursor,
         } => ScanResponse::Snapshot {
             complete,
-            tasks: tasks.iter().map(TaskDto::from).collect(),
+            tasks: tasks
+                .iter()
+                .map(|t| TaskDto::from_task(t, &priorities))
+                .collect(),
             cursor,
         },
         ScanResult::Delta {
             upserts,
             deletes,
+            priorities,
             cursor,
         } => ScanResponse::Delta {
-            upserts: upserts.iter().map(TaskDto::from).collect(),
+            upserts: upserts
+                .iter()
+                .map(|t| TaskDto::from_task(t, &priorities))
+                .collect(),
             deletes: deletes
                 .into_iter()
                 .map(|u| u.as_str().to_string())
@@ -388,15 +400,16 @@ async fn get_task(
     Path((project_id, raw_uid)): Path<(String, String)>,
 ) -> Result<Json<GetTaskResponse>, ApiError> {
     let uid = parse_uid(&raw_uid)?;
-    let task = state
+    let got = state
         .storage
-        .get_task(&project_id, uid)
+        .get_task_with_priorities(&project_id, uid)
         .await?
         .ok_or_else(|| ApiError::from_storage(StorageError::NotFound(raw_uid)))?;
-    let rev = revision(&task).as_str().to_string();
+    let rev = revision(&got.task).as_str().to_string();
     Ok(Json(GetTaskResponse {
-        task: TaskDto::from(&task),
+        task: TaskDto::from_task(&got.task, &got.priorities),
         revision: rev,
+        priority_undeclared: got.priority_undeclared,
     }))
 }
 
@@ -407,6 +420,7 @@ async fn put_task(
     JsonBody(body): JsonBody<PutTaskRequest>,
 ) -> Result<(HeaderMap, Json<PutTaskResponse>), ApiError> {
     let path_uid = parse_uid(&raw_uid)?;
+    let priority_from_client_name = body.task.priority_name.is_some();
     let task = Task::try_from(body.task)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, msg))?;
     if task.uid != path_uid {
@@ -436,6 +450,7 @@ async fn put_task(
         normalize_due_spelling: body.normalize_due_spelling,
         set: body.set,
         transfer_from: body.transfer_from,
+        priority_from_client_name,
     };
     let (rev, written) = state
         .storage
@@ -493,6 +508,7 @@ async fn delete_task(
             uid,
             expected,
             expected_key,
+            query.strict_revision,
             command_of(&headers),
         )
         .await?;

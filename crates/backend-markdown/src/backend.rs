@@ -7,7 +7,7 @@ use crate::merge::merge;
 use crate::probe::{Probe, probe};
 use crate::slug::slugify;
 use cadet_core::{
-    Backend, BackendError, ChangeSet, Cursor, FieldDef, FieldType, FieldValue, Observed, Priority,
+    Backend, BackendError, ChangeSet, Cursor, FieldDef, FieldType, FieldValue, Observed,
     ProjectConfig, PutOptions, Revision, Snapshot, StoredTask, Task, TaskKey, TaskText, TaskUid,
     TextMerge, TransferExtra, TransferRecord, TransferRecords, canonical_due_date,
     coerce_scalar_field, revision,
@@ -145,11 +145,11 @@ fn decode_declared_field(fm: &Frontmatter, def: &FieldDef) -> Option<FieldValue>
     Some(coerce_scalar_field(&def.ty, &scalar.text))
 }
 
-fn render_state(state: &str) -> String {
-    if state.trim() != state || state.contains(['\n', '\r']) || state.starts_with(['\'', '"']) {
-        render_string(state)
+fn render_scalar(value: &str) -> String {
+    if value.trim() != value || value.contains(['\n', '\r']) || value.starts_with(['\'', '"']) {
+        render_string(value)
     } else {
-        state.to_string()
+        value.to_string()
     }
 }
 
@@ -168,12 +168,12 @@ fn edits(
             ("uid", Some(t.uid.as_str().to_string())),
             ("key", Some(t.key.to_string())),
             ("title", Some(render_string(&t.title))),
-            ("state", Some(render_state(&t.state))),
+            ("state", Some(render_scalar(&t.state))),
             ("created", Some(t.created.to_string())),
             ("updated", Some(t.updated.to_string())),
             ("due", t.due.as_deref().map(render_single_line_scalar)),
             ("depends_on", list(&t.depends_on)),
-            ("priority", Some(t.priority.as_str().to_string())),
+            ("priority", Some(render_scalar(t.priority.as_str()))),
             ("tags", list(&t.tags)),
             (
                 "renumbered_from",
@@ -358,11 +358,10 @@ impl MarkdownBackend {
                 // Dates that parse reach the cache, ORDER BY, and TaskFilter in fixed-width form.
                 due: readable_due(&fm)
                     .map(|raw| canonical_due_date(raw).unwrap_or_else(|_| raw.to_string())),
-                priority: match fm.get("priority") {
-                    Some("high") => Priority::High,
-                    Some("low") => Priority::Low,
-                    _ => Priority::Normal,
-                },
+                priority: fm
+                    .get("priority")
+                    .and_then(|raw| cfg.priorities.resolve(raw))
+                    .unwrap_or_else(|| cfg.priorities.default_priority()),
                 tags: fm.list("tags"),
                 renumbered_from: fm.get("renumbered_from").and_then(TaskKey::parse),
                 possible_duplicate_of: fm.get("possible_duplicate_of").and_then(TaskUid::parse),
@@ -628,6 +627,16 @@ impl Backend for MarkdownBackend {
 
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
         Ok(self.locate_task(&uid)?.map(|(_, task)| task))
+    }
+
+    fn raw_priority(&self, uid: TaskUid) -> Result<Option<Option<String>>, BackendError> {
+        let Some((path, _)) = self.locate_task(&uid)? else {
+            return Ok(None);
+        };
+        let raw = std::fs::read_to_string(&path).map_err(|e| Self::io_path(&path, e))?;
+        let priority =
+            parse_frontmatter(&raw).and_then(|fm| fm.get("priority").map(str::to_string));
+        Ok(Some(priority))
     }
 
     // Skips what it cannot read, for the reason `path_for` gives.
@@ -1295,7 +1304,9 @@ impl Backend for MarkdownBackend {
                     "priority" => {
                         let valid_prio = !has_non_trivia_cont
                             && is_readable_one_line_scalar(&entry.header_value)
-                            && matches!(fm.get("priority"), Some("high" | "normal" | "low"));
+                            && fm
+                                .get("priority")
+                                .is_some_and(|raw| cfg.priorities.resolve(raw).is_some());
                         if !valid_prio {
                             extras.push(TransferExtra {
                                 name: "priority".to_string(),
@@ -1303,8 +1314,10 @@ impl Backend for MarkdownBackend {
                                     .get("priority")
                                     .unwrap_or(&entry.header_value)
                                     .to_string(),
-                                reason: "non-standard or multi-line priority is normalized to normal in target"
-                                    .to_string(),
+                                reason: format!(
+                                    "non-standard or multi-line priority is normalized to {} in target",
+                                    cfg.priorities.default
+                                ),
                                 frontmatter_key: None,
                                 non_droppable: false,
                                 blocks_markdown_target: false,
@@ -1418,8 +1431,15 @@ impl Backend for MarkdownBackend {
         source_text: &str,
         dropped_fields: &[String],
         state_mapped: bool,
+        priority_mapped: bool,
     ) -> Result<Option<Task>, BackendError> {
-        let out = render_transferred_markdown(task, source_text, dropped_fields, state_mapped);
+        let out = render_transferred_markdown(
+            task,
+            source_text,
+            dropped_fields,
+            state_mapped,
+            priority_mapped,
+        );
         let parsed = self.parse_task(&self.root.join("preview.md"), &out)?;
         Ok(parsed.map(|(t, _)| t))
     }
@@ -1445,6 +1465,7 @@ impl Backend for MarkdownBackend {
         source_text: String,
         dropped_fields: Vec<String>,
         state_mapped: bool,
+        priority_mapped: bool,
         expected: Option<Revision>,
         create_new: bool,
     ) -> Result<Revision, BackendError> {
@@ -1464,7 +1485,13 @@ impl Backend for MarkdownBackend {
                 None => return Err(BackendError::RevisionMismatch),
             }
         }
-        let out = render_transferred_markdown(&task, &source_text, &dropped_fields, state_mapped);
+        let out = render_transferred_markdown(
+            &task,
+            &source_text,
+            &dropped_fields,
+            state_mapped,
+            priority_mapped,
+        );
         match existing {
             Some(path) => Self::write_atomic(&path, &out)?,
             None => {
@@ -1484,13 +1511,20 @@ fn render_transferred_markdown(
     source_text: &str,
     dropped_fields: &[String],
     state_mapped: bool,
+    priority_mapped: bool,
 ) -> String {
     let mut owned_edits: Vec<(String, Option<String>)> = vec![
         ("key".to_string(), Some(task.key.to_string())),
         ("updated".to_string(), Some(task.updated.to_string())),
     ];
     if state_mapped {
-        owned_edits.push(("state".to_string(), Some(render_state(&task.state))));
+        owned_edits.push(("state".to_string(), Some(render_scalar(&task.state))));
+    }
+    if priority_mapped {
+        owned_edits.push((
+            "priority".to_string(),
+            Some(render_scalar(task.priority.as_str())),
+        ));
     }
     for name in dropped_fields {
         owned_edits.push((name.clone(), None));

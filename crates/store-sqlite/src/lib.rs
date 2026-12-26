@@ -1,8 +1,10 @@
 pub mod schema;
 
 use cadet_core::{
-    Cursor, FieldValue, IndexEntry, IndexView, Priority, Revision, Task, TaskKey, TaskUid,
+    Cursor, FieldValue, IndexEntry, IndexView, Priorities, Priority, ProjectConfig, Revision, Task,
+    TaskKey, TaskUid,
     fieldcodec::{decode_field, encode_field},
+    priority_from_legacy_i64, priority_to_legacy_i64, resolve_stored_priority,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::BTreeMap;
@@ -101,6 +103,43 @@ pub struct SavedProject {
     pub listed: bool,
 }
 
+fn priorities_from_toml(toml: &str) -> Priorities {
+    ProjectConfig::parse(toml)
+        .map(|cfg| cfg.priorities)
+        .unwrap_or_default()
+}
+
+fn sort_by_due_priority_key<T>(
+    items: &mut [T],
+    priorities: &Priorities,
+    fields: impl Fn(&T) -> (Option<&str>, &Priority, u32),
+) {
+    items.sort_by(|a, b| {
+        let (a_due, a_prio, a_num) = fields(a);
+        let (b_due, b_prio, b_num) = fields(b);
+        a_due
+            .is_none()
+            .cmp(&b_due.is_none())
+            .then_with(|| a_due.cmp(&b_due))
+            .then_with(|| priorities.rank(a_prio).cmp(&priorities.rank(b_prio)))
+            .then_with(|| a_num.cmp(&b_num))
+    });
+}
+
+fn priorities_in(conn: &Connection, project: &str) -> Result<Priorities, IndexError> {
+    let toml: Option<String> = conn
+        .query_row(
+            "SELECT config_toml FROM project_configs WHERE project = ?1",
+            params![project],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(toml
+        .as_deref()
+        .map(priorities_from_toml)
+        .unwrap_or_default())
+}
+
 fn begin_immediate(conn: &Connection) -> Result<Transaction<'_>, rusqlite::Error> {
     Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
 }
@@ -125,6 +164,11 @@ impl SqliteIndex {
             [],
             |row| row.get(0),
         )?;
+        let had_priorities_table: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_priorities')",
+            [],
+            |row| row.get(0),
+        )?;
         let had_tasks_table: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks')",
             [],
@@ -139,7 +183,7 @@ impl SqliteIndex {
             }
         }
         tx.execute_batch(schema::DDL)?;
-        if !had_dependency_table {
+        if !had_dependency_table || !had_priorities_table {
             tx.execute("DELETE FROM cursors", [])?;
         }
         if had_tasks_table {
@@ -159,6 +203,7 @@ impl SqliteIndex {
             }
             if migrated {
                 tx.execute("DELETE FROM tasks", [])?;
+                tx.execute("DELETE FROM task_priorities", [])?;
                 tx.execute("DELETE FROM task_tags", [])?;
                 tx.execute("DELETE FROM task_fields", [])?;
                 tx.execute("DELETE FROM task_dependencies", [])?;
@@ -175,7 +220,7 @@ impl SqliteIndex {
             // the duplicate keys the constraint exists to prevent. `tasks` is
             // disposable display data, refilled by the next reconcile — empty
             // it and retry rather than refusing to open the index at all.
-            conn.execute_batch("DELETE FROM tasks;")?;
+            conn.execute_batch("DELETE FROM tasks; DELETE FROM task_priorities;")?;
             conn.execute_batch(schema::UNIQUE_KEY_INDEX)?;
         }
         Ok(Self { conn })
@@ -819,19 +864,23 @@ impl SqliteIndex {
         project: &str,
         t: &Task,
         updated: Option<&str>,
+        priorities: &Priorities,
+        clear_existing: bool,
     ) -> Result<(), IndexError> {
-        conn.execute(
-            "DELETE FROM task_tags WHERE project = ?1 AND uid = ?2",
-            params![project, t.uid.as_str()],
-        )?;
-        conn.execute(
-            "DELETE FROM task_fields WHERE project = ?1 AND uid = ?2",
-            params![project, t.uid.as_str()],
-        )?;
-        conn.execute(
-            "DELETE FROM task_dependencies WHERE project = ?1 AND uid = ?2",
-            params![project, t.uid.as_str()],
-        )?;
+        if clear_existing {
+            conn.execute(
+                "DELETE FROM task_tags WHERE project = ?1 AND uid = ?2",
+                params![project, t.uid.as_str()],
+            )?;
+            conn.execute(
+                "DELETE FROM task_fields WHERE project = ?1 AND uid = ?2",
+                params![project, t.uid.as_str()],
+            )?;
+            conn.execute(
+                "DELETE FROM task_dependencies WHERE project = ?1 AND uid = ?2",
+                params![project, t.uid.as_str()],
+            )?;
+        }
         for (i, prerequisite) in t.depends_on.iter().enumerate() {
             conn.execute("INSERT INTO task_dependencies (project, uid, ord, prerequisite) VALUES (?1, ?2, ?3, ?4)", params![project, t.uid.as_str(), i as i64, prerequisite])?;
         }
@@ -840,6 +889,7 @@ impl SqliteIndex {
         // already held the key and put the duplicate in its place. Keys
         // are never reused, so a conflict here is a bug in the caller and
         // must surface as one.
+        let legacy_priority = priority_to_legacy_i64(&t.priority, priorities);
         conn.execute(
             "INSERT INTO tasks
              (project, uid, key_num, key_prefix, title, state, due, priority,
@@ -853,11 +903,7 @@ impl SqliteIndex {
                 t.title,
                 t.state,
                 t.due,
-                match t.priority {
-                    Priority::High => 0i64,
-                    Priority::Normal => 1,
-                    Priority::Low => 2,
-                },
+                legacy_priority,
                 t.body,
                 t.created.to_string(),
                 updated,
@@ -867,6 +913,18 @@ impl SqliteIndex {
                     .map(|u| u.as_str().to_string()),
             ],
         )?;
+        if t.priority != priority_from_legacy_i64(legacy_priority) {
+            conn.execute(
+                "INSERT OR REPLACE INTO task_priorities (project, uid, priority_name, legacy_priority)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![project, t.uid.as_str(), t.priority.as_str(), legacy_priority],
+            )?;
+        } else if clear_existing {
+            conn.execute(
+                "DELETE FROM task_priorities WHERE project = ?1 AND uid = ?2",
+                params![project, t.uid.as_str()],
+            )?;
+        }
         for (i, tag) in t.tags.iter().enumerate() {
             conn.execute(
                 "INSERT INTO task_tags (project, uid, ord, tag) VALUES (?1, ?2, ?3, ?4)",
@@ -900,7 +958,8 @@ impl SqliteIndex {
         observed: &std::collections::BTreeSet<TaskUid>,
     ) -> Result<(), IndexError> {
         let tx = begin_immediate(&self.conn)?;
-        Self::replace_tasks_in(&tx, project, tasks, Some(observed))?;
+        let priorities = priorities_in(&tx, project)?;
+        Self::replace_tasks_in(&tx, project, tasks, Some(observed), &priorities)?;
         tx.commit()?;
         Ok(())
     }
@@ -910,6 +969,7 @@ impl SqliteIndex {
         project: &str,
         tasks: &[Task],
         observed: Option<&std::collections::BTreeSet<TaskUid>>,
+        priorities: &Priorities,
     ) -> Result<(), IndexError> {
         let saved: BTreeMap<String, Option<String>> = if observed.is_some() {
             let mut query = conn.prepare("SELECT uid, updated FROM tasks WHERE project = ?1")?;
@@ -919,6 +979,10 @@ impl SqliteIndex {
             BTreeMap::new()
         };
         conn.execute("DELETE FROM tasks WHERE project = ?1", params![project])?;
+        conn.execute(
+            "DELETE FROM task_priorities WHERE project = ?1",
+            params![project],
+        )?;
         conn.execute("DELETE FROM task_tags WHERE project = ?1", params![project])?;
         conn.execute(
             "DELETE FROM task_dependencies WHERE project = ?1",
@@ -935,7 +999,7 @@ impl SqliteIndex {
                 }
                 _ => Some(task.updated.to_string()),
             };
-            Self::insert_one(conn, project, task, updated.as_deref())?;
+            Self::insert_one(conn, project, task, updated.as_deref(), priorities, false)?;
         }
         Ok(())
     }
@@ -956,7 +1020,13 @@ impl SqliteIndex {
         uids: &[TaskUid],
     ) -> Result<(), IndexError> {
         for uid in uids {
-            for table in ["tasks", "task_tags", "task_fields", "task_dependencies"] {
+            for table in [
+                "tasks",
+                "task_priorities",
+                "task_tags",
+                "task_fields",
+                "task_dependencies",
+            ] {
                 conn.execute(
                     &format!("DELETE FROM {table} WHERE project = ?1 AND uid = ?2"),
                     params![project, uid.as_str()],
@@ -971,7 +1041,8 @@ impl SqliteIndex {
     /// which a delta must not do — it describes a change, not the store.
     pub fn cache_upsert_tasks(&self, project: &str, tasks: &[Task]) -> Result<(), IndexError> {
         let tx = begin_immediate(&self.conn)?;
-        Self::upsert_cached_tasks_in(&tx, project, tasks)?;
+        let priorities = priorities_in(&tx, project)?;
+        Self::upsert_cached_tasks_in(&tx, project, tasks, &priorities)?;
         tx.commit()?;
         Ok(())
     }
@@ -980,6 +1051,7 @@ impl SqliteIndex {
         conn: &Connection,
         project: &str,
         tasks: &[Task],
+        priorities: &Priorities,
     ) -> Result<(), IndexError> {
         for t in tasks {
             // A plain INSERT would collide on the primary key for a task that
@@ -992,7 +1064,7 @@ impl SqliteIndex {
         }
         for t in tasks {
             let updated = t.updated.to_string();
-            Self::insert_one(conn, project, t, Some(&updated))?;
+            Self::insert_one(conn, project, t, Some(&updated), priorities, true)?;
         }
         Ok(())
     }
@@ -1067,8 +1139,9 @@ impl SqliteIndex {
         if !commit.clear_pending {
             Self::reap_orphans_in(&tx, project, commit.reap_live_paths)?;
         }
+        let priorities = priorities_from_toml(commit.config_toml);
         if let Some(tasks) = commit.tasks {
-            Self::replace_tasks_in(&tx, project, tasks, commit.observed_tasks)?;
+            Self::replace_tasks_in(&tx, project, tasks, commit.observed_tasks, &priorities)?;
         }
         Self::upsert_project_config_in(&tx, project, commit.config_toml)?;
         if let Some(cursor) = commit.cursor {
@@ -1095,8 +1168,9 @@ impl SqliteIndex {
         for e in commit.entries {
             Self::upsert_entry_row(&tx, project, e)?;
         }
+        let priorities = priorities_from_toml(commit.config_toml);
         Self::forget_cached_tasks_in(&tx, project, commit.forget_tasks)?;
-        Self::upsert_cached_tasks_in(&tx, project, commit.upsert_tasks)?;
+        Self::upsert_cached_tasks_in(&tx, project, commit.upsert_tasks, &priorities)?;
         Self::reap_orphans_in(&tx, project, None)?;
         Self::upsert_project_config_in(&tx, project, commit.config_toml)?;
         if let Some(cursor) = commit.cursor {
@@ -1138,7 +1212,12 @@ impl SqliteIndex {
         Ok(())
     }
 
-    fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSummary> {
+    fn row_to_summary(
+        r: &rusqlite::Row<'_>,
+        priorities: &Priorities,
+    ) -> rusqlite::Result<TaskSummary> {
+        let custom_name: Option<String> = r.get(9)?;
+        let custom_legacy: Option<i64> = r.get(10)?;
         Ok(TaskSummary {
             uid: r.get::<_, String>(0)?,
             key: TaskKey::new(r.get::<_, String>(3)?, r.get::<_, i64>(2)? as u32),
@@ -1146,11 +1225,11 @@ impl SqliteIndex {
             state: r.get(5)?,
             updated: r.get(8)?,
             due: r.get(6)?,
-            priority: match r.get::<_, i64>(7)? {
-                0 => Priority::High,
-                2 => Priority::Low,
-                _ => Priority::Normal,
-            },
+            priority: resolve_stored_priority(
+                r.get::<_, i64>(7)?,
+                custom_name.as_deref().zip(custom_legacy),
+                priorities,
+            ),
             tags: Vec::new(),
             depends_on: Vec::new(),
             fields: BTreeMap::new(),
@@ -1160,6 +1239,7 @@ impl SqliteIndex {
     fn row_to_cached_task(
         r: &rusqlite::Row<'_>,
         allow_null_updated: bool,
+        priorities: &Priorities,
     ) -> Result<CachedTask, IndexError> {
         let uid_str: String = r.get(0)?;
         let key_num: i64 = r.get(1)?;
@@ -1173,6 +1253,8 @@ impl SqliteIndex {
         let updated_opt: Option<String> = r.get(9)?;
         let renumbered_from_str: Option<String> = r.get(10)?;
         let possible_dup_str: Option<String> = r.get(11)?;
+        let custom_priority_name: Option<String> = r.get(12)?;
+        let custom_priority_legacy: Option<i64> = r.get(13)?;
 
         let uid = TaskUid::parse(&uid_str)
             .ok_or_else(|| IndexError::Malformed(format!("invalid cached uid `{uid_str}`")))?;
@@ -1225,11 +1307,11 @@ impl SqliteIndex {
                 created,
                 updated,
                 due,
-                priority: match priority {
-                    0 => Priority::High,
-                    2 => Priority::Low,
-                    _ => Priority::Normal,
-                },
+                priority: resolve_stored_priority(
+                    priority,
+                    custom_priority_name.as_deref().zip(custom_priority_legacy),
+                    priorities,
+                ),
                 tags: Vec::new(),
                 renumbered_from,
                 possible_duplicate_of,
@@ -1241,8 +1323,8 @@ impl SqliteIndex {
         })
     }
 
-    fn row_to_task(r: &rusqlite::Row<'_>) -> Result<Task, IndexError> {
-        Ok(Self::row_to_cached_task(r, false)?.task)
+    fn row_to_task(r: &rusqlite::Row<'_>, priorities: &Priorities) -> Result<Task, IndexError> {
+        Ok(Self::row_to_cached_task(r, false, priorities)?.task)
     }
 
     fn hydrate_children<T>(
@@ -1366,48 +1448,66 @@ impl SqliteIndex {
         project: &str,
         uid: &TaskUid,
     ) -> Result<Option<Task>, IndexError> {
+        let priorities = priorities_in(&self.conn, project)?;
         let mut st = self.conn.prepare(
-            "SELECT uid, key_num, key_prefix, title, state, due, priority,
-                    body, created, updated, renumbered_from, possible_duplicate_of
-             FROM tasks WHERE project = ?1 AND uid = ?2",
+            "SELECT t.uid, t.key_num, t.key_prefix, t.title, t.state, t.due, t.priority,
+                    t.body, t.created, t.updated, t.renumbered_from, t.possible_duplicate_of,
+                    tp.priority_name, tp.legacy_priority
+             FROM tasks t
+             LEFT JOIN task_priorities tp ON tp.project = t.project AND tp.uid = t.uid
+             WHERE t.project = ?1 AND t.uid = ?2",
         )?;
         let mut rows = st.query(params![project, uid.as_str()])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        let mut task = Self::row_to_task(row)?;
+        let mut task = Self::row_to_task(row, &priorities)?;
         self.hydrate_one_task(project, &mut task)?;
         Ok(Some(task))
     }
 
     pub fn list_cached_tasks(&self, project: &str) -> Result<Vec<Task>, IndexError> {
+        let priorities = priorities_in(&self.conn, project)?;
         let mut st = self.conn.prepare(
-            "SELECT uid, key_num, key_prefix, title, state, due, priority,
-                    body, created, updated, renumbered_from, possible_duplicate_of
-             FROM tasks WHERE project = ?1
-             ORDER BY due IS NULL, due, priority, key_num",
+            "SELECT t.uid, t.key_num, t.key_prefix, t.title, t.state, t.due, t.priority,
+                    t.body, t.created, t.updated, t.renumbered_from, t.possible_duplicate_of,
+                    tp.priority_name, tp.legacy_priority
+             FROM tasks t
+             LEFT JOIN task_priorities tp ON tp.project = t.project AND tp.uid = t.uid
+             WHERE t.project = ?1
+             ORDER BY t.due IS NULL, t.due, t.key_num",
         )?;
         let mut rows = st.query(params![project])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            out.push(Self::row_to_task(row)?);
+            out.push(Self::row_to_task(row, &priorities)?);
         }
+        sort_by_due_priority_key(&mut out, &priorities, |t| {
+            (t.due.as_deref(), &t.priority, t.key.number)
+        });
         self.hydrate_tasks(project, &mut out)?;
         Ok(out)
     }
 
     pub fn list_cached_entries(&self, project: &str) -> Result<Vec<CachedTask>, IndexError> {
+        let priorities = priorities_in(&self.conn, project)?;
         let mut st = self.conn.prepare(
-            "SELECT uid, key_num, key_prefix, title, state, due, priority,
-                    body, created, updated, renumbered_from, possible_duplicate_of
-             FROM tasks WHERE project = ?1
-             ORDER BY due IS NULL, due, priority, key_num",
+            "SELECT t.uid, t.key_num, t.key_prefix, t.title, t.state, t.due, t.priority,
+                    t.body, t.created, t.updated, t.renumbered_from, t.possible_duplicate_of,
+                    tp.priority_name, tp.legacy_priority
+             FROM tasks t
+             LEFT JOIN task_priorities tp ON tp.project = t.project AND tp.uid = t.uid
+             WHERE t.project = ?1
+             ORDER BY t.due IS NULL, t.due, t.key_num",
         )?;
         let mut rows = st.query(params![project])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            out.push(Self::row_to_cached_task(row, true)?);
+            out.push(Self::row_to_cached_task(row, true, &priorities)?);
         }
+        sort_by_due_priority_key(&mut out, &priorities, |c| {
+            (c.task.due.as_deref(), &c.task.priority, c.task.key.number)
+        });
         self.hydrate_children(
             project,
             &mut out,
@@ -1429,13 +1529,17 @@ impl SqliteIndex {
         all: bool,
         terminal: &[String],
     ) -> Result<Vec<TaskSummary>, IndexError> {
+        let priorities = priorities_in(&self.conn, project)?;
         // Sorting `due` as text is a date sort only while it is canonical.
         let mut st = self.conn.prepare(
-            "SELECT uid, project, key_num, key_prefix, title, state, due, priority, updated
-             FROM tasks WHERE project = ?1
-             ORDER BY due IS NULL, due, priority, key_num",
+            "SELECT t.uid, t.project, t.key_num, t.key_prefix, t.title, t.state, t.due, t.priority,
+                    t.updated, tp.priority_name, tp.legacy_priority
+             FROM tasks t
+             LEFT JOIN task_priorities tp ON tp.project = t.project AND tp.uid = t.uid
+             WHERE t.project = ?1
+             ORDER BY t.due IS NULL, t.due, t.key_num",
         )?;
-        let rows = st.query_map(params![project], Self::row_to_summary)?;
+        let rows = st.query_map(params![project], |r| Self::row_to_summary(r, &priorities))?;
         let mut out = Vec::new();
         for row in rows {
             let s = row?;
@@ -1443,6 +1547,9 @@ impl SqliteIndex {
                 out.push(s);
             }
         }
+        sort_by_due_priority_key(&mut out, &priorities, |s| {
+            (s.due.as_deref(), &s.priority, s.key.number)
+        });
         self.hydrate(project, &mut out)?;
         Ok(out)
     }
@@ -1452,14 +1559,17 @@ impl SqliteIndex {
         project: &str,
         key: &TaskKey,
     ) -> Result<Option<TaskSummary>, IndexError> {
+        let priorities = priorities_in(&self.conn, project)?;
         let mut st = self.conn.prepare(
-            "SELECT uid, project, key_num, key_prefix, title, state, due, priority, updated
-             FROM tasks WHERE project = ?1 AND key_num = ?2 AND key_prefix = ?3",
+            "SELECT t.uid, t.project, t.key_num, t.key_prefix, t.title, t.state, t.due, t.priority,
+                    t.updated, tp.priority_name, tp.legacy_priority
+             FROM tasks t
+             LEFT JOIN task_priorities tp ON tp.project = t.project AND tp.uid = t.uid
+             WHERE t.project = ?1 AND t.key_num = ?2 AND t.key_prefix = ?3",
         )?;
-        let mut rows = st.query_map(
-            params![project, key.number as i64, key.prefix],
-            Self::row_to_summary,
-        )?;
+        let mut rows = st.query_map(params![project, key.number as i64, key.prefix], |r| {
+            Self::row_to_summary(r, &priorities)
+        })?;
         let found = rows.next().transpose()?;
         let Some(s) = found else {
             return Ok(None);
@@ -1551,6 +1661,7 @@ impl SqliteIndex {
         for table in [
             "entries",
             "tasks",
+            "task_priorities",
             "pending_deletions",
             "shown_keys",
             "task_tags",
@@ -1591,6 +1702,7 @@ impl SqliteIndex {
             "pending_renumbers",
             "shown_keys",
             "tasks",
+            "task_priorities",
             "task_tags",
             "task_fields",
             "task_dependencies",
@@ -1616,6 +1728,7 @@ impl SqliteIndex {
             "pending_renumbers",
             "shown_keys",
             "tasks",
+            "task_priorities",
             "task_tags",
             "task_fields",
             "task_dependencies",
@@ -2986,6 +3099,143 @@ mod tests {
                 .projects_with_key(&TaskKey::new("OLD", 9))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn custom_priorities_sort_by_live_config_rank_without_stale_sort_values() {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        let make = |num: u32, prio: &str| Task {
+            uid: TaskUid::generate(),
+            key: TaskKey::new("P", num),
+            title: format!("Task {num}"),
+            state: "todo".into(),
+            created: jiff::Timestamp::UNIX_EPOCH,
+            updated: jiff::Timestamp::UNIX_EPOCH,
+            due: None,
+            priority: Priority::from(prio.to_string()),
+            tags: Vec::new(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: Vec::new(),
+            fields: BTreeMap::new(),
+            body: String::new(),
+        };
+        let cfg_a = r#"
+[project]
+id = "p"
+name = "P"
+prefix = "P"
+[workflow]
+states = ["todo", "done"]
+initial = "todo"
+terminal = ["done"]
+[priorities]
+values = ["max", "high", "normal", "low"]
+default = "normal"
+"#;
+        index.cache_project_config("p", cfg_a).unwrap();
+        // Assign keys in ascending order of priority (low=1 .. max=4) so sorting by key would reverse the expected order.
+        index
+            .cache_tasks(
+                "p",
+                &[
+                    make(1, "low"),
+                    make(2, "normal"),
+                    make(3, "high"),
+                    make(4, "max"),
+                ],
+            )
+            .unwrap();
+        let listed = index.list_tasks("p", true, &[]).unwrap();
+        let keys: Vec<u32> = listed.iter().map(|t| t.key.number).collect();
+        assert_eq!(keys, vec![4, 3, 2, 1]);
+
+        let cfg_b = cfg_a.replace(
+            r#"values = ["max", "high", "normal", "low"]"#,
+            r#"values = ["normal", "low", "max", "high"]"#,
+        );
+        index.cache_project_config("p", &cfg_b).unwrap();
+        let reordered = index.list_tasks("p", true, &[]).unwrap();
+        let keys_after: Vec<u32> = reordered.iter().map(|t| t.key.number).collect();
+        assert_eq!(keys_after, vec![2, 1, 4, 3]);
+    }
+
+    #[test]
+    fn migration_without_task_priorities_clears_cursors_and_undeclared_cached_priority_reads_as_default()
+     {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::DDL).unwrap();
+        conn.execute("DROP TABLE task_priorities", []).unwrap();
+        conn.execute(
+            "INSERT INTO cursors (project, cursor) VALUES ('p', X'31')",
+            [],
+        )
+        .unwrap();
+
+        let index = SqliteIndex::from_connection(conn, false).unwrap();
+        assert_eq!(
+            index.cursor("p").unwrap(),
+            None,
+            "missing task_priorities table must clear cursors to force a full resync"
+        );
+
+        let cfg_toml = r#"
+[project]
+id = "p"
+name = "P"
+prefix = "P"
+[workflow]
+states = ["todo", "done"]
+initial = "todo"
+terminal = ["done"]
+[priorities]
+values = ["p0", "p1", "p2"]
+default = "p1"
+"#;
+        index.cache_project_config("p", cfg_toml).unwrap();
+        let uid = TaskUid::generate();
+        let task = Task {
+            uid: uid.clone(),
+            key: TaskKey::new("P", 1),
+            title: "Stale cached priority".into(),
+            state: "todo".into(),
+            created: jiff::Timestamp::UNIX_EPOCH,
+            updated: jiff::Timestamp::UNIX_EPOCH,
+            due: None,
+            priority: Priority::from("ghost"),
+            tags: Vec::new(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: Vec::new(),
+            fields: BTreeMap::new(),
+            body: String::new(),
+        };
+        index.cache_tasks("p", &[task]).unwrap();
+
+        assert_eq!(
+            index.list_tasks("p", true, &[]).unwrap()[0].priority,
+            Priority::from("p1")
+        );
+        assert_eq!(
+            index
+                .find_by_key("p", &TaskKey::new("P", 1))
+                .unwrap()
+                .unwrap()
+                .priority,
+            Priority::from("p1")
+        );
+        assert_eq!(
+            index.get_cached_task("p", &uid).unwrap().unwrap().priority,
+            Priority::from("p1")
+        );
+        assert_eq!(
+            index.list_cached_tasks("p").unwrap()[0].priority,
+            Priority::from("p1")
+        );
+        assert_eq!(
+            index.list_cached_entries("p").unwrap()[0].task.priority,
+            Priority::from("p1")
         );
     }
 }

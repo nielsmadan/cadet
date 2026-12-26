@@ -1658,3 +1658,74 @@ fn undo_asks_again_when_another_change_goes_unrecorded_while_it_asks(cx: &mut Te
     let (_, details) = desk.question().expect("another question");
     assert!(details.contains("(MD-3 -> doing, "), "{details}");
 }
+
+#[gpui::test]
+fn undo_refuses_priority_the_project_no_longer_has_until_confirmed(cx: &mut TestAppContext) {
+    let mut desk = ListDesk::open("md", 1, cx);
+    let cfg_path = desk.path("md/project.toml");
+    let base_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{base_cfg}\n[priorities]\nvalues = [\"max\", \"high\", \"normal\", \"low\"]\ndefault = \"normal\"\n"
+        ),
+    )
+    .unwrap();
+    let uid = desk.uid("task 1");
+    desk.service
+        .change_task(
+            "md",
+            &uid,
+            cadet_app::TaskChanges {
+                priority: Some(cadet_core::Priority::from("max")),
+                ..Default::default()
+            },
+            &cadet_desktop::service::TagChange::default(),
+            test_today(),
+        )
+        .unwrap();
+    desk.service
+        .change_task(
+            "md",
+            &uid,
+            cadet_app::TaskChanges {
+                priority: Some(cadet_core::Priority::from("high")),
+                ..Default::default()
+            },
+            &cadet_desktop::service::TagChange::default(),
+            test_today(),
+        )
+        .unwrap();
+    std::fs::write(&cfg_path, &base_cfg).unwrap();
+    desk.refresh();
+
+    let (headline, details) = desk.asked_by_undo();
+    assert_eq!(headline, "Undo in Markdown would not be clean");
+    assert!(
+        details.starts_with(
+            "Reason: undo would give MD-1 the priority `max`, which this project does not have."
+        ),
+        "{details}"
+    );
+    assert!(
+        details.contains("Afterwards: MD-1 “task 1” has priority “max” again."),
+        "{details}"
+    );
+    assert!(details.contains("No other text is lost."), "{details}");
+
+    let file = desk.path("md/task-1.md");
+    desk.press("escape");
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("priority: high\n")
+    );
+
+    desk.asked_by_undo();
+    desk.press("cmd-enter");
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("priority: max\n")
+    );
+}

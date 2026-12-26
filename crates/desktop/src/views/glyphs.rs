@@ -1,11 +1,11 @@
 use std::hash::{Hash, Hasher};
 
-use cadet_core::{Priority, ProjectConfig, canonical_due_date};
+use cadet_core::{Priorities, Priority, ProjectConfig, canonical_due_date};
 use cadet_registry::BackendKind;
 use gpui::{
     AnyElement, App, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
-    rgb,
+    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px, rgb,
 };
 use gpui_component::{Icon, h_flex};
 
@@ -87,29 +87,85 @@ pub fn status_glyph(category: StatusCategory, palette: &CadetPalette, size_px: f
     svg_icon(path, size_px, status_color(category, palette)).into_any_element()
 }
 
-pub fn priority_label(priority: Priority) -> &'static str {
-    match priority {
-        Priority::High => "High",
-        Priority::Normal => "Normal",
-        Priority::Low => "Low",
+pub fn priority_label(priority: &Priority) -> SharedString {
+    match priority.as_str() {
+        "high" => SharedString::new_static("High"),
+        "normal" => SharedString::new_static("Normal"),
+        "low" => SharedString::new_static("Low"),
+        other => SharedString::from(other.to_string()),
     }
 }
 
-pub fn priority_color(priority: Priority, palette: &CadetPalette) -> Hsla {
-    match priority {
-        Priority::High => palette.priority_high,
-        Priority::Normal => palette.priority_normal,
-        Priority::Low => palette.priority_low,
+fn priority_color_for_rank(rank: i64, palette: &CadetPalette) -> Hsla {
+    match rank {
+        ..=-2 => palette.priority_urgent,
+        -1 => palette.priority_high,
+        0 => palette.priority_normal,
+        1 => palette.priority_low,
+        2.. => palette.text_muted,
     }
 }
 
-pub fn priority_icon(priority: Priority, palette: &CadetPalette, size_px: f32) -> AnyElement {
-    let path = match priority {
-        Priority::High => "icons/signal-high.svg",
-        Priority::Normal => "icons/signal-medium.svg",
-        Priority::Low => "icons/signal-low.svg",
-    };
-    svg_icon(path, size_px, priority_color(priority, palette)).into_any_element()
+pub fn priority_color(
+    priority: &Priority,
+    priorities: &Priorities,
+    palette: &CadetPalette,
+) -> Hsla {
+    priority_color_for_rank(priorities.rank(priority), palette)
+}
+
+fn priority_icon_path(rank: i64) -> &'static str {
+    match rank {
+        ..=-2 => "icons/triangle-alert.svg",
+        -1 => "icons/signal-high.svg",
+        0 => "icons/signal-medium.svg",
+        1 => "icons/signal-low.svg",
+        2.. => "icons/chevron-down.svg",
+    }
+}
+
+pub fn priority_icon(
+    priority: &Priority,
+    priorities: &Priorities,
+    palette: &CadetPalette,
+    size_px: f32,
+) -> AnyElement {
+    let rank = priorities.rank(priority);
+    svg_icon(
+        priority_icon_path(rank),
+        size_px,
+        priority_color_for_rank(rank, palette),
+    )
+    .into_any_element()
+}
+
+pub fn priority_list_mark(
+    priority: &Priority,
+    priorities: &Priorities,
+    palette: &CadetPalette,
+) -> AnyElement {
+    let rank = priorities.rank(priority);
+    let color = priority_color_for_rank(rank, palette);
+    if (-1..=1).contains(&rank) {
+        return svg_icon(priority_icon_path(rank), 13., color).into_any_element();
+    }
+    h_flex()
+        .flex_shrink_0()
+        .gap(px(3.))
+        .items_center()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(color.alpha(if palette.is_dark { 0.16 } else { 0.12 }))
+        .border_1()
+        .border_color(color.alpha(0.35))
+        .text_size(px(10.))
+        .line_height(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .child(svg_icon(priority_icon_path(rank), 11., color))
+        .child(priority_label(priority))
+        .into_any_element()
 }
 
 pub fn format_due_label(raw: &str, today: jiff::civil::Date) -> String {

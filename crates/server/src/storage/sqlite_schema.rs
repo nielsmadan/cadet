@@ -59,6 +59,15 @@ CREATE TABLE IF NOT EXISTS task_fields (
     FOREIGN KEY (project_id, uid) REFERENCES tasks(project_id, uid) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS task_priorities (
+    project_id      TEXT NOT NULL,
+    uid             TEXT NOT NULL,
+    priority_name   TEXT NOT NULL,
+    legacy_priority INTEGER NOT NULL,
+    PRIMARY KEY (project_id, uid),
+    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS deleted (
     project_id TEXT NOT NULL,
     uid        TEXT NOT NULL,

@@ -86,6 +86,14 @@ fn validate_task_change(
     if !cfg.workflow.states.contains(&task.state) {
         return Err(CoreError::UnknownState(task.state.clone()));
     }
+    if previous.is_none_or(|old| old.priority != task.priority)
+        && !cfg.priorities.contains(&task.priority)
+    {
+        return Err(CoreError::UnknownPriority {
+            value: task.priority.as_str().to_string(),
+            declared: cfg.priorities.values.clone(),
+        });
+    }
     for tag in &task.tags {
         reject_newlines("tags", tag)?;
     }

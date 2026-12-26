@@ -285,6 +285,10 @@ impl TestRig {
                     target_state: target_task.state.clone(),
                     state_mapped: false,
                     state_error: None,
+                    source_priority: target_task.priority.clone(),
+                    target_priority: target_task.priority.clone(),
+                    priority_mapped: false,
+                    priority_error: None,
                     owner: None,
                     compatible_fields: target_task.fields.clone(),
                     dropped_fields: Vec::new(),
@@ -534,9 +538,15 @@ impl Backend for CountingBackend {
         source_text: &str,
         dropped_fields: &[String],
         state_mapped: bool,
+        priority_mapped: bool,
     ) -> Result<Option<cadet_core::Task>, cadet_core::BackendError> {
-        self.inner
-            .preview_transferred_markdown(task, source_text, dropped_fields, state_mapped)
+        self.inner.preview_transferred_markdown(
+            task,
+            source_text,
+            dropped_fields,
+            state_mapped,
+            priority_mapped,
+        )
     }
     fn inspect_task_uid_at_path(
         &self,
@@ -550,6 +560,7 @@ impl Backend for CountingBackend {
         source_text: String,
         dropped_fields: Vec<String>,
         state_mapped: bool,
+        priority_mapped: bool,
         expected: Option<cadet_core::Revision>,
         create_new: bool,
     ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
@@ -558,6 +569,7 @@ impl Backend for CountingBackend {
             source_text,
             dropped_fields,
             state_mapped,
+            priority_mapped,
             expected,
             create_new,
         )
@@ -591,6 +603,7 @@ fn now_ms() -> i64 {
 fn options(_to: &str, stop_after: Option<TransferStopPoint>) -> TransferOptions {
     TransferOptions {
         state_override: None,
+        priority_override: None,
         drop_fields: false,
         stop_after,
     }
@@ -2137,6 +2150,10 @@ fn unreadable_target_or_source_file_refuses_cancel_and_source_removal_without_lo
             target_state: target_task2.state.clone(),
             state_mapped: false,
             state_error: None,
+            source_priority: target_task2.priority.clone(),
+            target_priority: target_task2.priority.clone(),
+            priority_mapped: false,
+            priority_error: None,
             owner: None,
             compatible_fields: target_task2.fields.clone(),
             dropped_fields: Vec::new(),
@@ -2239,6 +2256,7 @@ Body paragraph preserved.\n",
     let runner = rig.runner("src", "dst");
     let opts_stop = TransferOptions {
         state_override: None,
+        priority_override: None,
         drop_fields: true,
         stop_after: Some(TransferStopPoint::AfterReserved),
     };
@@ -2261,6 +2279,7 @@ Body paragraph preserved.\n",
     // Resume from Reserved -> writes preserved text from intent.
     let opts_go = TransferOptions {
         state_override: None,
+        priority_override: None,
         drop_fields: true,
         stop_after: None,
     };
@@ -2617,6 +2636,7 @@ fn shell_quoting_and_cancel_leave_copy_work_when_target_is_gone() {
     let plan = rig.plan_for("src", "dst", std::slice::from_ref(&task.key));
     let opts = TransferOptions {
         state_override: Some("in progress".into()),
+        priority_override: None,
         drop_fields: false,
         stop_after: Some(TransferStopPoint::AfterWritten),
     };
@@ -2869,6 +2889,7 @@ fn unmanaged_markdown_edits_while_open_are_never_lost_across_all_four_cases_and_
     };
     let opts_drop_stop = TransferOptions {
         state_override: None,
+        priority_override: None,
         drop_fields: true,
         stop_after: Some(TransferStopPoint::AfterWritten),
     };
@@ -2885,6 +2906,7 @@ fn unmanaged_markdown_edits_while_open_are_never_lost_across_all_four_cases_and_
     .unwrap();
     let opts_drop_go = TransferOptions {
         state_override: None,
+        priority_override: None,
         drop_fields: true,
         stop_after: None,
     };
@@ -4413,6 +4435,7 @@ fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
             &plan1,
             &TransferOptions {
                 state_override: None,
+                priority_override: None,
                 drop_fields: false,
                 stop_after: Some(TransferStopPoint::AfterWritten),
             },
@@ -4428,6 +4451,7 @@ fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
         &plan1,
         &TransferOptions {
             state_override: Some("doing".into()),
+            priority_override: None,
             drop_fields: false,
             stop_after: None,
         },
@@ -4462,6 +4486,7 @@ fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
         &plan1,
         &TransferOptions {
             state_override: None,
+            priority_override: None,
             drop_fields: false,
             stop_after: None,
         },
@@ -4478,6 +4503,7 @@ fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
         &plan1,
         &TransferOptions {
             state_override: None,
+            priority_override: None,
             drop_fields: true,
             stop_after: None,
         },
@@ -4523,6 +4549,7 @@ fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
             &rplan,
             &TransferOptions {
                 state_override: None,
+                priority_override: None,
                 drop_fields: false,
                 stop_after: Some(TransferStopPoint::AfterWritten),
             },
@@ -4537,6 +4564,7 @@ fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
         &rplan,
         &TransferOptions {
             state_override: Some("doing".into()),
+            priority_override: None,
             drop_fields: false,
             stop_after: None,
         },
@@ -4569,6 +4597,7 @@ fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
         &rplan,
         &TransferOptions {
             state_override: None,
+            priority_override: None,
             drop_fields: true,
             stop_after: None,
         },

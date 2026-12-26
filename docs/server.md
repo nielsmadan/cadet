@@ -116,7 +116,7 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
   deletion references are checked again under the lock.
 - A new task needs a key number obtained from `next-key`. Numbers that are never used are
   skipped.
-- Adding, removing and configuring projects, workflow changes and `doctor repair-state` run
+- Adding, removing and configuring projects, workflow and priority changes and `doctor repair-state` run
   only on the machine that stores the project; remotely they are refused.
 
 ### Client versions
@@ -125,9 +125,11 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 |---|---|---|
 | Before operations were added | Configured projects | Reads, adds and deletes work; edits, moves and claims are refused with a request to upgrade |
 | Current | Standalone or older | Works as before. A claim on a task with prerequisites warns that the server did not recheck them |
-| Before `set` was added | Configured projects | Works. A value the server cannot read stays in the file when the client sets the field to what it already reads as, such as `priority=normal` over `High` or `tags=` over unreadable tags; any other value replaces it |
+| Before `set` was added | Configured projects | Works. A value the server cannot read stays in the file when the client sets the field to what it already reads as, such as `priority=normal` over an undeclared priority or `tags=` over unreadable tags; any other value replaces it |
 | Current | Before `set` was added | Works. The server still replaces values it cannot read on every write, as it did |
 | Current | Before `transfer` was added (`supports_transfer = false`) | Normal commands work. `cadet transfer` checks `supports_transfer` fresh (without `If-None-Match`) and refuses before writing anything, asking to update `cadet-server` on the server |
+| Before configurable priorities | Current | Works. The server sends the nearest of `high`, `normal`, `low` (above default -> `high`, default -> `normal`, below default -> `low`) in `priority` and the real name in `priority_name`. Edits and deletes from an older client that do not change priority preserve the real value; attempts to set a legacy priority the project does not declare are refused before writing |
+| Current | Before configurable priorities (`supports_custom_priorities = false`) | Works as before for `high`, `normal` and `low`. Writing a custom priority value or a custom `[priorities]` config refuses cleanly before allocating a key or changing anything, asking to update `cadet-server` on the server |
 
 ## Architecture
 
@@ -160,7 +162,7 @@ Each project in a standalone database carries an immutable ULID `epoch`, a monot
 - `POST /v1/projects/{project_id}/next-key` allocates key numbers atomically on the server so
   concurrent clients do not collide or reuse deleted keys.
 - `PUT /v1/projects/{project_id}/config` enforces optional `expected_version` compare-and-swap,
-  refuses to remove a workflow state still held by a live task, and raises `prune_floor` so
+  refuses to remove a workflow state or priority value still held by a live task, and raises `prune_floor` so
   clients resync newly coerced custom fields.
 
 ## Configuration

@@ -151,7 +151,7 @@ cadet transfer DEMO-3 --to work --state todo --drop-fields
 ```
 
 Every named task is checked before the first is moved. Markdown-to-Markdown transfers keep
-unmanaged frontmatter keys, nested maps, comments, and non-standard priorities intact (and refuse
+unmanaged frontmatter keys, nested maps, comments, and undeclared priorities intact (and refuse
 duplicate or quoted built-in frontmatter keys, or any file whose spliced Markdown would not round-trip
 to the planned task). When moving to `local-db` or to a remote project (or from `local-db` with
 undeclared fields), every frontmatter entry must be readable without loss (one-line scalars,
@@ -159,8 +159,8 @@ one-line or single-line-item block lists, each key once, parseable timestamps fo
 and valid `depends_on` lists); unreadable or undeclared custom fields are listed and refused until
 `--drop-fields` is passed, while unreadable built-in keys (`title`, `created`, `state`, `uid`, `key`,
 `tags`, `depends_on`, `due`) are refused even with `--drop-fields` until rewritten. If a task's
-state, fields, or unmanaged data do not fit the target project, the command lists the mismatches by
-task and refuses until you pass `--state <state>` and/or `--drop-fields`. Claimed tasks keep their
+state, priority, fields, or unmanaged data do not fit the target project, the command lists the mismatches by
+task and refuses until you pass `--state <state>`, `--priority <priority>`, and/or `--drop-fields`. Claimed tasks keep their
 `owner`, and the preview says so. Links across machines are refused (naming both tasks) unless the
 linked tasks are moved together; moving from a remote project or between two projects of a source
 must be run on the machine that hosts that source.
