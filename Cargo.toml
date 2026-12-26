@@ -23,7 +23,7 @@ serde_json = "1"
 # rustc (1.93.1, cfg_select not yet stabilised). 0.39.0 is the newest release
 # before that macro was introduced; API used here (Connection, execute,
 # execute_batch, prepare, query_map, query_row, params!) is identical.
-rusqlite = { version = "0.39", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "net", "signal"] }
 axum = "0.8"
 tower-http = { version = "0.7", features = ["trace"] }
