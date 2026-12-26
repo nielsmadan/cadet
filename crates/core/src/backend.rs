@@ -1,7 +1,9 @@
 use crate::canonical::Revision;
 use crate::config::ProjectConfig;
 use crate::identity::Snapshot;
-use crate::model::{Task, TaskKey, TaskUid, TransferExtra, TransferRecord, TransferRecords};
+use crate::model::{
+    RemoteTransferLookup, Task, TaskKey, TaskUid, TransferExtra, TransferRecord, TransferRecords,
+};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -102,6 +104,7 @@ pub struct PutOptions {
     pub set: BTreeSet<String>,
     pub operation: WriteOperation,
     pub create_new: bool,
+    pub transfer_from: Option<String>,
 }
 
 impl BackendError {
@@ -209,6 +212,17 @@ pub trait Backend {
         false
     }
 
+    fn load_project_fresh_for_transfer(&self) -> Result<(ProjectConfig, bool), BackendError> {
+        Ok((self.load_project()?, !self.is_remote()))
+    }
+
+    fn lookup_remote_transfer(
+        &self,
+        _key: &TaskKey,
+    ) -> Result<Option<RemoteTransferLookup>, BackendError> {
+        Ok(None)
+    }
+
     fn store_id(&self) -> Result<Option<String>, BackendError> {
         Ok(None)
     }
@@ -272,6 +286,15 @@ pub trait Backend {
         Err(BackendError::Unsupported {
             capability: "writing raw markdown transfer".into(),
         })
+    }
+
+    fn delete_with_expected_key(
+        &self,
+        uid: TaskUid,
+        expected: Option<Revision>,
+        _expected_key: Option<TaskKey>,
+    ) -> Result<(), BackendError> {
+        self.delete(uid, expected)
     }
 }
 

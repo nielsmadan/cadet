@@ -1,7 +1,9 @@
 use crate::{OpenError, SourceError, credentials};
 use cadet_app::{App, AppError, ForeignProjectInfo, ForeignProjectReader, ForeignProjectSnapshot};
 use cadet_backend_remote::{RemoteBackend, RemoteServer};
-use cadet_core::{Backend, BackendError, ChangeSet, ProjectConfig, TaskUid};
+use cadet_core::{
+    Backend, BackendError, ChangeSet, ProjectConfig, RemoteTransferLookup, TaskKey, TaskUid,
+};
 use cadet_registry::{BackendKind, Project, Registry, parse_project_config};
 use cadet_store_sqlite::SqliteIndex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -195,6 +197,23 @@ impl ForeignProjectReader for SourceForeignReader {
         project_id
             .strip_prefix(&format!("{}/", self.source_name))
             .is_some_and(|remote_id| self.allowed(remote_id))
+    }
+
+    fn lookup_transfer(
+        &self,
+        project_id: &str,
+        key: &TaskKey,
+    ) -> Result<Option<RemoteTransferLookup>, AppError> {
+        let Some(server) = &self.server else {
+            return Ok(None);
+        };
+        let Some(remote_id) = project_id.strip_prefix(&format!("{}/", self.source_name)) else {
+            return Ok(None);
+        };
+        if !self.allowed(remote_id) {
+            return Ok(None);
+        }
+        Ok(server.project(remote_id)?.lookup_remote_transfer(key)?)
     }
 
     fn cached_source_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {

@@ -757,7 +757,7 @@ fn doctor_reports_open_transfers_malformed_records_and_reused_keys() {
 }
 
 #[test]
-fn refuse_transfer_from_or_to_remote_project_and_source_backed_projects() {
+fn refuse_transfer_from_remote_project_and_source_backed_projects() {
     let h = Home::new();
     h.add_markdown("local", "LOC");
     h.ok(Some("local"), &["add", "Local task"]);
@@ -781,17 +781,11 @@ fn refuse_transfer_from_or_to_remote_project_and_source_backed_projects() {
         &["transfer", "PRJ-1", "--to", "local"],
         "machine that hosts source `remote-srv`",
     );
-    // Local -> remote target is refused until remote-target PR lands.
+    // Between two projects of a source from another machine is refused naming the host of the source.
     h.fail(
-        Some("local"),
-        &["transfer", "LOC-1", "--to", "srv/proj"],
-        "not supported yet",
-    );
-    // Source-backed `<source>/<project>` target is refused cleanly without touching tokens/network.
-    h.fail(
-        Some("local"),
-        &["transfer", "LOC-1", "--to", "remote-srv/other"],
-        "not supported yet",
+        Some("remote-srv/other"),
+        &["transfer", "PRJ-1", "--to", "remote-srv/dest"],
+        "machine that hosts source `remote-srv`",
     );
 }
 
@@ -1900,4 +1894,124 @@ fn older_cadet_continues_working_in_source_markdown_and_local_db_projects() {
     assert!(db_add.contains("SDB-3"), "{db_add}");
     run_old_ok(Some("src-db"), &["mv", "SDB-2", "doing"]);
     run_old_ok(Some("src-db"), &["doctor"]);
+}
+
+#[test]
+fn cli_resume_refuses_mismatched_state_and_adopts_drop_fields() {
+    let h = Home::new();
+    let src_dir = h.add_markdown("src", "SRC");
+    let dst_dir = h.add_markdown("dst", "DST");
+    std::fs::write(
+        src_dir.join("project.toml"),
+        "[project]\nid = \"src\"\nname = \"src\"\nprefix = \"SRC\"\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n\
+         [[fields]]\nname = \"estimate\"\ntype = \"int\"\n",
+    )
+    .unwrap();
+    h.ok(Some("src"), &["add", "Open task"]);
+    let show_json: serde_json::Value =
+        serde_json::from_str(&h.ok(Some("src"), &["show", "SRC-1", "--json"])).unwrap();
+    let uid = show_json["task"]["uid"].as_str().unwrap().to_string();
+
+    // Create a valid open intent at Written (matching a stopped transfer started without `--state` or `--drop-fields`).
+    let src_file = src_dir.join("open-task.md");
+    let raw = std::fs::read_to_string(&src_file).unwrap();
+    let dst_raw = raw.replace("key: SRC-1", "key: DST-1");
+    std::fs::write(dst_dir.join("open-task.md"), &dst_raw).unwrap();
+    let dst_show: serde_json::Value =
+        serde_json::from_str(&h.ok(Some("dst"), &["show", "DST-1", "--json"])).unwrap();
+    let target_task = cadet_core::Task {
+        uid: cadet_core::TaskUid::parse(&uid).unwrap(),
+        key: cadet_core::TaskKey::new("DST", 1),
+        title: "Open task".into(),
+        state: "todo".into(),
+        created: dst_show["task"]["created"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap(),
+        updated: dst_show["task"]["updated"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap(),
+        due: None,
+        priority: cadet_core::Priority::Normal,
+        tags: Vec::new(),
+        renumbered_from: None,
+        possible_duplicate_of: None,
+        depends_on: Vec::new(),
+        fields: std::collections::BTreeMap::new(),
+        body: String::new(),
+    };
+    let src_rev = cadet_core::revision(&target_task);
+    let intent = cadet_app::OpenTransfer {
+        version: 1,
+        uid: uid.clone(),
+        source_project: "src".into(),
+        source_key: "SRC-1".into(),
+        source_revision: src_rev.as_str().into(),
+        target_project: "dst".into(),
+        target_is_remote: false,
+        reserved_key: Some("DST-1".into()),
+        target_key: Some("DST-1".into()),
+        target_written_revision: Some(src_rev.as_str().into()),
+        target_written_text_hash: None,
+        target_committed: true,
+        source_path: Some(src_file.display().to_string()),
+        source_text_hash: None,
+        source_text: None,
+        dropped_frontmatter_keys: Vec::new(),
+        stage: cadet_app::TransferStage::Written,
+        state_override: None,
+        drop_fields: false,
+        dropped_fields: Vec::new(),
+        state_mapped_from: None,
+        batch_uids: Vec::new(),
+        target_task: Some(cadet_app::SerializedTask::from_task(&target_task)),
+        created_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let transfers_dir = h.dir.path().join("transfers");
+    std::fs::create_dir_all(&transfers_dir).unwrap();
+    std::fs::write(
+        transfers_dir.join(format!("{uid}.json")),
+        serde_json::to_string_pretty(&intent).unwrap(),
+    )
+    .unwrap();
+
+    // 1) Resuming with `--state doing` refuses exit 1 naming both exact commands!
+    let err = h.fail(
+        Some("src"),
+        &["transfer", "SRC-1", "--to", "dst", "--state", "doing"],
+        "cadet --project src transfer SRC-1 --to dst",
+    );
+    assert!(
+        err.contains("cadet --project src transfer --cancel SRC-1"),
+        "{err}"
+    );
+
+    // 2) Add `estimate: 5` by hand to source while open: without `--drop-fields` refused; WITH `--drop-fields` succeeds!
+    let with_est = raw.replace("state: todo", "state: todo\nestimate: 5");
+    assert_ne!(with_est, raw);
+    std::fs::write(&src_file, with_est).unwrap();
+
+    let no_drop = h.run(Some("src"), &["transfer", "SRC-1", "--to", "dst"]);
+    assert!(!no_drop.status.success());
+    let no_drop_out = String::from_utf8(no_drop.stdout).unwrap();
+    assert!(no_drop_out.contains("--drop-fields"), "{no_drop_out}");
+
+    let dropped_json: serde_json::Value = serde_json::from_str(&h.ok(
+        Some("src"),
+        &[
+            "transfer",
+            "SRC-1",
+            "--to",
+            "dst",
+            "--drop-fields",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(dropped_json["moved"].as_array().unwrap().len(), 1);
+    assert_eq!(dropped_json["moved"][0]["dropped_fields"][0], "estimate");
 }

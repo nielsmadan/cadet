@@ -1,12 +1,13 @@
 use cadet_core::{
-    Backend, BackendError, ChangeSet, Cursor, Observed, ProjectConfig, PutOptions, Revision,
-    Snapshot, Task, TaskKey, TaskUid, revision,
+    Backend, BackendError, ChangeSet, Cursor, Observed, ProjectConfig, PutOptions,
+    RemoteTransferLookup, Revision, Snapshot, Task, TaskKey, TaskUid, revision,
 };
 use cadet_remote_protocol::{
     COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
     NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest,
-    PutTaskResponse, ScanResponse, TaskDto, UNRECORDED_HEADER, UnownedResponse,
-    UpdateProjectConfigRequest, WriteOperationDto, is_loopback, validate_project_id,
+    PutTaskResponse, ScanResponse, TaskDto, TransferLookupResponse, UNRECORDED_HEADER,
+    UnownedResponse, UpdateProjectConfigRequest, WriteOperationDto, is_loopback,
+    validate_project_id,
 };
 pub use cadet_remote_protocol::{is_non_loopback_http, is_same_address, normalize_base_url};
 use std::collections::BTreeMap;
@@ -377,8 +378,16 @@ impl RemoteBackend {
     }
 
     pub fn load_project_toml(&self) -> Result<(String, i64), BackendError> {
-        let (toml, version, _) = self.fetch_project_config()?;
+        let (toml, version, _, _) = self.fetch_project_config()?;
         Ok((toml, version))
+    }
+
+    pub fn load_project_config_fresh(&self) -> Result<(ProjectConfig, bool), BackendError> {
+        let (_, _, cfg, supports_transfer) = self.fetch_project_config_with(None, false, true)?;
+        let supports_transfer = supports_transfer.ok_or_else(|| {
+            BackendError::Io("remote server did not return a fresh project config".into())
+        })?;
+        Ok((cfg, supports_transfer))
     }
 
     pub fn save_project_toml(
@@ -424,27 +433,33 @@ impl RemoteBackend {
         .map_err(|err| self.server.map_transport_error(err))
     }
 
-    fn fetch_project_config(&self) -> Result<(String, i64, ProjectConfig), BackendError> {
+    fn fetch_project_config(
+        &self,
+    ) -> Result<(String, i64, ProjectConfig, Option<bool>), BackendError> {
         let cached_version = self
             .config_cache
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|c| c.version);
-        self.fetch_project_config_with(cached_version, true)
+        self.fetch_project_config_with(cached_version, true, false)
     }
 
     fn fetch_project_config_with(
         &self,
         if_none_match_version: Option<i64>,
         allow_retry: bool,
-    ) -> Result<(String, i64, ProjectConfig), BackendError> {
+        check_transfer: bool,
+    ) -> Result<(String, i64, ProjectConfig, Option<bool>), BackendError> {
         let url = self.config_endpoint();
         let mut req = self
             .server
             .agent
             .get(&url)
             .header("Authorization", self.server.bearer_header());
+        if check_transfer {
+            req = req.query("check_transfer", "true");
+        }
         if let Some(version) = if_none_match_version {
             req = req.header("If-None-Match", format!("\"{version}\""));
         }
@@ -457,11 +472,16 @@ impl RemoteBackend {
                     if let Some(cached) = cache.as_ref()
                         && cached.version == expected
                     {
-                        return Ok((cached.toml.clone(), cached.version, cached.config.clone()));
+                        return Ok((
+                            cached.toml.clone(),
+                            cached.version,
+                            cached.config.clone(),
+                            None,
+                        ));
                     }
                 }
                 if allow_retry {
-                    return self.fetch_project_config_with(None, false);
+                    return self.fetch_project_config_with(None, false, check_transfer);
                 }
                 Err(BackendError::Io(
                     "remote server returned 304 without a matching cached config".into(),
@@ -473,7 +493,12 @@ impl RemoteBackend {
                     .store(payload.checks_operations, Ordering::Relaxed);
                 let cfg = self.parse_config(&payload.config_toml)?;
                 self.store_cached_config(payload.version, payload.config_toml.clone(), cfg.clone());
-                Ok((payload.config_toml, payload.version, cfg))
+                Ok((
+                    payload.config_toml,
+                    payload.version,
+                    cfg,
+                    Some(payload.supports_transfer),
+                ))
             }
             _ => {
                 let bytes = read_error_body(&mut resp);
@@ -561,9 +586,17 @@ impl RemoteBackend {
         Ok(Some(task))
     }
 
-    fn confirm_put(&self, sent: &Task) -> Option<Revision> {
+    fn confirm_put(&self, sent: &Task, allow_reallocated_key: bool) -> Option<Revision> {
         match self.get_with_timeout(sent.uid.clone(), Some(CONFIRM_TIMEOUT)) {
-            Ok(Some(got)) if tasks_match(sent, &got) => Some(revision(&got)),
+            Ok(Some(got))
+                if if allow_reallocated_key {
+                    tasks_match_ignoring_key(sent, &got)
+                } else {
+                    tasks_match(sent, &got)
+                } =>
+            {
+                Some(revision(&got))
+            }
             _ => None,
         }
     }
@@ -573,6 +606,21 @@ impl RemoteBackend {
             self.get_with_timeout(uid.clone(), Some(CONFIRM_TIMEOUT)),
             Ok(None)
         )
+    }
+
+    fn classify_delete_404(&self, body: &[u8]) -> BackendError {
+        let parsed = serde_json::from_slice::<ErrorResponse>(body).ok();
+        match parsed {
+            Some(err) if err.code == ErrorCode::NotFound => BackendError::NotFound,
+            Some(err) if err.code == ErrorCode::ProjectNotFound => {
+                self.clear_cached_config();
+                BackendError::ProjectUnavailable(self.server.one_line(&err.message))
+            }
+            Some(err) => BackendError::ProjectUnavailable(self.server.one_line(&err.message)),
+            None => {
+                BackendError::ProjectUnavailable(self.server.format_fallback_message(404, body))
+            }
+        }
     }
 
     fn classify_error_status(&self, status: u16, body: &[u8], is_config: bool) -> BackendError {
@@ -599,8 +647,12 @@ impl RemoteBackend {
 
 impl Backend for RemoteBackend {
     fn load_project(&self) -> Result<ProjectConfig, BackendError> {
-        let (_, _, cfg) = self.fetch_project_config()?;
+        let (_, _, cfg, _) = self.fetch_project_config()?;
         Ok(cfg)
+    }
+
+    fn load_project_fresh_for_transfer(&self) -> Result<(ProjectConfig, bool), BackendError> {
+        self.load_project_config_fresh()
     }
 
     fn save_project(&self, cfg: ProjectConfig) -> Result<(), BackendError> {
@@ -652,12 +704,14 @@ impl Backend for RemoteBackend {
         options: PutOptions,
     ) -> Result<Revision, BackendError> {
         let url = self.task_url(&task.uid);
+        let is_transfer = options.transfer_from.is_some();
         let body = PutTaskRequest {
             task: TaskDto::from(&task),
             expected_revision: expected.map(|r| r.as_str().to_string()),
             operation: Some(WriteOperationDto::from(options.operation)),
             normalize_due_spelling: options.normalize_due_spelling,
             set: options.set,
+            transfer_from: options.transfer_from,
         };
         let mut req = self
             .server
@@ -673,7 +727,7 @@ impl Backend for RemoteBackend {
                 let uncertain = may_have_reached_server(&err);
                 let mapped = self.server.map_transport_error(err);
                 if uncertain {
-                    if let Some(rev) = self.confirm_put(&task) {
+                    if let Some(rev) = self.confirm_put(&task, is_transfer) {
                         return Ok(rev);
                     }
                     return Err(uncertain_put_error(mapped, &task.key));
@@ -687,7 +741,7 @@ impl Backend for RemoteBackend {
             let bytes = read_error_body(&mut resp);
             let mapped = self.classify_error_status(status, &bytes, false);
             if status == 500 || (502..=504).contains(&status) {
-                if let Some(rev) = self.confirm_put(&task) {
+                if let Some(rev) = self.confirm_put(&task, is_transfer) {
                     return Ok(rev);
                 }
                 if status == 503 && serde_json::from_slice::<ErrorResponse>(&bytes).is_ok() {
@@ -702,7 +756,7 @@ impl Backend for RemoteBackend {
         match self.server.read_json::<PutTaskResponse>(resp) {
             Ok(payload) => Ok(Revision::from_raw(payload.revision)),
             Err(mapped) => {
-                if let Some(rev) = self.confirm_put(&task) {
+                if let Some(rev) = self.confirm_put(&task, is_transfer) {
                     return Ok(rev);
                 }
                 Err(uncertain_put_error(mapped, &task.key))
@@ -711,50 +765,16 @@ impl Backend for RemoteBackend {
     }
 
     fn delete(&self, uid: TaskUid, expected: Option<Revision>) -> Result<(), BackendError> {
-        let url = self.task_url(&uid);
-        let mut req = self
-            .server
-            .agent
-            .delete(&url)
-            .header("Authorization", self.server.bearer_header());
-        if let Some(id) = &self.command {
-            req = req.header(COMMAND_HEADER, id.as_str());
-        }
-        if let Some(rev) = expected {
-            req = req.query("expected_revision", rev.as_str());
-        }
+        self.delete_inner(uid, expected, None)
+    }
 
-        let mut resp = match req.call() {
-            Ok(resp) => resp,
-            Err(err) => {
-                let uncertain = may_have_reached_server(&err);
-                let mapped = self.server.map_transport_error(err);
-                if uncertain {
-                    if self.confirm_delete(&uid) {
-                        return Ok(());
-                    }
-                    return Err(uncertain_delete_error(mapped));
-                }
-                return Err(mapped);
-            }
-        };
-        let status = resp.status().as_u16();
-        if !(200..=299).contains(&status) {
-            let bytes = read_error_body(&mut resp);
-            let mapped = self.classify_error_status(status, &bytes, false);
-            if status == 500 || (502..=504).contains(&status) {
-                if self.confirm_delete(&uid) {
-                    return Ok(());
-                }
-                if status == 503 && serde_json::from_slice::<ErrorResponse>(&bytes).is_ok() {
-                    return Err(mapped);
-                }
-                return Err(uncertain_delete_error(mapped));
-            }
-            return Err(mapped);
-        }
-        self.note_unrecorded(&resp);
-        Ok(())
+    fn delete_with_expected_key(
+        &self,
+        uid: TaskUid,
+        expected: Option<Revision>,
+        expected_key: Option<TaskKey>,
+    ) -> Result<(), BackendError> {
+        self.delete_inner(uid, expected, expected_key)
     }
 
     fn drain_warnings(&self) -> Vec<String> {
@@ -898,6 +918,220 @@ impl Backend for RemoteBackend {
     fn is_remote(&self) -> bool {
         true
     }
+
+    fn lookup_remote_transfer(
+        &self,
+        key: &TaskKey,
+    ) -> Result<Option<RemoteTransferLookup>, BackendError> {
+        let raw_key = key.to_string();
+        if !cadet_core::is_safe_transfer_key_raw(&raw_key) {
+            return Err(BackendError::Refused("invalid task key".into()));
+        }
+        let encoded_key = encode_path_segment(&raw_key);
+        let url = format!("{}/transfers/{encoded_key}", self.project_url());
+        let req = self
+            .server
+            .agent
+            .get(&url)
+            .header("Authorization", self.server.bearer_header());
+        let mut resp = self.send_read(req)?;
+        let status = resp.status().as_u16();
+        if status == 404 {
+            let bytes = read_error_body(&mut resp);
+            if let Ok(err) = serde_json::from_slice::<ErrorResponse>(&bytes)
+                && err.code == ErrorCode::ProjectNotFound
+            {
+                return Err(self.classify_error_status(status, &bytes, false));
+            }
+            return Ok(None);
+        }
+        if !(200..=299).contains(&status) {
+            let bytes = read_error_body(&mut resp);
+            return Err(self.classify_error_status(status, &bytes, false));
+        }
+        let payload: TransferLookupResponse = self.server.read_json(resp)?;
+        self.parse_transfer_lookup(payload).map(Some)
+    }
+}
+
+impl RemoteBackend {
+    fn delete_inner(
+        &self,
+        uid: TaskUid,
+        expected: Option<Revision>,
+        expected_key: Option<TaskKey>,
+    ) -> Result<(), BackendError> {
+        let url = self.task_url(&uid);
+        let mut req = self
+            .server
+            .agent
+            .delete(&url)
+            .header("Authorization", self.server.bearer_header());
+        if let Some(id) = &self.command {
+            req = req.header(COMMAND_HEADER, id.as_str());
+        }
+        if let Some(rev) = expected {
+            req = req.query("expected_revision", rev.as_str());
+        }
+        let expected_key_str = expected_key.as_ref().map(TaskKey::to_string);
+        if let Some(key_str) = expected_key_str.as_deref() {
+            req = req.query("expected_key", key_str);
+        }
+
+        let mut resp = match req.call() {
+            Ok(resp) => resp,
+            Err(err) => {
+                let uncertain = may_have_reached_server(&err);
+                let mapped = self.server.map_transport_error(err);
+                if uncertain {
+                    if self.confirm_delete(&uid) {
+                        return Ok(());
+                    }
+                    return Err(uncertain_delete_error(mapped));
+                }
+                return Err(mapped);
+            }
+        };
+        let status = resp.status().as_u16();
+        if !(200..=299).contains(&status) {
+            let bytes = read_error_body(&mut resp);
+            if status == 404 {
+                return Err(self.classify_delete_404(&bytes));
+            }
+            let mapped = self.classify_error_status(status, &bytes, false);
+            if status == 500 || (502..=504).contains(&status) {
+                if self.confirm_delete(&uid) {
+                    return Ok(());
+                }
+                if status == 503 && serde_json::from_slice::<ErrorResponse>(&bytes).is_ok() {
+                    return Err(mapped);
+                }
+                return Err(uncertain_delete_error(mapped));
+            }
+            return Err(mapped);
+        }
+        self.note_unrecorded(&resp);
+        Ok(())
+    }
+
+    fn parse_transfer_lookup(
+        &self,
+        payload: TransferLookupResponse,
+    ) -> Result<RemoteTransferLookup, BackendError> {
+        let parse_uid = |raw: &str| {
+            TaskUid::parse(raw).ok_or_else(|| BackendError::Malformed {
+                path: self.server.redact(raw),
+                reason: "invalid uid in transfer lookup response".into(),
+            })
+        };
+        let parse_key = |raw: &str| {
+            if !cadet_core::is_safe_transfer_key_raw(raw) {
+                return Err(BackendError::Malformed {
+                    path: self.server.redact(raw),
+                    reason: "invalid key in transfer lookup response".into(),
+                });
+            }
+            TaskKey::parse(raw).ok_or_else(|| BackendError::Malformed {
+                path: self.server.redact(raw),
+                reason: "invalid key in transfer lookup response".into(),
+            })
+        };
+        let parse_project = |raw: String| -> Result<String, BackendError> {
+            validate_project_id(&raw).map_err(|reason| BackendError::Malformed {
+                path: self.server.redact(&raw),
+                reason: self.server.redact(&reason),
+            })?;
+            Ok(raw)
+        };
+        let parse_hops = |hops: Vec<cadet_remote_protocol::TransferHopDto>| {
+            hops.into_iter()
+                .map(|h| Ok((parse_project(h.project)?, parse_key(&h.key)?)))
+                .collect::<Result<Vec<_>, BackendError>>()
+        };
+        let mapped = match payload {
+            TransferLookupResponse::Live {
+                uid,
+                from_key,
+                project,
+                key,
+                task,
+                hops,
+            } => {
+                let path = self.server.redact(&task.uid);
+                let parsed_task =
+                    Task::try_from(*task).map_err(|reason| BackendError::Malformed {
+                        path,
+                        reason: self.server.redact(&reason),
+                    })?;
+                RemoteTransferLookup::Live {
+                    uid: parse_uid(&uid)?,
+                    from_key: parse_key(&from_key)?,
+                    project: parse_project(project)?,
+                    key: parse_key(&key)?,
+                    task: Box::new(parsed_task),
+                    hops: parse_hops(hops)?,
+                }
+            }
+            TransferLookupResponse::Hidden { uid, from_key } => RemoteTransferLookup::Hidden {
+                uid: parse_uid(&uid)?,
+                from_key: parse_key(&from_key)?,
+            },
+            TransferLookupResponse::Deleted {
+                uid,
+                from_key,
+                project,
+                key,
+                hops,
+            } => RemoteTransferLookup::Deleted {
+                uid: parse_uid(&uid)?,
+                from_key: parse_key(&from_key)?,
+                project: parse_project(project)?,
+                key: parse_key(&key)?,
+                hops: parse_hops(hops)?,
+            },
+            TransferLookupResponse::Unreadable {
+                uid,
+                from_key,
+                project,
+                key,
+                reason,
+                hops,
+            } => RemoteTransferLookup::Unreadable {
+                uid: parse_uid(&uid)?,
+                from_key: parse_key(&from_key)?,
+                project: parse_project(project)?,
+                key: parse_key(&key)?,
+                reason: self.server.one_line(&reason),
+                hops: parse_hops(hops)?,
+            },
+            TransferLookupResponse::RecordedOnly {
+                uid,
+                from_key,
+                project,
+                key,
+                hops,
+            } => RemoteTransferLookup::RecordedOnly {
+                uid: parse_uid(&uid)?,
+                from_key: parse_key(&from_key)?,
+                project: parse_project(project)?,
+                key: parse_key(&key)?,
+                hops: parse_hops(hops)?,
+            },
+        };
+        Ok(mapped)
+    }
+}
+
+fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn read_error_body(resp: &mut Response<Body>) -> Vec<u8> {
@@ -935,20 +1169,22 @@ fn may_have_reached_server(err: &ureq::Error) -> bool {
 }
 
 fn tasks_match(sent: &Task, got: &Task) -> bool {
-    got.uid == sent.uid
-        && got.key == sent.key
-        && got.title == sent.title
-        && got.state == sent.state
-        && got.created == sent.created
-        && got.updated == sent.updated
-        && got.due == sent.due
-        && got.priority == sent.priority
-        && got.tags == sent.tags
-        && got.renumbered_from == sent.renumbered_from
-        && got.possible_duplicate_of == sent.possible_duplicate_of
-        && got.depends_on == sent.depends_on
-        && got.fields == sent.fields
-        && got.body == sent.body
+    got.key == sent.key && tasks_match_ignoring_key(sent, got)
+}
+
+fn tasks_match_ignoring_key(sent: &Task, got: &Task) -> bool {
+    if got.uid != sent.uid
+        || got.key.prefix != sent.key.prefix
+        || got.created != sent.created
+        || got.updated != sent.updated
+    {
+        return false;
+    }
+    let mut probe = sent.clone();
+    probe.key = got.key.clone();
+    probe.renumbered_from = got.renumbered_from.clone();
+    probe.possible_duplicate_of = got.possible_duplicate_of.clone();
+    revision(&probe) == revision(got)
 }
 
 fn error_reason(err: BackendError) -> String {
@@ -1132,5 +1368,129 @@ mod tests {
         assert!(may_have_reached_server(&ureq::Error::Io(
             std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")
         )));
+    }
+
+    #[test]
+    fn encode_path_segment_and_lookup_key_validation() {
+        assert_eq!(encode_path_segment("WRK-42"), "WRK-42");
+        assert_eq!(encode_path_segment("A?b#c%d e"), "A%3Fb%23c%25d%20e");
+        let backend = RemoteBackend::new("http://127.0.0.1:1", "work", "secret-token").unwrap();
+        let traversal = TaskKey::new("../other/tasks", 1);
+        let err = backend.lookup_remote_transfer(&traversal).unwrap_err();
+        assert!(matches!(err, BackendError::Refused(_)), "{err:?}");
+        let ctrl = TaskKey::new("WRK\n", 1);
+        let err = backend.lookup_remote_transfer(&ctrl).unwrap_err();
+        assert!(matches!(err, BackendError::Refused(_)), "{err:?}");
+    }
+
+    #[test]
+    fn delete_404_distinguishes_task_not_found_from_project_not_found_and_proxy_404() {
+        let backend = RemoteBackend::new("http://127.0.0.1:1", "work", "secret-token").unwrap();
+        let task_404 = br#"{"code":"not_found","message":"task missing"}"#;
+        assert!(matches!(
+            backend.classify_delete_404(task_404),
+            BackendError::NotFound
+        ));
+
+        let proj_404 = br#"{"code":"project_not_found","message":"project work not found"}"#;
+        assert!(matches!(
+            backend.classify_delete_404(proj_404),
+            BackendError::ProjectUnavailable(msg) if msg.contains("project work not found")
+        ));
+
+        let proxy_404 = b"<html>404 Not Found</html>";
+        assert!(matches!(
+            backend.classify_delete_404(proxy_404),
+            BackendError::ProjectUnavailable(_)
+        ));
+    }
+
+    #[test]
+    fn parse_transfer_lookup_validates_project_ids_and_redacts_tokens() {
+        let token = "super-secret-tok";
+        let backend = RemoteBackend::new("http://127.0.0.1:1", "work", token).unwrap();
+        let uid = TaskUid::generate();
+        let sample = sample_task(1_700_000_001_000, "alice", "todo");
+
+        let bad_proj = TransferLookupResponse::Live {
+            uid: uid.as_str().into(),
+            from_key: "WRK-1".into(),
+            project: "../evil".into(),
+            key: "EVL-1".into(),
+            task: Box::new(TaskDto::from(&sample)),
+            hops: Vec::new(),
+        };
+        assert!(matches!(
+            backend.parse_transfer_lookup(bad_proj),
+            Err(BackendError::Malformed { .. })
+        ));
+
+        let bad_hop = TransferLookupResponse::Deleted {
+            uid: uid.as_str().into(),
+            from_key: "WRK-1".into(),
+            project: "other".into(),
+            key: "OTH-1".into(),
+            hops: vec![cadet_remote_protocol::TransferHopDto {
+                project: "bad/slash".into(),
+                key: "BAD-1".into(),
+            }],
+        };
+        assert!(matches!(
+            backend.parse_transfer_lookup(bad_hop),
+            Err(BackendError::Malformed { .. })
+        ));
+
+        let bad_key = TransferLookupResponse::Hidden {
+            uid: uid.as_str().into(),
+            from_key: "WRK\x1b[31m-1".into(),
+        };
+        assert!(matches!(
+            backend.parse_transfer_lookup(bad_key),
+            Err(BackendError::Malformed { .. })
+        ));
+
+        let bad_uid = TransferLookupResponse::Hidden {
+            uid: format!("not-a-uid-{token}"),
+            from_key: "WRK-1".into(),
+        };
+        let err_str = backend
+            .parse_transfer_lookup(bad_uid)
+            .unwrap_err()
+            .to_string();
+        assert!(!err_str.contains(token), "{err_str}");
+        assert!(err_str.contains("[REDACTED]"), "{err_str}");
+
+        let unreadable = TransferLookupResponse::Unreadable {
+            uid: uid.as_str().into(),
+            from_key: "WRK-1".into(),
+            project: "other".into(),
+            key: "OTH-1".into(),
+            reason: format!("line1 {token}\nline2"),
+            hops: Vec::new(),
+        };
+        match backend.parse_transfer_lookup(unreadable).unwrap() {
+            RemoteTransferLookup::Unreadable { reason, .. } => {
+                assert!(!reason.contains(token), "{reason}");
+                assert!(!reason.contains('\n'), "{reason}");
+                assert!(reason.contains("[REDACTED]"), "{reason}");
+            }
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tasks_match_ignoring_key_uses_canonical_equivalence() {
+        let mut sent = sample_task(1_700_000_001_000, "alice", "doing");
+        let mut got = sent.clone();
+        got.key = TaskKey::new("WRK", 99);
+        got.renumbered_from = Some(TaskKey::new("WRK", 1));
+        assert!(tasks_match_ignoring_key(&sent, &got));
+
+        got.key = TaskKey::new("OTH", 99);
+        assert!(!tasks_match_ignoring_key(&sent, &got));
+
+        sent.title = "different".into();
+        got.key = TaskKey::new("WRK", 99);
+        assert!(!tasks_match_ignoring_key(&sent, &got));
     }
 }

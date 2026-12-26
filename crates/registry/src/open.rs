@@ -239,6 +239,13 @@ struct RegistryForeignReader {
 }
 
 impl ForeignProjectReader for RegistryForeignReader {
+    fn is_remote_project(&self, project_id: &str) -> bool {
+        self.registry
+            .find(project_id)
+            .is_some_and(|p| p.backend == BackendKind::Remote)
+            || self.registry.split_source_id(project_id).is_some()
+    }
+
     fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
         let index = self
             .registry

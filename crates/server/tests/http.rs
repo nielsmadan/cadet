@@ -2,10 +2,12 @@ use cadet_core::{Priority, Revision, Task, TaskKey, TaskUid};
 use cadet_remote_protocol::{
     CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse, HealthResponse,
     NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest,
-    PutTaskResponse, ScanResponse, TaskDto, UnownedResponse, UpdateProjectConfigRequest,
+    PutTaskResponse, ScanResponse, TaskDto, TransferLookupResponse, UnownedResponse,
+    UpdateProjectConfigRequest,
 };
 use cadet_server::config::{resolve_bind, resolve_token};
 use cadet_server::http::{AppState, build_router};
+use cadet_server::storage::configured::ConfiguredStorage;
 use cadet_server::storage::sqlite::SqliteStorage;
 use cadet_server::storage::{BoxFuture, ProjectRecord, ScanResult, Storage, StorageError};
 use std::collections::BTreeMap;
@@ -480,6 +482,7 @@ async fn full_http_lifecycle_and_error_contracts() {
         operation: None,
         normalize_due_spelling: false,
         set: Default::default(),
+        transfer_from: None,
     })
     .unwrap();
     let resp = send(
@@ -558,6 +561,7 @@ async fn full_http_lifecycle_and_error_contracts() {
         operation: None,
         normalize_due_spelling: false,
         set: Default::default(),
+        transfer_from: None,
     })
     .unwrap();
     let resp = send(
@@ -618,6 +622,7 @@ async fn full_http_lifecycle_and_error_contracts() {
         operation: None,
         normalize_due_spelling: false,
         set: Default::default(),
+        transfer_from: None,
     })
     .unwrap();
     let resp = send(
@@ -830,4 +835,302 @@ fn binary_reports_version_and_fails_closed_without_token() {
         .output()
         .unwrap();
     assert!(!blank.status.success());
+}
+
+#[tokio::test]
+async fn http_transfer_config_flag_put_idempotency_and_lookup_route() {
+    let storage = Arc::new(SqliteStorage::open_in_memory(60).unwrap());
+    let addr = spawn_server(storage, 2 * 1024 * 1024).await;
+    let auth = [("Authorization", format!("Bearer {TEST_TOKEN}"))];
+    let auth_ref: Vec<(&str, &str)> = auth.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    let create_body = serde_json::to_string(&CreateProjectRequest {
+        id: "work".into(),
+        config_toml: project_config("work", true),
+    })
+    .unwrap();
+    let resp = send(addr, "POST", "/v1/projects", &auth_ref, &create_body).await;
+    assert_eq!(resp.status, 201);
+
+    let resp = send(addr, "GET", "/v1/projects/work/config", &auth_ref, "").await;
+    assert_eq!(resp.status, 200);
+    let cfg_resp: ProjectConfigResponse = resp.json();
+    assert!(cfg_resp.supports_transfer);
+
+    let n1_body = serde_json::to_string(&NextKeyRequest {
+        prefix: "WRK".into(),
+    })
+    .unwrap();
+    let resp = send(
+        addr,
+        "POST",
+        "/v1/projects/work/next-key",
+        &auth_ref,
+        &n1_body,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let n1 = resp.json::<NextKeyResponse>().number;
+    assert_eq!(n1, 1);
+
+    let mut task = sample_task(n1, "via transfer");
+    task.renumbered_from = None;
+    task.possible_duplicate_of = None;
+    let uid = task.uid.as_str().to_string();
+    let put_body = serde_json::to_string(&PutTaskRequest {
+        task: TaskDto::from(&task),
+        expected_revision: None,
+        operation: None,
+        normalize_due_spelling: true,
+        set: Default::default(),
+        transfer_from: Some("laptop/LAP-1".into()),
+    })
+    .unwrap();
+    let resp = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{uid}"),
+        &auth_ref,
+        &put_body,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let rev1 = resp.json::<PutTaskResponse>().revision;
+
+    // Idempotent retry succeeds with same revision.
+    let resp = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{uid}"),
+        &auth_ref,
+        &put_body,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.json::<PutTaskResponse>().revision, rev1);
+
+    // Blank / unsafe transfer_from is rejected with 400 BadRequest.
+    let bad_task = sample_task(2, "bad from");
+    let bad_from_body = serde_json::to_string(&PutTaskRequest {
+        task: TaskDto::from(&bad_task),
+        expected_revision: None,
+        operation: None,
+        normalize_due_spelling: true,
+        set: Default::default(),
+        transfer_from: Some("   ".into()),
+    })
+    .unwrap();
+    let resp = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{}", bad_task.uid.as_str()),
+        &auth_ref,
+        &bad_from_body,
+    )
+    .await;
+    assert_eq!(resp.status, 400);
+    let bad_err = resp.json::<ErrorResponse>();
+    assert_eq!(bad_err.code, ErrorCode::BadRequest);
+    assert!(
+        bad_err.message.contains("invalid transfer source label"),
+        "{}",
+        bad_err.message
+    );
+
+    // Editing the transferred copy on server causes a retry with transfer_from to return 409 RevisionMismatch.
+    let mut edited = task.clone();
+    edited.title = "edited on server".into();
+    let edit_body = serde_json::to_string(&PutTaskRequest {
+        task: TaskDto::from(&edited),
+        expected_revision: Some(rev1.clone()),
+        operation: None,
+        normalize_due_spelling: true,
+        set: Default::default(),
+        transfer_from: None,
+    })
+    .unwrap();
+    let resp = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{uid}"),
+        &auth_ref,
+        &edit_body,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let resp = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{uid}"),
+        &auth_ref,
+        &put_body,
+    )
+    .await;
+    assert_eq!(resp.status, 409);
+    assert_eq!(
+        resp.json::<ErrorResponse>().code,
+        ErrorCode::RevisionMismatch
+    );
+
+    // Lookup route returns 404 for non-transferred key, 404 ProjectNotFound for missing project,
+    // 401 Unauthorized without bearer token, and 400 for invalid key.
+    let resp = send(
+        addr,
+        "GET",
+        "/v1/projects/work/transfers/WRK-1",
+        &auth_ref,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status, 404);
+    assert_eq!(resp.json::<ErrorResponse>().code, ErrorCode::NotFound);
+
+    let resp = send(
+        addr,
+        "GET",
+        "/v1/projects/nope/transfers/WRK-1",
+        &auth_ref,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status, 404);
+    assert_eq!(
+        resp.json::<ErrorResponse>().code,
+        ErrorCode::ProjectNotFound
+    );
+
+    let resp = send(addr, "GET", "/v1/projects/work/transfers/WRK-1", &[], "").await;
+    assert_eq!(resp.status, 401);
+
+    let resp = send(
+        addr,
+        "GET",
+        "/v1/projects/work/transfers/not-a-key",
+        &auth_ref,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status, 400);
+    assert_eq!(resp.json::<ErrorResponse>().code, ErrorCode::BadRequest);
+}
+
+#[tokio::test]
+async fn http_configured_storage_transfer_lookup_returns_live_hidden_and_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("cadet");
+    let a_dir = dir.path().join("a");
+    let b_dir = dir.path().join("b");
+    let secret_dir = dir.path().join("secret");
+    for (p, id, pref) in [
+        (&a_dir, "a", "AAA"),
+        (&b_dir, "b", "BBB"),
+        (&secret_dir, "secret", "SEC"),
+    ] {
+        std::fs::create_dir_all(p.join("transferred")).unwrap();
+        std::fs::write(
+            p.join("project.toml"),
+            format!(
+                "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"{pref}\"\n\
+                 [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[projects.a]\nbackend = \"markdown\"\npath = \"{}\"\n\
+             [projects.b]\nbackend = \"markdown\"\npath = \"{}\"\n\
+             [projects.secret]\nbackend = \"markdown\"\npath = \"{}\"\n",
+            a_dir.display(),
+            b_dir.display(),
+            secret_dir.display(),
+        ),
+    )
+    .unwrap();
+
+    let now = jiff::Timestamp::now();
+    let u_live = TaskUid::generate();
+    let u_hidden = TaskUid::generate();
+    let u_deleted = TaskUid::generate();
+    std::fs::write(
+        a_dir.join("transferred/AAA-1.toml"),
+        cadet_core::TransferRecord {
+            from_key: TaskKey::new("AAA", 1),
+            uid: u_live.clone(),
+            to_project: "b".into(),
+            to_key: TaskKey::new("BBB", 1),
+            transferred_at: now,
+        }
+        .render_toml(),
+    )
+    .unwrap();
+    std::fs::write(
+        b_dir.join("BBB-1.md"),
+        format!(
+            "---\nuid: {}\nkey: BBB-1\ntitle: Live over HTTP\nstate: todo\n---\n",
+            u_live.as_str()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        a_dir.join("transferred/AAA-2.toml"),
+        cadet_core::TransferRecord {
+            from_key: TaskKey::new("AAA", 2),
+            uid: u_hidden.clone(),
+            to_project: "secret".into(),
+            to_key: TaskKey::new("SEC", 1),
+            transferred_at: now,
+        }
+        .render_toml(),
+    )
+    .unwrap();
+    std::fs::write(
+        secret_dir.join("SEC-1.md"),
+        format!(
+            "---\nuid: {}\nkey: SEC-1\ntitle: Secret task\nstate: todo\n---\n",
+            u_hidden.as_str()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        a_dir.join("transferred/AAA-3.toml"),
+        cadet_core::TransferRecord {
+            from_key: TaskKey::new("AAA", 3),
+            uid: u_deleted,
+            to_project: "b".into(),
+            to_key: TaskKey::new("BBB", 9),
+            transferred_at: now,
+        }
+        .render_toml(),
+    )
+    .unwrap();
+
+    let storage = Arc::new(ConfiguredStorage::open(home, Some(&["a".into(), "b".into()])).unwrap());
+    let addr = spawn_server(storage, 2 * 1024 * 1024).await;
+    let auth = [("Authorization", format!("Bearer {TEST_TOKEN}"))];
+    let auth_ref: Vec<(&str, &str)> = auth.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    let r1 = send(addr, "GET", "/v1/projects/a/transfers/AAA-1", &auth_ref, "").await;
+    assert_eq!(r1.status, 200);
+    assert!(matches!(
+        r1.json::<TransferLookupResponse>(),
+        TransferLookupResponse::Live { ref project, ref key, .. } if project == "b" && key == "BBB-1"
+    ));
+
+    let r2 = send(addr, "GET", "/v1/projects/a/transfers/AAA-2", &auth_ref, "").await;
+    assert_eq!(r2.status, 200);
+    assert!(!r2.body.contains("secret") && !r2.body.contains("SEC-1"));
+    assert!(matches!(
+        r2.json::<TransferLookupResponse>(),
+        TransferLookupResponse::Hidden { .. }
+    ));
+
+    let r3 = send(addr, "GET", "/v1/projects/a/transfers/AAA-3", &auth_ref, "").await;
+    assert_eq!(r3.status, 200);
+    assert!(matches!(
+        r3.json::<TransferLookupResponse>(),
+        TransferLookupResponse::Deleted { ref project, ref key, .. } if project == "b" && key == "BBB-9"
+    ));
 }

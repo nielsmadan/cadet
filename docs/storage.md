@@ -100,11 +100,13 @@ fields the move changes (`key`, `updated`, a mapped `state`, and any dropped dec
 a temporary file before linking it into place without overwriting existing files (falling back to
 `create_new` + write + `sync_all` when the filesystem does not support hard links). Before any
 intent is written, Cadet refuses duplicate or quoted built-in keys and verifies the spliced
-Markdown in memory against the planned task; moving from Markdown to `local-db` additionally
-requires every frontmatter entry to use a single-line scalar, one-line list, or single-line-item
-block list with each key once and parseable timestamps/dependencies (non-built-in fields may be
-dropped with `--drop-fields`; unreadable built-in keys are refused until rewritten). Because
-`transferred/` is a non-hidden directory and holds one `.toml` file
+Markdown in memory against the planned task; moving from Markdown to `local-db` or to a remote
+project additionally requires every frontmatter entry to use a single-line scalar, one-line list, or
+single-line-item block list with each key once and parseable timestamps/dependencies (non-built-in
+fields may be dropped with `--drop-fields`; unreadable built-in keys are refused until rewritten).
+When a task is transferred into a configured server project, the server records the write as a
+`cadet-transfer` safety-net commit so `cadet undo` there cannot silently remove the moved task.
+Because `transferred/` is a non-hidden directory and holds one `.toml` file
 per key, sync tools replicate it cleanly, concurrent moves on two machines merge without conflict,
 and older Cadet versions ignore `.toml` files during Markdown scans. Each file stores `key`,
 `uid`, `to_project`, `to_key`, and `transferred_at`. Reconcile floors the project's `high_water`
@@ -302,11 +304,11 @@ upgrade the project. Cadet reports the conflicting declaration and leaves the ta
   in commit headers, never in the message, which can hold task titles.
 - A `cadet-transfer` commit records a cross-project transfer (either tasks written into the target
   or removed from the source, naming the tasks of the group in the commit message). `cadet undo`
-  refuses to revert a transfer commit — even with `--force` — and prints the reverse `cadet
-  transfer` command instead, so undoing one side can never recreate a duplicate task. In
-  `cadet-desktop`, `Cmd+Z` is disabled while a transfer commit is the latest change (and refuses
-  with the same message if invoked from stale state). Later normal edits made after the transfer
-  remain undoable.
+  refuses to revert a transfer commit — even with `--force` — naming the reverse `cadet transfer`
+  command for local transfers (or telling you to remove/move the task manually for remote
+  transfers), so undoing one side can never recreate a duplicate task. In `cadet-desktop`, `Cmd+Z`
+  is disabled while a transfer commit is the latest change (and refuses with the same message if
+  invoked from stale state). Later normal edits made after the transfer remain undoable.
 - `cadet undo` first shows the last commit that is not a snapshot: its id, time, message and task
   keys. At a terminal it asks before it acts, without holding the project lock. Without a terminal
   it changes nothing, names the id and exits with 1. `cadet undo --op <id>` acts without asking,

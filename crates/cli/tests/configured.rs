@@ -1562,6 +1562,7 @@ fn write_whose_client_left_while_waiting_for_lock_is_not_started() {
         )),
         normalize_due_spelling: false,
         set: std::collections::BTreeSet::from(["title".to_string()]),
+        transfer_from: None,
     })
     .unwrap();
     let put_req = format!(

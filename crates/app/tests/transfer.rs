@@ -1,14 +1,18 @@
 use cadet_app::{
     App, AppError, ForeignProjectInfo, ForeignProjectReader, ForeignProjectSnapshot, GitNet,
-    TaskChanges, TransferOptions, TransferPlan, TransferRunner, TransferStage, TransferStopPoint,
-    cancel_open_transfer, cancel_open_transfer_with_options, check_task_compatibility,
-    check_task_compatibility_with_extras, execute_transfer_plan, load_all_open_transfers,
-    load_open_transfer, topological_order,
+    TaskChanges, TransferDestination, TransferOptions, TransferPlan, TransferRunner, TransferStage,
+    TransferStopPoint, cancel_open_transfer, cancel_open_transfer_with_options,
+    check_task_compatibility, check_task_compatibility_with_extras, execute_transfer_plan,
+    load_all_open_transfers, load_open_transfer, topological_order,
 };
 use cadet_backend_local_db::{LocalDbBackend, Place};
 use cadet_backend_markdown::MarkdownBackend;
-use cadet_core::{Backend, FieldValue, ProjectConfig, TaskKey, TaskUid};
+use cadet_core::{
+    Backend, BackendError, ChangeSet, Cursor, FieldValue, Priority, ProjectConfig, PutOptions,
+    RemoteTransferLookup, Revision, Task, TaskKey, TaskUid, revision,
+};
 use cadet_store_sqlite::SqliteIndex;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -3022,4 +3026,1983 @@ fn replaced_source_path_with_different_task_allows_finish_and_clean_cancel_refus
     let still_t2 = src_app.get_by_key(&t2.key).unwrap();
     assert_eq!(still_t2.uid, t2.uid);
     assert_eq!(find_md_by_uid(&src_dir, &t2.uid), old_path);
+}
+
+#[derive(Clone, Default)]
+struct RemoteFaults {
+    supports_transfer: bool,
+    fail_next_key: bool,
+    drop_after_put: bool,
+    drop_before_put: bool,
+    fail_get_on_call: Option<usize>,
+    fail_delete_unavailable: bool,
+    reallocate_on_key_collision: bool,
+    edit_after_put_title: Option<String>,
+    corrupt_after_put_title: Option<String>,
+    delete_after_put: bool,
+    lookup_responses: BTreeMap<TaskKey, RemoteTransferLookup>,
+}
+
+#[derive(Default)]
+struct RemoteCounts {
+    load_project: usize,
+    load_project_fresh: usize,
+    next_key: usize,
+    put: usize,
+    get: usize,
+    delete: usize,
+    lookup: usize,
+}
+
+#[derive(Clone)]
+struct MockRemoteState {
+    backend: Arc<MarkdownBackend>,
+    next_num: Arc<std::sync::Mutex<u32>>,
+    faults: Arc<std::sync::Mutex<RemoteFaults>>,
+    counts: Arc<std::sync::Mutex<RemoteCounts>>,
+}
+
+struct MockRemoteBackend {
+    state: MockRemoteState,
+}
+
+impl MockRemoteState {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            backend: Arc::new(MarkdownBackend::new(dir)),
+            next_num: Arc::new(std::sync::Mutex::new(0)),
+            faults: Arc::new(std::sync::Mutex::new(RemoteFaults {
+                supports_transfer: true,
+                reallocate_on_key_collision: true,
+                ..Default::default()
+            })),
+            counts: Arc::new(std::sync::Mutex::new(RemoteCounts::default())),
+        }
+    }
+
+    fn backend(&self) -> Box<dyn Backend> {
+        Box::new(MockRemoteBackend {
+            state: self.clone(),
+        })
+    }
+}
+
+impl Backend for MockRemoteBackend {
+    fn load_project(&self) -> Result<ProjectConfig, BackendError> {
+        self.state.counts.lock().unwrap().load_project += 1;
+        self.state.backend.load_project()
+    }
+
+    fn load_project_fresh_for_transfer(&self) -> Result<(ProjectConfig, bool), BackendError> {
+        self.state.counts.lock().unwrap().load_project_fresh += 1;
+        let cfg = self.state.backend.load_project()?;
+        let supports = self.state.faults.lock().unwrap().supports_transfer;
+        Ok((cfg, supports))
+    }
+
+    fn save_project(&self, cfg: ProjectConfig) -> Result<(), BackendError> {
+        self.state.backend.save_project(cfg)
+    }
+
+    fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
+        let call_no = {
+            let mut c = self.state.counts.lock().unwrap();
+            c.get += 1;
+            c.get
+        };
+        if self.state.faults.lock().unwrap().fail_get_on_call == Some(call_no) {
+            return Err(BackendError::Unavailable(
+                "simulated disconnect on get".into(),
+            ));
+        }
+        self.state.backend.get(uid)
+    }
+
+    fn put(
+        &self,
+        mut task: Task,
+        expected: Option<Revision>,
+        options: PutOptions,
+    ) -> Result<Revision, BackendError> {
+        self.state.counts.lock().unwrap().put += 1;
+        let (drop_before, drop_after, realloc, edit_title, corrupt_title, del_after) = {
+            let mut f = self.state.faults.lock().unwrap();
+            let before = std::mem::take(&mut f.drop_before_put);
+            let after = std::mem::take(&mut f.drop_after_put);
+            let realloc = f.reallocate_on_key_collision;
+            let edit_title = f.edit_after_put_title.take();
+            let corrupt_title = f.corrupt_after_put_title.take();
+            let del_after = std::mem::take(&mut f.delete_after_put);
+            (before, after, realloc, edit_title, corrupt_title, del_after)
+        };
+        if drop_before {
+            return Err(BackendError::Unavailable(
+                "dropped before put landed".into(),
+            ));
+        }
+        if expected.is_none() && options.transfer_from.is_some() {
+            if let Some(existing) = self.state.backend.get(task.uid.clone())? {
+                let mut probe = task.clone();
+                probe.key = existing.key.clone();
+                if existing.key.prefix == task.key.prefix && revision(&probe) == revision(&existing)
+                {
+                    return Ok(revision(&existing));
+                }
+                return Err(BackendError::RevisionMismatch);
+            }
+            if realloc {
+                let ChangeSet::Snapshot { tasks, .. } = self.state.backend.scan(None)? else {
+                    unreachable!();
+                };
+                if tasks.values().any(|t| t.key == task.key) {
+                    let mut num = self.state.next_num.lock().unwrap();
+                    let max_existing = tasks
+                        .values()
+                        .filter(|t| t.key.prefix == task.key.prefix)
+                        .map(|t| t.key.number)
+                        .max()
+                        .unwrap_or(0);
+                    *num = (*num).max(max_existing) + 1;
+                    task.key = TaskKey::new(task.key.prefix.clone(), *num);
+                }
+            }
+        }
+        let rev = self.state.backend.put(task.clone(), expected, options)?;
+        if let Some(new_title) = edit_title {
+            let mut edited = self.state.backend.get(task.uid.clone())?.unwrap();
+            edited.title = new_title;
+            edited.updated = jiff::Timestamp::from_second(edited.updated.as_second() + 1).unwrap();
+            self.state
+                .backend
+                .put(edited, Some(rev.clone()), PutOptions::default())?;
+        }
+        if let Some(bad_title) = corrupt_title {
+            let mut bad = self.state.backend.get(task.uid.clone())?.unwrap();
+            bad.title = bad_title;
+            // Intentionally keep the exact same `updated` timestamp to simulate a corrupt store.
+            self.state
+                .backend
+                .put(bad, Some(rev.clone()), PutOptions::default())?;
+        }
+        if del_after {
+            self.state.backend.delete(task.uid.clone(), None)?;
+        }
+        if drop_after {
+            return Err(BackendError::Unavailable(
+                "dropped answer after put landed".into(),
+            ));
+        }
+        Ok(rev)
+    }
+
+    fn delete(&self, uid: TaskUid, expected: Option<Revision>) -> Result<(), BackendError> {
+        self.delete_with_expected_key(uid, expected, None)
+    }
+
+    fn delete_with_expected_key(
+        &self,
+        uid: TaskUid,
+        expected: Option<Revision>,
+        expected_key: Option<TaskKey>,
+    ) -> Result<(), BackendError> {
+        self.state.counts.lock().unwrap().delete += 1;
+        if self.state.faults.lock().unwrap().fail_delete_unavailable {
+            return Err(BackendError::Unavailable(
+                "server unreachable on delete".into(),
+            ));
+        }
+        let Some(existing) = self.state.backend.get(uid.clone())? else {
+            return Err(BackendError::NotFound);
+        };
+        if let Some(want_key) = expected_key
+            && existing.key != want_key
+        {
+            return Err(BackendError::Refused(format!(
+                "task is stored as {}, not {want_key} (it may come from another move)",
+                existing.key
+            )));
+        }
+        if let Some(exp) = &expected
+            && &revision(&existing) != exp
+        {
+            return Err(BackendError::RevisionMismatch);
+        }
+        self.state.backend.delete(uid, expected)
+    }
+
+    fn adopt(
+        &self,
+        _path: String,
+        _uid: TaskUid,
+        _key: TaskKey,
+        _now: jiff::Timestamp,
+    ) -> Result<Task, BackendError> {
+        Err(BackendError::Unsupported {
+            capability: "adopt".into(),
+        })
+    }
+
+    fn scan(&self, since: Option<Cursor>) -> Result<ChangeSet, BackendError> {
+        self.state.backend.scan(since)
+    }
+
+    fn allocate_key_number(&self, _prefix: String) -> Result<Option<u32>, BackendError> {
+        self.state.counts.lock().unwrap().next_key += 1;
+        if self.state.faults.lock().unwrap().fail_next_key {
+            return Err(BackendError::Unavailable(
+                "simulated disconnect before write".into(),
+            ));
+        }
+        let mut n = self.state.next_num.lock().unwrap();
+        *n += 1;
+        Ok(Some(*n))
+    }
+
+    fn has_authoritative_snapshots(&self) -> bool {
+        true
+    }
+
+    fn is_remote(&self) -> bool {
+        true
+    }
+
+    fn lookup_remote_transfer(
+        &self,
+        key: &TaskKey,
+    ) -> Result<Option<RemoteTransferLookup>, BackendError> {
+        self.state.counts.lock().unwrap().lookup += 1;
+        Ok(self
+            .state
+            .faults
+            .lock()
+            .unwrap()
+            .lookup_responses
+            .get(key)
+            .cloned())
+    }
+}
+
+struct MockRemoteRunner<'a> {
+    rig: &'a TestRig,
+    source_id: String,
+    target_id: String,
+    remote: MockRemoteState,
+    cached_target_cfg: Option<ProjectConfig>,
+}
+
+impl TransferRunner for MockRemoteRunner<'_> {
+    fn transfers_dir(&self) -> &Path {
+        &self.rig.transfers_dir
+    }
+
+    fn target_config(&self) -> Option<&ProjectConfig> {
+        self.cached_target_cfg.as_ref()
+    }
+
+    fn with_source<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError> {
+        let app = self.rig.open_app(&self.source_id);
+        f(&app)
+    }
+
+    fn with_target<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError> {
+        let idx = SqliteIndex::open(&self.rig.index_path).unwrap();
+        let app = App::new(self.remote.backend(), idx, None, self.target_id.clone())
+            .with_transfers_dir(self.rig.transfers_dir.clone());
+        f(&app)
+    }
+}
+
+fn remote_plan_for(
+    rig: &TestRig,
+    source_id: &str,
+    target_id: &str,
+    dst_cfg: &ProjectConfig,
+    keys: &[TaskKey],
+) -> TransferPlan {
+    let src_app = rig.open_app(source_id);
+    src_app.reconcile(now_ms()).unwrap();
+    let src_cfg = src_app.load_project().unwrap();
+    let (_, tasks) = src_app.read_tasks_for_transfer(keys).unwrap();
+    let mut items = Vec::new();
+    for task in tasks {
+        let open = load_open_transfer(&rig.transfers_dir, &task.uid).unwrap();
+        let mut item = check_task_compatibility_with_extras(
+            &task,
+            &src_cfg,
+            dst_cfg,
+            None,
+            false,
+            &src_app.transfer_extras(&task.uid).unwrap(),
+            false,
+            src_app.read_task_text(&task.uid).unwrap(),
+        );
+        item.source_path = src_app.task_location_path(&task.uid).unwrap();
+        item.resuming = open;
+        items.push(item);
+    }
+    let order = topological_order(&items);
+    let ordered = order.into_iter().map(|i| items[i].clone()).collect();
+    TransferPlan {
+        from_project: source_id.into(),
+        to_project: target_id.into(),
+        target_is_remote: true,
+        items: ordered,
+    }
+}
+
+#[test]
+fn remote_transfer_lost_connection_before_during_and_after_write_and_server_edit_in_between() {
+    let mut rig = TestRig::new();
+    let src_dir = rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig._dir.path().join("remote-dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(
+        dst_dir.join("project.toml"),
+        "[project]\nid = \"studio/dst\"\nname = \"dst\"\nprefix = \"DST\"\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let remote = MockRemoteState::new(dst_dir.clone());
+    let dst_cfg = remote.backend.load_project().unwrap();
+    let runner = MockRemoteRunner {
+        rig: &rig,
+        source_id: "src".into(),
+        target_id: "studio/dst".into(),
+        remote: remote.clone(),
+        cached_target_cfg: Some(dst_cfg.clone()),
+    };
+
+    let src_app = rig.open_app("src");
+    let t1 = src_app.add("Lost before write").unwrap();
+    let t2 = src_app.add("Lost during put after store").unwrap();
+    let t3 = src_app.add("Lost during put before store").unwrap();
+    let t4 = src_app.add("Lost between put and source delete").unwrap();
+    let t5 = src_app.add("Copy deleted before source delete").unwrap();
+    let t6 = src_app
+        .add("Edited on server before source delete")
+        .unwrap();
+
+    // 1) Connection lost BEFORE write (POST /next-key fails) -> stays Started, retry finishes.
+    remote.faults.lock().unwrap().fail_next_key = true;
+    let r1 = execute_transfer_plan(
+        &runner,
+        &remote_plan_for(
+            &rig,
+            "src",
+            "studio/dst",
+            &dst_cfg,
+            std::slice::from_ref(&t1.key),
+        ),
+        &options("studio/dst", None),
+        |_| {},
+    );
+    assert!(r1.failed.is_some());
+    assert_eq!(
+        load_open_transfer(&rig.transfers_dir, &t1.uid)
+            .unwrap()
+            .unwrap()
+            .stage,
+        TransferStage::Started
+    );
+    assert!(find_md_by_uid(&src_dir, &t1.uid).exists());
+    remote.faults.lock().unwrap().fail_next_key = false;
+    let r1_ok = execute_transfer_plan(
+        &runner,
+        &remote_plan_for(
+            &rig,
+            "src",
+            "studio/dst",
+            &dst_cfg,
+            std::slice::from_ref(&t1.key),
+        ),
+        &options("studio/dst", None),
+        |_| {},
+    );
+    assert_eq!(r1_ok.failed, None);
+    assert_eq!(r1_ok.moved[0].to_key, TaskKey::new("DST", 1));
+
+    // 2) Connection lost DURING PUT AFTER server stored -> stays Reserved, retry sees existing copy without minting a new key!
+    remote.faults.lock().unwrap().drop_after_put = true;
+    let r2 = execute_transfer_plan(
+        &runner,
+        &remote_plan_for(
+            &rig,
+            "src",
+            "studio/dst",
+            &dst_cfg,
+            std::slice::from_ref(&t2.key),
+        ),
+        &options("studio/dst", None),
+        |_| {},
+    );
+    assert!(r2.failed.is_some());
+    assert_eq!(
+        load_open_transfer(&rig.transfers_dir, &t2.uid)
+            .unwrap()
+            .unwrap()
+            .stage,
+        TransferStage::Reserved
+    );
+    assert!(find_md_by_uid(&src_dir, &t2.uid).exists());
+    let next_before_retry = remote.counts.lock().unwrap().next_key;
+    let put_before_retry = remote.counts.lock().unwrap().put;
+    let r2_ok = execute_transfer_plan(
+        &runner,
+        &remote_plan_for(
+            &rig,
+            "src",
+            "studio/dst",
+            &dst_cfg,
+            std::slice::from_ref(&t2.key),
+        ),
+        &options("studio/dst", None),
+        |_| {},
+    );
+    assert_eq!(r2_ok.failed, None);
+    assert_eq!(r2_ok.moved[0].to_key, TaskKey::new("DST", 2));
+    assert_eq!(remote.counts.lock().unwrap().next_key, next_before_retry);
+    assert_eq!(remote.counts.lock().unwrap().put, put_before_retry);
+
+    // 3) Connection lost DURING PUT BEFORE server stored -> stays Reserved, retry writes with reserved key.
+    remote.faults.lock().unwrap().drop_before_put = true;
+    let r3 = execute_transfer_plan(
+        &runner,
+        &remote_plan_for(
+            &rig,
+            "src",
+            "studio/dst",
+            &dst_cfg,
+            std::slice::from_ref(&t3.key),
+        ),
+        &options("studio/dst", None),
+        |_| {},
+    );
+    assert!(r3.failed.is_some());
+    assert_eq!(
+        load_open_transfer(&rig.transfers_dir, &t3.uid)
+            .unwrap()
+            .unwrap()
+            .stage,
+        TransferStage::Reserved
+    );
+    assert!(remote.backend.get(t3.uid.clone()).unwrap().is_none());
+    let r3_ok = execute_transfer_plan(
+        &runner,
+        &remote_plan_for(
+            &rig,
+            "src",
+            "studio/dst",
+            &dst_cfg,
+            std::slice::from_ref(&t3.key),
+        ),
+        &options("studio/dst", None),
+        |_| {},
+    );
+    assert_eq!(r3_ok.failed, None);
+    assert_eq!(r3_ok.moved[0].to_key, TaskKey::new("DST", 3));
+
+    // 4) Server unreachable on post-PUT verify GET -> source stays intact, note stays Reserved
+    //    (Written is only saved after verify passes), and the same command finishes later!
+    let next_get_call = remote.counts.lock().unwrap().get + 1;
+    remote.faults.lock().unwrap().fail_get_on_call = Some(next_get_call);
+    let r4 = execute_transfer_plan(
+        &runner,
+        &remote_plan_for(
+            &rig,
+            "src",
+            "studio/dst",
+            &dst_cfg,
+            std::slice::from_ref(&t4.key),
+        ),
+        &options("studio/dst", None),
+        |_| {},
+    );
+    assert!(r4.failed.is_some());
+    assert_eq!(
+        load_open_transfer(&rig.transfers_dir, &t4.uid)
+            .unwrap()
+            .unwrap()
+            .stage,
+        TransferStage::Reserved
+    );
+    assert!(find_md_by_uid(&src_dir, &t4.uid).exists());
+    remote.faults.lock().unwrap().fail_get_on_call = None;
+    let r4_ok = execute_transfer_plan(
+        &runner,
+        &remote_plan_for(
+            &rig,
+            "src",
+            "studio/dst",
+            &dst_cfg,
+            std::slice::from_ref(&t4.key),
+        ),
+        &options("studio/dst", None),
+        |_| {},
+    );
+    assert_eq!(r4_ok.failed, None);
+    assert_eq!(r4_ok.moved[0].to_key, TaskKey::new("DST", 4));
+
+    // 5) Copy gone on server right before source delete (after Written was saved) -> source kept, note stays Written!
+    let plan5 = remote_plan_for(
+        &rig,
+        "src",
+        "studio/dst",
+        &dst_cfg,
+        std::slice::from_ref(&t5.key),
+    );
+    assert!(
+        execute_transfer_plan(
+            &runner,
+            &plan5,
+            &options("studio/dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    remote.backend.delete(t5.uid.clone(), None).unwrap();
+    let r5 = execute_transfer_plan(&runner, &plan5, &options("studio/dst", None), |_| {});
+    let err5 = r5
+        .failed
+        .expect("missing copy before delete must refuse")
+        .error;
+    assert!(err5.contains("missing"), "{err5}");
+    assert_eq!(
+        load_open_transfer(&rig.transfers_dir, &t5.uid)
+            .unwrap()
+            .unwrap()
+            .stage,
+        TransferStage::Written
+    );
+    assert!(find_md_by_uid(&src_dir, &t5.uid).exists());
+
+    // 6) Edit on server in between PUT and source delete is fine and is kept!
+    remote.faults.lock().unwrap().edit_after_put_title = Some("Server edit kept".into());
+    let r6 = execute_transfer_plan(
+        &runner,
+        &remote_plan_for(
+            &rig,
+            "src",
+            "studio/dst",
+            &dst_cfg,
+            std::slice::from_ref(&t6.key),
+        ),
+        &options("studio/dst", None),
+        |_| {},
+    );
+    assert_eq!(r6.failed, None);
+    let stored6 = remote.backend.get(t6.uid.clone()).unwrap().unwrap();
+    assert_eq!(stored6.title, "Server edit kept");
+    assert!(rig.open_app("src").get_by_uid(&t6.uid).unwrap().is_none());
+}
+
+#[test]
+fn remote_transfer_taken_reserved_key_reallocates_without_overwriting_and_records_actual_key() {
+    let mut rig = TestRig::new();
+    rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig._dir.path().join("remote-dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(
+        dst_dir.join("project.toml"),
+        "[project]\nid = \"studio/dst\"\nname = \"dst\"\nprefix = \"DST\"\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let remote = MockRemoteState::new(dst_dir.clone());
+    let dst_cfg = remote.backend.load_project().unwrap();
+    let runner = MockRemoteRunner {
+        rig: &rig,
+        source_id: "src".into(),
+        target_id: "studio/dst".into(),
+        remote: remote.clone(),
+        cached_target_cfg: Some(dst_cfg.clone()),
+    };
+
+    let task = rig.open_app("src").add("Moved with colliding key").unwrap();
+    // Stop after Reserved (DST-1).
+    assert!(
+        execute_transfer_plan(
+            &runner,
+            &remote_plan_for(
+                &rig,
+                "src",
+                "studio/dst",
+                &dst_cfg,
+                std::slice::from_ref(&task.key)
+            ),
+            &options("studio/dst", Some(TransferStopPoint::AfterReserved)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    // Another task takes DST-1 on the server meanwhile!
+    let squatter_uid = TaskUid::generate();
+    let now = jiff::Timestamp::now();
+    remote
+        .backend
+        .put(
+            Task {
+                uid: squatter_uid.clone(),
+                key: TaskKey::new("DST", 1),
+                title: "Existing DST-1".into(),
+                state: "todo".into(),
+                created: now,
+                updated: now,
+                due: None,
+                priority: Priority::Normal,
+                tags: vec![],
+                renumbered_from: None,
+                possible_duplicate_of: None,
+                depends_on: vec![],
+                fields: BTreeMap::new(),
+                body: String::new(),
+            },
+            None,
+            PutOptions::default(),
+        )
+        .unwrap();
+
+    // Resume: server stores under DST-2, leaves DST-1 untouched, records DST-2 in forwarding record!
+    let done = execute_transfer_plan(
+        &runner,
+        &remote_plan_for(
+            &rig,
+            "src",
+            "studio/dst",
+            &dst_cfg,
+            std::slice::from_ref(&task.key),
+        ),
+        &options("studio/dst", None),
+        |_| {},
+    );
+    assert_eq!(done.failed, None);
+    assert_eq!(done.moved[0].to_key, TaskKey::new("DST", 2));
+    assert_eq!(
+        remote.backend.get(squatter_uid).unwrap().unwrap().title,
+        "Existing DST-1"
+    );
+    assert_eq!(
+        remote.backend.get(task.uid.clone()).unwrap().unwrap().key,
+        TaskKey::new("DST", 2)
+    );
+    let transfers = rig.open_app("src").list_transfers().unwrap();
+    assert_eq!(transfers.records[0].to_key, TaskKey::new("DST", 2));
+}
+
+#[test]
+fn remote_transfer_cancel_uses_single_conditional_delete_and_refuses_when_edited_or_unreachable() {
+    let mut rig = TestRig::new();
+    rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig._dir.path().join("remote-dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(
+        dst_dir.join("project.toml"),
+        "[project]\nid = \"studio/dst\"\nname = \"dst\"\nprefix = \"DST\"\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let remote = MockRemoteState::new(dst_dir);
+    let dst_cfg = remote.backend.load_project().unwrap();
+    let runner = MockRemoteRunner {
+        rig: &rig,
+        source_id: "src".into(),
+        target_id: "studio/dst".into(),
+        remote: remote.clone(),
+        cached_target_cfg: Some(dst_cfg.clone()),
+    };
+
+    // 1) Untouched copy: cancel sends exactly 1 delete and 0 gets / 0 load_project!
+    let t1 = rig.open_app("src").add("Cancel untouched").unwrap();
+    assert!(
+        execute_transfer_plan(
+            &runner,
+            &remote_plan_for(
+                &rig,
+                "src",
+                "studio/dst",
+                &dst_cfg,
+                std::slice::from_ref(&t1.key)
+            ),
+            &options("studio/dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    *remote.counts.lock().unwrap() = RemoteCounts::default();
+    let intent1 = load_open_transfer(&rig.transfers_dir, &t1.uid)
+        .unwrap()
+        .unwrap();
+    let cancelled = cancel_open_transfer(&runner, &intent1).unwrap();
+    assert!(cancelled.removed_target_copy);
+    let counts = remote.counts.lock().unwrap();
+    assert_eq!(counts.delete, 1, "cancel must send 1 conditional delete");
+    assert_eq!(counts.get, 0, "cancel must NOT read before deleting");
+    assert_eq!(counts.load_project, 0, "cancel must NOT load_project");
+    drop(counts);
+    assert!(remote.backend.get(t1.uid.clone()).unwrap().is_none());
+
+    // 2) Edited copy on server: conditional delete returns RevisionMismatch -> refused!
+    let t2 = rig.open_app("src").add("Cancel edited").unwrap();
+    assert!(
+        execute_transfer_plan(
+            &runner,
+            &remote_plan_for(
+                &rig,
+                "src",
+                "studio/dst",
+                &dst_cfg,
+                std::slice::from_ref(&t2.key)
+            ),
+            &options("studio/dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    let mut edited = remote.backend.get(t2.uid.clone()).unwrap().unwrap();
+    edited.title = "Edited remotely".into();
+    remote
+        .backend
+        .put(edited, None, PutOptions::default())
+        .unwrap();
+    let intent2 = load_open_transfer(&rig.transfers_dir, &t2.uid)
+        .unwrap()
+        .unwrap();
+    let edit_err = cancel_open_transfer(&runner, &intent2)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        edit_err.contains("changed after the transfer wrote it"),
+        "{edit_err}"
+    );
+    assert!(edit_err.contains("--cancel --leave-copy"), "{edit_err}");
+
+    // 3) Server unreachable: refuses naming --cancel --leave-copy; --leave-copy closes keeping source!
+    remote.faults.lock().unwrap().fail_delete_unavailable = true;
+    let unreach_err = cancel_open_transfer(&runner, &intent2)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        unreach_err.contains("--cancel --leave-copy"),
+        "{unreach_err}"
+    );
+    let left = cancel_open_transfer_with_options(&runner, &intent2, true).unwrap();
+    assert!(left.left_target_copy);
+    assert!(
+        load_open_transfer(&rig.transfers_dir, &t2.uid)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn remote_transfer_cross_machine_links_refused_both_directions_and_lock_recheck_catches_race() {
+    let mut rig = TestRig::new();
+    rig.add_markdown("src", "SRC", "");
+    rig.add_markdown("other", "OTH", "");
+    let dst_dir = rig._dir.path().join("remote-dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(
+        dst_dir.join("project.toml"),
+        "[project]\nid = \"studio/dst\"\nname = \"dst\"\nprefix = \"DST\"\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let remote = MockRemoteState::new(dst_dir);
+    let dst_cfg = remote.backend.load_project().unwrap();
+
+    let src = rig.open_app("src");
+    let a = src.add("Task A").unwrap();
+    let b = src.add("Task B").unwrap();
+    let c = src.add("Task C").unwrap();
+    let stay = src.add("Staying in src").unwrap();
+    src.change_dependency(&b.key, a.uid.as_str(), true).unwrap();
+    src.change_dependency(&c.key, b.uid.as_str(), true).unwrap();
+    src.change_dependency(&stay.key, a.uid.as_str(), true)
+        .unwrap();
+
+    let other = rig.open_app("other");
+    let o1 = other.add("Staying in other").unwrap();
+    other
+        .change_dependency(&o1.key, c.uid.as_str(), true)
+        .unwrap();
+
+    let empty = BTreeSet::new();
+    let remote_known = BTreeSet::new();
+
+    // Direction 2 (staying in src depends on moving A): refused naming both!
+    let t_a = src.get_by_key(&a.key).unwrap();
+    let err_stay = src
+        .check_cross_machine_links(&[&t_a], "studio/dst", &empty, Some(&remote_known))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_stay.contains("SRC-4") && err_stay.contains("SRC-1"),
+        "{err_stay}"
+    );
+
+    // Direction 1 (moving B depends on staying A): refused naming both!
+    let t_b = src.get_by_key(&b.key).unwrap();
+    let err_dep = src
+        .check_cross_machine_links(&[&t_b], "studio/dst", &empty, Some(&remote_known))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_dep.contains("SRC-2") && err_dep.contains("SRC-1"),
+        "{err_dep}"
+    );
+
+    // Cross-local-project staying dependent (other/OTH-1 depends on moving C): remove stay->a first
+    // so SRC-4 cannot mask other/OTH-1, then verify other/OTH-1 and SRC-3 are both named!
+    src.change_dependency(&stay.key, a.uid.as_str(), false)
+        .unwrap();
+    let t_a = src.get_by_key(&a.key).unwrap();
+    let t_b = src.get_by_key(&b.key).unwrap();
+    let t_c = src.get_by_key(&c.key).unwrap();
+    let err_other = src
+        .check_cross_machine_links(
+            &[&t_a, &t_b, &t_c],
+            "studio/dst",
+            &empty,
+            Some(&remote_known),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_other.contains("other/OTH-1") && err_other.contains("SRC-3"),
+        "{err_other}"
+    );
+
+    // Remove external link from other/OTH-1, keep chain C -> B -> A: moving all 3 together succeeds!
+    other
+        .change_dependency(&o1.key, c.uid.as_str(), false)
+        .unwrap();
+    let t_a = src.get_by_key(&a.key).unwrap();
+    let t_b = src.get_by_key(&b.key).unwrap();
+    let t_c = src.get_by_key(&c.key).unwrap();
+    src.check_cross_machine_links(
+        &[&t_a, &t_b, &t_c],
+        "studio/dst",
+        &empty,
+        Some(&remote_known),
+    )
+    .unwrap();
+
+    // Race check: start moving A (stop at Written), THEN link `stay` -> A in src, THEN resume:
+    // lock recheck in remove_transfer_source MUST refuse without deleting A!
+    let runner = MockRemoteRunner {
+        rig: &rig,
+        source_id: "src".into(),
+        target_id: "studio/dst".into(),
+        remote: remote.clone(),
+        cached_target_cfg: Some(dst_cfg.clone()),
+    };
+    let chain_plan = remote_plan_for(
+        &rig,
+        "src",
+        "studio/dst",
+        &dst_cfg,
+        &[c.key.clone(), b.key.clone(), a.key.clone()],
+    );
+    assert_eq!(chain_plan.items[0].uid, a.uid);
+    assert_eq!(chain_plan.items[1].uid, b.uid);
+    assert_eq!(chain_plan.items[2].uid, c.uid);
+    assert!(
+        execute_transfer_plan(
+            &runner,
+            &chain_plan,
+            &options("studio/dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    // Add race link from `stay` -> A while A is open at Written!
+    let stay_before = src.get_by_key(&stay.key).unwrap();
+    let mut stay_linked = stay_before.clone();
+    stay_linked.depends_on.push(a.uid.as_str().to_string());
+    let src_md = MarkdownBackend::new(match &rig.spec("src").kind {
+        Kind::Markdown { dir, .. } => dir.clone(),
+        _ => unreachable!(),
+    });
+    src_md
+        .put(
+            stay_linked,
+            Some(revision(&stay_before)),
+            PutOptions::default(),
+        )
+        .unwrap();
+
+    let race_res =
+        execute_transfer_plan(&runner, &chain_plan, &options("studio/dst", None), |_| {});
+    let race_err = race_res
+        .failed
+        .expect("lock recheck must catch raced link")
+        .error;
+    assert!(
+        race_err.contains("SRC-4") && race_err.contains("SRC-1"),
+        "{race_err}"
+    );
+    assert!(rig.open_app("src").get_by_uid(&a.uid).unwrap().is_some());
+}
+
+#[test]
+fn remote_transfer_300_tasks_request_count_and_no_extra_config_fetches() {
+    let mut rig = TestRig::new();
+    rig.add_local_db("src", "SRC", "");
+    let dst_dir = rig._dir.path().join("remote-dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(
+        dst_dir.join("project.toml"),
+        "[project]\nid = \"studio/dst\"\nname = \"dst\"\nprefix = \"DST\"\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let remote = MockRemoteState::new(dst_dir);
+    remote.faults.lock().unwrap().reallocate_on_key_collision = false;
+    let dst_cfg = remote.backend.load_project().unwrap();
+    let runner = MockRemoteRunner {
+        rig: &rig,
+        source_id: "src".into(),
+        target_id: "studio/dst".into(),
+        remote: remote.clone(),
+        cached_target_cfg: Some(dst_cfg.clone()),
+    };
+
+    let src_app = rig.open_app("src");
+    let mut keys = Vec::with_capacity(300);
+    for i in 1..=300 {
+        let t = src_app.add(&format!("Bulk remote task {i}")).unwrap();
+        keys.push(t.key);
+    }
+    *remote.counts.lock().unwrap() = RemoteCounts::default();
+
+    let start = Instant::now();
+    let plan = remote_plan_for(&rig, "src", "studio/dst", &dst_cfg, &keys);
+    let report = execute_transfer_plan(&runner, &plan, &options("studio/dst", None), |_| {});
+    let elapsed = start.elapsed();
+    assert_eq!(report.failed, None);
+    assert_eq!(report.moved.len(), 300, "elapsed {elapsed:?}");
+
+    let counts = remote.counts.lock().unwrap();
+    assert_eq!(counts.next_key, 300, "elapsed {elapsed:?}");
+    assert_eq!(counts.put, 300, "elapsed {elapsed:?}");
+    assert_eq!(counts.get, 300, "elapsed {elapsed:?}");
+    assert_eq!(counts.load_project, 0, "must not re-fetch config per task");
+    drop(counts);
+
+    let src_after = rig.open_app("src");
+    let rep = src_after.reconcile(now_ms()).unwrap();
+    assert_eq!(rep.scan_rejected, None);
+    assert!(src_after.list(true).unwrap().is_empty());
+    assert_eq!(src_after.list_transfers().unwrap().records.len(), 300);
+}
+
+#[test]
+fn remote_transfer_old_key_lookup_follows_hops_and_respects_hidden_and_source_allowlist() {
+    struct StaticSourceReader {
+        allow: BTreeSet<String>,
+    }
+    impl ForeignProjectReader for StaticSourceReader {
+        fn source_name(&self) -> Option<&str> {
+            Some("studio")
+        }
+        fn is_allowed_in_source(&self, project_id: &str) -> bool {
+            self.allow.contains(project_id)
+        }
+        fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+            Ok(Vec::new())
+        }
+        fn read_project_fresh(&self, _id: &str) -> Result<ForeignProjectSnapshot, AppError> {
+            Err(BackendError::NotFound.into())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let dst_dir = dir.path().join("remote-src");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(
+        dst_dir.join("project.toml"),
+        "[project]\nid = \"studio/a\"\nname = \"a\"\nprefix = \"AAA\"\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let remote = MockRemoteState::new(dst_dir);
+    let now = jiff::Timestamp::now();
+    let u1 = TaskUid::generate();
+    let u2 = TaskUid::generate();
+    let u3 = TaskUid::generate();
+    let live_task = Task {
+        uid: u1.clone(),
+        key: TaskKey::new("BBB", 5),
+        title: "Moved on server".into(),
+        state: "todo".into(),
+        created: now,
+        updated: now,
+        due: None,
+        priority: Priority::Normal,
+        tags: vec![],
+        renumbered_from: None,
+        possible_duplicate_of: None,
+        depends_on: vec![],
+        fields: BTreeMap::new(),
+        body: String::new(),
+    };
+    {
+        let mut f = remote.faults.lock().unwrap();
+        f.lookup_responses.insert(
+            TaskKey::new("AAA", 1),
+            RemoteTransferLookup::Live {
+                uid: u1.clone(),
+                from_key: TaskKey::new("AAA", 1),
+                project: "b".into(),
+                key: TaskKey::new("BBB", 5),
+                task: Box::new(live_task.clone()),
+                hops: vec![("b".into(), TaskKey::new("BBB", 5))],
+            },
+        );
+        f.lookup_responses.insert(
+            TaskKey::new("AAA", 2),
+            RemoteTransferLookup::Hidden {
+                uid: u2.clone(),
+                from_key: TaskKey::new("AAA", 2),
+            },
+        );
+        f.lookup_responses.insert(
+            TaskKey::new("AAA", 3),
+            RemoteTransferLookup::Live {
+                uid: u3.clone(),
+                from_key: TaskKey::new("AAA", 3),
+                project: "filtered".into(),
+                key: TaskKey::new("FLT", 1),
+                task: Box::new(Task {
+                    uid: u3.clone(),
+                    key: TaskKey::new("FLT", 1),
+                    ..live_task
+                }),
+                hops: vec![("filtered".into(), TaskKey::new("FLT", 1))],
+            },
+        );
+    }
+
+    let idx = SqliteIndex::open(&dir.path().join("index.db")).unwrap();
+    let app = App::new(remote.backend(), idx, None, "studio/a".into()).with_foreign_reader(
+        Arc::new(StaticSourceReader {
+            allow: BTreeSet::from(["studio/a".into(), "studio/b".into()]),
+        }),
+    );
+
+    // Allowed served destination -> qualified as `studio/b`!
+    let r1 = app
+        .resolve_transferred_key(&TaskKey::new("AAA", 1))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        r1.destination,
+        TransferDestination::Live { ref project, ref key, .. }
+            if project == "studio/b" && *key == TaskKey::new("BBB", 5)
+    ));
+    assert_eq!(app.dependency_target(&TaskKey::new("AAA", 1)).unwrap(), u1);
+
+    // Server-hidden destination -> Hidden, dependency_target refuses without leaking, remove still gets UID!
+    let r2 = app
+        .resolve_transferred_key(&TaskKey::new("AAA", 2))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(r2.destination, TransferDestination::Hidden));
+    assert!(r2.last_known().is_none());
+    let dep_err = app
+        .dependency_target(&TaskKey::new("AAA", 2))
+        .unwrap_err()
+        .to_string();
+    assert!(dep_err.contains("server does not show"), "{dep_err}");
+    assert_eq!(
+        app.dependency_target_for_remove(&TaskKey::new("AAA", 2))
+            .unwrap(),
+        u2
+    );
+
+    // Client-filtered source project -> treated as Hidden!
+    let r3 = app
+        .resolve_transferred_key(&TaskKey::new("AAA", 3))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(r3.destination, TransferDestination::Hidden));
+    assert!(!r3.from_standalone_remote);
+
+    // Standalone remote (no foreign_reader) marks from_standalone_remote = true.
+    let idx2 = SqliteIndex::open(&dir.path().join("index2.db")).unwrap();
+    let standalone = App::new(remote.backend(), idx2, None, "standalone-a".into());
+    let r4 = standalone
+        .resolve_transferred_key(&TaskKey::new("AAA", 1))
+        .unwrap()
+        .unwrap();
+    assert!(r4.from_standalone_remote);
+}
+
+#[test]
+fn remote_transfer_source_changed_carry_over_lost_answer_and_batch_resume() {
+    let mut rig = TestRig::new();
+    rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig._dir.path().join("remote-dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(
+        dst_dir.join("project.toml"),
+        "[project]\nid = \"studio/dst\"\nname = \"dst\"\nprefix = \"DST\"\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let remote = MockRemoteState::new(dst_dir.clone());
+    let dst_cfg = remote.backend.load_project().unwrap();
+    let runner = MockRemoteRunner {
+        rig: &rig,
+        source_id: "src".into(),
+        target_id: "studio/dst".into(),
+        remote: remote.clone(),
+        cached_target_cfg: Some(dst_cfg.clone()),
+    };
+
+    // 1) Remote undo notice for source does not suggest a refused remote transfer command.
+    let notice = cadet_app::reverse_transfer_notice_with_remote(
+        "source",
+        "src",
+        "studio/dst",
+        &[TaskKey::new("DST", 1)],
+        true,
+    );
+    assert!(
+        !notice.contains("cadet --project studio/dst transfer"),
+        "{notice}"
+    );
+    assert!(notice.contains("manually"), "{notice}");
+
+    // 2) SourceChanged with lost-answer target update already landed on remote:
+    // stop after Written, edit source (title + state), apply updated task directly on remote
+    // (simulating lost-answer update), then resume — must advance without "both changed"!
+    let src = rig.open_app("src");
+    let t1 = src.add("Original title").unwrap();
+    let plan1 = remote_plan_for(
+        &rig,
+        "src",
+        "studio/dst",
+        &dst_cfg,
+        std::slice::from_ref(&t1.key),
+    );
+    assert!(
+        execute_transfer_plan(
+            &runner,
+            &plan1,
+            &options("studio/dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    // Edit source directly on disk (bypassing open-transfer guard, e.g. via sync/editor).
+    let src_md = MarkdownBackend::new(match &rig.spec("src").kind {
+        Kind::Markdown { dir, .. } => dir.clone(),
+        _ => unreachable!(),
+    });
+    let mut edited_src = src_md.get(t1.uid.clone()).unwrap().unwrap();
+    edited_src.title = "Edited while open".into();
+    edited_src.state = "done".into();
+    let edited_src_rev = revision(&edited_src);
+    let _ = edited_src_rev;
+    let orig_src_rev = revision(&src_md.get(t1.uid.clone()).unwrap().unwrap());
+    src_md
+        .put(
+            edited_src.clone(),
+            Some(orig_src_rev),
+            PutOptions::default(),
+        )
+        .unwrap();
+
+    // Simulate the remote target already having received the updated copy (lost-answer retry).
+    let cur_remote = remote.backend.get(t1.uid.clone()).unwrap().unwrap();
+    let mut updated_remote = cur_remote.clone();
+    updated_remote.title = "Edited while open".into();
+    updated_remote.state = "done".into();
+    updated_remote.updated = jiff::Timestamp::now();
+    remote
+        .backend
+        .put(
+            updated_remote,
+            Some(revision(&cur_remote)),
+            PutOptions::default(),
+        )
+        .unwrap();
+
+    let resumed1 = execute_transfer_plan(&runner, &plan1, &options("studio/dst", None), |_| {});
+    assert_eq!(resumed1.failed, None, "{:?}", resumed1.failed);
+    assert_eq!(resumed1.moved.len(), 1);
+    let final_remote = remote.backend.get(t1.uid.clone()).unwrap().unwrap();
+    assert_eq!(final_remote.title, "Edited while open");
+    assert_eq!(final_remote.state, "done");
+    assert!(rig.open_app("src").get_by_uid(&t1.uid).unwrap().is_none());
+
+    // 3) Stale batch_uids on resume: start moving A alone (stop at Written), add B -> A,
+    // then resume moving [A, B] together — must refresh batch_uids and finish both!
+    let src = rig.open_app("src");
+    let a = src.add("Task A").unwrap();
+    let b = src.add("Task B").unwrap();
+    let plan_a = remote_plan_for(
+        &rig,
+        "src",
+        "studio/dst",
+        &dst_cfg,
+        std::slice::from_ref(&a.key),
+    );
+    assert!(
+        execute_transfer_plan(
+            &runner,
+            &plan_a,
+            &options("studio/dst", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    // Link B -> A while A's intent only recorded batch_uids = [a.uid].
+    let b_cur = src_md.get(b.uid.clone()).unwrap().unwrap();
+    let mut b_linked = b_cur.clone();
+    b_linked.depends_on.push(a.uid.as_str().to_string());
+    src_md
+        .put(b_linked, Some(revision(&b_cur)), PutOptions::default())
+        .unwrap();
+
+    let plan_ab = remote_plan_for(
+        &rig,
+        "src",
+        "studio/dst",
+        &dst_cfg,
+        &[b.key.clone(), a.key.clone()],
+    );
+    let res_ab = execute_transfer_plan(&runner, &plan_ab, &options("studio/dst", None), |_| {});
+    assert_eq!(res_ab.failed, None, "{:?}", res_ab.failed);
+    assert_eq!(res_ab.moved.len(), 2);
+    assert!(rig.open_app("src").get_by_uid(&a.uid).unwrap().is_none());
+    assert!(rig.open_app("src").get_by_uid(&b.uid).unwrap().is_none());
+    assert!(remote.backend.get(a.uid.clone()).unwrap().is_some());
+    assert!(remote.backend.get(b.uid.clone()).unwrap().is_some());
+}
+
+#[test]
+fn remote_transfer_allows_prerequisite_already_on_remote_target_or_peer() {
+    struct PeerSourceReader {
+        peer_uid: TaskUid,
+    }
+    impl ForeignProjectReader for PeerSourceReader {
+        fn source_name(&self) -> Option<&str> {
+            Some("studio")
+        }
+        fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+            Ok(vec![ForeignProjectInfo {
+                id: "studio/peer".into(),
+                prefix: Some("PER".into()),
+                is_local: false,
+                is_served: true,
+            }])
+        }
+        fn read_project_fresh(&self, id: &str) -> Result<ForeignProjectSnapshot, AppError> {
+            assert_eq!(id, "studio/peer");
+            let now = jiff::Timestamp::now();
+            Ok(ForeignProjectSnapshot {
+                complete: true,
+                incomplete_paths: Vec::new(),
+                terminal: vec!["done".into()],
+                tasks: vec![Task {
+                    uid: self.peer_uid.clone(),
+                    key: TaskKey::new("PER", 1),
+                    title: "Peer prereq".into(),
+                    state: "todo".into(),
+                    created: now,
+                    updated: now,
+                    due: None,
+                    priority: Priority::Normal,
+                    tags: Vec::new(),
+                    renumbered_from: None,
+                    possible_duplicate_of: None,
+                    depends_on: Vec::new(),
+                    fields: BTreeMap::new(),
+                    body: String::new(),
+                }],
+                unsafe_uids: BTreeSet::new(),
+                unidentified: Vec::new(),
+                transfers: Vec::new(),
+            })
+        }
+    }
+
+    let mut rig = TestRig::new();
+    rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig._dir.path().join("remote-dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(
+        dst_dir.join("project.toml"),
+        "[project]\nid = \"studio/dst\"\nname = \"dst\"\nprefix = \"DST\"\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let remote = MockRemoteState::new(dst_dir);
+    let peer_uid = TaskUid::generate();
+    let missing_uid = TaskUid::generate();
+
+    let remote_idx = SqliteIndex::open(&rig._dir.path().join("remote-idx.db")).unwrap();
+    let remote_app = App::new(remote.backend(), remote_idx, None, "studio/dst".into())
+        .with_foreign_reader(Arc::new(PeerSourceReader {
+            peer_uid: peer_uid.clone(),
+        }));
+    let needed = BTreeSet::from([peer_uid.clone()]);
+    let known = remote_app.collect_remote_target_uids(&needed).unwrap();
+    assert!(known.contains(&peer_uid));
+
+    let src = rig.open_app("src");
+    let t = src.add("Depends on peer").unwrap();
+    let src_md = MarkdownBackend::new(match &rig.spec("src").kind {
+        Kind::Markdown { dir, .. } => dir.clone(),
+        _ => unreachable!(),
+    });
+    let mut t_peer = src_md.get(t.uid.clone()).unwrap().unwrap();
+    t_peer.depends_on.push(peer_uid.as_str().to_string());
+    src_md
+        .put(t_peer.clone(), Some(revision(&t)), PutOptions::default())
+        .unwrap();
+
+    let empty = BTreeSet::new();
+    // Known peer UID on same source is allowed!
+    src.check_cross_machine_links(&[&t_peer], "studio/dst", &empty, Some(&known))
+        .unwrap();
+
+    // Missing UID not in remote_known_uids is refused!
+    let mut t_missing = t_peer.clone();
+    t_missing.depends_on = vec![missing_uid.as_str().to_string()];
+    let err = src
+        .check_cross_machine_links(&[&t_missing], "studio/dst", &empty, Some(&known))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(missing_uid.as_str()) && err.contains("not in `studio/dst`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
+    let mut rig = TestRig::new();
+    rig.add_markdown(
+        "src",
+        "SRC",
+        "[[fields]]\nname = \"estimate\"\ntype = \"int\"\n",
+    );
+    rig.add_markdown("dst", "DST", "");
+
+    // 1) Local resume at Written:
+    //    - passing a different `--state` is refused with both ways out (exact resume + cancel)
+    //    - adding an incompatible field on source while open, then resuming with `--drop-fields`,
+    //      adopts `drop_fields = true` into the note and finishes cleanly!
+    let src = rig.open_app("src");
+    let t1 = src.add("Local resume flags").unwrap();
+    let dst_cfg = rig.open_app("dst").load_project().unwrap();
+    let local_runner = rig.runner("src", "dst");
+    let plan1 = rig.plan_for("src", "dst", std::slice::from_ref(&t1.key));
+    assert!(
+        execute_transfer_plan(
+            &local_runner,
+            &plan1,
+            &TransferOptions {
+                state_override: None,
+                drop_fields: false,
+                stop_after: Some(TransferStopPoint::AfterWritten),
+            },
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+
+    // Mismatched `--state doing` when started without `--state` is refused with BOTH ways out!
+    let state_err = execute_transfer_plan(
+        &local_runner,
+        &plan1,
+        &TransferOptions {
+            state_override: Some("doing".into()),
+            drop_fields: false,
+            stop_after: None,
+        },
+        |_| {},
+    )
+    .failed
+    .expect("mismatched --state on resume must be refused")
+    .error;
+    assert!(
+        state_err.contains("cadet --project src transfer SRC-1 --to dst")
+            && state_err.contains("cadet --project src transfer --cancel SRC-1"),
+        "{state_err}"
+    );
+
+    // Add `estimate: 5` by hand to source while open at Written.
+    let src_md = MarkdownBackend::new(match &rig.spec("src").kind {
+        Kind::Markdown { dir, .. } => dir.clone(),
+        _ => unreachable!(),
+    });
+    let orig_src = src_md.get(t1.uid.clone()).unwrap().unwrap();
+    let mut edited_src = orig_src.clone();
+    edited_src
+        .fields
+        .insert("estimate".into(), FieldValue::Int(5));
+    src_md
+        .put(edited_src, Some(revision(&orig_src)), PutOptions::default())
+        .unwrap();
+
+    // Resuming without `--drop-fields` fails on `estimate`.
+    let no_drop_err = execute_transfer_plan(
+        &local_runner,
+        &plan1,
+        &TransferOptions {
+            state_override: None,
+            drop_fields: false,
+            stop_after: None,
+        },
+        |_| {},
+    )
+    .failed
+    .expect("incompatible estimate without --drop-fields must fail")
+    .error;
+    assert!(no_drop_err.contains("estimate"), "{no_drop_err}");
+
+    // Resuming WITH `--drop-fields` takes it over into the note and finishes cleanly!
+    let local_ok = execute_transfer_plan(
+        &local_runner,
+        &plan1,
+        &TransferOptions {
+            state_override: None,
+            drop_fields: true,
+            stop_after: None,
+        },
+        |_| {},
+    );
+    assert_eq!(local_ok.failed, None, "{:?}", local_ok.failed);
+    assert_eq!(local_ok.moved.len(), 1);
+    assert_eq!(local_ok.moved[0].dropped_fields, vec!["estimate"]);
+    assert!(rig.open_app("src").get_by_uid(&t1.uid).unwrap().is_none());
+    let moved_local = rig.open_app("dst").get_by_uid(&t1.uid).unwrap().unwrap();
+    assert!(!moved_local.fields.contains_key("estimate"));
+
+    // 2) Same two checks on a remote target!
+    let remote_dir = rig._dir.path().join("remote-flags");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    std::fs::write(
+        remote_dir.join("project.toml"),
+        "[project]\nid = \"studio/dst\"\nname = \"dst\"\nprefix = \"RD\"\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let remote = MockRemoteState::new(remote_dir);
+    let remote_cfg = remote.backend.load_project().unwrap();
+    let remote_runner = MockRemoteRunner {
+        rig: &rig,
+        source_id: "src".into(),
+        target_id: "studio/dst".into(),
+        remote: remote.clone(),
+        cached_target_cfg: Some(remote_cfg.clone()),
+    };
+
+    let t2 = rig.open_app("src").add("Remote resume flags").unwrap();
+    let rplan = remote_plan_for(
+        &rig,
+        "src",
+        "studio/dst",
+        &remote_cfg,
+        std::slice::from_ref(&t2.key),
+    );
+    assert!(
+        execute_transfer_plan(
+            &remote_runner,
+            &rplan,
+            &TransferOptions {
+                state_override: None,
+                drop_fields: false,
+                stop_after: Some(TransferStopPoint::AfterWritten),
+            },
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+
+    let r_state_err = execute_transfer_plan(
+        &remote_runner,
+        &rplan,
+        &TransferOptions {
+            state_override: Some("doing".into()),
+            drop_fields: false,
+            stop_after: None,
+        },
+        |_| {},
+    )
+    .failed
+    .expect("mismatched --state on remote resume must be refused")
+    .error;
+    assert!(
+        r_state_err.contains("cadet --project src transfer SRC-2 --to studio/dst")
+            && r_state_err.contains("cadet --project src transfer --cancel SRC-2"),
+        "{r_state_err}"
+    );
+
+    let orig_src2 = src_md.get(t2.uid.clone()).unwrap().unwrap();
+    let mut edited_src2 = orig_src2.clone();
+    edited_src2
+        .fields
+        .insert("estimate".into(), FieldValue::Int(8));
+    src_md
+        .put(
+            edited_src2,
+            Some(revision(&orig_src2)),
+            PutOptions::default(),
+        )
+        .unwrap();
+
+    let r_ok = execute_transfer_plan(
+        &remote_runner,
+        &rplan,
+        &TransferOptions {
+            state_override: None,
+            drop_fields: true,
+            stop_after: None,
+        },
+        |_| {},
+    );
+    assert_eq!(r_ok.failed, None, "{:?}", r_ok.failed);
+    assert_eq!(r_ok.moved.len(), 1);
+    assert_eq!(r_ok.moved[0].dropped_fields, vec!["estimate"]);
+    assert!(rig.open_app("src").get_by_uid(&t2.uid).unwrap().is_none());
+    let moved_remote = remote.backend.get(t2.uid.clone()).unwrap().unwrap();
+    assert!(!moved_remote.fields.contains_key("estimate"));
+    let _ = dst_cfg;
+}
+
+#[test]
+fn remote_transfer_reserved_resume_keeps_server_edit_and_catches_both_changed() {
+    let mut rig = TestRig::new();
+    rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig._dir.path().join("remote-reserved-edit");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(
+        dst_dir.join("project.toml"),
+        "[project]\nid = \"studio/dst\"\nname = \"dst\"\nprefix = \"DST\"\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let remote = MockRemoteState::new(dst_dir);
+    let dst_cfg = remote.backend.load_project().unwrap();
+    let runner = MockRemoteRunner {
+        rig: &rig,
+        source_id: "src".into(),
+        target_id: "studio/dst".into(),
+        remote: remote.clone(),
+        cached_target_cfg: Some(dst_cfg.clone()),
+    };
+
+    // Case A: PUT landed on server, answer + confirm lost -> note stays at Reserved;
+    // someone edits the copy on the server, source stays unchanged -> resume finishes & keeps server edit!
+    let t1 = rig.open_app("src").add("Task A original").unwrap();
+    let plan1 = remote_plan_for(
+        &rig,
+        "src",
+        "studio/dst",
+        &dst_cfg,
+        std::slice::from_ref(&t1.key),
+    );
+    remote.faults.lock().unwrap().drop_after_put = true;
+    assert!(
+        execute_transfer_plan(&runner, &plan1, &options("studio/dst", None), |_| {})
+            .failed
+            .is_some()
+    );
+    assert_eq!(
+        load_open_transfer(&rig.transfers_dir, &t1.uid)
+            .unwrap()
+            .unwrap()
+            .stage,
+        TransferStage::Reserved
+    );
+    // Edit the copy on the server while note is still at Reserved (advancing `updated`).
+    let srv_t1 = remote.backend.get(t1.uid.clone()).unwrap().unwrap();
+    let mut srv_t1_edited = srv_t1.clone();
+    srv_t1_edited.title = "Edited on server while reserved".into();
+    srv_t1_edited.state = "doing".into();
+    srv_t1_edited.updated =
+        jiff::Timestamp::from_second(srv_t1_edited.updated.as_second() + 1).unwrap();
+    remote
+        .backend
+        .put(
+            srv_t1_edited,
+            Some(revision(&srv_t1)),
+            PutOptions::default(),
+        )
+        .unwrap();
+
+    let res1 = execute_transfer_plan(&runner, &plan1, &options("studio/dst", None), |_| {});
+    assert_eq!(res1.failed, None, "{:?}", res1.failed);
+    assert_eq!(res1.moved.len(), 1);
+    assert!(rig.open_app("src").get_by_uid(&t1.uid).unwrap().is_none());
+    let final_t1 = remote.backend.get(t1.uid.clone()).unwrap().unwrap();
+    assert_eq!(final_t1.title, "Edited on server while reserved");
+    assert_eq!(final_t1.state, "doing");
+
+    // Case B: PUT landed on server, answer + confirm lost -> note stays at Reserved;
+    // BOTH server copy AND local source are edited meanwhile -> resume records PLANNED revision
+    // so SourceChanged sees "both changed" and neither deletes source nor overwrites the server edit!
+    let t2 = rig.open_app("src").add("Task B original").unwrap();
+    let plan2 = remote_plan_for(
+        &rig,
+        "src",
+        "studio/dst",
+        &dst_cfg,
+        std::slice::from_ref(&t2.key),
+    );
+    remote.faults.lock().unwrap().drop_after_put = true;
+    assert!(
+        execute_transfer_plan(&runner, &plan2, &options("studio/dst", None), |_| {})
+            .failed
+            .is_some()
+    );
+    assert_eq!(
+        load_open_transfer(&rig.transfers_dir, &t2.uid)
+            .unwrap()
+            .unwrap()
+            .stage,
+        TransferStage::Reserved
+    );
+    // Edit server copy (advancing `updated`).
+    let srv_t2 = remote.backend.get(t2.uid.clone()).unwrap().unwrap();
+    let mut srv_t2_edited = srv_t2.clone();
+    srv_t2_edited.title = "Server B edit".into();
+    srv_t2_edited.updated =
+        jiff::Timestamp::from_second(srv_t2_edited.updated.as_second() + 1).unwrap();
+    remote
+        .backend
+        .put(
+            srv_t2_edited,
+            Some(revision(&srv_t2)),
+            PutOptions::default(),
+        )
+        .unwrap();
+    // Also edit local source directly on disk.
+    let src_md = MarkdownBackend::new(match &rig.spec("src").kind {
+        Kind::Markdown { dir, .. } => dir.clone(),
+        _ => unreachable!(),
+    });
+    let loc_t2 = src_md.get(t2.uid.clone()).unwrap().unwrap();
+    let mut loc_t2_edited = loc_t2.clone();
+    loc_t2_edited.title = "Local B edit".into();
+    src_md
+        .put(
+            loc_t2_edited,
+            Some(revision(&loc_t2)),
+            PutOptions::default(),
+        )
+        .unwrap();
+
+    let res2 = execute_transfer_plan(&runner, &plan2, &options("studio/dst", None), |_| {});
+    let err2 = res2
+        .failed
+        .expect("both server and local edited while Reserved must refuse")
+        .error;
+    assert!(err2.contains("both") && err2.contains("changed"), "{err2}");
+    // Neither side lost its edit!
+    assert_eq!(
+        remote.backend.get(t2.uid.clone()).unwrap().unwrap().title,
+        "Server B edit"
+    );
+    assert_eq!(
+        src_md.get(t2.uid.clone()).unwrap().unwrap().title,
+        "Local B edit"
+    );
+}
+
+#[test]
+fn remote_transfer_reserved_key_provenance_two_computers_cancel_guard_and_corrupt_put() {
+    let mut rig_a = TestRig::new();
+    let mut rig_b = TestRig::new();
+    rig_a.add_markdown("own", "OWN", "");
+    rig_b.add_markdown("own", "OWN", "");
+
+    let dst_dir = rig_a._dir.path().join("shared-remote-dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(
+        dst_dir.join("project.toml"),
+        "[project]\nid = \"studio/work\"\nname = \"work\"\nprefix = \"WRK\"\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let remote = MockRemoteState::new(dst_dir);
+    let dst_cfg = remote.backend.load_project().unwrap();
+    let runner_a = MockRemoteRunner {
+        rig: &rig_a,
+        source_id: "own".into(),
+        target_id: "studio/work".into(),
+        remote: remote.clone(),
+        cached_target_cfg: Some(dst_cfg.clone()),
+    };
+    let runner_b = MockRemoteRunner {
+        rig: &rig_b,
+        source_id: "own".into(),
+        target_id: "studio/work".into(),
+        remote: remote.clone(),
+        cached_target_cfg: Some(dst_cfg.clone()),
+    };
+
+    let own_a_dir = match &rig_a.spec("own").kind {
+        Kind::Markdown { dir, .. } => dir.clone(),
+        _ => unreachable!(),
+    };
+    let own_b_dir = match &rig_b.spec("own").kind {
+        Kind::Markdown { dir, .. } => dir.clone(),
+        _ => unreachable!(),
+    };
+
+    // --- 1a) Two computers, diverged text, B stopped at Reserved -> A moves -> B resumes:
+    // B's copy has extra text, server holds A's copy under A's key (!= B's reserved_key) -> REFUSE!
+    let t1_a = rig_a.open_app("own").add("Synced task 1").unwrap();
+    let a_file1 = find_md_by_uid(&own_a_dir, &t1_a.uid);
+    let raw1 = std::fs::read_to_string(&a_file1).unwrap();
+    std::fs::write(
+        own_b_dir.join(a_file1.file_name().unwrap()),
+        format!("{raw1}\nExtra local text only on B.\n"),
+    )
+    .unwrap();
+    rig_b.open_app("own").reconcile(now_ms()).unwrap();
+
+    let plan1_b = remote_plan_for(
+        &rig_b,
+        "own",
+        "studio/work",
+        &dst_cfg,
+        std::slice::from_ref(&t1_a.key),
+    );
+    // B stops at Reserved (reserved_key = WRK-1; nothing stored on server).
+    assert!(
+        execute_transfer_plan(
+            &runner_b,
+            &plan1_b,
+            &options("studio/work", Some(TransferStopPoint::AfterReserved)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    let intent1_b = load_open_transfer(&rig_b.transfers_dir, &t1_a.uid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(intent1_b.stage, TransferStage::Reserved);
+    assert_eq!(intent1_b.reserved_key.as_deref(), Some("WRK-1"));
+
+    // A moves its OWN-1 -> stored at WRK-2!
+    let plan1_a = remote_plan_for(
+        &rig_a,
+        "own",
+        "studio/work",
+        &dst_cfg,
+        std::slice::from_ref(&t1_a.key),
+    );
+    let res1_a = execute_transfer_plan(&runner_a, &plan1_a, &options("studio/work", None), |_| {});
+    assert_eq!(res1_a.failed, None);
+    assert_eq!(res1_a.moved[0].to_key, TaskKey::new("WRK", 2));
+
+    // B resumes at Reserved: key (WRK-2) != reserved_key (WRK-1) and content differs -> REFUSED!
+    let res1_b = execute_transfer_plan(&runner_b, &plan1_b, &options("studio/work", None), |_| {});
+    let err1_b = res1_b
+        .failed
+        .expect("B must refuse to delete diverged source when server holds A's key")
+        .error;
+    assert!(
+        err1_b.contains("studio/work/WRK-2")
+            && err1_b.contains("different content")
+            && err1_b.contains("--cancel --leave-copy"),
+        "{err1_b}"
+    );
+    // B's source with extra text is untouched!
+    let b_after = rig_b
+        .open_app("own")
+        .get_by_uid(&t1_a.uid)
+        .unwrap()
+        .unwrap();
+    assert!(b_after.body.contains("Extra local text only on B."));
+
+    // --- 1b) Older note without `reserved_key` at Written with different content -> also REFUSED!
+    let mut unprovable = load_open_transfer(&rig_b.transfers_dir, &t1_a.uid)
+        .unwrap()
+        .unwrap();
+    unprovable.reserved_key = None;
+    unprovable.stage = TransferStage::Written;
+    cadet_app::save_open_transfer(&rig_b.transfers_dir, &unprovable).unwrap();
+    let res1_b_written =
+        execute_transfer_plan(&runner_b, &plan1_b, &options("studio/work", None), |_| {});
+    let err1_b_written = res1_b_written
+        .failed
+        .expect("unprovable Written note with different content must refuse")
+        .error;
+    assert!(
+        err1_b_written.contains("studio/work/WRK-2")
+            && err1_b_written.contains("different content")
+            && err1_b_written.contains("--cancel --leave-copy"),
+        "{err1_b_written}"
+    );
+    assert!(
+        rig_b
+            .open_app("own")
+            .get_by_uid(&t1_a.uid)
+            .unwrap()
+            .is_some()
+    );
+    // Close B's intent with --cancel --leave-copy cleanly.
+    cancel_open_transfer_with_options(&runner_b, &unprovable, true).unwrap();
+
+    // --- 2a & 2b) Two computers, IDENTICAL content: B's --cancel must NOT delete A's copy,
+    // both at Reserved and at Written!
+    let t2_a = rig_a.open_app("own").add("Synced identical 2").unwrap();
+    let a_file2 = find_md_by_uid(&own_a_dir, &t2_a.uid);
+    std::fs::copy(&a_file2, own_b_dir.join(a_file2.file_name().unwrap())).unwrap();
+    rig_b.open_app("own").reconcile(now_ms()).unwrap();
+
+    let plan2_b = remote_plan_for(
+        &rig_b,
+        "own",
+        "studio/work",
+        &dst_cfg,
+        std::slice::from_ref(&t2_a.key),
+    );
+    // B stops at Reserved (WRK-3).
+    assert!(
+        execute_transfer_plan(
+            &runner_b,
+            &plan2_b,
+            &options("studio/work", Some(TransferStopPoint::AfterReserved)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    let intent2_reserved = load_open_transfer(&rig_b.transfers_dir, &t2_a.uid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(intent2_reserved.reserved_key.as_deref(), Some("WRK-3"));
+
+    // A moves its identical OWN-2 -> stored at WRK-4!
+    let plan2_a = remote_plan_for(
+        &rig_a,
+        "own",
+        "studio/work",
+        &dst_cfg,
+        std::slice::from_ref(&t2_a.key),
+    );
+    let res2_a = execute_transfer_plan(&runner_a, &plan2_a, &options("studio/work", None), |_| {});
+    assert_eq!(res2_a.failed, None);
+    assert_eq!(res2_a.moved[0].to_key, TaskKey::new("WRK", 4));
+
+    // At Reserved: B's --cancel sends DELETE with expected_key=WRK-3 -> server rejects because stored key is WRK-4!
+    let cancel_res_err = cancel_open_transfer(&runner_b, &intent2_reserved)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        cancel_res_err.contains("another move")
+            && cancel_res_err.contains("transfer OWN-2 --to studio/work")
+            && cancel_res_err.contains("--cancel --leave-copy"),
+        "{cancel_res_err}"
+    );
+    // A's copy WRK-4 is STILL THERE!
+    assert_eq!(
+        remote.backend.get(t2_a.uid.clone()).unwrap().unwrap().key,
+        TaskKey::new("WRK", 4)
+    );
+
+    // Now B advances to Written (idempotent PUT gets A's WRK-4, stops at AfterWritten with target_key=WRK-4, reserved_key=WRK-3):
+    assert!(
+        execute_transfer_plan(
+            &runner_b,
+            &plan2_b,
+            &options("studio/work", Some(TransferStopPoint::AfterWritten)),
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+    let intent2_written = load_open_transfer(&rig_b.transfers_dir, &t2_a.uid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(intent2_written.stage, TransferStage::Written);
+    assert_eq!(intent2_written.reserved_key.as_deref(), Some("WRK-3"));
+    assert_eq!(intent2_written.target_key.as_deref(), Some("WRK-4"));
+
+    // At Written: B's --cancel refuses WITHOUT deleting A's WRK-4!
+    let del_before = remote.counts.lock().unwrap().delete;
+    let cancel_wr_err = cancel_open_transfer(&runner_b, &intent2_written)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(remote.counts.lock().unwrap().delete, del_before);
+    assert!(
+        cancel_wr_err.contains("another move")
+            && cancel_wr_err.contains("transfer OWN-2 --to studio/work")
+            && cancel_wr_err.contains("--cancel --leave-copy"),
+        "{cancel_wr_err}"
+    );
+    assert_eq!(
+        remote.backend.get(t2_a.uid.clone()).unwrap().unwrap().key,
+        TaskKey::new("WRK", 4)
+    );
+
+    // Finishing B's identical move succeeds cleanly because content is identical!
+    let finish2_b =
+        execute_transfer_plan(&runner_b, &plan2_b, &options("studio/work", None), |_| {});
+    assert_eq!(finish2_b.failed, None, "{:?}", finish2_b.failed);
+    assert_eq!(finish2_b.moved[0].to_key, TaskKey::new("WRK", 4));
+    assert!(
+        rig_b
+            .open_app("own")
+            .get_by_uid(&t2_a.uid)
+            .unwrap()
+            .is_none()
+    );
+
+    // --- 4) Written copy mismatch (same `updated`, corrupted content) refuses BEFORE saving Written,
+    // and resuming STILL refuses (never skips the check)!
+    let t3 = rig_a.open_app("own").add("Corrupt check task").unwrap();
+    let plan3 = remote_plan_for(
+        &rig_a,
+        "own",
+        "studio/work",
+        &dst_cfg,
+        std::slice::from_ref(&t3.key),
+    );
+    remote.faults.lock().unwrap().corrupt_after_put_title = Some("Corrupted payload".into());
+    let err3 = execute_transfer_plan(&runner_a, &plan3, &options("studio/work", None), |_| {})
+        .failed
+        .expect("corrupted PUT with same updated must refuse")
+        .error;
+    assert!(
+        err3.contains("does not match the planned transfer"),
+        "{err3}"
+    );
+    // Intent MUST still be Reserved (NOT Written)!
+    assert_eq!(
+        load_open_transfer(&rig_a.transfers_dir, &t3.uid)
+            .unwrap()
+            .unwrap()
+            .stage,
+        TransferStage::Reserved
+    );
+    // Re-running MUST still refuse (never skips the check)!
+    let err3_resume =
+        execute_transfer_plan(&runner_a, &plan3, &options("studio/work", None), |_| {})
+            .failed
+            .expect("resume after corrupt PUT must still refuse")
+            .error;
+    assert!(
+        err3_resume.contains("does not match the planned transfer"),
+        "{err3_resume}"
+    );
+    assert!(rig_a.open_app("own").get_by_uid(&t3.uid).unwrap().is_some());
 }

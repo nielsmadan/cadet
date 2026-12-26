@@ -2,7 +2,8 @@ pub mod configured;
 pub mod sqlite;
 mod sqlite_schema;
 
-use cadet_core::{Revision, Task, TaskUid, WriteOperation};
+use cadet_core::{Revision, Task, TaskKey, TaskUid, WriteOperation};
+use cadet_remote_protocol::TransferLookupResponse;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -37,6 +38,7 @@ pub struct WriteIntent {
     pub operation: Option<WriteOperation>,
     pub normalize_due_spelling: bool,
     pub set: BTreeSet<String>,
+    pub transfer_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +73,22 @@ pub enum StorageError {
 pub trait Storage: Send + Sync + 'static {
     fn checks_operations(&self) -> bool {
         false
+    }
+    fn supports_transfer(&self) -> bool {
+        false
+    }
+    fn check_transfer_readiness(
+        &self,
+        _project_id: &str,
+    ) -> BoxFuture<'_, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn lookup_transfer(
+        &self,
+        _project_id: &str,
+        _key: TaskKey,
+    ) -> BoxFuture<'_, Result<Option<TransferLookupResponse>, StorageError>> {
+        Box::pin(async { Ok(None) })
     }
     fn health_check(&self) -> BoxFuture<'_, Result<(), StorageError>>;
     fn list_projects(&self) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StorageError>>;
@@ -113,6 +131,16 @@ pub trait Storage: Send + Sync + 'static {
         expected: Option<Revision>,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>>;
+    fn delete_task_with_key(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+        expected: Option<Revision>,
+        _expected_key: Option<TaskKey>,
+        command: Option<TaskUid>,
+    ) -> BoxFuture<'_, Result<Written, StorageError>> {
+        self.delete_task(project_id, uid, expected, command)
+    }
     fn scan(
         &self,
         project_id: &str,

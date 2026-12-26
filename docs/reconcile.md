@@ -194,16 +194,19 @@ processes.
   once. It never masquerades as inferred absence and never enters the deletion grace period.
 - `cadet transfer` writes the target task (keeping its `uid` and `created`), records the old key in
   the source project's transfer log, and deletes the source task through the write path while
-  updating both indexes directly. A transfer therefore never enters the 60-second deletion grace
+  updating both indexes directly (or, for a remote target, writes via idempotent `PUT` with
+  `transfer_from`, verifies the copy on the server before taking the source lock, and then records
+  and deletes the source). A transfer therefore never enters the 60-second deletion grace
   period, never triggers the large-drop guard (even for hundreds of tasks), and never stamps
   `possible_duplicate_of`. While an interrupted move is open (both projects briefly hold the same
   `uid`), cross-project links see `ambiguous_uid` and block claiming dependents until the move is
   finished or cancelled.
 - `cadet undo` (Markdown projects only) shows the last recorded operation and, once confirmed,
   restores the files it changed ([storage.md](storage.md#git-safety-net)). It refuses to undo a
-  `cadet transfer` commit (even with `--force`) and names the reverse `cadet transfer` command
-  instead. After an ordinary undo it runs `App::reconcile_after_undo`: a uid seen absent for the
-  first time is deleted immediately, while a uid already counting down keeps its own grace period.
+  `cadet transfer` commit (even with `--force`), naming the reverse `cadet transfer` command for
+  local transfers or telling you to remove/move the task manually for remote transfers. After an
+  ordinary undo it runs `App::reconcile_after_undo`: a uid seen absent for the first time is
+  deleted immediately, while a uid already counting down keeps its own grace period.
 
 ## Recovery
 
