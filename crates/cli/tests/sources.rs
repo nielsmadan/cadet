@@ -1687,3 +1687,1062 @@ fn source_renamed_project_on_server_resolves_links_without_stale_index_blocking(
         .collect();
     assert!(keys.contains(&"ALF-2"), "{ls_out}");
 }
+
+struct FaultState {
+    supports_transfer: std::sync::atomic::AtomicBool,
+    offline: std::sync::atomic::AtomicBool,
+    drop_after_next_key: std::sync::atomic::AtomicBool,
+    drop_after_put: std::sync::atomic::AtomicBool,
+    kill_after_put_ok: std::sync::atomic::AtomicBool,
+    requests: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl FaultState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            supports_transfer: std::sync::atomic::AtomicBool::new(true),
+            offline: std::sync::atomic::AtomicBool::new(false),
+            drop_after_next_key: std::sync::atomic::AtomicBool::new(false),
+            drop_after_put: std::sync::atomic::AtomicBool::new(false),
+            kill_after_put_ok: std::sync::atomic::AtomicBool::new(false),
+            requests: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn clear_requests(&self) {
+        self.requests.lock().unwrap().clear();
+    }
+
+    fn take_requests(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
+    }
+}
+
+struct FaultStorage {
+    inner: ConfiguredStorage,
+    faults: Arc<FaultState>,
+}
+
+impl cadet_server::storage::Storage for FaultStorage {
+    fn checks_operations(&self) -> bool {
+        self.inner.checks_operations()
+    }
+
+    fn supports_transfer(&self) -> bool {
+        self.faults
+            .supports_transfer
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn lookup_transfer(
+        &self,
+        project_id: &str,
+        key: cadet_core::TaskKey,
+    ) -> cadet_server::storage::BoxFuture<
+        '_,
+        Result<
+            Option<cadet_remote_protocol::TransferLookupResponse>,
+            cadet_server::storage::StorageError,
+        >,
+    > {
+        self.inner.lookup_transfer(project_id, key)
+    }
+
+    fn health_check(
+        &self,
+    ) -> cadet_server::storage::BoxFuture<'_, Result<(), cadet_server::storage::StorageError>> {
+        self.inner.health_check()
+    }
+
+    fn list_projects(
+        &self,
+    ) -> cadet_server::storage::BoxFuture<
+        '_,
+        Result<Vec<cadet_server::storage::ProjectRecord>, cadet_server::storage::StorageError>,
+    > {
+        self.inner.list_projects()
+    }
+
+    fn create_project(
+        &self,
+        id: String,
+        config_toml: String,
+    ) -> cadet_server::storage::BoxFuture<
+        '_,
+        Result<cadet_server::storage::ProjectRecord, cadet_server::storage::StorageError>,
+    > {
+        self.inner.create_project(id, config_toml)
+    }
+
+    fn get_project(
+        &self,
+        project_id: &str,
+    ) -> cadet_server::storage::BoxFuture<
+        '_,
+        Result<Option<cadet_server::storage::ProjectRecord>, cadet_server::storage::StorageError>,
+    > {
+        self.inner.get_project(project_id)
+    }
+
+    fn save_project_config(
+        &self,
+        project_id: &str,
+        config_toml: String,
+        expected_version: Option<i64>,
+    ) -> cadet_server::storage::BoxFuture<
+        '_,
+        Result<cadet_server::storage::ProjectRecord, cadet_server::storage::StorageError>,
+    > {
+        self.inner
+            .save_project_config(project_id, config_toml, expected_version)
+    }
+
+    fn allocate_key_number(
+        &self,
+        project_id: &str,
+        prefix: &str,
+    ) -> cadet_server::storage::BoxFuture<'_, Result<u32, cadet_server::storage::StorageError>>
+    {
+        self.inner.allocate_key_number(project_id, prefix)
+    }
+
+    fn get_task(
+        &self,
+        project_id: &str,
+        uid: cadet_core::TaskUid,
+    ) -> cadet_server::storage::BoxFuture<
+        '_,
+        Result<Option<cadet_core::Task>, cadet_server::storage::StorageError>,
+    > {
+        self.inner.get_task(project_id, uid)
+    }
+
+    fn put_task(
+        &self,
+        project_id: &str,
+        task: cadet_core::Task,
+        expected: Option<cadet_core::Revision>,
+        intent: cadet_server::storage::WriteIntent,
+    ) -> cadet_server::storage::BoxFuture<
+        '_,
+        Result<
+            (cadet_core::Revision, cadet_server::storage::Written),
+            cadet_server::storage::StorageError,
+        >,
+    > {
+        self.inner.put_task(project_id, task, expected, intent)
+    }
+
+    fn delete_task(
+        &self,
+        project_id: &str,
+        uid: cadet_core::TaskUid,
+        expected: Option<cadet_core::Revision>,
+        command: Option<cadet_core::TaskUid>,
+    ) -> cadet_server::storage::BoxFuture<
+        '_,
+        Result<cadet_server::storage::Written, cadet_server::storage::StorageError>,
+    > {
+        self.inner.delete_task(project_id, uid, expected, command)
+    }
+
+    fn scan(
+        &self,
+        project_id: &str,
+        since: Option<&str>,
+    ) -> cadet_server::storage::BoxFuture<
+        '_,
+        Result<cadet_server::storage::ScanResult, cadet_server::storage::StorageError>,
+    > {
+        self.inner.scan(project_id, since)
+    }
+
+    fn unowned_task_uids(
+        &self,
+        project_id: &str,
+    ) -> cadet_server::storage::BoxFuture<
+        '_,
+        Result<Vec<cadet_core::TaskUid>, cadet_server::storage::StorageError>,
+    > {
+        self.inner.unowned_task_uids(project_id)
+    }
+}
+
+fn start_fault_server(
+    home: PathBuf,
+    allowed: Option<Vec<String>>,
+    faults: Arc<FaultState>,
+    listener: TcpListener,
+) -> Server {
+    let inner = ConfiguredStorage::open(home, allowed.as_deref()).unwrap();
+    let storage: Arc<dyn cadet_server::storage::Storage> = Arc::new(FaultStorage {
+        inner,
+        faults: Arc::clone(&faults),
+    });
+    listener.set_nonblocking(true).unwrap();
+    let served = listener.try_clone().unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (shutdown, stopped) = oneshot::channel();
+    let thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let faults_mw = Arc::clone(&faults);
+            let router = build_router(AppState::new(storage, TOKEN.into(), 2 * 1024 * 1024)).layer(
+                axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let faults = Arc::clone(&faults_mw);
+                        async move {
+                            use axum::response::IntoResponse;
+                            use std::sync::atomic::Ordering;
+                            let method = req.method().as_str().to_string();
+                            let path = req.uri().path().to_string();
+                            faults
+                                .requests
+                                .lock()
+                                .unwrap()
+                                .push((method.clone(), path.clone()));
+                            if faults.offline.load(Ordering::SeqCst) {
+                                return axum::http::StatusCode::BAD_GATEWAY.into_response();
+                            }
+                            let resp = next.run(req).await;
+                            if method == "POST"
+                                && path.ends_with("/next-key")
+                                && resp.status().is_success()
+                                && faults.drop_after_next_key.swap(false, Ordering::SeqCst)
+                            {
+                                faults.offline.store(true, Ordering::SeqCst);
+                                return axum::http::StatusCode::BAD_GATEWAY.into_response();
+                            }
+                            if method == "PUT"
+                                && path.contains("/tasks/")
+                                && resp.status().is_success()
+                            {
+                                if faults.drop_after_put.swap(false, Ordering::SeqCst) {
+                                    faults.offline.store(true, Ordering::SeqCst);
+                                    return axum::http::StatusCode::BAD_GATEWAY.into_response();
+                                }
+                                if faults.kill_after_put_ok.swap(false, Ordering::SeqCst) {
+                                    faults.offline.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            resp
+                        }
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::from_std(served).unwrap();
+            ready_tx.send(()).unwrap();
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+    });
+    ready_rx.recv().unwrap();
+    Server {
+        listener,
+        shutdown: Some(shutdown),
+        thread: Some(thread),
+    }
+}
+
+#[test]
+fn transfer_to_source_dry_run_execute_old_key_hidden_and_cross_machine_links() {
+    let mut m = Machines::studio_only();
+    m.add_project(&m.studio(), "secret", "markdown");
+    let faults = FaultState::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    m.addr = listener.local_addr().unwrap().to_string();
+    m.server = Some(start_fault_server(
+        m.studio(),
+        Some(vec!["work".into(), "base".into()]),
+        Arc::clone(&faults),
+        listener,
+    ));
+    m.add_source("studio", &[]);
+
+    // Add tasks in local `own`: OWN-1 already exists; add OWN-2, OWN-3, OWN-4.
+    ok(&m.mac(), &["--project", "own", "add", "Prereq A"]);
+    ok(&m.mac(), &["--project", "own", "add", "Dependent B"]);
+    ok(&m.mac(), &["--project", "own", "add", "Staying C"]);
+    ok(
+        &m.mac(),
+        &["--project", "own", "depends", "add", "OWN-3", "OWN-2"],
+    );
+    ok(
+        &m.mac(),
+        &["--project", "own", "depends", "add", "OWN-4", "OWN-3"],
+    );
+
+    // 1) Dry run refuses cross-machine link (staying OWN-4 depends on OWN-3) and writes nothing / takes no key!
+    faults.clear_requests();
+    refused(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-2",
+            "OWN-3",
+            "--to",
+            "studio/work",
+            "--dry-run",
+        ],
+        "OWN-4",
+    );
+    let reqs = faults.take_requests();
+    assert!(
+        !reqs
+            .iter()
+            .any(|(method, _)| method == "POST" || method == "PUT" || method == "DELETE"),
+        "dry-run must never write or reserve a key: {reqs:?}"
+    );
+
+    // Remove staying link, verify dry-run on OWN-1 succeeds without reserving a key on server.
+    ok(
+        &m.mac(),
+        &["--project", "own", "depends", "remove", "OWN-4", "OWN-3"],
+    );
+    faults.clear_requests();
+    let dry_out = ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-1",
+            "--to",
+            "studio/work",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    let dry_val: Value = serde_json::from_str(&dry_out).unwrap();
+    assert_eq!(dry_val["dry_run"], true);
+    assert_eq!(dry_val["ready"], true);
+    let dry_reqs = faults.take_requests();
+    assert!(
+        !dry_reqs
+            .iter()
+            .any(|(method, _)| method == "POST" || method == "PUT" || method == "DELETE"),
+        "dry-run must never write or reserve a key: {dry_reqs:?}"
+    );
+
+    // 2) Claim OWN-1 locally, then transfer OWN-1 -> studio/work and verify UID, owner, and old-key show!
+    claim(&m.mac(), "own", "OWN-1");
+    let before_own1: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "own", "show", "OWN-1", "--json"],
+    ))
+    .unwrap();
+    let uid1 = before_own1["task"]["uid"].as_str().unwrap().to_string();
+
+    let moved_out = ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-1",
+            "--to",
+            "studio/work",
+            "--json",
+        ],
+    );
+    let moved_val: Value = serde_json::from_str(&moved_out).unwrap();
+    assert_eq!(moved_val["moved"][0]["uid"], uid1);
+    assert_eq!(moved_val["moved"][0]["to_key"], "WOR-1");
+    assert_eq!(moved_val["moved"][0]["owner"], "mac");
+
+    // `show OWN-1` on laptop follows to `studio/work/WOR-1`!
+    let shown_old = ok(&m.mac(), &["--project", "own", "show", "OWN-1"]);
+    assert!(
+        shown_old.contains("OWN-1 is now studio/work/WOR-1"),
+        "{shown_old}"
+    );
+    let shown_old_json: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "own", "show", "OWN-1", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(shown_old_json["task"]["project"], "studio/work");
+    assert_eq!(shown_old_json["task"]["key"], "WOR-1");
+    assert_eq!(shown_old_json["moved_from"]["project"], "own");
+    assert_eq!(shown_old_json["moved_from"]["key"], "OWN-1");
+
+    // `undo` on BOTH local source and server target refuses without suggesting a refused remote transfer!
+    let src_undo = run(&m.mac(), &["--project", "own", "undo", "--force"]);
+    assert!(!src_undo.ok);
+    assert!(
+        src_undo.err.contains("cannot be undone") && src_undo.err.contains("manually"),
+        "{}",
+        src_undo.err
+    );
+    assert!(
+        !src_undo
+            .err
+            .contains("cadet --project studio/work transfer"),
+        "{}",
+        src_undo.err
+    );
+    refused(
+        &m.studio(),
+        &["--project", "work", "undo", "--force"],
+        "cannot be undone",
+    );
+
+    // 3) Move linked pair OWN-2 & OWN-3 together -> studio/work: both move, link stays intact!
+    let chain_out = ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-3",
+            "OWN-2",
+            "--to",
+            "studio/work",
+            "--json",
+        ],
+    );
+    let chain_val: Value = serde_json::from_str(&chain_out).unwrap();
+    assert_eq!(chain_val["moved"].as_array().unwrap().len(), 2);
+    // Prereq OWN-2 moved first (WOR-2), dependent OWN-3 moved second (WOR-3).
+    assert_eq!(chain_val["moved"][0]["from_key"], "OWN-2");
+    assert_eq!(chain_val["moved"][1]["from_key"], "OWN-3");
+    let show_dep: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "studio/work", "show", "WOR-3", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(show_dep["task"]["depends_on"][0]["key"], "WOR-2");
+
+    // 4) Move WOR-1 on the server from `work` -> `base` (local-db):
+    //    BOTH `studio/work show WOR-1` AND `own show OWN-1` follow to `studio/base/BAS-1`!
+    ok(
+        &m.studio(),
+        &["--project", "work", "transfer", "WOR-1", "--to", "base"],
+    );
+    let show_srv = ok(&m.mac(), &["--project", "studio/work", "show", "WOR-1"]);
+    assert!(
+        show_srv.contains("WOR-1 is now studio/base/BAS-1"),
+        "{show_srv}"
+    );
+    let show_hop2 = ok(&m.mac(), &["--project", "own", "show", "OWN-1"]);
+    assert!(
+        show_hop2.contains("OWN-1 is now studio/base/BAS-1"),
+        "{show_hop2}"
+    );
+
+    // `depends add` on `studio/work` follows old key `WOR-1` -> links to `studio/base/BAS-1`!
+    ok(
+        &m.mac(),
+        &[
+            "--project",
+            "studio/work",
+            "depends",
+            "add",
+            "WOR-2",
+            "WOR-1",
+        ],
+    );
+    let show_w2: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "studio/work", "show", "WOR-2", "--json"],
+    ))
+    .unwrap();
+    let deps_w2 = show_w2["task"]["depends_on"].as_array().unwrap();
+    assert!(
+        deps_w2
+            .iter()
+            .any(|d| d["project"] == "studio/base" && d["key"] == "BAS-1"),
+        "{show_w2}"
+    );
+
+    // 5) Move WOR-3 on the server to UNSERVED `secret`: `show WOR-3` refuses without leaking `secret` or `SEC-1`!
+    ok(
+        &m.studio(),
+        &["--project", "work", "transfer", "WOR-3", "--to", "secret"],
+    );
+    let hidden_ran = run(&m.mac(), &["--project", "studio/work", "show", "WOR-3"]);
+    assert!(!hidden_ran.ok);
+    assert!(
+        hidden_ran.err.contains("server does not show"),
+        "{}",
+        hidden_ran.err
+    );
+    assert!(
+        !hidden_ran.err.contains("secret") && !hidden_ran.err.contains("SEC-1"),
+        "{}",
+        hidden_ran.err
+    );
+}
+
+#[test]
+fn transfer_to_older_server_refused_fresh_without_writing_and_names_server_update() {
+    let mut m = Machines::studio_only();
+    let faults = FaultState::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    m.addr = listener.local_addr().unwrap().to_string();
+    m.server = Some(start_fault_server(
+        m.studio(),
+        None,
+        Arc::clone(&faults),
+        listener,
+    ));
+    m.add_source("studio", &[]);
+
+    // Verify fresh `supports_transfer` check refuses an older server without writing anything.
+    // (In-process ETag bypass on the same `RemoteBackend` is pinned in `backend-remote/tests/backend.rs`.)
+    ok(&m.mac(), &["--project", "studio/work", "ls"]);
+
+    // Roll back server (`supports_transfer = false`) without changing project.toml.
+    faults
+        .supports_transfer
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    faults.clear_requests();
+    refused(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-1",
+            "--to",
+            "studio/work",
+            "--dry-run",
+        ],
+        "update `cadet-server` on the server",
+    );
+    let reqs = faults.take_requests();
+    assert!(
+        !reqs
+            .iter()
+            .any(|(method, _)| method == "POST" || method == "PUT"),
+        "older server refusal must not reserve or write: {reqs:?}"
+    );
+
+    // Upgrade server (`supports_transfer = true`): fresh check detects it and transfer succeeds!
+    faults
+        .supports_transfer
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let moved = ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-1",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(moved.contains("OWN-1 -> studio/work/WOR-1"), "{moved}");
+}
+
+#[test]
+fn transfer_to_source_faults_drop_answer_before_and_after_put_and_kill_between_put_and_delete_single_and_group()
+ {
+    let mut m = Machines::studio_only();
+    let faults = FaultState::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    m.addr = listener.local_addr().unwrap().to_string();
+    m.server = Some(start_fault_server(
+        m.studio(),
+        None,
+        Arc::clone(&faults),
+        listener,
+    ));
+    m.add_source("studio", &[]);
+
+    // Add tasks for single-task and 3-task linked-group fault scenarios.
+    for title in [
+        "Single drop after next-key",
+        "Single drop after put",
+        "Single kill between put and delete",
+        "Group1 A",
+        "Group1 B",
+        "Group1 C",
+        "Group2 A",
+        "Group2 B",
+        "Group2 C",
+        "Cancel target",
+        "Taken key task",
+    ] {
+        ok(&m.mac(), &["--project", "own", "add", title]);
+    }
+    // OWN-1 is "a local task"; OWN-2..OWN-12 are the 11 added above.
+    // Link Group1 (OWN-5 -> OWN-6 -> OWN-7) and Group2 (OWN-8 -> OWN-9 -> OWN-10).
+    ok(
+        &m.mac(),
+        &["--project", "own", "depends", "add", "OWN-6", "OWN-5"],
+    );
+    ok(
+        &m.mac(),
+        &["--project", "own", "depends", "add", "OWN-7", "OWN-6"],
+    );
+    ok(
+        &m.mac(),
+        &["--project", "own", "depends", "add", "OWN-9", "OWN-8"],
+    );
+    ok(
+        &m.mac(),
+        &["--project", "own", "depends", "add", "OWN-10", "OWN-9"],
+    );
+
+    // 1) Drop answer AFTER server stored POST /next-key (before PUT) — single task OWN-2.
+    faults
+        .drop_after_next_key
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ran = run(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-2",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(!ran.ok);
+    faults
+        .offline
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let resumed = ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-2",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(resumed.contains("OWN-2 -> studio/work/"), "{resumed}");
+
+    // 2) Drop answer AFTER server stored PUT — single task OWN-3.
+    faults
+        .drop_after_put
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ran = run(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-3",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(!ran.ok);
+    // Source task OWN-3 must still be present!
+    ok(&m.mac(), &["--project", "own", "show", "OWN-3"]);
+    faults
+        .offline
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    faults.clear_requests();
+    let resumed = ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-3",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(resumed.contains("OWN-3 -> studio/work/"), "{resumed}");
+    let retry_reqs = faults.take_requests();
+    assert!(
+        !retry_reqs
+            .iter()
+            .any(|(method, _)| method == "POST" || method == "PUT"),
+        "retry after stored PUT must not reserve a new key or PUT again: {retry_reqs:?}"
+    );
+
+    // 3) Kill server BETWEEN PUT (200 OK) and source removal — single task OWN-4.
+    faults
+        .kill_after_put_ok
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ran = run(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-4",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(!ran.ok);
+    // Source OWN-4 still exists and intent is at Written!
+    ok(&m.mac(), &["--project", "own", "show", "OWN-4"]);
+    faults
+        .offline
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let resumed = ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-4",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(resumed.contains("OWN-4 -> studio/work/"), "{resumed}");
+
+    // 4) Drop answer AFTER PUT for a 3-task linked group (OWN-5, OWN-6, OWN-7) -> resume finishes all 3 with links intact!
+    faults
+        .drop_after_put
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ran = run(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-7",
+            "OWN-6",
+            "OWN-5",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(!ran.ok);
+    faults
+        .offline
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let resumed = ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-7",
+            "OWN-6",
+            "OWN-5",
+            "--to",
+            "studio/work",
+            "--json",
+        ],
+    );
+    let val: Value = serde_json::from_str(&resumed).unwrap();
+    let moved4 = val["moved"].as_array().unwrap();
+    assert_eq!(moved4.len(), 3);
+    let k5 = moved4.iter().find(|x| x["from_key"] == "OWN-5").unwrap()["to_key"]
+        .as_str()
+        .unwrap();
+    let k6 = moved4.iter().find(|x| x["from_key"] == "OWN-6").unwrap()["to_key"]
+        .as_str()
+        .unwrap();
+    let k7 = moved4.iter().find(|x| x["from_key"] == "OWN-7").unwrap()["to_key"]
+        .as_str()
+        .unwrap();
+    let show_k7: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "studio/work", "show", k7, "--json"],
+    ))
+    .unwrap();
+    assert_eq!(show_k7["task"]["depends_on"][0]["key"], k6);
+    let show_k6: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "studio/work", "show", k6, "--json"],
+    ))
+    .unwrap();
+    assert_eq!(show_k6["task"]["depends_on"][0]["key"], k5);
+    let own_ls4: Value =
+        serde_json::from_str(&ok(&m.mac(), &["--project", "own", "ls", "--json"])).unwrap();
+    for moved_key in ["OWN-5", "OWN-6", "OWN-7"] {
+        assert!(
+            !own_ls4["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["key"] == moved_key),
+            "{moved_key} should be gone from own"
+        );
+    }
+
+    // 5) Kill server BETWEEN PUT and source removal for a 3-task linked group (OWN-8, OWN-9, OWN-10) -> resume finishes all 3!
+    faults
+        .kill_after_put_ok
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ran = run(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-10",
+            "OWN-9",
+            "OWN-8",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(!ran.ok);
+    faults
+        .offline
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let resumed = ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-10",
+            "OWN-9",
+            "OWN-8",
+            "--to",
+            "studio/work",
+            "--json",
+        ],
+    );
+    let val: Value = serde_json::from_str(&resumed).unwrap();
+    let moved5 = val["moved"].as_array().unwrap();
+    assert_eq!(moved5.len(), 3);
+    let k8 = moved5.iter().find(|x| x["from_key"] == "OWN-8").unwrap()["to_key"]
+        .as_str()
+        .unwrap();
+    let k9 = moved5.iter().find(|x| x["from_key"] == "OWN-9").unwrap()["to_key"]
+        .as_str()
+        .unwrap();
+    let k10 = moved5.iter().find(|x| x["from_key"] == "OWN-10").unwrap()["to_key"]
+        .as_str()
+        .unwrap();
+    let show_k10: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "studio/work", "show", k10, "--json"],
+    ))
+    .unwrap();
+    assert_eq!(show_k10["task"]["depends_on"][0]["key"], k9);
+    let show_k9: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "studio/work", "show", k9, "--json"],
+    ))
+    .unwrap();
+    assert_eq!(show_k9["task"]["depends_on"][0]["key"], k8);
+    let own_ls5: Value =
+        serde_json::from_str(&ok(&m.mac(), &["--project", "own", "ls", "--json"])).unwrap();
+    for moved_key in ["OWN-8", "OWN-9", "OWN-10"] {
+        assert!(
+            !own_ls5["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["key"] == moved_key),
+            "{moved_key} should be gone from own"
+        );
+    }
+
+    // 6) `--cancel` over a source: unreachable server refuses naming `--cancel --leave-copy`;
+    //    reachable server removes untouched copy in ONE conditional DELETE (zero GETs)!
+    faults
+        .kill_after_put_ok
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ran = run(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-11",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(!ran.ok);
+    // Server is still offline!
+    refused(
+        &m.mac(),
+        &["--project", "own", "transfer", "--cancel", "OWN-11"],
+        "--cancel --leave-copy",
+    );
+    faults
+        .offline
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    faults.clear_requests();
+    let cancelled = ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "--cancel",
+            "OWN-11",
+            "--json",
+        ],
+    );
+    let cval: Value = serde_json::from_str(&cancelled).unwrap();
+    assert_eq!(cval["cancelled"][0]["removed_target_copy"], true);
+    let cancel_reqs = faults.take_requests();
+    assert_eq!(
+        cancel_reqs.iter().filter(|(m, _)| m == "DELETE").count(),
+        1,
+        "cancel must send 1 conditional DELETE: {cancel_reqs:?}"
+    );
+    assert_eq!(
+        cancel_reqs
+            .iter()
+            .filter(|(m, p)| m == "GET" && p.contains("/tasks/"))
+            .count(),
+        0,
+        "cancel must NOT read task before DELETE: {cancel_reqs:?}"
+    );
+
+    // 7) Reserved key taken on server meanwhile -> retry stores under next free key without overwriting!
+    // Read exact OWN-12 task from `own` so revision matches verbatim.
+    let exact_own12 = {
+        let reg = cadet_registry::Registry::load_existing(m.mac()).unwrap();
+        let proj = reg.find("own").unwrap();
+        let lock = reg.lock_tasks(proj, |_| {}).unwrap();
+        let app = reg.open_local_app(proj, &lock).unwrap();
+        app.reconcile(0).unwrap();
+        app.get_by_key(&cadet_core::TaskKey::new("OWN", 12))
+            .unwrap()
+    };
+    let uid12 = exact_own12.uid.as_str().to_string();
+    // Add a task on the server so we know a live key on `work`.
+    let squatter_out = ok(
+        &m.studio(),
+        &["--project", "work", "add", "Server squatter"],
+    );
+    let squatter_key = squatter_out.split_whitespace().next().unwrap().to_string();
+    let now = jiff::Timestamp::now();
+    let mut planned_target = exact_own12.clone();
+    planned_target.key = cadet_core::TaskKey::parse(&squatter_key).unwrap();
+    planned_target.updated = now;
+    let intent12 = cadet_app::OpenTransfer {
+        version: 1,
+        uid: uid12.clone(),
+        source_project: "own".into(),
+        source_key: "OWN-12".into(),
+        source_revision: cadet_core::revision(&exact_own12).as_str().to_string(),
+        target_project: "studio/work".into(),
+        target_is_remote: true,
+        target_key: Some(squatter_key.clone()),
+        target_written_revision: None,
+        target_written_text_hash: None,
+        target_committed: false,
+        source_path: None,
+        source_text_hash: None,
+        source_text: None,
+        dropped_frontmatter_keys: vec![],
+        stage: cadet_app::TransferStage::Reserved,
+        state_override: None,
+        drop_fields: false,
+        dropped_fields: vec![],
+        state_mapped_from: None,
+        batch_uids: vec![uid12],
+        target_task: Some(cadet_app::SerializedTask::from_task(&planned_target)),
+        created_at: now.to_string(),
+    };
+    cadet_app::save_open_transfer(&m.mac().join("transfers"), &intent12).unwrap();
+
+    let moved12 = ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-12",
+            "--to",
+            "studio/work",
+            "--json",
+        ],
+    );
+    let m12: Value = serde_json::from_str(&moved12).unwrap();
+    let new_key = m12["moved"][0]["to_key"].as_str().unwrap();
+    assert_ne!(new_key, squatter_key, "must not overwrite squatter key");
+    let squatter_show = ok(&m.studio(), &["--project", "work", "show", &squatter_key]);
+    assert!(squatter_show.contains("Server squatter"), "{squatter_show}");
+    let fwd_show = ok(&m.mac(), &["--project", "own", "show", "OWN-12"]);
+    assert!(
+        fwd_show.contains(&format!("OWN-12 is now studio/work/{new_key}")),
+        "{fwd_show}"
+    );
+}
+
+#[test]
+fn transfer_300_tasks_to_source_counts_requests_and_preserves_all_tasks() {
+    let mut m = Machines::studio_only();
+    let faults = FaultState::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    m.addr = listener.local_addr().unwrap().to_string();
+    m.server = Some(start_fault_server(
+        m.studio(),
+        None,
+        Arc::clone(&faults),
+        listener,
+    ));
+    m.add_source("studio", &[]);
+
+    // Seed 300 tasks in local `own` (local-db or markdown — use local-db `bulk` for fast setup).
+    m.add_project(&m.mac(), "bulk", "local-db");
+    let mut keys = Vec::with_capacity(300);
+    {
+        let reg = cadet_registry::Registry::load_existing(m.mac()).unwrap();
+        let proj = reg.find("bulk").unwrap();
+        let lock = reg.lock_tasks(proj, |_| {}).unwrap();
+        let app = reg.open_local_app(proj, &lock).unwrap();
+        for i in 1..=300 {
+            let t = app.add(&format!("Bulk task {i}")).unwrap();
+            keys.push(t.key.to_string());
+        }
+    }
+
+    faults.clear_requests();
+    let start = std::time::Instant::now();
+    let mut args = vec!["--project", "bulk", "transfer"];
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    args.extend(key_refs);
+    args.extend(["--to", "studio/base", "--json"]);
+    let out = ok(&m.mac(), &args);
+    let elapsed = start.elapsed();
+
+    let val: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(val["moved"].as_array().unwrap().len(), 300);
+    assert!(val.get("failed").is_none());
+
+    let reqs = faults.take_requests();
+    let next_keys = reqs
+        .iter()
+        .filter(|(m, p)| m == "POST" && p.ends_with("/next-key"))
+        .count();
+    let puts = reqs
+        .iter()
+        .filter(|(m, p)| m == "PUT" && p.contains("/tasks/"))
+        .count();
+    let gets = reqs
+        .iter()
+        .filter(|(m, p)| m == "GET" && p.contains("/tasks/"))
+        .count();
+    assert_eq!(next_keys, 300, "total reqs: {}", reqs.len());
+    assert_eq!(puts, 300, "total reqs: {}", reqs.len());
+    assert_eq!(gets, 300, "total reqs: {}", reqs.len());
+    assert!(
+        reqs.len() <= 903,
+        "expected 902 HTTP requests for 300 tasks, got {} (elapsed {:?})",
+        reqs.len(),
+        elapsed
+    );
+
+    let srv_ls: Value =
+        serde_json::from_str(&ok(&m.studio(), &["--project", "base", "ls", "--json"])).unwrap();
+    assert_eq!(srv_ls["tasks"].as_array().unwrap().len(), 300);
+    let src_ls: Value =
+        serde_json::from_str(&ok(&m.mac(), &["--project", "bulk", "ls", "--json"])).unwrap();
+    assert_eq!(src_ls["tasks"].as_array().unwrap().len(), 0);
+}

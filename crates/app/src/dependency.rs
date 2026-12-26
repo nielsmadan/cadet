@@ -1,7 +1,7 @@
 use crate::{App, AppError};
 use cadet_core::{
-    BackendError, ChangeSet, Dependency, DependencyGraph, ForeignTask, ProjectConfig, Snapshot,
-    Task, TaskKey, TaskUid, TransferRecord,
+    BackendError, ChangeSet, Dependency, DependencyGraph, ForeignTask, ProjectConfig,
+    RemoteTransferLookup, Snapshot, Task, TaskKey, TaskUid, TransferRecord,
 };
 use cadet_store_sqlite::TaskSummary;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -56,6 +56,16 @@ pub trait ForeignProjectReader: Send + Sync {
     }
     fn is_allowed_in_source(&self, _project_id: &str) -> bool {
         true
+    }
+    fn is_remote_project(&self, _project_id: &str) -> bool {
+        false
+    }
+    fn lookup_transfer(
+        &self,
+        _project_id: &str,
+        _key: &TaskKey,
+    ) -> Result<Option<RemoteTransferLookup>, AppError> {
+        Ok(None)
     }
 }
 
@@ -1066,6 +1076,10 @@ impl App {
                     if let Some(resolved) = self.resolve_transferred_key(key)? {
                         return self.dependency_uid_from_transfer(&resolved);
                     }
+                } else if self.backend.is_remote() {
+                    if let Some(resolved) = self.resolve_transferred_key(key)? {
+                        return Ok(resolved.uid);
+                    }
                 } else if let Some(rec) = self
                     .backend
                     .list_transfers()?
@@ -1101,6 +1115,10 @@ impl App {
     ) -> Result<TaskUid, AppError> {
         match &resolved.destination {
             crate::transfer::TransferDestination::Live { .. } => Ok(resolved.uid.clone()),
+            crate::transfer::TransferDestination::Hidden => Err(AppError::Dependency(format!(
+                "{} moved to a project this server does not show",
+                resolved.from_key
+            ))),
             crate::transfer::TransferDestination::Remote { project, key } => {
                 Err(AppError::Dependency(format!(
                     "{} was transferred to `{project}` ({key}): prerequisites must be in a local project on this machine",
@@ -1154,6 +1172,10 @@ impl App {
                     if require_live {
                         if let Some(resolved) = self.resolve_transferred_key(key)? {
                             return self.dependency_uid_from_transfer(&resolved);
+                        }
+                    } else if self.backend.is_remote() {
+                        if let Some(resolved) = self.resolve_transferred_key(key)? {
+                            return Ok(resolved.uid);
                         }
                     } else if let Some(rec) = self
                         .backend
@@ -1213,6 +1235,13 @@ impl App {
                     }
                     let followed = self.follow_transfer_record(rec)?;
                     return self.dependency_uid_from_transfer(&followed);
+                }
+                if let Some(lookup) = reader.lookup_transfer(&resolved_id, key)? {
+                    let resolved = self.resolved_from_remote_lookup(&resolved_id, lookup);
+                    if !require_live {
+                        return Ok(resolved.uid);
+                    }
+                    return self.dependency_uid_from_transfer(&resolved);
                 }
                 let ci_hint = snap
                     .tasks
@@ -1280,6 +1309,13 @@ impl App {
                     }
                     let followed = self.follow_transfer_record(rec)?;
                     return self.dependency_uid_from_transfer(&followed);
+                }
+                if let Some(lookup) = reader.lookup_transfer(&only.id, key)? {
+                    let resolved = self.resolved_from_remote_lookup(&only.id, lookup);
+                    if !require_live {
+                        return Ok(resolved.uid);
+                    }
+                    return self.dependency_uid_from_transfer(&resolved);
                 }
                 let ci = snap
                     .tasks

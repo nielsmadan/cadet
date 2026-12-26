@@ -235,7 +235,7 @@ enum Cmd {
         /// Task keys or their numbers. Titles are refused
         #[arg(required = true)]
         keys: Vec<String>,
-        /// Target local project (e.g. `cadet`)
+        /// Target project (e.g. `cadet` or `studio/cadet`)
         #[arg(long, required_unless_present = "cancel", conflicts_with = "cancel")]
         to: Option<String>,
         /// Preview what would move and what does not fit without changing anything
@@ -1248,25 +1248,34 @@ fn render_transferred_show(
             task,
         } => {
             let mut stderr = Vec::new();
-            let (live_task, deps, warnings) = match find_project(reg, &target_id)? {
-                Some(target_project) => {
-                    let lock = lock_project(reg, &target_project)?;
-                    type LiveDetail = (Task, Vec<Dependency>, Vec<String>);
-                    let res = (|| -> Result<LiveDetail, Box<dyn std::error::Error>> {
-                        let app =
-                            open_app_with_remote(reg, &target_project, &lock, None, &mut stderr)?;
-                        let report = app.reconcile(now)?;
-                        let warnings = collect_reconcile_warnings(&report, &mut stderr);
-                        collect_warnings(&app, &mut stderr);
-                        let live = app.get_by_uid(&resolved.uid)?.unwrap_or(*task);
-                        let deps = app.task_dependencies(&live)?;
-                        Ok((live, deps, warnings))
-                    })();
-                    drop(lock);
-                    output::write_stderr_lines(&stderr);
-                    res?
+            let (live_task, deps, warnings) = if resolved.from_standalone_remote {
+                (*task, Vec::new(), Vec::new())
+            } else {
+                match find_project(reg, &target_id)? {
+                    Some(target_project) => {
+                        let lock = lock_project(reg, &target_project)?;
+                        type LiveDetail = (Task, Vec<Dependency>, Vec<String>);
+                        let res = (|| -> Result<LiveDetail, Box<dyn std::error::Error>> {
+                            let app = open_app_with_remote(
+                                reg,
+                                &target_project,
+                                &lock,
+                                None,
+                                &mut stderr,
+                            )?;
+                            let report = app.reconcile(now)?;
+                            let warnings = collect_reconcile_warnings(&report, &mut stderr);
+                            collect_warnings(&app, &mut stderr);
+                            let live = app.get_by_uid(&resolved.uid)?.unwrap_or(*task);
+                            let deps = app.task_dependencies(&live)?;
+                            Ok((live, deps, warnings))
+                        })();
+                        drop(lock);
+                        output::write_stderr_lines(&stderr);
+                        res?
+                    }
+                    None => (*task, Vec::new(), Vec::new()),
                 }
-                None => (*task, Vec::new(), Vec::new()),
             };
             let _ = target_key;
             let stdout = format_show(
@@ -1291,42 +1300,63 @@ fn render_transferred_show(
                 )
                 .into());
             };
+            enum RemoteHopOutcome {
+                Rendered(String),
+                Follow(cadet_app::ResolvedTransfer),
+                Missing,
+            }
             let lock = lock_project(reg, &target_project)?;
             let mut stderr = Vec::new();
-            let res = (|| -> Result<String, Box<dyn std::error::Error>> {
+            let res = (|| -> Result<RemoteHopOutcome, Box<dyn std::error::Error>> {
                 let app = open_app_with_remote(reg, &target_project, &lock, None, &mut stderr)?;
                 let report = app.reconcile(now)?;
                 let warnings = collect_reconcile_warnings(&report, &mut stderr);
                 collect_warnings(&app, &mut stderr);
-                let live = app.get_by_uid(&resolved.uid)?.ok_or_else(|| {
-                    format!(
-                        "{from_key} moved to {target_id}/{target_key}, where it is no longer present"
-                    )
-                })?;
-                let deps = app.task_dependencies(&live)?;
-                format_show(
-                    &target_id,
-                    &live,
-                    &deps,
-                    json,
-                    false,
-                    None,
-                    warnings,
-                    Some((&from_project, &from_key)),
-                )
+                if let Some(live) = app.get_by_uid(&resolved.uid)? {
+                    let deps = app.task_dependencies(&live)?;
+                    return Ok(RemoteHopOutcome::Rendered(format_show(
+                        &target_id,
+                        &live,
+                        &deps,
+                        json,
+                        false,
+                        None,
+                        warnings,
+                        Some((&from_project, &from_key)),
+                    )?));
+                }
+                if let Some(mut further) = app.resolve_transferred_key(&target_key)?
+                    && further.uid == resolved.uid
+                {
+                    further.from_project = from_project.clone();
+                    further.from_key = from_key.clone();
+                    return Ok(RemoteHopOutcome::Follow(further));
+                }
+                Ok(RemoteHopOutcome::Missing)
             })();
             drop(lock);
             output::write_stderr_lines(&stderr);
             match res {
-                Ok(stdout) => {
+                Ok(RemoteHopOutcome::Rendered(stdout)) => {
                     output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None))
                 }
+                Ok(RemoteHopOutcome::Follow(further)) => {
+                    render_transferred_show(reg, further, json, now)
+                }
+                Ok(RemoteHopOutcome::Missing) => Err(format!(
+                    "{from_key} moved to {target_id}/{target_key}, where it is no longer present"
+                )
+                .into()),
                 Err(e) => Err(format!(
                     "{from_key} moved to {target_id}/{target_key}, which cannot be read: {e}"
                 )
                 .into()),
             }
         }
+        TransferDestination::Hidden => Err(format!(
+            "{from_key} moved to a project this server does not show"
+        )
+        .into()),
         TransferDestination::DeletedAt {
             project: target_id,
             key: target_key,
@@ -2997,6 +3027,7 @@ fn run_in_project(
                         && (!target_key
                             .prefix
                             .eq_ignore_ascii_case(&app.load_project()?.prefix)
+                            || project.backend == BackendKind::Remote
                             || app
                                 .list_transfers()?
                                 .records
@@ -3014,11 +3045,12 @@ fn run_in_project(
                         && let Ok(num) = num_str.parse::<u32>()
                         && let target_key = TaskKey::new(app.load_project()?.prefix, num)
                         && !app.has_key(&target_key)?
-                        && app
-                            .list_transfers()?
-                            .records
-                            .iter()
-                            .any(|r| r.from_key == target_key)
+                        && (project.backend == BackendKind::Remote
+                            || app
+                                .list_transfers()?
+                                .records
+                                .iter()
+                                .any(|r| r.from_key == target_key))
                     {
                         if add {
                             app.dependency_target(&target_key)?

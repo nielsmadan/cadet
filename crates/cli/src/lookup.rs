@@ -27,12 +27,23 @@ fn resolve(app: &App, raw: &str, titles: Titles) -> Result<TaskKey, Error> {
         Some(key) => Ok(key),
         None => {
             if let Some(moved) = lookup_transferred(app, raw)? {
-                let (dest_project, dest_key) = moved.last_known();
-                return Err(format!(
-                    "{} moved to {dest_project}/{dest_key} — run this command in project `{dest_project}` with key {dest_key}",
-                    moved.from_key
-                )
-                .into());
+                return match moved.last_known() {
+                    Some((dest_project, dest_key)) if moved.from_standalone_remote => Err(format!(
+                        "{} moved to project `{dest_project}` ({dest_key}) on that remote server",
+                        moved.from_key
+                    )
+                    .into()),
+                    Some((dest_project, dest_key)) => Err(format!(
+                        "{} moved to {dest_project}/{dest_key} — run this command in project `{dest_project}` with key {dest_key}",
+                        moved.from_key
+                    )
+                    .into()),
+                    None => Err(format!(
+                        "{} moved to a project this server does not show",
+                        moved.from_key
+                    )
+                    .into()),
+                };
             }
             Ok(find(
                 raw,

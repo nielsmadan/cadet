@@ -8,12 +8,12 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
-use cadet_core::{Revision, Task, TaskUid, WriteOperation, revision};
+use cadet_core::{Revision, Task, TaskKey, TaskUid, WriteOperation, revision};
 use cadet_remote_protocol::{
     COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
     HealthResponse, NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto,
-    PutTaskRequest, PutTaskResponse, ScanResponse, TaskDto, UNRECORDED_HEADER, UnownedResponse,
-    UpdateProjectConfigRequest,
+    PutTaskRequest, PutTaskResponse, ScanResponse, TaskDto, TransferLookupResponse,
+    UNRECORDED_HEADER, UnownedResponse, UpdateProjectConfigRequest,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -201,6 +201,10 @@ pub fn build_router(state: AppState) -> Router {
             "/projects/{project_id}/tasks/{uid}",
             get(get_task).put(put_task).delete(delete_task),
         )
+        .route(
+            "/projects/{project_id}/transfers/{key}",
+            get(lookup_transfer),
+        )
         .route("/projects/{project_id}/unowned", get(unowned_tasks))
         .fallback(|| async {
             ApiError::new(
@@ -282,6 +286,7 @@ async fn get_project_config(
             config_toml: record.config_toml,
             version: record.config_version,
             checks_operations: state.storage.checks_operations(),
+            supports_transfer: state.storage.supports_transfer(),
         }),
     ))
 }
@@ -303,6 +308,7 @@ async fn update_project_config(
             config_toml: record.config_toml,
             version: record.config_version,
             checks_operations: state.storage.checks_operations(),
+            supports_transfer: state.storage.supports_transfer(),
         }),
     ))
 }
@@ -396,12 +402,22 @@ async fn put_task(
             ),
         ));
     }
+    if let Some(ref from) = body.transfer_from
+        && !cadet_core::is_valid_transfer_from(from)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BadRequest,
+            "invalid transfer source label",
+        ));
+    }
     let expected = body.expected_revision.map(Revision::from_raw);
     let intent = WriteIntent {
         command: command_of(&headers),
         operation: body.operation.map(WriteOperation::from),
         normalize_due_spelling: body.normalize_due_spelling,
         set: body.set,
+        transfer_from: body.transfer_from,
     };
     let (rev, written) = state
         .storage
@@ -447,6 +463,38 @@ async fn unowned_tasks(
     Ok(Json(UnownedResponse {
         uids: uids.into_iter().map(|u| u.as_str().to_string()).collect(),
     }))
+}
+
+async fn lookup_transfer(
+    State(state): State<AppState>,
+    Path((project_id, raw_key)): Path<(String, String)>,
+) -> Result<Json<TransferLookupResponse>, ApiError> {
+    if !cadet_core::is_safe_transfer_key_raw(&raw_key) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BadRequest,
+            "invalid task key",
+        ));
+    }
+    let key = TaskKey::parse(&raw_key).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BadRequest,
+            format!("invalid task key `{raw_key}`"),
+        )
+    })?;
+    let found = state
+        .storage
+        .lookup_transfer(&project_id, key.clone())
+        .await?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                ErrorCode::NotFound,
+                format!("no transfer record for {key}"),
+            )
+        })?;
+    Ok(Json(found))
 }
 
 fn project_summary(p: ProjectRecord) -> ProjectSummaryDto {

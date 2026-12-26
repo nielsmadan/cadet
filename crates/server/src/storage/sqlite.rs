@@ -5,9 +5,9 @@ use super::{
 use cadet_core::{
     FieldType, FieldValue, Priority, ProjectConfig, Revision, Task, TaskKey, TaskUid,
     fieldcodec::{coerce_stored_field, encode_field},
-    revision,
+    is_valid_transfer_from, revision, validate_task,
 };
-use cadet_remote_protocol::validate_project_id;
+use cadet_remote_protocol::{TransferLookupResponse, validate_project_id};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -241,6 +241,35 @@ fn written(seq: i64) -> Written {
 }
 
 impl Storage for SqliteStorage {
+    fn supports_transfer(&self) -> bool {
+        true
+    }
+
+    fn lookup_transfer(
+        &self,
+        project_id: &str,
+        _key: TaskKey,
+    ) -> BoxFuture<'_, Result<Option<TransferLookupResponse>, StorageError>> {
+        let project_id = project_id.to_string();
+        Box::pin(async move {
+            self.with_reader(move |conn| {
+                let exists: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM projects WHERE id = ?1",
+                        params![project_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(internal_err)?;
+                if exists.is_none() {
+                    return Err(StorageError::ProjectNotFound(project_id));
+                }
+                Ok(None)
+            })
+            .await
+        })
+    }
+
     fn health_check(&self) -> BoxFuture<'_, Result<(), StorageError>> {
         Box::pin(async move {
             self.with_writer(|conn| {
@@ -517,9 +546,9 @@ impl Storage for SqliteStorage {
     fn put_task(
         &self,
         project_id: &str,
-        task: Task,
+        mut task: Task,
         expected: Option<Revision>,
-        _intent: WriteIntent,
+        intent: WriteIntent,
     ) -> BoxFuture<'_, Result<(Revision, Written), StorageError>> {
         let project_id = project_id.to_string();
         Box::pin(async move {
@@ -544,6 +573,81 @@ impl Storage for SqliteStorage {
                         .ok_or(StorageError::RevisionMismatch)?;
                     if &revision(&current) != want {
                         return Err(StorageError::RevisionMismatch);
+                    }
+                } else if let Some(from) = intent.transfer_from.as_deref() {
+                    if !is_valid_transfer_from(from) {
+                        return Err(StorageError::BadRequest(
+                            "invalid transfer source label".into(),
+                        ));
+                    }
+                    task.renumbered_from = None;
+                    task.possible_duplicate_of = None;
+                    if task.key.prefix != cfg.prefix {
+                        return Err(StorageError::Conflict(format!(
+                            "this project's keys start with `{}`, not `{}`",
+                            cfg.prefix, task.key.prefix
+                        )));
+                    }
+                    validate_task(&task, &cfg)
+                        .map_err(|e| StorageError::BadRequest(e.to_string()))?;
+                    if let Some(current) = load_task_tx(&tx, &project_id, &task.uid, &cfg)? {
+                        let mut probe = task.clone();
+                        probe.key = current.key.clone();
+                        probe.renumbered_from = current.renumbered_from.clone();
+                        probe.possible_duplicate_of = current.possible_duplicate_of.clone();
+                        if current.key.prefix == task.key.prefix
+                            && revision(&probe) == revision(&current)
+                        {
+                            return Ok((revision(&current), written(change_seq)));
+                        }
+                        return Err(StorageError::RevisionMismatch);
+                    }
+                    let other_proj: Option<String> = tx
+                        .query_row(
+                            "SELECT project_id FROM tasks WHERE uid = ?1 AND project_id != ?2 LIMIT 1",
+                            params![task.uid.as_str(), project_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(internal_err)?;
+                    if let Some(other) = other_proj {
+                        return Err(StorageError::Conflict(format!(
+                            "cannot transfer {}: task UID already exists in `{other}`",
+                            task.uid.as_str()
+                        )));
+                    }
+                    let key_holder: Option<String> = tx
+                        .query_row(
+                            "SELECT uid FROM tasks
+                             WHERE project_id = ?1 AND key_prefix = ?2 AND key_num = ?3
+                             LIMIT 1",
+                            params![project_id, task.key.prefix, i64::from(task.key.number)],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(internal_err)?;
+                    if key_holder.is_some() {
+                        let max_used: i64 = tx
+                            .query_row(
+                                "SELECT COALESCE(MAX(key_num), 0) FROM tasks
+                                 WHERE project_id = ?1 AND key_prefix = ?2",
+                                params![project_id, cfg.prefix],
+                                |r| r.get(0),
+                            )
+                            .map_err(internal_err)?;
+                        let base = u32::try_from(high_water.max(max_used)).map_err(|_| {
+                            StorageError::KeySpaceExhausted(format!(
+                                "key space exhausted for prefix `{}`",
+                                cfg.prefix
+                            ))
+                        })?;
+                        let next = base.checked_add(1).ok_or_else(|| {
+                            StorageError::KeySpaceExhausted(format!(
+                                "key space exhausted for prefix `{}`",
+                                cfg.prefix
+                            ))
+                        })?;
+                        task.key = TaskKey::new(cfg.prefix.clone(), next);
                     }
                 }
 

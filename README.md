@@ -123,44 +123,50 @@ that were written and exits nonzero.
 
 ## Transferring tasks
 
-Move one or more tasks to another local project while preserving each task's `uid`, `created`
-timestamp, and cross-project prerequisites (`cadet mv` changes a task's workflow state; `cadet
-transfer` moves tasks between projects):
+Move one or more tasks to another project on this machine or to a project of a configured source
+(`<source>/<project>` or a standalone remote project) while preserving each task's `uid`, `created`
+timestamp, and prerequisites (`cadet mv` changes a task's workflow state; `cadet transfer` moves
+tasks between projects):
 
 ```bash
 cadet transfer DEMO-1 DEMO-2 --to work --dry-run
 cadet transfer DEMO-1 DEMO-2 --to work
+cadet transfer DEMO-1 --to studio/work
 cadet transfer DEMO-3 --to work --state todo --drop-fields
 ```
 
 Every named task is checked before the first is moved. Markdown-to-Markdown transfers keep
 unmanaged frontmatter keys, nested maps, comments, and non-standard priorities intact (and refuse
 duplicate or quoted built-in frontmatter keys, or any file whose spliced Markdown would not round-trip
-to the planned task). When moving to `local-db` (or from `local-db` with undeclared fields), every
-frontmatter entry must be readable without loss (one-line scalars, one-line or single-line-item
-block lists, each key once, parseable timestamps for `created`/`updated`, and valid `depends_on`
-lists); unreadable or undeclared custom fields are listed and refused until `--drop-fields` is
-passed, while unreadable built-in keys (`title`, `created`, `state`, `uid`, `key`, `tags`,
-`depends_on`, `due`) are refused even with `--drop-fields` until rewritten. If a task's state,
-fields, or unmanaged data do not fit the target project, the command lists the mismatches by task
-and refuses until you pass `--state <state>` and/or `--drop-fields`. Claimed tasks keep their
-`owner`, and the preview says so.
+to the planned task). When moving to `local-db` or to a remote project (or from `local-db` with
+undeclared fields), every frontmatter entry must be readable without loss (one-line scalars,
+one-line or single-line-item block lists, each key once, parseable timestamps for `created`/`updated`,
+and valid `depends_on` lists); unreadable or undeclared custom fields are listed and refused until
+`--drop-fields` is passed, while unreadable built-in keys (`title`, `created`, `state`, `uid`, `key`,
+`tags`, `depends_on`, `due`) are refused even with `--drop-fields` until rewritten. If a task's
+state, fields, or unmanaged data do not fit the target project, the command lists the mismatches by
+task and refuses until you pass `--state <state>` and/or `--drop-fields`. Claimed tasks keep their
+`owner`, and the preview says so. Links across machines are refused (naming both tasks) unless the
+linked tasks are moved together; moving from a remote project or between two projects of a source
+must be run on the machine that hosts that source.
 
 The moved task gets the next key in the target project. Its old key stays recorded in the source
 project's own data (`transferred/<KEY>.toml` in Markdown projects, or the `transfers` table in
 `local-db`) and is never handed out to a new task, even after deleting `index.db`. `cadet show
-<old key>` follows single or multi-hop transfers, prints `<OLD> is now <project>/<NEW>`, and
-shows the live task (and `depends add`/`remove` follows old keys too); mutating commands on an
-old key refuse and name its new location.
+<old key>` follows single or multi-hop transfers (including across a configured source, refusing
+without leaking names if the server hides the destination project), prints `<OLD> is now
+<project>/<NEW>`, and shows the live task (and `depends add`/`remove` follows old keys too);
+mutating commands on an old key refuse and name its new location.
 
 Each transfer writes a crash-safe intent under `<cadet home>/transfers/` before modifying the
-target or source. If interrupted at any point, re-running the same `cadet transfer` command
-finishes it; while open, the source task cannot be changed or claimed, `cadet doctor` reports the
-open transfer, and `cadet transfer --cancel <KEY>` rolls back an unfinished move whose source is
-still intact and whose target copy has not been edited (pass `--cancel --leave-copy <KEY>` if the
-target project is gone and you need to close the transfer and keep the source). `cadet undo`
-refuses to revert a transfer (which would otherwise leave a second copy) and prints the reverse
-`cadet transfer` command instead.
+target or source. If interrupted or disconnected at any point, re-running the same `cadet transfer`
+command finishes it without creating duplicate copies or overwriting unrelated tasks; while open,
+the source task cannot be changed or claimed, `cadet doctor` reports the open transfer, and `cadet
+transfer --cancel <KEY>` rolls back an unfinished move whose source is still intact and whose target
+copy has not been edited (pass `--cancel --leave-copy <KEY>` if the target project or server is
+gone or unreachable and you need to close the transfer and keep the source). `cadet undo` refuses
+to revert a transfer (which would otherwise leave a second copy), naming the reverse `cadet
+transfer` command for local transfers or instructing manual cleanup for remote ones.
 
 ## Claiming work
 

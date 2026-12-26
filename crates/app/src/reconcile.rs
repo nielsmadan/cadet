@@ -636,7 +636,23 @@ impl App {
     }
 
     pub fn reconcile(&self, now_ms: i64) -> Result<ReconcileReport, AppError> {
-        let report = self.reconcile_with(now_ms, false, false)?;
+        self.reconcile_with_config(now_ms, None)
+    }
+
+    pub fn reconcile_with_config(
+        &self,
+        now_ms: i64,
+        preloaded_cfg: Option<&ProjectConfig>,
+    ) -> Result<ReconcileReport, AppError> {
+        let empty = std::collections::BTreeSet::new();
+        let report = self.reconcile_with_options_and_config(
+            now_ms,
+            false,
+            false,
+            true,
+            &empty,
+            preloaded_cfg,
+        )?;
         if self.backend.has_authoritative_snapshots() && report.scan_rejected.is_none() {
             self.index.record_sync(&self.project, now_ms)?;
         }
@@ -701,6 +717,25 @@ impl App {
         warn_held_writes: bool,
         accepted_missing: &std::collections::BTreeSet<TaskUid>,
     ) -> Result<ReconcileReport, AppError> {
+        self.reconcile_with_options_and_config(
+            now_ms,
+            force_adopt,
+            immediate_deletion,
+            warn_held_writes,
+            accepted_missing,
+            None,
+        )
+    }
+
+    fn reconcile_with_options_and_config(
+        &self,
+        now_ms: i64,
+        force_adopt: bool,
+        immediate_deletion: bool,
+        warn_held_writes: bool,
+        accepted_missing: &std::collections::BTreeSet<TaskUid>,
+        preloaded_cfg: Option<&ProjectConfig>,
+    ) -> Result<ReconcileReport, AppError> {
         self.clear_cached_dependency_snapshot();
         self.cache_complete
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -741,14 +776,21 @@ impl App {
                 deletes,
                 cursor,
             } => {
-                return self.apply_delta(upserts, deletes, cursor, now_ms);
+                return self.apply_delta(upserts, deletes, cursor, now_ms, preloaded_cfg);
             }
         };
-        let cfg = self.backend.load_project()?;
+        let owned_cfg;
+        let cfg = match preloaded_cfg {
+            Some(cfg) => cfg,
+            None => {
+                owned_cfg = self.backend.load_project()?;
+                &owned_cfg
+            }
+        };
         let cfg_toml = cfg.render_toml();
         if self.backend.snapshots_are_complete_truth() && snap.complete {
             return self.apply_authoritative_snapshot(
-                &cfg,
+                cfg,
                 &cfg_toml,
                 snap,
                 parsed,
@@ -1308,8 +1350,16 @@ impl App {
         deletes: Vec<TaskUid>,
         cursor: Cursor,
         now_ms: i64,
+        preloaded_cfg: Option<&ProjectConfig>,
     ) -> Result<ReconcileReport, AppError> {
-        let cfg = self.backend.load_project()?;
+        let owned_cfg;
+        let cfg = match preloaded_cfg {
+            Some(cfg) => cfg,
+            None => {
+                owned_cfg = self.backend.load_project()?;
+                &owned_cfg
+            }
+        };
         let cfg_toml = cfg.render_toml();
         let prefix = cfg.prefix.as_str();
         let max_transferred = self

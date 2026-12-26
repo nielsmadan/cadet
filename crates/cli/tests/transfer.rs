@@ -757,7 +757,7 @@ fn doctor_reports_open_transfers_malformed_records_and_reused_keys() {
 }
 
 #[test]
-fn refuse_transfer_from_or_to_remote_project_and_source_backed_projects() {
+fn refuse_transfer_from_remote_project_and_source_backed_projects() {
     let h = Home::new();
     h.add_markdown("local", "LOC");
     h.ok(Some("local"), &["add", "Local task"]);
@@ -781,17 +781,11 @@ fn refuse_transfer_from_or_to_remote_project_and_source_backed_projects() {
         &["transfer", "PRJ-1", "--to", "local"],
         "machine that hosts source `remote-srv`",
     );
-    // Local -> remote target is refused until remote-target PR lands.
+    // Between two projects of a source from another machine is refused naming the host of the source.
     h.fail(
-        Some("local"),
-        &["transfer", "LOC-1", "--to", "srv/proj"],
-        "not supported yet",
-    );
-    // Source-backed `<source>/<project>` target is refused cleanly without touching tokens/network.
-    h.fail(
-        Some("local"),
-        &["transfer", "LOC-1", "--to", "remote-srv/other"],
-        "not supported yet",
+        Some("remote-srv/other"),
+        &["transfer", "PRJ-1", "--to", "remote-srv/dest"],
+        "machine that hosts source `remote-srv`",
     );
 }
 

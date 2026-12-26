@@ -127,6 +127,7 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 | Current | Standalone or older | Works as before. A claim on a task with prerequisites warns that the server did not recheck them |
 | Before `set` was added | Configured projects | Works. A value the server cannot read stays in the file when the client sets the field to what it already reads as, such as `priority=normal` over `High` or `tags=` over unreadable tags; any other value replaces it |
 | Current | Before `set` was added | Works. The server still replaces values it cannot read on every write, as it did |
+| Current | Before `transfer` was added (`supports_transfer = false`) | Normal commands work. `cadet transfer` checks `supports_transfer` fresh (without `If-None-Match`) and refuses before writing anything, asking to update `cadet-server` on the server |
 
 ## Architecture
 
@@ -312,14 +313,18 @@ replace `cadet.db` with the backup, and start `cadet-server` again.
 | `POST /v1/projects/{project_id}/next-key` | Bearer | Allocates next key number for project prefix (`200`, `400`, `404`, `409`) |
 | `GET /v1/projects/{project_id}/scan` | Bearer | Returns `Snapshot` or `Delta` given optional `?since=<cursor>` (`200`, `404`) |
 | `GET /v1/projects/{project_id}/tasks/{uid}` | Bearer | Fetches one task and its revision (`200`, `400`, `404`) |
-| `PUT /v1/projects/{project_id}/tasks/{uid}` | Bearer | Upserts a task with optional `expected_revision` CAS (`200`, `400`, `404`, `409`) |
+| `PUT /v1/projects/{project_id}/tasks/{uid}` | Bearer | Upserts a task with optional `expected_revision` CAS and optional `transfer_from` for idempotent transfers (`200`, `400`, `404`, `409`) |
 | `DELETE /v1/projects/{project_id}/tasks/{uid}` | Bearer | Deletes a task with optional `?expected_revision=<rev>` (`204`, `400`, `404`, `409`) |
 | `GET /v1/projects/{project_id}/unowned` | Bearer | Lists task UIDs missing optional string `owner` field (`200`, `404`, `422`) |
+| `GET /v1/projects/{project_id}/transfers/{key}` | Bearer | Resolves an old key recorded by a transfer (`200` `TransferLookupResponse`, `400`, `404`; unserved destinations return `hidden`) |
 
 With configured projects, any project route can answer `503`, `POST /v1/projects` and
 `PUT …/config` answer `409`, and `GET /v1/projects` leaves out a project that is unavailable.
 `ProjectConfigResponse.checks_operations` tells a client that the server checks the `operation`
-sent with a task `PUT`.
+sent with a task `PUT`, and `ProjectConfigResponse.supports_transfer` tells a client that the
+server handles `PutTaskRequest.transfer_from` (idempotent create ignoring key number, key
+reallocation if the reserved key was taken meanwhile, duplicate-UID rejection across projects,
+and `cadet-transfer` safety-net commits) and `GET …/transfers/{key}`.
 
 A client may send `X-Cadet-Command: <ULID>` with a task `PUT` or `DELETE`, using one value for all
 requests of one command. Configured Markdown projects record it, so one `cadet undo` on the

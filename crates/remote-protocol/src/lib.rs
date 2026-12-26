@@ -58,6 +58,8 @@ pub struct ProjectConfigResponse {
     pub version: i64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checks_operations: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_transfer: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +289,8 @@ pub struct PutTaskRequest {
     pub normalize_due_spelling: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub set: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_from: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +323,55 @@ pub enum ScanResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnownedResponse {
     pub uids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferHopDto {
+    pub project: String,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TransferLookupResponse {
+    Live {
+        uid: String,
+        from_key: String,
+        project: String,
+        key: String,
+        task: Box<TaskDto>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hops: Vec<TransferHopDto>,
+    },
+    Hidden {
+        uid: String,
+        from_key: String,
+    },
+    Deleted {
+        uid: String,
+        from_key: String,
+        project: String,
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hops: Vec<TransferHopDto>,
+    },
+    Unreadable {
+        uid: String,
+        from_key: String,
+        project: String,
+        key: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hops: Vec<TransferHopDto>,
+    },
+    RecordedOnly {
+        uid: String,
+        from_key: String,
+        project: String,
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hops: Vec<TransferHopDto>,
+    },
 }
 
 pub fn validate_project_id(id: &str) -> Result<(), String> {
@@ -535,5 +588,85 @@ mod tests {
         assert!(validate_project_id("a\\b").is_err());
         assert!(validate_project_id("a b").is_err());
         assert!(validate_project_id("café").is_err());
+    }
+
+    #[test]
+    fn transfer_protocol_types_round_trip_and_default_old_payloads() {
+        let old_cfg: ProjectConfigResponse =
+            serde_json::from_str(r#"{"config_toml":"[project]","version":1}"#).unwrap();
+        assert!(!old_cfg.checks_operations);
+        assert!(!old_cfg.supports_transfer);
+
+        let new_cfg = ProjectConfigResponse {
+            config_toml: "[project]".into(),
+            version: 2,
+            checks_operations: true,
+            supports_transfer: true,
+        };
+        let cfg_json = serde_json::to_string(&new_cfg).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ProjectConfigResponse>(&cfg_json).unwrap(),
+            new_cfg
+        );
+
+        let dto = TaskDto::from(&full_task());
+        let put = PutTaskRequest {
+            task: dto.clone(),
+            expected_revision: None,
+            operation: Some(WriteOperationDto::Edit),
+            normalize_due_spelling: true,
+            set: BTreeSet::new(),
+            transfer_from: Some("work/WRK-1".into()),
+        };
+        let put_json = serde_json::to_string(&put).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PutTaskRequest>(&put_json).unwrap(),
+            put
+        );
+
+        let responses = vec![
+            TransferLookupResponse::Live {
+                uid: dto.uid.clone(),
+                from_key: "OLD-1".into(),
+                project: "target".into(),
+                key: "TGT-2".into(),
+                task: Box::new(dto.clone()),
+                hops: vec![TransferHopDto {
+                    project: "target".into(),
+                    key: "TGT-2".into(),
+                }],
+            },
+            TransferLookupResponse::Hidden {
+                uid: dto.uid.clone(),
+                from_key: "OLD-1".into(),
+            },
+            TransferLookupResponse::Deleted {
+                uid: dto.uid.clone(),
+                from_key: "OLD-1".into(),
+                project: "target".into(),
+                key: "TGT-2".into(),
+                hops: Vec::new(),
+            },
+            TransferLookupResponse::Unreadable {
+                uid: dto.uid.clone(),
+                from_key: "OLD-1".into(),
+                project: "target".into(),
+                key: "TGT-2".into(),
+                reason: "incomplete".into(),
+                hops: Vec::new(),
+            },
+            TransferLookupResponse::RecordedOnly {
+                uid: dto.uid,
+                from_key: "OLD-1".into(),
+                project: "target".into(),
+                key: "TGT-2".into(),
+                hops: Vec::new(),
+            },
+        ];
+        for resp in responses {
+            let encoded = serde_json::to_string(&resp).unwrap();
+            let decoded: TransferLookupResponse = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, resp);
+        }
     }
 }

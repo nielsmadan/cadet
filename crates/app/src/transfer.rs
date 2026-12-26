@@ -1,4 +1,5 @@
 use crate::reconcile::{App, AppError};
+use crate::serve::same_transferred_task_ignoring_key;
 use crate::write::{validate_blocked_entry, validate_due};
 use cadet_core::*;
 use cadet_store_sqlite::TaskSummary;
@@ -670,6 +671,7 @@ pub enum TransferDestination {
         project: String,
         key: TaskKey,
     },
+    Hidden,
     DeletedAt {
         project: String,
         key: TaskKey,
@@ -692,16 +694,18 @@ pub struct ResolvedTransfer {
     pub uid: TaskUid,
     pub hops: Vec<TransferHop>,
     pub destination: TransferDestination,
+    pub from_standalone_remote: bool,
 }
 
 impl ResolvedTransfer {
-    pub fn last_known(&self) -> (&str, &TaskKey) {
+    pub fn last_known(&self) -> Option<(&str, &TaskKey)> {
         match &self.destination {
             TransferDestination::Live { project, key, .. }
             | TransferDestination::Remote { project, key }
             | TransferDestination::DeletedAt { project, key }
             | TransferDestination::Unreadable { project, key, .. }
-            | TransferDestination::RecordedOnly { project, key } => (project.as_str(), key),
+            | TransferDestination::RecordedOnly { project, key } => Some((project.as_str(), key)),
+            TransferDestination::Hidden => None,
         }
     }
 }
@@ -721,6 +725,11 @@ pub enum SourceRemovalOutcome {
     Removed,
     AlreadyRemoved,
     SourceChanged(Box<Task>),
+}
+
+enum RemoteWriteOutcome {
+    Existing(Box<Task>),
+    Put { revision: Revision },
 }
 
 #[derive(Debug)]
@@ -1090,6 +1099,16 @@ pub fn reverse_transfer_notice(
     to_project: &str,
     to_keys: &[TaskKey],
 ) -> String {
+    reverse_transfer_notice_with_remote(side, from_project, to_project, to_keys, false)
+}
+
+pub fn reverse_transfer_notice_with_remote(
+    side: &str,
+    from_project: &str,
+    to_project: &str,
+    to_keys: &[TaskKey],
+    target_is_remote: bool,
+) -> String {
     let keys_arg: String = to_keys
         .iter()
         .map(TaskKey::to_string)
@@ -1098,6 +1117,9 @@ pub fn reverse_transfer_notice(
     let quoted_to = shell_quote_arg(to_project);
     let quoted_from = shell_quote_arg(from_project);
     match side {
+        "source" if target_is_remote => format!(
+            "the last change transferred task(s) to `{to_project}` and cannot be undone here — remove or move {keys_arg} on `{to_project}` manually if needed"
+        ),
         "source" => format!(
             "the last change transferred task(s) to `{to_project}` and cannot be undone here — run `cadet --project {quoted_to} transfer {keys_arg} --to {quoted_from}` to move them back"
         ),
@@ -1111,6 +1133,9 @@ pub trait TransferRunner {
     fn transfers_dir(&self) -> &Path;
     fn with_source<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError>;
     fn with_target<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError>;
+    fn target_config(&self) -> Option<&ProjectConfig> {
+        None
+    }
     fn lock_transfer(&self) -> Result<Box<dyn std::any::Any>, AppError> {
         lock_transfer_fallback(self.transfers_dir())
     }
@@ -1509,7 +1534,7 @@ fn execute_one_local_locked(
 ) -> Result<TransferredItem, AppError> {
     let now = jiff::Timestamp::now();
     let (mut intent, is_resume) = match load_open_transfer(transfers_dir, &item.uid)? {
-        Some(existing) => {
+        Some(mut existing) => {
             if existing.source_project != plan.from_project
                 || existing.target_project != plan.to_project
             {
@@ -1519,6 +1544,10 @@ fn execute_one_local_locked(
                     existing.target_project,
                     existing.resume_command()
                 )));
+            }
+            if existing.batch_uids != batch_uids {
+                existing.batch_uids = batch_uids.to_vec();
+                save_open_transfer(transfers_dir, &existing)?;
             }
             (existing, true)
         }
@@ -1586,7 +1615,13 @@ fn execute_one_local_locked(
     };
 
     if intent.stage == TransferStage::Started {
-        let target_key = runner.with_target(|target_app| target_app.reserve_transfer_key())?;
+        let target_key = runner.with_target(|target_app| {
+            if let Some(cfg) = runner.target_config() {
+                target_app.reserve_transfer_key_with_cfg(cfg)
+            } else {
+                target_app.reserve_transfer_key()
+            }
+        })?;
         let target_task = build_target_task(
             &item.source_task,
             target_key.clone(),
@@ -1614,54 +1649,88 @@ fn execute_one_local_locked(
         .ok_or_else(|| AppError::Refused("transfer intent is missing target_task".into()))?
         .to_task()?;
 
+    let mut just_put_remote = false;
     if intent.stage == TransferStage::Reserved {
-        let planned_rev = revision(&target_task);
-        let target_notice = reverse_transfer_notice(
-            "target",
-            &plan.from_project,
-            &plan.to_project,
-            std::slice::from_ref(&target_key),
-        );
-        let cancel_cmd = intent.cancel_command();
-        let (stored, written_rev, written_text_hash) = runner.with_target(|target_app| {
-            target_app.write_transfer_target(
-                &target_task,
-                intent.source_text.as_deref(),
-                &intent.dropped_frontmatter_keys,
-                intent.state_mapped_from.is_some(),
-                intent.source_path.as_deref(),
-                &plan.from_project,
-                &item.from_key,
-                &cancel_cmd,
-                is_resume,
-                &target_notice,
-            )
-        })?;
-        check_stop(options, TransferStopPoint::AfterTargetWrite)?;
-        target_key = stored.key.clone();
-        intent.target_key = Some(target_key.to_string());
-        if let Some(rev) = written_rev {
-            target_task = stored.clone();
-            intent.target_task = Some(SerializedTask::from_task(&stored));
-            intent.target_written_revision = Some(rev.as_str().to_string());
-            intent.target_written_text_hash = written_text_hash;
+        if plan.target_is_remote {
+            let cancel_cmd = intent.cancel_command();
+            let put_outcome = runner.with_target(|target_app| {
+                target_app.write_remote_transfer_target(
+                    &target_task,
+                    runner.target_config(),
+                    &plan.from_project,
+                    &item.from_key,
+                    &cancel_cmd,
+                    is_resume,
+                )
+            })?;
+            check_stop(options, TransferStopPoint::AfterTargetWrite)?;
+            match put_outcome {
+                RemoteWriteOutcome::Existing(existing) => {
+                    target_key = existing.key.clone();
+                    target_task = *existing;
+                    intent.target_key = Some(target_key.to_string());
+                    intent.target_task = Some(SerializedTask::from_task(&target_task));
+                    intent.target_written_revision =
+                        Some(revision(&target_task).as_str().to_string());
+                }
+                RemoteWriteOutcome::Put { revision: put_rev } => {
+                    intent.target_written_revision = Some(put_rev.as_str().to_string());
+                    just_put_remote = true;
+                }
+            }
+            intent.stage = TransferStage::Written;
+            intent.target_committed = true;
+            save_open_transfer(transfers_dir, &intent)?;
+            check_stop(options, TransferStopPoint::AfterWritten)?;
         } else {
-            target_task.key = stored.key.clone();
-            if let Some(saved) = &mut intent.target_task {
-                saved.key = stored.key.to_string();
-            }
-            if intent.target_written_revision.is_none() {
-                intent.target_written_revision = Some(planned_rev.as_str().to_string());
-            }
-            if intent.target_written_text_hash.is_none() {
+            let planned_rev = revision(&target_task);
+            let target_notice = reverse_transfer_notice(
+                "target",
+                &plan.from_project,
+                &plan.to_project,
+                std::slice::from_ref(&target_key),
+            );
+            let cancel_cmd = intent.cancel_command();
+            let (stored, written_rev, written_text_hash) = runner.with_target(|target_app| {
+                target_app.write_transfer_target(
+                    &target_task,
+                    intent.source_text.as_deref(),
+                    &intent.dropped_frontmatter_keys,
+                    intent.state_mapped_from.is_some(),
+                    intent.source_path.as_deref(),
+                    &plan.from_project,
+                    &item.from_key,
+                    &cancel_cmd,
+                    is_resume,
+                    &target_notice,
+                )
+            })?;
+            check_stop(options, TransferStopPoint::AfterTargetWrite)?;
+            target_key = stored.key.clone();
+            intent.target_key = Some(target_key.to_string());
+            if let Some(rev) = written_rev {
+                target_task = stored.clone();
+                intent.target_task = Some(SerializedTask::from_task(&stored));
+                intent.target_written_revision = Some(rev.as_str().to_string());
                 intent.target_written_text_hash = written_text_hash;
+            } else {
+                target_task.key = stored.key.clone();
+                if let Some(saved) = &mut intent.target_task {
+                    saved.key = stored.key.to_string();
+                }
+                if intent.target_written_revision.is_none() {
+                    intent.target_written_revision = Some(planned_rev.as_str().to_string());
+                }
+                if intent.target_written_text_hash.is_none() {
+                    intent.target_written_text_hash = written_text_hash;
+                }
             }
+            intent.stage = TransferStage::Written;
+            intent.target_committed = true;
+            save_open_transfer(transfers_dir, &intent)?;
+            check_stop(options, TransferStopPoint::AfterWritten)?;
         }
-        intent.stage = TransferStage::Written;
-        intent.target_committed = true;
-        save_open_transfer(transfers_dir, &intent)?;
-        check_stop(options, TransferStopPoint::AfterWritten)?;
-    } else if intent.stage == TransferStage::Written {
+    } else if intent.stage == TransferStage::Written && !plan.target_is_remote {
         let target_notice = reverse_transfer_notice(
             "target",
             &plan.from_project,
@@ -1686,12 +1755,37 @@ fn execute_one_local_locked(
     }
 
     if intent.stage == TransferStage::Written {
+        if plan.target_is_remote {
+            let cancel_cmd = intent.cancel_command();
+            let verified = runner.with_target(|target_app| {
+                target_app.verify_remote_copy_before_source_delete(
+                    &item.uid,
+                    runner.target_config(),
+                    &target_task,
+                    intent.target_written_revision.as_deref(),
+                    just_put_remote,
+                    &plan.from_project,
+                    &item.from_key,
+                    &cancel_cmd,
+                )
+            })?;
+            let key_changed = verified.key != target_key;
+            target_key = verified.key.clone();
+            target_task = verified;
+            if key_changed || intent.target_key.as_deref() != Some(target_key.to_string().as_str())
+            {
+                intent.target_key = Some(target_key.to_string());
+                intent.target_task = Some(SerializedTask::from_task(&target_task));
+                save_open_transfer(transfers_dir, &intent)?;
+            }
+        }
         let mut expected_source_rev = Revision::from_raw(intent.source_revision.clone());
-        let source_notice = reverse_transfer_notice(
+        let mut source_notice = reverse_transfer_notice_with_remote(
             "source",
             &plan.from_project,
             &plan.to_project,
             std::slice::from_ref(&target_key),
+            plan.target_is_remote,
         );
         let mut record = TransferRecord {
             from_key: item.from_key.clone(),
@@ -1706,6 +1800,7 @@ fn execute_one_local_locked(
             source_app.remove_transfer_source(
                 transfers_dir,
                 &mut intent,
+                batch_uids,
                 &record,
                 &expected_source_rev,
                 &source_notice,
@@ -1724,6 +1819,18 @@ fn execute_one_local_locked(
                     .unwrap_or_else(|| revision(&target_task));
                 let (src_cfg, changed_source_text, changed_source_extras) =
                     runner.with_source(|source_app| {
+                        if intent.target_is_remote {
+                            let batch_set: BTreeSet<TaskUid> = batch_uids
+                                .iter()
+                                .filter_map(|u| TaskUid::parse(u))
+                                .collect();
+                            source_app.check_cross_machine_links(
+                                &[changed_source.as_ref()],
+                                &plan.to_project,
+                                &batch_set,
+                                None,
+                            )?;
+                        }
                         let cfg = source_app.load_project()?;
                         source_app.seed_path_hint(&item.uid);
                         let text = source_app.read_task_text(&item.uid)?;
@@ -1755,19 +1862,6 @@ fn execute_one_local_locked(
                         item.from_key, plan.from_project, plan.to_project
                     )));
                 };
-                let target_text_changed =
-                    intent
-                        .target_written_text_hash
-                        .as_deref()
-                        .is_some_and(|exp| {
-                            current_target_text.as_deref().map(text_hash).as_deref() != Some(exp)
-                        });
-                if revision(&current_target) != expected_target_rev || target_text_changed {
-                    return Err(AppError::Refused(format!(
-                        "both `{}/{}` and `{}/{}` changed while transfer was open — nothing was deleted; resolve the difference manually and remove one copy",
-                        plan.from_project, item.from_key, plan.to_project, current_target.key
-                    )));
-                }
                 let recomputed = check_task_compatibility_with_extras(
                     &changed_source,
                     &src_cfg,
@@ -1778,6 +1872,37 @@ fn execute_one_local_locked(
                     target_supports_raw,
                     changed_source_text,
                 );
+                let target_text_changed =
+                    intent
+                        .target_written_text_hash
+                        .as_deref()
+                        .is_some_and(|exp| {
+                            current_target_text.as_deref().map(text_hash).as_deref() != Some(exp)
+                        });
+                let updated_target = (!recomputed.has_blockers()).then(|| {
+                    build_target_task(
+                        &changed_source,
+                        current_target.key.clone(),
+                        recomputed.target_state.clone(),
+                        recomputed.compatible_fields.clone(),
+                        jiff::Timestamp::now(),
+                    )
+                });
+                let already_applied_remote = intent.target_is_remote
+                    && !target_text_changed
+                    && updated_target.as_ref().is_some_and(|upd| {
+                        let mut probe = upd.clone();
+                        probe.updated = current_target.updated;
+                        crate::serve::same_transferred_task_ignoring_key(&current_target, &probe)
+                    });
+                if !already_applied_remote
+                    && (revision(&current_target) != expected_target_rev || target_text_changed)
+                {
+                    return Err(AppError::Refused(format!(
+                        "both `{}/{}` and `{}/{}` changed while transfer was open — nothing was deleted; resolve the difference manually and remove one copy",
+                        plan.from_project, item.from_key, plan.to_project, current_target.key
+                    )));
+                }
                 if recomputed.has_blockers() {
                     let mut reasons: Vec<String> = Vec::new();
                     if let Some(err) = &recomputed.state_error {
@@ -1808,38 +1933,48 @@ fn execute_one_local_locked(
                         item.from_key, plan.from_project, plan.to_project
                     )));
                 }
-                let updated_target = build_target_task(
-                    &changed_source,
-                    current_target.key.clone(),
-                    recomputed.target_state.clone(),
-                    recomputed.compatible_fields.clone(),
-                    jiff::Timestamp::now(),
-                );
-                let target_notice = reverse_transfer_notice(
-                    "target",
-                    &plan.from_project,
-                    &plan.to_project,
-                    std::slice::from_ref(&current_target.key),
-                );
-                let (stored, stored_text_hash) = runner.with_target(|target_app| {
-                    target_app.update_transfer_target(
-                        &updated_target,
-                        &expected_target_rev,
-                        intent.target_written_text_hash.as_deref(),
-                        recomputed.source_text.as_deref(),
-                        &recomputed.dropped_frontmatter_keys,
-                        recomputed.state_mapped,
-                        &target_notice,
-                    )
-                })?;
+                let updated_target = updated_target.expect("checked non-blocking above");
+                let (stored, stored_text_hash) = if already_applied_remote {
+                    (current_target, None)
+                } else {
+                    let target_notice = reverse_transfer_notice(
+                        "target",
+                        &plan.from_project,
+                        &plan.to_project,
+                        std::slice::from_ref(&current_target.key),
+                    );
+                    let transfer_from = intent
+                        .target_is_remote
+                        .then(|| format!("{}/{}", plan.from_project, item.from_key));
+                    runner.with_target(|target_app| {
+                        target_app.update_transfer_target(
+                            &updated_target,
+                            &expected_target_rev,
+                            intent.target_written_text_hash.as_deref(),
+                            recomputed.source_text.as_deref(),
+                            &recomputed.dropped_frontmatter_keys,
+                            recomputed.state_mapped,
+                            transfer_from.as_deref(),
+                            &target_notice,
+                        )
+                    })?
+                };
                 let new_source_rev = revision(&changed_source);
                 target_key = stored.key.clone();
                 target_task = stored.clone();
                 record.to_key = target_key.clone();
+                source_notice = reverse_transfer_notice_with_remote(
+                    "source",
+                    &plan.from_project,
+                    &plan.to_project,
+                    std::slice::from_ref(&target_key),
+                    plan.target_is_remote,
+                );
                 intent.source_revision = new_source_rev.as_str().to_string();
                 intent.source_text_hash = recomputed.source_text_hash;
                 intent.source_text = recomputed.source_text;
                 intent.dropped_frontmatter_keys = recomputed.dropped_frontmatter_keys;
+                intent.target_key = Some(target_key.to_string());
                 intent.target_written_revision = Some(revision(&stored).as_str().to_string());
                 intent.target_written_text_hash = stored_text_hash;
                 intent.target_task = Some(SerializedTask::from_task(&stored));
@@ -1858,6 +1993,7 @@ fn execute_one_local_locked(
                     source_app.remove_transfer_source(
                         transfers_dir,
                         &mut intent,
+                        batch_uids,
                         &record,
                         &expected_source_rev,
                         &source_notice,
@@ -1880,11 +2016,12 @@ fn execute_one_local_locked(
         save_open_transfer(transfers_dir, &intent)?;
         check_stop(options, TransferStopPoint::AfterSourceRemoved)?;
     } else if intent.stage == TransferStage::SourceRemoved {
-        let source_notice = reverse_transfer_notice(
+        let source_notice = reverse_transfer_notice_with_remote(
             "source",
             &plan.from_project,
             &plan.to_project,
             std::slice::from_ref(&target_key),
+            plan.target_is_remote,
         );
         let record = TransferRecord {
             from_key: item.from_key.clone(),
@@ -2063,6 +2200,10 @@ pub fn cancel_open_transfer_with_options(
 }
 
 impl App {
+    pub fn load_project_fresh_for_transfer(&self) -> Result<(ProjectConfig, bool), AppError> {
+        Ok(self.backend.load_project_fresh_for_transfer()?)
+    }
+
     pub fn supports_raw_markdown(&self) -> bool {
         self.backend.supports_raw_markdown()
     }
@@ -2315,9 +2456,104 @@ impl App {
 
     pub fn reserve_transfer_key(&self) -> Result<TaskKey, AppError> {
         let cfg = self.backend.load_project()?;
-        let next = self.mint_next(&cfg.prefix, self.last_key_number()?)?;
-        self.index.bump_high_water(&self.project, next)?;
-        Ok(TaskKey::new(cfg.prefix, next))
+        self.reserve_transfer_key_with_cfg(&cfg)
+    }
+
+    pub fn reserve_transfer_key_with_cfg(&self, cfg: &ProjectConfig) -> Result<TaskKey, AppError> {
+        let next = if self.backend.is_remote() {
+            self.mint_next(&cfg.prefix, 0)?
+        } else {
+            let next = self.mint_next(&cfg.prefix, self.last_key_number()?)?;
+            self.index.bump_high_water(&self.project, next)?;
+            next
+        };
+        Ok(TaskKey::new(cfg.prefix.clone(), next))
+    }
+
+    fn write_remote_transfer_target(
+        &self,
+        task: &Task,
+        cached_cfg: Option<&ProjectConfig>,
+        from_project: &str,
+        from_key: &TaskKey,
+        cancel_cmd: &str,
+        is_resume: bool,
+    ) -> Result<RemoteWriteOutcome, AppError> {
+        let loaded_cfg;
+        let cfg = match cached_cfg {
+            Some(c) => c,
+            None => {
+                loaded_cfg = self.backend.load_project()?;
+                &loaded_cfg
+            }
+        };
+        if is_resume && let Some(existing) = self.backend.get(task.uid.clone())? {
+            self.ensure_target_key_fits(&existing, cfg, None, "resume transfer")?;
+            if !same_transferred_task_ignoring_key(&existing, task) {
+                return Err(AppError::Refused(format!(
+                    "existing copy {}/{} does not match the planned transfer for {from_project}/{from_key} (it may be cut off or edited) — source was not deleted; inspect both copies or cancel with `{cancel_cmd}`",
+                    self.project, existing.key
+                )));
+            }
+            return Ok(RemoteWriteOutcome::Existing(Box::new(existing)));
+        }
+        validate_due(&task.due)?;
+        validate_task(task, cfg)?;
+        validate_blocked_entry(cfg, None, &task.state, &task.fields)?;
+        let rev = self.backend.put(
+            task.clone(),
+            None,
+            PutOptions {
+                normalize_due_spelling: true,
+                transfer_from: Some(format!("{from_project}/{from_key}")),
+                ..Default::default()
+            },
+        )?;
+        Ok(RemoteWriteOutcome::Put { revision: rev })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_remote_copy_before_source_delete(
+        &self,
+        uid: &TaskUid,
+        cached_cfg: Option<&ProjectConfig>,
+        planned_task: &Task,
+        written_rev: Option<&str>,
+        just_put: bool,
+        from_project: &str,
+        from_key: &TaskKey,
+        cancel_cmd: &str,
+    ) -> Result<Task, AppError> {
+        let loaded_cfg;
+        let cfg = match cached_cfg {
+            Some(c) => c,
+            None => {
+                loaded_cfg = self.backend.load_project()?;
+                &loaded_cfg
+            }
+        };
+        let Some(existing) = self.backend.get(uid.clone())? else {
+            return Err(AppError::Refused(format!(
+                "{from_key} has an open transfer to `{}` ({}), but its copy in `{}` is missing — source was not deleted; cancel with `{cancel_cmd}`",
+                self.project, planned_task.key, self.project
+            )));
+        };
+        self.ensure_target_key_fits(&existing, cfg, None, "finish transfer")?;
+        if just_put
+            && written_rev.is_some_and(|rev| revision(&existing).as_str() == rev)
+            && !same_transferred_task_ignoring_key(&existing, planned_task)
+        {
+            return Err(AppError::Refused(format!(
+                "written copy {}/{} does not match the planned transfer for {from_project}/{from_key} — source was not deleted",
+                self.project, existing.key
+            )));
+        }
+        let _ = self
+            .index
+            .bump_high_water(&self.project, existing.key.number);
+        let _ = self.upsert_index_task(&existing, &cfg.render_toml());
+        self.clear_cached_dependency_snapshot();
+        Ok(existing)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2486,6 +2722,7 @@ impl App {
         source_text: Option<&str>,
         dropped_frontmatter_keys: &[String],
         state_mapped: bool,
+        transfer_from: Option<&str>,
         transfer_notice: &str,
     ) -> Result<(Task, Option<String>), AppError> {
         let cfg = self.backend.load_project()?;
@@ -2522,6 +2759,7 @@ impl App {
                 Some(expected_rev.clone()),
                 PutOptions {
                     normalize_due_spelling: true,
+                    transfer_from: transfer_from.map(ToString::to_string),
                     ..Default::default()
                 },
             )?;
@@ -2572,10 +2810,12 @@ impl App {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn remove_transfer_source(
         &self,
         transfers_dir: &Path,
         intent: &mut OpenTransfer,
+        current_batch_uids: &[String],
         record: &TransferRecord,
         expected_rev: &Revision,
         transfer_notice: &str,
@@ -2609,6 +2849,13 @@ impl App {
         }
         if revision(&current) != *expected_rev || self.source_text_changed(&record.uid, intent)? {
             return Ok(SourceRemovalOutcome::SourceChanged(Box::new(current)));
+        }
+        if intent.target_is_remote {
+            let batch_set: BTreeSet<TaskUid> = current_batch_uids
+                .iter()
+                .filter_map(|u| TaskUid::parse(u))
+                .collect();
+            self.check_cross_machine_links(&[&current], &record.to_project, &batch_set, None)?;
         }
         let path = self.location(&record.uid);
         if let Ok(paths) = &path
@@ -3380,6 +3627,31 @@ impl App {
         source_path: Option<&str>,
         transfer_notice: &str,
     ) -> Result<bool, AppError> {
+        if self.backend.is_remote() {
+            let Some(expected) = expected_rev else {
+                return Err(AppError::Refused(format!(
+                    "cannot cancel transfer: missing written revision for `{}`",
+                    self.project
+                )));
+            };
+            return match self.backend.delete(uid.clone(), Some(expected.clone())) {
+                Ok(()) => {
+                    let _ = self.index.forget(&self.project, uid);
+                    self.clear_cached_dependency_snapshot();
+                    Ok(true)
+                }
+                Err(BackendError::NotFound) => {
+                    let _ = self.index.forget(&self.project, uid);
+                    self.clear_cached_dependency_snapshot();
+                    Ok(false)
+                }
+                Err(BackendError::RevisionMismatch) => Err(AppError::Refused(format!(
+                    "cannot cancel transfer: the copy in `{}` was changed after the transfer wrote it",
+                    self.project
+                ))),
+                Err(err) => Err(err.into()),
+            };
+        }
         let cfg = self.backend.load_project()?;
         self.seed_path_hint(uid);
         let Some(current) = self.backend.get(uid.clone())? else {
@@ -3438,6 +3710,12 @@ impl App {
         &self,
         key: &TaskKey,
     ) -> Result<Option<ResolvedTransfer>, AppError> {
+        if self.backend.is_remote() {
+            return Ok(self
+                .backend
+                .lookup_remote_transfer(key)?
+                .map(|lookup| self.resolved_from_remote_lookup(&self.project, lookup)));
+        }
         let transfers = self.backend.list_transfers()?;
         if let Some(first) = transfers.records.into_iter().find(|r| r.from_key == *key) {
             return Ok(Some(self.follow_transfer_record(first)?));
@@ -3455,6 +3733,169 @@ impl App {
             )));
         }
         Ok(None)
+    }
+
+    pub(crate) fn resolved_from_remote_lookup(
+        &self,
+        from_project: &str,
+        lookup: RemoteTransferLookup,
+    ) -> ResolvedTransfer {
+        let source_name = self.foreign_reader.as_ref().and_then(|r| r.source_name());
+        let from_standalone_remote = source_name.is_none();
+        let qualify = |proj: String| -> String {
+            match source_name {
+                Some(src) if !proj.contains('/') => format!("{src}/{proj}"),
+                _ => proj,
+            }
+        };
+        let is_allowed = |qualified: &str| -> bool {
+            self.foreign_reader
+                .as_ref()
+                .is_none_or(|r| r.is_allowed_in_source(qualified))
+        };
+        let map_hops = |hops: Vec<(String, TaskKey)>| -> Vec<TransferHop> {
+            hops.into_iter()
+                .map(|(p, key)| TransferHop {
+                    project: qualify(p),
+                    key,
+                })
+                .filter(|h| is_allowed(&h.project))
+                .collect()
+        };
+        match lookup {
+            RemoteTransferLookup::Live {
+                uid,
+                from_key,
+                project,
+                key,
+                task,
+                hops,
+            } => {
+                let qualified = qualify(project);
+                if !is_allowed(&qualified) {
+                    return ResolvedTransfer {
+                        from_project: from_project.to_string(),
+                        from_key,
+                        uid,
+                        hops: Vec::new(),
+                        destination: TransferDestination::Hidden,
+                        from_standalone_remote,
+                    };
+                }
+                ResolvedTransfer {
+                    from_project: from_project.to_string(),
+                    from_key,
+                    uid,
+                    hops: map_hops(hops),
+                    destination: TransferDestination::Live {
+                        project: qualified,
+                        key,
+                        task,
+                    },
+                    from_standalone_remote,
+                }
+            }
+            RemoteTransferLookup::Hidden { uid, from_key } => ResolvedTransfer {
+                from_project: from_project.to_string(),
+                from_key,
+                uid,
+                hops: Vec::new(),
+                destination: TransferDestination::Hidden,
+                from_standalone_remote,
+            },
+            RemoteTransferLookup::Deleted {
+                uid,
+                from_key,
+                project,
+                key,
+                hops,
+            } => {
+                let qualified = qualify(project);
+                if !is_allowed(&qualified) {
+                    return ResolvedTransfer {
+                        from_project: from_project.to_string(),
+                        from_key,
+                        uid,
+                        hops: Vec::new(),
+                        destination: TransferDestination::Hidden,
+                        from_standalone_remote,
+                    };
+                }
+                ResolvedTransfer {
+                    from_project: from_project.to_string(),
+                    from_key,
+                    uid,
+                    hops: map_hops(hops),
+                    destination: TransferDestination::DeletedAt {
+                        project: qualified,
+                        key,
+                    },
+                    from_standalone_remote,
+                }
+            }
+            RemoteTransferLookup::Unreadable {
+                uid,
+                from_key,
+                project,
+                key,
+                reason,
+                hops,
+            } => {
+                let qualified = qualify(project);
+                if !is_allowed(&qualified) {
+                    return ResolvedTransfer {
+                        from_project: from_project.to_string(),
+                        from_key,
+                        uid,
+                        hops: Vec::new(),
+                        destination: TransferDestination::Hidden,
+                        from_standalone_remote,
+                    };
+                }
+                ResolvedTransfer {
+                    from_project: from_project.to_string(),
+                    from_key,
+                    uid,
+                    hops: map_hops(hops),
+                    destination: TransferDestination::Unreadable {
+                        project: qualified,
+                        key,
+                        reason,
+                    },
+                    from_standalone_remote,
+                }
+            }
+            RemoteTransferLookup::RecordedOnly {
+                uid,
+                from_key,
+                project,
+                key,
+                hops,
+            } => {
+                let qualified = qualify(project);
+                if !is_allowed(&qualified) {
+                    return ResolvedTransfer {
+                        from_project: from_project.to_string(),
+                        from_key,
+                        uid,
+                        hops: Vec::new(),
+                        destination: TransferDestination::Hidden,
+                        from_standalone_remote,
+                    };
+                }
+                ResolvedTransfer {
+                    from_project: from_project.to_string(),
+                    from_key,
+                    uid,
+                    hops: map_hops(hops),
+                    destination: TransferDestination::RecordedOnly {
+                        project: qualified,
+                        key,
+                    },
+                    from_standalone_remote,
+                }
+            }
+        }
     }
 
     pub fn resolve_transferred_number(
@@ -3499,6 +3940,7 @@ impl App {
                         project: cur_proj,
                         key: cur_key,
                     },
+                    from_standalone_remote: false,
                 });
             }
 
@@ -3515,6 +3957,7 @@ impl App {
                             key: live.key.clone(),
                             task: Box::new(live),
                         },
+                        from_standalone_remote: false,
                     });
                 }
                 let own_transfers = self.backend.list_transfers()?;
@@ -3532,6 +3975,7 @@ impl App {
                         uid,
                         hops,
                         destination: found,
+                        from_standalone_remote: false,
                     });
                 }
                 return Ok(ResolvedTransfer {
@@ -3543,6 +3987,7 @@ impl App {
                         project: cur_proj,
                         key: cur_key,
                     },
+                    from_standalone_remote: false,
                 });
             }
 
@@ -3556,6 +4001,7 @@ impl App {
                         project: cur_proj,
                         key: cur_key,
                     },
+                    from_standalone_remote: false,
                 });
             };
 
@@ -3570,6 +4016,7 @@ impl App {
                             project: info.id.clone(),
                             key: cur_key,
                         },
+                        from_standalone_remote: false,
                     });
                 }
                 Some(info) => match reader.read_project_fresh(&info.id) {
@@ -3589,6 +4036,7 @@ impl App {
                                         snap.incomplete_suffix()
                                     ),
                                 },
+                                from_standalone_remote: false,
                             });
                         }
                         if let Some(live) = snap.tasks.into_iter().find(|t| t.uid == uid) {
@@ -3602,6 +4050,7 @@ impl App {
                                     key: live.key.clone(),
                                     task: Box::new(live),
                                 },
+                                from_standalone_remote: false,
                             });
                         }
                         if let Some(next) = find_next_hop(&snap.transfers, &cur_key, &uid) {
@@ -3620,6 +4069,7 @@ impl App {
                                 uid,
                                 hops,
                                 destination: found,
+                                from_standalone_remote: false,
                             });
                         }
                         return Ok(ResolvedTransfer {
@@ -3631,6 +4081,7 @@ impl App {
                                 project: info.id.clone(),
                                 key: cur_key,
                             },
+                            from_standalone_remote: false,
                         });
                     }
                     Err(e) => {
@@ -3644,10 +4095,24 @@ impl App {
                                 key: cur_key,
                                 reason: e.to_string(),
                             },
+                            from_standalone_remote: false,
                         });
                     }
                 },
                 None => {
+                    if reader.is_remote_project(&cur_proj) {
+                        return Ok(ResolvedTransfer {
+                            from_project: self.project.clone(),
+                            from_key,
+                            uid,
+                            hops,
+                            destination: TransferDestination::Remote {
+                                project: cur_proj,
+                                key: cur_key,
+                            },
+                            from_standalone_remote: false,
+                        });
+                    }
                     // Project IDs can differ across synced machines; fall back to a local UID scan.
                     if let Some(found) = self.search_uid_across_local(&uid, &others, &visited)? {
                         return Ok(ResolvedTransfer {
@@ -3656,6 +4121,7 @@ impl App {
                             uid,
                             hops,
                             destination: found,
+                            from_standalone_remote: false,
                         });
                     }
                     return Ok(ResolvedTransfer {
@@ -3667,6 +4133,7 @@ impl App {
                             project: cur_proj,
                             key: cur_key,
                         },
+                        from_standalone_remote: false,
                     });
                 }
             }
@@ -3682,6 +4149,7 @@ impl App {
                 project: last.project.clone(),
                 key: last.key.clone(),
             },
+            from_standalone_remote: false,
         })
     }
 
@@ -3774,6 +4242,235 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    pub fn check_cross_machine_links(
+        &self,
+        moving: &[&Task],
+        to_project: &str,
+        extra_allowed_uids: &BTreeSet<TaskUid>,
+        remote_known_uids: Option<&BTreeSet<TaskUid>>,
+    ) -> Result<(), AppError> {
+        if moving.is_empty() {
+            return Ok(());
+        }
+        let snapshot = self.dependency_snapshot()?;
+        if !snapshot.complete {
+            return Err(AppError::Refused(format!(
+                "cannot check links for transfer from an incomplete project snapshot{}",
+                snapshot.incomplete_suffix()
+            )));
+        }
+
+        let moving_map: BTreeMap<TaskUid, &TaskKey> =
+            moving.iter().map(|t| (t.uid.clone(), &t.key)).collect();
+        let mut allowed_moving: BTreeSet<TaskUid> = moving_map.keys().cloned().collect();
+        allowed_moving.extend(extra_allowed_uids.iter().cloned());
+
+        let mut staying_labels: BTreeMap<TaskUid, String> = BTreeMap::new();
+        let mut staying_refs: Vec<(String, Vec<String>)> = Vec::new();
+        let live_uids: BTreeSet<&str> = snapshot.tasks.iter().map(|t| t.uid.as_str()).collect();
+        for task in &snapshot.tasks {
+            if !allowed_moving.contains(&task.uid) {
+                staying_labels.insert(task.uid.clone(), task.key.to_string());
+                if !task.depends_on.is_empty() {
+                    staying_refs.push((task.key.to_string(), task.depends_on.clone()));
+                }
+            }
+        }
+        for summary in &snapshot.cached {
+            if live_uids.contains(summary.uid.as_str()) {
+                continue;
+            }
+            if let Some(uid) = TaskUid::parse(&summary.uid)
+                && !allowed_moving.contains(&uid)
+            {
+                staying_labels.insert(uid, summary.key.to_string());
+                if !summary.depends_on.is_empty() {
+                    staying_refs.push((summary.key.to_string(), summary.depends_on.clone()));
+                }
+            }
+        }
+        for (path, links) in &snapshot.unidentified {
+            if !links.is_empty() {
+                staying_refs.push((path.clone(), links.clone()));
+            }
+        }
+
+        if let Some(reader) = &self.foreign_reader {
+            for info in reader.other_projects()? {
+                if !info.is_local || info.id == self.project {
+                    continue;
+                }
+                let snap = reader.read_project_fresh(&info.id).map_err(|e| {
+                    AppError::Refused(format!(
+                        "cannot check links for transfer while project `{}` cannot be read: {e}",
+                        info.id
+                    ))
+                })?;
+                if !snap.complete {
+                    return Err(AppError::Refused(format!(
+                        "cannot check links for transfer while project `{}` has incomplete files{}",
+                        info.id,
+                        snap.incomplete_suffix()
+                    )));
+                }
+                let foreign_live: BTreeSet<&str> =
+                    snap.tasks.iter().map(|t| t.uid.as_str()).collect();
+                for task in &snap.tasks {
+                    if !allowed_moving.contains(&task.uid) {
+                        let label = format!("{}/{}", info.id, task.key);
+                        staying_labels.insert(task.uid.clone(), label.clone());
+                        if !task.depends_on.is_empty() {
+                            staying_refs.push((label, task.depends_on.clone()));
+                        }
+                    }
+                }
+                for summary in self.index.list_tasks(&info.id, true, &[])? {
+                    if foreign_live.contains(summary.uid.as_str()) {
+                        continue;
+                    }
+                    if let Some(uid) = TaskUid::parse(&summary.uid)
+                        && !allowed_moving.contains(&uid)
+                    {
+                        let label = format!("{}/{}", info.id, summary.key);
+                        staying_labels.insert(uid, label.clone());
+                        if !summary.depends_on.is_empty() {
+                            staying_refs.push((label, summary.depends_on.clone()));
+                        }
+                    }
+                }
+                for (path, links) in &snap.unidentified {
+                    if !links.is_empty() {
+                        staying_refs.push((format!("{}/{path}", info.id), links.clone()));
+                    }
+                }
+            }
+        }
+
+        for task in moving {
+            for raw_dep in &task.depends_on {
+                let Some(dep_uid) = TaskUid::parse(raw_dep) else {
+                    return Err(AppError::Refused(format!(
+                        "cannot transfer {} to `{to_project}`: malformed prerequisite `{raw_dep}`",
+                        task.key
+                    )));
+                };
+                if dep_uid == task.uid {
+                    return Err(AppError::Refused(format!(
+                        "cannot transfer {} to `{to_project}`: {} cannot depend on itself",
+                        task.key, task.key
+                    )));
+                }
+                if allowed_moving.contains(&dep_uid) {
+                    continue;
+                }
+                if let Some(staying_label) = staying_labels.get(&dep_uid) {
+                    return Err(AppError::Refused(format!(
+                        "cannot transfer {} to `{to_project}`: {} depends on {staying_label}, which stays on this machine — move them together or remove the prerequisite first",
+                        task.key, task.key
+                    )));
+                }
+                if let Some(remote_uids) = remote_known_uids
+                    && !remote_uids.contains(&dep_uid)
+                {
+                    return Err(AppError::Refused(format!(
+                        "cannot transfer {} to `{to_project}`: {} depends on {}, which is not in `{to_project}` or this transfer",
+                        task.key,
+                        task.key,
+                        dep_uid.as_str()
+                    )));
+                }
+            }
+        }
+
+        for (staying_label, links) in &staying_refs {
+            for raw_dep in links {
+                if let Some(dep_uid) = TaskUid::parse(raw_dep)
+                    && let Some(moving_key) = moving_map.get(&dep_uid)
+                {
+                    return Err(AppError::Refused(format!(
+                        "cannot transfer {moving_key} to `{to_project}`: {staying_label} depends on {moving_key} and stays on this machine — move them together or remove the prerequisite first"
+                    )));
+                }
+            }
+        }
+
+        if remote_known_uids.is_some() && moving.len() > 1 {
+            let idx_by_uid: BTreeMap<&str, usize> = moving
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.uid.as_str(), i))
+                .collect();
+            let mut in_degree = vec![0usize; moving.len()];
+            let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); moving.len()];
+            for (i, task) in moving.iter().enumerate() {
+                let mut seen = BTreeSet::new();
+                for dep in &task.depends_on {
+                    if let Some(uid) = TaskUid::parse(dep)
+                        && let Some(&prereq) = idx_by_uid.get(uid.as_str())
+                        && prereq != i
+                        && seen.insert(prereq)
+                    {
+                        dependents[prereq].push(i);
+                        in_degree[i] += 1;
+                    }
+                }
+            }
+            let mut ready: BTreeSet<usize> =
+                (0..moving.len()).filter(|&i| in_degree[i] == 0).collect();
+            let mut placed = 0usize;
+            while let Some(idx) = ready.pop_first() {
+                placed += 1;
+                for &dep in &dependents[idx] {
+                    in_degree[dep] -= 1;
+                    if in_degree[dep] == 0 {
+                        ready.insert(dep);
+                    }
+                }
+            }
+            if placed < moving.len() {
+                let cyclic_idx = in_degree.iter().position(|&d| d > 0).unwrap_or(0);
+                return Err(AppError::Refused(format!(
+                    "cannot transfer {} to `{to_project}`: tasks in this transfer have a circular prerequisite",
+                    moving[cyclic_idx].key
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn collect_remote_target_uids(
+        &self,
+        needed: &BTreeSet<TaskUid>,
+    ) -> Result<BTreeSet<TaskUid>, AppError> {
+        let mut known: BTreeSet<TaskUid> = self
+            .cached_task_summaries()?
+            .into_iter()
+            .filter_map(|s| TaskUid::parse(&s.uid))
+            .collect();
+        if needed.iter().all(|u| known.contains(u)) {
+            return Ok(known);
+        }
+        if let Some(reader) = &self.foreign_reader {
+            for info in reader.other_project_ids()? {
+                if needed.iter().all(|u| known.contains(u)) {
+                    break;
+                }
+                if info.id == self.project {
+                    continue;
+                }
+                if let Ok(snap) = reader.read_project_fresh(&info.id)
+                    && snap.complete
+                {
+                    for t in snap.tasks {
+                        known.insert(t.uid);
+                    }
+                }
+            }
+        }
+        Ok(known)
     }
 
     pub fn read_tasks_for_transfer(

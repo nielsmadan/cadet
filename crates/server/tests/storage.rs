@@ -1158,3 +1158,116 @@ async fn concurrent_wal_writers_and_readers_stay_consistent() {
     let unique_uids: HashSet<_> = tasks.iter().map(|t| t.uid.clone()).collect();
     assert_eq!(unique_uids.len(), expected_remaining);
 }
+
+#[tokio::test]
+async fn sqlite_storage_transfer_put_is_idempotent_reallocates_taken_key_and_rejects_edited_or_dup()
+{
+    let s = SqliteStorage::open_in_memory(60).unwrap();
+    assert!(s.supports_transfer());
+    s.create_project("work".into(), base_config("work"))
+        .await
+        .unwrap();
+    s.create_project("other".into(), base_config("other"))
+        .await
+        .unwrap();
+
+    // Existing task in `other` for duplicate UID check.
+    let other_task = sample_task(1, "other task");
+    s.put_task("other", other_task.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
+
+    // Normal transfer into `work`.
+    let n1 = s.allocate_key_number("work", "WRK").await.unwrap();
+    assert_eq!(n1, 1);
+    let mut t1 = sample_task(n1, "transferred in");
+    t1.renumbered_from = None;
+    t1.possible_duplicate_of = None;
+    let intent = WriteIntent {
+        transfer_from: Some("laptop/LAP-1".into()),
+        ..Default::default()
+    };
+    let (rev1, _) = s
+        .put_task("work", t1.clone(), None, intent.clone())
+        .await
+        .unwrap();
+    // Idempotent retry returns same revision without error.
+    let (rev1_again, _) = s
+        .put_task("work", t1.clone(), None, intent.clone())
+        .await
+        .unwrap();
+    assert_eq!(rev1_again, rev1);
+
+    // If edited on server, retry with expected: None must fail with RevisionMismatch.
+    let mut edited = t1.clone();
+    edited.title = "edited on server".into();
+    s.put_task("work", edited, Some(rev1), WriteIntent::default())
+        .await
+        .unwrap();
+    let clobber = s
+        .put_task("work", t1, None, intent.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(clobber, StorageError::RevisionMismatch),
+        "{clobber:?}"
+    );
+
+    // Taken reserved key: another task already holds WRK-2 -> server stores transferred task as WRK-3.
+    let squatter = sample_task(2, "squatter");
+    s.put_task("work", squatter.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
+    let mut t2 = sample_task(2, "incoming colliding key");
+    t2.renumbered_from = None;
+    t2.possible_duplicate_of = None;
+    let (rev2, _) = s
+        .put_task("work", t2.clone(), None, intent.clone())
+        .await
+        .unwrap();
+    let stored2 = s.get_task("work", t2.uid.clone()).await.unwrap().unwrap();
+    assert_eq!(stored2.key, TaskKey::new("WRK", 3));
+    let still_squatter = s
+        .get_task("work", squatter.uid.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_squatter.title, "squatter");
+    // Retry of colliding PUT is still idempotent!
+    let (rev2_again, _) = s.put_task("work", t2, None, intent.clone()).await.unwrap();
+    assert_eq!(rev2_again, rev2);
+
+    // Duplicate UID in another project is refused.
+    let mut dup = sample_task(4, "dup");
+    dup.uid = other_task.uid;
+    let dup_err = s.put_task("work", dup, None, intent).await.unwrap_err();
+    assert!(matches!(dup_err, StorageError::Conflict(_)), "{dup_err:?}");
+
+    // Blank, oversized, or control-char transfer_from is refused with BadRequest.
+    for bad_from in ["", "   ", "bad\nfrom", &"x".repeat(257)] {
+        let mut bad = sample_task(5, "bad from");
+        bad.uid = TaskUid::generate();
+        let bad_intent = WriteIntent {
+            transfer_from: Some(bad_from.into()),
+            ..WriteIntent::default()
+        };
+        let err = s.put_task("work", bad, None, bad_intent).await.unwrap_err();
+        assert!(
+            matches!(err, StorageError::BadRequest(_)),
+            "expected BadRequest for {bad_from:?}, got {err:?}"
+        );
+    }
+
+    // lookup_transfer returns None for existing project, ProjectNotFound for missing project.
+    assert!(
+        s.lookup_transfer("work", TaskKey::new("WRK", 1))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let missing = s
+        .lookup_transfer("nope", TaskKey::new("WRK", 1))
+        .await
+        .unwrap_err();
+    assert!(matches!(missing, StorageError::ProjectNotFound(_)));
+}

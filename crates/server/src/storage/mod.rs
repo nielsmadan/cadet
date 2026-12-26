@@ -2,7 +2,8 @@ pub mod configured;
 pub mod sqlite;
 mod sqlite_schema;
 
-use cadet_core::{Revision, Task, TaskUid, WriteOperation};
+use cadet_core::{Revision, Task, TaskKey, TaskUid, WriteOperation};
+use cadet_remote_protocol::TransferLookupResponse;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -37,6 +38,7 @@ pub struct WriteIntent {
     pub operation: Option<WriteOperation>,
     pub normalize_due_spelling: bool,
     pub set: BTreeSet<String>,
+    pub transfer_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +73,16 @@ pub enum StorageError {
 pub trait Storage: Send + Sync + 'static {
     fn checks_operations(&self) -> bool {
         false
+    }
+    fn supports_transfer(&self) -> bool {
+        false
+    }
+    fn lookup_transfer(
+        &self,
+        _project_id: &str,
+        _key: TaskKey,
+    ) -> BoxFuture<'_, Result<Option<TransferLookupResponse>, StorageError>> {
+        Box::pin(async { Ok(None) })
     }
     fn health_check(&self) -> BoxFuture<'_, Result<(), StorageError>>;
     fn list_projects(&self) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StorageError>>;

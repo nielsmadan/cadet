@@ -646,3 +646,49 @@ fn a_listing_with_an_unusable_project_id_is_refused() {
     );
     handle.join().unwrap();
 }
+
+#[test]
+fn load_project_config_fresh_bypasses_etag_cache_and_sees_flipped_supports_transfer() {
+    let toml = project_toml("p", "WRK", "");
+    let body_true = serde_json::json!({
+        "config_toml": toml,
+        "version": 1,
+        "supports_transfer": true,
+    })
+    .to_string();
+    let body_false = serde_json::json!({
+        "config_toml": toml,
+        "version": 1,
+        "supports_transfer": false,
+    })
+    .to_string();
+    let headers = vec![
+        ("Content-Type".into(), "application/json".into()),
+        ("ETag".into(), "\"1\"".into()),
+    ];
+    let (url, handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "200 OK".into(),
+            headers: headers.clone(),
+            body: body_true,
+        },
+        ScriptedResponse {
+            status: "200 OK".into(),
+            headers,
+            body: body_false,
+        },
+    ]);
+
+    let backend = RemoteBackend::new(url, "p", TEST_TOKEN).unwrap();
+    let _ = backend.load_project().unwrap();
+    let (_, supports_transfer) = backend.load_project_config_fresh().unwrap();
+    assert!(!supports_transfer);
+
+    let requests = handle.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        !requests[1].to_ascii_lowercase().contains("if-none-match:"),
+        "fresh transfer config check must omit If-None-Match: {:?}",
+        requests[1]
+    );
+}

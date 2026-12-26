@@ -1,7 +1,7 @@
 use crate::json::SCHEMA_VERSION;
 use crate::{
     SilentFailure, collect_reconcile_warnings, collect_warnings, find_project, jiff_now_ms,
-    known_projects, lock_project, open_app_with_remote, output, terminal_safe,
+    known_projects, lock_project, open_app_with_remote, open_remote, output, terminal_safe,
 };
 use cadet_app::{
     AlreadyMoved, App, AppError, CancelResult, OpenTransfer, TaskPlan, TransferDestination,
@@ -9,6 +9,7 @@ use cadet_app::{
     TransferredItem, cancel_open_transfer_with_options, check_task_compatibility_with_extras,
     execute_transfer_plan, load_all_open_transfers, topological_order,
 };
+use cadet_backend_remote::RemoteBackend;
 use cadet_core::{
     BackendError, ProjectConfig, Revision, Task, TaskKey, TaskUid, TransferExtra, TransferRecord,
 };
@@ -32,6 +33,8 @@ struct CliTransferRunner<'a> {
     reg: &'a Registry,
     source: &'a Project,
     target: Option<&'a Project>,
+    target_remote: Option<RemoteBackend>,
+    target_config: Option<ProjectConfig>,
     transfers_dir: PathBuf,
 }
 
@@ -40,15 +43,19 @@ impl TransferRunner for CliTransferRunner<'_> {
         &self.transfers_dir
     }
 
+    fn target_config(&self) -> Option<&ProjectConfig> {
+        self.target_config.as_ref()
+    }
+
     fn with_source<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError> {
-        run_locked(self.reg, self.source, f)
+        run_locked(self.reg, self.source, None, f)
     }
 
     fn with_target<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError> {
         let target = self
             .target
             .ok_or_else(|| AppError::Refused("target project is not available".into()))?;
-        run_locked(self.reg, target, f)
+        run_locked(self.reg, target, self.target_remote.clone(), f)
     }
 
     fn lock_transfer(&self) -> Result<Box<dyn std::any::Any>, AppError> {
@@ -66,11 +73,12 @@ impl TransferRunner for CliTransferRunner<'_> {
 fn run_locked<T>(
     reg: &Registry,
     project: &Project,
+    remote: Option<RemoteBackend>,
     f: impl FnOnce(&App) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
     let lock = lock_project(reg, project).map_err(|e| BackendError::Io(e.to_string()))?;
     let mut stderr = Vec::new();
-    let app = open_app_with_remote(reg, project, &lock, None, &mut stderr)
+    let app = open_app_with_remote(reg, project, &lock, remote, &mut stderr)
         .map_err(|e| AppError::Refused(e.to_string()))?;
     let res = f(&app);
     collect_warnings(&app, &mut stderr);
@@ -293,17 +301,9 @@ pub(crate) fn run(
         .ok_or("missing `--to <project>`")?
         .trim()
         .to_string();
-    if reg.find(&to_id).is_none()
-        && let Some((src_name, _)) = to_id.split_once('/')
-        && reg.sources.iter().any(|s| s.name == src_name)
-    {
-        return Err(
-            format!("transferring to remote project `{to_id}` is not supported yet").into(),
-        );
-    }
-    let target = match find_project(reg, &to_id)? {
-        Some(project) => project,
-        None => {
+    let target = match find_project(reg, &to_id) {
+        Ok(Some(project)) => project,
+        Ok(None) => {
             let hint =
                 leave_copy_hint_for_target(&transfers_dir, &source.id, &to_id).unwrap_or_default();
             return Err(format!(
@@ -312,20 +312,30 @@ pub(crate) fn run(
             )
             .into());
         }
+        Err(err) => {
+            let hint =
+                leave_copy_hint_for_target(&transfers_dir, &source.id, &to_id).unwrap_or_default();
+            return Err(format!("{err}{hint}").into());
+        }
     };
     if target.id == source.id {
         return Err(format!("cannot transfer tasks to the same project `{}`", source.id).into());
     }
-    if target.backend == BackendKind::Remote {
-        return Err(format!(
-            "transferring to remote project `{}` is not supported yet",
-            target.id
-        )
-        .into());
-    }
     check_non_overlapping_projects(source, &target)?;
 
     let now = jiff_now_ms();
+    let target_remote = if target.backend == BackendKind::Remote {
+        match open_remote(reg, &target) {
+            Ok(remote) => Some(remote),
+            Err(err) => {
+                let hint = leave_copy_hint_for_target(&transfers_dir, &source.id, &target.id)
+                    .unwrap_or_default();
+                return Err(format!("{err}{hint}").into());
+            }
+        }
+    } else {
+        None
+    };
 
     let source_data =
         match read_source_for_transfer(reg, source, &target, &args.keys, &transfers_dir, now) {
@@ -337,14 +347,93 @@ pub(crate) fn run(
             }
         };
 
-    let (dst_cfg, target_supports_raw) = match read_target_config(reg, &target, now) {
-        Ok(res) => res,
-        Err(err) => {
-            let hint = leave_copy_hint_for_target(&transfers_dir, &source.id, &target.id)
-                .unwrap_or_default();
-            return Err(format!("{err}{hint}").into());
+    let external_dep_uids: BTreeSet<TaskUid> = if target.backend == BackendKind::Remote {
+        let mut moving_and_done: BTreeSet<TaskUid> = BTreeSet::new();
+        for item in &source_data.resolved {
+            match item {
+                SourceItem::Live { task, .. } => {
+                    moving_and_done.insert(task.uid.clone());
+                }
+                SourceItem::ResumeSourceRemoved { intent } => {
+                    if let Some(uid) = TaskUid::parse(&intent.uid) {
+                        moving_and_done.insert(uid);
+                    }
+                }
+                SourceItem::AlreadyMoved { .. } => {}
+            }
         }
+        source_data
+            .resolved
+            .iter()
+            .filter_map(|item| match item {
+                SourceItem::Live { task, .. } => Some(&task.depends_on),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|dep| TaskUid::parse(dep))
+            .filter(|uid| !moving_and_done.contains(uid))
+            .collect()
+    } else {
+        BTreeSet::new()
     };
+
+    let target_preflight =
+        match read_target_config(reg, &target, target_remote.clone(), &external_dep_uids, now) {
+            Ok(res) => res,
+            Err(err) => {
+                let hint = leave_copy_hint_for_target(&transfers_dir, &source.id, &target.id)
+                    .unwrap_or_default();
+                return Err(format!("{err}{hint}").into());
+            }
+        };
+    let dst_cfg = target_preflight.cfg;
+    let target_supports_raw = target_preflight.supports_raw;
+
+    if target.backend == BackendKind::Remote {
+        for item in &source_data.resolved {
+            if let SourceItem::Live {
+                task,
+                resuming: None,
+                ..
+            } = item
+                && target_preflight.live_uids.contains(&task.uid)
+            {
+                return Err(format!(
+                    "cannot transfer {}: task UID `{}` already exists in `{}`",
+                    task.key,
+                    task.uid.as_str(),
+                    target.id
+                )
+                .into());
+            }
+        }
+        let live_tasks: Vec<&Task> = source_data
+            .resolved
+            .iter()
+            .filter_map(|item| match item {
+                SourceItem::Live { task, .. } => Some(task.as_ref()),
+                _ => None,
+            })
+            .collect();
+        let extra_allowed: BTreeSet<TaskUid> = source_data
+            .resolved
+            .iter()
+            .filter_map(|item| match item {
+                SourceItem::ResumeSourceRemoved { intent } => TaskUid::parse(&intent.uid),
+                SourceItem::AlreadyMoved { .. } | SourceItem::Live { .. } => None,
+            })
+            .collect();
+        if !live_tasks.is_empty() {
+            run_locked(reg, source, None, |source_app| {
+                source_app.check_cross_machine_links(
+                    &live_tasks,
+                    &target.id,
+                    &extra_allowed,
+                    Some(&target_preflight.known_remote_uids),
+                )
+            })?;
+        }
+    }
     if let Some(state) = &args.state
         && !dst_cfg.workflow.states.iter().any(|s| s == state)
     {
@@ -495,7 +584,7 @@ pub(crate) fn run(
                 && item.already_moved.is_none()
         })
     {
-        run_locked(reg, &target, |target_app| {
+        run_locked(reg, &target, target_remote.clone(), |target_app| {
             for item in &mut items {
                 if !item.has_blockers()
                     && item.source_text.is_some()
@@ -541,6 +630,8 @@ pub(crate) fn run(
         reg,
         source,
         target: Some(&target),
+        target_remote,
+        target_config: Some(dst_cfg),
         transfers_dir,
     };
     let options = TransferOptions {
@@ -845,6 +936,13 @@ fn read_source_for_transfer(
                         )
                         .into());
                     }
+                    TransferDestination::Hidden => {
+                        return Err(format!(
+                            "{} moved to a project this server does not show",
+                            rec.from_key
+                        )
+                        .into());
+                    }
                     TransferDestination::RecordedOnly { project, key } => {
                         return Err(format!(
                             "{} was already transferred to {project}/{key}",
@@ -861,15 +959,79 @@ fn read_source_for_transfer(
     Ok(SourcePreflight { src_cfg, resolved })
 }
 
+struct TargetPreflight {
+    cfg: ProjectConfig,
+    supports_raw: bool,
+    live_uids: BTreeSet<TaskUid>,
+    known_remote_uids: BTreeSet<TaskUid>,
+}
+
 fn read_target_config(
     reg: &Registry,
     target: &Project,
+    remote: Option<RemoteBackend>,
+    external_dep_uids: &BTreeSet<TaskUid>,
     now: i64,
-) -> Result<(ProjectConfig, bool), Box<dyn std::error::Error>> {
+) -> Result<TargetPreflight, Box<dyn std::error::Error>> {
+    if target.backend == BackendKind::Remote {
+        let remote_backend = match remote {
+            Some(r) => r,
+            None => open_remote(reg, target)?,
+        };
+        let (cfg, supports_transfer) = remote_backend.load_project_config_fresh()?;
+        if !supports_transfer {
+            if let Some(src_name) = target.source.as_deref() {
+                return Err(format!(
+                    "server for source `{src_name}` does not support `cadet transfer` — update `cadet-server` on the server"
+                )
+                .into());
+            }
+            return Err(format!(
+                "server for remote project `{}` does not support `cadet transfer` — update `cadet-server` on the server",
+                target.id
+            )
+            .into());
+        }
+        let lock = lock_project(reg, target)?;
+        let mut stderr = Vec::new();
+        let res = (|| -> Result<TargetPreflight, Box<dyn std::error::Error>> {
+            let app = open_app_with_remote(reg, target, &lock, Some(remote_backend), &mut stderr)?;
+            let report = app.reconcile_with_config(now, Some(&cfg))?;
+            collect_reconcile_warnings(&report, &mut stderr);
+            collect_warnings(&app, &mut stderr);
+            if report.scan_rejected.is_some() || report.incomplete_scan || report.held_from_list > 0
+            {
+                return Err(format!(
+                    "cannot transfer to `{}` while reconciliation is incomplete or tasks are held back",
+                    target.id
+                )
+                .into());
+            }
+            let live_uids: BTreeSet<TaskUid> = app
+                .cached_task_summaries()?
+                .into_iter()
+                .filter_map(|s| TaskUid::parse(&s.uid))
+                .collect();
+            let known_remote_uids = if external_dep_uids.is_empty() {
+                live_uids.clone()
+            } else {
+                app.collect_remote_target_uids(external_dep_uids)?
+            };
+            Ok(TargetPreflight {
+                cfg,
+                supports_raw: false,
+                live_uids,
+                known_remote_uids,
+            })
+        })();
+        drop(lock);
+        output::write_stderr_lines(&stderr);
+        return res;
+    }
     let lock = lock_project(reg, target)?;
     let mut stderr = Vec::new();
-    let res = (|| -> Result<(ProjectConfig, bool), Box<dyn std::error::Error>> {
-        let app = open_app_with_remote(reg, target, &lock, None, &mut stderr)?;
+    let res = (|| -> Result<TargetPreflight, Box<dyn std::error::Error>> {
+        let app = open_app_with_remote(reg, target, &lock, remote, &mut stderr)?;
         let report = app.reconcile(now)?;
         collect_reconcile_warnings(&report, &mut stderr);
         collect_warnings(&app, &mut stderr);
@@ -880,7 +1042,12 @@ fn read_target_config(
             )
             .into());
         }
-        Ok((app.load_project()?, app.supports_raw_markdown()))
+        Ok(TargetPreflight {
+            cfg: app.load_project()?,
+            supports_raw: app.supports_raw_markdown(),
+            live_uids: BTreeSet::new(),
+            known_remote_uids: BTreeSet::new(),
+        })
     })();
     drop(lock);
     output::write_stderr_lines(&stderr);
@@ -956,24 +1123,85 @@ fn run_cancel(
     }
 
     let mut results: Vec<CancelResult> = Vec::new();
+    let mut remote_cache: std::collections::BTreeMap<String, RemoteBackend> =
+        std::collections::BTreeMap::new();
     for intent in matched {
-        let target = if leave_copy {
-            None
+        let (target, target_remote) = if leave_copy
+            || matches!(
+                intent.stage,
+                cadet_app::TransferStage::Started | cadet_app::TransferStage::SourceRemoved
+            ) {
+            (None, None)
         } else {
-            let found = find_project(reg, &intent.target_project)?.ok_or_else(|| {
-                format!(
-                    "cannot cancel {}: target project `{}` is not registered — run `{}` to close the transfer and keep the source",
-                    intent.source_key,
-                    intent.target_project,
-                    intent.cancel_leave_copy_command()
-                )
-            })?;
-            Some(found)
+            let found = if let Some((src_name, remote_id)) =
+                reg.split_source_id(&intent.target_project)
+            {
+                match reg.source_project(src_name, remote_id) {
+                    Ok(proj) => proj,
+                    Err(err) => {
+                        return Err(format!(
+                                "cannot cancel {}: {err} — if `{}` is gone or unreachable, run `{}` to close the transfer and keep the source",
+                                intent.source_key,
+                                intent.target_project,
+                                intent.cancel_leave_copy_command()
+                            )
+                            .into());
+                    }
+                }
+            } else {
+                match find_project(reg, &intent.target_project) {
+                    Ok(Some(found)) => found,
+                    Ok(None) => {
+                        return Err(format!(
+                                "cannot cancel {}: target project `{}` is not registered — run `{}` to close the transfer and keep the source",
+                                intent.source_key,
+                                intent.target_project,
+                                intent.cancel_leave_copy_command()
+                            )
+                            .into());
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                                "cannot cancel {}: {err} — if `{}` is gone or unreachable, run `{}` to close the transfer and keep the source",
+                                intent.source_key,
+                                intent.target_project,
+                                intent.cancel_leave_copy_command()
+                            )
+                            .into());
+                    }
+                }
+            };
+            let remote = if found.backend == BackendKind::Remote {
+                if let Some(cached) = remote_cache.get(&found.id) {
+                    Some(cached.clone())
+                } else {
+                    match open_remote(reg, &found) {
+                        Ok(remote) => {
+                            remote_cache.insert(found.id.clone(), remote.clone());
+                            Some(remote)
+                        }
+                        Err(err) => {
+                            return Err(format!(
+                                    "cannot cancel {}: {err} — if `{}` is gone or unreachable, run `{}` to close the transfer and keep the source",
+                                    intent.source_key,
+                                    intent.target_project,
+                                    intent.cancel_leave_copy_command()
+                                )
+                                .into());
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            (Some(found), remote)
         };
         let runner = CliTransferRunner {
             reg,
             source,
             target: target.as_ref(),
+            target_remote,
+            target_config: None,
             transfers_dir: transfers_dir.clone(),
         };
         let done = cancel_open_transfer_with_options(&runner, &intent, leave_copy)?;

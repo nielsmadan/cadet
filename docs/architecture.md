@@ -180,13 +180,20 @@ otherwise stays a thin caller of `App`. The server applies client writes through
      a warning, never an error, because the backend write has already landed and a retry would
      duplicate it. `App::begin_write` and `App::begin_create` note each write before it starts, so
      that `undo` can tell when one is missing from the history.
-   - `transfer` (`crates/app/src/transfer.rs`) never holds two project locks at once: it locks
-     the source to resolve keys and check other local projects are readable, locks the target to
-     check schema compatibility, then executes local moves in chunks of up to 20 tasks (each task
-     backed by an intent file in `<cadet home>/transfers/<uid>.json`, written and read back on the
-     target, then recorded in the source's transfer log and deleted with its read revision). While
-     an intent is open, every write path (CLI, server, and desktop) refuses to modify the source
-     task, and both `show` and `depends` follow recorded forwarding entries across hops.
+   - `transfer` (`crates/app/src/transfer.rs`) never holds two project locks at once and never
+     holds a source project lock while waiting on the network: it locks the source to resolve keys
+     and check other local projects are readable, releases it before checking the target (for
+     remote targets, fetching a fresh `GET /v1/projects/{id}/config` without `If-None-Match` to
+     verify `supports_transfer` before locking the local target cache or writing anything, and
+     checking cross-machine links in both directions), then executes local moves in chunks of up
+     to 20 tasks or remote moves one by one (`POST /next-key`, idempotent `PUT /tasks/{uid}` with
+     `transfer_from`, and a read-back `GET /tasks/{uid}` right before taking the source lock to
+     re-verify links and delete the source with its read revision). If a reserved key was taken on the server meanwhile, the server allocates a fresh
+     key without overwriting the other task and the client records the stored key in its intent
+     and forwarding log. While an intent is open, every write path (CLI, server, and desktop)
+     refuses to modify the source task; `show` and `depends` follow recorded forwarding entries
+     locally and over `GET /v1/projects/{id}/transfers/{key}` on a source (returning `hidden`
+     without leaking project names or keys when the destination is unserved).
    - `undo` plans first (`App::next_undo`), acts on the change with the expected id
      (`App::undo_change`), and then reconciles with immediate deletion
      (`App::reconcile_after_undo`).

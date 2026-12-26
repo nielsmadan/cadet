@@ -1199,7 +1199,7 @@ impl Backend for MarkdownBackend {
                 extras.push(TransferExtra {
                     name: "frontmatter".to_string(),
                     value: line.trim().to_string(),
-                    reason: "unparsed frontmatter line must be rewritten before moving to a non-Markdown target"
+                    reason: "unparsed frontmatter line must be rewritten before moving to a database or remote target"
                         .to_string(),
                     frontmatter_key: None,
                     non_droppable: true,
@@ -1242,7 +1242,7 @@ impl Backend for MarkdownBackend {
                             extras.push(TransferExtra {
                                 name: canonical,
                                 value: entry.header_value.clone(),
-                                reason: "must be rewritten on one line before moving to a non-Markdown target"
+                                reason: "must be rewritten on one line before moving to a database or remote target"
                                     .to_string(),
                                 frontmatter_key: None,
                                 non_droppable: true,
@@ -1260,7 +1260,7 @@ impl Backend for MarkdownBackend {
                             extras.push(TransferExtra {
                                 name: canonical,
                                 value: entry.header_value.clone(),
-                                reason: "must be rewritten as a date with time (RFC 3339 timestamp) before moving to a non-Markdown target"
+                                reason: "must be rewritten as a date with time (RFC 3339 timestamp) before moving to a database or remote target"
                                     .to_string(),
                                 frontmatter_key: None,
                                 non_droppable: true,
@@ -1273,7 +1273,7 @@ impl Backend for MarkdownBackend {
                             extras.push(TransferExtra {
                                 name: canonical,
                                 value: entry.header_value.clone(),
-                                reason: "must be rewritten on one line or as a block list of one-line items before moving to a non-Markdown target"
+                                reason: "must be rewritten on one line or as a block list of one-line items before moving to a database or remote target"
                                     .to_string(),
                                 frontmatter_key: None,
                                 non_droppable: true,
@@ -1292,7 +1292,7 @@ impl Backend for MarkdownBackend {
                             extras.push(TransferExtra {
                                 name: canonical,
                                 value: entry.header_value.clone(),
-                                reason: "must be rewritten on one line or as a block list of task UIDs before moving to a non-Markdown target"
+                                reason: "must be rewritten on one line or as a block list of task UIDs before moving to a database or remote target"
                                     .to_string(),
                                 frontmatter_key: None,
                                 non_droppable: true,
@@ -1351,7 +1351,7 @@ impl Backend for MarkdownBackend {
                             } else {
                                 entry.header_value.clone()
                             },
-                            reason: "multi-line or nested list value cannot be read completely for non-Markdown target"
+                            reason: "multi-line or nested list value cannot be read completely for a database or remote target"
                                 .to_string(),
                             frontmatter_key: None,
                             non_droppable: false,
@@ -1369,7 +1369,7 @@ impl Backend for MarkdownBackend {
                         } else {
                             entry.header_value.clone()
                         },
-                        reason: "multi-line or non-scalar value cannot be read completely for non-Markdown target"
+                        reason: "multi-line or non-scalar value cannot be read completely for a database or remote target"
                             .to_string(),
                         frontmatter_key: None,
                         non_droppable: false,

@@ -13,6 +13,7 @@ pub struct ClientWrite {
     pub command: Option<TaskUid>,
     pub normalize_due_spelling: bool,
     pub set: BTreeSet<String>,
+    pub transfer_from: Option<String>,
 }
 
 fn has_link(links: &[String], wanted: &str) -> bool {
@@ -28,6 +29,17 @@ fn owner_of(task: &Task) -> Option<&FieldValue> {
 
 fn refused<T>(message: impl Into<String>) -> Result<T, AppError> {
     Err(AppError::Refused(message.into()))
+}
+
+pub(crate) fn same_transferred_task_ignoring_key(existing: &Task, candidate: &Task) -> bool {
+    if existing.key.prefix != candidate.key.prefix {
+        return false;
+    }
+    let mut probe = candidate.clone();
+    probe.key = existing.key.clone();
+    probe.renumbered_from = existing.renumbered_from.clone();
+    probe.possible_duplicate_of = existing.possible_duplicate_of.clone();
+    revision(&probe) == revision(existing)
 }
 
 fn check_owner_change(
@@ -123,16 +135,96 @@ impl App {
         let Some(current) = self.read_to_change(&write.task.uid)? else {
             return match write.expected {
                 Some(_) => Err(BackendError::RevisionMismatch.into()),
-                None => self.create_for_client(write.task, write.operation, write.command.as_ref()),
+                None => self.create_for_client(
+                    write.task,
+                    write.operation,
+                    write.command.as_ref(),
+                    write.transfer_from.as_deref(),
+                ),
             };
         };
         match write.expected.as_ref() {
             Some(expected) if *expected == revision(&current) => {
                 self.edit_for_client(current, write)
             }
-            None if revision(&write.task) == revision(&current) => Ok(revision(&current)),
+            None if write.transfer_from.is_some()
+                && same_transferred_task_ignoring_key(&current, &write.task) =>
+            {
+                Ok(revision(&current))
+            }
+            None if write.transfer_from.is_none()
+                && revision(&write.task) == revision(&current) =>
+            {
+                Ok(revision(&current))
+            }
             _ => Err(BackendError::RevisionMismatch.into()),
         }
+    }
+
+    fn check_no_duplicate_uid_on_server(&self, uid: &TaskUid) -> Result<(), AppError> {
+        let Some(reader) = &self.foreign_reader else {
+            return Ok(());
+        };
+        for info in reader.other_projects()? {
+            if !info.is_local || info.id == self.project {
+                continue;
+            }
+            let snap = match reader.read_project_fresh(&info.id) {
+                Ok(snap) => snap,
+                Err(_) => {
+                    if info.is_served {
+                        return refused(format!(
+                            "cannot transfer while project `{}` cannot be read",
+                            info.id
+                        ));
+                    }
+                    return refused(
+                        "cannot transfer while another project on this server cannot be read",
+                    );
+                }
+            };
+            if !snap.complete {
+                if info.is_served {
+                    return refused(format!(
+                        "cannot transfer while project `{}` has incomplete files",
+                        info.id
+                    ));
+                }
+                return refused(
+                    "cannot transfer while another project on this server has incomplete files",
+                );
+            }
+            if let Some(dup) = snap.tasks.iter().find(|t| t.uid == *uid) {
+                if info.is_served {
+                    return refused(format!(
+                        "cannot transfer {}: task UID already exists in `{}` as {}",
+                        uid.as_str(),
+                        info.id,
+                        dup.key
+                    ));
+                }
+                return refused(format!(
+                    "cannot transfer {}: task UID already exists in another project on this server",
+                    uid.as_str()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn key_taken_by_transfer_record(&self, key: &TaskKey) -> Result<bool, AppError> {
+        let transfers = self.backend.list_transfers()?;
+        if transfers.records.iter().any(|r| r.from_key == *key) {
+            return Ok(true);
+        }
+        Ok(transfers.malformed.iter().any(|(path, _)| {
+            std::path::Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(TaskKey::parse)
+                .as_ref()
+                == Some(key)
+        }))
     }
 
     fn create_for_client(
@@ -140,6 +232,7 @@ impl App {
         mut task: Task,
         operation: Option<WriteOperation>,
         command: Option<&TaskUid>,
+        transfer_from: Option<&str>,
     ) -> Result<Revision, AppError> {
         if !matches!(operation, None | Some(WriteOperation::Edit)) {
             return Err(AppError::ClaimConflict);
@@ -150,6 +243,67 @@ impl App {
         validate_due(&task.due)?;
         validate_task(&task, &cfg)?;
         validate_blocked_entry(&cfg, None, &task.state, &task.fields)?;
+        if let Some(from) = transfer_from {
+            if !is_valid_transfer_from(from) {
+                return refused("invalid transfer source label");
+            }
+            if task.key.prefix != cfg.prefix {
+                return refused(format!(
+                    "this project's keys start with `{}`, not `{}`",
+                    cfg.prefix, task.key.prefix
+                ));
+            }
+            self.check_no_duplicate_uid_on_server(&task.uid)?;
+            let original_number = task.key.number;
+            let mut number = original_number;
+            let key_free = self.index.is_key_reserved(&self.project, number)?
+                && self.index.find_by_key(&self.project, &task.key)?.is_none()
+                && !self.key_taken_by_transfer_record(&task.key)?;
+            if !key_free {
+                let mut from_num = self.last_key_number()?;
+                loop {
+                    let next = self.mint_next(&cfg.prefix, from_num)?;
+                    from_num = next;
+                    let candidate = TaskKey::new(cfg.prefix.clone(), next);
+                    if self.index.find_by_key(&self.project, &candidate)?.is_none()
+                        && !self.key_taken_by_transfer_record(&candidate)?
+                    {
+                        number = next;
+                        task.key = candidate;
+                        break;
+                    }
+                }
+            }
+            self.index.bump_high_water(&self.project, number)?;
+            self.check_links_for_client(None, &task, &cfg)?;
+            let message = format!("transfer in {} from {from}: {}", task.key, task.title);
+            let notice = format!(
+                "the last change received task(s) transferred from `{from}` and cannot be undone here — remove or move {} manually if needed",
+                task.key
+            );
+            let write = self.begin_create(&message, &task.uid);
+            self.backend.put(
+                task.clone(),
+                None,
+                PutOptions {
+                    normalize_due_spelling: true,
+                    create_new: true,
+                    ..Default::default()
+                },
+            )?;
+            let _ = self.index.release_key(&self.project, number);
+            if number != original_number {
+                let _ = self.index.release_key(&self.project, original_number);
+            }
+            write.record_transfer(&message, self.location(&task.uid), command, &notice);
+            self.refresh_cache_or_warn();
+            return Ok(self
+                .backend
+                .get(task.uid.clone())
+                .ok()
+                .flatten()
+                .map_or_else(|| revision(&task), |stored| revision(&stored)));
+        }
         let number = task.key.number;
         if !self.index.is_key_reserved(&self.project, number)?
             || self.index.find_by_key(&self.project, &task.key)?.is_some()
@@ -220,7 +374,15 @@ impl App {
         if operation == WriteOperation::Claim {
             self.check_prerequisites_on_server(&current)?;
         }
-        if next.state != current.state {
+        if let Some(from) = write.transfer_from.as_deref() {
+            if operation != WriteOperation::Edit {
+                return Err(AppError::ClaimConflict);
+            }
+            if !is_valid_transfer_from(from) {
+                return refused("invalid transfer source label");
+            }
+        }
+        if next.state != current.state && write.transfer_from.is_none() {
             check_transition(&cfg.workflow, &current.state, &next.state)?;
         }
         let normalize_due_spelling = write.normalize_due_spelling || next.due != current.due;
@@ -234,7 +396,9 @@ impl App {
             self.check_links_for_client(Some(&current), &next, &cfg)?;
         }
         let key = self.listed_key(&current)?;
-        let message = if next.state != current.state {
+        let message = if let Some(from) = write.transfer_from.as_deref() {
+            format!("transfer update {key} from {from}: {}", next.title)
+        } else if next.state != current.state {
             format!("{key} -> {}", next.state)
         } else if relinked {
             format!("update {key} prerequisites")
@@ -252,6 +416,24 @@ impl App {
                 ..Default::default()
             },
         )?;
+        if let Some(from) = write.transfer_from.as_deref() {
+            let notice = format!(
+                "the last change received task(s) transferred from `{from}` and cannot be undone here — remove or move {key} manually if needed"
+            );
+            open.record_transfer(
+                &message,
+                self.location(&next.uid),
+                write.command.as_ref(),
+                &notice,
+            );
+            self.refresh_cache_or_warn();
+            return Ok(self
+                .backend
+                .get(next.uid.clone())
+                .ok()
+                .flatten()
+                .map_or_else(|| revision(&next), |stored| revision(&stored)));
+        }
         self.finish_client_write(open, &next, &message, write.command.as_ref())
     }
 
@@ -293,8 +475,10 @@ impl App {
             .iter()
             .filter(|link| !has_link(before, link))
         {
+            let target_uid = TaskUid::parse(target);
             let is_unserved_target = snapshot.foreign.tasks.iter().any(|(proj, task, _)| {
-                task.uid.as_str() == target && snapshot.foreign.unserved_projects.contains(proj)
+                (task.uid.as_str() == target || target_uid.as_ref() == Some(&task.uid))
+                    && snapshot.foreign.unserved_projects.contains(proj)
             });
             if is_unserved_target {
                 return Err(AppError::Dependency(format!(

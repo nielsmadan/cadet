@@ -118,9 +118,59 @@ pub struct TransferExtra {
     pub blocks_markdown_target: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum RemoteTransferLookup {
+    Live {
+        uid: TaskUid,
+        from_key: TaskKey,
+        project: String,
+        key: TaskKey,
+        task: Box<Task>,
+        hops: Vec<(String, TaskKey)>,
+    },
+    Hidden {
+        uid: TaskUid,
+        from_key: TaskKey,
+    },
+    Deleted {
+        uid: TaskUid,
+        from_key: TaskKey,
+        project: String,
+        key: TaskKey,
+        hops: Vec<(String, TaskKey)>,
+    },
+    Unreadable {
+        uid: TaskUid,
+        from_key: TaskKey,
+        project: String,
+        key: TaskKey,
+        reason: String,
+        hops: Vec<(String, TaskKey)>,
+    },
+    RecordedOnly {
+        uid: TaskUid,
+        from_key: TaskKey,
+        project: String,
+        key: TaskKey,
+        hops: Vec<(String, TaskKey)>,
+    },
+}
+
 pub fn has_unsafe_transfer_chars(s: &str) -> bool {
     s.chars()
         .any(|c| c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+}
+
+pub fn is_valid_transfer_from(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 256 && !has_unsafe_transfer_chars(s)
+}
+
+pub fn is_safe_transfer_key_raw(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && !has_unsafe_transfer_chars(s)
+        && !s.contains('/')
+        && !s.contains('\\')
 }
 
 impl TransferRecord {

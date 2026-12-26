@@ -1,8 +1,8 @@
 use super::{BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, WriteIntent, Written};
-use cadet_app::{App, AppError, ClientWrite};
-use cadet_core::{BackendError, ProjectConfig, Revision, Task, TaskUid};
+use cadet_app::{App, AppError, ClientWrite, TransferDestination};
+use cadet_core::{BackendError, ProjectConfig, Revision, Task, TaskKey, TaskUid};
 use cadet_registry::{BackendKind, Project, Registry};
-use cadet_remote_protocol::{TaskDto, validate_project_id};
+use cadet_remote_protocol::{TaskDto, TransferHopDto, TransferLookupResponse, validate_project_id};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -364,6 +364,114 @@ impl Storage for ConfiguredStorage {
         true
     }
 
+    fn supports_transfer(&self) -> bool {
+        true
+    }
+
+    fn lookup_transfer(
+        &self,
+        project_id: &str,
+        key: TaskKey,
+    ) -> BoxFuture<'_, Result<Option<TransferLookupResponse>, StorageError>> {
+        let project_for_log = project_id.to_string();
+        self.on_project(project_id, move |served| {
+            let resolved =
+                match served.with_reconciled(None, |app| app.resolve_transferred_key(&key)) {
+                    Ok(resolved) => resolved,
+                    Err(StorageError::Conflict(reason)) => {
+                        tracing::warn!(
+                            project = %project_for_log,
+                            key = %key,
+                            %reason,
+                            "transfer lookup failed on server"
+                        );
+                        return Err(StorageError::Conflict(format!(
+                            "forwarding record for {key} is damaged or unreadable"
+                        )));
+                    }
+                    Err(err) => return Err(err),
+                };
+            let Some(resolved) = resolved else {
+                return Ok(None);
+            };
+            let uid = resolved.uid.as_str().to_string();
+            let from_key = resolved.from_key.to_string();
+            let is_served_now = |id: &str| -> bool {
+                served.served.contains(id)
+                    && served
+                        .registry
+                        .find(id)
+                        .is_some_and(|p| unservable_reason(p).is_none())
+            };
+            let served_hops = |hops: &[cadet_app::TransferHop]| -> Vec<TransferHopDto> {
+                hops.iter()
+                    .filter(|h| is_served_now(&h.project))
+                    .map(|h| TransferHopDto {
+                        project: h.project.clone(),
+                        key: h.key.to_string(),
+                    })
+                    .collect()
+            };
+            let out = match resolved.destination {
+                TransferDestination::Live { project, key, task } => {
+                    if is_served_now(&project) {
+                        TransferLookupResponse::Live {
+                            uid,
+                            from_key,
+                            project,
+                            key: key.to_string(),
+                            task: Box::new(TaskDto::from(task.as_ref())),
+                            hops: served_hops(&resolved.hops),
+                        }
+                    } else {
+                        TransferLookupResponse::Hidden { uid, from_key }
+                    }
+                }
+                TransferDestination::DeletedAt { project, key } => {
+                    if is_served_now(&project) {
+                        TransferLookupResponse::Deleted {
+                            uid,
+                            from_key,
+                            project,
+                            key: key.to_string(),
+                            hops: served_hops(&resolved.hops),
+                        }
+                    } else {
+                        TransferLookupResponse::Hidden { uid, from_key }
+                    }
+                }
+                TransferDestination::Unreadable {
+                    project,
+                    key,
+                    reason,
+                } => {
+                    if is_served_now(&project) {
+                        tracing::warn!(
+                            project = %project,
+                            key = %key,
+                            %reason,
+                            "unreadable transfer destination on server"
+                        );
+                        TransferLookupResponse::Unreadable {
+                            uid,
+                            from_key,
+                            project,
+                            key: key.to_string(),
+                            reason: "target project cannot be read".into(),
+                            hops: served_hops(&resolved.hops),
+                        }
+                    } else {
+                        TransferLookupResponse::Hidden { uid, from_key }
+                    }
+                }
+                TransferDestination::Remote { .. }
+                | TransferDestination::RecordedOnly { .. }
+                | TransferDestination::Hidden => TransferLookupResponse::Hidden { uid, from_key },
+            };
+            Ok(Some(out))
+        })
+    }
+
     fn health_check(&self) -> BoxFuture<'_, Result<(), StorageError>> {
         self.run(|storage| {
             Registry::load_existing(storage.home.to_path_buf())
@@ -465,6 +573,7 @@ impl Storage for ConfiguredStorage {
                     command: intent.command,
                     normalize_due_spelling: intent.normalize_due_spelling,
                     set: intent.set,
+                    transfer_from: intent.transfer_from,
                 })?;
                 Ok((revision, served.written(app)))
             })
@@ -1035,6 +1144,7 @@ mod tests {
                     operation: Some(cadet_core::WriteOperation::Claim),
                     normalize_due_spelling: false,
                     set: std::collections::BTreeSet::new(),
+                    transfer_from: None,
                 },
             )
             .await
@@ -1065,6 +1175,7 @@ mod tests {
                     operation: Some(cadet_core::WriteOperation::Claim),
                     normalize_due_spelling: false,
                     set: std::collections::BTreeSet::new(),
+                    transfer_from: None,
                 },
             )
             .await
@@ -1139,6 +1250,7 @@ mod tests {
                     operation: Some(cadet_core::WriteOperation::Edit),
                     normalize_due_spelling: false,
                     set: std::collections::BTreeSet::new(),
+                    transfer_from: None,
                 },
             )
             .await
@@ -1164,6 +1276,7 @@ mod tests {
                     operation: Some(cadet_core::WriteOperation::Edit),
                     normalize_due_spelling: false,
                     set: std::collections::BTreeSet::new(),
+                    transfer_from: None,
                 },
             )
             .await
@@ -1262,6 +1375,7 @@ mod tests {
                     operation: Some(cadet_core::WriteOperation::Edit),
                     normalize_due_spelling: false,
                     set: std::collections::BTreeSet::new(),
+                    transfer_from: None,
                 },
             )
             .await
@@ -1281,5 +1395,637 @@ mod tests {
             del_err.contains("cadet --project served transfer SRV-1 --to other"),
             "delete_task should refuse naming resume command: {del_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn transfer_put_records_cadet_transfer_reallocates_taken_key_is_idempotent_and_rejects_dup_uid()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let target_dir = home.join("target");
+        let peer_dir = home.join("peer");
+        let hidden_dir = home.join("hidden");
+        for (folder, id, prefix) in [
+            (&target_dir, "target", "TGT"),
+            (&peer_dir, "peer", "PER"),
+            (&hidden_dir, "hidden", "HID"),
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(
+                folder.join("project.toml"),
+                format!(
+                    "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"{prefix}\"\n\
+                     [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[projects.target]\nbackend = \"markdown\"\npath = \"{}\"\n\n\
+                 [projects.peer]\nbackend = \"markdown\"\npath = \"{}\"\n\n\
+                 [projects.hidden]\nbackend = \"markdown\"\npath = \"{}\"\n",
+                target_dir.display(),
+                peer_dir.display(),
+                hidden_dir.display(),
+            ),
+        )
+        .unwrap();
+
+        let storage =
+            ConfiguredStorage::open(home.clone(), Some(&["target".into(), "peer".into()])).unwrap();
+        assert!(storage.supports_transfer());
+
+        // Seed existing task in peer and hidden to test duplicate UID checks.
+        let peer_uid = TaskUid::generate();
+        let hidden_uid = TaskUid::generate();
+        std::fs::write(
+            peer_dir.join("PER-1.md"),
+            format!(
+                "---\nuid: {}\nkey: PER-1\ntitle: Peer task\nstate: todo\n---\n",
+                peer_uid.as_str()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            hidden_dir.join("HID-1.md"),
+            format!(
+                "---\nuid: {}\nkey: HID-1\ntitle: Secret hidden task\nstate: todo\n---\n",
+                hidden_uid.as_str()
+            ),
+        )
+        .unwrap();
+
+        // Reserve TGT-1 and transfer in a task.
+        let n1 = storage.allocate_key_number("target", "TGT").await.unwrap();
+        assert_eq!(n1, 1);
+        let moved_uid = TaskUid::generate();
+        let now = jiff::Timestamp::now();
+        let moved = Task {
+            uid: moved_uid.clone(),
+            key: TaskKey::new("TGT", n1),
+            title: "Incoming transferred task".into(),
+            state: "todo".into(),
+            created: now,
+            updated: now,
+            due: None,
+            priority: cadet_core::Priority::Normal,
+            tags: vec![],
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: vec![],
+            fields: BTreeMap::new(),
+            body: "body".into(),
+        };
+        let transfer_intent = WriteIntent {
+            command: None,
+            operation: Some(cadet_core::WriteOperation::Edit),
+            normalize_due_spelling: true,
+            set: BTreeSet::new(),
+            transfer_from: Some("laptop/LAP-1".into()),
+        };
+        let (rev1, _) = storage
+            .put_task("target", moved.clone(), None, transfer_intent.clone())
+            .await
+            .unwrap();
+        // Idempotent retry with expected: None returns Ok with same revision.
+        let (rev1_retry, _) = storage
+            .put_task("target", moved.clone(), None, transfer_intent.clone())
+            .await
+            .unwrap();
+        assert_eq!(rev1_retry, rev1);
+
+        // Undo on the server target refuses (even with force) because commit is marked cadet-transfer.
+        {
+            let reg = Registry::load_existing(home.clone()).unwrap();
+            let proj = reg.find("target").unwrap();
+            let lock = reg.lock_tasks(proj, |_| {}).unwrap();
+            let app = reg.open_local_app(proj, &lock).unwrap();
+            let undo_err = app.undo_change(None, true).unwrap_err().to_string();
+            assert!(
+                undo_err.contains("laptop/LAP-1") && undo_err.contains("cannot be undone"),
+                "expected transfer undo refusal: {undo_err}"
+            );
+        }
+
+        // If target copy is edited, retry with expected: None must fail with RevisionMismatch (never clobber).
+        let mut edited = moved.clone();
+        edited.title = "Edited on server".into();
+        storage
+            .put_task(
+                "target",
+                edited,
+                Some(rev1),
+                WriteIntent {
+                    command: None,
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    normalize_due_spelling: false,
+                    set: BTreeSet::from(["title".into()]),
+                    transfer_from: None,
+                },
+            )
+            .await
+            .unwrap();
+        let clobber = storage
+            .put_task("target", moved.clone(), None, transfer_intent.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(clobber, StorageError::RevisionMismatch),
+            "expected RevisionMismatch, got {clobber:?}"
+        );
+
+        // Reserved key taken by another task meanwhile: server must NOT overwrite TGT-2,
+        // and must store the transferred copy under a fresh key (TGT-3).
+        let n2 = storage.allocate_key_number("target", "TGT").await.unwrap();
+        assert_eq!(n2, 2);
+        let squatter_uid = TaskUid::generate();
+        std::fs::write(
+            target_dir.join("TGT-2-squatter.md"),
+            format!(
+                "---\nuid: {}\nkey: TGT-2\ntitle: Squatter task\nstate: todo\n---\n",
+                squatter_uid.as_str()
+            ),
+        )
+        .unwrap();
+        let moved2_uid = TaskUid::generate();
+        let moved2 = Task {
+            uid: moved2_uid.clone(),
+            key: TaskKey::new("TGT", n2),
+            title: "Should get fresh key".into(),
+            state: "todo".into(),
+            created: now,
+            updated: now,
+            due: None,
+            priority: cadet_core::Priority::Normal,
+            tags: vec![],
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: vec![],
+            fields: BTreeMap::new(),
+            body: String::new(),
+        };
+        let (rev2, _) = storage
+            .put_task("target", moved2.clone(), None, transfer_intent.clone())
+            .await
+            .unwrap();
+        let stored2 = storage
+            .get_task("target", moved2_uid.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored2.key, TaskKey::new("TGT", 3));
+        // Squatter TGT-2 must be untouched!
+        let squatter = storage
+            .get_task("target", squatter_uid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(squatter.title, "Squatter task");
+        // Retrying the original PUT (still carrying TGT-2) after lost answer is idempotent!
+        let (rev2_retry, _) = storage
+            .put_task("target", moved2, None, transfer_intent.clone())
+            .await
+            .unwrap();
+        assert_eq!(rev2_retry, rev2);
+
+        // Duplicate UID in served peer project refuses naming peer.
+        let n_dup = storage.allocate_key_number("target", "TGT").await.unwrap();
+        let dup_peer = Task {
+            uid: peer_uid,
+            key: TaskKey::new("TGT", n_dup),
+            title: "Dup peer".into(),
+            state: "todo".into(),
+            created: now,
+            updated: now,
+            due: None,
+            priority: cadet_core::Priority::Normal,
+            tags: vec![],
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: vec![],
+            fields: BTreeMap::new(),
+            body: String::new(),
+        };
+        let dup_peer_err = storage
+            .put_task("target", dup_peer, None, transfer_intent.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(dup_peer_err.contains("peer"), "{dup_peer_err}");
+
+        // Duplicate UID in UNSERVED hidden project refuses WITHOUT leaking project name or key.
+        let n_hid = storage.allocate_key_number("target", "TGT").await.unwrap();
+        let dup_hid = Task {
+            uid: hidden_uid,
+            key: TaskKey::new("TGT", n_hid),
+            title: "Dup hidden".into(),
+            state: "todo".into(),
+            created: now,
+            updated: now,
+            due: None,
+            priority: cadet_core::Priority::Normal,
+            tags: vec![],
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: vec![],
+            fields: BTreeMap::new(),
+            body: String::new(),
+        };
+        let dup_hid_err = storage
+            .put_task("target", dup_hid, None, transfer_intent)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup_hid_err.contains("another project on this server"),
+            "{dup_hid_err}"
+        );
+        assert!(!dup_hid_err.contains("hidden"), "{dup_hid_err}");
+        assert!(!dup_hid_err.contains("HID-1"), "{dup_hid_err}");
+    }
+
+    #[tokio::test]
+    async fn lookup_transfer_follows_hops_and_hides_unserved_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let a_dir = home.join("a");
+        let b_dir = home.join("b");
+        let c_dir = home.join("c");
+        let secret_dir = home.join("secret");
+        for (folder, id, prefix) in [
+            (&a_dir, "a", "AAA"),
+            (&b_dir, "b", "BBB"),
+            (&c_dir, "c", "CCC"),
+            (&secret_dir, "secret", "SEC"),
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(
+                folder.join("project.toml"),
+                format!(
+                    "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"{prefix}\"\n\
+                     [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[projects.a]\nbackend = \"markdown\"\npath = \"{}\"\n\n\
+                 [projects.b]\nbackend = \"markdown\"\npath = \"{}\"\n\n\
+                 [projects.c]\nbackend = \"markdown\"\npath = \"{}\"\n\n\
+                 [projects.secret]\nbackend = \"markdown\"\npath = \"{}\"\n",
+                a_dir.display(),
+                b_dir.display(),
+                c_dir.display(),
+                secret_dir.display(),
+            ),
+        )
+        .unwrap();
+
+        let now = jiff::Timestamp::now();
+        // 1) Multi-hop served: a/AAA-1 -> b/BBB-1 -> c/CCC-1 (live)
+        let uid_live = TaskUid::generate();
+        std::fs::create_dir_all(a_dir.join("transferred")).unwrap();
+        std::fs::create_dir_all(b_dir.join("transferred")).unwrap();
+        std::fs::create_dir_all(secret_dir.join("transferred")).unwrap();
+        std::fs::write(
+            a_dir.join("transferred/AAA-1.toml"),
+            cadet_core::TransferRecord {
+                from_key: TaskKey::new("AAA", 1),
+                uid: uid_live.clone(),
+                to_project: "b".into(),
+                to_key: TaskKey::new("BBB", 1),
+                transferred_at: now,
+            }
+            .render_toml(),
+        )
+        .unwrap();
+        std::fs::write(
+            b_dir.join("transferred/BBB-1.toml"),
+            cadet_core::TransferRecord {
+                from_key: TaskKey::new("BBB", 1),
+                uid: uid_live.clone(),
+                to_project: "c".into(),
+                to_key: TaskKey::new("CCC", 1),
+                transferred_at: now,
+            }
+            .render_toml(),
+        )
+        .unwrap();
+        std::fs::write(
+            c_dir.join("CCC-1.md"),
+            format!(
+                "---\nuid: {}\nkey: CCC-1\ntitle: Live at C\nstate: todo\n---\n",
+                uid_live.as_str()
+            ),
+        )
+        .unwrap();
+
+        // 2) Served -> unserved: a/AAA-2 -> secret/SEC-1
+        let uid_hidden = TaskUid::generate();
+        std::fs::write(
+            a_dir.join("transferred/AAA-2.toml"),
+            cadet_core::TransferRecord {
+                from_key: TaskKey::new("AAA", 2),
+                uid: uid_hidden.clone(),
+                to_project: "secret".into(),
+                to_key: TaskKey::new("SEC", 1),
+                transferred_at: now,
+            }
+            .render_toml(),
+        )
+        .unwrap();
+        std::fs::write(
+            secret_dir.join("SEC-1.md"),
+            format!(
+                "---\nuid: {}\nkey: SEC-1\ntitle: Classified\nstate: todo\n---\n",
+                uid_hidden.as_str()
+            ),
+        )
+        .unwrap();
+
+        // 3) Served -> unserved -> served: a/AAA-3 -> secret/SEC-2 -> c/CCC-2 (must NOT leak secret in hops!)
+        let uid_through_hidden = TaskUid::generate();
+        std::fs::write(
+            a_dir.join("transferred/AAA-3.toml"),
+            cadet_core::TransferRecord {
+                from_key: TaskKey::new("AAA", 3),
+                uid: uid_through_hidden.clone(),
+                to_project: "secret".into(),
+                to_key: TaskKey::new("SEC", 2),
+                transferred_at: now,
+            }
+            .render_toml(),
+        )
+        .unwrap();
+        std::fs::write(
+            secret_dir.join("transferred/SEC-2.toml"),
+            cadet_core::TransferRecord {
+                from_key: TaskKey::new("SEC", 2),
+                uid: uid_through_hidden.clone(),
+                to_project: "c".into(),
+                to_key: TaskKey::new("CCC", 2),
+                transferred_at: now,
+            }
+            .render_toml(),
+        )
+        .unwrap();
+        std::fs::write(
+            c_dir.join("CCC-2.md"),
+            format!(
+                "---\nuid: {}\nkey: CCC-2\ntitle: Back in C\nstate: todo\n---\n",
+                uid_through_hidden.as_str()
+            ),
+        )
+        .unwrap();
+
+        // 4) Served -> served (deleted): a/AAA-4 -> b/BBB-9
+        let uid_deleted = TaskUid::generate();
+        std::fs::write(
+            a_dir.join("transferred/AAA-4.toml"),
+            cadet_core::TransferRecord {
+                from_key: TaskKey::new("AAA", 4),
+                uid: uid_deleted.clone(),
+                to_project: "b".into(),
+                to_key: TaskKey::new("BBB", 9),
+                transferred_at: now,
+            }
+            .render_toml(),
+        )
+        .unwrap();
+
+        let storage =
+            ConfiguredStorage::open(home, Some(&["a".into(), "b".into(), "c".into()])).unwrap();
+
+        // Non-transferred key -> None
+        assert!(
+            storage
+                .lookup_transfer("a", TaskKey::new("AAA", 99))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Multi-hop served -> Live
+        let res1 = storage
+            .lookup_transfer("a", TaskKey::new("AAA", 1))
+            .await
+            .unwrap()
+            .unwrap();
+        match res1 {
+            TransferLookupResponse::Live {
+                project,
+                key,
+                task,
+                hops,
+                ..
+            } => {
+                assert_eq!(project, "c");
+                assert_eq!(key, "CCC-1");
+                assert_eq!(task.title, "Live at C");
+                assert_eq!(hops.len(), 2);
+            }
+            other => panic!("expected Live, got {other:?}"),
+        }
+
+        // Hidden destination -> Hidden with zero leakage
+        let res2 = storage
+            .lookup_transfer("a", TaskKey::new("AAA", 2))
+            .await
+            .unwrap()
+            .unwrap();
+        let json2 = serde_json::to_string(&res2).unwrap();
+        assert!(
+            matches!(res2, TransferLookupResponse::Hidden { .. }),
+            "expected Hidden, got {res2:?}"
+        );
+        assert!(
+            !json2.contains("secret") && !json2.contains("SEC-1"),
+            "{json2}"
+        );
+
+        // Through unserved back to served -> Live at C, with secret stripped from hops
+        let res3 = storage
+            .lookup_transfer("a", TaskKey::new("AAA", 3))
+            .await
+            .unwrap()
+            .unwrap();
+        let json3 = serde_json::to_string(&res3).unwrap();
+        assert!(matches!(res3, TransferLookupResponse::Live { ref project, .. } if project == "c"));
+        assert!(
+            !json3.contains("secret") && !json3.contains("SEC-2"),
+            "{json3}"
+        );
+
+        // Deleted at served destination -> Deleted
+        let res4 = storage
+            .lookup_transfer("a", TaskKey::new("AAA", 4))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(res4, TransferLookupResponse::Deleted { ref project, ref key, .. } if project == "b" && key == "BBB-9"),
+            "expected Deleted, got {res4:?}"
+        );
+
+        // 5) Malformed forwarding record returns sanitized Conflict without server filesystem paths.
+        std::fs::write(a_dir.join("transferred/AAA-5.toml"), "not valid toml [[[").unwrap();
+        let err5 = storage
+            .lookup_transfer("a", TaskKey::new("AAA", 5))
+            .await
+            .unwrap_err();
+        let err5_msg = err5.to_string();
+        assert!(
+            matches!(err5, StorageError::Conflict(_))
+                && !err5_msg.contains(a_dir.to_str().unwrap()),
+            "{err5_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_storage_transfer_guards_prefix_transitions_and_transfer_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("cadet");
+        let work_dir = dir.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(
+            work_dir.join("project.toml"),
+            "[project]\nid = \"work\"\nname = \"work\"\nprefix = \"WRK\"\n\
+             [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n\
+             [workflow.transitions]\ntodo = [\"doing\"]\ndoing = [\"done\"]\ndone = []\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[projects.work]\nbackend = \"markdown\"\npath = \"{}\"\n",
+                work_dir.display()
+            ),
+        )
+        .unwrap();
+
+        // Pre-seed a transferred record at WRK-1 so key_taken_by_transfer_record triggers reallocation.
+        let now = jiff::Timestamp::now();
+        std::fs::create_dir_all(work_dir.join("transferred")).unwrap();
+        std::fs::write(
+            work_dir.join("transferred/WRK-1.toml"),
+            cadet_core::TransferRecord {
+                from_key: TaskKey::new("WRK", 1),
+                uid: TaskUid::generate(),
+                to_project: "other".into(),
+                to_key: TaskKey::new("OTH", 1),
+                transferred_at: now,
+            }
+            .render_toml(),
+        )
+        .unwrap();
+
+        let storage = ConfiguredStorage::open(home, Some(&["work".into()])).unwrap();
+
+        // Blank / unsafe transfer_from is refused.
+        let bad_uid = TaskUid::generate();
+        let bad_task = Task {
+            uid: bad_uid,
+            key: TaskKey::new("WRK", 1),
+            title: "Bad from".into(),
+            state: "todo".into(),
+            created: now,
+            updated: now,
+            due: None,
+            priority: cadet_core::Priority::Normal,
+            tags: Vec::new(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: Vec::new(),
+            fields: BTreeMap::new(),
+            body: String::new(),
+        };
+        let blank_err = storage
+            .put_task(
+                "work",
+                bad_task.clone(),
+                None,
+                WriteIntent {
+                    command: None,
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    normalize_due_spelling: true,
+                    set: BTreeSet::new(),
+                    transfer_from: Some("   ".into()),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(blank_err, StorageError::Conflict(_)),
+            "{blank_err:?}"
+        );
+
+        // Incoming transfer requesting WRK-1 (taken by transferred/WRK-1.toml) reallocates to WRK-2.
+        let mut t = bad_task;
+        t.uid = TaskUid::generate();
+        t.title = "Incoming".into();
+        let transfer_intent = WriteIntent {
+            command: None,
+            operation: Some(cadet_core::WriteOperation::Edit),
+            normalize_due_spelling: true,
+            set: BTreeSet::new(),
+            transfer_from: Some("own".into()),
+        };
+        let (rev, _) = storage
+            .put_task("work", t.clone(), None, transfer_intent.clone())
+            .await
+            .unwrap();
+        let stored = storage
+            .get_task("work", t.uid.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.key, TaskKey::new("WRK", 2));
+
+        // Retry with wrong prefix and transfer_from must NOT fall through to revision-only match!
+        let mut wrong_prefix = stored.clone();
+        wrong_prefix.key = TaskKey::new("OTH", 2);
+        let prefix_err = storage
+            .put_task("work", wrong_prefix, None, transfer_intent.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(prefix_err, StorageError::RevisionMismatch),
+            "{prefix_err:?}"
+        );
+
+        // Non-direct workflow transition (todo -> done) succeeds on transfer update (transfer_from = Some),
+        // while a normal edit without transfer_from is refused by workflow.transitions.
+        let mut jumped = stored.clone();
+        jumped.state = "done".into();
+        let normal_err = storage
+            .put_task(
+                "work",
+                jumped.clone(),
+                Some(rev.clone()),
+                WriteIntent {
+                    command: None,
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    normalize_due_spelling: true,
+                    set: BTreeSet::new(),
+                    transfer_from: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(normal_err, StorageError::BadRequest(_)),
+            "{normal_err:?}"
+        );
+        storage
+            .put_task("work", jumped, Some(rev), transfer_intent)
+            .await
+            .unwrap();
+        let after = storage.get_task("work", t.uid).await.unwrap().unwrap();
+        assert_eq!(after.state, "done");
     }
 }
