@@ -1,9 +1,31 @@
 use crate::{BackendKind, FilterDecision, Project, ProjectFilter, Registry, validate_token_env};
 use cadet_remote_protocol::{normalize_base_url, validate_project_id};
+use std::collections::BTreeMap;
 use std::path::Path;
 use toml_edit::{Item, TableLike};
 
 pub const CADET_SOURCE: &str = "cadet";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectRename {
+    pub prefix: Option<String>,
+    pub name: Option<String>,
+}
+
+impl ProjectRename {
+    pub fn validate_prefix(prefix: &str) -> Result<(), String> {
+        if prefix.trim().is_empty() {
+            return Err("`prefix` must not be empty".into());
+        }
+        if prefix
+            .chars()
+            .any(|c| c == '/' || c.is_whitespace() || c.is_control())
+        {
+            return Err("use a prefix without `/`, whitespace or control characters".into());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CadetSource {
@@ -11,6 +33,7 @@ pub struct CadetSource {
     pub projects: Option<Vec<String>>,
     pub exclude: Vec<String>,
     pub token_env: Option<String>,
+    pub renames: BTreeMap<String, ProjectRename>,
 }
 
 impl CadetSource {
@@ -67,19 +90,53 @@ pub(crate) fn parse_sources(
     (sources, None)
 }
 
+fn text<'a>(table: &'a dyn TableLike, key: &str) -> Result<Option<&'a str>, String> {
+    table
+        .get(key)
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| format!("`{key}` must be a string"))
+        })
+        .transpose()
+}
+
+fn parse_renames(item: Option<&Item>) -> Result<BTreeMap<String, ProjectRename>, String> {
+    let Some(item) = item else {
+        return Ok(BTreeMap::new());
+    };
+    let renames = item.as_table_like().ok_or("`rename` must be a table")?;
+    renames
+        .iter()
+        .map(|(id, item)| {
+            validate_project_id(id)?;
+            let table = item
+                .as_table_like()
+                .ok_or_else(|| format!("`rename.{id}` must be a table"))?;
+            let parse = || -> Result<ProjectRename, String> {
+                let prefix = text(table, "prefix")?;
+                if let Some(prefix) = prefix {
+                    ProjectRename::validate_prefix(prefix)?;
+                }
+                let name = text(table, "name")?.map(str::trim);
+                if name == Some("") {
+                    return Err("`name` must not be empty".into());
+                }
+                Ok(ProjectRename {
+                    prefix: prefix.map(str::to_string),
+                    name: name.map(str::to_string),
+                })
+            };
+            parse()
+                .map(|rename| (id.to_string(), rename))
+                .map_err(|e| format!("`rename.{id}`: {e}"))
+        })
+        .collect()
+}
+
 fn parse_source(name: &str, item: &Item) -> Result<CadetSource, String> {
     validate_source_name(name)?;
     let table = item.as_table_like().ok_or("must be a table")?;
-    let text = |key: &str| {
-        table
-            .get(key)
-            .map(|v| {
-                v.as_str()
-                    .ok_or_else(|| format!("`{key}` must be a string"))
-            })
-            .transpose()
-    };
-    match text("type")? {
+    match text(table, "type")? {
         Some(CADET_SOURCE) => {}
         Some(other) => {
             return Err(format!(
@@ -93,15 +150,18 @@ fn parse_source(name: &str, item: &Item) -> Result<CadetSource, String> {
             "tokens do not belong in config.toml — remove `token` and run `cadet source token {name}`"
         ));
     }
-    let url = normalize_base_url(text("url")?.ok_or("missing `url`")?)
+    let url = normalize_base_url(text(table, "url")?.ok_or("missing `url`")?)
         .map_err(|e| format!("invalid `url`: {e}"))?;
-    let token_env = text("token_env")?.map(validate_token_env).transpose()?;
+    let token_env = text(table, "token_env")?
+        .map(validate_token_env)
+        .transpose()?;
     let filter = ProjectFilter::parse_toml(table.get("projects"), table.get("exclude"))?;
     Ok(CadetSource {
         url,
         projects: filter.project_patterns(),
         exclude: filter.exclude_patterns(),
         token_env,
+        renames: parse_renames(table.get("rename"))?,
     })
 }
 
@@ -117,6 +177,87 @@ fn set(table: &mut dyn TableLike, key: &str, value: Option<toml_edit::Value>) {
 }
 
 impl Registry {
+    pub fn check_renames(&self) -> Result<(), String> {
+        let Some(sources) = self
+            .doc
+            .as_ref()
+            .and_then(|doc| doc.get("sources"))
+            .and_then(Item::as_table_like)
+        else {
+            return Ok(());
+        };
+        for source in &self.sources {
+            if let Err(error) = &source.config
+                && sources
+                    .get(&source.name)
+                    .and_then(Item::as_table_like)
+                    .is_some_and(|table| table.contains_key("rename"))
+            {
+                return Err(error.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn project_rename(&self, id: &str) -> Option<&ProjectRename> {
+        let (source, project) = self.split_source_id(id)?;
+        let config = self.source(source).ok()?;
+        config
+            .renames
+            .get(project)
+            .filter(|_| config.offers(project))
+    }
+
+    pub fn client_prefix(&self, id: &str) -> Option<&str> {
+        self.project_rename(id)?.prefix.as_deref()
+    }
+
+    pub fn client_prefixes<'a>(
+        &'a self,
+        source: &'a str,
+    ) -> impl Iterator<Item = (String, &'a str)> {
+        self.source(source).into_iter().flat_map(move |config| {
+            config.renames.keys().filter_map(move |project| {
+                let id = format!("{source}/{project}");
+                self.client_prefix(&id).map(|prefix| (id, prefix))
+            })
+        })
+    }
+
+    pub fn put_rename(&mut self, id: &str, rename: &ProjectRename) -> Result<(), String> {
+        let (source, project) = id.split_once('/').ok_or("expected <source>/<project>")?;
+        validate_project_id(project)?;
+        let config = self.source(source)?;
+        if self.find(id).is_some() {
+            return Err(format!("`{id}` is a local project"));
+        }
+        let before = config.renames.get(project).cloned().unwrap_or_default();
+        if before == *rename {
+            return Ok(());
+        }
+        let path = Self::file(&self.root);
+        let doc = self.doc.as_mut().ok_or("missing config.toml")?;
+        let table = doc["sources"][source]
+            .as_table_like_mut()
+            .ok_or("missing source table")?;
+        let renames = subtable(table, "rename")?;
+        let entry = subtable(renames, project)?;
+        if before.prefix != rename.prefix {
+            set(entry, "prefix", rename.prefix.as_deref().map(Into::into));
+        }
+        if before.name != rename.name {
+            set(entry, "name", rename.name.as_deref().map(Into::into));
+        }
+        if entry.is_empty() {
+            renames.remove(project);
+        }
+        if renames.is_empty() {
+            table.remove("rename");
+        }
+        (self.sources, self.sources_error) = parse_sources(doc, &path);
+        self.source(source).map(|_| ())
+    }
+
     pub fn source(&self, name: &str) -> Result<&CadetSource, String> {
         match self.sources.iter().find(|source| source.name == name) {
             Some(source) => source.config.as_ref().map_err(Clone::clone),
@@ -278,4 +419,16 @@ impl Registry {
         }
         true
     }
+}
+
+fn subtable<'a>(parent: &'a mut dyn TableLike, key: &str) -> Result<&'a mut dyn TableLike, String> {
+    if parent.get(key).is_none() {
+        let mut table = toml_edit::Table::new();
+        table.set_implicit(true);
+        parent.insert(key, Item::Table(table));
+    }
+    parent
+        .get_mut(key)
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| format!("`{key}` must be a table"))
 }

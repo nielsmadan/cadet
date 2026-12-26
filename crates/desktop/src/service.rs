@@ -7,7 +7,9 @@ use cadet_core::{
     TaskText, TaskUid, canonical_due_date, resolve_due, resolve_due_for_new_task, revision,
 };
 use cadet_registry::{BackendKind, CadetSource, Project, Registry, load_project_config};
-use cadet_sources::{SourceError, credentials, known_sources, open_cached, open_project};
+use cadet_sources::{
+    ProjectNames, SourceError, credentials, known_sources, open_cached, open_project,
+};
 use cadet_store_sqlite::TaskSummary;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -165,6 +167,27 @@ pub struct ProjectSnapshot {
     pub known_paths: HashSet<PathBuf>,
     pub db_stamp: Option<DbStamp>,
     pub remote: Option<RemoteState>,
+}
+
+impl ProjectSnapshot {
+    pub fn short_name(&self) -> String {
+        self.remote
+            .as_ref()
+            .and_then(|state| state.names.name())
+            .map(str::to_string)
+            .unwrap_or_else(|| project_short_name(&self.project, self.config.as_ref()))
+    }
+
+    pub fn display_name(&self) -> String {
+        with_source(&self.project, self.short_name())
+    }
+
+    pub fn prefix(&self) -> Option<&str> {
+        self.remote
+            .as_ref()
+            .and_then(|state| state.names.prefix())
+            .or_else(|| self.config.as_ref().map(|cfg| cfg.prefix.as_str()))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -489,7 +512,10 @@ pub fn today_local() -> jiff::civil::Date {
 }
 
 pub fn project_display_name(project: &Project, config: Option<&ProjectConfig>) -> String {
-    let name = project_short_name(project, config);
+    with_source(project, project_short_name(project, config))
+}
+
+fn with_source(project: &Project, name: String) -> String {
     match &project.source {
         Some(source) => format!("{name} · {source}"),
         None => name,
@@ -551,6 +577,7 @@ enum Step {
 
 struct Opened {
     app: Option<App>,
+    names: ProjectNames,
     project: Project,
     reg: Registry,
     local_config: Option<ProjectConfig>,
@@ -601,7 +628,7 @@ impl Opened {
     }
 
     fn error(&self, step: Step, err: AppError) -> ServiceError {
-        service_error(&self.project, step, err)
+        service_error(&self.project, step, self.names.display_error(err))
     }
 
     fn config(&self) -> Result<ProjectConfig, ServiceError> {
@@ -667,6 +694,7 @@ impl Opened {
         }
         .unwrap_or_default();
         detail_data(
+            &self.names,
             &self.project,
             config,
             task,
@@ -712,7 +740,7 @@ impl Opened {
         self.keep_warnings();
         self.warnings.extend(reconcile_warnings(report));
         let mut snapshot = match self.app().cached_list() {
-            Ok(list) => cached_rows(&self.project, list, today),
+            Ok(list) => cached_rows(&self.project, &self.names, list, today),
             Err(err) => error_snapshot(&self.project, Some(config), err.to_string()),
         };
         snapshot.warnings = dedup_warnings(std::mem::take(&mut self.warnings));
@@ -928,10 +956,12 @@ impl CadetService {
             .into_iter()
             .map(|t| (t.uid, t.depends_on))
             .collect();
+        let names = ProjectNames::new(&reg, &project.id);
         Ok(list
             .eligibility
             .into_iter()
-            .map(|(uid, eligibility)| {
+            .map(|(uid, mut eligibility)| {
+                names.display_dependencies(&mut eligibility.waits);
                 let depends_on = depends_by_uid.get(&uid).cloned().unwrap_or_default();
                 (
                     uid,
@@ -1030,6 +1060,7 @@ impl CadetService {
             projects: form.projects,
             exclude: form.exclude,
             token_env: form.token_env,
+            renames: Default::default(),
         };
         let checked = cadet_sources::check_source(
             &reg,
@@ -1092,6 +1123,7 @@ impl CadetService {
             .cached_detail(&task_uid)
             .map_err(|err| service_error(&project, Step::Read, err))?;
         Ok(detail_data(
+            &ProjectNames::new(&reg, &project.id),
             &project,
             cached.config,
             cached.task,
@@ -1170,7 +1202,7 @@ impl CadetService {
         let created = TaskRef {
             project_id: opened.project.id.clone(),
             uid: task.uid.as_str().to_string(),
-            key: task.key,
+            key: opened.names.client_key(&task.key).into_owned(),
         };
         let snapshot = opened.snapshot(cfg, &report, today);
         #[cfg(test)]
@@ -1355,7 +1387,7 @@ impl CadetService {
             .unblocked
             .unwrap_or_default()
             .into_iter()
-            .map(|task| task.key)
+            .map(|task| opened.names.client_key(&task.key).into_owned())
             .collect();
         let detail = opened.written_detail(cfg.clone(), &task_uid, written).ok();
         let snapshot = opened.snapshot(cfg, &report, today);
@@ -1482,8 +1514,8 @@ impl CadetService {
             target.to_string()
         } else if let Some((proj_id, target_key)) = parse_qualified_target(target) {
             opened
-                .app()
-                .dependency_target_in_project(proj_id, &target_key)
+                .names
+                .dependency_target(opened.app(), Some(proj_id), &target_key, add, &mut None)
                 .map_err(|err| opened.error(Step::Read, err))?
                 .as_str()
                 .to_string()
@@ -1494,8 +1526,8 @@ impl CadetService {
             ));
         } else if let Some(target_key) = TaskKey::parse(target.trim()) {
             opened
-                .app()
-                .dependency_target(&target_key)
+                .names
+                .dependency_target(opened.app(), None, &target_key, add, &mut None)
                 .map_err(|err| opened.error(Step::Read, err))?
                 .as_str()
                 .to_string()
@@ -1505,7 +1537,7 @@ impl CadetService {
         #[cfg(test)]
         self.maybe_crash(CrashMoment::Before, project_id);
         mark_write_started();
-        let written = opened
+        let mut written = opened
             .app()
             .change_dependency(&key, &resolved_target, add)
             .map_err(|err| opened.error(Step::Write, err))?;
@@ -1514,6 +1546,7 @@ impl CadetService {
         opened.keep_warnings();
         opened.remember_written(&written);
         let detail = opened.written_detail(cfg.clone(), &task_uid, Some(written.clone()))?;
+        opened.names.display_task(&mut written);
         let snapshot = opened.snapshot(cfg, &report, today);
         #[cfg(test)]
         self.maybe_crash(CrashMoment::After, project_id);
@@ -1755,6 +1788,7 @@ impl CadetService {
             )?;
         Ok(Opened {
             app: Some(opened.app),
+            names: ProjectNames::new(reg, &project.id),
             project: project.clone(),
             reg: reg.clone(),
             local_config,
@@ -2066,13 +2100,14 @@ impl Opened {
     fn updated(
         mut self,
         cfg: ProjectConfig,
-        written: Task,
+        mut written: Task,
         pre_revision: Revision,
         today: jiff::civil::Date,
     ) -> UpdateOutcome {
         let uid = written.uid.clone();
         self.keep_warnings();
         self.remember_written(&written);
+        let names = self.names.clone();
         // A remote project was read again in full after the write.
         let reconciled = if self.is_remote() {
             Ok(ReconcileReport::default())
@@ -2108,6 +2143,7 @@ impl Opened {
                 (detail, snapshot)
             }
         };
+        names.display_task(&mut written);
         UpdateOutcome {
             warnings: snapshot.warnings.clone(),
             snapshot,
@@ -2168,8 +2204,9 @@ fn cached_snapshot(
             Some(Ok(list)) => Ok(Some(list)),
             Some(Err(err)) => Err(err.to_string()),
         });
+    let names = ProjectNames::new(reg, &project.id);
     let mut snapshot = match cached {
-        Ok(Some(list)) => cached_rows(project, list, today),
+        Ok(Some(list)) => cached_rows(project, &names, list, today),
         Ok(None) => ProjectSnapshot {
             error: None,
             ..error_snapshot(project, None, String::new())
@@ -2178,6 +2215,7 @@ fn cached_snapshot(
     };
     if let Some(remote) = snapshot.remote.as_mut() {
         remote.listed = listed;
+        remote.names = names;
     }
     if project.source.is_none() {
         snapshot.warnings.extend(
@@ -2190,19 +2228,34 @@ fn cached_snapshot(
     snapshot
 }
 
-fn cached_rows(project: &Project, list: CachedList, today: jiff::civil::Date) -> ProjectSnapshot {
+fn cached_rows(
+    project: &Project,
+    names: &ProjectNames,
+    list: CachedList,
+    today: jiff::civil::Date,
+) -> ProjectSnapshot {
     let CachedList {
-        config,
-        tasks,
-        eligibility,
+        mut config,
+        mut tasks,
+        mut eligibility,
         synced_ms,
     } = list;
+    names.display_config(&mut config);
+    if names.prefix().is_some() {
+        for task in &mut tasks {
+            task.key = names.client_key(&task.key).into_owned();
+        }
+    }
+    for entry in eligibility.values_mut() {
+        names.display_dependencies(&mut entry.waits);
+    }
     let tasks = task_rows(project, &config, tasks, &eligibility, today);
     ProjectSnapshot {
         tasks,
         error: None,
         reconciled_clean: true,
         remote: Some(RemoteState {
+            names: names.clone(),
             synced_ms,
             listed: true,
             problem: None,
@@ -2268,16 +2321,21 @@ fn resolve_canonical_key(app: &App, uid: &TaskUid) -> Result<TaskKey, ServiceErr
 }
 
 fn detail_data(
+    names: &ProjectNames,
     project: &Project,
-    config: ProjectConfig,
-    task: Task,
-    dependencies: Vec<Dependency>,
+    mut config: ProjectConfig,
+    mut task: Task,
+    mut dependencies: Vec<Dependency>,
     can_undo: bool,
 ) -> TaskDetailData {
+    let revision = revision(&task);
+    names.display_config(&mut config);
+    names.display_task(&mut task);
+    names.display_dependencies(&mut dependencies);
     TaskDetailData {
         project: project.clone(),
         config,
-        revision: revision(&task),
+        revision,
         task,
         dependencies,
         file_path: None,
@@ -2294,7 +2352,14 @@ fn build_detail(
     let (task, dependencies, file_path) = app.load_detail_by_uid(task_uid)?;
     Ok(TaskDetailData {
         file_path,
-        ..detail_data(project, config, task, dependencies, app.can_undo())
+        ..detail_data(
+            &ProjectNames::default(),
+            project,
+            config,
+            task,
+            dependencies,
+            app.can_undo(),
+        )
     })
 }
 
@@ -2327,6 +2392,7 @@ pub(crate) fn error_snapshot(
         known_paths: HashSet::new(),
         db_stamp: None,
         remote: (project.backend == BackendKind::Remote).then_some(RemoteState {
+            names: ProjectNames::default(),
             synced_ms: None,
             listed: true,
             problem: None,

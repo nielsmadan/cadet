@@ -6,7 +6,7 @@ use cadet_core::{
     Backend, BackendError, ChangeSet, ProjectConfig, TaskFilter, TaskKey, TransferRecords,
 };
 use cadet_registry::{BackendKind, Project, Registry};
-use cadet_sources::SourceError;
+use cadet_sources::{ProjectNames, ServerKeys, SourceError};
 use cadet_store_sqlite::{SqliteIndex, TaskSummary};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -170,18 +170,24 @@ impl<'a> LookupCache<'a> {
 
     fn current_prefix(&mut self, cur: &Project) -> Result<&Result<Option<String>, String>, Error> {
         if self.current_prefix.is_none() {
-            let res = match cur.backend {
-                BackendKind::Remote => {
-                    let index = self.index()?;
-                    Registry::project_prefix_with_index(cur, index)
-                }
-                BackendKind::Markdown | BackendKind::LocalDb => {
-                    Registry::project_prefix_with_index(cur, None)
-                }
-            };
-            self.current_prefix = Some(res);
+            self.current_prefix = Some(self.project_prefix(cur)?);
         }
         Ok(self.current_prefix.as_ref().expect("populated above"))
+    }
+
+    fn project_prefix(
+        &mut self,
+        project: &Project,
+    ) -> Result<Result<Option<String>, String>, Error> {
+        if let Some(prefix) = self.reg.client_prefix(&project.id) {
+            return Ok(Ok(Some(prefix.to_string())));
+        }
+        let index = if project.backend == BackendKind::Remote {
+            self.index()?
+        } else {
+            None
+        };
+        Ok(Registry::project_prefix_with_index(project, index))
     }
 
     fn current_has_transfer_record(
@@ -258,7 +264,11 @@ impl<'a> LookupCache<'a> {
         let hits = index.projects_with_key(key)?;
         Ok(hits
             .into_iter()
-            .filter(|id| Some(id.as_str()) != exclude_id && known.contains(id))
+            .filter(|id| {
+                Some(id.as_str()) != exclude_id
+                    && known.contains(id)
+                    && self.reg.client_prefix(id).is_none()
+            })
             .collect())
     }
 
@@ -437,16 +447,7 @@ impl<'a> LookupCache<'a> {
             .collect();
 
         for project in candidates {
-            let prefix_res = match project.backend {
-                BackendKind::Remote => {
-                    let index = self.index()?;
-                    Registry::project_prefix_with_index(&project, index)
-                }
-                BackendKind::Markdown | BackendKind::LocalDb => {
-                    Registry::project_prefix_with_index(&project, None)
-                }
-            };
-            match prefix_res {
+            match self.project_prefix(&project)? {
                 Ok(Some(p)) if p.eq_ignore_ascii_case(prefix) => {
                     matches.push(project);
                 }
@@ -873,15 +874,28 @@ fn resolve_project_for_key_cached(
         };
     };
 
-    match current {
+    if !matches!(current, CurrentProject::ExplicitFlag(_)) {
+        cache.reg.check_renames()?;
+    }
+    let resolved = match current {
         CurrentProject::ExplicitFlag(cur) => {
-            Ok(ResolvedProjectKey::plain(cur.clone(), raw_key.to_string()))
+            return Ok(ResolvedProjectKey::plain(cur.clone(), raw_key.to_string()));
         }
         CurrentProject::Implicit(cur) => {
             resolve_implicit_project(cache, raw_key, &key, cur, command)
         }
         CurrentProject::None => resolve_by_prefix(cache, raw_key, &key, None, false, command),
+    }?;
+    if let Some(prefix) = cache.reg.client_prefix(&resolved.project.id)
+        && key.prefix != prefix
+    {
+        return Err(format!(
+            "no task with key {key}; did you mean {prefix}-{}?",
+            key.number
+        )
+        .into());
     }
+    Ok(resolved)
 }
 
 fn resolve_qualified(
@@ -920,6 +934,23 @@ fn resolve_implicit_project(
 ) -> Result<ResolvedProjectKey, Error> {
     let has_cached_config = match cache.current_prefix(cur)?.clone() {
         Ok(Some(prefix)) if prefix.eq_ignore_ascii_case(&key.prefix) => {
+            if cache
+                .reg
+                .sources
+                .iter()
+                .flat_map(|source| cache.reg.client_prefixes(&source.name))
+                .any(|(_, prefix)| prefix.eq_ignore_ascii_case(&key.prefix))
+            {
+                let scan = cache.scan_projects_for_prefix(&key.prefix, None)?;
+                if scan.matches.len() > 1
+                    && scan
+                        .matches
+                        .iter()
+                        .any(|project| cache.reg.client_prefix(&project.id).is_some())
+                {
+                    return Err(ambiguous(key, scan.matches.iter().map(|p| p.id.as_str())));
+                }
+            }
             return Ok(ResolvedProjectKey::plain(cur.clone(), raw_key.to_string()));
         }
         Ok(Some(_)) => true,
@@ -936,6 +967,15 @@ fn resolve_implicit_project(
     }
 }
 
+fn ambiguous<'a>(key: &TaskKey, ids: impl Iterator<Item = &'a str>) -> Error {
+    let ways: Vec<_> = ids.map(|id| format!("{id}/{key}")).collect();
+    format!(
+        "{key} matches multiple projects — write {}",
+        ways.join(", ")
+    )
+    .into()
+}
+
 fn resolve_by_prefix(
     cache: &mut LookupCache<'_>,
     raw_key: &str,
@@ -948,7 +988,7 @@ fn resolve_by_prefix(
     let scan = cache.scan_projects_for_prefix(&key.prefix, exclude)?;
     if !scan.matches.is_empty() {
         let mut current_conflicts = false;
-        if let Some(cur) = current {
+        if let Some(cur) = current.filter(|p| cache.reg.client_prefix(&p.id).is_none()) {
             if cur.backend == BackendKind::Remote {
                 match cache.probe_remote_current(
                     cur,
@@ -957,6 +997,14 @@ fn resolve_by_prefix(
                     current_has_cached_config,
                     &scan.matches,
                 )? {
+                    RemoteCurrentCheck::Stay
+                        if scan
+                            .matches
+                            .iter()
+                            .any(|project| cache.reg.client_prefix(&project.id).is_some()) =>
+                    {
+                        current_conflicts = true;
+                    }
                     RemoteCurrentCheck::Stay => {
                         return Ok(ResolvedProjectKey::plain(cur.clone(), raw_key.to_string()));
                     }
@@ -980,18 +1028,11 @@ fn resolve_by_prefix(
             }
         }
         other_ids.sort();
-        let mut ways: Vec<String> =
-            Vec::with_capacity(other_ids.len() + usize::from(current_conflicts));
         if current_conflicts && let Some(cur) = current {
-            ways.push(format!("{}/{key}", cur.id));
+            other_ids.insert(0, cur.id.clone());
         }
-        ways.extend(other_ids.iter().map(|id| format!("{id}/{key}")));
-        if ways.len() > 1 {
-            return Err(format!(
-                "{key} matches multiple projects — write {}",
-                ways.join(", ")
-            )
-            .into());
+        if other_ids.len() > 1 {
+            return Err(ambiguous(key, other_ids.iter().map(String::as_str)));
         }
         return Ok(ResolvedProjectKey {
             project: scan.matches[0].clone(),
@@ -1002,6 +1043,11 @@ fn resolve_by_prefix(
         });
     }
     match current {
+        Some(cur) if let Some(prefix) = cache.reg.client_prefix(&cur.id) => Err(format!(
+            "no task with key {key} — keys in `{}` now start with `{prefix}`",
+            cur.id
+        )
+        .into()),
         Some(cur) => Ok(ResolvedProjectKey {
             project: cur.clone(),
             key: raw_key.to_string(),
@@ -1040,73 +1086,109 @@ pub(crate) enum Titles {
 pub(crate) fn resolve_keys(
     reg: &Registry,
     app: &App,
+    names: &ProjectNames,
     raw: &[String],
     titles: Titles,
 ) -> Result<Vec<TaskKey>, Error> {
+    let mut keys = None;
     raw.iter()
-        .map(|raw| resolve(reg, app, raw, titles))
+        .map(|raw| resolve_key(reg, app, names, raw, titles, &mut keys))
         .collect()
 }
 
-pub(crate) fn parse_key(reg: &Registry, app: &App, raw: &str) -> Result<TaskKey, Error> {
-    resolve(reg, app, raw, Titles::Match)
+pub(crate) fn parse_key(
+    reg: &Registry,
+    app: &App,
+    names: &ProjectNames,
+    raw: &str,
+) -> Result<TaskKey, Error> {
+    resolve_key(reg, app, names, raw, Titles::Match, &mut None)
 }
 
-fn resolve(reg: &Registry, app: &App, raw: &str, titles: Titles) -> Result<TaskKey, Error> {
-    match exact(app, raw)? {
-        Some(key) => Ok(key),
-        None => {
-            if let Some(moved) = lookup_transferred(app, raw)? {
-                return match moved.last_known() {
-                    Some((dest_project, dest_key)) if moved.from_standalone_remote => Err(format!(
-                        "{} moved to project `{dest_project}` ({dest_key}) on that remote server",
-                        moved.from_key
-                    )
-                    .into()),
-                    Some((dest_project, dest_key)) => {
-                        let mut cache = LookupCache::new(reg);
-                        let unique_match = cache
-                            .scan_projects_for_prefix(&dest_key.prefix, None)
-                            .ok()
-                            .is_some_and(|scan| {
-                                matches!(scan.matches.as_slice(), [only] if only.id == dest_project)
-                            });
-                        let how = if unique_match {
-                            format!("with {dest_key}")
-                        } else if reg.find(dest_project).is_some()
-                            || reg.split_source_id(dest_project).is_some()
-                        {
-                            format!("with {dest_project}/{dest_key}")
-                        } else {
-                            format!("in project `{dest_project}` with key {dest_key}")
-                        };
-                        Err(format!(
-                            "{} moved to {dest_project}/{dest_key} — run this command {how}",
-                            moved.from_key
-                        )
-                        .into())
-                    }
-                    None => Err(format!(
-                        "{} moved to a project this server does not show",
-                        moved.from_key
-                    )
-                    .into()),
-                };
-            }
-            Ok(find(
-                raw,
-                &app.load_project()?.prefix,
-                &app.list(true)?,
-                titles,
-            )?)
-        }
+pub(crate) fn resolve_key(
+    reg: &Registry,
+    app: &App,
+    names: &ProjectNames,
+    raw: &str,
+    titles: Titles,
+    keys: &mut Option<ServerKeys>,
+) -> Result<TaskKey, Error> {
+    match resolve_with_keys(app, names, raw, titles, keys)? {
+        KeyMatch::Found(key) => Ok(key),
+        KeyMatch::Moved(moved) => Err(moved_error(reg, names, &moved)),
     }
 }
 
-pub(crate) fn lookup_transferred(
+fn moved_error(reg: &Registry, names: &ProjectNames, moved: &cadet_app::ResolvedTransfer) -> Error {
+    let from_key = names.client_key(&moved.from_key);
+    match moved.last_known() {
+        Some((dest_project, dest_key)) if moved.from_standalone_remote => format!(
+            "{from_key} moved to project `{dest_project}` ({dest_key}) on that remote server"
+        )
+        .into(),
+        Some((dest_project, dest_key)) => {
+            let destination = ProjectNames::new(reg, dest_project);
+            let dest_key = destination.client_key(dest_key);
+            let mut cache = LookupCache::new(reg);
+            let unique_match = cache
+                .scan_projects_for_prefix(&dest_key.prefix, None)
+                .ok()
+                .is_some_and(
+                    |scan| matches!(scan.matches.as_slice(), [only] if only.id == dest_project),
+                );
+            let how = if unique_match {
+                format!("with {dest_key}")
+            } else if reg.find(dest_project).is_some()
+                || reg.split_source_id(dest_project).is_some()
+            {
+                format!("with {dest_project}/{dest_key}")
+            } else {
+                format!("in project `{dest_project}` with key {dest_key}")
+            };
+            format!("{from_key} moved to {dest_project}/{dest_key} — run this command {how}").into()
+        }
+        None => format!("{from_key} moved to a project this server does not show").into(),
+    }
+}
+
+pub(crate) enum KeyMatch {
+    Found(TaskKey),
+    Moved(Box<cadet_app::ResolvedTransfer>),
+}
+
+pub(crate) fn resolve(
     app: &App,
+    names: &ProjectNames,
     raw: &str,
-) -> Result<Option<cadet_app::ResolvedTransfer>, Error> {
+    titles: Titles,
+) -> Result<KeyMatch, Error> {
+    resolve_with_keys(app, names, raw, titles, &mut None)
+}
+
+fn resolve_with_keys(
+    app: &App,
+    names: &ProjectNames,
+    raw: &str,
+    titles: Titles,
+    keys: &mut Option<ServerKeys>,
+) -> Result<KeyMatch, Error> {
+    let input = server_input(app, names, raw, None, keys)?;
+    if let Some(key) = exact(app, &input)? {
+        return Ok(KeyMatch::Found(key));
+    }
+    if let Some(moved) = lookup_transferred(app, &input)? {
+        return Ok(KeyMatch::Moved(Box::new(moved)));
+    }
+    Ok(KeyMatch::Found(find(
+        &input,
+        &app.load_project()?.prefix,
+        &app.list(true)?,
+        titles,
+        names,
+    )?))
+}
+
+fn lookup_transferred(app: &App, raw: &str) -> Result<Option<cadet_app::ResolvedTransfer>, Error> {
     let named = raw.trim();
     let resolved = if let Some(key) = TaskKey::parse(named) {
         app.resolve_transferred_key(&key)?
@@ -1129,6 +1211,18 @@ pub(crate) fn lookup_transferred(
 
 pub(crate) fn parse_number(named: &str) -> Option<&str> {
     number(named)
+}
+
+pub(crate) fn key_for_number(
+    app: &App,
+    names: &ProjectNames,
+    number: u32,
+    keys: &mut Option<ServerKeys>,
+) -> Result<TaskKey, Error> {
+    let Some(prefix) = names.prefix() else {
+        return Ok(TaskKey::new(app.load_project()?.prefix, number));
+    };
+    Ok(names.server_key(app, &TaskKey::new(prefix, number), None, keys)?)
 }
 
 pub(crate) fn parse_key_refusing_titles(
@@ -1154,16 +1248,50 @@ pub(crate) fn parse_key_refusing_titles(
         }
         return Err(format!("no task with key {prefix}-{num_str}"));
     }
-    find(raw, prefix, tasks, Titles::Refuse)
+    find(raw, prefix, tasks, Titles::Refuse, &ProjectNames::default())
 }
 
-pub(crate) fn parse_key_cached(app: &App, raw: &str) -> Result<TaskKey, Error> {
-    match exact(app, raw)? {
+fn server_input<'a>(
+    app: &App,
+    names: &ProjectNames,
+    raw: &'a str,
+    cached_prefix: Option<&str>,
+    keys: &mut Option<ServerKeys>,
+) -> Result<std::borrow::Cow<'a, str>, Error> {
+    let unchanged = std::borrow::Cow::Borrowed(raw);
+    let Some(prefix) = names.prefix() else {
+        return Ok(unchanged);
+    };
+    let Some(key) = TaskKey::parse(raw.trim()).or_else(|| {
+        number(raw.trim())?
+            .parse()
+            .ok()
+            .map(|number| TaskKey::new(prefix, number))
+    }) else {
+        return Ok(unchanged);
+    };
+    if !key.prefix.eq_ignore_ascii_case(prefix) {
+        return Ok(unchanged);
+    }
+    Ok(std::borrow::Cow::Owned(
+        names
+            .server_key(app, &key, cached_prefix, keys)?
+            .to_string(),
+    ))
+}
+
+pub(crate) fn parse_key_cached(
+    app: &App,
+    names: &ProjectNames,
+    raw: &str,
+    prefix: &str,
+) -> Result<TaskKey, Error> {
+    let input = server_input(app, names, raw, Some(prefix), &mut None)?;
+    match exact(app, &input)? {
         Some(key) => Ok(key),
         None => {
-            let prefix = app.load_cached_project()?.prefix;
             let tasks = app.list_cached_filtered(true, &TaskFilter::default())?;
-            Ok(find(raw, &prefix, &tasks, Titles::Match)?)
+            Ok(find(&input, prefix, &tasks, Titles::Match, names)?)
         }
     }
 }
@@ -1183,10 +1311,16 @@ pub(crate) fn check_not_blank(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn find(raw: &str, prefix: &str, tasks: &[TaskSummary], titles: Titles) -> Result<TaskKey, String> {
+fn find(
+    raw: &str,
+    prefix: &str,
+    tasks: &[TaskSummary],
+    titles: Titles,
+    names: &ProjectNames,
+) -> Result<TaskKey, String> {
     let named = raw.trim();
     let unknown = |key: &str, other: Option<&TaskSummary>| {
-        let hint = other.map(|t| format!("; did you mean {}?", t.key));
+        let hint = other.map(|t| format!("; did you mean {}?", names.client_key(&t.key)));
         format!("no task with key {key}{}", hint.unwrap_or_default())
     };
 
@@ -1196,7 +1330,8 @@ fn find(raw: &str, prefix: &str, tasks: &[TaskSummary], titles: Titles) -> Resul
             return Ok(task.key.clone());
         }
         let other = own.and_then(|own| tasks.iter().find(|t| t.key.number == own.number));
-        return Err(unknown(&format!("{prefix}-{number}"), other));
+        let shown = names.prefix().unwrap_or(prefix);
+        return Err(unknown(&format!("{shown}-{number}"), other));
     }
 
     if let Some(key) = TaskKey::parse(named) {
@@ -1205,7 +1340,10 @@ fn find(raw: &str, prefix: &str, tasks: &[TaskSummary], titles: Titles) -> Resul
         };
         // Without a hint the command itself reports the missing key.
         return match tasks.iter().find(same) {
-            Some(task) if task.key != key => Err(unknown(&key.to_string(), Some(task))),
+            Some(task) if task.key != key => {
+                Err(unknown(&names.client_key(&key).to_string(), Some(task)))
+            }
+            None if names.prefix().is_some() && key.prefix != prefix => Err(unknown(named, None)),
             _ => Ok(key),
         };
     }
@@ -1216,7 +1354,7 @@ fn find(raw: &str, prefix: &str, tasks: &[TaskSummary], titles: Titles) -> Resul
         .filter(|t| t.title.to_lowercase().starts_with(&start))
         .collect();
     let prefixes = tasks.iter().map(|t| t.key.prefix.as_str());
-    let refused = if starts_like_a_key(named, prefixes.chain([prefix])) {
+    let refused = if starts_like_a_key(named, prefixes.chain([prefix]).chain(names.prefix())) {
         format!("`{raw}` starts like a key but is not one")
     } else if titles == Titles::Refuse {
         format!("`{raw}` is not a key or a key number, and this command does not take titles")
@@ -1232,7 +1370,10 @@ fn find(raw: &str, prefix: &str, tasks: &[TaskSummary], titles: Titles) -> Resul
     };
     Err(match titled.as_slice() {
         [] => refused,
-        [task] => format!("{refused}; it is the start of the title of {}", task.key),
+        [task] => format!(
+            "{refused}; it is the start of the title of {}",
+            names.client_key(&task.key)
+        ),
         many => format!("{refused}; it is the start of {} titles", many.len()),
     })
 }
@@ -1280,7 +1421,7 @@ mod tests {
     }
 
     fn look(raw: &str, prefix: &str, rows: &[(&str, &str)], titles: Titles) -> String {
-        match find(raw, prefix, &tasks(rows), titles) {
+        match find(raw, prefix, &tasks(rows), titles, &ProjectNames::default()) {
             Ok(key) => key.to_string(),
             Err(error) => error,
         }

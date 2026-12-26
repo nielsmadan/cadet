@@ -46,10 +46,10 @@ impl App {
         } else {
             return Ok(None);
         };
-        let key = self
-            .index
-            .get_cached_task(&self.project, uid)?
-            .map_or_else(|| uid.as_str().to_string(), |t| t.key.to_string());
+        let key = self.index.get_cached_task(&self.project, uid)?.map_or_else(
+            || uid.as_str().to_string(),
+            |t| self.display_key(&t.key).to_string(),
+        );
         Ok(Some(AppError::Refused(format!(
             "{key}: `{}` {detail}",
             entry.path

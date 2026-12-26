@@ -3086,6 +3086,7 @@ mod tests {
             known_paths: HashSet::new(),
             db_stamp: None,
             remote: Some(crate::remote::RemoteState {
+                names: Default::default(),
                 synced_ms: None,
                 listed: true,
                 problem: None,

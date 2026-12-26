@@ -768,6 +768,10 @@ impl DetailEditorState {
         }
         self.detail.can_undo = detail.can_undo;
         self.detail.file_path = detail.file_path.clone();
+        self.detail.config.name.clone_from(&detail.config.name);
+        self.detail.config.prefix.clone_from(&detail.config.prefix);
+        self.detail.task.key.clone_from(&detail.task.key);
+        self.detail.dependencies.clone_from(&detail.dependencies);
         if detail.revision != self.base_revision {
             self.conflict = Some(ExternalConflict {
                 latest_detail: Some(detail),
@@ -1710,6 +1714,7 @@ fn render_breadcrumb(
                 .child(
                     h_flex()
                         .id("detail-copy-key-btn")
+                        .debug_selector(|| "detail-copy-key-btn".to_string())
                         .h(px(24.))
                         .px(px(7.))
                         .gap(px(5.))

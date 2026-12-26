@@ -6,7 +6,7 @@ use gpui_component::{h_flex, v_flex};
 
 use crate::prefs::ThemeMode;
 use crate::remote::{ProblemKind, format_synced};
-use crate::service::{ProjectSnapshot, project_short_name};
+use crate::service::ProjectSnapshot;
 use crate::state::{AppModel, NavTarget, SmartView, SourceState};
 use crate::theme::CadetPalette;
 use crate::views::glyphs::{backend_pill, kbd_hint, project_prefix_pill, svg_icon};
@@ -245,12 +245,8 @@ fn render_project(
 ) -> AnyElement {
     let id = proj.project.id.clone();
     let active = model.nav == NavTarget::Project(id.clone());
-    let name = project_short_name(&proj.project, proj.config.as_ref());
-    let prefix = proj
-        .config
-        .as_ref()
-        .map(|c| c.prefix.as_str())
-        .unwrap_or(id.as_str());
+    let name = proj.short_name();
+    let prefix = proj.prefix().unwrap_or(id.as_str());
     let count = model.project_active_count(&id);
     let source_problem = proj
         .project

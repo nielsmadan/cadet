@@ -1,7 +1,7 @@
 use crate::{jiff_now_ms, local_time, print_note, prompt, terminal_safe};
-use cadet_registry::{CadetSource, Registry};
+use cadet_registry::{CadetSource, ProjectRename, Registry};
 use cadet_sources::{SourceError, credentials};
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use std::collections::BTreeMap;
 use std::io::Read;
 
@@ -31,6 +31,17 @@ pub enum SourceCmd {
     },
     /// Ask every source for its projects and show what each one answers
     Ls,
+    #[command(
+        about = "Set a server project's key prefix or display name on this client",
+        long_about = "Set a server project's key prefix or display name on this client. Each option changes just that setting. The project id and the keys on the server stay the same.\n\nExample\n  cadet source rename studio/work --prefix SWORK --name \"Studio work\"\n  cadet show SWORK-4\n  cadet show studio/work/WORK-4\n  cadet source rename studio/work --clear"
+    )]
+    Rename {
+        /// Project as listed by `cadet source ls`, e.g. studio/work
+        #[arg(value_name = "SOURCE/PROJECT")]
+        id: String,
+        #[command(flatten)]
+        change: RenameOptions,
+    },
     /// Replace the stored token of a source
     Token {
         name: String,
@@ -40,6 +51,26 @@ pub enum SourceCmd {
     },
     /// Forget a source, its token and its cached tasks. Changes nothing on the server.
     Rm { name: String },
+}
+
+#[derive(Args)]
+#[group(required = true, multiple = true)]
+pub struct RenameOptions {
+    /// Key prefix on this client, without slashes, whitespace or control characters
+    #[arg(long, conflicts_with = "clear_prefix")]
+    prefix: Option<String>,
+    /// Display name for this project on this client
+    #[arg(long, conflicts_with = "clear_name")]
+    name: Option<String>,
+    /// Use the server's prefix again
+    #[arg(long)]
+    clear_prefix: bool,
+    /// Use the server's display name again
+    #[arg(long)]
+    clear_name: bool,
+    /// Use both the server's prefix and its display name again
+    #[arg(long, conflicts_with_all = ["prefix", "name", "clear_prefix", "clear_name"])]
+    clear: bool,
 }
 
 pub(crate) fn read_token(from_stdin: bool, name: &str) -> Result<Option<String>, String> {
@@ -73,10 +104,12 @@ pub fn run(cmd: SourceCmd, mut reg: Registry) -> Result<(), String> {
                 projects: (!only.is_empty()).then_some(only),
                 exclude,
                 token_env,
+                renames: Default::default(),
             };
             add(&mut reg, &name, config, token_stdin, force)
         }
         SourceCmd::Ls => list(&reg),
+        SourceCmd::Rename { id, change } => rename(&mut reg, &id, change),
         SourceCmd::Token { name, token_stdin } => {
             if let Some(var) = &reg.source(&name)?.token_env {
                 return Err(format!(
@@ -110,6 +143,90 @@ pub fn run(cmd: SourceCmd, mut reg: Registry) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn rename(reg: &mut Registry, id: &str, change: RenameOptions) -> Result<(), String> {
+    let (source, project) = id.split_once('/').ok_or("expected <source>/<project>")?;
+    if let Some(prefix) = &change.prefix {
+        ProjectRename::validate_prefix(prefix)
+            .map_err(|e| format!("--prefix `{}`: {e}", terminal_safe(prefix)))?;
+    }
+    if change
+        .name
+        .as_deref()
+        .is_some_and(|name| name.trim().is_empty())
+    {
+        return Err("--name must not be empty".into());
+    }
+    let rename = reg.update(|reg| {
+        let config = reg.source(source)?;
+        let mut rename = config.renames.get(project).cloned().unwrap_or_default();
+        if change.clear || change.clear_prefix {
+            rename.prefix = None;
+        } else if let Some(prefix) = change.prefix {
+            rename.prefix = Some(prefix);
+        }
+        if change.clear || change.clear_name {
+            rename.name = None;
+        } else if let Some(name) = change.name {
+            rename.name = Some(name.trim().to_string());
+        }
+        reg.put_rename(id, &rename)?;
+        Ok(rename)
+    })?;
+    let details = rename_details(&rename);
+    if !details.is_empty() {
+        note_unlisted(reg, source, project);
+    }
+    warn_prefixes(reg);
+    let line = if details.is_empty() {
+        format!("using the server's prefix and name for `{id}`")
+    } else {
+        format!("on this client, `{id}`{details}")
+    };
+    crate::output::write_stdout_line(&line)
+        .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
+}
+
+fn note_unlisted(reg: &Registry, source: &str, project: &str) {
+    if let Err(error) = reg.source_project(source, project) {
+        print_note(&error);
+        return;
+    }
+    match cadet_sources::known_sources(reg) {
+        Ok(sources) => {
+            let id = format!("{source}/{project}");
+            if !sources
+                .iter()
+                .any(|s| s.projects.iter().any(|p| p.listed && p.project.id == id))
+            {
+                print_note(&format!(
+                    "project `{id}` is not in the known list for source `{source}` — run `cadet source ls` to refresh it"
+                ));
+            }
+        }
+        Err(error) => print_note(&format!(
+            "could not check the projects of source `{source}`: {error}"
+        )),
+    }
+}
+
+fn warn_prefixes(reg: &Registry) {
+    match cadet_sources::prefix_warnings(reg) {
+        Ok(warnings) => crate::print_notes(&warnings),
+        Err(err) => crate::print_note(&format!("could not check prefixes: {err}")),
+    }
+}
+
+pub(crate) fn rename_details(rename: &ProjectRename) -> String {
+    let mut details = String::new();
+    if let Some(prefix) = &rename.prefix {
+        details.push_str(&format!("  prefix `{}`", terminal_safe(prefix)));
+    }
+    if let Some(name) = &rename.name {
+        details.push_str(&format!("  name `{}`", terminal_safe(name)));
+    }
+    details
 }
 
 fn rejected_new_token(name: &str, err: SourceError) -> String {
@@ -151,12 +268,20 @@ fn add(
         cadet_sources::check_source(reg, name, config.clone(), new_token, force, &print_note)
             .map_err(|e| rejected_new_token(name, e))?;
     cadet_sources::save_source(reg, &checked, jiff_now_ms()).map_err(|e| e.to_string())?;
+    warn_prefixes(reg);
     let filter = config.filter()?;
     let ids: Vec<String> = checked
         .projects
         .iter()
         .filter(|id| filter.matches(id))
-        .map(|id| format!("{name}/{id}"))
+        .map(|id| {
+            let details = config
+                .renames
+                .get(id)
+                .map(rename_details)
+                .unwrap_or_default();
+            format!("{name}/{id}{details}")
+        })
         .collect();
     let action = if existed { "updated" } else { "added" };
     let mut out = String::new();
@@ -192,6 +317,7 @@ fn list(reg: &Registry) -> Result<(), String> {
     let answers: BTreeMap<_, _> = cadet_sources::refresh_sources(reg, jiff_now_ms(), &print_note)
         .into_iter()
         .collect();
+    warn_prefixes(reg);
     let mut out = String::new();
     for source in cadet_sources::known_sources(reg).map_err(|e| e.to_string())? {
         let url = source.config.as_ref().map_or("", |c| c.url.as_str());
@@ -220,6 +346,10 @@ fn list(reg: &Registry) -> Result<(), String> {
             }
         }
         for known in &source.projects {
+            let details = reg
+                .project_rename(&known.project.id)
+                .map(rename_details)
+                .unwrap_or_default();
             let listed = if known.listed { "" } else { "  not listed now" };
             let synced = match known.synced_ms {
                 Some(ms) => format!("  tasks as of {}", local_time(ms)),
@@ -227,7 +357,7 @@ fn list(reg: &Registry) -> Result<(), String> {
             };
             crate::output::push_line(
                 &mut out,
-                format_args!("  {}{listed}{synced}", known.project.id),
+                format_args!("  {}{details}{listed}{synced}", known.project.id),
             );
         }
         for id in &source.hidden {

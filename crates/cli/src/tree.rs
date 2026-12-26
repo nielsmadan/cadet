@@ -1,7 +1,8 @@
-use crate::json::{ParentOutput, SCHEMA_VERSION, SubTaskCountsOutput};
+use crate::json::{KeyOutput, ParentOutput, SCHEMA_VERSION, SubTaskCountsOutput};
 use crate::{output, terminal_safe};
 use cadet_app::TreeResult;
 use cadet_core::{SubTaskCounts, TreeNode};
+use cadet_sources::ProjectNames;
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -21,7 +22,8 @@ struct TreeNodeOutput {
     uid: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<String>,
-    key: String,
+    #[serde(flatten)]
+    key: KeyOutput,
     title: String,
     state: String,
     priority: String,
@@ -38,7 +40,7 @@ struct TreeNodeOutput {
 }
 
 impl TreeNodeOutput {
-    fn from_tree(root: &TreeNode, default_project: Option<&str>) -> Self {
+    fn from_tree(root: &TreeNode, names: &ProjectNames, default_project: Option<&str>) -> Self {
         struct Frame<'a> {
             node: &'a TreeNode,
             next_child: usize,
@@ -50,13 +52,16 @@ impl TreeNodeOutput {
                 .project
                 .clone()
                 .or_else(|| default_project.map(str::to_string)),
-            key: node.key.clone(),
+            key: KeyOutput::from_text(names, node.project.as_deref(), &node.key),
             title: node.title.clone(),
             state: node.state.clone(),
             priority: node.priority.as_str().to_string(),
             due: node.due.clone(),
             is_terminal: node.is_terminal,
-            parent: node.parent.as_ref().map(ParentOutput::from),
+            parent: node
+                .parent
+                .as_ref()
+                .map(|parent| ParentOutput::new(names, parent)),
             sub_tasks: (node.counts.total > 0).then(|| SubTaskCountsOutput::from(node.counts)),
             cycle: node.cycle,
             children,
@@ -91,6 +96,7 @@ impl TreeNodeOutput {
 
 pub(crate) fn format_tree(
     result: &TreeResult,
+    names: &ProjectNames,
     default_project: Option<&str>,
     json: bool,
     cached: bool,
@@ -110,7 +116,7 @@ pub(crate) fn format_tree(
             roots: result
                 .roots
                 .iter()
-                .map(|r| TreeNodeOutput::from_tree(r, default_project))
+                .map(|r| TreeNodeOutput::from_tree(r, names, default_project))
                 .collect(),
             cached: cached.then_some(true),
             as_of: if cached { as_of } else { None },
@@ -130,7 +136,7 @@ pub(crate) fn format_tree(
         if idx > 0 {
             out.push('\n');
         }
-        render_root(&mut out, root);
+        render_root(&mut out, names, root);
     }
     Ok(out)
 }
@@ -146,10 +152,11 @@ fn format_counts(counts: SubTaskCounts) -> String {
     }
 }
 
-fn format_node_line(node: &TreeNode) -> String {
+fn format_node_line(names: &ProjectNames, node: &TreeNode) -> String {
+    let shown = names.client_key_text(node.project.as_deref(), &node.key);
     let key = match &node.project {
-        Some(project) => format!("{}/{}", terminal_safe(project), terminal_safe(&node.key)),
-        None => terminal_safe(&node.key),
+        Some(project) => format!("{}/{}", terminal_safe(project), terminal_safe(&shown)),
+        None => terminal_safe(&shown),
     };
     let state = terminal_safe(&node.state);
     let title = terminal_safe(&node.title);
@@ -162,8 +169,8 @@ fn format_node_line(node: &TreeNode) -> String {
     format!("{key}  {state}  {title}{counts}{cycle}")
 }
 
-fn render_root(out: &mut String, root: &TreeNode) {
-    output::push_line(out, format_args!("{}", format_node_line(root)));
+fn render_root(out: &mut String, names: &ProjectNames, root: &TreeNode) {
+    output::push_line(out, format_args!("{}", format_node_line(names, root)));
     struct Frame<'a> {
         children: &'a [TreeNode],
         next: usize,
@@ -184,7 +191,7 @@ fn render_root(out: &mut String, root: &TreeNode) {
             let connector = if is_last { "└── " } else { "├── " };
             output::push_line(
                 out,
-                format_args!("{prefix}{connector}{}", format_node_line(child)),
+                format_args!("{prefix}{connector}{}", format_node_line(names, child)),
             );
             if !child.children.is_empty() {
                 let prev_len = prefix.len();

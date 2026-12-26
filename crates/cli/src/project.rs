@@ -1729,6 +1729,28 @@ fn unknown_project(reg: &Registry, id: &str) -> String {
     )
 }
 
+fn prefix_owner(reg: &Registry, id: &str, prefix: &str) -> (Option<String>, Vec<String>) {
+    let mut check = reg.find_prefix_owner(prefix, Some(id));
+    if check.owner.is_none() {
+        match cadet_sources::source_prefixes(reg) {
+            Ok(prefixes) => {
+                check.unreadable.extend(prefixes.unchecked);
+                check.owner = prefixes
+                    .known
+                    .into_iter()
+                    .find_map(|(id, used)| used.eq_ignore_ascii_case(prefix).then_some(id));
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if !check.unreadable.contains(&message) {
+                    check.unreadable.push(message);
+                }
+            }
+        }
+    }
+    (check.owner, check.unreadable)
+}
+
 fn check_prefix_unique(
     reg: &Registry,
     id: &str,
@@ -1736,8 +1758,8 @@ fn check_prefix_unique(
     allow_prefix_hint: bool,
 ) -> Result<Vec<String>, String> {
     let trimmed = prefix.trim();
-    let check = reg.find_prefix_owner(trimmed, Some(id));
-    if let Some(other) = check.owner {
+    let (owner, unreadable) = prefix_owner(reg, id, trimmed);
+    if let Some(other) = owner {
         return Err(if allow_prefix_hint {
             format!(
                 "prefix `{trimmed}` is already used by project `{other}` — pass --prefix to choose another"
@@ -1746,16 +1768,29 @@ fn check_prefix_unique(
             format!("prefix `{trimmed}` is already used by project `{other}`")
         });
     }
-    Ok(check.unreadable)
+    Ok(unreadable)
 }
 
-fn prefix_check_notes(unreadable: &[String], shared_owner: Option<&str>, prefix: &str, id: &str) {
+fn source_rename_hint(reg: &Registry, owner: &str) -> Option<String> {
+    reg.split_source_id(owner).map(|_| {
+        format!("to give that project another prefix, run `cadet source rename {owner} --prefix <prefix>`")
+    })
+}
+
+fn prefix_check_notes(
+    reg: &Registry,
+    unreadable: &[String],
+    shared_owner: Option<&str>,
+    prefix: &str,
+    id: &str,
+) {
     let mut notes = Vec::new();
     if let Some(other) = shared_owner {
         notes.push(format!(
             "prefix `{}` is already used by project `{other}` — use `--project {id}` for keys with this prefix",
             prefix.trim()
         ));
+        notes.extend(source_rename_hint(reg, other));
     }
     if !unreadable.is_empty() {
         notes.push(format!(
@@ -1939,12 +1974,21 @@ fn list_source_projects(reg: &Registry) -> Result<(), String> {
     for source in &sources {
         for known in &source.projects {
             let url = known.project.url.as_deref().unwrap_or_default();
+            let details = reg
+                .project_rename(&known.project.id)
+                .map(crate::source::rename_details)
+                .unwrap_or_default();
             let note = if known.listed {
                 ""
             } else {
                 "  (no longer listed)"
             };
-            push_project(&mut out, reg, &known.project, &format!("{url}{note}"));
+            push_project(
+                &mut out,
+                reg,
+                &known.project,
+                &format!("{url}{details}{note}"),
+            );
         }
     }
     crate::output::write_stdout(&out)
@@ -2240,10 +2284,6 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     let mut unreadable_prefixes = Vec::new();
     if refuse_collision {
         check_prefix_unique(reg, &id, &prefix, !has_existing_config)?;
-    } else {
-        let check = reg.find_prefix_owner(prefix.trim(), Some(&id));
-        shared_owner = check.owner;
-        unreadable_prefixes = check.unreadable;
     }
 
     let lock = lock_registration(reg, &id, registered.as_ref())?;
@@ -2272,6 +2312,8 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
     reg.update(|reg| {
         if refuse_collision {
             unreadable_prefixes = check_prefix_unique(reg, &id, &prefix, !has_existing_config)?;
+        } else {
+            (shared_owner, unreadable_prefixes) = prefix_owner(reg, &id, prefix.trim());
         }
         let made = match backend {
             BackendKind::Markdown => {
@@ -2310,7 +2352,13 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         )
     })?;
     drop(lock);
-    prefix_check_notes(&unreadable_prefixes, shared_owner.as_deref(), &prefix, &id);
+    prefix_check_notes(
+        reg,
+        &unreadable_prefixes,
+        shared_owner.as_deref(),
+        &prefix,
+        &id,
+    );
     let (action, at) = match (moved, &registered, is_readd) {
         (Some(_), _, _) => ("moved", "to"),
         (None, Some(_), _) => ("updated", "at"),
@@ -2469,12 +2517,9 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
                 })?;
                 remote_prefix_check = Some(trimmed_prefix.to_string());
             } else {
-                let check = reg.with_current(|current| {
-                    Ok(current.find_prefix_owner(&existing.prefix, Some(&id)))
-                })?;
-                attached_shared_owner = check.owner;
+                (attached_shared_owner, precheck_unreadable) =
+                    reg.with_current(|current| Ok(prefix_owner(current, &id, &existing.prefix)))?;
                 attached_prefix = existing.prefix.clone();
-                precheck_unreadable = check.unreadable;
             }
             if (resolved_name.as_str(), trimmed_prefix)
                 != (existing.name.as_str(), existing.prefix.as_str())
@@ -2496,12 +2541,9 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
                 attached_config_toml = existing_toml;
             }
         } else {
-            let check = reg.with_current(|current| {
-                Ok(current.find_prefix_owner(&existing.prefix, Some(&id)))
-            })?;
-            attached_shared_owner = check.owner;
+            (attached_shared_owner, precheck_unreadable) =
+                reg.with_current(|current| Ok(prefix_owner(current, &id, &existing.prefix)))?;
             attached_prefix = existing.prefix.clone();
-            precheck_unreadable = check.unreadable;
             attached_config_toml = existing_toml;
         }
     } else {
@@ -2529,13 +2571,14 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
     let mut reg_unreadable = Vec::new();
     reg.update(|reg| {
         if let Some(ref checked_prefix) = remote_prefix_check {
-            let check = reg.find_prefix_owner(checked_prefix, Some(&id));
-            if let Some(other) = check.owner {
+            let (owner, unreadable) = prefix_owner(reg, &id, checked_prefix);
+            if let Some(other) = owner {
                 remote_notes.push(format!(
                     "prefix `{checked_prefix}` was taken by `{other}` while saving to the remote server — use `--project {id}` for keys with this prefix"
                 ));
+                remote_notes.extend(source_rename_hint(reg, &other));
             }
-            reg_unreadable = check.unreadable;
+            reg_unreadable = unreadable;
         }
         if keeps_token_env && !origin_changed {
             project.token_env = reg.find(&id).and_then(|p| p.token_env.clone());
@@ -2564,6 +2607,7 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
         precheck_unreadable
     };
     prefix_check_notes(
+        reg,
         &unreadable,
         attached_shared_owner.as_deref(),
         &attached_prefix,

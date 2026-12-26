@@ -8,7 +8,7 @@ use gpui_component::input::{Input, InputState};
 use gpui_component::{h_flex, v_flex};
 
 use crate::remote::{ProblemKind, RemoteNotice, format_synced};
-use crate::service::{ProjectSnapshot, TaskRow, project_display_name};
+use crate::service::{ProjectSnapshot, TaskRow};
 use crate::state::{AppModel, NavTarget, SmartView, TaskGroup};
 use crate::theme::CadetPalette;
 use crate::views::glyphs::{
@@ -161,12 +161,9 @@ fn render_header(
         }
         NavTarget::Project(id) => {
             let proj = model.project_snapshot(id);
-            let name = proj
-                .map(|p| project_display_name(&p.project, p.config.as_ref()))
-                .unwrap_or_else(|| id.clone());
+            let name = proj.map(|p| p.display_name()).unwrap_or_else(|| id.clone());
             let prefix = proj
-                .and_then(|p| p.config.as_ref())
-                .map(|c| c.prefix.as_str())
+                .and_then(ProjectSnapshot::prefix)
                 .unwrap_or(id.as_str());
             let backend = proj.map(|p| p.project.backend);
             let undo_proj = proj.filter(|p| p.can_undo).map(|p| p.project.id.clone());
@@ -561,7 +558,7 @@ fn render_banners(
     };
 
     for proj in projects {
-        let name = project_display_name(&proj.project, proj.config.as_ref());
+        let name = proj.display_name();
         let is_smart = matches!(model.nav, NavTarget::Smart(_));
         if let Some(err) = &proj.error
             && model.remote_problem(&proj.project.id).is_none()
@@ -749,8 +746,7 @@ fn render_group_header(
             Some(proj_id) => {
                 let prefix = model
                     .project_snapshot(proj_id)
-                    .and_then(|p| p.config.as_ref())
-                    .map(|c| c.prefix.as_str())
+                    .and_then(ProjectSnapshot::prefix)
                     .unwrap_or(proj_id.as_str());
                 project_monogram(proj_id, prefix, palette.is_dark, 14.)
             }

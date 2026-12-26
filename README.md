@@ -269,6 +269,23 @@ cadet --project studio/work add "Written from here"
 cadet ls --all-projects
 ```
 
+If both machines have a `WORK-4`, give the server's project a prefix and a display name on this
+client. Either setting works on its own.
+
+```bash
+cadet source rename studio/work --prefix SWORK --name "Studio work"
+cadet show SWORK-4                   # studio/work
+cadet show WORK-4                    # local
+cadet depends add SWORK-4 SWORK-2
+cadet parent set SWORK-4 SWORK-1
+cadet tree SWORK-1
+cadet source rename studio/work --clear
+```
+
+The CLI and desktop app use the new names, including in search and prerequisites. `show` also
+prints the server's key. Both `studio/work/WORK-4` and `studio/work/SWORK-4` work while the
+rename is in effect. See [Renaming a source project](docs/configuration.md#renaming-a-source-project).
+
 Both `cadet-server` (`server.toml`) and client sources (`[sources.<name>]`, `--only` / `--exclude`,
 and Preferences > Sources) accept `projects` and `exclude` lists with `*` wildcards (exclusions
 always win). New matching projects added on the server appear on clients at the next refresh

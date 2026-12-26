@@ -79,6 +79,8 @@ otherwise stays a thin caller of `App`. The server applies client writes through
   and `find_project` for a project seen before read only `config.toml` and `index.db`;
   `refresh_source`, `refresh_sources` and `check_source` make requests. `Registry::find` and
   `Registry::projects` never contain a source's project, so `cadet-server` cannot serve one.
+- **Client keys** go through `ProjectNames::server_key` on input and `ProjectNames::client_key_in`
+  on output in `crates/sources/src/names.rs`, using the project that owns each key.
 - **The CLI loads project config** for argument checks (field names, states) through
   `load_config_for_app` and `load_config_with_remote` (`crates/cli/src/main.rs`). For local
   backends they read `project.toml` directly; for remote projects they call

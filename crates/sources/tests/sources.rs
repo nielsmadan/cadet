@@ -101,6 +101,7 @@ fn source(url: &str) -> CadetSource {
         projects: None,
         exclude: Vec::new(),
         token_env: None,
+        renames: Default::default(),
     }
 }
 

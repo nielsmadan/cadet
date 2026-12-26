@@ -1,4 +1,4 @@
-use crate::json::SCHEMA_VERSION;
+use crate::json::{KeyOutput, SCHEMA_VERSION};
 use crate::{
     SilentFailure, collect_reconcile_warnings, collect_warnings, find_project, format_write_key,
     jiff_now_ms, known_projects, lock_project, lookup::remote_source_transfer_error,
@@ -17,6 +17,7 @@ use cadet_core::{
     BackendError, ProjectConfig, Revision, Task, TaskKey, TaskUid, TransferExtra, TransferRecord,
 };
 use cadet_registry::{BackendKind, Project, Registry};
+use cadet_sources::ProjectNames;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -51,6 +52,13 @@ impl TransferRunner for CliTransferRunner<'_> {
 
     fn target_config(&self) -> Option<&ProjectConfig> {
         self.target_config.as_ref()
+    }
+
+    fn display_target_key<'a>(&self, key: &'a TaskKey) -> std::borrow::Cow<'a, TaskKey> {
+        match self.target {
+            Some(project) => ProjectNames::new(self.reg, &project.id).client_key(key),
+            None => std::borrow::Cow::Borrowed(key),
+        }
     }
 
     fn with_source<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError> {
@@ -135,6 +143,8 @@ struct PreviewTaskOutput {
     validation_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     already_moved_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_key: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     resuming: bool,
 }
@@ -162,6 +172,8 @@ struct MovedItemOutput {
     uid: String,
     from_key: String,
     to_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_key: Option<String>,
     title: String,
     state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,6 +209,8 @@ struct CancelledItemOutput {
     target_project: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     target_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_key: Option<String>,
     removed_target_copy: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     left_target_copy: bool,
@@ -766,8 +780,17 @@ pub(crate) fn run(
         items: ordered_items,
     };
 
+    let from = ProjectNames::new(reg, &source.id);
+    let to = ProjectNames::new(reg, &target.id);
     if args.dry_run || plan.has_blockers() {
-        print_preview(&plan, args.dry_run, args.json, args.foreign_write)?;
+        print_preview(
+            &from,
+            &to,
+            &plan,
+            args.dry_run,
+            args.json,
+            args.foreign_write,
+        )?;
         if plan.has_blockers() {
             if args.json {
                 return Err(SilentFailure.into());
@@ -792,7 +815,7 @@ pub(crate) fn run(
                 moved: Vec::new(),
                 failed: None,
             };
-            print_run_json(&empty_report)?;
+            print_run_json(&to, &empty_report)?;
         }
         return Ok(());
     }
@@ -833,8 +856,6 @@ pub(crate) fn run(
 
     let json = args.json;
     let foreign_write = args.foreign_write;
-    let source_id = source.id.clone();
-    let target_id = target.id.clone();
     let is_remote_target = target.backend == BackendKind::Remote;
     let total_items = plan.items.len();
     let mut completed = 0usize;
@@ -845,8 +866,8 @@ pub(crate) fn run(
         if !json {
             if stdout_err.is_none()
                 && let Err(e) = output::write_stdout_line(&format_transferred_line(
-                    &source_id,
-                    &target_id,
+                    &from,
+                    &to,
                     done,
                     foreign_write,
                 ))
@@ -895,7 +916,7 @@ pub(crate) fn run(
     }
 
     if args.json {
-        print_run_json(&report)?;
+        print_run_json(&to, &report)?;
         if report.failed.is_some() {
             return Err(SilentFailure.into());
         }
@@ -1264,14 +1285,16 @@ fn read_source_for_transfer(
                     | TransferDestination::Remote { project, key } => {
                         return Err(format!(
                             "{} was already transferred out and is now {project}/{key}",
-                            rec.from_key
+                            rec.from_key,
+                            key = ProjectNames::new(reg, &project).client_key(&key)
                         )
                         .into());
                     }
                     TransferDestination::DeletedAt { project, key } => {
                         return Err(format!(
                             "{} was transferred to {project}/{key} and later deleted",
-                            rec.from_key
+                            rec.from_key,
+                            key = ProjectNames::new(reg, &project).client_key(&key)
                         )
                         .into());
                     }
@@ -1282,7 +1305,8 @@ fn read_source_for_transfer(
                     } => {
                         return Err(format!(
                             "{} was transferred toward {project}/{key}, which could not be read: {reason}",
-                            rec.from_key
+                            rec.from_key,
+                            key = ProjectNames::new(reg, &project).client_key(&key)
                         )
                         .into());
                     }
@@ -1296,7 +1320,8 @@ fn read_source_for_transfer(
                     TransferDestination::RecordedOnly { project, key } => {
                         return Err(format!(
                             "{} was already transferred to {project}/{key}",
-                            rec.from_key
+                            rec.from_key,
+                            key = ProjectNames::new(reg, &project).client_key(&key)
                         )
                         .into());
                     }
@@ -1535,7 +1560,8 @@ fn run_cancel(
             if let Some(rec) = finished_transfers.iter().find(|r| r.from_key == *key) {
                 return Err(format!(
                     "cannot cancel {key}: transfer to {}/{} already finished",
-                    rec.to_project, rec.to_key
+                    rec.to_project,
+                    ProjectNames::new(reg, &rec.to_project).client_key(&rec.to_key)
                 )
                 .into());
             }
@@ -1632,12 +1658,13 @@ fn run_cancel(
         };
         let done = cancel_open_transfer_with_options(&runner, &intent, leave_copy)?;
         if !json {
+            let to = ProjectNames::new(reg, &done.target_project);
             let detail = if done.left_target_copy {
                 match &done.target_key {
                     Some(k) => format!(
                         " (a copy may remain in {}/{})",
                         terminal_safe(&done.target_project),
-                        terminal_safe(&k.to_string()),
+                        terminal_safe(&to.client_key(k).to_string()),
                     ),
                     None => format!(
                         " (a copy may remain in {})",
@@ -1649,14 +1676,18 @@ fn run_cancel(
                     (Some(k), true) => format!(
                         " (removed {}/{})",
                         terminal_safe(&done.target_project),
-                        terminal_safe(&k.to_string()),
+                        terminal_safe(&to.client_key(k).to_string()),
                     ),
                     _ => String::new(),
                 }
             };
             output::write_stdout_line(&format!(
                 "cancelled transfer of {}{detail}",
-                format_write_key(&source.id, &done.source_key, foreign_write)
+                format_write_key(
+                    &ProjectNames::new(reg, &source.id),
+                    &done.source_key,
+                    foreign_write
+                )
             ))
             .map_err(|e| output::stdout_write_error(e, None))?;
         }
@@ -1703,6 +1734,7 @@ fn run_cancel(
                             source_key: item.source_key.clone(),
                             target_project: batch.target_project.clone(),
                             target_key: None,
+                            server_key: None,
                             removed_target_copy: false,
                             left_target_copy: false,
                         });
@@ -1715,13 +1747,18 @@ fn run_cancel(
     if json {
         let mut cancelled: Vec<CancelledItemOutput> = results
             .into_iter()
-            .map(|r| CancelledItemOutput {
-                uid: r.uid.as_str().to_string(),
-                source_key: r.source_key.to_string(),
-                target_project: r.target_project,
-                target_key: r.target_key.map(|k| k.to_string()),
-                removed_target_copy: r.removed_target_copy,
-                left_target_copy: r.left_target_copy,
+            .map(|r| {
+                let names = ProjectNames::new(reg, &r.target_project);
+                let target = r.target_key.as_ref().map(|key| KeyOutput::new(&names, key));
+                CancelledItemOutput {
+                    uid: r.uid.as_str().to_string(),
+                    source_key: r.source_key.to_string(),
+                    target_project: r.target_project,
+                    target_key: target.as_ref().map(|key| key.key.clone()),
+                    server_key: target.and_then(|key| key.server_key),
+                    removed_target_copy: r.removed_target_copy,
+                    left_target_copy: r.left_target_copy,
+                }
             })
             .collect();
         cancelled.extend(batch_only_cancelled);
@@ -1736,6 +1773,8 @@ fn run_cancel(
 }
 
 fn print_preview(
+    from: &ProjectNames,
+    to: &ProjectNames,
     plan: &TransferPlan,
     dry_run: bool,
     json: bool,
@@ -1751,54 +1790,62 @@ fn print_preview(
             tasks: plan
                 .items
                 .iter()
-                .map(|item| PreviewTaskOutput {
-                    uid: item.uid.as_str().to_string(),
-                    from_key: item.from_key.to_string(),
-                    title: item.title.clone(),
-                    state: item.target_state.clone(),
-                    state_from: item.state_mapped.then(|| item.source_state.clone()),
-                    priority: item.target_priority.as_str().to_string(),
-                    priority_from: item
-                        .priority_mapped
-                        .then(|| item.source_priority.as_str().to_string()),
-                    owner: item.owner.clone(),
-                    dropped_fields: item
-                        .dropped_fields
-                        .iter()
-                        .map(|m| FieldMismatchOutput {
-                            name: m.name.clone(),
-                            value: m.value.clone(),
-                            reason: m.reason.clone(),
-                        })
-                        .collect(),
-                    incompatible_fields: item
-                        .field_errors
-                        .iter()
-                        .map(|m| FieldMismatchOutput {
-                            name: m.name.clone(),
-                            value: m.value.clone(),
-                            reason: m.reason.clone(),
-                        })
-                        .collect(),
-                    frontmatter_errors: item
-                        .frontmatter_errors
-                        .iter()
-                        .map(|m| FieldMismatchOutput {
-                            name: m.name.clone(),
-                            value: m.value.clone(),
-                            reason: m.reason.clone(),
-                        })
-                        .collect(),
-                    missing_required_fields: item.missing_required_fields.clone(),
-                    state_error: item.state_error.clone(),
-                    priority_error: item.priority_error.clone(),
-                    due_error: item.due_error.clone(),
-                    validation_error: item.validation_error.clone(),
-                    already_moved_to: item
+                .map(|item| {
+                    let moved = item
                         .already_moved
                         .as_ref()
-                        .map(|m| format!("{}/{}", m.to_project, m.to_key)),
-                    resuming: item.resuming.is_some(),
+                        .map(|m| KeyOutput::new(to, &m.to_key));
+                    PreviewTaskOutput {
+                        uid: item.uid.as_str().to_string(),
+                        from_key: item.from_key.to_string(),
+                        title: item.title.clone(),
+                        state: item.target_state.clone(),
+                        state_from: item.state_mapped.then(|| item.source_state.clone()),
+                        priority: item.target_priority.as_str().to_string(),
+                        priority_from: item
+                            .priority_mapped
+                            .then(|| item.source_priority.as_str().to_string()),
+                        owner: item.owner.clone(),
+                        dropped_fields: item
+                            .dropped_fields
+                            .iter()
+                            .map(|m| FieldMismatchOutput {
+                                name: m.name.clone(),
+                                value: m.value.clone(),
+                                reason: m.reason.clone(),
+                            })
+                            .collect(),
+                        incompatible_fields: item
+                            .field_errors
+                            .iter()
+                            .map(|m| FieldMismatchOutput {
+                                name: m.name.clone(),
+                                value: m.value.clone(),
+                                reason: m.reason.clone(),
+                            })
+                            .collect(),
+                        frontmatter_errors: item
+                            .frontmatter_errors
+                            .iter()
+                            .map(|m| FieldMismatchOutput {
+                                name: m.name.clone(),
+                                value: m.value.clone(),
+                                reason: m.reason.clone(),
+                            })
+                            .collect(),
+                        missing_required_fields: item.missing_required_fields.clone(),
+                        state_error: item.state_error.clone(),
+                        priority_error: item.priority_error.clone(),
+                        due_error: item.due_error.clone(),
+                        validation_error: item.validation_error.clone(),
+                        already_moved_to: item
+                            .already_moved
+                            .as_ref()
+                            .zip(moved.as_ref())
+                            .map(|(m, key)| format!("{}/{}", m.to_project, key.key)),
+                        server_key: moved.and_then(|key| key.server_key),
+                        resuming: item.resuming.is_some(),
+                    }
                 })
                 .collect(),
         };
@@ -1809,14 +1856,14 @@ fn print_preview(
 
     let mut out = String::new();
     for item in &plan.items {
-        let from_key = format_write_key(&plan.from_project, &item.from_key, foreign_write);
+        let from_key = format_write_key(from, &item.from_key, foreign_write);
         if let Some(moved) = &item.already_moved {
             output::push_line(
                 &mut out,
                 format_args!(
                     "{from_key} -> {}/{}  (already moved)",
                     terminal_safe(&moved.to_project),
-                    terminal_safe(&moved.to_key.to_string()),
+                    terminal_safe(&to.client_key(&moved.to_key).to_string()),
                 ),
             );
             continue;
@@ -1910,8 +1957,8 @@ fn print_preview(
 }
 
 fn format_transferred_line(
-    source_project: &str,
-    target_project: &str,
+    from: &ProjectNames,
+    to: &ProjectNames,
     item: &TransferredItem,
     foreign_write: bool,
 ) -> String {
@@ -1949,9 +1996,9 @@ fn format_transferred_line(
     } else {
         format!("  [{}]", notes.join("; "))
     };
-    let from_key = format_write_key(source_project, &item.from_key, foreign_write);
-    let target = terminal_safe(target_project);
-    let to_key = terminal_safe(&item.to_key.to_string());
+    let from_key = format_write_key(from, &item.from_key, foreign_write);
+    let target = terminal_safe(&to.id);
+    let to_key = terminal_safe(&to.client_key(&item.to_key).to_string());
     if item.title.is_empty() {
         format!("{from_key} -> {target}/{to_key}{suffix}")
     } else {
@@ -1962,7 +2009,10 @@ fn format_transferred_line(
     }
 }
 
-fn print_run_json(report: &TransferExecutionReport) -> Result<(), Box<dyn std::error::Error>> {
+fn print_run_json(
+    to: &ProjectNames,
+    report: &TransferExecutionReport,
+) -> Result<(), Box<dyn std::error::Error>> {
     let payload = TransferRunOutput {
         schema_version: SCHEMA_VERSION,
         dry_run: false,
@@ -1971,18 +2021,22 @@ fn print_run_json(report: &TransferExecutionReport) -> Result<(), Box<dyn std::e
         moved: report
             .moved
             .iter()
-            .map(|item| MovedItemOutput {
-                uid: item.uid.as_str().to_string(),
-                from_key: item.from_key.to_string(),
-                to_key: item.to_key.to_string(),
-                title: item.title.clone(),
-                state: item.state.clone(),
-                state_from: item.state_from.clone(),
-                priority: item.priority.as_str().to_string(),
-                priority_from: item.priority_from.clone(),
-                owner: item.owner.clone(),
-                dropped_fields: item.dropped_fields.clone(),
-                already_moved: item.already_moved,
+            .map(|item| {
+                let target = KeyOutput::new(to, &item.to_key);
+                MovedItemOutput {
+                    uid: item.uid.as_str().to_string(),
+                    from_key: item.from_key.to_string(),
+                    to_key: target.key,
+                    server_key: target.server_key,
+                    title: item.title.clone(),
+                    state: item.state.clone(),
+                    state_from: item.state_from.clone(),
+                    priority: item.priority.as_str().to_string(),
+                    priority_from: item.priority_from.clone(),
+                    owner: item.owner.clone(),
+                    dropped_fields: item.dropped_fields.clone(),
+                    already_moved: item.already_moved,
+                }
             })
             .collect(),
         failed: report.failed.as_ref().map(|f| FailedItemOutput {

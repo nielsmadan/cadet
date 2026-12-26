@@ -147,14 +147,16 @@ An older Cadet (before wildcard and exclusion support) silently ignores `exclude
 projects remain visible there) and rejects a source whose `projects` contains `*` as an invalid
 project id, leaving local projects and other sources usable.
 
-A name has up to 64 ASCII letters, digits, `-`, `_` or `.`. A mistake in one source never stops
-commands on local projects or other sources.
+A name has up to 64 ASCII letters, digits, `-`, `_` or `.`. Other projects stay usable if a source
+has a bad configuration. If that source has a `rename` table, name the project explicitly with
+`--project` or `<project>/<key>` until the configuration is readable again.
 
 | Command | Effect |
 |---|---|
 | `cadet source ls` | Asks every source for its projects; shows errors, when it last answered, and when each project's tasks were last read |
 | `cadet source token <name>` | Replaces the stored token after checking it |
 | `cadet source add <name> --force …` | Replaces the source's settings |
+| `cadet source rename <source>/<project> …` | Sets or clears a project's prefix and display name on this client |
 | `cadet source rm <name>` | Forgets the source, its token, its project list and its cached tasks. Changes nothing on the server |
 
 Cadet asks a source for its projects only in `source add`, `source ls`, `source token`,
@@ -174,12 +176,66 @@ because the server also omits a project it cannot read at that moment.
 A registered project whose id contains `/` keeps working, and hides a source's project of the same
 id; `source ls` says so. Cadet refuses to create a new overlap.
 
+### Renaming a source project
+
+If a local project and `studio/work` both use `WORK`, give the studio project a prefix of its own.
+The display name is optional. Each command changes just the settings you pass.
+
+```bash
+cadet source rename studio/work --prefix SWORK --name "Studio work"
+cadet source rename studio/work --name "Studio notes"
+cadet source rename studio/work --clear-name
+cadet source rename studio/work --clear-prefix
+cadet source rename studio/work --clear       # reset both
+```
+
+The first command writes this table in the client's `config.toml`. Use a nonempty prefix without
+slashes, whitespace or control characters. Cadet trims the display name and requires at least one
+character. Quote a source or project id containing a dot in the table header.
+
+```toml
+[sources.studio.rename.work]
+prefix = "SWORK"
+name = "Studio work"
+```
+
+The project id stays `studio/work`. The rename belongs to that id on this source and survives
+`source add --force`, edits in Preferences and hiding the project with a filter. The CLI and
+desktop app use it for the project's tasks, including cached tasks. The server and the cache
+store the server's keys.
+If the project is hidden or missing from the source's last list, `source rename` saves the setting
+and tells you which project it could not find.
+
+With the rename in effect, `SWORK-4` selects `studio/work` and `WORK-4` selects the local task,
+even when `studio/work` is the current project. Both `studio/work/WORK-4` and `studio/work/SWORK-4`
+work. So does `cadet --project studio/work show WORK-4`. Use `cadet depends add SWORK-5 4` for
+a prerequisite in the same project. The same rules apply to `add --parent` and `parent set`.
+For a parent or prerequisite in another project on the same server, use that project's prefix
+on this client. Each task in a tree uses the prefix of its own project.
+
+`show` also gives the server's key. Where JSON has a changed key, including a parent or child,
+it gives the client's key in the usual field and the server's in `server_key`. For `renumbered_from` the extra field is
+`server_renumbered_from`. Tasks from a project with a custom display name also carry `project_name`.
+When you set a client prefix, messages from the server are marked with “the server says” and
+use its own keys. Text in titles and descriptions stays as written.
+New transfer notices on the client give the full server key, such as `studio/work/WORK-4`.
+Older notices give the server's key and name the project alongside it.
+
+`source add`, `source ls`, `source rename` and `doctor` warn about shared prefixes and suggest
+`source rename`. If a key matches multiple projects, use the full `<project>/<key>` form.
+A new local project needs a free prefix.
+
+Older versions of Cadet ignore the rename table and keep it when saving the source with
+`source add --force`. On those clients, use `studio/work/WORK-4`.
+
 ### Sources in the desktop app
 
 Preferences (`Cmd+,`) > Sources adds, edits and removes the same `[sources.<name>]` entries and
 tokens as `cadet source`, including both `Only projects` and `Exclude projects` with `*` wildcards.
 The app looks at both files every two seconds, so a change made by the
 CLI or by hand appears without a restart. A name cannot be changed in the form.
+Use `cadet source rename` to change a project's display name or prefix. The app uses those names
+in the sidebar, task list, detail, search, prerequisite picker and copied keys.
 
 When the address is plain HTTP to another machine, the form says so and sends the token only after
 you press "Send Token over HTTP". For a source that was added elsewhere the app connects and shows
@@ -339,10 +395,10 @@ Additional project-lookup rules:
 - With `--project <id>`, a command runs directly in `<id>` without refusing beforehand; if a bare full key is missing there and its prefix belongs to another known project, the error names that project and a working command.
 - Without `--project`, `CADET_PROJECT`, directory matching, and the default all act as the current project. If the current project's config or transfer records cannot be read, Cadet refuses rather than guessing another project; pass `<project>/<key>` or `--project <id>` to name the target explicitly.
 - When the current project is remote and a bare key matches another project's prefix, Cadet checks the current project's server (config, transfer record, and live tasks) before leaving it; if the server is unreachable, writes are refused naming `<project>/<key>`, while `show` may proceed from cache with the usual unreachable warning.
-- Remote and source projects are discovered from `index.db` without extra network calls (a listed source project with no cached config counts as unchecked), and after syncing a remote target chosen by bare key alone, Cadet compares its fresh prefix against the key and refuses without changing anything if the prefix moved (naming `<project>/<key>` and `cadet ls --all-projects`).
-- If multiple projects share a prefix (including an unreadable project whose prefix is known from `index.db`), bare keys are refused unless the current project owns that prefix, and the error lists `<project>/<key>` for each. Cadet also refuses and lists every match when the current project holds a live task with that exact key (freshly checked) or when another known project holds that exact key in `index.db` (using what Cadet last saw).
+- Remote and source projects are discovered from `index.db` without extra network calls. A listed source project with a client prefix can match a bare key before its first sync. Otherwise a project with no cached config counts as unchecked. After syncing a remote target chosen by bare key alone, Cadet checks the prefix again and refuses the write if the prefix moved, naming `<project>/<key>` and `cadet ls --all-projects`.
+- If multiple projects share a prefix (including an unreadable project whose prefix is known from `index.db`), Cadet refuses bare keys and lists `<project>/<key>` for each. The current project wins when it owns the prefix and none of the matches uses a client prefix override. Cadet also refuses and lists every match when the current project holds a live task with that exact key (freshly checked) or when another known project holds that exact key in `index.db` (using what Cadet last saw).
 - If a write by bare key alone leaves the current project while another project could not be read or had no cached config, the write proceeds and warns on stderr which project(s) could not be checked for that prefix (reads print no warning; missing-key errors still name unreadable projects).
-- When `depends add` or `depends remove` targets a task outside the current project (without `--project`), the prerequisite must be a full key (or a UID for `remove`); plain numbers and titles are refused.
+- When `depends add` or `depends remove` targets a task outside the current project (without `--project`), use a full key for the prerequisite or a UID for `remove`. If the task's project has a client prefix, a number selects a prerequisite in that project.
 - Multi-key commands (`done`, `rm`, `transfer`) refuse before changing anything when keys belong to different projects.
 - Plain-text output of a write outside the current project prefixes the key with `<project>/` (for example `work/DEMO-12 done`); JSON output keeps its existing schema, and plain-text output for the current project stays unchanged.
 - `cadet undo` after a write outside the current project still offers the current project's last change; pass `cadet --project <id> undo` to take back a write in another project.
@@ -389,8 +445,8 @@ required = false
   `cadet project add` derives it from the first four ASCII letters and digits of the id,
   uppercased, unless `--prefix` is given. Creating a new project or changing an existing
   project's prefix refuses a prefix already used (case-insensitively) by another project of this
-  Cadet home (projects of a source do not count); `cadet doctor` reports any shared prefixes from
-  older homes or attached projects. Changing it later leaves existing tasks on the old
+  Cadet home, including the known prefixes of visible source projects on this client.
+  `cadet doctor` reports shared prefixes. Changing it later leaves existing tasks on the old
   prefix, which `validate_task` / `validate_task_edit` then rejects on write
   ([limitations.md](limitations.md#configuration-and-commands)).
 - **`[tasks]`** is parsed but not applied ([storage.md](storage.md#which-files-are-tasks)).

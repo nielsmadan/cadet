@@ -2,6 +2,7 @@ use crate::{SourceError, credentials};
 use cadet_backend_remote::RemoteServer;
 use cadet_registry::{CadetSource, Project, Registry};
 use cadet_store_sqlite::SqliteIndex;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
 pub struct KnownProject {
@@ -26,6 +27,14 @@ pub fn known_source_projects_with_index(
     reg: &Registry,
     index: Option<&SqliteIndex>,
 ) -> Result<(Vec<Project>, Vec<String>), SourceError> {
+    read_source_projects(reg, index, false)
+}
+
+fn read_source_projects(
+    reg: &Registry,
+    index: Option<&SqliteIndex>,
+    allow_unreadable: bool,
+) -> Result<(Vec<Project>, Vec<String>), SourceError> {
     let mut projects = Vec::new();
     let mut unreadable = Vec::new();
     if let Some(err) = &reg.sources_error {
@@ -42,14 +51,25 @@ pub fn known_source_projects_with_index(
         let Some(index) = index else {
             continue;
         };
-        let Some(saved) = index.listing(&source.name, &config.url)? else {
-            continue;
+        let saved = match index.listing(&source.name, &config.url) {
+            Ok(Some(saved)) => saved,
+            Ok(None) => continue,
+            Err(error) if !allow_unreadable => return Err(error.into()),
+            Err(error) => {
+                unreadable.push(format!("source `{}` ({error})", source.name));
+                continue;
+            }
         };
         let filter = config.filter().map_err(SourceError::Config)?;
         for saved in saved.projects.iter().filter(|p| filter.matches(&p.id)) {
-            let project = reg
-                .source_project(&source.name, &saved.id)
-                .map_err(SourceError::Config)?;
+            let project = match reg.source_project(&source.name, &saved.id) {
+                Ok(project) => project,
+                Err(error) if !allow_unreadable => return Err(SourceError::Config(error)),
+                Err(error) => {
+                    unreadable.push(format!("source `{}` ({error})", source.name));
+                    continue;
+                }
+            };
             if reg.find(&project.id).is_some() {
                 continue;
             }
@@ -57,6 +77,77 @@ pub fn known_source_projects_with_index(
         }
     }
     Ok((projects, unreadable))
+}
+
+#[derive(Default)]
+pub struct SourcePrefixes {
+    pub known: BTreeMap<String, String>,
+    pub unchecked: Vec<String>,
+    pub diagnostics: Vec<String>,
+}
+
+pub fn source_prefixes(reg: &Registry) -> Result<SourcePrefixes, SourceError> {
+    if reg.sources.is_empty() && reg.sources_error.is_none() {
+        return Ok(SourcePrefixes::default());
+    }
+    let index = reg.open_index_if_present().map_err(SourceError::Failed)?;
+    let (projects, unreadable) = read_source_projects(reg, index.as_ref(), true)?;
+    let mut prefixes = SourcePrefixes {
+        diagnostics: unreadable
+            .iter()
+            .map(|name| format!("could not check prefix of {name}"))
+            .collect(),
+        unchecked: unreadable,
+        ..Default::default()
+    };
+    for project in projects {
+        let prefix = match reg.client_prefix(&project.id) {
+            Some(prefix) => Ok(Some(prefix.to_string())),
+            None => Registry::project_prefix_with_index(&project, index.as_ref()),
+        };
+        match prefix {
+            Ok(Some(prefix)) => {
+                prefixes.known.insert(project.id, prefix);
+            }
+            Ok(None) => prefixes.unchecked.push(project.id),
+            Err(error) => {
+                prefixes.unchecked.push(project.id);
+                prefixes.diagnostics.push(format!(
+                    "cannot read {}: {error}",
+                    reg.index_path().display()
+                ));
+            }
+        }
+    }
+    Ok(prefixes)
+}
+
+pub fn prefix_warnings(reg: &Registry) -> Result<Vec<String>, SourceError> {
+    let mut groups = BTreeMap::<String, (String, Vec<String>)>::new();
+    let prefixes = source_prefixes(reg)?;
+    for (id, prefix) in prefixes.known {
+        groups
+            .entry(prefix.to_ascii_lowercase())
+            .or_insert_with(|| (prefix, Vec::new()))
+            .1
+            .push(id);
+    }
+    let mut warnings = prefixes.diagnostics;
+    if groups.is_empty() {
+        return Ok(warnings);
+    }
+    let index = reg.open_index_if_present().map_err(SourceError::Failed)?;
+    for project in &reg.projects {
+        if let Ok(Some(prefix)) = Registry::project_prefix_with_index(project, index.as_ref())
+            && let Some((_, ids)) = groups.get_mut(&prefix.to_ascii_lowercase())
+        {
+            ids.push(project.id.clone());
+        }
+    }
+    warnings.extend(groups.into_values().filter(|(_, ids)| ids.len() > 1).map(|(prefix, ids)| {
+        format!("shared prefix `{prefix}` in {} — give one project another prefix with `cadet source rename {} --prefix <prefix>`", ids.join(", "), ids[0])
+    }));
+    Ok(warnings)
 }
 
 // Reads only local state, so it never waits for a source.
