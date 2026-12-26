@@ -1,8 +1,654 @@
 use cadet_app::App;
-use cadet_core::{TaskFilter, TaskKey};
-use cadet_store_sqlite::TaskSummary;
+use cadet_backend_local_db::LocalDbBackend;
+use cadet_backend_markdown::MarkdownBackend;
+use cadet_core::{Backend, ChangeSet, ProjectConfig, TaskFilter, TaskKey, TransferRecords};
+use cadet_registry::{BackendKind, Project, Registry};
+use cadet_store_sqlite::{SqliteIndex, TaskSummary};
+use std::collections::BTreeMap;
 
 type Error = Box<dyn std::error::Error>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum CurrentProject<'a> {
+    ExplicitFlag(&'a Project),
+    Implicit(&'a Project),
+    None,
+}
+
+impl<'a> CurrentProject<'a> {
+    fn project(&self) -> Option<&'a Project> {
+        match self {
+            Self::ExplicitFlag(p) | Self::Implicit(p) => Some(p),
+            Self::None => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CommandSpec {
+    pub hint: &'static str,
+    pub is_transfer: bool,
+}
+
+impl CommandSpec {
+    pub(crate) const fn new(hint: &'static str) -> Self {
+        Self {
+            hint,
+            is_transfer: false,
+        }
+    }
+
+    pub(crate) const fn transfer() -> Self {
+        Self {
+            hint: "transfer",
+            is_transfer: true,
+        }
+    }
+}
+
+pub(crate) fn remote_source_transfer_error(project_id: &str, source_name: &str) -> String {
+    format!(
+        "cannot transfer from remote project `{project_id}` — run `cadet transfer` on the machine that hosts source `{source_name}`"
+    )
+}
+
+pub(crate) struct ResolvedProjectKey {
+    pub project: Project,
+    pub key: String,
+    pub unreadable_projects: Vec<String>,
+}
+
+pub(crate) struct ResolvedProjectKeys {
+    pub project: Project,
+    pub keys: Vec<String>,
+    pub unreadable_projects: Vec<String>,
+}
+
+#[derive(Clone)]
+struct PrefixScan {
+    matches: Vec<Project>,
+    unreadable: Vec<String>,
+}
+
+struct LookupCache<'a> {
+    reg: &'a Registry,
+    index: Option<Option<SqliteIndex>>,
+    source_projects: Option<(Vec<Project>, Vec<String>)>,
+    current_prefix: Option<Result<Option<String>, String>>,
+    current_transfers: Option<Result<TransferRecords, String>>,
+    prefix_scans: BTreeMap<(Option<String>, String), PrefixScan>,
+    qualified_projects: BTreeMap<String, Project>,
+}
+
+impl<'a> LookupCache<'a> {
+    fn new(reg: &'a Registry) -> Self {
+        Self {
+            reg,
+            index: None,
+            source_projects: None,
+            current_prefix: None,
+            current_transfers: None,
+            prefix_scans: BTreeMap::new(),
+            qualified_projects: BTreeMap::new(),
+        }
+    }
+
+    fn index(&mut self) -> Result<Option<&SqliteIndex>, Error> {
+        if self.index.is_none() {
+            let opened = self.reg.open_index_if_present()?;
+            self.index = Some(opened);
+        }
+        Ok(self.index.as_ref().and_then(|opt| opt.as_ref()))
+    }
+
+    fn current_prefix(&mut self, cur: &Project) -> Result<&Result<Option<String>, String>, Error> {
+        if self.current_prefix.is_none() {
+            let res = match cur.backend {
+                BackendKind::Remote => {
+                    let index = self.index()?;
+                    Registry::project_prefix_with_index(cur, index)
+                }
+                BackendKind::Markdown | BackendKind::LocalDb => {
+                    Registry::project_prefix_with_index(cur, None)
+                }
+            };
+            self.current_prefix = Some(res);
+        }
+        Ok(self.current_prefix.as_ref().expect("populated above"))
+    }
+
+    fn current_has_transfer_record(
+        &mut self,
+        cur: &Project,
+        key: &TaskKey,
+    ) -> Result<bool, String> {
+        if self.current_transfers.is_none() {
+            self.current_transfers = Some(load_project_transfers(cur));
+        }
+        match self.current_transfers.as_ref().expect("populated above") {
+            Ok(transfers) => Ok(transfers_contain_key(transfers, key)),
+            Err(err) => Err(err.clone()),
+        }
+    }
+
+    fn source_projects(&mut self) -> Result<&(Vec<Project>, Vec<String>), Error> {
+        if self.source_projects.is_none() {
+            let reg = self.reg;
+            let loaded = if !reg.sources.is_empty() {
+                let index = self.index()?;
+                cadet_sources::known_source_projects_with_index(reg, index)?
+            } else {
+                cadet_sources::known_source_projects_with_index(reg, None)?
+            };
+            self.source_projects = Some(loaded);
+        }
+        Ok(self.source_projects.as_ref().expect("populated above"))
+    }
+
+    fn scan_projects_for_prefix(
+        &mut self,
+        prefix: &str,
+        exclude_id: Option<&str>,
+    ) -> Result<PrefixScan, Error> {
+        let cache_key = (exclude_id.map(str::to_string), prefix.to_ascii_lowercase());
+        if let Some(cached) = self.prefix_scans.get(&cache_key) {
+            return Ok(cached.clone());
+        }
+
+        let (source_projects, unreadable_sources) = self.source_projects()?.clone();
+        let mut matches = Vec::new();
+        let mut unreadable = unreadable_sources;
+        let candidates: Vec<Project> = self
+            .reg
+            .projects
+            .iter()
+            .cloned()
+            .chain(source_projects)
+            .filter(|p| Some(p.id.as_str()) != exclude_id)
+            .collect();
+
+        for project in candidates {
+            let prefix_res = match project.backend {
+                BackendKind::Remote => {
+                    let index = self.index()?;
+                    Registry::project_prefix_with_index(&project, index)
+                }
+                BackendKind::Markdown | BackendKind::LocalDb => {
+                    Registry::project_prefix_with_index(&project, None)
+                }
+            };
+            match prefix_res {
+                Ok(Some(p)) if p.eq_ignore_ascii_case(prefix) => {
+                    matches.push(project);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    let index = self.index()?;
+                    if cached_prefix_matches(index, &project.id, prefix)? {
+                        matches.push(project);
+                    } else {
+                        unreadable.push(project.id);
+                    }
+                }
+            }
+        }
+        matches.sort_by(|a, b| a.id.cmp(&b.id));
+        unreadable.sort();
+        unreadable.dedup();
+        let scan = PrefixScan {
+            matches,
+            unreadable,
+        };
+        self.prefix_scans.insert(cache_key, scan.clone());
+        Ok(scan)
+    }
+
+    fn find_qualified_project(&mut self, id: &str, command: CommandSpec) -> Result<Project, Error> {
+        if let Some(cached) = self.qualified_projects.get(id) {
+            return Ok(cached.clone());
+        }
+        if command.is_transfer
+            && self.reg.find(id).is_none()
+            && let Some((src_name, _)) = self.reg.split_source_id(id)
+        {
+            return Err(remote_source_transfer_error(id, src_name).into());
+        }
+        let project = match crate::find_project(self.reg, id)? {
+            Some(project) => project,
+            None => {
+                return Err(format!(
+                    "unknown project `{id}` — configured project(s): {}",
+                    crate::known_projects(self.reg)
+                )
+                .into());
+            }
+        };
+        self.qualified_projects
+            .insert(id.to_string(), project.clone());
+        Ok(project)
+    }
+}
+
+fn split_qualified_key(named: &str) -> Option<(&str, &str)> {
+    let (project, key_str) = named.rsplit_once('/')?;
+    if project.is_empty()
+        || project.chars().any(char::is_whitespace)
+        || key_str.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    TaskKey::parse(key_str)?;
+    Some((project, key_str))
+}
+
+fn parse_bare_full_key(named: &str) -> Option<TaskKey> {
+    if named.chars().any(char::is_whitespace) || named.contains('/') {
+        return None;
+    }
+    TaskKey::parse(named)
+}
+
+fn transfers_contain_key(transfers: &TransferRecords, key: &TaskKey) -> bool {
+    transfers.records.iter().any(|r| r.from_key == *key)
+        || transfers.malformed.iter().any(|(path, _)| {
+            std::path::Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(TaskKey::parse)
+                .as_ref()
+                == Some(key)
+        })
+}
+
+fn load_project_transfers(project: &Project) -> Result<TransferRecords, String> {
+    match project.backend {
+        BackendKind::Markdown => {
+            let place = project
+                .place()
+                .ok_or_else(|| format!("project `{}` has no path", project.id))?;
+            MarkdownBackend::new(place.store)
+                .list_transfers()
+                .map_err(|e| e.to_string())
+        }
+        BackendKind::LocalDb => {
+            let place = project
+                .place()
+                .ok_or_else(|| format!("project `{}` has no path", project.id))?;
+            let backend = LocalDbBackend::open_read_only(&place).map_err(|e| e.to_string())?;
+            backend.list_transfers().map_err(|e| e.to_string())
+        }
+        BackendKind::Remote => Ok(TransferRecords::default()),
+    }
+}
+
+fn project_has_live_key(
+    cache: &mut LookupCache<'_>,
+    project: &Project,
+    key: &TaskKey,
+) -> Result<bool, String> {
+    let place = match project.backend {
+        BackendKind::Remote => {
+            let Some(index) = cache.index().map_err(|e| e.to_string())? else {
+                return Ok(false);
+            };
+            return index
+                .find_by_key(&project.id, key)
+                .map(|found| found.is_some())
+                .map_err(|e| e.to_string());
+        }
+        BackendKind::Markdown | BackendKind::LocalDb => project
+            .place()
+            .ok_or_else(|| format!("project `{}` has no path", project.id))?,
+    };
+    let scan = match project.backend {
+        BackendKind::Markdown => MarkdownBackend::new(place.store)
+            .scan(None)
+            .map_err(|e| e.to_string())?,
+        BackendKind::LocalDb => LocalDbBackend::open_read_only(&place)
+            .map_err(|e| e.to_string())?
+            .scan(None)
+            .map_err(|e| e.to_string())?,
+        BackendKind::Remote => unreachable!(),
+    };
+    let ChangeSet::Snapshot { tasks, .. } = scan else {
+        return Ok(false);
+    };
+    Ok(tasks.values().any(|task| task.key == *key))
+}
+
+fn cached_prefix_matches(
+    index: Option<&SqliteIndex>,
+    project_id: &str,
+    prefix: &str,
+) -> Result<bool, Error> {
+    let Some(index) = index else {
+        return Ok(false);
+    };
+    if let Some(raw) = index.cached_project_config(project_id)?
+        && let Ok(cfg) = ProjectConfig::parse(&raw)
+    {
+        return Ok(cfg.prefix.eq_ignore_ascii_case(prefix));
+    }
+    Ok(index.has_key_prefix(project_id, prefix)?)
+}
+
+fn unreadable_current_error(key: &TaskKey, project_id: &str, detail: &str) -> Error {
+    format!(
+        "cannot check whether {key} belongs to current project `{project_id}`: {detail} — fix that project or name the target explicitly (e.g. `<project>/{key}` or `--project <project>`)"
+    )
+    .into()
+}
+
+pub(crate) fn annotate_missing_key(err: Error, unreadable: &[String]) -> Error {
+    if unreadable.is_empty() {
+        return err;
+    }
+    let is_missing = err
+        .downcast_ref::<cadet_app::AppError>()
+        .is_some_and(|e| matches!(e, cadet_app::AppError::NoSuchKey(_)))
+        || err.to_string().starts_with("no task with key ");
+    if !is_missing {
+        return err;
+    }
+    format!(
+        "{err} (could not read project(s): {})",
+        unreadable.join(", ")
+    )
+    .into()
+}
+
+pub(crate) fn resolve_project_for_key(
+    reg: &Registry,
+    raw_key: &str,
+    current: CurrentProject<'_>,
+    command: CommandSpec,
+) -> Result<ResolvedProjectKey, Error> {
+    let mut cache = LookupCache::new(reg);
+    resolve_project_for_key_cached(&mut cache, raw_key, current, command)
+}
+
+pub(crate) fn resolve_project_for_keys(
+    reg: &Registry,
+    raw_keys: &[String],
+    current: CurrentProject<'_>,
+    command: CommandSpec,
+) -> Result<ResolvedProjectKeys, Error> {
+    let mut cache = LookupCache::new(reg);
+    let mut chosen: Option<Project> = None;
+    let mut keys = Vec::with_capacity(raw_keys.len());
+    let mut unreadable_projects = Vec::new();
+    for raw in raw_keys {
+        let resolved = resolve_project_for_key_cached(&mut cache, raw, current, command)?;
+        match &chosen {
+            None => chosen = Some(resolved.project),
+            Some(first) if first.id != resolved.project.id => {
+                return Err(format!(
+                    "keys belong to different projects (`{}`, `{}`) — run one command per project",
+                    first.id, resolved.project.id
+                )
+                .into());
+            }
+            Some(_) => {}
+        }
+        keys.push(resolved.key);
+        for id in resolved.unreadable_projects {
+            if !unreadable_projects.contains(&id) {
+                unreadable_projects.push(id);
+            }
+        }
+    }
+    let project = match chosen {
+        Some(p) => p,
+        None => match current.project() {
+            Some(p) => p.clone(),
+            None => return Err(crate::dirmatch::no_project_error(reg).into()),
+        },
+    };
+    Ok(ResolvedProjectKeys {
+        project,
+        keys,
+        unreadable_projects,
+    })
+}
+
+fn resolve_project_for_key_cached(
+    cache: &mut LookupCache<'_>,
+    raw_key: &str,
+    current: CurrentProject<'_>,
+    command: CommandSpec,
+) -> Result<ResolvedProjectKey, Error> {
+    check_not_blank(raw_key)?;
+    let named = raw_key.trim();
+
+    if let Some((proj_id, key_str)) = split_qualified_key(named) {
+        return resolve_qualified(cache, named, proj_id, key_str, current, command);
+    }
+
+    let Some(key) = (if number(named).is_some() {
+        None
+    } else {
+        parse_bare_full_key(named)
+    }) else {
+        return match current.project() {
+            Some(project) => Ok(ResolvedProjectKey {
+                project: project.clone(),
+                key: raw_key.to_string(),
+                unreadable_projects: Vec::new(),
+            }),
+            None => Err(crate::dirmatch::no_project_error(cache.reg).into()),
+        };
+    };
+
+    match current {
+        CurrentProject::ExplicitFlag(cur) => {
+            resolve_explicit_project(cache, raw_key, &key, cur, command)
+        }
+        CurrentProject::Implicit(cur) => resolve_implicit_project(cache, raw_key, &key, cur),
+        CurrentProject::None => resolve_by_prefix(cache, raw_key, &key, None),
+    }
+}
+
+fn resolve_qualified(
+    cache: &mut LookupCache<'_>,
+    named: &str,
+    proj_id: &str,
+    key_str: &str,
+    current: CurrentProject<'_>,
+    command: CommandSpec,
+) -> Result<ResolvedProjectKey, Error> {
+    if let CurrentProject::ExplicitFlag(cur) = current
+        && cur.id != proj_id
+    {
+        return Err(format!(
+            "key `{named}` names project `{proj_id}`, which conflicts with `--project {}` — drop `--project` or pass `--project {proj_id}`",
+            cur.id
+        )
+        .into());
+    }
+    let project = if let Some(cur) = current.project()
+        && cur.id == proj_id
+    {
+        cur.clone()
+    } else {
+        cache.find_qualified_project(proj_id, command)?
+    };
+    Ok(ResolvedProjectKey {
+        project,
+        key: key_str.to_string(),
+        unreadable_projects: Vec::new(),
+    })
+}
+
+fn resolve_explicit_project(
+    cache: &mut LookupCache<'_>,
+    raw_key: &str,
+    key: &TaskKey,
+    cur: &Project,
+    command: CommandSpec,
+) -> Result<ResolvedProjectKey, Error> {
+    let cur_prefix = match cache.current_prefix(cur)? {
+        Ok(Some(prefix)) => prefix.clone(),
+        Ok(None) | Err(_) => {
+            return Ok(ResolvedProjectKey {
+                project: cur.clone(),
+                key: raw_key.to_string(),
+                unreadable_projects: Vec::new(),
+            });
+        }
+    };
+    if cur_prefix.eq_ignore_ascii_case(&key.prefix) {
+        return Ok(ResolvedProjectKey {
+            project: cur.clone(),
+            key: raw_key.to_string(),
+            unreadable_projects: Vec::new(),
+        });
+    }
+    if !matches!(cache.current_has_transfer_record(cur, key), Ok(false)) {
+        return Ok(ResolvedProjectKey {
+            project: cur.clone(),
+            key: raw_key.to_string(),
+            unreadable_projects: Vec::new(),
+        });
+    }
+    let scan = cache.scan_projects_for_prefix(&key.prefix, Some(&cur.id))?;
+    if scan.matches.is_empty() || !matches!(project_has_live_key(cache, cur, key), Ok(false)) {
+        return Ok(ResolvedProjectKey {
+            project: cur.clone(),
+            key: raw_key.to_string(),
+            unreadable_projects: Vec::new(),
+        });
+    }
+    let hint = command.hint;
+    match scan.matches.as_slice() {
+        [other] if command.is_transfer && other.backend == BackendKind::Remote => {
+            if let Some(src_name) = other.source.as_deref() {
+                return Err(format!(
+                    "{key} belongs to remote project `{}`, not `{}` — run `cadet transfer` on the machine that hosts source `{src_name}`",
+                    other.id, cur.id
+                )
+                .into());
+            }
+            Err(format!(
+                "{key} belongs to remote project `{}`, not `{}` — run `cadet transfer` on the machine that stores `{}`",
+                other.id, cur.id, other.id
+            )
+            .into())
+        }
+        [other] => Err(format!(
+            "{key} belongs to project `{}`, not `{}` — run `cadet {hint} {key}` or `cadet --project {} {hint} {key}`",
+            other.id, cur.id, other.id
+        )
+        .into()),
+        many => {
+            let ids: Vec<&str> = many.iter().map(|p| p.id.as_str()).collect();
+            let cmds: Vec<String> = many
+                .iter()
+                .map(|p| format!("`cadet --project {} {hint} {key}`", p.id))
+                .collect();
+            Err(format!(
+                "{key} belongs to another project ({}), not `{}` — run {}",
+                ids.join(", "),
+                cur.id,
+                cmds.join(" or ")
+            )
+            .into())
+        }
+    }
+}
+
+fn resolve_implicit_project(
+    cache: &mut LookupCache<'_>,
+    raw_key: &str,
+    key: &TaskKey,
+    cur: &Project,
+) -> Result<ResolvedProjectKey, Error> {
+    match cache.current_prefix(cur)?.clone() {
+        Ok(Some(prefix)) if prefix.eq_ignore_ascii_case(&key.prefix) => {
+            return Ok(ResolvedProjectKey {
+                project: cur.clone(),
+                key: raw_key.to_string(),
+                unreadable_projects: Vec::new(),
+            });
+        }
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            let scan = cache.scan_projects_for_prefix(&key.prefix, Some(&cur.id))?;
+            if scan.matches.is_empty() && scan.unreadable.is_empty() {
+                return Ok(ResolvedProjectKey {
+                    project: cur.clone(),
+                    key: raw_key.to_string(),
+                    unreadable_projects: Vec::new(),
+                });
+            }
+            return Err(format!(
+                "cannot check whether {key} belongs to current project `{}` because its config is not cached locally — run `cadet --project {} ls` first or name the project explicitly (e.g. `<project>/{key}` or `--project <project>`)",
+                cur.id, cur.id
+            )
+            .into());
+        }
+        Err(err) => return Err(unreadable_current_error(key, &cur.id, &err)),
+    }
+    match cache.current_has_transfer_record(cur, key) {
+        Ok(true) => Ok(ResolvedProjectKey {
+            project: cur.clone(),
+            key: raw_key.to_string(),
+            unreadable_projects: Vec::new(),
+        }),
+        Ok(false) => resolve_by_prefix(cache, raw_key, key, Some(cur)),
+        Err(err) => Err(unreadable_current_error(key, &cur.id, &err)),
+    }
+}
+
+fn resolve_by_prefix(
+    cache: &mut LookupCache<'_>,
+    raw_key: &str,
+    key: &TaskKey,
+    current: Option<&Project>,
+) -> Result<ResolvedProjectKey, Error> {
+    let exclude = current.map(|p| p.id.as_str());
+    let scan = cache.scan_projects_for_prefix(&key.prefix, exclude)?;
+    match scan.matches.as_slice() {
+        [only] => Ok(ResolvedProjectKey {
+            project: only.clone(),
+            key: raw_key.to_string(),
+            unreadable_projects: scan.unreadable,
+        }),
+        [] => match current {
+            Some(cur) => Ok(ResolvedProjectKey {
+                project: cur.clone(),
+                key: raw_key.to_string(),
+                unreadable_projects: scan.unreadable,
+            }),
+            None => {
+                if cache.reg.projects.is_empty() && cache.reg.sources.is_empty() {
+                    return Err(crate::dirmatch::no_project_error(cache.reg).into());
+                }
+                let unreadable_note = if scan.unreadable.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " (could not read project(s): {})",
+                        scan.unreadable.join(", ")
+                    )
+                };
+                Err(format!(
+                    "no task with key {key}: no project with key prefix `{}`{unreadable_note} — configured project(s): {}",
+                    key.prefix,
+                    crate::known_projects(cache.reg)
+                )
+                .into())
+            }
+        },
+        many => {
+            let ways: Vec<String> = many.iter().map(|p| format!("{}/{key}", p.id)).collect();
+            Err(format!(
+                "{key} matches multiple projects — write {}",
+                ways.join(", ")
+            )
+            .into())
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Titles {
@@ -11,18 +657,21 @@ pub(crate) enum Titles {
 }
 
 pub(crate) fn resolve_keys(
+    reg: &Registry,
     app: &App,
     raw: &[String],
     titles: Titles,
 ) -> Result<Vec<TaskKey>, Error> {
-    raw.iter().map(|raw| resolve(app, raw, titles)).collect()
+    raw.iter()
+        .map(|raw| resolve(reg, app, raw, titles))
+        .collect()
 }
 
-pub(crate) fn parse_key(app: &App, raw: &str) -> Result<TaskKey, Error> {
-    resolve(app, raw, Titles::Match)
+pub(crate) fn parse_key(reg: &Registry, app: &App, raw: &str) -> Result<TaskKey, Error> {
+    resolve(reg, app, raw, Titles::Match)
 }
 
-fn resolve(app: &App, raw: &str, titles: Titles) -> Result<TaskKey, Error> {
+fn resolve(reg: &Registry, app: &App, raw: &str, titles: Titles) -> Result<TaskKey, Error> {
     match exact(app, raw)? {
         Some(key) => Ok(key),
         None => {
@@ -33,11 +682,29 @@ fn resolve(app: &App, raw: &str, titles: Titles) -> Result<TaskKey, Error> {
                         moved.from_key
                     )
                     .into()),
-                    Some((dest_project, dest_key)) => Err(format!(
-                        "{} moved to {dest_project}/{dest_key} — run this command in project `{dest_project}` with key {dest_key}",
-                        moved.from_key
-                    )
-                    .into()),
+                    Some((dest_project, dest_key)) => {
+                        let mut cache = LookupCache::new(reg);
+                        let unique_match = cache
+                            .scan_projects_for_prefix(&dest_key.prefix, None)
+                            .ok()
+                            .is_some_and(|scan| {
+                                matches!(scan.matches.as_slice(), [only] if only.id == dest_project)
+                            });
+                        let how = if unique_match {
+                            format!("with {dest_key}")
+                        } else if reg.find(dest_project).is_some()
+                            || reg.split_source_id(dest_project).is_some()
+                        {
+                            format!("with {dest_project}/{dest_key}")
+                        } else {
+                            format!("in project `{dest_project}` with key {dest_key}")
+                        };
+                        Err(format!(
+                            "{} moved to {dest_project}/{dest_key} — run this command {how}",
+                            moved.from_key
+                        )
+                        .into())
+                    }
                     None => Err(format!(
                         "{} moved to a project this server does not show",
                         moved.from_key
@@ -331,5 +998,55 @@ mod tests {
         );
         assert_eq!(look("Fix"), refused("Fix", "; it is the start of 2 titles"));
         assert_eq!(look("Nothing"), refused("Nothing", ""));
+    }
+
+    #[test]
+    fn split_qualified_key_accepts_project_and_source_qualified_keys_only() {
+        assert_eq!(
+            split_qualified_key("cadet/CADET-4"),
+            Some(("cadet", "CADET-4"))
+        );
+        assert_eq!(
+            split_qualified_key("studio/cadet/CADET-4"),
+            Some(("studio/cadet", "CADET-4"))
+        );
+        assert_eq!(
+            split_qualified_key("my-proj/MY-PROJ-12"),
+            Some(("my-proj", "MY-PROJ-12"))
+        );
+        assert_eq!(split_qualified_key("CADET-4"), None);
+        assert_eq!(split_qualified_key("/CADET-4"), None);
+        assert_eq!(split_qualified_key("cadet/12"), None);
+        assert_eq!(split_qualified_key("Fix a/B-1"), None);
+        assert_eq!(split_qualified_key("Add foo/bar"), None);
+    }
+
+    #[test]
+    fn parse_bare_full_key_rejects_whitespace_and_slashes() {
+        assert_eq!(
+            parse_bare_full_key("CADET-4"),
+            Some(TaskKey::new("CADET", 4))
+        );
+        assert_eq!(
+            parse_bare_full_key("MY-APP-12"),
+            Some(TaskKey::new("MY-APP", 12))
+        );
+        assert_eq!(parse_bare_full_key("4"), None);
+        assert_eq!(parse_bare_full_key("Fix a-1"), None);
+        assert_eq!(parse_bare_full_key("cadet/CADET-4"), None);
+    }
+
+    #[test]
+    fn annotate_missing_key_appends_unreadable_projects_only_on_missing_key() {
+        let missing: Error = cadet_app::AppError::NoSuchKey("GAM-1".into()).into();
+        let annotated = annotate_missing_key(missing, &["gamma".into(), "delta".into()]);
+        assert_eq!(
+            annotated.to_string(),
+            "no task with key GAM-1 (could not read project(s): gamma, delta)"
+        );
+
+        let other: Error = "permission denied".into();
+        let unchanged = annotate_missing_key(other, &["gamma".into()]);
+        assert_eq!(unchanged.to_string(), "permission denied");
     }
 }

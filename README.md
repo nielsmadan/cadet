@@ -37,12 +37,16 @@ cadet undo        # shows the last change and asks before taking it back
 ```
 
 `[bug]` in a title becomes a tag when preceded by the start of the title, whitespace, or another tag and followed by the end of the title, whitespace, or another tag (so `[bug][frontend] text` makes two tags, while `Fix arr[i] overflow` keeps its brackets). The text after ` | ` becomes the task body; scripts passing untrusted titles can pass `--literal` to disable shorthand. For multi-line descriptions without an editor, pass `--body-file <path>` (or `-` for standard input, up to 1 MiB) to `cadet add` or `cadet edit`: the text is taken as it is, without shorthand, and works on local, remote, and source projects (`cadet edit --body-file` replaces the entire description without changing fields; `cadet show --json` includes the leading line break, and writing that `body` back via `--body-file` is a no-op). Tasks get keys
-such as `DEMO-1`; a command also accepts the bare number and, except for `rm`, the start of a
-title (see [Naming a task](docs/configuration.md#naming-a-task)). The first project added becomes
-the default; `cadet project use <id>` changes it, `--project <id>` picks one for a single
-command, and `cadet project dirs <id> --add <dir>` selects a project whenever Cadet runs inside
-that directory. Each project in a Cadet home uses its own key prefix (pass `--prefix` to
-`cadet project add` if the derived prefix is already taken).
+such as `DEMO-1`; a full key finds its project in every task command (`show`, `set`, `mv`, `done`,
+`claim`, `release`, `edit`, `rm`, `depends`, `transfer`) from any directory without `--project`,
+including cached remote and source projects (`<project>/DEMO-1` or `<source>/<project>/DEMO-1`
+disambiguates when a prefix is shared; writes outside the current project print `<project>/<key>`). A command
+also accepts a bare number in the current project and, except for `rm` and `transfer`, the start of
+a title (see [Naming a task](docs/configuration.md#naming-a-task)). The first project added becomes
+the default; `cadet project use <id>` changes it, `--project <id>` pins a single command to one
+project, `CADET_PROJECT` sets the current project, and `cadet project dirs <id> --add <dir>` selects
+a project whenever Cadet runs inside that directory. Each project in a Cadet home uses its own key
+prefix (pass `--prefix` to `cadet project add` if the derived prefix is already taken).
 
 Run `cadet --help` or `cadet <command> --help` for every command and flag.
 
@@ -156,7 +160,7 @@ project's own data (`transferred/<KEY>.toml` in Markdown projects, or the `trans
 <old key>` follows single or multi-hop transfers (including across a configured source, refusing
 without leaking names if the server hides the destination project), prints `<OLD> is now
 <project>/<NEW>`, and shows the live task (and `depends add`/`remove` follows old keys too);
-mutating commands on an old key refuse and name its new location.
+mutating commands on an old key refuse and name its new location (and the new key alone when its prefix is unique).
 
 Each transfer writes a crash-safe intent under `<cadet home>/transfers/` before modifying the
 target or source. Moving tasks to a server goes task by task (printing progress to stderr for

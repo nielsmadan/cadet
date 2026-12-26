@@ -288,11 +288,11 @@ warning says when one is used. It cannot read one sent over `https://`.
 
 ## Project selection
 
-`dirmatch::resolve` (`crates/cli/src/dirmatch.rs:143`) is the only implementation; `cadet
+`dirmatch::resolve` (`crates/cli/src/dirmatch.rs`) selects the current project; `cadet
 project which` prints its answer and the reason.
 
-1. `--project <id>`
-2. `CADET_PROJECT` (empty counts as unset)
+1. `--project <id>` (pins the command to that project alone)
+2. `CADET_PROJECT` (empty counts as unset; sets the current project)
 3. A `dirs` pattern matching the working directory
 4. The registry `default`
 
@@ -300,6 +300,10 @@ Patterns: `*` matches within one path component and `**` across components. A pa
 does not end in `**` also covers everything below it. Symlinks are resolved on both sides where
 possible (so `/tmp/x` matches `/private/tmp/x` on macOS). When several projects match, the
 pattern with more literal leading components wins; a tie between two projects is an error.
+
+Commands that take a task key (`show`, `set`, `mv`, `done`, `claim`, `release`, `edit`, `rm`,
+`depends`, and `transfer`) resolve the target project through `lookup::resolve_project_for_key`
+(`crates/cli/src/lookup.rs`) using the rules in [Naming a task](#naming-a-task).
 
 `cadet ls --all-projects` ignores selection and lists every registered project (projects that
 lack a requested `--state`, `--field`, or `owner` field have no matches unless no project
@@ -312,11 +316,21 @@ A command that takes a task acts on the one you named, or fails and changes noth
 
 | You type | Meaning |
 |---|---|
-| `DEMO-12` | The task with exactly this key. `demo-12` is refused, and the error names `DEMO-12`. |
-| `12` | The key number 12 under the project's own prefix, never a title. |
+| `DEMO-12` | The task with exactly this key. Without `--project`, resolves in the current project if `DEMO` is its own prefix or it holds a transfer record for `DEMO-12`; otherwise selects the single other local or cached remote/source project with prefix `DEMO` (even from a folder with no project). `demo-12` is refused, and the error names `DEMO-12`. |
+| `work/DEMO-12` or `studio/work/DEMO-12` | Explicitly selects `work` (or `studio/work`) and resolves `DEMO-12` there. Refused if `--project` names another project. |
+| `12` | The key number 12 under the current project's own prefix, never a title. |
 | `DEMO-`, `DEMO-12:`, `OTHER-3 x` | Refused: text that starts like a key is never matched against titles. |
-| `Fix the lo` | The one task whose title starts with this text, in any case. More than one is an error. `cadet rm` refuses titles. |
+| `Fix the lo` | The one task in the current project whose title starts with this text, in any case. More than one is an error. `cadet rm` and `cadet transfer` refuse titles. |
 | an empty or blank argument | Always an error, so an unset variable in a script picks nothing. |
+
+Additional project-lookup rules:
+
+- With `--project <id>`, a command stays strictly in `<id>`: a bare full key whose prefix belongs to another known project is refused with the project name and a working command.
+- Without `--project`, `CADET_PROJECT`, directory matching, and the default all act as the current project. If the current project's config or transfer records cannot be read (or it is an unsynced remote project), Cadet refuses rather than guessing another project; pass `<project>/<key>` or `--project <id>` to name the target explicitly.
+- Remote and source projects participate using their locally cached config in `index.db` without making network requests to find the project.
+- If multiple projects share a prefix (including an unreadable project whose prefix is known from `index.db`), bare keys are refused unless the current project owns that prefix, and the error lists `<project>/<key>` for each. If no project matches a bare key and another project could not be read, the missing-key error names the unreadable project(s).
+- Multi-key commands (`done`, `rm`, `transfer`) refuse before changing anything when keys belong to different projects.
+- Plain-text output of a write outside the current project prefixes the key with `<project>/` (for example `work/DEMO-12 done`); JSON output keeps its existing schema, and plain-text output for the current project stays unchanged.
 
 A key's prefix counts here if a task or the project uses it, in any case, or if it is written in
 capitals before a number.

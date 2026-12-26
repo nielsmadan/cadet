@@ -21,6 +21,42 @@ pub struct KnownSource {
     pub hidden: Vec<String>,
 }
 
+pub fn known_source_projects_with_index(
+    reg: &Registry,
+    index: Option<&SqliteIndex>,
+) -> Result<(Vec<Project>, Vec<String>), SourceError> {
+    let mut projects = Vec::new();
+    let mut unreadable = Vec::new();
+    if let Some(err) = &reg.sources_error {
+        unreadable.push(format!("sources ({err})"));
+    }
+    if reg.sources.is_empty() {
+        return Ok((projects, unreadable));
+    }
+    for source in &reg.sources {
+        let Ok(config) = &source.config else {
+            unreadable.push(format!("source `{}`", source.name));
+            continue;
+        };
+        let Some(index) = index else {
+            continue;
+        };
+        let Some(saved) = index.listing(&source.name, &config.url)? else {
+            continue;
+        };
+        for saved in saved.projects.iter().filter(|p| config.offers(&p.id)) {
+            let project = reg
+                .source_project(&source.name, &saved.id)
+                .map_err(SourceError::Config)?;
+            if reg.find(&project.id).is_some() {
+                continue;
+            }
+            projects.push(project);
+        }
+    }
+    Ok((projects, unreadable))
+}
+
 // Reads only local state, so it never waits for a source.
 pub fn known_sources(reg: &Registry) -> Result<Vec<KnownSource>, SourceError> {
     if reg.sources.is_empty() {

@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 #[derive(Parser)]
 #[command(name = "cadet", version, about = "Tasks that live in your files")]
 struct Cli {
+    /// Select a project (overrides CADET_PROJECT, folder match, default, and key-based lookup)
     #[arg(long, global = true)]
     project: Option<String>,
     #[command(subcommand)]
@@ -139,7 +140,7 @@ enum Cmd {
     },
     /// Set fields on a task
     Set {
-        /// Task key, its number, or the start of the title
+        /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
         key: String,
         /// name=value, repeatable. An empty value clears the field.
         assignments: Vec<String>,
@@ -190,7 +191,7 @@ enum Cmd {
     },
     /// Show one task
     Show {
-        /// Task key, its number, or the start of the title
+        /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
         key: String,
         /// Emit stable machine-readable JSON
         #[arg(long)]
@@ -205,7 +206,7 @@ enum Cmd {
     /// back overwrites what someone else wrote to the description in between); other fields are
     /// not affected.
     Edit {
-        /// Task key, its number, or the start of the title
+        /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
         key: String,
         /// Replace the description from a file, or `-` for standard input.
         /// The text is taken as it is, without shorthand.
@@ -214,7 +215,7 @@ enum Cmd {
     },
     /// Mark one or more tasks done
     Done {
-        /// Task keys, their numbers, or the starts of titles
+        /// Task keys (e.g. DEMO-1 or project/DEMO-1), their numbers, or the starts of titles
         #[arg(required = true)]
         keys: Vec<String>,
         /// Emit the completed and newly unblocked tasks as JSON
@@ -223,7 +224,7 @@ enum Cmd {
     },
     /// Move a task to a state (to move tasks to another project, use `cadet transfer`)
     Mv {
-        /// Task key, its number, or the start of the title
+        /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
         key: String,
         state: String,
         /// Emit the moved and newly unblocked tasks as JSON
@@ -232,7 +233,7 @@ enum Cmd {
     },
     /// Transfer one or more tasks to another project (to change a task's state within a project, use `cadet mv`)
     Transfer {
-        /// Task keys or their numbers. Titles are refused
+        /// Task keys (e.g. DEMO-1 or project/DEMO-1) or their numbers. Titles are refused
         #[arg(required = true)]
         keys: Vec<String>,
         /// Target project (e.g. `cadet` or `studio/cadet`)
@@ -259,7 +260,7 @@ enum Cmd {
     },
     /// Remove one or more tasks
     Rm {
-        /// Task keys or their numbers. Titles are refused
+        /// Task keys (e.g. DEMO-1 or project/DEMO-1) or their numbers. Titles are refused
         #[arg(required = true)]
         keys: Vec<String>,
     },
@@ -292,13 +293,24 @@ enum Cmd {
 #[derive(Subcommand)]
 enum DependsCmd {
     /// Add a prerequisite by task key
-    Add { key: String, prerequisite: String },
+    Add {
+        /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
+        key: String,
+        /// Prerequisite key (e.g. OTHER-1 or project/OTHER-1)
+        prerequisite: String,
+    },
     /// Remove a prerequisite by key or the UID of an unavailable task
-    Remove { key: String, prerequisite: String },
+    Remove {
+        /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
+        key: String,
+        /// Prerequisite key (e.g. OTHER-1 or project/OTHER-1) or UID
+        prerequisite: String,
+    },
 }
 
 #[derive(clap::Args)]
 struct OwnershipArgs {
+    /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
     key: String,
     /// UID from the task notice
     #[arg(long)]
@@ -1120,6 +1132,7 @@ enum ShowOutcome {
 }
 
 fn show_task(
+    reg: &Registry,
     project: &Project,
     app: &App,
     raw_key: &str,
@@ -1145,7 +1158,7 @@ fn show_task(
     let warnings = collect_reconcile_warnings(&report, stderr);
     collect_warnings(app, stderr);
     let online = (|| -> Result<ShowOutcome, Box<dyn std::error::Error>> {
-        let k = match parse_key(app, raw_key) {
+        let k = match parse_key(reg, app, raw_key) {
             Ok(k) => k,
             Err(err) => {
                 if let Some(moved) = lookup::lookup_transferred(app, raw_key)? {
@@ -2357,11 +2370,22 @@ fn run_undo_op(
     })
 }
 
+pub(crate) fn format_write_key(project_id: &str, key: &TaskKey, foreign_write: bool) -> String {
+    let key = terminal_safe(&key.to_string());
+    if foreign_write {
+        format!("{}/{key}", terminal_safe(project_id))
+    } else {
+        key
+    }
+}
+
 fn format_state_change(
+    project_id: &str,
     app: &App,
     report: cadet_app::StateChangeReport,
     json: bool,
     done: bool,
+    foreign_write: bool,
 ) -> Result<CommandOutput, Box<dyn std::error::Error>> {
     let mut out = String::new();
     if json {
@@ -2374,20 +2398,22 @@ fn format_state_change(
         );
     } else {
         for task in &report.tasks {
+            let key = format_write_key(project_id, &task.key, foreign_write);
             if done {
-                output::push_line(&mut out, format_args!("{} done", task.key));
+                output::push_line(&mut out, format_args!("{key} done"));
             } else {
                 output::push_line(
                     &mut out,
-                    format_args!("{} -> {}", task.key, terminal_safe(&task.state)),
+                    format_args!("{key} -> {}", terminal_safe(&task.state)),
                 );
             }
         }
         if let Some(unblocked) = &report.unblocked {
             for task in unblocked {
+                let key = format_write_key(project_id, &task.key, foreign_write);
                 output::push_line(
                     &mut out,
-                    format_args!("unblocked {}  {}", task.key, terminal_safe(&task.title)),
+                    format_args!("unblocked {key}  {}", terminal_safe(&task.title)),
                 );
             }
         }
@@ -2493,22 +2519,76 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(cadet_registry::env_project)
-        && reg.find(&raw_proj).is_none()
-        && let Some((src_name, _)) = raw_proj.split_once('/')
-        && reg.sources.iter().any(|s| s.name == src_name)
+        && reg.find(raw_proj).is_none()
+        && let Some((src_name, _)) = reg.split_source_id(raw_proj)
     {
-        return Err(format!(
-            "cannot transfer from remote project `{raw_proj}` — run `cadet transfer` on the machine that hosts source `{src_name}`"
-        )
-        .into());
+        return Err(lookup::remote_source_transfer_error(raw_proj, src_name).into());
     }
 
     let cwd = std::env::current_dir().ok();
-    let selection = dirmatch::resolve(&reg, cli.project.as_deref(), cwd.as_deref())?;
-    let project = selection.project;
-    run_in_project(&reg, project.clone(), command).map_err(|err| explain(&project, err))
+    let selection = dirmatch::resolve_optional(&reg, cli.project.as_deref(), cwd.as_deref())?;
+    let current = match &selection {
+        Some(sel) if sel.source == dirmatch::Source::Flag => {
+            lookup::CurrentProject::ExplicitFlag(&sel.project)
+        }
+        Some(sel) => lookup::CurrentProject::Implicit(&sel.project),
+        None => lookup::CurrentProject::None,
+    };
+    let (project, command, unreadable_projects) = resolve_command_project(&reg, command, current)?;
+    let foreign_write =
+        selection.as_ref().map(|s| s.project.id.as_str()) != Some(project.id.as_str());
+    run_in_project(&reg, project.clone(), command, foreign_write)
+        .map_err(|err| explain(&project, err))
+        .map_err(|err| lookup::annotate_missing_key(err, &unreadable_projects))
+}
+
+fn resolve_command_project(
+    reg: &Registry,
+    mut command: Cmd,
+    current: lookup::CurrentProject<'_>,
+) -> Result<(Project, Cmd, Vec<String>), Box<dyn std::error::Error>> {
+    enum KeyTarget<'a> {
+        Single(&'a mut String, lookup::CommandSpec),
+        Many(&'a mut Vec<String>, lookup::CommandSpec),
+        None,
+    }
+    let target = match &mut command {
+        Cmd::Show { key, .. } => KeyTarget::Single(key, lookup::CommandSpec::new("show")),
+        Cmd::Set { key, .. } => KeyTarget::Single(key, lookup::CommandSpec::new("set")),
+        Cmd::Mv { key, .. } => KeyTarget::Single(key, lookup::CommandSpec::new("mv")),
+        Cmd::Done { keys, .. } => KeyTarget::Many(keys, lookup::CommandSpec::new("done")),
+        Cmd::Claim(args) => KeyTarget::Single(&mut args.key, lookup::CommandSpec::new("claim")),
+        Cmd::Release(args) => KeyTarget::Single(&mut args.key, lookup::CommandSpec::new("release")),
+        Cmd::Edit { key, .. } => KeyTarget::Single(key, lookup::CommandSpec::new("edit")),
+        Cmd::Rm { keys } => KeyTarget::Many(keys, lookup::CommandSpec::new("rm")),
+        Cmd::Depends {
+            cmd: DependsCmd::Add { key, .. },
+        } => KeyTarget::Single(key, lookup::CommandSpec::new("depends add")),
+        Cmd::Depends {
+            cmd: DependsCmd::Remove { key, .. },
+        } => KeyTarget::Single(key, lookup::CommandSpec::new("depends remove")),
+        Cmd::Transfer { keys, .. } => KeyTarget::Many(keys, lookup::CommandSpec::transfer()),
+        _ => KeyTarget::None,
+    };
+    let (project, unreadable_projects) = match target {
+        KeyTarget::Single(key, spec) => {
+            let resolved = lookup::resolve_project_for_key(reg, key, current, spec)?;
+            *key = resolved.key;
+            (resolved.project, resolved.unreadable_projects)
+        }
+        KeyTarget::Many(keys, spec) => {
+            let resolved = lookup::resolve_project_for_keys(reg, keys, current, spec)?;
+            *keys = resolved.keys;
+            (resolved.project, resolved.unreadable_projects)
+        }
+        KeyTarget::None => match current {
+            lookup::CurrentProject::ExplicitFlag(p) | lookup::CurrentProject::Implicit(p) => {
+                (p.clone(), Vec::new())
+            }
+            lookup::CurrentProject::None => return Err(dirmatch::no_project_error(reg).into()),
+        },
+    };
+    Ok((project, command, unreadable_projects))
 }
 
 // Long enough to be unique among the changes of one project.
@@ -2560,6 +2640,7 @@ fn run_in_project(
     reg: &Registry,
     project: Project,
     command: Cmd,
+    foreign_write: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let started_at = jiff_now_ms();
     enum Prepared {
@@ -2670,6 +2751,7 @@ fn run_in_project(
                 cancel,
                 leave_copy,
                 json,
+                foreign_write,
             },
         );
     }
@@ -2688,14 +2770,23 @@ fn run_in_project(
         }) => {
             let raw = read_body_file(&path)?;
             if raw.trim().is_empty() {
+                let display_key = if foreign_write {
+                    format!(
+                        "{}/{}",
+                        terminal_safe(&project.id),
+                        terminal_safe(key.trim())
+                    )
+                } else {
+                    key.clone()
+                };
                 let clear_hint = match project.backend {
-                    BackendKind::Markdown => format!("cadet edit {key}"),
+                    BackendKind::Markdown => format!("cadet edit {display_key}"),
                     BackendKind::LocalDb | BackendKind::Remote => {
-                        format!("cadet set {key} body=")
+                        format!("cadet set {display_key} body=")
                     }
                 };
                 return Err(format!(
-                    "refusing empty description for `{key}` — run `{clear_hint}` to clear the description"
+                    "refusing empty description for `{display_key}` — run `{clear_hint}` to clear the description"
                 )
                 .into());
             }
@@ -2823,7 +2914,7 @@ fn run_in_project(
                     }));
                 }
                 Prepared::Other(Cmd::Show { key, json }) => {
-                    match show_task(project, app, &key, now, json, stderr)? {
+                    match show_task(reg, project, app, &key, now, json, stderr)? {
                         ShowOutcome::Rendered(stdout) => {
                             return Ok(LockedOutcome::Done(CommandOutput {
                                 stdout,
@@ -2892,7 +2983,7 @@ fn run_in_project(
                 }
                 Prepared::AddError(error) => return Err(error),
                 Prepared::EditBody { key, body } => {
-                    let k = parse_key(app, &key)?;
+                    let k = parse_key(reg, app, &key)?;
                     let (_t, changed) = app.update_checking_noop(
                         &k,
                         TaskChanges {
@@ -2900,8 +2991,9 @@ fn run_in_project(
                             ..Default::default()
                         },
                     )?;
+                    let written_key = format_write_key(&project.id, &k, foreign_write);
                     if !changed {
-                        stderr.push(format!("note: {k} was not changed"));
+                        stderr.push(format!("note: {written_key} was not changed"));
                         return Ok(LockedOutcome::Done(CommandOutput {
                             stdout: String::new(),
                             post_stderr: Vec::new(),
@@ -2911,8 +3003,13 @@ fn run_in_project(
                     }
                     let mut post_stderr = Vec::new();
                     collect_warnings(app, &mut post_stderr);
+                    let stdout = if foreign_write {
+                        format!("{written_key}\n")
+                    } else {
+                        String::new()
+                    };
                     return Ok(LockedOutcome::Done(CommandOutput {
-                        stdout: String::new(),
+                        stdout,
                         post_stderr,
                         saved_notice: Some("the change was saved"),
                         error: None,
@@ -2944,7 +3041,7 @@ fn run_in_project(
                         );
                     }
                     let uid = TaskUid::parse(&args.uid).ok_or("invalid task UID")?;
-                    let key = parse_key(app, &args.key)?;
+                    let key = parse_key(reg, app, &args.key)?;
                     let mut changes = TaskChanges {
                         state: Some(args.to),
                         ..Default::default()
@@ -2985,7 +3082,11 @@ fn run_in_project(
                             ))?
                         )
                     } else {
-                        format!("{}  {}\n", task.key, terminal_safe(&task.title))
+                        format!(
+                            "{}  {}\n",
+                            format_write_key(&project.id, &task.key, foreign_write),
+                            terminal_safe(&task.title)
+                        )
                     };
                     collect_warnings(app, &mut post_stderr);
                     Ok(LockedOutcome::Done(CommandOutput {
@@ -3001,7 +3102,7 @@ fn run_in_project(
                         DependsCmd::Add { key, prerequisite }
                         | DependsCmd::Remove { key, prerequisite } => (key, prerequisite),
                     };
-                    let key = parse_key(app, &key)?;
+                    let key = parse_key(reg, app, &key)?;
                     check_not_blank(&prerequisite)?;
                     let target = if !add
                         && (TaskUid::parse(&prerequisite).is_some()
@@ -3060,7 +3161,7 @@ fn run_in_project(
                         .as_str()
                         .to_string()
                     } else {
-                        let target = parse_key(app, &prerequisite)?;
+                        let target = parse_key(reg, app, &prerequisite)?;
                         if add {
                             app.dependency_target(&target)?
                         } else {
@@ -3070,7 +3171,11 @@ fn run_in_project(
                         .to_string()
                     };
                     let task = app.change_dependency(&key, &target, add)?;
-                    let stdout = format!("{}  {}\n", task.key, terminal_safe(&task.title));
+                    let stdout = format!(
+                        "{}  {}\n",
+                        format_write_key(&project.id, &task.key, foreign_write),
+                        terminal_safe(&task.title)
+                    );
                     let mut post_stderr = Vec::new();
                     collect_warnings(app, &mut post_stderr);
                     Ok(LockedOutcome::Done(CommandOutput {
@@ -3083,7 +3188,7 @@ fn run_in_project(
                 Cmd::Project { .. } | Cmd::Source { .. } => unreachable!("handled above"),
                 Cmd::Add { .. } => unreachable!("prepared before opening the app"),
                 Cmd::Set { key, assignments } => {
-                    let k = parse_key(app, &key)?;
+                    let k = parse_key(reg, app, &key)?;
                     reject_duplicate_names(&assignments)?;
                     let (cfg, config_path) = load_config_for_app(project, app)?;
                     let mut changes = TaskChanges::default();
@@ -3097,7 +3202,11 @@ fn run_in_project(
                         )?;
                     }
                     let t = app.update(&k, changes)?;
-                    let stdout = format!("{k}  {}\n", terminal_safe(&t.title));
+                    let stdout = format!(
+                        "{}  {}\n",
+                        format_write_key(&project.id, &k, foreign_write),
+                        terminal_safe(&t.title)
+                    );
                     let mut post_stderr = Vec::new();
                     collect_warnings(app, &mut post_stderr);
                     Ok(LockedOutcome::Done(CommandOutput {
@@ -3112,7 +3221,7 @@ fn run_in_project(
                     key,
                     body_file: None,
                 } => {
-                    let k = parse_key(app, &key)?;
+                    let k = parse_key(reg, app, &key)?;
                     let original = app.edit_text(&k)?;
                     Draft::sweep(&reg.root, std::time::SystemTime::now());
                     for path in Draft::others(&reg.root, &original.uid) {
@@ -3133,25 +3242,39 @@ fn run_in_project(
                 } => unreachable!("prepared before locking"),
                 Cmd::Show { .. } => unreachable!("handled above"),
                 Cmd::Done { keys, json } => {
-                    let report =
-                        app.complete_tasks(&resolve_keys(app, &keys, Titles::Match)?, reconciled)?;
+                    let report = app.complete_tasks(
+                        &resolve_keys(reg, app, &keys, Titles::Match)?,
+                        reconciled,
+                    )?;
                     Ok(LockedOutcome::Done(format_state_change(
-                        app, report, json, true,
+                        &project.id,
+                        app,
+                        report,
+                        json,
+                        true,
+                        foreign_write,
                     )?))
                 }
                 Cmd::Mv { key, state, json } => {
-                    let k = parse_key(app, &key)?;
+                    let k = parse_key(reg, app, &key)?;
                     let report = app.move_task(&k, &state, reconciled)?;
                     Ok(LockedOutcome::Done(format_state_change(
-                        app, report, json, false,
+                        &project.id,
+                        app,
+                        report,
+                        json,
+                        false,
+                        foreign_write,
                     )?))
                 }
                 Cmd::Transfer { .. } => unreachable!("handled before locking"),
                 Cmd::Rm { keys } => {
-                    let report = app.delete_many(&resolve_keys(app, &keys, Titles::Refuse)?)?;
+                    let report =
+                        app.delete_many(&resolve_keys(reg, app, &keys, Titles::Refuse)?)?;
                     let mut stdout = String::new();
                     for k in &report.keys {
-                        output::push_line(&mut stdout, format_args!("{k} removed"));
+                        let key = format_write_key(&project.id, k, foreign_write);
+                        output::push_line(&mut stdout, format_args!("{key} removed"));
                     }
                     let mut post_stderr = Vec::new();
                     collect_warnings(app, &mut post_stderr);
@@ -3574,9 +3697,10 @@ fn run_in_project(
                 format!("{e}; your edit is saved in {}", draft.path().display())
             };
             let edited = draft.read().map_err(|e| kept(&e))?;
+            let written_key = format_write_key(&project.id, &k, foreign_write);
             if edited == original.text {
                 output::write_stderr_line(&format!(
-                    "note: {k} was not changed. If your editor is still open, what you save there goes to {} and not to the task; set $EDITOR to make it wait, such as `code --wait`",
+                    "note: {written_key} was not changed. If your editor is still open, what you save there goes to {} and not to the task; set $EDITOR to make it wait, such as `code --wait`",
                     draft.path().display()
                 ));
                 return Ok(());
@@ -3611,6 +3735,11 @@ fn run_in_project(
                     ..
                 } => {
                     output::write_stderr_lines(&pre_stderr);
+                    if foreign_write {
+                        output::write_stdout_line(&written_key).map_err(|e| {
+                            output::stdout_write_error(e, Some("the edit was saved"))
+                        })?;
+                    }
                     output::write_stderr_lines(&trailing_warnings);
                 }
                 LockedResult::Err { error, stderr } => {

@@ -140,11 +140,33 @@ fn specificity(pattern: &Path) -> (usize, usize) {
 /// Precedence: `--project`, then `CADET_PROJECT`, then a directory match,
 /// then the registry default. A flag the user typed always beats a directory
 /// they merely happen to be standing in.
+pub fn no_project_error(reg: &Registry) -> String {
+    if reg.projects.is_empty() && reg.sources.is_empty() {
+        "no project configured — run `cadet project add <id>`".to_string()
+    } else {
+        format!(
+            "no default project set — pass --project or set one, configured project(s): {}",
+            crate::known_projects(reg)
+        )
+    }
+}
+
 pub fn resolve(
     reg: &Registry,
     project_flag: Option<&str>,
     cwd: Option<&Path>,
 ) -> Result<Selection, String> {
+    match resolve_optional(reg, project_flag, cwd)? {
+        Some(selection) => Ok(selection),
+        None => Err(no_project_error(reg)),
+    }
+}
+
+pub fn resolve_optional(
+    reg: &Registry,
+    project_flag: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<Option<Selection>, String> {
     let requested = match project_flag {
         Some(id) => Some((id.to_string(), "", Source::Flag)),
         None => cadet_registry::env_project().map(|id| (id, " (from CADET_PROJECT)", Source::Env)),
@@ -156,7 +178,7 @@ pub fn resolve(
                 crate::known_projects(reg)
             )
         })?;
-        return Ok(Selection { project, source });
+        return Ok(Some(Selection { project, source }));
     }
 
     let mut hits: Vec<(&Project, &PathBuf, (usize, usize))> = reg
@@ -183,10 +205,10 @@ pub fn resolve(
                 tied.join("`, `")
             ));
         }
-        return Ok(Selection {
+        return Ok(Some(Selection {
             project: (*best).clone(),
             source: Source::Dir((*pattern).clone()),
-        });
+        }));
     }
 
     // The directory may have belonged to another project, and the default would get its changes.
@@ -203,20 +225,10 @@ pub fn resolve(
         Some(id) => crate::find_project(reg, id)?,
         None => None,
     };
-    let project = default.ok_or_else(|| {
-        if reg.projects.is_empty() && reg.sources.is_empty() {
-            "no project configured — run `cadet project add <id>`".to_string()
-        } else {
-            format!(
-                "no default project set — pass --project or set one, configured project(s): {}",
-                crate::known_projects(reg)
-            )
-        }
-    })?;
-    Ok(Selection {
+    Ok(default.map(|project| Selection {
         project,
         source: Source::Default,
-    })
+    }))
 }
 
 #[cfg(test)]

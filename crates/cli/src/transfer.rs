@@ -1,7 +1,8 @@
 use crate::json::SCHEMA_VERSION;
 use crate::{
-    SilentFailure, collect_reconcile_warnings, collect_warnings, find_project, jiff_now_ms,
-    known_projects, lock_project, open_app_with_remote, open_remote, output, terminal_safe,
+    SilentFailure, collect_reconcile_warnings, collect_warnings, find_project, format_write_key,
+    jiff_now_ms, known_projects, lock_project, lookup::remote_source_transfer_error,
+    open_app_with_remote, open_remote, output, terminal_safe,
 };
 use cadet_app::{
     AlreadyMoved, App, AppError, CancelResult, OpenTransfer, TaskPlan, TransferDestination,
@@ -27,6 +28,7 @@ pub(crate) struct TransferArgs {
     pub cancel: bool,
     pub leave_copy: bool,
     pub json: bool,
+    pub foreign_write: bool,
 }
 
 struct CliTransferRunner<'a> {
@@ -277,11 +279,7 @@ pub(crate) fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if source.backend == BackendKind::Remote {
         if let Some(src_name) = source.source.as_deref() {
-            return Err(format!(
-                "cannot transfer from remote project `{}` — run `cadet transfer` on the machine that hosts source `{src_name}`",
-                source.id
-            )
-            .into());
+            return Err(remote_source_transfer_error(&source.id, src_name).into());
         }
         return Err(format!(
             "cannot transfer from remote project `{}` — run `cadet transfer` on the machine that stores this project",
@@ -291,7 +289,14 @@ pub(crate) fn run(
     }
 
     if args.cancel {
-        return run_cancel(reg, source, &args.keys, args.leave_copy, args.json);
+        return run_cancel(
+            reg,
+            source,
+            &args.keys,
+            args.leave_copy,
+            args.json,
+            args.foreign_write,
+        );
     }
 
     let transfers_dir = reg.root.join("transfers");
@@ -617,7 +622,7 @@ pub(crate) fn run(
     };
 
     if args.dry_run || plan.has_blockers() {
-        print_preview(&plan, args.dry_run, args.json)?;
+        print_preview(&plan, args.dry_run, args.json, args.foreign_write)?;
         if plan.has_blockers() {
             if args.json {
                 return Err(SilentFailure.into());
@@ -645,6 +650,8 @@ pub(crate) fn run(
     };
 
     let json = args.json;
+    let foreign_write = args.foreign_write;
+    let source_id = source.id.clone();
     let target_id = target.id.clone();
     let is_remote_target = target.backend == BackendKind::Remote;
     let total_items = plan.items.len();
@@ -655,8 +662,12 @@ pub(crate) fn run(
         completed += 1;
         if !json {
             if stdout_err.is_none()
-                && let Err(e) =
-                    output::write_stdout_line(&format_transferred_line(&target_id, done))
+                && let Err(e) = output::write_stdout_line(&format_transferred_line(
+                    &source_id,
+                    &target_id,
+                    done,
+                    foreign_write,
+                ))
             {
                 stdout_err = Some(e);
             }
@@ -1080,6 +1091,7 @@ fn run_cancel(
     raw_keys: &[String],
     leave_copy: bool,
     json: bool,
+    foreign_write: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let transfers_dir = reg.root.join("transfers");
     let (open_all, malformed) = load_all_open_transfers(&transfers_dir)?;
@@ -1250,7 +1262,7 @@ fn run_cancel(
             };
             output::write_stdout_line(&format!(
                 "cancelled transfer of {}{detail}",
-                terminal_safe(&done.source_key.to_string())
+                format_write_key(&source.id, &done.source_key, foreign_write)
             ))
             .map_err(|e| output::stdout_write_error(e, None))?;
         }
@@ -1282,6 +1294,7 @@ fn print_preview(
     plan: &TransferPlan,
     dry_run: bool,
     json: bool,
+    foreign_write: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if json {
         let payload = TransferPreviewOutput {
@@ -1346,12 +1359,12 @@ fn print_preview(
 
     let mut out = String::new();
     for item in &plan.items {
+        let from_key = format_write_key(&plan.from_project, &item.from_key, foreign_write);
         if let Some(moved) = &item.already_moved {
             output::push_line(
                 &mut out,
                 format_args!(
-                    "{} -> {}/{}  (already moved)",
-                    terminal_safe(&item.from_key.to_string()),
+                    "{from_key} -> {}/{}  (already moved)",
                     terminal_safe(&moved.to_project),
                     terminal_safe(&moved.to_key.to_string()),
                 ),
@@ -1388,8 +1401,7 @@ fn print_preview(
         output::push_line(
             &mut out,
             format_args!(
-                "{} -> {}  {}{suffix}",
-                terminal_safe(&item.from_key.to_string()),
+                "{from_key} -> {}  {}{suffix}",
                 terminal_safe(&plan.to_project),
                 terminal_safe(&item.title)
             ),
@@ -1437,7 +1449,12 @@ fn print_preview(
     output::write_stdout(&out).map_err(|e| output::stdout_write_error(e, None))
 }
 
-fn format_transferred_line(target_project: &str, item: &TransferredItem) -> String {
+fn format_transferred_line(
+    source_project: &str,
+    target_project: &str,
+    item: &TransferredItem,
+    foreign_write: bool,
+) -> String {
     let mut notes = Vec::new();
     if item.already_moved {
         notes.push("already moved".to_string());
@@ -1465,7 +1482,7 @@ fn format_transferred_line(target_project: &str, item: &TransferredItem) -> Stri
     } else {
         format!("  [{}]", notes.join("; "))
     };
-    let from_key = terminal_safe(&item.from_key.to_string());
+    let from_key = format_write_key(source_project, &item.from_key, foreign_write);
     let target = terminal_safe(target_project);
     let to_key = terminal_safe(&item.to_key.to_string());
     if item.title.is_empty() {

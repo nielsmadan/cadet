@@ -3395,3 +3395,72 @@ fn transfer_unreadable_server_project_refused_in_dry_run_with_neutral_unserved_m
     );
     assert!(ok_out.contains("OWN-1 -> studio/work/"), "{ok_out}");
 }
+
+#[test]
+fn key_alone_finds_cached_source_project_when_reachable_and_falls_back_when_unreachable() {
+    let mut m = Machines::new();
+    ok(
+        &m.studio(),
+        &["--project", "work", "add", "Studio work task"],
+    );
+    ok(
+        &m.studio(),
+        &["--project", "base", "add", "Studio base task"],
+    );
+
+    ok(&m.mac(), &["ls", "--all-projects"]);
+
+    let shown_work = ok(&m.mac(), &["show", "WOR-1"]);
+    assert!(
+        shown_work.contains("WOR-1  Studio work task"),
+        "{shown_work}"
+    );
+    let shown_base = ok(&m.mac(), &["show", "BAS-1"]);
+    assert!(
+        shown_base.contains("BAS-1  Studio base task"),
+        "{shown_base}"
+    );
+
+    let set_out = ok(&m.mac(), &["set", "WOR-1", "title=Studio work renamed"]);
+    assert_eq!(set_out, "studio/work/WOR-1  Studio work renamed\n");
+    let mv_out = ok(&m.mac(), &["mv", "WOR-1", "doing"]);
+    assert_eq!(mv_out, "studio/work/WOR-1 -> doing\n");
+    let done_out = ok(&m.mac(), &["done", "BAS-1"]);
+    assert_eq!(done_out, "studio/base/BAS-1 done\n");
+
+    let qual = ok(&m.mac(), &["show", "studio/work/WOR-1"]);
+    assert!(qual.contains("WOR-1  Studio work renamed"), "{qual}");
+    refused(
+        &m.mac(),
+        &["--project", "own", "show", "WOR-1"],
+        "belongs to project `studio/work`, not `own`",
+    );
+    refused(
+        &m.mac(),
+        &["--project", "own", "show", "studio/work/WOR-1"],
+        "conflicts with `--project own`",
+    );
+
+    m.stop();
+
+    assert_eq!(ok(&m.mac(), &["done", "OWN-1"]), "OWN-1 done\n");
+
+    let offline_show = run(&m.mac(), &["show", "WOR-1"]);
+    assert!(offline_show.ok, "{}", offline_show.err);
+    assert!(
+        offline_show.out.contains("WOR-1  Studio work renamed"),
+        "{}",
+        offline_show.out
+    );
+    assert!(
+        offline_show.err.contains("source `studio` is unreachable"),
+        "{}",
+        offline_show.err
+    );
+
+    refused(
+        &m.mac(),
+        &["done", "WOR-1"],
+        "source `studio` is unreachable",
+    );
+}

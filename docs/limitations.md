@@ -41,7 +41,7 @@ These items are current limitations, not implemented behavior.
 
 - `cadet done` always moves to a state literally named `done` (`complete_tasks` in `crates/app/src/write.rs`), whatever the workflow's `terminal` states are, so it fails in a workflow without one.
 - Changing a project's `prefix` leaves every existing task on the old prefix, and `cadet set` and `cadet mv` then refuse each of them with a foreign-prefix error; nothing migrates the keys.
-- Homes that already share a prefix across two projects keep working, and attaching an existing remote project or registering a folder with an existing `project.toml` can bring a shared prefix along (`cadet doctor` reports shared prefixes; use `--project <id>` to disambiguate).
+- Homes that already share a prefix across two projects keep working, and attaching an existing remote project or registering a folder with an existing `project.toml` can bring a shared prefix along (`cadet doctor` reports shared prefixes; use `--project <id>` or `<project>/<key>` to disambiguate).
 - On a remote client, `ls --eligible` cannot see prerequisites in projects the server does not serve and keeps those tasks out of the eligible list, while `claim` sends the request to the server so the server decides against all projects there.
 - On a standalone server, the check before a deletion covers only the projects the source shows; a task in a project hidden by the source's filter can still lose its prerequisite.
 - `cadet transfer` moves tasks between local projects on this machine or from a local project to a project of a source (or standalone remote project); moving away from a remote project, or between two projects of a source from another machine, is refused (run it on the machine that hosts the source). Older `cadet-server` versions without transfer support are refused before writing anything.
@@ -49,7 +49,7 @@ These items are current limitations, not implemented behavior.
 - A second copy of a task UID in another local project is noticed only once Cadet has opened the project that holds it (Cadet does not scan every other project on every claim).
 - Offline or cached `show` and `ls` (e.g. an unreachable remote or `cadet-desktop` display) resolve same-source prerequisites from `index.db` (reporting unloaded peers as `not_loaded_yet`), while cached reads of local or standalone remote projects report foreign prerequisites as `missing`.
 
-- `dirs` patterns cannot select a source's project; use `--project`, `CADET_PROJECT` or `cadet project use`.
+- `dirs` patterns cannot select a source's project; use `--project`, `CADET_PROJECT`, `cadet project use`, `<source>/<project>/<key>`, or a full key once the project has been synced into the local cache (`index.db`). An unsynced source project's prefix is unknown locally until its first sync, so bare-key lookup skips it until then.
 - `cadet-desktop` edits a source's name only by removing the source and adding it again, and has no form for a `[projects.<id>]` entry with `backend = "remote"`; change those with the CLI or in `config.toml`.
 - Quitting `cadet-desktop` from its Dock icon, or by logging out, does not ask about unsaved text, which is then lost. Changes already sent get up to 2 seconds for a source and 15 seconds for local projects. `Cmd+Q`, `Cmd+W` and the close button ask. Closing the Preferences window drops what was typed in its source form without asking.
 - Nothing on a server announces changes, so `cadet-desktop` shows a change made there up to 60 seconds later.
