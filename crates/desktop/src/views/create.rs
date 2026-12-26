@@ -50,6 +50,34 @@ pub struct CreateContext {
 
 pub type CreateSubmitFn = Rc<dyn Fn(String, CreateDraft, bool, &mut Window, &mut App)>;
 
+#[derive(Debug, Clone)]
+enum SentRequiredFieldValue {
+    Text(String),
+    Bool(Option<bool>),
+    Enum(Option<String>),
+}
+
+#[derive(Debug, Clone)]
+struct SentCreateSnapshot {
+    project_id: String,
+    title: String,
+    body: String,
+    literal: bool,
+    state: String,
+    priority: Priority,
+    due_raw: String,
+    no_due: bool,
+    selected_tags: BTreeSet<String>,
+    tag_input: String,
+    required_fields: BTreeMap<String, SentRequiredFieldValue>,
+}
+
+#[derive(Debug, Clone)]
+struct FailedCreateDraft {
+    snapshot: SentCreateSnapshot,
+    error: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CreatePopover {
     Project,
@@ -151,7 +179,62 @@ impl RequiredFieldEditor {
                 !input.read(cx).value().trim().is_empty()
             }
             Self::Text { textarea, .. } => !textarea.read(cx).value().trim().is_empty(),
-            Self::Bool { .. } | Self::Enum { .. } => false,
+            Self::Bool { value, .. } => value.is_some(),
+            Self::Enum { value, .. } => value.is_some(),
+        }
+    }
+
+    fn snapshot(&self, cx: &App) -> (String, SentRequiredFieldValue) {
+        let name = self.def().name.clone();
+        let val = match self {
+            Self::Input { input, .. } | Self::List { input, .. } => {
+                SentRequiredFieldValue::Text(input.read(cx).value().to_string())
+            }
+            Self::Text { textarea, .. } => {
+                SentRequiredFieldValue::Text(textarea.read(cx).value().to_string())
+            }
+            Self::Bool { value, .. } => SentRequiredFieldValue::Bool(*value),
+            Self::Enum { value, .. } => SentRequiredFieldValue::Enum(value.clone()),
+        };
+        (name, val)
+    }
+
+    fn restore(&mut self, saved: &SentRequiredFieldValue, window: &mut Window, cx: &mut App) {
+        match (self, saved) {
+            (
+                Self::Input { input, error, .. } | Self::List { input, error, .. },
+                SentRequiredFieldValue::Text(raw),
+            ) => {
+                input.update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
+                *error = None;
+            }
+            (
+                Self::Text {
+                    textarea, error, ..
+                },
+                SentRequiredFieldValue::Text(raw),
+            ) => {
+                textarea.update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
+                *error = None;
+            }
+            (Self::Bool { value, error, .. }, SentRequiredFieldValue::Bool(v)) => {
+                *value = *v;
+                *error = None;
+            }
+            (
+                Self::Enum {
+                    value,
+                    expanded,
+                    error,
+                    ..
+                },
+                SentRequiredFieldValue::Enum(v),
+            ) => {
+                *value = v.clone();
+                *expanded = false;
+                *error = None;
+            }
+            _ => {}
         }
     }
 
@@ -268,6 +351,8 @@ pub struct QuickCreateView {
     active_popover: Option<CreatePopover>,
     create_more: bool,
     is_submitting: bool,
+    pending_more_draft: Option<SentCreateSnapshot>,
+    failed_more_drafts: Vec<FailedCreateDraft>,
     form_error: Option<String>,
     status_notice: Option<String>,
     question: Option<(Entity<LeaveDialog>, CloseDialogFn)>,
@@ -434,6 +519,8 @@ impl QuickCreateView {
             active_popover: None,
             create_more: false,
             is_submitting: false,
+            pending_more_draft: None,
+            failed_more_drafts: Vec::new(),
             form_error: None,
             status_notice: None,
             question: None,
@@ -466,8 +553,7 @@ impl QuickCreateView {
         &self.tag_input
     }
 
-    // Whether closing the form would lose something the user typed.
-    pub fn has_text(&self, cx: &App) -> bool {
+    pub fn has_form_text(&self, cx: &App) -> bool {
         let is_filled = |input: &Entity<InputState>| !input.read(cx).value().trim().is_empty();
         [&self.title_input, &self.due_input, &self.tag_input]
             .into_iter()
@@ -475,6 +561,147 @@ impl QuickCreateView {
             || !self.body_textarea.read(cx).value().trim().is_empty()
             || !self.selected_tags.is_empty()
             || self.required_fields.iter().any(|field| field.has_text(cx))
+    }
+
+    pub fn is_submitting(&self) -> bool {
+        self.is_submitting
+    }
+
+    // Whether closing the form would lose something the user typed.
+    pub fn has_text(&self, cx: &App) -> bool {
+        self.has_form_text(cx) || !self.failed_more_drafts.is_empty()
+    }
+
+    pub fn failed_draft_count(&self) -> usize {
+        self.failed_more_drafts.len()
+    }
+
+    pub fn failed_draft_titles(&self) -> Vec<String> {
+        self.failed_more_drafts
+            .iter()
+            .map(|d| d.snapshot.title.clone())
+            .collect()
+    }
+
+    pub fn selected_tags(&self) -> &BTreeSet<String> {
+        &self.selected_tags
+    }
+
+    pub fn restore_failed_draft(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if idx >= self.failed_more_drafts.len() {
+            return;
+        }
+        let target = if self.has_form_text(cx) {
+            let current = FailedCreateDraft {
+                snapshot: self.capture_snapshot(cx),
+                error: "Swapped from form".to_string(),
+            };
+            std::mem::replace(&mut self.failed_more_drafts[idx], current)
+        } else {
+            self.failed_more_drafts.remove(idx)
+        };
+        self.apply_snapshot(target.snapshot, true, window, cx);
+        self.form_error = None;
+        self.status_notice = None;
+        cx.notify();
+    }
+
+    pub fn dismiss_failed_draft(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.failed_more_drafts.len() {
+            self.failed_more_drafts.remove(idx);
+            cx.notify();
+        }
+    }
+
+    fn capture_snapshot(&self, cx: &App) -> SentCreateSnapshot {
+        SentCreateSnapshot {
+            project_id: self.selected_project().id.clone(),
+            title: self.title_input.read(cx).value().to_string(),
+            body: self.body_textarea.read(cx).value().to_string(),
+            literal: self.literal,
+            state: self.state.clone(),
+            priority: self.priority,
+            due_raw: self.due_input.read(cx).value().to_string(),
+            no_due: self.no_due,
+            selected_tags: self.selected_tags.clone(),
+            tag_input: self.tag_input.read(cx).value().to_string(),
+            required_fields: self
+                .required_fields
+                .iter()
+                .map(|field| field.snapshot(cx))
+                .collect(),
+        }
+    }
+
+    fn clear_form_fields(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.form_error = None;
+        self.title_error = None;
+        self.tag_error = None;
+        self.active_popover = None;
+        self.selected_tags.clear();
+        self.no_due = false;
+        self.title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.body_textarea
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.due_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.tag_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        for field in &mut self.required_fields {
+            field.clear(window, cx);
+        }
+        self.shorthand_preview = Ok((String::new(), String::new(), Vec::new()));
+        self.refresh_due_preview(cx);
+        if focus {
+            self.focus_title(window, cx);
+        }
+    }
+
+    fn apply_snapshot(
+        &mut self,
+        snapshot: SentCreateSnapshot,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_project().id != snapshot.project_id {
+            self.select_project_by_id(&snapshot.project_id, window, cx);
+        }
+        self.state = snapshot.state;
+        self.priority = snapshot.priority;
+        self.literal = snapshot.literal;
+        self.no_due = snapshot.no_due;
+        self.selected_tags = snapshot.selected_tags;
+        self.active_popover = None;
+        self.title_error = None;
+        self.tag_error = None;
+        self.title_input
+            .update(cx, |s, cx| s.set_value(snapshot.title, window, cx));
+        self.body_textarea
+            .update(cx, |s, cx| s.set_value(snapshot.body, window, cx));
+        self.due_input
+            .update(cx, |s, cx| s.set_value(snapshot.due_raw, window, cx));
+        self.tag_input
+            .update(cx, |s, cx| s.set_value(snapshot.tag_input, window, cx));
+        for field in &mut self.required_fields {
+            let name = field.def().name.clone();
+            if let Some(saved) = snapshot.required_fields.get(&name) {
+                field.restore(saved, window, cx);
+            } else {
+                field.clear(window, cx);
+            }
+        }
+        self.refresh_shorthand_preview(cx);
+        self.refresh_due_preview(cx);
+        if focus {
+            self.focus_title(window, cx);
+        }
     }
 
     // Why the last submit was not accepted, or `None` while it is on its way.
@@ -628,6 +855,23 @@ impl QuickCreateView {
         self.close_modal(window, cx);
     }
 
+    pub fn handle_create_success_keep_open(
+        &mut self,
+        created_key: &str,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_submitting = false;
+        self.pending_more_draft = None;
+        self.close_question(window, cx);
+        self.clear_form_fields(focus, window, cx);
+        self.status_notice = Some(format!(
+            "Created {created_key}. Unsaved failed drafts remain below."
+        ));
+        cx.notify();
+    }
+
     pub fn handle_create_success_more(
         &mut self,
         created_key: &str,
@@ -635,30 +879,36 @@ impl QuickCreateView {
         cx: &mut Context<Self>,
     ) {
         self.is_submitting = false;
+        self.pending_more_draft = None;
         self.close_question(window, cx);
         self.form_error = None;
-        self.title_error = None;
-        self.tag_error = None;
-        self.active_popover = None;
-        self.selected_tags.clear();
-        self.title_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.body_textarea
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.tag_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        for field in &mut self.required_fields {
-            field.clear(window, cx);
-        }
-        self.shorthand_preview = Ok((String::new(), String::new(), Vec::new()));
         self.status_notice = Some(format!("Created {created_key}"));
-        self.focus_title(window, cx);
         cx.notify();
     }
 
-    pub fn handle_create_error(&mut self, err: String, cx: &mut Context<Self>) {
+    pub fn handle_create_error(
+        &mut self,
+        err: String,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.is_submitting = false;
-        self.form_error = Some(err);
+        self.status_notice = None;
+        let may_focus = focus && self.question.is_none();
+        if let Some(sent) = self.pending_more_draft.take() {
+            if !self.has_form_text(cx) {
+                self.apply_snapshot(sent, may_focus, window, cx);
+                self.form_error = Some(err);
+            } else {
+                self.failed_more_drafts.push(FailedCreateDraft {
+                    snapshot: sent,
+                    error: err,
+                });
+            }
+        } else {
+            self.form_error = Some(err);
+        }
         cx.notify();
     }
 
@@ -1030,6 +1280,11 @@ impl QuickCreateView {
             fields,
         };
 
+        if self.create_more {
+            self.pending_more_draft = Some(self.capture_snapshot(cx));
+            let may_focus = self.question.is_none();
+            self.clear_form_fields(may_focus, window, cx);
+        }
         self.is_submitting = true;
         cx.notify();
         (self.on_submit)(project.id, draft, self.create_more, window, cx);
@@ -2038,7 +2293,114 @@ impl Render for QuickCreateView {
                                 .text_color(palette.danger)
                                 .child(err),
                         )
-                    }),
+                    })
+                    .children(
+                        self.failed_more_drafts
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, draft)| {
+                                let weak_restore = cx.weak_entity();
+                                let weak_dismiss = cx.weak_entity();
+                                let title_label = if draft.snapshot.title.trim().is_empty() {
+                                    "Unsaved draft (untitled)".to_string()
+                                } else {
+                                    format!("Unsaved draft: {}", draft.snapshot.title)
+                                };
+                                let reason = draft.error.clone();
+                                h_flex()
+                                    .id(format!("create-failed-draft-{idx}"))
+                                    .px(px(8.))
+                                    .py(px(6.))
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(palette.danger.alpha(0.35))
+                                    .bg(palette.surface)
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.text_primary)
+                                                    .truncate()
+                                                    .child(title_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.text_muted)
+                                                    .truncate()
+                                                    .child(reason),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap(px(6.))
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .id(format!("create-restore-draft-{idx}"))
+                                                    .debug_selector(move || {
+                                                        format!("create-restore-draft-{idx}")
+                                                    })
+                                                    .h(px(24.))
+                                                    .px(px(8.))
+                                                    .rounded(px(4.))
+                                                    .border_1()
+                                                    .border_color(palette.border)
+                                                    .bg(palette.surface_elevated)
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.text_primary)
+                                                    .hover(|s| s.bg(palette.surface_hover))
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ =
+                                                            weak_restore.update(cx, |this, cx| {
+                                                                this.restore_failed_draft(
+                                                                    idx, window, cx,
+                                                                );
+                                                            });
+                                                    })
+                                                    .child("Restore"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(format!("create-dismiss-draft-{idx}"))
+                                                    .debug_selector(move || {
+                                                        format!("create-dismiss-draft-{idx}")
+                                                    })
+                                                    .h(px(24.))
+                                                    .px(px(8.))
+                                                    .rounded(px(4.))
+                                                    .border_1()
+                                                    .border_color(palette.border)
+                                                    .bg(palette.surface_elevated)
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.text_secondary)
+                                                    .hover(|s| s.bg(palette.surface_hover))
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ =
+                                                            weak_dismiss.update(cx, |this, cx| {
+                                                                this.dismiss_failed_draft(idx, cx);
+                                                            });
+                                                    })
+                                                    .child("Dismiss"),
+                                            ),
+                                    )
+                            }),
+                    ),
             )
             .child(
                 h_flex()

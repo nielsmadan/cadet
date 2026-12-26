@@ -568,7 +568,7 @@ pub struct DuePickerView {
     input: Entity<InputState>,
     today: jiff::civil::Date,
     selected_preset: usize,
-    preview: Result<Option<String>, String>,
+    preset_selected: bool,
     palette: CadetPalette,
     close: CloseSlot,
     on_submit: PickerCallback<Option<String>>,
@@ -602,27 +602,17 @@ impl DuePickerView {
             }
             state
         });
-        let preview = current_due
-            .as_deref()
-            .map(|raw| resolve_due(raw, today).map(Some).map_err(|e| e.to_string()))
-            .unwrap_or(Ok(None));
         let sub = cx.subscribe_in(
             &input,
             window,
-            move |this, state, event: &InputEvent, window, cx| match event {
+            move |this, _state, event: &InputEvent, window, cx| match event {
                 InputEvent::Focus => {
                     let window_id = window.window_handle().window_id();
                     registry.update(cx, |reg, _| reg.interrupt(window_id));
                 }
                 InputEvent::Change => {
-                    let raw = state.read(cx).value().to_string();
-                    this.preview = if raw.trim().is_empty() {
-                        Ok(None)
-                    } else {
-                        resolve_due(&raw, this.today)
-                            .map(Some)
-                            .map_err(|e| e.to_string())
-                    };
+                    this.preset_selected = false;
+                    this.selected_preset = 0;
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -635,7 +625,7 @@ impl DuePickerView {
             input,
             today,
             selected_preset: 0,
-            preview,
+            preset_selected: false,
             palette,
             close,
             on_submit,
@@ -643,22 +633,46 @@ impl DuePickerView {
         }
     }
 
-    fn submit_input(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.input.read(cx).value().to_string();
-        let trimmed = raw.trim();
-        let value = if trimmed.is_empty() {
-            match DUE_PRESETS[self.selected_preset].1 {
-                Some(spec) => match resolve_due(spec, self.today) {
-                    Ok(date) => Some(date),
-                    Err(_) => return,
-                },
-                None => None,
+    fn uses_preset(&self, cx: &App) -> bool {
+        self.preset_selected || self.input.read(cx).value().trim().is_empty()
+    }
+
+    fn resolved_enter_value(
+        &self,
+        cx: &App,
+    ) -> Result<(Option<String>, Option<&'static str>), String> {
+        if self.uses_preset(cx) {
+            let (label, spec) = DUE_PRESETS[self.selected_preset];
+            match spec {
+                Some(s) => resolve_due(s, self.today)
+                    .map(|date| (Some(date), Some(label)))
+                    .map_err(|e| e.to_string()),
+                None => Ok((None, Some(label))),
             }
         } else {
-            match resolve_due(trimmed, self.today) {
-                Ok(date) => Some(date),
-                Err(_) => return,
-            }
+            let raw = self.input.read(cx).value().to_string();
+            resolve_due(raw.trim(), self.today)
+                .map(|date| (Some(date), None))
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    fn enter_summary(&self, cx: &App) -> (String, bool, bool) {
+        match self.resolved_enter_value(cx) {
+            Ok((Some(date), Some(label))) => (format!("Enter sets {date} ({label})"), false, true),
+            Ok((Some(date), None)) => (format!("Enter sets {date}"), false, true),
+            Ok((None, _)) => ("Enter clears due date".to_string(), false, true),
+            Err(err) => (
+                format!("{err} — Enter will not save (use ↑/↓ for a preset)"),
+                true,
+                false,
+            ),
+        }
+    }
+
+    fn submit_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok((value, _)) = self.resolved_enter_value(cx) else {
+            return;
         };
         if let Some(close) = self.close.borrow().clone() {
             close(window, cx);
@@ -695,7 +709,8 @@ impl Render for DuePickerView {
         let weak_keys = cx.weak_entity();
         let weak_save = cx.weak_entity();
         let weak_cancel = cx.weak_entity();
-        let can_save = self.preview.is_ok();
+        let uses_preset = self.uses_preset(cx);
+        let (hint_text, hint_is_error, can_save) = self.enter_summary(cx);
 
         v_flex()
             .id("triage-due-picker")
@@ -705,6 +720,7 @@ impl Render for DuePickerView {
             .capture_action::<MoveDown>(move |_, _, cx| {
                 let _ = weak_down.update(cx, |this, cx| {
                     this.selected_preset = (this.selected_preset + 1).min(DUE_PRESETS.len() - 1);
+                    this.preset_selected = true;
                     cx.notify();
                 });
                 cx.stop_propagation();
@@ -712,6 +728,7 @@ impl Render for DuePickerView {
             .capture_action::<MoveUp>(move |_, _, cx| {
                 let _ = weak_up.update(cx, |this, cx| {
                     this.selected_preset = this.selected_preset.saturating_sub(1);
+                    this.preset_selected = true;
                     cx.notify();
                 });
                 cx.stop_propagation();
@@ -725,11 +742,13 @@ impl Render for DuePickerView {
                     "down" => {
                         this.selected_preset =
                             (this.selected_preset + 1).min(DUE_PRESETS.len() - 1);
+                        this.preset_selected = true;
                         cx.notify();
                         cx.stop_propagation();
                     }
                     "up" => {
                         this.selected_preset = this.selected_preset.saturating_sub(1);
+                        this.preset_selected = true;
                         cx.notify();
                         cx.stop_propagation();
                     }
@@ -741,29 +760,23 @@ impl Render for DuePickerView {
                 });
             })
             .child(Input::new(&self.input).cleanable(true))
-            .child(match &self.preview {
-                Ok(Some(resolved)) => div()
-                    .font_family(palette.mono_font)
+            .child(
+                div()
+                    .id("due-picker-enter-hint")
+                    .when(!hint_is_error, |el| el.font_family(palette.mono_font))
                     .text_size(px(11.))
-                    .text_color(palette.success)
-                    .child(format!("→ {resolved}"))
-                    .into_any_element(),
-                Ok(None) => div()
-                    .text_size(px(11.))
-                    .text_color(palette.text_muted)
-                    .child("Empty input uses highlighted preset below.")
-                    .into_any_element(),
-                Err(err) => div()
-                    .text_size(px(11.))
-                    .text_color(palette.danger)
-                    .child(err.clone())
-                    .into_any_element(),
-            })
+                    .text_color(if hint_is_error {
+                        palette.danger
+                    } else {
+                        palette.success
+                    })
+                    .child(hint_text),
+            )
             .child(
                 v_flex()
                     .gap(px(2.))
                     .children(DUE_PRESETS.iter().enumerate().map(|(idx, &(label, spec))| {
-                        let is_selected = idx == self.selected_preset;
+                        let is_selected = uses_preset && idx == self.selected_preset;
                         let hint = spec
                             .and_then(|s| resolve_due(s, self.today).ok())
                             .unwrap_or_default();
@@ -846,7 +859,7 @@ impl Render for DuePickerView {
                             })
                             .flex()
                             .items_center()
-                            .cursor_pointer()
+                            .when(can_save, |el| el.cursor_pointer())
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if can_save {
@@ -1454,5 +1467,89 @@ impl Render for DeleteConfirmView {
                             }),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shortcuts::build_shortcut_registry;
+    use gpui::{TestAppContext, VisualTestContext};
+    use gpui_component::Root;
+
+    #[gpui::test]
+    fn due_picker_hint_and_preset_highlight_match_enter_action(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let today = jiff::civil::date(2026, 8, 10);
+        let mut slot = None;
+        let window = cx.add_window(|window, cx| {
+            let runtime = build_shortcut_registry(dir.path(), false, cx);
+            let view = cx.new(|cx| {
+                DuePickerView::new(
+                    Some("2027-03-01".to_string()),
+                    today,
+                    CadetPalette::light(),
+                    runtime.registry,
+                    Rc::new(RefCell::new(None)),
+                    Rc::new(|_, _, _| {}),
+                    window,
+                    cx,
+                )
+            });
+            slot = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = slot.unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+
+        let (uses_preset, summary) =
+            view.read_with(&vcx, |v, cx| (v.uses_preset(cx), v.enter_summary(cx)));
+        assert!(!uses_preset);
+        assert_eq!(summary, ("Enter sets 2027-03-01".to_string(), false, true));
+
+        vcx.update(|window, cx| {
+            let input = view.read(cx).input.clone();
+            input.update(cx, |input, cx| input.focus(window, cx));
+        });
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        let (uses_preset, summary) =
+            view.read_with(&vcx, |v, cx| (v.uses_preset(cx), v.enter_summary(cx)));
+        assert!(uses_preset);
+        assert_eq!(
+            summary,
+            ("Enter sets 2026-08-11 (Tomorrow)".to_string(), false, true)
+        );
+
+        vcx.simulate_keystrokes("cmd-a");
+        vcx.simulate_input("not-a-date");
+        vcx.run_until_parked();
+        let (uses_preset, (text, is_error, can_save)) =
+            view.read_with(&vcx, |v, cx| (v.uses_preset(cx), v.enter_summary(cx)));
+        assert!(!uses_preset);
+        assert!(is_error);
+        assert!(!can_save);
+        assert!(
+            text.contains("Enter will not save"),
+            "unexpected error hint: {text}"
+        );
+
+        vcx.simulate_keystrokes("cmd-a backspace");
+        vcx.run_until_parked();
+        let (uses_preset, summary) =
+            view.read_with(&vcx, |v, cx| (v.uses_preset(cx), v.enter_summary(cx)));
+        assert!(uses_preset);
+        assert_eq!(
+            summary,
+            ("Enter sets 2026-08-10 (Today)".to_string(), false, true)
+        );
+
+        vcx.simulate_keystrokes("down down down");
+        vcx.run_until_parked();
+        let (uses_preset, summary) =
+            view.read_with(&vcx, |v, cx| (v.uses_preset(cx), v.enter_summary(cx)));
+        assert!(uses_preset);
+        assert_eq!(summary, ("Enter clears due date".to_string(), false, true));
     }
 }

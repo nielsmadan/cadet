@@ -17,7 +17,7 @@ use gpui::{
     prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::input::{InputEvent, InputState};
-use gpui_component::{Root, TitleBar, h_flex, v_flex};
+use gpui_component::{Root, TitleBar, WindowExt as _, h_flex, v_flex};
 use gpui_shortcutkit::{ActiveContextGuard, ShortcutHintOverlay, ShortcutHost};
 
 use crate::DesktopConfig;
@@ -706,6 +706,8 @@ pub struct CadetWindow {
     shortcuts: Rc<ShortcutRuntime>,
     settings_controller: SettingsWindowController,
     focus_handle: FocusHandle,
+    dialog_was_open: bool,
+    focus_before_dialog: Option<FocusHandle>,
     search_input: Entity<InputState>,
     list_scroll_handle: ScrollHandle,
     _app_context_guard: Option<ActiveContextGuard>,
@@ -981,6 +983,8 @@ impl CadetWindow {
             shortcuts,
             settings_controller,
             focus_handle,
+            dialog_was_open: false,
+            focus_before_dialog: None,
             search_input,
             list_scroll_handle: ScrollHandle::new(),
             _app_context_guard,
@@ -1016,6 +1020,54 @@ impl CadetWindow {
         };
         this.request_refresh_workspace(cx);
         this
+    }
+
+    fn is_valid_page_focus(&self, handle: &FocusHandle, cx: &App) -> bool {
+        if handle == &self.focus_handle {
+            return true;
+        }
+        match self.model.route {
+            Route::List => handle == &self.search_input.read(cx).focus_handle(cx),
+            Route::Detail(_) => self.detail_editor.as_ref().is_some_and(|editor| {
+                handle == &editor.title_input.read(cx).focus_handle(cx)
+                    || (editor.body_editing()
+                        && handle == &editor.body_textarea.read(cx).focus_handle(cx))
+                    || editor.custom_fields.values().any(|field| match field {
+                        CustomFieldEditor::Input { input, .. }
+                        | CustomFieldEditor::List { input, .. } => {
+                            handle == &input.read(cx).focus_handle(cx)
+                        }
+                        CustomFieldEditor::Text { textarea, .. } => {
+                            handle == &textarea.read(cx).focus_handle(cx)
+                        }
+                        CustomFieldEditor::Bool { .. } | CustomFieldEditor::Enum { .. } => false,
+                    })
+            }),
+        }
+    }
+
+    fn restore_keyboard_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.window_handle() != self.window_handle || window.has_active_dialog(cx) {
+            return;
+        }
+        let saved = self.focus_before_dialog.take();
+        let target = if let Some(handle) = saved.filter(|h| self.is_valid_page_focus(h, cx)) {
+            handle
+        } else if let Some(editor) = self.detail_editor.as_ref()
+            && editor.body_editing()
+        {
+            editor.body_textarea.read(cx).focus_handle(cx)
+        } else {
+            self.focus_handle.clone()
+        };
+        if target != self.focus_handle {
+            let window_id = window.window_handle().window_id();
+            self.shortcuts
+                .registry
+                .update(cx, |reg, _| reg.interrupt(window_id));
+        }
+        target.focus(window, cx);
+        self.focus_before_dialog = Some(target);
     }
 
     pub fn active_requests(&self) -> usize {
@@ -1213,11 +1265,13 @@ impl CadetWindow {
             if editor.body_editing() {
                 editor.exit_body_edit();
                 self.focus_handle.focus(window, cx);
+                self.focus_before_dialog = Some(self.focus_handle.clone());
                 cx.notify();
                 return;
             }
             if editor.has_focused_input(window, cx) {
                 self.focus_handle.focus(window, cx);
+                self.focus_before_dialog = Some(self.focus_handle.clone());
                 cx.notify();
                 return;
             }
@@ -1241,9 +1295,11 @@ impl CadetWindow {
         };
         if editing {
             editor.enter_body_edit(window, cx, &registry);
+            self.focus_before_dialog = Some(editor.body_textarea.read(cx).focus_handle(cx));
         } else {
             editor.exit_body_edit();
             self.focus_handle.focus(window, cx);
+            self.focus_before_dialog = Some(self.focus_handle.clone());
         }
         cx.notify();
     }
@@ -1322,7 +1378,7 @@ impl CadetWindow {
                 }
             }
             if exit_edit {
-                self.focus_handle.focus(window, cx);
+                self.restore_keyboard_focus(window, cx);
             }
             cx.notify();
             return;
@@ -1342,9 +1398,6 @@ impl CadetWindow {
             expected_revision,
             cx,
         );
-        if exit_edit {
-            self.focus_handle.focus(window, cx);
-        }
     }
 
     pub fn discard_detail_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2318,7 +2371,15 @@ impl CadetWindow {
     // Deferred, because the form is still handling the submit that this answers.
     fn fail_quick_create(&self, reason: String, cx: &mut Context<Self>) {
         if let Some(view) = self.quick_create_view() {
-            cx.defer(move |cx| view.update(cx, |view, cx| view.handle_create_error(reason, cx)));
+            let handle = self.window_handle;
+            let focus = self.leaving.is_none();
+            cx.defer(move |app| {
+                let _ = handle.update(app, |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.handle_create_error(reason, focus, window, cx)
+                    });
+                });
+            });
         }
     }
 
@@ -2716,11 +2777,13 @@ impl CadetWindow {
     }
 
     fn unsent_create_form(&self, cx: &App) -> Option<Entity<QuickCreateView>> {
-        self.active_quick_create
-            .as_ref()
-            .filter(|active| active.in_flight.is_none())
-            .and_then(|active| active.view.upgrade())
-            .filter(|view| view.read(cx).has_text(cx))
+        self.active_quick_create.as_ref().and_then(|active| {
+            let view = active.view.upgrade()?;
+            let v = view.read(cx);
+            let allows =
+                !matches!(active.in_flight, Some((_, false))) || v.failed_draft_count() > 0;
+            (allows && v.has_text(cx)).then_some(view)
+        })
     }
 
     // Changes that are made in two steps, and are still at the first.
@@ -2877,6 +2940,28 @@ impl CadetWindow {
                 let _ = weak.update(cx, |this, cx| this.continue_leaving(window, cx));
                 return;
             };
+            let form_state = form.read(cx);
+            if form_state.is_submitting() {
+                let _ = weak.update(cx, |this, cx| {
+                    this.fail_leaving(
+                        "A task is still being created; wait for it to finish before leaving."
+                            .to_string(),
+                        window,
+                        cx,
+                    );
+                });
+                return;
+            }
+            if form_state.failed_draft_count() > 0 && !form_state.has_form_text(cx) {
+                let _ = weak.update(cx, |this, cx| {
+                    this.fail_leaving(
+                        "Restore or dismiss the unsaved failed drafts before leaving.".to_string(),
+                        window,
+                        cx,
+                    );
+                });
+                return;
+            }
             form.update(cx, |form, cx| form.submit(window, cx));
             window.defer(cx, move |window, cx| {
                 let refusal = form.read(cx).refusal().map(String::from);
@@ -3433,6 +3518,9 @@ impl CadetWindow {
         match action {
             AppAction::CommandPalette => {
                 if let Some(w) = window {
+                    if w.window_handle() == self.window_handle && !w.has_active_dialog(cx) {
+                        self.focus_before_dialog = w.focused(cx);
+                    }
                     let shortcuts = Rc::clone(&self.shortcuts);
                     let palette = self.palette;
                     let weak_dismiss = cx.weak_entity();
@@ -3446,7 +3534,10 @@ impl CadetWindow {
                                 app,
                                 move |window, app| {
                                     let _ = weak_dismiss.update(app, |this, cx| {
-                                        this.focus_handle.focus(window, cx);
+                                        if !window.has_active_dialog(cx) {
+                                            this.dialog_was_open = false;
+                                            this.restore_keyboard_focus(window, cx);
+                                        }
                                     });
                                 },
                             );
@@ -3470,6 +3561,7 @@ impl CadetWindow {
                     let window_id = w.window_handle().window_id();
                     self.shortcuts.interrupt_pending_chords(window_id, cx);
                     self.search_input.update(cx, |input, cx| input.focus(w, cx));
+                    self.focus_before_dialog = Some(self.search_input.read(cx).focus_handle(cx));
                     cx.notify();
                 }
             }
@@ -3916,13 +4008,34 @@ impl CadetWindow {
                         .as_ref()
                         .is_some_and(|a| a.in_flight == Some((generation, false)));
                     if should_close {
-                        if let Some(active) = self.active_quick_create.take()
+                        let has_failed_drafts = self
+                            .active_quick_create
+                            .as_ref()
+                            .and_then(|a| a.view.upgrade())
+                            .is_some_and(|v| v.read(cx).failed_draft_count() > 0);
+                        if has_failed_drafts {
+                            let focus = self.leaving.is_none();
+                            if let Some(active) = self.active_quick_create.as_mut() {
+                                active.in_flight = None;
+                                if let Some(view) = active.view.upgrade() {
+                                    view.update(cx, |v, cx| {
+                                        v.handle_create_success_keep_open(
+                                            &created_key.to_string(),
+                                            focus,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }
+                        } else if let Some(active) = self.active_quick_create.take()
                             && let Some(view) = active.view.upgrade()
                         {
                             view.update(cx, |v, cx| {
                                 v.handle_create_success_close(window, cx);
                             });
                             self.focus_handle.focus(window, cx);
+                            self.focus_before_dialog = Some(self.focus_handle.clone());
                         }
                     } else if let Some(active) = self.active_quick_create.as_mut()
                         && active.in_flight == Some((generation, true))
@@ -3942,8 +4055,9 @@ impl CadetWindow {
                         && active.in_flight.is_some_and(|(g, _)| g == generation)
                     {
                         active.in_flight = None;
+                        let focus = self.leaving.is_none();
                         if let Some(view) = active.view.upgrade() {
-                            view.update(cx, |v, cx| v.handle_create_error(msg, cx));
+                            view.update(cx, |v, cx| v.handle_create_error(msg, focus, window, cx));
                         }
                     }
                 }
@@ -3965,10 +4079,12 @@ impl CadetWindow {
                         let applied = self
                             .model
                             .apply_detail(target_detail_gen, outcome.detail.clone());
+                        let mut exited_body_edit = false;
                         if let Some(editor) = self.detail_editor.as_mut()
                             && editor.matches(&project_id, &uid)
                         {
                             if let Some(saved) = pending_save {
+                                let was_body_editing = editor.body_editing();
                                 editor.apply_saved_detail(
                                     outcome.detail.clone(),
                                     &outcome.written,
@@ -3976,6 +4092,7 @@ impl CadetWindow {
                                     window,
                                     cx,
                                 );
+                                exited_body_edit = was_body_editing && !editor.body_editing();
                                 if !applied
                                     && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id && r.uid == uid)
                                 {
@@ -3994,6 +4111,9 @@ impl CadetWindow {
                                     self.model.active_detail = Some(outcome.detail);
                                 }
                             }
+                        }
+                        if exited_body_edit {
+                            self.restore_keyboard_focus(window, cx);
                         }
                     }
                     Err(ServiceError::RevisionConflict {
@@ -4892,6 +5012,17 @@ impl Drop for CadetWindow {
 
 impl Render for CadetWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if window.window_handle() == self.window_handle {
+            let dialog_open = window.has_active_dialog(cx);
+            if dialog_open {
+                self.dialog_was_open = true;
+            } else if self.dialog_was_open {
+                self.dialog_was_open = false;
+                self.restore_keyboard_focus(window, cx);
+            } else {
+                self.focus_before_dialog = window.focused(cx);
+            }
+        }
         let palette = self.palette;
         let weak = cx.weak_entity();
         let notices = self.collect_notices();
@@ -5143,7 +5274,7 @@ mod tests {
     use cadet_core::TaskKey;
     use cadet_registry::{Project, Registry};
     use gpui::{AnyWindowHandle, Keystroke, TestAppContext, VisualTestContext};
-    use gpui_component::{Root, WindowExt as _};
+    use gpui_component::Root;
     use gpui_shortcutkit::action::ShortcutAction as _;
     use std::path::{Path, PathBuf};
 
