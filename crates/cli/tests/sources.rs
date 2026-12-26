@@ -1692,6 +1692,7 @@ struct FaultState {
     supports_transfer: std::sync::atomic::AtomicBool,
     offline: std::sync::atomic::AtomicBool,
     drop_after_next_key: std::sync::atomic::AtomicBool,
+    drop_before_put: std::sync::atomic::AtomicBool,
     drop_after_put: std::sync::atomic::AtomicBool,
     kill_after_put_ok: std::sync::atomic::AtomicBool,
     requests: std::sync::Mutex<Vec<(String, String)>>,
@@ -1703,6 +1704,7 @@ impl FaultState {
             supports_transfer: std::sync::atomic::AtomicBool::new(true),
             offline: std::sync::atomic::AtomicBool::new(false),
             drop_after_next_key: std::sync::atomic::AtomicBool::new(false),
+            drop_before_put: std::sync::atomic::AtomicBool::new(false),
             drop_after_put: std::sync::atomic::AtomicBool::new(false),
             kill_after_put_ok: std::sync::atomic::AtomicBool::new(false),
             requests: std::sync::Mutex::new(Vec::new()),
@@ -1928,6 +1930,13 @@ fn start_fault_server(
                                 .unwrap()
                                 .push((method.clone(), path.clone()));
                             if faults.offline.load(Ordering::SeqCst) {
+                                return axum::http::StatusCode::BAD_GATEWAY.into_response();
+                            }
+                            if method == "PUT"
+                                && path.contains("/tasks/")
+                                && faults.drop_before_put.swap(false, Ordering::SeqCst)
+                            {
+                                faults.offline.store(true, Ordering::SeqCst);
                                 return axum::http::StatusCode::BAD_GATEWAY.into_response();
                             }
                             let resp = next.run(req).await;
@@ -2936,9 +2945,16 @@ fn transfer_two_client_homes_provenance_and_cancel_at_reserved_and_written() {
     ok(&m.mac(), &["--project", "own", "add", "Diverged task"]);
     copy_md_to_b("diverged-task.md", Some("\nExtra B-only text.\n"));
     ok(&mac_b, &["--project", "own", "ls"]);
+    let show_own2: Value = serde_json::from_str(&ok(
+        &mac_b,
+        &["--project", "own", "show", "OWN-2", "--json"],
+    ))
+    .unwrap();
+    let uid1_parsed =
+        cadet_core::TaskUid::parse(show_own2["task"]["uid"].as_str().unwrap()).unwrap();
 
     faults
-        .drop_after_next_key
+        .drop_before_put
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let b_stop1 = run(
         &mac_b,
@@ -2956,6 +2972,12 @@ fn transfer_two_client_homes_provenance_and_cancel_at_reserved_and_written() {
         .offline
         .store(false, std::sync::atomic::Ordering::SeqCst);
 
+    let intent1_before_a = cadet_app::load_open_transfer(&mac_b.join("transfers"), &uid1_parsed)
+        .unwrap()
+        .expect("client B must have an open transfer note for OWN-2");
+    assert_eq!(intent1_before_a.stage, cadet_app::TransferStage::Reserved);
+    assert!(intent1_before_a.reserved_key.is_some());
+
     let a_moved1: Value = serde_json::from_str(&ok(
         &m.mac(),
         &[
@@ -2970,6 +2992,10 @@ fn transfer_two_client_homes_provenance_and_cancel_at_reserved_and_written() {
     ))
     .unwrap();
     let a_key1 = a_moved1["moved"][0]["to_key"].as_str().unwrap().to_string();
+    assert_ne!(
+        intent1_before_a.reserved_key.as_deref(),
+        Some(a_key1.as_str())
+    );
 
     // B resumes at Reserved -> refused!
     let b_res1 = run(
@@ -2995,8 +3021,6 @@ fn transfer_two_client_homes_provenance_and_cancel_at_reserved_and_written() {
     assert!(b_show1.contains("Extra B-only text."), "{b_show1}");
 
     // Same at Written (without reserved_key): B still refuses without deleting its source!
-    let uid1 = a_moved1["moved"][0]["uid"].as_str().unwrap();
-    let uid1_parsed = cadet_core::TaskUid::parse(uid1).unwrap();
     let mut intent1 = cadet_app::load_open_transfer(&mac_b.join("transfers"), &uid1_parsed)
         .unwrap()
         .unwrap();
@@ -3038,10 +3062,17 @@ fn transfer_two_client_homes_provenance_and_cancel_at_reserved_and_written() {
     ok(&m.mac(), &["--project", "own", "add", "Identical task"]);
     copy_md_to_b("identical-task.md", None);
     ok(&mac_b, &["--project", "own", "ls"]);
+    let show_own3: Value = serde_json::from_str(&ok(
+        &mac_b,
+        &["--project", "own", "show", "OWN-3", "--json"],
+    ))
+    .unwrap();
+    let uid2_parsed =
+        cadet_core::TaskUid::parse(show_own3["task"]["uid"].as_str().unwrap()).unwrap();
 
-    // B stops at Reserved.
+    // B stops at Reserved (next-key succeeds, PUT is cut before storage).
     faults
-        .drop_after_next_key
+        .drop_before_put
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let b_stop2 = run(
         &mac_b,
@@ -3059,6 +3090,12 @@ fn transfer_two_client_homes_provenance_and_cancel_at_reserved_and_written() {
         .offline
         .store(false, std::sync::atomic::Ordering::SeqCst);
 
+    let intent2_before_a = cadet_app::load_open_transfer(&mac_b.join("transfers"), &uid2_parsed)
+        .unwrap()
+        .expect("client B must have an open transfer note for OWN-3");
+    assert_eq!(intent2_before_a.stage, cadet_app::TransferStage::Reserved);
+    assert!(intent2_before_a.reserved_key.is_some());
+
     // A moves its identical OWN-3.
     let a_moved2: Value = serde_json::from_str(&ok(
         &m.mac(),
@@ -3074,9 +3111,12 @@ fn transfer_two_client_homes_provenance_and_cancel_at_reserved_and_written() {
     ))
     .unwrap();
     let a_key2 = a_moved2["moved"][0]["to_key"].as_str().unwrap().to_string();
-    let uid2 = a_moved2["moved"][0]["uid"].as_str().unwrap();
+    assert_ne!(
+        intent2_before_a.reserved_key.as_deref(),
+        Some(a_key2.as_str())
+    );
 
-    // At Reserved: B's --cancel sends 1 conditional DELETE with expected_key -> server rejects (A's key differs)!
+    // At Reserved: B's --cancel sends conditional DELETE with expected_key -> server rejects (A's key differs)!
     faults.clear_requests();
     let cancel_res = run(
         &mac_b,
@@ -3094,7 +3134,6 @@ fn transfer_two_client_homes_provenance_and_cancel_at_reserved_and_written() {
     ok(&m.studio(), &["--project", "work", "show", &a_key2]);
 
     // At Written: mark B's intent as Written holding A's key (while reserved_key stays B's key).
-    let uid2_parsed = cadet_core::TaskUid::parse(uid2).unwrap();
     let mut intent2 = cadet_app::load_open_transfer(&mac_b.join("transfers"), &uid2_parsed)
         .unwrap()
         .unwrap();
@@ -3136,6 +3175,77 @@ fn transfer_two_client_homes_provenance_and_cancel_at_reserved_and_written() {
         b_fin.contains(&format!("OWN-3 -> studio/work/{a_key2}")),
         "{b_fin}"
     );
+
+    // Case 3: --cancel at Started succeeds without contacting the server and leaves A's copy alone.
+    ok(
+        &m.mac(),
+        &["--project", "own", "add", "Started cancel task"],
+    );
+    copy_md_to_b("started-cancel-task.md", None);
+    ok(&mac_b, &["--project", "own", "ls"]);
+    let show_own4: Value = serde_json::from_str(&ok(
+        &mac_b,
+        &["--project", "own", "show", "OWN-4", "--json"],
+    ))
+    .unwrap();
+    let uid3_parsed =
+        cadet_core::TaskUid::parse(show_own4["task"]["uid"].as_str().unwrap()).unwrap();
+
+    faults
+        .drop_after_next_key
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let b_stop3 = run(
+        &mac_b,
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-4",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(!b_stop3.ok);
+    faults
+        .offline
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let intent3_before_a = cadet_app::load_open_transfer(&mac_b.join("transfers"), &uid3_parsed)
+        .unwrap()
+        .expect("client B must have an open transfer note for OWN-4");
+    assert_eq!(intent3_before_a.stage, cadet_app::TransferStage::Started);
+    assert!(intent3_before_a.reserved_key.is_none());
+
+    let a_moved3: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-4",
+            "--to",
+            "studio/work",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    let a_key3 = a_moved3["moved"][0]["to_key"].as_str().unwrap().to_string();
+
+    faults.clear_requests();
+    ok(
+        &mac_b,
+        &["--project", "own", "transfer", "--cancel", "OWN-4"],
+    );
+    assert!(
+        faults.take_requests().is_empty(),
+        "--cancel at Started must not contact the server"
+    );
+    assert!(
+        cadet_app::load_open_transfer(&mac_b.join("transfers"), &uid3_parsed)
+            .unwrap()
+            .is_none()
+    );
+    ok(&m.studio(), &["--project", "work", "show", &a_key3]);
 }
 
 #[test]
