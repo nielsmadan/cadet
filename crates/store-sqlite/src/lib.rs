@@ -1469,6 +1469,25 @@ impl SqliteIndex {
         Ok(Some(v.remove(0)))
     }
 
+    pub fn has_key_prefix(&self, project: &str, prefix: &str) -> Result<bool, IndexError> {
+        let found: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE project = ?1 AND lower(key_prefix) = lower(?2))",
+            params![project, prefix],
+            |r| r.get(0),
+        )?;
+        Ok(found)
+    }
+
+    pub fn projects_with_key(&self, key: &TaskKey) -> Result<Vec<String>, IndexError> {
+        let mut st = self.conn.prepare(
+            "SELECT DISTINCT project FROM tasks WHERE key_num = ?1 AND key_prefix = ?2 ORDER BY project",
+        )?;
+        let rows = st.query_map(params![key.number as i64, key.prefix], |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn other_project_uids(
         &self,
         exclude_project: &str,
@@ -2901,5 +2920,72 @@ mod tests {
         index.bind_source("p", "remote:http://b", None).unwrap();
         assert_eq!(index.last_sync("p").unwrap(), None);
         assert_eq!(index.cached_project_config("p").unwrap(), None);
+    }
+
+    #[test]
+    fn has_key_prefix_matches_case_insensitively_within_project() {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        let task = Task {
+            uid: TaskUid::generate(),
+            key: TaskKey::new("WRK", 1),
+            title: "Work".into(),
+            state: "todo".into(),
+            created: jiff::Timestamp::UNIX_EPOCH,
+            updated: jiff::Timestamp::UNIX_EPOCH,
+            due: None,
+            priority: Priority::Normal,
+            tags: Vec::new(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: Vec::new(),
+            fields: BTreeMap::new(),
+            body: String::new(),
+        };
+        index.cache_tasks("work", &[task]).unwrap();
+        assert!(index.has_key_prefix("work", "WRK").unwrap());
+        assert!(index.has_key_prefix("work", "wrk").unwrap());
+        assert!(!index.has_key_prefix("work", "OTH").unwrap());
+        assert!(!index.has_key_prefix("other", "WRK").unwrap());
+    }
+
+    #[test]
+    fn projects_with_key_returns_sorted_projects_holding_exact_key() {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        let make = |prefix: &str, num: u32| Task {
+            uid: TaskUid::generate(),
+            key: TaskKey::new(prefix, num),
+            title: "Task".into(),
+            state: "todo".into(),
+            created: jiff::Timestamp::UNIX_EPOCH,
+            updated: jiff::Timestamp::UNIX_EPOCH,
+            due: None,
+            priority: Priority::Normal,
+            tags: Vec::new(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: Vec::new(),
+            fields: BTreeMap::new(),
+            body: String::new(),
+        };
+        index.cache_tasks("zeta", &[make("OLD", 1)]).unwrap();
+        index
+            .cache_tasks("alpha", &[make("OLD", 1), make("OLD", 2)])
+            .unwrap();
+        index.cache_tasks("other", &[make("OLD", 2)]).unwrap();
+
+        assert_eq!(
+            index.projects_with_key(&TaskKey::new("OLD", 1)).unwrap(),
+            vec!["alpha".to_string(), "zeta".to_string()]
+        );
+        assert_eq!(
+            index.projects_with_key(&TaskKey::new("OLD", 2)).unwrap(),
+            vec!["alpha".to_string(), "other".to_string()]
+        );
+        assert!(
+            index
+                .projects_with_key(&TaskKey::new("OLD", 9))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

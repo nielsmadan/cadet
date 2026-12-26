@@ -35,7 +35,7 @@ pub struct PrefixCheck {
 }
 
 impl Registry {
-    fn open_index_if_present(&self) -> Result<Option<SqliteIndex>, String> {
+    pub fn open_index_if_present(&self) -> Result<Option<SqliteIndex>, String> {
         let path = self.index_path();
         if !path.exists() {
             return Ok(None);
@@ -45,7 +45,7 @@ impl Registry {
             .map_err(|e| format!("cannot open {}: {e}", path.display()))
     }
 
-    fn project_prefix_with_index(
+    pub fn project_prefix_with_index(
         project: &Project,
         index: Option<&SqliteIndex>,
     ) -> Result<Option<String>, String> {
