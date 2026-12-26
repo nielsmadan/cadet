@@ -4353,3 +4353,334 @@ fn remote_transfer_allows_prerequisite_already_on_remote_target_or_peer() {
         "{err}"
     );
 }
+
+#[test]
+fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
+    let mut rig = TestRig::new();
+    rig.add_markdown(
+        "src",
+        "SRC",
+        "[[fields]]\nname = \"estimate\"\ntype = \"int\"\n",
+    );
+    rig.add_markdown("dst", "DST", "");
+
+    // 1) Local resume at Written:
+    //    - passing a different `--state` is refused with both ways out (exact resume + cancel)
+    //    - adding an incompatible field on source while open, then resuming with `--drop-fields`,
+    //      adopts `drop_fields = true` into the note and finishes cleanly!
+    let src = rig.open_app("src");
+    let t1 = src.add("Local resume flags").unwrap();
+    let dst_cfg = rig.open_app("dst").load_project().unwrap();
+    let local_runner = rig.runner("src", "dst");
+    let plan1 = rig.plan_for("src", "dst", std::slice::from_ref(&t1.key));
+    assert!(
+        execute_transfer_plan(
+            &local_runner,
+            &plan1,
+            &TransferOptions {
+                state_override: None,
+                drop_fields: false,
+                stop_after: Some(TransferStopPoint::AfterWritten),
+            },
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+
+    // Mismatched `--state doing` when started without `--state` is refused with BOTH ways out!
+    let state_err = execute_transfer_plan(
+        &local_runner,
+        &plan1,
+        &TransferOptions {
+            state_override: Some("doing".into()),
+            drop_fields: false,
+            stop_after: None,
+        },
+        |_| {},
+    )
+    .failed
+    .expect("mismatched --state on resume must be refused")
+    .error;
+    assert!(
+        state_err.contains("cadet --project src transfer SRC-1 --to dst")
+            && state_err.contains("cadet --project src transfer --cancel SRC-1"),
+        "{state_err}"
+    );
+
+    // Add `estimate: 5` by hand to source while open at Written.
+    let src_md = MarkdownBackend::new(match &rig.spec("src").kind {
+        Kind::Markdown { dir, .. } => dir.clone(),
+        _ => unreachable!(),
+    });
+    let orig_src = src_md.get(t1.uid.clone()).unwrap().unwrap();
+    let mut edited_src = orig_src.clone();
+    edited_src
+        .fields
+        .insert("estimate".into(), FieldValue::Int(5));
+    src_md
+        .put(edited_src, Some(revision(&orig_src)), PutOptions::default())
+        .unwrap();
+
+    // Resuming without `--drop-fields` fails on `estimate`.
+    let no_drop_err = execute_transfer_plan(
+        &local_runner,
+        &plan1,
+        &TransferOptions {
+            state_override: None,
+            drop_fields: false,
+            stop_after: None,
+        },
+        |_| {},
+    )
+    .failed
+    .expect("incompatible estimate without --drop-fields must fail")
+    .error;
+    assert!(no_drop_err.contains("estimate"), "{no_drop_err}");
+
+    // Resuming WITH `--drop-fields` takes it over into the note and finishes cleanly!
+    let local_ok = execute_transfer_plan(
+        &local_runner,
+        &plan1,
+        &TransferOptions {
+            state_override: None,
+            drop_fields: true,
+            stop_after: None,
+        },
+        |_| {},
+    );
+    assert_eq!(local_ok.failed, None, "{:?}", local_ok.failed);
+    assert_eq!(local_ok.moved.len(), 1);
+    assert_eq!(local_ok.moved[0].dropped_fields, vec!["estimate"]);
+    assert!(rig.open_app("src").get_by_uid(&t1.uid).unwrap().is_none());
+    let moved_local = rig.open_app("dst").get_by_uid(&t1.uid).unwrap().unwrap();
+    assert!(!moved_local.fields.contains_key("estimate"));
+
+    // 2) Same two checks on a remote target!
+    let remote_dir = rig._dir.path().join("remote-flags");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    std::fs::write(
+        remote_dir.join("project.toml"),
+        "[project]\nid = \"studio/dst\"\nname = \"dst\"\nprefix = \"RD\"\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let remote = MockRemoteState::new(remote_dir);
+    let remote_cfg = remote.backend.load_project().unwrap();
+    let remote_runner = MockRemoteRunner {
+        rig: &rig,
+        source_id: "src".into(),
+        target_id: "studio/dst".into(),
+        remote: remote.clone(),
+        cached_target_cfg: Some(remote_cfg.clone()),
+    };
+
+    let t2 = rig.open_app("src").add("Remote resume flags").unwrap();
+    let rplan = remote_plan_for(
+        &rig,
+        "src",
+        "studio/dst",
+        &remote_cfg,
+        std::slice::from_ref(&t2.key),
+    );
+    assert!(
+        execute_transfer_plan(
+            &remote_runner,
+            &rplan,
+            &TransferOptions {
+                state_override: None,
+                drop_fields: false,
+                stop_after: Some(TransferStopPoint::AfterWritten),
+            },
+            |_| {},
+        )
+        .failed
+        .is_some()
+    );
+
+    let r_state_err = execute_transfer_plan(
+        &remote_runner,
+        &rplan,
+        &TransferOptions {
+            state_override: Some("doing".into()),
+            drop_fields: false,
+            stop_after: None,
+        },
+        |_| {},
+    )
+    .failed
+    .expect("mismatched --state on remote resume must be refused")
+    .error;
+    assert!(
+        r_state_err.contains("cadet --project src transfer SRC-2 --to studio/dst")
+            && r_state_err.contains("cadet --project src transfer --cancel SRC-2"),
+        "{r_state_err}"
+    );
+
+    let orig_src2 = src_md.get(t2.uid.clone()).unwrap().unwrap();
+    let mut edited_src2 = orig_src2.clone();
+    edited_src2
+        .fields
+        .insert("estimate".into(), FieldValue::Int(8));
+    src_md
+        .put(
+            edited_src2,
+            Some(revision(&orig_src2)),
+            PutOptions::default(),
+        )
+        .unwrap();
+
+    let r_ok = execute_transfer_plan(
+        &remote_runner,
+        &rplan,
+        &TransferOptions {
+            state_override: None,
+            drop_fields: true,
+            stop_after: None,
+        },
+        |_| {},
+    );
+    assert_eq!(r_ok.failed, None, "{:?}", r_ok.failed);
+    assert_eq!(r_ok.moved.len(), 1);
+    assert_eq!(r_ok.moved[0].dropped_fields, vec!["estimate"]);
+    assert!(rig.open_app("src").get_by_uid(&t2.uid).unwrap().is_none());
+    let moved_remote = remote.backend.get(t2.uid.clone()).unwrap().unwrap();
+    assert!(!moved_remote.fields.contains_key("estimate"));
+    let _ = dst_cfg;
+}
+
+#[test]
+fn remote_transfer_reserved_resume_keeps_server_edit_and_catches_both_changed() {
+    let mut rig = TestRig::new();
+    rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig._dir.path().join("remote-reserved-edit");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    std::fs::write(
+        dst_dir.join("project.toml"),
+        "[project]\nid = \"studio/dst\"\nname = \"dst\"\nprefix = \"DST\"\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    let remote = MockRemoteState::new(dst_dir);
+    let dst_cfg = remote.backend.load_project().unwrap();
+    let runner = MockRemoteRunner {
+        rig: &rig,
+        source_id: "src".into(),
+        target_id: "studio/dst".into(),
+        remote: remote.clone(),
+        cached_target_cfg: Some(dst_cfg.clone()),
+    };
+
+    // Case A: PUT landed on server, answer + confirm lost -> note stays at Reserved;
+    // someone edits the copy on the server, source stays unchanged -> resume finishes & keeps server edit!
+    let t1 = rig.open_app("src").add("Task A original").unwrap();
+    let plan1 = remote_plan_for(
+        &rig,
+        "src",
+        "studio/dst",
+        &dst_cfg,
+        std::slice::from_ref(&t1.key),
+    );
+    remote.faults.lock().unwrap().drop_after_put = true;
+    assert!(
+        execute_transfer_plan(&runner, &plan1, &options("studio/dst", None), |_| {})
+            .failed
+            .is_some()
+    );
+    assert_eq!(
+        load_open_transfer(&rig.transfers_dir, &t1.uid)
+            .unwrap()
+            .unwrap()
+            .stage,
+        TransferStage::Reserved
+    );
+    // Edit the copy on the server while note is still at Reserved.
+    let srv_t1 = remote.backend.get(t1.uid.clone()).unwrap().unwrap();
+    let mut srv_t1_edited = srv_t1.clone();
+    srv_t1_edited.title = "Edited on server while reserved".into();
+    srv_t1_edited.state = "doing".into();
+    remote
+        .backend
+        .put(
+            srv_t1_edited,
+            Some(revision(&srv_t1)),
+            PutOptions::default(),
+        )
+        .unwrap();
+
+    let res1 = execute_transfer_plan(&runner, &plan1, &options("studio/dst", None), |_| {});
+    assert_eq!(res1.failed, None, "{:?}", res1.failed);
+    assert_eq!(res1.moved.len(), 1);
+    assert!(rig.open_app("src").get_by_uid(&t1.uid).unwrap().is_none());
+    let final_t1 = remote.backend.get(t1.uid.clone()).unwrap().unwrap();
+    assert_eq!(final_t1.title, "Edited on server while reserved");
+    assert_eq!(final_t1.state, "doing");
+
+    // Case B: PUT landed on server, answer + confirm lost -> note stays at Reserved;
+    // BOTH server copy AND local source are edited meanwhile -> resume records PLANNED revision
+    // so SourceChanged sees "both changed" and neither deletes source nor overwrites the server edit!
+    let t2 = rig.open_app("src").add("Task B original").unwrap();
+    let plan2 = remote_plan_for(
+        &rig,
+        "src",
+        "studio/dst",
+        &dst_cfg,
+        std::slice::from_ref(&t2.key),
+    );
+    remote.faults.lock().unwrap().drop_after_put = true;
+    assert!(
+        execute_transfer_plan(&runner, &plan2, &options("studio/dst", None), |_| {})
+            .failed
+            .is_some()
+    );
+    assert_eq!(
+        load_open_transfer(&rig.transfers_dir, &t2.uid)
+            .unwrap()
+            .unwrap()
+            .stage,
+        TransferStage::Reserved
+    );
+    // Edit server copy.
+    let srv_t2 = remote.backend.get(t2.uid.clone()).unwrap().unwrap();
+    let mut srv_t2_edited = srv_t2.clone();
+    srv_t2_edited.title = "Server B edit".into();
+    remote
+        .backend
+        .put(
+            srv_t2_edited,
+            Some(revision(&srv_t2)),
+            PutOptions::default(),
+        )
+        .unwrap();
+    // Also edit local source directly on disk.
+    let src_md = MarkdownBackend::new(match &rig.spec("src").kind {
+        Kind::Markdown { dir, .. } => dir.clone(),
+        _ => unreachable!(),
+    });
+    let loc_t2 = src_md.get(t2.uid.clone()).unwrap().unwrap();
+    let mut loc_t2_edited = loc_t2.clone();
+    loc_t2_edited.title = "Local B edit".into();
+    src_md
+        .put(
+            loc_t2_edited,
+            Some(revision(&loc_t2)),
+            PutOptions::default(),
+        )
+        .unwrap();
+
+    let res2 = execute_transfer_plan(&runner, &plan2, &options("studio/dst", None), |_| {});
+    let err2 = res2
+        .failed
+        .expect("both server and local edited while Reserved must refuse")
+        .error;
+    assert!(err2.contains("both") && err2.contains("changed"), "{err2}");
+    // Neither side lost its edit!
+    assert_eq!(
+        remote.backend.get(t2.uid.clone()).unwrap().unwrap().title,
+        "Server B edit"
+    );
+    assert_eq!(
+        src_md.get(t2.uid.clone()).unwrap().unwrap().title,
+        "Local B edit"
+    );
+}

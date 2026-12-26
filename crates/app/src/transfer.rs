@@ -1524,6 +1524,34 @@ fn execute_one_local(
     execute_one_local_locked(runner, transfers_dir, plan, item, batch_uids, options)
 }
 
+pub fn check_resume_state_option(
+    existing: &OpenTransfer,
+    requested_state: Option<&str>,
+) -> Result<(), String> {
+    let Some(requested) = requested_state else {
+        return Ok(());
+    };
+    if existing.state_override.as_deref() == Some(requested) {
+        return Ok(());
+    }
+    let resume = existing.resume_command();
+    if existing.stage == TransferStage::SourceRemoved {
+        return Err(format!(
+            "{} already has an unfinished transfer to `{}` whose state cannot be changed with `--state` — finish with `{resume}`",
+            existing.source_key, existing.target_project
+        ));
+    }
+    let cancel = existing.cancel_command();
+    let note_state = match existing.state_override.as_deref() {
+        Some(prev) => format!("`--state {prev}`"),
+        None => "no `--state`".to_string(),
+    };
+    Err(format!(
+        "{} already has an unfinished transfer to `{}` started with {note_state}, not `--state {requested}` — finish it as started with `{resume}` or cancel first with `{cancel}`",
+        existing.source_key, existing.target_project
+    ))
+}
+
 fn execute_one_local_locked(
     runner: &impl TransferRunner,
     transfers_dir: &Path,
@@ -1545,8 +1573,18 @@ fn execute_one_local_locked(
                     existing.resume_command()
                 )));
             }
+            check_resume_state_option(&existing, options.state_override.as_deref())
+                .map_err(AppError::Refused)?;
+            let mut changed = false;
+            if options.drop_fields && !existing.drop_fields {
+                existing.drop_fields = true;
+                changed = true;
+            }
             if existing.batch_uids != batch_uids {
                 existing.batch_uids = batch_uids.to_vec();
+                changed = true;
+            }
+            if changed {
                 save_open_transfer(transfers_dir, &existing)?;
             }
             (existing, true)
@@ -1629,6 +1667,11 @@ fn execute_one_local_locked(
             item.compatible_fields.clone(),
             now,
         );
+        intent.source_revision = item.source_revision.as_str().to_string();
+        intent.source_text_hash = item.source_text_hash.clone();
+        intent.source_text = item.source_text.clone();
+        intent.dropped_frontmatter_keys = item.dropped_frontmatter_keys.clone();
+        intent.dropped_fields = item.dropped_fields.iter().map(|m| m.name.clone()).collect();
         intent.target_key = Some(target_key.to_string());
         intent.target_task = Some(SerializedTask::from_task(&target_task));
         intent.stage = TransferStage::Reserved;
@@ -1652,6 +1695,7 @@ fn execute_one_local_locked(
     let mut just_put_remote = false;
     if intent.stage == TransferStage::Reserved {
         if plan.target_is_remote {
+            let planned_rev = revision(&target_task);
             let cancel_cmd = intent.cancel_command();
             let put_outcome = runner.with_target(|target_app| {
                 target_app.write_remote_transfer_target(
@@ -1670,8 +1714,8 @@ fn execute_one_local_locked(
                     target_task = *existing;
                     intent.target_key = Some(target_key.to_string());
                     intent.target_task = Some(SerializedTask::from_task(&target_task));
-                    intent.target_written_revision =
-                        Some(revision(&target_task).as_str().to_string());
+                    // Keep the planned revision so a source change still detects a server edit as "both changed".
+                    intent.target_written_revision = Some(planned_rev.as_str().to_string());
                 }
                 RemoteWriteOutcome::Put { revision: put_rev } => {
                     intent.target_written_revision = Some(put_rev.as_str().to_string());
@@ -2487,14 +2531,9 @@ impl App {
                 &loaded_cfg
             }
         };
+        let _ = cancel_cmd;
         if is_resume && let Some(existing) = self.backend.get(task.uid.clone())? {
             self.ensure_target_key_fits(&existing, cfg, None, "resume transfer")?;
-            if !same_transferred_task_ignoring_key(&existing, task) {
-                return Err(AppError::Refused(format!(
-                    "existing copy {}/{} does not match the planned transfer for {from_project}/{from_key} (it may be cut off or edited) — source was not deleted; inspect both copies or cancel with `{cancel_cmd}`",
-                    self.project, existing.key
-                )));
-            }
             return Ok(RemoteWriteOutcome::Existing(Box::new(existing)));
         }
         validate_due(&task.due)?;
@@ -2956,7 +2995,7 @@ impl App {
             let is_resume = existing_intent.is_some();
 
             let mut intent = match existing_intent {
-                Some(existing) => {
+                Some(mut existing) => {
                     if existing.source_project != plan.from_project
                         || existing.target_project != plan.to_project
                     {
@@ -2971,6 +3010,27 @@ impl App {
                             ),
                         });
                         break;
+                    }
+                    if let Err(reason) =
+                        check_resume_state_option(&existing, options.state_override.as_deref())
+                    {
+                        batch_failed = Some(TransferFailure {
+                            from_key: item.from_key.clone(),
+                            uid: item.uid.clone(),
+                            error: reason,
+                        });
+                        break;
+                    }
+                    if options.drop_fields && !existing.drop_fields {
+                        existing.drop_fields = true;
+                        if let Err(err) = save_open_transfer(transfers_dir, &existing) {
+                            batch_failed = Some(TransferFailure {
+                                from_key: item.from_key.clone(),
+                                uid: item.uid.clone(),
+                                error: err.to_string(),
+                            });
+                            break;
+                        }
                     }
                     existing
                 }

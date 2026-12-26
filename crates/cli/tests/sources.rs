@@ -2097,7 +2097,8 @@ fn transfer_to_source_dry_run_execute_old_key_hidden_and_cross_machine_links() {
     );
 
     // 3) Move linked pair OWN-2 & OWN-3 together -> studio/work: both move, link stays intact!
-    let chain_out = ok(
+    //    `--json` must not emit stderr progress lines.
+    let chain_ran = run(
         &m.mac(),
         &[
             "--project",
@@ -2110,7 +2111,13 @@ fn transfer_to_source_dry_run_execute_old_key_hidden_and_cross_machine_links() {
             "--json",
         ],
     );
-    let chain_val: Value = serde_json::from_str(&chain_out).unwrap();
+    assert!(chain_ran.ok, "{}", chain_ran.err);
+    assert!(
+        !chain_ran.err.contains("moved "),
+        "progress must not print on --json: {}",
+        chain_ran.err
+    );
+    let chain_val: Value = serde_json::from_str(&chain_ran.out).unwrap();
     assert_eq!(chain_val["moved"].as_array().unwrap().len(), 2);
     // Prereq OWN-2 moved first (WOR-2), dependent OWN-3 moved second (WOR-3).
     assert_eq!(chain_val["moved"][0]["from_key"], "OWN-2");
@@ -2369,6 +2376,73 @@ fn transfer_to_source_faults_drop_answer_before_and_after_put_and_kill_between_p
         "retry after stored PUT must not reserve a new key or PUT again: {retry_reqs:?}"
     );
 
+    // 2b) Drop answer after PUT (note stays Reserved), edit server copy meanwhile -> resume finishes & keeps edit!
+    ok(
+        &m.mac(),
+        &["--project", "own", "add", "Task 13 reserved edit"],
+    );
+    faults
+        .drop_after_put
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ran_13 = run(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-13",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(!ran_13.ok);
+    faults
+        .offline
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // Find OWN-13's stored key on studio/work and edit it on the server before resuming.
+    let srv_ls_13: Value =
+        serde_json::from_str(&ok(&m.studio(), &["--project", "work", "ls", "--json"])).unwrap();
+    let srv_key_13 = srv_ls_13["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["title"] == "Task 13 reserved edit")
+        .expect("PUT must have landed on server")["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ok(
+        &m.studio(),
+        &[
+            "--project",
+            "work",
+            "set",
+            &srv_key_13,
+            "title=Task 13 edited on server",
+        ],
+    );
+    let resumed_13 = ok(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-13",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(
+        resumed_13.contains("OWN-13 -> studio/work/"),
+        "{resumed_13}"
+    );
+    let show_13: Value = serde_json::from_str(&ok(
+        &m.studio(),
+        &["--project", "work", "show", &srv_key_13, "--json"],
+    ))
+    .unwrap();
+    assert_eq!(show_13["task"]["title"], "Task 13 edited on server");
+
     // 3) Kill server BETWEEN PUT (200 OK) and source removal — single task OWN-4.
     faults
         .kill_after_put_ok
@@ -2546,6 +2620,28 @@ fn transfer_to_source_faults_drop_answer_before_and_after_put_and_kill_between_p
             "{moved_key} should be gone from own"
         );
     }
+
+    // Also verify non-JSON multi-task remote move emits stderr progress (`moved 2 of 2`).
+    ok(&m.mac(), &["--project", "own", "add", "Progress 1"]);
+    ok(&m.mac(), &["--project", "own", "add", "Progress 2"]);
+    let prog_ran = run(
+        &m.mac(),
+        &[
+            "--project",
+            "own",
+            "transfer",
+            "OWN-14",
+            "OWN-15",
+            "--to",
+            "studio/work",
+        ],
+    );
+    assert!(prog_ran.ok, "{}", prog_ran.err);
+    assert!(
+        prog_ran.err.contains("moved 2 of 2"),
+        "expected stderr progress line, got: {}",
+        prog_ran.err
+    );
 
     // 6) `--cancel` over a source: unreachable server refuses naming `--cancel --leave-copy`;
     //    reachable server removes untouched copy in ONE conditional DELETE (zero GETs)!

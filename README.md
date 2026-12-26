@@ -159,9 +159,10 @@ without leaking names if the server hides the destination project), prints `<OLD
 mutating commands on an old key refuse and name its new location.
 
 Each transfer writes a crash-safe intent under `<cadet home>/transfers/` before modifying the
-target or source. If interrupted or disconnected at any point, re-running the same `cadet transfer`
-command finishes it without creating duplicate copies or overwriting unrelated tasks; while open,
-the source task cannot be changed or claimed, `cadet doctor` reports the open transfer, and `cadet
+target or source. Moving tasks to a server goes task by task (printing progress to stderr for
+multi-task moves), so each task is verified on the server before its local copy is removed. If
+interrupted or disconnected at any point, re-running the same `cadet transfer` command finishes it
+without creating duplicate copies or overwriting unrelated tasks; while open, the source task cannot be changed or claimed, `cadet doctor` reports the open transfer, and `cadet
 transfer --cancel <KEY>` rolls back an unfinished move whose source is still intact and whose target
 copy has not been edited (pass `--cancel --leave-copy <KEY>` if the target project or server is
 gone or unreachable and you need to close the transfer and keep the source). `cadet undo` refuses

@@ -455,6 +455,9 @@ pub(crate) fn run(
                 source_path,
                 resuming,
             } => {
+                if let Some(intent) = resuming.as_deref() {
+                    cadet_app::check_resume_state_option(intent, args.state.as_deref())?;
+                }
                 let effective_state = args.state.as_deref().or_else(|| {
                     resuming
                         .as_deref()
@@ -478,6 +481,7 @@ pub(crate) fn run(
             }
             SourceItem::ResumeSourceRemoved { intent } => {
                 let intent = *intent;
+                cadet_app::check_resume_state_option(&intent, args.state.as_deref())?;
                 let target_task = match intent.target_task.as_ref() {
                     Some(saved) => saved.to_task()?,
                     None => {
@@ -642,13 +646,29 @@ pub(crate) fn run(
 
     let json = args.json;
     let target_id = target.id.clone();
+    let is_remote_target = target.backend == BackendKind::Remote;
+    let total_items = plan.items.len();
+    let mut completed = 0usize;
+    let mut last_progress = std::time::Instant::now();
     let mut stdout_err: Option<std::io::Error> = None;
     let mut report = execute_transfer_plan(&runner, &plan, &options, |done| {
-        if !json
-            && stdout_err.is_none()
-            && let Err(e) = output::write_stdout_line(&format_transferred_line(&target_id, done))
-        {
-            stdout_err = Some(e);
+        completed += 1;
+        if !json {
+            if stdout_err.is_none()
+                && let Err(e) =
+                    output::write_stdout_line(&format_transferred_line(&target_id, done))
+            {
+                stdout_err = Some(e);
+            }
+            if is_remote_target
+                && total_items > 1
+                && (completed.is_multiple_of(20)
+                    || completed == total_items
+                    || last_progress.elapsed() >= std::time::Duration::from_secs(3))
+            {
+                output::write_stderr_line(&format!("moved {completed} of {total_items}"));
+                last_progress = std::time::Instant::now();
+            }
         }
     });
 
