@@ -587,6 +587,54 @@ impl QuickCreateView {
         &self.selected_tags
     }
 
+    pub fn sync_projects(
+        &mut self,
+        projects: Vec<CreateProjectOption>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if projects.is_empty() {
+            for proj in &mut self.projects {
+                proj.config = None;
+                proj.error = Some(format!("Project `{}` is no longer available.", proj.id));
+            }
+            cx.notify();
+            return;
+        }
+        let prev_id = self.selected_project().id.clone();
+        self.projects = projects;
+        if let Some(idx) = self.projects.iter().position(|p| p.id == prev_id) {
+            self.selected_project_idx = idx;
+            if let Some(cfg) = self.projects[idx].config.as_ref()
+                && !cfg.workflow.states.iter().any(|s| s == &self.state)
+            {
+                self.state = cfg.workflow.initial.clone();
+            }
+            self.refresh_due_preview(cx);
+        } else {
+            let fallback = self
+                .projects
+                .iter()
+                .position(|p| p.config.is_some())
+                .unwrap_or(0);
+            self.select_project(fallback, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn can_restore_into_project(&self, project_id: &str) -> Result<usize, String> {
+        let Some(idx) = self.projects.iter().position(|p| p.id == project_id) else {
+            return Err(format!("Project `{project_id}` is no longer available."));
+        };
+        if self.projects[idx].config.is_none() {
+            return Err(self.projects[idx]
+                .error
+                .clone()
+                .unwrap_or_else(|| format!("Project `{project_id}` is not available.")));
+        }
+        Ok(idx)
+    }
+
     pub fn restore_failed_draft(
         &mut self,
         idx: usize,
@@ -596,16 +644,27 @@ impl QuickCreateView {
         if idx >= self.failed_more_drafts.len() {
             return;
         }
+        let project_idx = match self
+            .can_restore_into_project(&self.failed_more_drafts[idx].snapshot.project_id)
+        {
+            Ok(project_idx) => project_idx,
+            Err(reason) => {
+                self.form_error = Some(reason);
+                self.status_notice = None;
+                cx.notify();
+                return;
+            }
+        };
         let target = if self.has_form_text(cx) {
             let current = FailedCreateDraft {
                 snapshot: self.capture_snapshot(cx),
-                error: "Swapped from form".to_string(),
+                error: "Set aside when you restored another draft".to_string(),
             };
             std::mem::replace(&mut self.failed_more_drafts[idx], current)
         } else {
             self.failed_more_drafts.remove(idx)
         };
-        self.apply_snapshot(target.snapshot, true, window, cx);
+        self.apply_snapshot(target.snapshot, project_idx, true, window, cx);
         self.form_error = None;
         self.status_notice = None;
         cx.notify();
@@ -666,14 +725,27 @@ impl QuickCreateView {
     fn apply_snapshot(
         &mut self,
         snapshot: SentCreateSnapshot,
+        project_idx: usize,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.selected_project().id != snapshot.project_id {
-            self.select_project_by_id(&snapshot.project_id, window, cx);
+        if self.selected_project_idx != project_idx {
+            self.select_project(project_idx, window, cx);
         }
-        self.state = snapshot.state;
+        let valid_state = self.projects[project_idx]
+            .config
+            .as_ref()
+            .is_some_and(|c| c.workflow.states.iter().any(|s| s == &snapshot.state));
+        if valid_state {
+            self.state = snapshot.state;
+        } else {
+            self.state = self.projects[project_idx]
+                .config
+                .as_ref()
+                .map(|c| c.workflow.initial.clone())
+                .unwrap_or_else(|| "todo".to_string());
+        }
         self.priority = snapshot.priority;
         self.literal = snapshot.literal;
         self.no_due = snapshot.no_due;
@@ -898,8 +970,19 @@ impl QuickCreateView {
         let may_focus = focus && self.question.is_none();
         if let Some(sent) = self.pending_more_draft.take() {
             if !self.has_form_text(cx) {
-                self.apply_snapshot(sent, may_focus, window, cx);
-                self.form_error = Some(err);
+                match self.can_restore_into_project(&sent.project_id) {
+                    Ok(project_idx) => {
+                        self.apply_snapshot(sent, project_idx, may_focus, window, cx);
+                        self.form_error = Some(err);
+                    }
+                    Err(unavailable) => {
+                        self.failed_more_drafts.push(FailedCreateDraft {
+                            snapshot: sent,
+                            error: err,
+                        });
+                        self.form_error = Some(unavailable);
+                    }
+                }
             } else {
                 self.failed_more_drafts.push(FailedCreateDraft {
                     snapshot: sent,

@@ -817,3 +817,83 @@ fn due_picker_unreadable_date_stays_open_unless_arrow_pressed(cx: &mut TestAppCo
                 == Some("2026-08-11")
         });
 }
+
+#[gpui::test]
+fn body_edit_cmd_enter_with_preferences_open_returns_focus_to_page(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    let _prefs = Preferences::open(&mut app.desk, cx, WindowCommand::AddSource);
+    app.open_task(OWN, "local task");
+    app.enter_body_edit();
+    app.type_text("updated ");
+
+    app.desk.keys("cmd-enter");
+    app.desk.wait("save to succeed and exit edit mode", |w| {
+        w.active_requests() == 0 && w.detail_editor().is_some_and(|e| !e.body_editing())
+    });
+    assert!(!app.body_focused());
+
+    app.desk.keys("x");
+    app.desk.wait("page shortcut marks task done", |w| {
+        state_of(w, OWN, "local task") == Some("done".to_string())
+    });
+}
+
+#[gpui::test]
+fn create_more_refuses_restore_when_project_is_removed(cx: &mut TestAppContext) {
+    let mut app = App::with_remote(cx);
+    app.desk
+        .act(|w, window, cx| w.open_quick_create(window, cx));
+    let form = app
+        .desk
+        .read(|w| w.quick_create_view())
+        .expect("quick create open");
+    app.desk.cx.update(|window, cx| {
+        form.update(cx, |f, cx| {
+            f.select_project_by_id(WORK, window, cx);
+            f.set_create_more(true, cx);
+        });
+    });
+
+    app.type_text("Orphan draft");
+    app.machines.set_mode(Mode::Held);
+    app.desk.keys("cmd-enter");
+
+    app.type_text("Local task");
+    app.machines.set_mode(Mode::WorkBusy);
+    app.desk
+        .wait("failing create to settle", |w| w.active_requests() == 0);
+    assert_eq!(
+        form.read_with(&app.desk.cx, |f, _| f.failed_draft_titles()),
+        vec!["Orphan draft".to_string()]
+    );
+
+    let service = CadetService::new(app.machines.mac());
+    service.remove_source("studio").unwrap();
+    app.desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    app.desk.wait("source removal reflected in workspace", |w| {
+        w.model().project_snapshot(WORK).is_none()
+    });
+    assert_eq!(
+        form.read_with(&app.desk.cx, |f, _| f.selected_project_id().to_string()),
+        OWN
+    );
+
+    app.desk.click("create-restore-draft-0");
+    assert_eq!(
+        form.read_with(&app.desk.cx, |f, cx| f
+            .title_input()
+            .read(cx)
+            .value()
+            .to_string()),
+        "Local task",
+        "manual Restore must refuse and keep newer text untouched when project is gone"
+    );
+    assert_eq!(
+        form.read_with(&app.desk.cx, |f, _| f.failed_draft_titles()),
+        vec!["Orphan draft".to_string()]
+    );
+    assert!(
+        form.read_with(&app.desk.cx, |f, _| f.form_error().map(String::from))
+            .is_some_and(|e| e.contains("no longer available"))
+    );
+}

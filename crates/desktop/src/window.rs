@@ -2260,20 +2260,8 @@ impl CadetWindow {
         );
     }
 
-    pub fn open_quick_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(active) = &self.active_quick_create
-            && let Some(view) = active.view.upgrade()
-        {
-            let title_input = view.read(cx).title_input().clone();
-            title_input.update(cx, |input, cx| input.focus(window, cx));
-            return;
-        }
-        if !self.model.workspace_loaded {
-            self.pending_quick_create_on_load = true;
-            return;
-        }
-        let projects: Vec<CreateProjectOption> = self
-            .model
+    fn create_project_options(&self) -> Vec<CreateProjectOption> {
+        self.model
             .snapshot
             .projects
             .iter()
@@ -2293,7 +2281,29 @@ impl CadetWindow {
                     .or_else(|| self.model.edit_block(&proj.project.id)),
                 existing_tags: self.model.project_tags(&proj.project.id),
             })
-            .collect();
+            .collect()
+    }
+
+    fn sync_quick_create_projects(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.quick_create_view() {
+            let projects = self.create_project_options();
+            view.update(cx, |v, cx| v.sync_projects(projects, window, cx));
+        }
+    }
+
+    pub fn open_quick_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = &self.active_quick_create
+            && let Some(view) = active.view.upgrade()
+        {
+            let title_input = view.read(cx).title_input().clone();
+            title_input.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        if !self.model.workspace_loaded {
+            self.pending_quick_create_on_load = true;
+            return;
+        }
+        let projects = self.create_project_options();
         if projects.is_empty() {
             self.show_toast(
                 "No projects registered. Run `cadet project add` first.",
@@ -3819,7 +3829,10 @@ impl CadetWindow {
                 name,
                 requested,
                 result,
-            } => self.handle_source_refreshed(&name, requested, result, cx),
+            } => {
+                self.handle_source_refreshed(&name, requested, result, cx);
+                self.sync_quick_create_projects(window, cx);
+            }
             WorkerEvent::SourceSaved { name, result } => {
                 if result.is_ok() {
                     self.ask_sources_again();
@@ -3847,6 +3860,7 @@ impl CadetWindow {
                     self.ask_new_sources(cx);
                     self.sync_watcher_roots();
                     self.schedule_grace_timer(window, cx);
+                    self.sync_quick_create_projects(window, cx);
                     if let Some(project_id) = self
                         .detail_editor
                         .as_ref()
