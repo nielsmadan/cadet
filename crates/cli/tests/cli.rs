@@ -5679,12 +5679,17 @@ fn local_db_missing_blank_and_stand_in_refuse_with_path_and_recover() {
             line.strip_prefix("cadet")
                 .expect("command starts with cadet")
         );
-        let status = std::process::Command::new("sh")
+        let out = std::process::Command::new("sh")
             .args(["-c", &shell_cmd])
             .env("CADET_HOME", h.home())
-            .status()
+            .stdin(std::process::Stdio::null())
+            .output()
             .unwrap();
-        assert!(status.success(), "{shell_cmd}");
+        assert!(
+            out.status.success(),
+            "{shell_cmd}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
 
     let scratch_dir = h.root.path().join("scratch_work_dir");
