@@ -544,6 +544,7 @@ fn external_markdown_edit_triggers_watcher_refresh_and_preserves_selection(
                 .is_some_and(|p| p.tasks.len() == 2 && !p.known_paths.is_empty())
         })
     });
+    win.read_with(&vcx, |w, _| w.flush_watcher());
 
     vcx.simulate_keystrokes("j");
     vcx.run_until_parked();

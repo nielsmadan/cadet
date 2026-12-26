@@ -1026,6 +1026,12 @@ impl CadetWindow {
         &self.model
     }
 
+    pub fn flush_watcher(&self) {
+        if let Some(watcher) = &self.watcher {
+            watcher.flush();
+        }
+    }
+
     pub fn sidebar_width(&self) -> u16 {
         self.prefs.sidebar_width
     }

@@ -19,20 +19,24 @@ struct WatchedRoot {
 struct WatchState {
     roots: HashMap<String, WatchedRoot>,
     runtime_errors: HashMap<String, String>,
+    sync_errors: HashMap<String, String>,
 }
 
 enum WatchMsg {
     FsEvent(Event),
     FsError(notify::Error),
+    SyncRoots(Vec<(String, PathBuf)>),
+    SetKnownPaths {
+        project_id: String,
+        paths: HashSet<PathBuf>,
+    },
+    Flush(mpsc::Sender<()>),
     Shutdown,
 }
 
 pub struct ProjectWatcher {
-    watcher: Box<dyn Watcher + Send>,
     msg_tx: mpsc::Sender<WatchMsg>,
     state: Arc<Mutex<WatchState>>,
-    watched_paths: HashMap<String, PathBuf>,
-    errors: HashMap<String, String>,
     events_rx: async_channel::Receiver<String>,
     handle: Option<JoinHandle<()>>,
 }
@@ -81,15 +85,12 @@ impl ProjectWatcher {
         let worker_state = Arc::clone(&state);
         let handle = std::thread::Builder::new()
             .name("cadet-watcher".into())
-            .spawn(move || run_debouncer(msg_rx, worker_state, events_tx, debounce))
+            .spawn(move || run_debouncer(watcher, msg_rx, worker_state, events_tx, debounce))
             .expect("failed to spawn cadet-watcher thread");
 
         Ok(Self {
-            watcher,
             msg_tx,
             state,
-            watched_paths: HashMap::new(),
-            errors: HashMap::new(),
             events_rx,
             handle: Some(handle),
         })
@@ -106,91 +107,27 @@ impl ProjectWatcher {
     pub fn errors(&self) -> HashMap<String, String> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut combined = st.runtime_errors.clone();
-        for (id, err) in &self.errors {
+        for (id, err) in &st.sync_errors {
             combined.insert(id.clone(), err.clone());
         }
         combined
     }
 
     pub fn sync_roots(&mut self, roots: Vec<(String, PathBuf)>) {
-        let desired: HashMap<String, (PathBuf, PathBuf)> = roots
-            .into_iter()
-            .map(|(id, raw)| {
-                let canonical = std::fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
-                (id, (canonical, raw))
-            })
-            .collect();
-
-        let to_remove: Vec<String> = self
-            .watched_paths
-            .keys()
-            .filter(|id| !desired.contains_key(*id))
-            .cloned()
-            .collect();
-        for id in to_remove {
-            if let Some(old_path) = self.watched_paths.remove(&id)
-                && !self.watched_paths.values().any(|p| p == &old_path)
-            {
-                let _ = self.watcher.unwatch(&old_path);
-            }
-            self.errors.remove(&id);
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.roots.remove(&id);
-            st.runtime_errors.remove(&id);
-        }
-
-        for (id, (canonical, raw)) in desired {
-            let needs_watch = self.watched_paths.get(&id) != Some(&canonical);
-            if needs_watch {
-                if let Some(old_path) = self.watched_paths.remove(&id)
-                    && !self.watched_paths.values().any(|p| p == &old_path)
-                {
-                    let _ = self.watcher.unwatch(&old_path);
-                }
-                if self.watched_paths.values().any(|p| p == &canonical) {
-                    self.watched_paths.insert(id.clone(), canonical.clone());
-                    self.errors.remove(&id);
-                } else {
-                    match self.watcher.watch(&canonical, RecursiveMode::Recursive) {
-                        Ok(()) => {
-                            self.watched_paths.insert(id.clone(), canonical.clone());
-                            self.errors.remove(&id);
-                        }
-                        Err(err) => {
-                            self.errors.insert(id.clone(), err.to_string());
-                        }
-                    }
-                }
-            }
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if needs_watch {
-                st.runtime_errors.remove(&id);
-            }
-            let known_paths = st
-                .roots
-                .get(&id)
-                .filter(|r| r.root == canonical)
-                .map(|r| r.known_paths.clone())
-                .unwrap_or_default();
-            st.roots.insert(
-                id,
-                WatchedRoot {
-                    root: canonical,
-                    raw_root: raw,
-                    known_paths,
-                },
-            );
-        }
+        let _ = self.msg_tx.send(WatchMsg::SyncRoots(roots));
     }
 
     pub fn set_known_paths(&mut self, project_id: &str, paths: HashSet<PathBuf>) {
-        let normalized: HashSet<PathBuf> = paths
-            .into_iter()
-            .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
-            .collect();
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = st.roots.get_mut(project_id) {
-            entry.known_paths = normalized;
+        let _ = self.msg_tx.send(WatchMsg::SetKnownPaths {
+            project_id: project_id.to_string(),
+            paths,
+        });
+    }
+
+    pub fn flush(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.msg_tx.send(WatchMsg::Flush(tx)).is_ok() {
+            let _ = rx.recv();
         }
     }
 }
@@ -204,12 +141,114 @@ impl Drop for ProjectWatcher {
     }
 }
 
+fn apply_sync_roots(
+    watcher: &mut dyn Watcher,
+    watched_paths: &mut HashMap<String, PathBuf>,
+    state: &Arc<Mutex<WatchState>>,
+    roots: Vec<(String, PathBuf)>,
+) {
+    let desired: HashMap<String, (PathBuf, PathBuf)> = roots
+        .into_iter()
+        .map(|(id, raw)| {
+            let canonical = std::fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
+            (id, (canonical, raw))
+        })
+        .collect();
+
+    let old_unique: HashSet<PathBuf> = watched_paths.values().cloned().collect();
+    let new_unique: HashSet<PathBuf> = desired.values().map(|(c, _)| c.clone()).collect();
+
+    let paths_to_remove: Vec<PathBuf> = old_unique.difference(&new_unique).cloned().collect();
+    let paths_to_add: Vec<PathBuf> = new_unique.difference(&old_unique).cloned().collect();
+
+    let mut add_errors: HashMap<PathBuf, String> = HashMap::new();
+    let mut commit_error: Option<String> = None;
+
+    if !paths_to_remove.is_empty() || !paths_to_add.is_empty() {
+        let mut paths_mut = watcher.paths_mut();
+        for path in &paths_to_remove {
+            let _ = paths_mut.remove(path);
+        }
+        for path in &paths_to_add {
+            if let Err(err) = paths_mut.add(path, RecursiveMode::Recursive) {
+                add_errors.insert(path.clone(), err.to_string());
+            }
+        }
+        if let Err(err) = paths_mut.commit() {
+            commit_error = Some(err.to_string());
+        }
+    }
+
+    let mut next_watched: HashMap<String, PathBuf> = HashMap::new();
+    let mut changed_ids: Vec<String> = Vec::new();
+    let mut next_sync_errors: HashMap<String, String> = HashMap::new();
+
+    if let Some(err) = commit_error {
+        next_sync_errors.insert("_watcher".into(), err);
+    }
+
+    for (id, (canonical, _)) in &desired {
+        if watched_paths.get(id) != Some(canonical) {
+            changed_ids.push(id.clone());
+        }
+        if let Some(err) = add_errors.get(canonical) {
+            next_sync_errors.insert(id.clone(), err.clone());
+        } else {
+            next_watched.insert(id.clone(), canonical.clone());
+        }
+    }
+
+    *watched_paths = next_watched;
+
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    st.sync_errors = next_sync_errors;
+    st.roots.retain(|id, _| desired.contains_key(id));
+    st.runtime_errors
+        .retain(|id, _| id == "_watcher" || desired.contains_key(id));
+    for id in &changed_ids {
+        st.runtime_errors.remove(id);
+    }
+    for (id, (canonical, raw)) in desired {
+        let known_paths = st
+            .roots
+            .get(&id)
+            .filter(|r| r.root == canonical)
+            .map(|r| r.known_paths.clone())
+            .unwrap_or_default();
+        st.roots.insert(
+            id,
+            WatchedRoot {
+                root: canonical,
+                raw_root: raw,
+                known_paths,
+            },
+        );
+    }
+}
+
+fn apply_set_known_paths(
+    state: &Arc<Mutex<WatchState>>,
+    project_id: &str,
+    paths: HashSet<PathBuf>,
+) {
+    let normalized: HashSet<PathBuf> = paths
+        .into_iter()
+        .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
+        .collect();
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = st.roots.get_mut(project_id) {
+        entry.known_paths = normalized;
+    }
+}
+
 fn run_debouncer(
+    mut watcher: Box<dyn Watcher + Send>,
     rx: mpsc::Receiver<WatchMsg>,
     state: Arc<Mutex<WatchState>>,
     tx: async_channel::Sender<String>,
     debounce: Duration,
 ) {
+    let mut watched_paths: HashMap<String, PathBuf> = HashMap::new();
     let mut pending: HashMap<String, Instant> = HashMap::new();
     loop {
         let next_deadline = pending.values().copied().min();
@@ -245,6 +284,15 @@ fn run_debouncer(
                 }
                 WatchMsg::FsError(err) => {
                     record_watch_error(&err, &state);
+                }
+                WatchMsg::SyncRoots(roots) => {
+                    apply_sync_roots(&mut *watcher, &mut watched_paths, &state, roots);
+                }
+                WatchMsg::SetKnownPaths { project_id, paths } => {
+                    apply_set_known_paths(&state, &project_id, paths);
+                }
+                WatchMsg::Flush(done) => {
+                    let _ = done.send(());
                 }
                 WatchMsg::Shutdown => break,
             }
@@ -489,6 +537,7 @@ mod tests {
                 },
             )]),
             runtime_errors: HashMap::new(),
+            sync_errors: HashMap::new(),
         }));
 
         std::fs::create_dir_all(root.join(".obsidian")).unwrap();
@@ -529,8 +578,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut watcher = ProjectWatcher::with_default_debounce().unwrap();
         watcher.sync_roots(vec![("proj".into(), dir.path().to_path_buf())]);
+        watcher.flush();
         assert!(watcher.errors().is_empty());
         watcher.sync_roots(vec![]);
+        watcher.flush();
         assert!(watcher.errors().is_empty());
     }
 
@@ -545,6 +596,7 @@ mod tests {
             ProjectWatcher::new_polling(Duration::from_millis(50), Duration::from_millis(40))
                 .unwrap();
         watcher.sync_roots(vec![("proj".into(), dir.path().to_path_buf())]);
+        watcher.flush();
         assert!(watcher.errors().is_empty());
         let rx = watcher.events();
 
@@ -583,6 +635,7 @@ mod tests {
         );
 
         watcher.set_known_paths("proj", HashSet::from([known.clone()]));
+        watcher.flush();
         std::fs::remove_file(&known).unwrap();
         assert_eq!(
             recv_within(&rx, Duration::from_secs(5)).as_deref(),
@@ -614,6 +667,7 @@ mod tests {
                 },
             )]),
             runtime_errors: HashMap::new(),
+            sync_errors: HashMap::new(),
         }));
 
         std::fs::create_dir_all(real_root.join("sub")).unwrap();
@@ -656,7 +710,13 @@ mod tests {
         let (ev_tx, ev_rx) = async_channel::bounded(4);
         let state_for_thread = Arc::clone(&state);
         let handle = std::thread::spawn(move || {
-            run_debouncer(msg_rx, state_for_thread, ev_tx, Duration::from_millis(5));
+            run_debouncer(
+                Box::new(notify::NullWatcher),
+                msg_rx,
+                state_for_thread,
+                ev_tx,
+                Duration::from_millis(5),
+            );
         });
         msg_tx
             .send(WatchMsg::FsEvent(ev(alias_root.join("sub/deleted.md"))))
@@ -683,6 +743,7 @@ mod tests {
             ("p2".into(), dir.path().to_path_buf()),
         ]);
         watcher.sync_roots(vec![("p2".into(), dir.path().to_path_buf())]);
+        watcher.flush();
         assert!(watcher.errors().is_empty());
         let rx = watcher.events();
 
@@ -695,5 +756,130 @@ mod tests {
             recv_within(&rx, Duration::from_secs(5)).as_deref(),
             Some("p2")
         );
+    }
+
+    #[test]
+    fn sync_roots_batches_path_mutations_and_skips_unchanged_syncs() {
+        use notify::{EventHandler, PathsMut, WatcherKind};
+
+        #[derive(Default)]
+        struct BatchStats {
+            commits: usize,
+            added: Vec<PathBuf>,
+            removed: Vec<PathBuf>,
+            fail_on: Option<PathBuf>,
+        }
+
+        struct RecordingWatcher {
+            stats: Arc<Mutex<BatchStats>>,
+        }
+
+        struct RecordingPathsMut<'a> {
+            stats: &'a Arc<Mutex<BatchStats>>,
+        }
+
+        impl PathsMut for RecordingPathsMut<'_> {
+            fn add(&mut self, path: &Path, _mode: RecursiveMode) -> notify::Result<()> {
+                let mut st = self.stats.lock().unwrap();
+                if st.fail_on.as_deref() == Some(path) {
+                    return Err(notify::Error::path_not_found().add_path(path.to_path_buf()));
+                }
+                st.added.push(path.to_path_buf());
+                Ok(())
+            }
+
+            fn remove(&mut self, path: &Path) -> notify::Result<()> {
+                self.stats.lock().unwrap().removed.push(path.to_path_buf());
+                Ok(())
+            }
+
+            fn commit(self: Box<Self>) -> notify::Result<()> {
+                self.stats.lock().unwrap().commits += 1;
+                Ok(())
+            }
+        }
+
+        impl Watcher for RecordingWatcher {
+            fn new<F: EventHandler>(_eh: F, _cfg: Config) -> notify::Result<Self> {
+                unreachable!()
+            }
+
+            fn watch(&mut self, _path: &Path, _mode: RecursiveMode) -> notify::Result<()> {
+                panic!("sync_roots must batch via paths_mut instead of calling watch directly");
+            }
+
+            fn unwatch(&mut self, _path: &Path) -> notify::Result<()> {
+                panic!("sync_roots must batch via paths_mut instead of calling unwatch directly");
+            }
+
+            fn paths_mut<'me>(&'me mut self) -> Box<dyn PathsMut + 'me> {
+                Box::new(RecordingPathsMut { stats: &self.stats })
+            }
+
+            fn kind() -> WatcherKind {
+                WatcherKind::NullWatcher
+            }
+        }
+
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let dir3 = tempfile::tempdir().unwrap();
+        let missing = dir3.path().join("does-not-exist");
+
+        let stats = Arc::new(Mutex::new(BatchStats {
+            fail_on: Some(missing.clone()),
+            ..Default::default()
+        }));
+        let stats_for_factory = Arc::clone(&stats);
+        let mut watcher = ProjectWatcher::with_factory(Duration::from_millis(50), move |_| {
+            Ok(Box::new(RecordingWatcher {
+                stats: stats_for_factory,
+            }) as Box<dyn Watcher + Send>)
+        })
+        .unwrap();
+
+        watcher.sync_roots(vec![
+            ("p1".into(), dir1.path().to_path_buf()),
+            ("p2".into(), dir2.path().to_path_buf()),
+            ("bad".into(), missing.clone()),
+        ]);
+        watcher.flush();
+
+        {
+            let st = stats.lock().unwrap();
+            assert_eq!(st.commits, 1);
+            assert_eq!(st.added.len(), 2);
+            assert!(st.removed.is_empty());
+        }
+        assert_eq!(
+            watcher.errors().keys().cloned().collect::<Vec<_>>(),
+            vec!["bad"]
+        );
+
+        watcher.sync_roots(vec![
+            ("p1".into(), dir1.path().to_path_buf()),
+            ("p2".into(), dir2.path().to_path_buf()),
+        ]);
+        watcher.flush();
+
+        {
+            let st = stats.lock().unwrap();
+            assert_eq!(st.commits, 1);
+            assert!(st.removed.is_empty());
+        }
+        assert!(watcher.errors().is_empty());
+
+        watcher.sync_roots(vec![
+            ("p2".into(), dir2.path().to_path_buf()),
+            ("p3".into(), dir3.path().to_path_buf()),
+        ]);
+        watcher.flush();
+
+        {
+            let st = stats.lock().unwrap();
+            assert_eq!(st.commits, 2);
+            assert_eq!(st.removed.len(), 1);
+            assert_eq!(st.added.len(), 3);
+        }
     }
 }
