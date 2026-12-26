@@ -9,6 +9,13 @@ fn wrong(field: &str, expected: &str) -> CoreError {
     }
 }
 
+fn wrong_value(field: &str, expected: &str, value: &str) -> CoreError {
+    CoreError::FieldType {
+        field: field.to_string(),
+        expected: format!("{expected} (got `{value}`)"),
+    }
+}
+
 /// Rejects a line break in a value that has to occupy exactly one line.
 ///
 /// Frontmatter is line-oriented: a value carrying a newline does not merely
@@ -33,24 +40,28 @@ pub fn parse_field_value(def: &FieldDef, raw: &str) -> Result<FieldValue, CoreEr
             reject_newlines(&def.name, v)?;
             FieldValue::Str(v.to_string())
         }
-        FieldType::Int => {
-            FieldValue::Int(v.parse().map_err(|_| wrong(&def.name, "a whole number"))?)
-        }
+        FieldType::Int => FieldValue::Int(
+            v.parse()
+                .map_err(|_| wrong_value(&def.name, "a whole number", v))?,
+        ),
         FieldType::Float => {
-            let f: f64 = v.parse().map_err(|_| wrong(&def.name, "a number"))?;
+            let f: f64 = v
+                .parse()
+                .map_err(|_| wrong_value(&def.name, "a number", v))?;
             if !f.is_finite() {
-                return Err(wrong(&def.name, "a finite number"));
+                return Err(wrong_value(&def.name, "a finite number", v));
             }
             FieldValue::Float(f)
         }
         FieldType::Bool => match v.to_ascii_lowercase().as_str() {
             "true" | "yes" | "y" | "1" => FieldValue::Bool(true),
             "false" | "no" | "n" | "0" => FieldValue::Bool(false),
-            _ => return Err(wrong(&def.name, "true or false")),
+            _ => return Err(wrong_value(&def.name, "true or false", v)),
         },
         FieldType::Date | FieldType::DateTime => {
+            reject_newlines(&def.name, v)?;
             if !is_date_like(v) {
-                return Err(wrong(&def.name, "a date such as 2026-08-10"));
+                return Err(wrong_value(&def.name, "a date such as 2026-08-10", v));
             }
             FieldValue::Date(v.to_string())
         }
@@ -59,7 +70,11 @@ pub fn parse_field_value(def: &FieldDef, raw: &str) -> Result<FieldValue, CoreEr
             if choices.iter().any(|c| c == v) {
                 FieldValue::Str(v.to_string())
             } else {
-                return Err(wrong(&def.name, &format!("one of: {}", choices.join(", "))));
+                return Err(wrong_value(
+                    &def.name,
+                    &format!("one of: {}", choices.join(", ")),
+                    v,
+                ));
             }
         }
         FieldType::ListStr => {
@@ -182,6 +197,24 @@ mod tests {
             msg.contains("whole number"),
             "error should say what was expected: {msg}"
         );
+        assert!(msg.contains("soon"), "error should name the value: {msg}");
+
+        for (d, raw) in [
+            (def("score", FieldType::Float), "bogus"),
+            (def("score", FieldType::Float), "inf"),
+            (def("flag", FieldType::Bool), "maybe"),
+            (def("when", FieldType::Date), "tomorrow"),
+            (
+                def("size", FieldType::Enum(vec!["s".into(), "m".into()])),
+                "xl",
+            ),
+        ] {
+            let msg = parse_field_value(&d, raw).unwrap_err().to_string();
+            assert!(
+                msg.contains(&d.name) && msg.contains(raw),
+                "error should name field and value: {msg}"
+            );
+        }
     }
 
     #[test]
@@ -378,5 +411,15 @@ mod tests {
             parse_field_value(&def("when", FieldType::DateTime), "2026-08-10 14:30:00").unwrap(),
             FieldValue::Date("2026-08-10 14:30:00".into())
         );
+    }
+
+    #[test]
+    fn date_and_datetime_reject_newlines() {
+        for ty in [FieldType::Date, FieldType::DateTime] {
+            let err =
+                parse_field_value(&def("when", ty), "2026-08-10 14:30\nstate: done").unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("when") && msg.contains("newlines"), "{msg}");
+        }
     }
 }

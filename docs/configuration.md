@@ -380,7 +380,7 @@ required = false
   project's prefix refuses a prefix already used (case-insensitively) by another project of this
   Cadet home (projects of a source do not count); `cadet doctor` reports any shared prefixes from
   older homes or attached projects. Changing it later leaves existing tasks on the old
-  prefix, which `validate_task` then rejects on write
+  prefix, which `validate_task` / `validate_task_edit` then rejects on write
   ([limitations.md](limitations.md#configuration-and-commands)).
 - **`[tasks]`** is parsed but not applied ([storage.md](storage.md#which-files-are-tasks)).
 - **`[workflow]`**: `states` in display order (`cadet ls` groups by it); `initial` for new
@@ -405,6 +405,12 @@ required = false
   `uid`, `key`, `title`, `state`, `created`, `updated`, `due`, `priority`, `tags`, `body`,
   `renumbered_from`, `possible_duplicate_of`, `depends_on`. Existing projects that declared
   a custom `depends_on` must [rename that field before upgrading](storage.md#upgrading-a-custom-depends_on-field).
+  Creating a task or transferring one into a project checks every declared and required field in
+  full (`validate_task`). Editing an existing task checks title, key prefix, workflow state, and
+  tags, and of the declared fields only those that changed between the old and new task, including
+  a removed required field (`validate_task_edit`), so a pre-existing invalid value or newly added
+  required field does not block claiming, moving, completing, linking, or repairing one field at a
+  time.
 
 `cadet done` moves a task to the state literally named `done`, so it fails in a workflow that
 does not declare one; `cadet mv <key> <state>` works with any workflow

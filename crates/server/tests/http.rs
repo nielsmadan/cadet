@@ -1134,3 +1134,59 @@ async fn http_configured_storage_transfer_lookup_returns_live_hidden_and_deleted
         TransferLookupResponse::Deleted { ref project, ref key, .. } if project == "b" && key == "BBB-9"
     ));
 }
+
+#[tokio::test]
+async fn standalone_rejects_bad_due_default_in_project_create_and_config_update() {
+    let storage = Arc::new(SqliteStorage::open_in_memory(3600).unwrap());
+    let addr = spawn_server(storage, 2 * 1024 * 1024).await;
+    let auth = [("Authorization", format!("Bearer {TEST_TOKEN}"))];
+    let auth_ref: Vec<(&str, &str)> = auth.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    let good_toml = "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+                     [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n";
+    let bad_toml = format!("{good_toml}\n[defaults]\ndue = \"7日\"\n");
+
+    let create_bad = send(
+        addr,
+        "POST",
+        "/v1/projects",
+        &auth_ref,
+        &serde_json::to_string(&CreateProjectRequest {
+            id: "p".into(),
+            config_toml: bad_toml.clone(),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(create_bad.status, 400, "{}", create_bad.body);
+    assert!(create_bad.body.contains("due"), "{}", create_bad.body);
+
+    let create_ok = send(
+        addr,
+        "POST",
+        "/v1/projects",
+        &auth_ref,
+        &serde_json::to_string(&CreateProjectRequest {
+            id: "p".into(),
+            config_toml: good_toml.into(),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(create_ok.status, 201, "{}", create_ok.body);
+
+    let update_bad = send(
+        addr,
+        "PUT",
+        "/v1/projects/p/config",
+        &auth_ref,
+        &serde_json::to_string(&UpdateProjectConfigRequest {
+            config_toml: bad_toml,
+            expected_version: Some(1),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(update_bad.status, 400, "{}", update_bad.body);
+    assert!(update_bad.body.contains("due"), "{}", update_bad.body);
+}

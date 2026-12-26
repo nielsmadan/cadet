@@ -1678,3 +1678,437 @@ fn merge_text_refuses_non_task_and_changed_uid_with_and_without_concurrent_chang
     assert!(matches!(err, BackendError::Refused(_)), "{err:?}");
     assert_eq!(std::fs::read(&crlf_path).unwrap(), crlf.as_bytes());
 }
+
+#[test]
+fn odd_yaml_field_values_read_cleanly_and_survive_unrelated_writes_byte_for_byte() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("project.toml"),
+        r#"
+[project]
+id = "t"
+name = "Test"
+prefix = "T"
+
+[workflow]
+states = ["todo", "doing", "done"]
+initial = "todo"
+terminal = ["done"]
+
+[[fields]]
+name = "owner"
+type = "str"
+
+[[fields]]
+name = "empty_int"
+type = "int"
+
+[[fields]]
+name = "null_int"
+type = "int"
+
+[[fields]]
+name = "tilde_float"
+type = "float"
+
+[[fields]]
+name = "comment_only_str"
+type = "str"
+
+[[fields]]
+name = "quoted_null_str"
+type = "str"
+
+[[fields]]
+name = "quoted_empty_str"
+type = "str"
+
+[[fields]]
+name = "quoted_tilde_str"
+type = "str"
+
+[[fields]]
+name = "quoted_bool_str"
+type = "str"
+
+[[fields]]
+name = "hash_str"
+type = "str"
+
+[[fields]]
+name = "hash_text"
+type = "text"
+
+[[fields]]
+name = "null_title_str"
+type = "str"
+
+[[fields]]
+name = "null_upper_str"
+type = "str"
+
+[[fields]]
+name = "commented_int"
+type = "int"
+
+[[fields]]
+name = "commented_float"
+type = "float"
+
+[[fields]]
+name = "nan_float"
+type = "float"
+
+[[fields]]
+name = "inf_float"
+type = "float"
+
+[[fields]]
+name = "bool_title"
+type = "bool"
+
+[[fields]]
+name = "bool_upper"
+type = "bool"
+
+[[fields]]
+name = "bool_false_title"
+type = "bool"
+
+[[fields]]
+name = "bool_false_upper"
+type = "bool"
+
+[[fields]]
+name = "commented_date"
+type = "date"
+
+[[fields]]
+name = "commented_dt"
+type = "datetime"
+
+[[fields]]
+name = "commented_enum"
+type = "enum"
+values = ["s", "m", "l"]
+
+[[fields]]
+name = "hash_enum"
+type = "enum"
+values = ["foo #bar", "m"]
+
+[[fields]]
+name = "null_list"
+type = "list<string>"
+
+[[fields]]
+name = "hash_list"
+type = "list<string>"
+
+[[fields]]
+name = "bad_int"
+type = "int"
+
+[[fields]]
+name = "req_empty"
+type = "int"
+required = true
+
+[[fields]]
+name = "req_list_null"
+type = "list<string>"
+required = true
+
+[[fields]]
+name = "req_list_tilde"
+type = "list<string>"
+required = true
+"#,
+    )
+    .unwrap();
+    let b = MarkdownBackend::new(d.path().to_path_buf());
+    let uid = TaskUid::generate();
+    let path = d.path().join("odd.md");
+    let before = format!(
+        "---\n\
+uid: {}\n\
+key: T-1\n\
+title: \"Odd values\"\n\
+state: todo\n\
+created: 2026-01-01T00:00:00Z\n\
+updated: 2026-01-01T00:00:00Z\n\
+empty_int:\n\
+null_int: null # unset\n\
+tilde_float: ~ # approx\n\
+comment_only_str: # nothing yet\n\
+quoted_null_str: \"null\"\n\
+quoted_empty_str: \"\"\n\
+quoted_tilde_str: \"~\"\n\
+quoted_bool_str: \"True\"\n\
+hash_str: Fix #12\n\
+hash_text: Check #99\n\
+null_title_str: Null\n\
+null_upper_str: NULL\n\
+commented_int: 5 # hours\n\
+commented_float: 1.5 # weight\n\
+nan_float: nan\n\
+inf_float: inf\n\
+bool_title: True # reviewed\n\
+bool_upper: TRUE\n\
+bool_false_title: False\n\
+bool_false_upper: FALSE # no\n\
+commented_date: 2026-08-10 # Q3\n\
+commented_dt: 2026-08-10T12:00:00Z # utc\n\
+commented_enum: \"m\" # medium\n\
+hash_enum: foo #bar\n\
+null_list: ~\n\
+hash_list:\n\
+  - fix #12\n\
+  - beta\n\
+bad_int: 3h\n\
+req_empty:\n\
+req_list_null: null\n\
+req_list_tilde: ~\n\
+---\n\
+\n\
+Body stays.\n",
+        uid.as_str()
+    );
+    std::fs::write(&path, &before).unwrap();
+
+    let got = b.get(uid.clone()).unwrap().unwrap();
+    assert!(!got.fields.contains_key("empty_int"));
+    assert!(!got.fields.contains_key("null_int"));
+    assert!(!got.fields.contains_key("tilde_float"));
+    assert_eq!(
+        got.fields.get("comment_only_str"),
+        Some(&FieldValue::Str("# nothing yet".into()))
+    );
+    assert!(!got.fields.contains_key("null_list"));
+    assert!(!got.fields.contains_key("null_title_str"));
+    assert!(!got.fields.contains_key("null_upper_str"));
+    assert_eq!(
+        got.fields.get("quoted_null_str"),
+        Some(&FieldValue::Str("null".into()))
+    );
+    assert_eq!(
+        got.fields.get("quoted_empty_str"),
+        Some(&FieldValue::Str("".into()))
+    );
+    assert_eq!(
+        got.fields.get("quoted_tilde_str"),
+        Some(&FieldValue::Str("~".into()))
+    );
+    assert_eq!(
+        got.fields.get("quoted_bool_str"),
+        Some(&FieldValue::Str("True".into()))
+    );
+    assert_eq!(
+        got.fields.get("hash_str"),
+        Some(&FieldValue::Str("Fix #12".into()))
+    );
+    assert_eq!(
+        got.fields.get("hash_text"),
+        Some(&FieldValue::Str("Check #99".into()))
+    );
+    assert_eq!(got.fields.get("commented_int"), Some(&FieldValue::Int(5)));
+    assert_eq!(
+        got.fields.get("commented_float"),
+        Some(&FieldValue::Float(1.5))
+    );
+    assert_eq!(
+        got.fields.get("nan_float"),
+        Some(&FieldValue::Str("nan".into()))
+    );
+    assert_eq!(
+        got.fields.get("inf_float"),
+        Some(&FieldValue::Str("inf".into()))
+    );
+    assert_eq!(got.fields.get("bool_title"), Some(&FieldValue::Bool(true)));
+    assert_eq!(got.fields.get("bool_upper"), Some(&FieldValue::Bool(true)));
+    assert_eq!(
+        got.fields.get("bool_false_title"),
+        Some(&FieldValue::Bool(false))
+    );
+    assert_eq!(
+        got.fields.get("bool_false_upper"),
+        Some(&FieldValue::Bool(false))
+    );
+    assert_eq!(
+        got.fields.get("commented_date"),
+        Some(&FieldValue::Date("2026-08-10".into()))
+    );
+    assert_eq!(
+        got.fields.get("commented_dt"),
+        Some(&FieldValue::Date("2026-08-10T12:00:00Z".into()))
+    );
+    assert_eq!(
+        got.fields.get("commented_enum"),
+        Some(&FieldValue::Str("m".into()))
+    );
+    assert_eq!(
+        got.fields.get("hash_enum"),
+        Some(&FieldValue::Str("foo #bar".into()))
+    );
+    assert_eq!(
+        got.fields.get("hash_list"),
+        Some(&FieldValue::List(vec!["fix #12".into(), "beta".into()]))
+    );
+    assert_eq!(
+        got.fields.get("bad_int"),
+        Some(&FieldValue::Str("3h".into()))
+    );
+    assert_eq!(
+        got.fields.get("req_empty"),
+        Some(&FieldValue::Str("".into()))
+    );
+    assert_eq!(
+        got.fields.get("req_list_null"),
+        Some(&FieldValue::List(vec!["null".into()]))
+    );
+    assert_eq!(
+        got.fields.get("req_list_tilde"),
+        Some(&FieldValue::List(vec!["~".into()]))
+    );
+
+    let extras = b.transfer_extras(uid.clone()).unwrap();
+    assert!(
+        !extras.iter().any(|e| e.name == "commented_enum"),
+        "commented typed scalar should not be reported as non-scalar: {extras:?}"
+    );
+
+    let mut moved = got.clone();
+    moved.state = "doing".into();
+    moved.updated = "2026-02-02T00:00:00Z".parse().unwrap();
+    b.put(moved.clone(), Some(revision(&got)), PutOptions::default())
+        .unwrap();
+
+    let after_move = std::fs::read_to_string(&path).unwrap();
+    let expected_move = before.replace("state: todo\n", "state: doing\n").replace(
+        "updated: 2026-01-01T00:00:00Z\n",
+        "updated: 2026-02-02T00:00:00Z\n",
+    );
+    assert_eq!(after_move, expected_move);
+
+    let mut set_one = moved.clone();
+    set_one
+        .fields
+        .insert("empty_int".into(), FieldValue::Int(7));
+    set_one.updated = "2026-03-03T00:00:00Z".parse().unwrap();
+    b.put(
+        set_one,
+        Some(revision(&moved)),
+        PutOptions {
+            set: std::collections::BTreeSet::from(["empty_int".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let after_set = std::fs::read_to_string(&path).unwrap();
+    let expected_set = expected_move
+        .replace("empty_int:\n", "empty_int: 7\n")
+        .replace(
+            "updated: 2026-02-02T00:00:00Z\n",
+            "updated: 2026-03-03T00:00:00Z\n",
+        );
+    assert_eq!(after_set, expected_set);
+}
+
+#[test]
+fn owner_empty_and_null_stay_present_and_unsafe_for_ownership() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("project.toml"),
+        "[project]\nid = \"t\"\nname = \"Test\"\nprefix = \"T\"\n\
+         [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\n\
+         [[fields]]\nname = \"owner\"\ntype = \"str\"\nrequired = false\n",
+    )
+    .unwrap();
+    let b = MarkdownBackend::new(d.path().to_path_buf());
+    let unsafe_cases = [
+        ("owner:", ""),
+        ("owner: null", "null"),
+        ("owner: NULL", "NULL"),
+        ("owner: Null", "Null"),
+        ("owner: ~", "~"),
+        ("owner: \"\"", ""),
+        ("owner: # note", "# note"),
+        ("owner: null # note", "null # note"),
+        ("owner: ~ # note", "~ # note"),
+        ("owner: \"\" # note", "\"\" # note"),
+    ];
+    for (idx, (line, expected_str)) in unsafe_cases.into_iter().enumerate() {
+        let uid = TaskUid::generate();
+        let path = d.path().join(format!("task-{idx}.md"));
+        std::fs::write(
+            &path,
+            format!(
+                "---\nuid: {}\nkey: T-{}\ntitle: \"x\"\nstate: todo\n{line}\n---\n",
+                uid.as_str(),
+                idx + 1
+            ),
+        )
+        .unwrap();
+        let task = b.get(uid.clone()).unwrap().unwrap();
+        assert_eq!(
+            task.fields.get("owner"),
+            Some(&FieldValue::Str(expected_str.into())),
+            "`{line}` must not read as absent for owner"
+        );
+        assert!(
+            matches!(
+                b.check_ownership(uid.clone()),
+                Err(BackendError::UnsafeOwnership(_))
+            ),
+            "`{line}` must stay unsafe for ownership"
+        );
+    }
+    for (idx, line) in ["owner: alice # note", "owner: \"alice\" # note"]
+        .into_iter()
+        .enumerate()
+    {
+        let uid = TaskUid::generate();
+        let path = d.path().join(format!("owned-{idx}.md"));
+        std::fs::write(
+            &path,
+            format!(
+                "---\nuid: {}\nkey: T-{}\ntitle: \"x\"\nstate: todo\n{line}\n---\n",
+                uid.as_str(),
+                100 + idx
+            ),
+        )
+        .unwrap();
+        assert!(b.check_ownership(uid).is_ok(), "`{line}` should be owned");
+    }
+    assert!(b.unowned_task_uids().unwrap().is_empty());
+}
+
+#[test]
+fn date_and_due_values_with_newlines_are_quoted_instead_of_injecting_lines() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("project.toml"),
+        "[project]\nid = \"t\"\nname = \"Test\"\nprefix = \"T\"\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\n\
+         [[fields]]\nname = \"start\"\ntype = \"date\"\n",
+    )
+    .unwrap();
+    let b = MarkdownBackend::new(d.path().to_path_buf());
+    let mut t = task("Newline check");
+    t.due = Some("2026-08-10\nstate: done".into());
+    t.fields.insert(
+        "start".into(),
+        FieldValue::Date("2026-08-10\npriority: high".into()),
+    );
+    b.put(t.clone(), None, PutOptions::default()).unwrap();
+
+    let raw = std::fs::read_to_string(d.path().join("newline-check.md")).unwrap();
+    assert_eq!(raw.matches("\nstate: ").count(), 1, "{raw}");
+    assert_eq!(raw.matches("\npriority: ").count(), 1, "{raw}");
+    assert!(raw.contains(r#"due: "2026-08-10\nstate: done""#), "{raw}");
+    assert!(
+        raw.contains(r#"start: "2026-08-10\npriority: high""#),
+        "{raw}"
+    );
+}

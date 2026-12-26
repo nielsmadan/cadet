@@ -122,6 +122,18 @@ is deleted.
   bites direct `Backend::put` callers; local-db keeps both
   ([limitations.md](limitations.md#backend-parity)).
 - A blank `due:` reads as no due date.
+- An optional declared field (other than `owner`) whose bare unquoted YAML value is empty, `null`
+  (any ASCII case), or `~` reads as absent while leaving the line in the file until that field is
+  edited. Quoted values (`"null"`, `"~"`, `""`, `"True"`, `"fix #12"`) are never treated as null,
+  empty, or commented. `owner` keeps its stricter rule: an empty, null, or non-scalar `owner` (with
+  or without a trailing YAML comment) stays unsafe for ownership checks.
+- Trailing YAML comments (`# ...` preceded by whitespace outside quotes) are ignored only on `int`,
+  `float`, `bool`, `date`, `datetime`, and `enum` fields. For `enum`, the whole value is checked
+  against the declared variants first so an allowed value containing ` #` still matches. `string`,
+  `text`, and `list<string>` items (including block-list items such as `- fix #12`) keep `#` text
+  intact. Boolean fields accept YAML's `true`/`True`/`TRUE` and `false`/`False`/`FALSE` spellings,
+  and any unparseable boolean or non-finite float (`nan`, `NaN`, `inf`) stays text through the
+  shared `coerce_scalar_field` / `coerce_stored_field` reader.
 
 ## Markdown read and write contract
 
@@ -131,7 +143,7 @@ is deleted.
 
 - Reading a Markdown task never changes the file's bytes.
 - Cadet reads a `due` scalar that names a calendar date as that date's canonical spelling in
-  the task model (`canonical_due_date`, `crates/core/src/due.rs:49`). That covers the extended,
+  the task model (`canonical_due_date`, `crates/core/src/due.rs:48`). That covers the extended,
   basic, and expanded-year ISO 8601 calendar-date spellings (`2026-08-10`, `20260810`,
   `+002026-08-10`), unpadded forms such as `2026-8-10`, and the time-bearing and zoned
   spellings `jiff::civil::Date` parses: `2026-08-10T14:30`, `2026-08-10 14:30`,
@@ -168,7 +180,9 @@ is deleted.
   preserves comments, field ordering, unknown and nested fields, line endings and the Markdown
   body. It never parses a complete task into a generic YAML value and reserializes the file.
 - An undeclared frontmatter key is never read into the task, so Cadet can never delete it. A
-  declared field whose on-disk shape does not match its type is preserved the same way.
+  declared field whose on-disk shape does not match its type — or an optional empty/null field,
+  YAML boolean spelling, trailing comment, or invalid value that a write does not change — is
+  preserved byte-for-byte the same way until someone edits that field.
 - A value that a write does change is written in Cadet's own spelling: `title` double-quoted, lists
   inline, and `state` quoted when its spelling would otherwise be changed by reading it back.
 - Adoption and renumbering follow the same rules: they change the identity keys they are about and
