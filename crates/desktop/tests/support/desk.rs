@@ -25,6 +25,7 @@ pub fn form(machines: &Machines) -> SourceForm {
         token: Some(Secret::new(TOKEN)),
         token_env: None,
         projects: None,
+        exclude: Vec::new(),
         replace: false,
     }
 }

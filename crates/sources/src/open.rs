@@ -4,7 +4,7 @@ use cadet_backend_remote::{RemoteBackend, RemoteServer};
 use cadet_core::{
     Backend, BackendError, ChangeSet, ProjectConfig, RemoteTransferLookup, TaskKey, TaskUid,
 };
-use cadet_registry::{BackendKind, Project, Registry, parse_project_config};
+use cadet_registry::{BackendKind, Project, ProjectFilter, Registry, parse_project_config};
 use cadet_store_sqlite::SqliteIndex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -111,7 +111,7 @@ pub fn open_project(
 struct SourceForeignReader {
     source_name: String,
     index_path: PathBuf,
-    allowlist: Option<Vec<String>>,
+    filter: Option<ProjectFilter>,
     server: Option<RemoteServer>,
     project_ids_cache: Mutex<Option<Vec<String>>>,
     config_cache: Mutex<BTreeMap<String, ProjectConfig>>,
@@ -120,14 +120,11 @@ struct SourceForeignReader {
 
 impl SourceForeignReader {
     fn new(reg: &Registry, source_name: &str, server: Option<RemoteServer>) -> Self {
-        let allowlist = reg
-            .source(source_name)
-            .ok()
-            .and_then(|s| s.projects.clone());
+        let filter = reg.source(source_name).ok().and_then(|s| s.filter().ok());
         Self {
             source_name: source_name.to_string(),
             index_path: reg.index_path(),
-            allowlist,
+            filter,
             server,
             project_ids_cache: Mutex::new(None),
             config_cache: Mutex::new(BTreeMap::new()),
@@ -136,9 +133,9 @@ impl SourceForeignReader {
     }
 
     fn allowed(&self, remote_id: &str) -> bool {
-        self.allowlist
+        self.filter
             .as_ref()
-            .is_none_or(|list| list.iter().any(|p| p == remote_id))
+            .is_some_and(|filter| filter.matches(remote_id))
     }
 
     fn project_ids_cached(&self, server: &RemoteServer) -> Result<Vec<String>, AppError> {
@@ -233,9 +230,13 @@ impl ForeignProjectReader for SourceForeignReader {
                 }
             }
         }
-        if let Some(list) = &self.allowlist {
-            for remote_id in list {
-                ids.insert(format!("{}/{remote_id}", self.source_name));
+        if let Some(filter) = &self.filter
+            && let Some(patterns) = &filter.projects
+        {
+            for pattern in patterns {
+                if !pattern.is_wildcard() && filter.matches(pattern.as_str()) {
+                    ids.insert(format!("{}/{}", self.source_name, pattern.as_str()));
+                }
             }
         }
         Ok(ids

@@ -4,7 +4,7 @@ use super::{
 };
 use cadet_app::{App, AppError, ClientWrite, TransferDestination};
 use cadet_core::{BackendError, Priorities, ProjectConfig, Revision, Task, TaskKey, TaskUid};
-use cadet_registry::{BackendKind, Project, Registry};
+use cadet_registry::{BackendKind, Project, ProjectFilter, Registry};
 use cadet_remote_protocol::{TaskDto, TransferHopDto, TransferLookupResponse, validate_project_id};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -17,10 +17,46 @@ const LOCAL_ONLY: &str = "this server serves projects configured on its own mach
 // JavaScript and JSON tooling represents integers exactly only up to 53 bits.
 const VERSION_MASK: u64 = (1 << 53) - 1;
 
+struct ServedState {
+    next_ticket: u64,
+    stored_ticket: u64,
+    missing: bool,
+    registry: Arc<Registry>,
+    served: Arc<BTreeSet<String>>,
+    last_unservable: BTreeMap<String, String>,
+    last_unmatched_excludes: BTreeSet<String>,
+    last_overlaps: Vec<(String, String)>,
+    last_reload_error: Option<String>,
+}
+
+#[derive(Debug)]
+enum ReloadError {
+    ConfigUnavailable(String),
+    Other(StorageError),
+}
+
+impl ReloadError {
+    fn into_storage_error(self) -> StorageError {
+        match self {
+            Self::ConfigUnavailable(msg) => StorageError::Unavailable(msg),
+            Self::Other(err) => err,
+        }
+    }
+}
+
+struct LoadedSnapshot {
+    registry: Arc<Registry>,
+    served: Arc<BTreeSet<String>>,
+    unservable: BTreeMap<String, String>,
+    unmatched_excludes: BTreeSet<String>,
+    overlaps: Vec<(String, String)>,
+}
+
 #[derive(Clone)]
 pub struct ConfiguredStorage {
     home: Arc<Path>,
-    served: Arc<BTreeSet<String>>,
+    filter: Arc<ProjectFilter>,
+    state: Arc<Mutex<ServedState>>,
     logged_incomplete: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
 }
 
@@ -34,36 +70,139 @@ fn unservable_reason(project: &Project) -> Option<String> {
     validate_project_id(&project.id).err()
 }
 
-fn select_projects(
+fn select_live_projects(
     registry: &Registry,
-    allowed: Option<&[String]>,
-) -> Result<BTreeSet<String>, String> {
-    let Some(allowed) = allowed else {
-        return Ok(registry
-            .projects
-            .iter()
-            .filter(|project| match unservable_reason(project) {
-                Some(reason) => {
-                    tracing::warn!(project = %project.id, reason, "project not served");
-                    false
-                }
-                None => true,
-            })
-            .map(|project| project.id.clone())
-            .collect());
-    };
-    allowed
+    filter: &ProjectFilter,
+) -> (BTreeSet<String>, BTreeMap<String, String>) {
+    let mut served = BTreeSet::new();
+    let mut unservable = BTreeMap::new();
+    for project in registry
+        .projects
         .iter()
-        .map(|id| {
+        .filter(|project| filter.matches(&project.id))
+    {
+        match unservable_reason(project) {
+            Some(reason) => {
+                unservable.insert(project.id.clone(), reason);
+            }
+            None => {
+                served.insert(project.id.clone());
+            }
+        }
+    }
+    (served, unservable)
+}
+
+fn find_unmatched_excludes(registry: &Registry, filter: &ProjectFilter) -> BTreeSet<String> {
+    filter
+        .exclude
+        .iter()
+        .filter(|pat| !registry.projects.iter().any(|p| pat.matches(&p.id)))
+        .map(|pat| pat.as_str().to_string())
+        .collect()
+}
+
+fn resolved_store_path(project: &Project) -> Option<PathBuf> {
+    project
+        .place()
+        .map(|place| place.store)
+        .or_else(|| project.path.clone())
+}
+
+fn find_overlapping_stores(
+    registry: &Registry,
+    served: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    let shared: Vec<(&Project, PathBuf)> = registry
+        .projects
+        .iter()
+        .filter(|p| served.contains(&p.id))
+        .filter_map(|p| resolved_store_path(p).map(|store| (p, store)))
+        .collect();
+    let unshared: Vec<(&Project, PathBuf)> = registry
+        .projects
+        .iter()
+        .filter(|p| !served.contains(&p.id) && p.backend != BackendKind::Remote)
+        .filter_map(|p| resolved_store_path(p).map(|store| (p, store)))
+        .collect();
+    let mut overlaps = Vec::new();
+    for (s_proj, s_store) in &shared {
+        for (u_proj, u_store) in &unshared {
+            let same_store = u_store == s_store;
+            let nested_in_shared_folder = s_proj.backend == BackendKind::Markdown
+                && u_proj.backend == BackendKind::Markdown
+                && u_store.starts_with(s_store);
+            if same_store || nested_in_shared_folder {
+                overlaps.push((s_proj.id.clone(), u_proj.id.clone()));
+            }
+        }
+    }
+    overlaps.sort();
+    overlaps.dedup();
+    overlaps
+}
+
+struct StartupSelection {
+    served: BTreeSet<String>,
+    unservable: BTreeMap<String, String>,
+    unmatched_excludes: BTreeSet<String>,
+    overlaps: Vec<(String, String)>,
+}
+
+fn select_projects_at_startup(
+    registry: &Registry,
+    filter: &ProjectFilter,
+) -> Result<StartupSelection, String> {
+    let (served, unservable) = select_live_projects(registry, filter);
+    for (id, reason) in &unservable {
+        tracing::warn!(project = %id, reason, "project not served");
+    }
+    if let Some(patterns) = &filter.projects {
+        for pattern in patterns {
+            if pattern.is_wildcard() {
+                if !served.iter().any(|id| pattern.matches(id)) {
+                    tracing::warn!(
+                        pattern = %pattern.as_str(),
+                        "project pattern matched no served project"
+                    );
+                }
+                continue;
+            }
+            let id = pattern.as_str();
             let project = registry
                 .find(id)
                 .ok_or_else(|| format!("cannot serve `{id}`: no such project is configured"))?;
-            match unservable_reason(project) {
-                Some(reason) => Err(format!("cannot serve `{id}`: {reason}")),
-                None => Ok(id.clone()),
+            if !filter.matches(&project.id) {
+                tracing::warn!(
+                    project = %id,
+                    "project in `projects` is excluded by `exclude`"
+                );
+            } else if let Some(reason) = unservable_reason(project) {
+                return Err(format!("cannot serve `{id}`: {reason}"));
             }
-        })
-        .collect()
+        }
+    }
+    let unmatched_excludes = find_unmatched_excludes(registry, filter);
+    for pattern in &unmatched_excludes {
+        tracing::warn!(
+            pattern = %pattern,
+            "exclude pattern matched no configured project"
+        );
+    }
+    let overlaps = find_overlapping_stores(registry, &served);
+    for (shared, unshared) in &overlaps {
+        tracing::warn!(
+            shared = %shared,
+            unshared = %unshared,
+            "unshared project lies inside or shares the store of a shared project; its tasks may be visible through the shared project"
+        );
+    }
+    Ok(StartupSelection {
+        served,
+        unservable,
+        unmatched_excludes,
+        overlaps,
+    })
 }
 
 fn config_version(location: &str, config_toml: &str) -> i64 {
@@ -104,7 +243,7 @@ fn app_error(project: &str, uid: Option<&TaskUid>, err: AppError) -> StorageErro
             client_message,
             log_detail,
         } => {
-            tracing::warn!(project, detail = %log_detail, "transfer duplicate check blocked");
+            tracing::warn!(project, detail = %log_detail, "transfer check blocked");
             StorageError::Conflict(client_message)
         }
         err @ AppError::ClaimConflict => StorageError::Conflict(err.to_string()),
@@ -273,16 +412,182 @@ impl Drop for CancelOnDrop {
 
 impl ConfiguredStorage {
     pub fn open(home: PathBuf, allowed: Option<&[String]>) -> Result<Self, String> {
+        let filter = ProjectFilter::parse(allowed, None)?;
+        Self::open_with_filter(home, filter)
+    }
+
+    pub fn open_with_filter(home: PathBuf, filter: ProjectFilter) -> Result<Self, String> {
         let registry = Registry::load_existing(home.clone()).map_err(|err| err.to_string())?;
+        let startup = select_projects_at_startup(&registry, &filter)?;
         Ok(Self {
             home: Arc::from(home),
-            served: Arc::new(select_projects(&registry, allowed)?),
+            filter: Arc::new(filter),
+            state: Arc::new(Mutex::new(ServedState {
+                next_ticket: 0,
+                stored_ticket: 0,
+                missing: false,
+                registry: Arc::new(registry),
+                served: Arc::new(startup.served),
+                last_unservable: startup.unservable,
+                last_unmatched_excludes: startup.unmatched_excludes,
+                last_overlaps: startup.overlaps,
+                last_reload_error: None,
+            })),
             logged_incomplete: Arc::default(),
         })
     }
 
-    pub fn served(&self) -> impl Iterator<Item = &str> {
-        self.served.iter().map(String::as_str)
+    fn take_ticket(&self) -> u64 {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.next_ticket += 1;
+        guard.next_ticket
+    }
+
+    fn load_snapshot(&self, loaded: std::io::Result<Registry>) -> std::io::Result<LoadedSnapshot> {
+        let registry = loaded?;
+        let (served, unservable) = select_live_projects(&registry, &self.filter);
+        let unmatched_excludes = find_unmatched_excludes(&registry, &self.filter);
+        let overlaps = find_overlapping_stores(&registry, &served);
+        Ok(LoadedSnapshot {
+            registry: Arc::new(registry),
+            served: Arc::new(served),
+            unservable,
+            unmatched_excludes,
+            overlaps,
+        })
+    }
+
+    fn current_state(&self) -> Result<(Arc<Registry>, Arc<BTreeSet<String>>), ReloadError> {
+        let ticket = self.take_ticket();
+        let loaded = self.load_snapshot(Registry::load_existing(self.home.to_path_buf()));
+        self.commit_reload(ticket, loaded)
+    }
+
+    fn commit_reload(
+        &self,
+        ticket: u64,
+        loaded: std::io::Result<LoadedSnapshot>,
+    ) -> Result<(Arc<Registry>, Arc<BTreeSet<String>>), ReloadError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let is_newer = ticket > guard.stored_ticket;
+        match loaded {
+            Ok(snapshot) => {
+                if is_newer {
+                    guard.stored_ticket = ticket;
+                    if *snapshot.served != *guard.served {
+                        let added: Vec<&str> = snapshot
+                            .served
+                            .difference(&guard.served)
+                            .map(String::as_str)
+                            .collect();
+                        let removed: Vec<&str> = guard
+                            .served
+                            .difference(&snapshot.served)
+                            .map(String::as_str)
+                            .collect();
+                        tracing::info!(
+                            added = added.join(", "),
+                            removed = removed.join(", "),
+                            "shared projects changed"
+                        );
+                    }
+                    if snapshot.unservable != guard.last_unservable {
+                        for (id, reason) in &snapshot.unservable {
+                            if guard.last_unservable.get(id) != Some(reason) {
+                                tracing::warn!(project = %id, reason, "project not served");
+                            }
+                        }
+                        guard.last_unservable = snapshot.unservable;
+                    }
+                    if snapshot.unmatched_excludes != guard.last_unmatched_excludes {
+                        for pattern in snapshot
+                            .unmatched_excludes
+                            .difference(&guard.last_unmatched_excludes)
+                        {
+                            tracing::warn!(
+                                pattern = %pattern,
+                                "exclude pattern matched no configured project"
+                            );
+                        }
+                        guard.last_unmatched_excludes = snapshot.unmatched_excludes;
+                    }
+                    if snapshot.overlaps != guard.last_overlaps {
+                        for (shared, unshared) in &snapshot.overlaps {
+                            if !guard
+                                .last_overlaps
+                                .iter()
+                                .any(|(s, u)| s == shared && u == unshared)
+                            {
+                                tracing::warn!(
+                                    shared = %shared,
+                                    unshared = %unshared,
+                                    "unshared project lies inside or shares the store of a shared project; its tasks may be visible through the shared project"
+                                );
+                            }
+                        }
+                        guard.last_overlaps = snapshot.overlaps;
+                    }
+                    if guard.last_reload_error.take().is_some() || guard.missing {
+                        tracing::info!(
+                            home = %self.home.display(),
+                            "reloaded server's Cadet home after previous read error"
+                        );
+                    }
+                    guard.missing = false;
+                    guard.registry = Arc::clone(&snapshot.registry);
+                    guard.served = Arc::clone(&snapshot.served);
+                }
+                Ok((snapshot.registry, snapshot.served))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let message = err.to_string();
+                if is_newer {
+                    guard.stored_ticket = ticket;
+                    if guard.last_reload_error.as_deref() != Some(message.as_str()) {
+                        tracing::warn!(
+                            home = %self.home.display(),
+                            error = %message,
+                            "server's Cadet home config is missing; failing closed"
+                        );
+                        guard.last_reload_error = Some(message);
+                    }
+                    guard.missing = true;
+                    guard.served = Arc::new(BTreeSet::new());
+                }
+                Err(ReloadError::ConfigUnavailable(
+                    "the server's project configuration cannot be read".into(),
+                ))
+            }
+            Err(err) => {
+                if is_newer {
+                    let message = err.to_string();
+                    if guard.last_reload_error.as_deref() != Some(message.as_str()) {
+                        let note = if guard.missing {
+                            "could not reload server's Cadet home; failing closed"
+                        } else {
+                            "could not reload server's Cadet home; keeping previously shared projects"
+                        };
+                        tracing::warn!(
+                            home = %self.home.display(),
+                            error = %message,
+                            "{note}"
+                        );
+                        guard.last_reload_error = Some(message);
+                    }
+                }
+                if guard.missing {
+                    return Err(ReloadError::ConfigUnavailable(
+                        "the server's project configuration cannot be read".into(),
+                    ));
+                }
+                Ok((Arc::clone(&guard.registry), Arc::clone(&guard.served)))
+            }
+        }
+    }
+
+    pub fn served(&self) -> impl Iterator<Item = String> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.served.iter().cloned().collect::<Vec<_>>().into_iter()
     }
 
     fn with_project<T>(
@@ -290,54 +595,63 @@ impl ConfiguredStorage {
         id: &str,
         action: impl FnOnce(Served<'_>) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        self.with_project_checked(id, None, action)
+        self.with_project_checked(id, None, true, action)
+            .map_err(ReloadError::into_storage_error)
     }
 
     fn with_project_checked<T>(
         &self,
         id: &str,
         cancelled: Option<&std::sync::atomic::AtomicBool>,
+        check_before_lock: bool,
         action: impl FnOnce(Served<'_>) -> Result<T, StorageError>,
-    ) -> Result<T, StorageError> {
-        let hidden = || StorageError::ProjectNotFound(id.to_string());
-        if !self.served.contains(id) {
-            return Err(hidden());
+    ) -> Result<T, ReloadError> {
+        let hidden = || ReloadError::Other(StorageError::ProjectNotFound(id.to_string()));
+        if check_before_lock {
+            let (_, initial_served) = self.current_state()?;
+            if !initial_served.contains(id) {
+                return Err(hidden());
+            }
         }
-        let lock = cadet_registry::lock_project(&self.home, id, |_| {}).map_err(|err| match err
-            .kind()
-        {
-            std::io::ErrorKind::TimedOut => unavailable(id, "the project is busy — try again", err),
-            _ => unavailable(id, "the project cannot be locked", err),
+        let lock = cadet_registry::lock_project(&self.home, id, |_| {}).map_err(|err| {
+            ReloadError::Other(match err.kind() {
+                std::io::ErrorKind::TimedOut => {
+                    unavailable(id, "the project is busy — try again", err)
+                }
+                _ => unavailable(id, "the project cannot be locked", err),
+            })
         })?;
         if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
-            return Err(unavailable(
+            return Err(ReloadError::Other(unavailable(
                 id,
                 "the client disconnected before the write started",
                 "connection closed",
-            ));
+            )));
         }
-        let registry = Registry::load_existing(self.home.to_path_buf()).map_err(|err| {
-            unavailable(id, "the server's project configuration cannot be read", err)
-        })?;
+        let (registry, served) = self.current_state()?;
+        if !served.contains(id) {
+            return Err(hidden());
+        }
         let project = registry
             .find(id)
             .filter(|project| project.backend != BackendKind::Remote)
             .cloned()
             .ok_or_else(hidden)?;
         if let Some(reason) = unservable_reason(&project) {
-            return Err(unavailable(
+            return Err(ReloadError::Other(unavailable(
                 id,
                 "the project's store is unavailable",
                 reason,
-            ));
+            )));
         }
         action(Served {
-            registry,
+            registry: (*registry).clone(),
             project,
             lock: &lock,
-            served: &self.served,
+            served: &served,
             logged_incomplete: &self.logged_incomplete,
         })
+        .map_err(ReloadError::Other)
     }
 
     fn run<'a, T: Send + 'static>(
@@ -372,7 +686,9 @@ impl ConfiguredStorage {
             let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let _guard = CancelOnDrop(std::sync::Arc::clone(&cancelled));
             tokio::task::spawn_blocking(move || {
-                storage.with_project_checked(&id, Some(&cancelled), action)
+                storage
+                    .with_project_checked(&id, Some(&cancelled), true, action)
+                    .map_err(ReloadError::into_storage_error)
             })
             .await
             .map_err(|err| StorageError::Internal(format!("storage task failed: {err}")))?
@@ -531,18 +847,22 @@ impl Storage for ConfiguredStorage {
 
     fn list_projects(&self) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StorageError>> {
         self.run(|storage| {
-            Ok(storage
-                .served
-                .iter()
-                .filter_map(|id| {
-                    storage
-                        .with_project(id, |served| served.record())
-                        .inspect_err(|err| {
-                            tracing::warn!(project = %id, error = %err, "project left out of the list");
-                        })
-                        .ok()
-                })
-                .collect())
+            let (_, served) = storage
+                .current_state()
+                .map_err(ReloadError::into_storage_error)?;
+            let mut records = Vec::new();
+            for id in served.iter() {
+                match storage.with_project_checked(id, None, false, |served| served.record()) {
+                    Ok(record) => records.push(record),
+                    Err(ReloadError::ConfigUnavailable(msg)) => {
+                        return Err(StorageError::Unavailable(msg));
+                    }
+                    Err(ReloadError::Other(err)) => {
+                        tracing::warn!(project = %id, error = %err, "project left out of the list");
+                    }
+                }
+            }
+            Ok(records)
         })
     }
 
@@ -1389,10 +1709,31 @@ mod tests {
              initial = \"todo\"\nterminal = [\"done\"]\n",
         )
         .unwrap();
+        let peer_dir = dir.path().join("peer");
+        std::fs::create_dir_all(&peer_dir).unwrap();
+        std::fs::write(
+            peer_dir.join("project.toml"),
+            "[project]\nid = \"peer\"\nname = \"Peer\"\nprefix = \"PER\"\n\n\
+             [tasks]\nmatch = \"frontmatter\"\n\n\
+             [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\n\
+             initial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
         let mut reg = Registry::load_from(home.clone()).unwrap();
         reg.upsert_project(cadet_registry::Project {
             id: "served".into(),
             path: Some(served_dir.clone()),
+            place: None,
+            backend: BackendKind::Markdown,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            source: None,
+            dirs: vec![],
+        });
+        reg.upsert_project(cadet_registry::Project {
+            id: "peer".into(),
+            path: Some(peer_dir.clone()),
             place: None,
             backend: BackendKind::Markdown,
             url: None,
@@ -1413,7 +1754,11 @@ mod tests {
         )
         .unwrap();
 
-        let storage = ConfiguredStorage::open(home.clone(), Some(&["served".to_string()])).unwrap();
+        let storage = ConfiguredStorage::open(
+            home.clone(),
+            Some(&["served".to_string(), "peer".to_string()]),
+        )
+        .unwrap();
         storage.scan("served", None).await.unwrap();
         let current = storage
             .get_task("served", uid.clone())
@@ -1422,17 +1767,16 @@ mod tests {
             .unwrap();
         let rev = cadet_core::revision(&current);
 
-        // Write an open transfer intent for SRV-1 in the same CADET_HOME.
-        let intent = cadet_app::OpenTransfer {
+        let make_intent = |target_project: &str, target_key: &str| cadet_app::OpenTransfer {
             version: 1,
             uid: uid.as_str().to_string(),
             source_project: "served".into(),
             source_key: "SRV-1".into(),
             source_revision: rev.as_str().to_string(),
-            target_project: "other".into(),
+            target_project: target_project.into(),
             target_is_remote: false,
-            reserved_key: Some("OTH-1".into()),
-            target_key: Some("OTH-1".into()),
+            reserved_key: Some(target_key.into()),
+            target_key: Some(target_key.into()),
             target_written_revision: None,
             target_written_text_hash: None,
             target_committed: false,
@@ -1441,8 +1785,8 @@ mod tests {
             source_text: None,
             dropped_frontmatter_keys: Vec::new(),
             stage: cadet_app::TransferStage::Written,
-            state_override: None,
-            priority_override: None,
+            state_override: Some("doing".into()),
+            priority_override: Some("high".into()),
             drop_fields: false,
             dropped_fields: Vec::new(),
             state_mapped_from: None,
@@ -1451,11 +1795,58 @@ mod tests {
             target_task: None,
             created_at: jiff::Timestamp::now().to_string(),
         };
-        cadet_app::save_open_transfer(&home.join("transfers"), &intent).unwrap();
+
+        cadet_app::save_open_transfer(&home.join("transfers"), &make_intent("other", "OTH-1"))
+            .unwrap();
 
         let mut edited = current.clone();
         edited.title = "Attempted server edit".into();
-        let put_err = storage
+        let put_hidden = storage
+            .put_task(
+                "served",
+                edited.clone(),
+                Some(rev.clone()),
+                WriteIntent {
+                    command: None,
+                    operation: Some(cadet_core::WriteOperation::Edit),
+                    normalize_due_spelling: false,
+                    set: std::collections::BTreeSet::new(),
+                    transfer_from: None,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(put_hidden.contains("unfinished transfer"), "{put_hidden}");
+        assert!(
+            !put_hidden.contains("other")
+                && !put_hidden.contains("OTH-1")
+                && !put_hidden.contains("doing")
+                && !put_hidden.contains("high")
+                && !put_hidden.contains("cadet --project"),
+            "{put_hidden}"
+        );
+
+        let del_hidden = storage
+            .delete_task("served", uid.clone(), Some(rev.clone()), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(del_hidden.contains("unfinished transfer"), "{del_hidden}");
+        assert!(
+            !del_hidden.contains("other")
+                && !del_hidden.contains("OTH-1")
+                && !del_hidden.contains("doing")
+                && !del_hidden.contains("high")
+                && !del_hidden.contains("cadet --project"),
+            "{del_hidden}"
+        );
+
+        cadet_app::save_open_transfer(&home.join("transfers"), &make_intent("peer", "PER-1"))
+            .unwrap();
+
+        let put_shared = storage
             .put_task(
                 "served",
                 edited,
@@ -1473,18 +1864,262 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            put_err.contains("cadet --project served transfer SRV-1 --to other"),
-            "put_task should refuse naming resume command: {put_err}"
+            put_shared.contains("cadet --project served transfer SRV-1 --to peer"),
+            "{put_shared}"
         );
 
-        let del_err = storage
+        let del_shared = storage
             .delete_task("served", uid, Some(rev), None)
             .await
             .unwrap_err()
             .to_string();
         assert!(
-            del_err.contains("cadet --project served transfer SRV-1 --to other"),
-            "delete_task should refuse naming resume command: {del_err}"
+            del_shared.contains("cadet --project served transfer SRV-1 --to peer"),
+            "{del_shared}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_tickets_keep_newer_state_in_both_commit_orders_and_across_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let a_dir = dir.path().join("a");
+        let b_dir = dir.path().join("b");
+        for (folder, id, prefix) in [(&a_dir, "a", "AAA"), (&b_dir, "b", "BBB")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(
+                folder.join("project.toml"),
+                format!(
+                    "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"{prefix}\"\n\n\
+                     [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+                ),
+            )
+            .unwrap();
+        }
+        let ab = format!(
+            "[projects.a]\nbackend = \"markdown\"\npath = \"{}\"\n\
+             [projects.b]\nbackend = \"markdown\"\npath = \"{}\"\n",
+            a_dir.display(),
+            b_dir.display()
+        );
+        let only_a = format!(
+            "[projects.a]\nbackend = \"markdown\"\npath = \"{}\"\n",
+            a_dir.display()
+        );
+        std::fs::write(home.join("config.toml"), &ab).unwrap();
+
+        let storage = ConfiguredStorage::open(home.clone(), None).unwrap();
+
+        let t1 = storage.take_ticket();
+        let s1 = storage
+            .load_snapshot(Registry::load_existing(home.clone()))
+            .unwrap();
+        std::fs::write(home.join("config.toml"), &only_a).unwrap();
+        let t2 = storage.take_ticket();
+        let s2 = storage
+            .load_snapshot(Registry::load_existing(home.clone()))
+            .unwrap();
+        assert!(t2 > t1);
+
+        let (_, after_t1) = storage.commit_reload(t1, Ok(s1)).unwrap();
+        assert_eq!(after_t1.iter().cloned().collect::<Vec<_>>(), vec!["a", "b"]);
+        let (_, after_t2) = storage.commit_reload(t2, Ok(s2)).unwrap();
+        assert_eq!(after_t2.iter().cloned().collect::<Vec<_>>(), vec!["a"]);
+        assert_eq!(storage.served().collect::<Vec<_>>(), vec!["a"]);
+
+        std::fs::write(home.join("config.toml"), &ab).unwrap();
+        let t3 = storage.take_ticket();
+        let s3 = storage
+            .load_snapshot(Registry::load_existing(home.clone()))
+            .unwrap();
+        std::fs::write(home.join("config.toml"), &only_a).unwrap();
+        let t4 = storage.take_ticket();
+        let s4 = storage
+            .load_snapshot(Registry::load_existing(home.clone()))
+            .unwrap();
+
+        let (_, after_t4) = storage.commit_reload(t4, Ok(s4)).unwrap();
+        assert_eq!(after_t4.iter().cloned().collect::<Vec<_>>(), vec!["a"]);
+        let (_, after_t3) = storage.commit_reload(t3, Ok(s3)).unwrap();
+        assert_eq!(after_t3.iter().cloned().collect::<Vec<_>>(), vec!["a", "b"]);
+        assert_eq!(storage.served().collect::<Vec<_>>(), vec!["a"]);
+
+        let t5 = storage.take_ticket();
+        let t6 = storage.take_ticket();
+        let t7 = storage.take_ticket();
+        let err_missing = storage.commit_reload(
+            t6,
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+        );
+        assert!(matches!(
+            err_missing,
+            Err(ReloadError::ConfigUnavailable(_))
+        ));
+        assert!(storage.served().next().is_none());
+        let s5 = storage
+            .load_snapshot(Registry::load_existing(home.clone()))
+            .unwrap();
+        let (_, after_t5) = storage.commit_reload(t5, Ok(s5)).unwrap();
+        assert_eq!(after_t5.iter().cloned().collect::<Vec<_>>(), vec!["a"]);
+        assert!(storage.served().next().is_none());
+        let err_invalid = storage.commit_reload(
+            t7,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bad toml",
+            )),
+        );
+        assert!(matches!(
+            err_invalid,
+            Err(ReloadError::ConfigUnavailable(_))
+        ));
+        assert!(storage.served().next().is_none());
+        let t8 = storage.take_ticket();
+        let t9 = storage.take_ticket();
+        let s9 = storage
+            .load_snapshot(Registry::load_existing(home))
+            .unwrap();
+        let (_, recovered) = storage.commit_reload(t9, Ok(s9)).unwrap();
+        assert_eq!(recovered.iter().cloned().collect::<Vec<_>>(), vec!["a"]);
+        let (_, stale_err) = storage
+            .commit_reload(
+                t8,
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stale bad toml",
+                )),
+            )
+            .unwrap();
+        assert_eq!(stale_err.iter().cloned().collect::<Vec<_>>(), vec!["a"]);
+        assert!(storage.state.lock().unwrap().last_reload_error.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_projects_rechecks_registry_after_acquiring_project_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let a_dir = dir.path().join("a");
+        let b_dir = dir.path().join("b");
+        for (folder, id, prefix) in [(&a_dir, "a", "AAA"), (&b_dir, "b", "BBB")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(
+                folder.join("project.toml"),
+                format!(
+                    "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"{prefix}\"\n\n\
+                     [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[projects.a]\nbackend = \"markdown\"\npath = \"{}\"\n\
+                 [projects.b]\nbackend = \"markdown\"\npath = \"{}\"\n",
+                a_dir.display(),
+                b_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let storage = ConfiguredStorage::open(home.clone(), None).unwrap();
+        let lock = cadet_registry::lock_project(&home, "b", |_| {}).unwrap();
+        let storage_bg = storage.clone();
+        let list_task = tokio::spawn(async move { storage_bg.list_projects().await.unwrap() });
+
+        let locks_dir = home.join("locks");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let queued = std::fs::read_dir(&locks_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.ends_with(".queue"))
+                })
+                .any(|entry| {
+                    std::fs::read_dir(entry.path())
+                        .into_iter()
+                        .flatten()
+                        .next()
+                        .is_some()
+                });
+            if queued {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "list_projects did not queue on b's project lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[projects.a]\nbackend = \"markdown\"\npath = \"{}\"\n",
+                a_dir.display()
+            ),
+        )
+        .unwrap();
+        drop(lock);
+
+        let listed = list_task.await.unwrap();
+        let ids: Vec<String> = listed.into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec!["a"]);
+    }
+
+    #[test]
+    fn overlapping_stores_are_detected_for_same_store_and_nested_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let shared_dir = dir.path().join("shared");
+        let nested_dir = shared_dir.join("private");
+        let separate_dir = dir.path().join("separate");
+        for (folder, id, prefix) in [
+            (&shared_dir, "shared", "SHR"),
+            (&nested_dir, "nested", "NST"),
+            (&separate_dir, "separate", "SEP"),
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(
+                folder.join("project.toml"),
+                format!(
+                    "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"{prefix}\"\n\n\
+                     [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+                ),
+            )
+            .unwrap();
+        }
+        let nested_db_dir = shared_dir.join("private-db");
+        std::fs::create_dir_all(&nested_db_dir).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[projects.shared]\nbackend = \"markdown\"\npath = \"{}\"\n\
+                 [projects.alias]\nbackend = \"markdown\"\npath = \"{}\"\n\
+                 [projects.nested]\nbackend = \"markdown\"\npath = \"{}\"\n\
+                 [projects.nested-db]\nbackend = \"local-db\"\npath = \"{}\"\n\
+                 [projects.separate]\nbackend = \"markdown\"\npath = \"{}\"\n",
+                shared_dir.display(),
+                shared_dir.display(),
+                nested_dir.display(),
+                nested_db_dir.display(),
+                separate_dir.display(),
+            ),
+        )
+        .unwrap();
+        let reg = Registry::load_existing(home).unwrap();
+        let served: BTreeSet<String> = ["shared".to_string()].into_iter().collect();
+        assert_eq!(
+            find_overlapping_stores(&reg, &served),
+            vec![
+                ("shared".to_string(), "alias".to_string()),
+                ("shared".to_string(), "nested".to_string()),
+            ]
         );
     }
 

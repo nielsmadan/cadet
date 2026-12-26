@@ -1190,3 +1190,458 @@ async fn standalone_rejects_bad_due_default_in_project_create_and_config_update(
     assert_eq!(update_bad.status, 400, "{}", update_bad.body);
     assert!(update_bad.body.contains("due"), "{}", update_bad.body);
 }
+
+fn create_md_project(dir: &std::path::Path, id: &str, prefix: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("project.toml"),
+        format!(
+            "[project]\nid = \"{id}\"\nname = \"{id}\"\nprefix = \"{prefix}\"\n\n\
+             [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n\n\
+             [[fields]]\nname = \"owner\"\ntype = \"string\"\nrequired = false\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn write_home_config(home: &std::path::Path, entries: &[(&str, &std::path::Path)]) {
+    let text = entries
+        .iter()
+        .map(|(id, path)| {
+            format!(
+                "[projects.{id}]\nbackend = \"markdown\"\npath = \"{}\"\n",
+                path.display()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(home.join("config.toml"), text).unwrap();
+}
+
+async fn assert_project_looks_absent(
+    addr: SocketAddr,
+    auth: &[(&str, &str)],
+    project: &str,
+    uid: &TaskUid,
+) {
+    let list = send(addr, "GET", "/v1/projects", auth, "").await;
+    assert_eq!(list.status, 200, "{}", list.body);
+    let listed: Vec<ProjectSummaryDto> = list.json();
+    assert!(
+        !listed.iter().any(|p| p.id == project),
+        "{project} should not be listed: {listed:?}"
+    );
+
+    let dummy_put = serde_json::to_string(&PutTaskRequest {
+        task: TaskDto {
+            uid: uid.as_str().to_string(),
+            key: "PRV-1".into(),
+            title: "probe".into(),
+            state: "todo".into(),
+            created: "2026-01-01T00:00:00Z".into(),
+            updated: "2026-01-01T00:00:00Z".into(),
+            due: None,
+            priority: cadet_remote_protocol::PriorityDto::Normal,
+            priority_name: None,
+            tags: vec![],
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: vec![],
+            fields: std::collections::BTreeMap::new(),
+            body: String::new(),
+        },
+        expected_revision: None,
+        operation: None,
+        normalize_due_spelling: false,
+        set: std::collections::BTreeSet::new(),
+        transfer_from: None,
+    })
+    .unwrap();
+
+    for (method, path, body) in [
+        ("GET", format!("/v1/projects/{project}/config"), ""),
+        (
+            "PUT",
+            format!("/v1/projects/{project}/config"),
+            r#"{"config_toml":"","expected_version":null}"#,
+        ),
+        (
+            "POST",
+            format!("/v1/projects/{project}/next-key"),
+            r#"{"prefix":"PRV"}"#,
+        ),
+        ("GET", format!("/v1/projects/{project}/scan"), ""),
+        (
+            "GET",
+            format!("/v1/projects/{project}/tasks/{}", uid.as_str()),
+            "",
+        ),
+        (
+            "PUT",
+            format!("/v1/projects/{project}/tasks/{}", uid.as_str()),
+            dummy_put.as_str(),
+        ),
+        (
+            "DELETE",
+            format!("/v1/projects/{project}/tasks/{}", uid.as_str()),
+            "",
+        ),
+        ("GET", format!("/v1/projects/{project}/unowned"), ""),
+        ("GET", format!("/v1/projects/{project}/transfers/PRV-1"), ""),
+    ] {
+        let resp = send(addr, method, &path, auth, body).await;
+        assert_eq!(resp.status, 404, "{method} {path}: {}", resp.body);
+        let err: ErrorResponse = resp.json();
+        assert_eq!(
+            err.code,
+            ErrorCode::ProjectNotFound,
+            "{method} {path}: {}",
+            err.message
+        );
+        assert_eq!(err.message, format!("project not found: {project}"));
+    }
+}
+
+#[tokio::test]
+async fn excluded_project_looks_absent_on_every_route_including_transfers_and_prereqs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let shared_dir = dir.path().join("shared");
+    let private_dir = dir.path().join("private-vault");
+    std::fs::create_dir_all(&home).unwrap();
+    create_md_project(&shared_dir, "shared", "SHR");
+    create_md_project(&private_dir, "private-vault", "PRV");
+    write_home_config(
+        &home,
+        &[("shared", &shared_dir), ("private-vault", &private_dir)],
+    );
+
+    let now: jiff::Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+    let u_priv = TaskUid::generate();
+    let u_dep = TaskUid::generate();
+    let u_transferred = TaskUid::generate();
+
+    std::fs::write(
+        private_dir.join("PRV-1-secret.md"),
+        format!(
+            "---\nuid: {}\nkey: PRV-1\ntitle: Top Secret\nstate: todo\ncreated: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\npriority: normal\n---\n",
+            u_priv.as_str()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        private_dir.join("PRV-2-moved.md"),
+        format!(
+            "---\nuid: {}\nkey: PRV-2\ntitle: Moved Secret\nstate: todo\ncreated: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\npriority: normal\n---\n",
+            u_transferred.as_str()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        shared_dir.join("SHR-1-waiting.md"),
+        format!(
+            "---\nuid: {}\nkey: SHR-1\ntitle: Waiting on private\nstate: todo\ncreated: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\npriority: normal\ndepends_on:\n- {}\n---\n",
+            u_dep.as_str(),
+            u_priv.as_str()
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(shared_dir.join("transferred")).unwrap();
+    std::fs::write(
+        shared_dir.join("transferred/SHR-9.toml"),
+        cadet_core::TransferRecord {
+            from_key: TaskKey::new("SHR", 9),
+            uid: u_transferred,
+            to_project: "private-vault".into(),
+            to_key: TaskKey::new("PRV", 2),
+            transferred_at: now,
+        }
+        .render_toml(),
+    )
+    .unwrap();
+
+    let all_filter = cadet_registry::ProjectFilter::parse(Some(&["*".into()]), None).unwrap();
+    let storage_all =
+        Arc::new(ConfiguredStorage::open_with_filter(home.clone(), all_filter).unwrap());
+    let addr_all = spawn_server(storage_all, 2 * 1024 * 1024).await;
+    let auth = [("Authorization", format!("Bearer {TEST_TOKEN}"))];
+    let auth_ref: Vec<(&str, &str)> = auth.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    let live_lookup = send(
+        addr_all,
+        "GET",
+        "/v1/projects/shared/transfers/SHR-9",
+        &auth_ref,
+        "",
+    )
+    .await;
+    assert_eq!(live_lookup.status, 200);
+    assert!(matches!(
+        live_lookup.json::<TransferLookupResponse>(),
+        TransferLookupResponse::Live { ref project, ref key, .. }
+            if project == "private-vault" && key == "PRV-2"
+    ));
+
+    let filtered =
+        cadet_registry::ProjectFilter::parse(Some(&["*".into()]), Some(&["private-*".into()]))
+            .unwrap();
+    let storage = Arc::new(ConfiguredStorage::open_with_filter(home, filtered).unwrap());
+    let addr = spawn_server(storage, 2 * 1024 * 1024).await;
+
+    assert_project_looks_absent(addr, &auth_ref, "private-vault", &u_priv).await;
+    assert_project_looks_absent(addr, &auth_ref, "never-existed", &u_priv).await;
+
+    let hidden_lookup = send(
+        addr,
+        "GET",
+        "/v1/projects/shared/transfers/SHR-9",
+        &auth_ref,
+        "",
+    )
+    .await;
+    assert_eq!(hidden_lookup.status, 200);
+    assert!(
+        !hidden_lookup.body.contains("private-vault") && !hidden_lookup.body.contains("PRV-2"),
+        "{}",
+        hidden_lookup.body
+    );
+    assert!(matches!(
+        hidden_lookup.json::<TransferLookupResponse>(),
+        TransferLookupResponse::Hidden { .. }
+    ));
+
+    let got: GetTaskResponse = send(
+        addr,
+        "GET",
+        &format!("/v1/projects/shared/tasks/{}", u_dep.as_str()),
+        &auth_ref,
+        "",
+    )
+    .await
+    .json();
+    let mut claimed = got.task.clone();
+    claimed.state = "doing".into();
+    claimed.fields.insert(
+        "owner".into(),
+        cadet_remote_protocol::FieldValueDto::Str("alice".into()),
+    );
+    let claim_body = serde_json::to_string(&PutTaskRequest {
+        task: claimed,
+        expected_revision: Some(got.revision),
+        operation: Some(cadet_remote_protocol::WriteOperationDto::Claim),
+        normalize_due_spelling: false,
+        set: std::collections::BTreeSet::new(),
+        transfer_from: None,
+    })
+    .unwrap();
+    let claim_resp = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/shared/tasks/{}", u_dep.as_str()),
+        &auth_ref,
+        &claim_body,
+    )
+    .await;
+    assert_eq!(claim_resp.status, 409, "{}", claim_resp.body);
+    assert!(
+        claim_resp.body.contains("is waiting for"),
+        "{}",
+        claim_resp.body
+    );
+    let private_path_str = private_dir.to_string_lossy();
+    assert!(
+        !claim_resp.body.contains("private-vault")
+            && !claim_resp.body.contains("PRV-1")
+            && !claim_resp.body.contains("Top Secret")
+            && !claim_resp.body.contains(private_path_str.as_ref()),
+        "excluded project leaked in prerequisite error: {}",
+        claim_resp.body
+    );
+
+    let u_shared_needed = TaskUid::generate();
+    std::fs::write(
+        shared_dir.join("SHR-2-needed.md"),
+        format!(
+            "---\nuid: {}\nkey: SHR-2\ntitle: Needed by private\nstate: todo\ncreated: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\npriority: normal\n---\n",
+            u_shared_needed.as_str()
+        ),
+    )
+    .unwrap();
+    let u_priv_dependent = TaskUid::generate();
+    std::fs::write(
+        private_dir.join("PRV-3-dependent.md"),
+        format!(
+            "---\nuid: {}\nkey: PRV-3\ntitle: Private Dependent\nstate: todo\ncreated: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\npriority: normal\ndepends_on:\n- {}\n---\n",
+            u_priv_dependent.as_str(),
+            u_shared_needed.as_str()
+        ),
+    )
+    .unwrap();
+    let got_needed: GetTaskResponse = send(
+        addr,
+        "GET",
+        &format!("/v1/projects/shared/tasks/{}", u_shared_needed.as_str()),
+        &auth_ref,
+        "",
+    )
+    .await
+    .json();
+    let del_resp = send(
+        addr,
+        "DELETE",
+        &format!(
+            "/v1/projects/shared/tasks/{}?expected_revision={}",
+            u_shared_needed.as_str(),
+            got_needed.revision
+        ),
+        &auth_ref,
+        "",
+    )
+    .await;
+    assert_eq!(del_resp.status, 409, "{}", del_resp.body);
+    assert!(
+        del_resp.body.contains("another task depends on it"),
+        "{}",
+        del_resp.body
+    );
+    assert!(
+        !del_resp.body.contains("private-vault")
+            && !del_resp.body.contains("PRV-3")
+            && !del_resp.body.contains("Private Dependent")
+            && !del_resp.body.contains(private_path_str.as_ref()),
+        "excluded project leaked in delete error: {}",
+        del_resp.body
+    );
+
+    let dup_transfer_body = serde_json::to_string(&PutTaskRequest {
+        task: TaskDto {
+            uid: u_priv.as_str().to_string(),
+            key: "SHR-5".into(),
+            title: "Duplicate UID transfer".into(),
+            state: "todo".into(),
+            created: "2026-01-01T00:00:00Z".into(),
+            updated: "2026-01-01T00:00:00Z".into(),
+            due: None,
+            priority: cadet_remote_protocol::PriorityDto::Normal,
+            priority_name: None,
+            tags: vec![],
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: vec![],
+            fields: std::collections::BTreeMap::new(),
+            body: String::new(),
+        },
+        expected_revision: None,
+        operation: None,
+        normalize_due_spelling: false,
+        set: std::collections::BTreeSet::new(),
+        transfer_from: Some("elsewhere/ELS-1".into()),
+    })
+    .unwrap();
+    let dup_resp = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/shared/tasks/{}", u_priv.as_str()),
+        &auth_ref,
+        &dup_transfer_body,
+    )
+    .await;
+    assert_eq!(dup_resp.status, 409, "{}", dup_resp.body);
+    assert!(
+        !dup_resp.body.contains("private-vault")
+            && !dup_resp.body.contains("PRV-1")
+            && !dup_resp.body.contains("Top Secret")
+            && !dup_resp.body.contains(private_path_str.as_ref()),
+        "excluded project leaked in transfer duplicate error: {}",
+        dup_resp.body
+    );
+}
+
+#[tokio::test]
+async fn server_reloads_home_projects_without_restart_and_survives_broken_home_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let priv_dir = dir.path().join("private-new");
+    std::fs::create_dir_all(&home).unwrap();
+    create_md_project(&alpha_dir, "alpha", "ALP");
+    create_md_project(&beta_dir, "beta", "BET");
+    create_md_project(&priv_dir, "private-new", "PRV");
+    write_home_config(&home, &[("alpha", &alpha_dir)]);
+
+    let filter =
+        cadet_registry::ProjectFilter::parse(Some(&["*".into()]), Some(&["private-*".into()]))
+            .unwrap();
+    let storage = Arc::new(ConfiguredStorage::open_with_filter(home.clone(), filter).unwrap());
+    let addr = spawn_server(storage, 2 * 1024 * 1024).await;
+    let auth = [("Authorization", format!("Bearer {TEST_TOKEN}"))];
+    let auth_ref: Vec<(&str, &str)> = auth.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    let ids =
+        |body: Vec<ProjectSummaryDto>| -> Vec<String> { body.into_iter().map(|p| p.id).collect() };
+
+    let list1: Vec<ProjectSummaryDto> = send(addr, "GET", "/v1/projects", &auth_ref, "")
+        .await
+        .json();
+    assert_eq!(ids(list1), vec!["alpha"]);
+
+    write_home_config(
+        &home,
+        &[
+            ("alpha", &alpha_dir),
+            ("beta", &beta_dir),
+            ("private-new", &priv_dir),
+        ],
+    );
+    let list2: Vec<ProjectSummaryDto> = send(addr, "GET", "/v1/projects", &auth_ref, "")
+        .await
+        .json();
+    assert_eq!(ids(list2), vec!["alpha", "beta"]);
+    assert_eq!(
+        send(addr, "GET", "/v1/projects/beta/scan", &auth_ref, "")
+            .await
+            .status,
+        200
+    );
+    assert_project_looks_absent(addr, &auth_ref, "private-new", &TaskUid::generate()).await;
+
+    std::fs::write(home.join("config.toml"), "[projects.broken\n").unwrap();
+    let list_broken: Vec<ProjectSummaryDto> = send(addr, "GET", "/v1/projects", &auth_ref, "")
+        .await
+        .json();
+    assert_eq!(ids(list_broken), vec!["alpha", "beta"]);
+    assert_eq!(
+        send(addr, "GET", "/v1/projects/alpha/scan", &auth_ref, "")
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        send(addr, "GET", "/v1/projects/private-new/scan", &auth_ref, "")
+            .await
+            .status,
+        404
+    );
+
+    std::fs::remove_file(home.join("config.toml")).unwrap();
+    assert_eq!(
+        send(addr, "GET", "/v1/projects", &auth_ref, "")
+            .await
+            .status,
+        503
+    );
+    assert_eq!(
+        send(addr, "GET", "/v1/projects/alpha/scan", &auth_ref, "")
+            .await
+            .status,
+        503
+    );
+
+    write_home_config(&home, &[("alpha", &alpha_dir)]);
+    let list3: Vec<ProjectSummaryDto> = send(addr, "GET", "/v1/projects", &auth_ref, "")
+        .await
+        .json();
+    assert_eq!(ids(list3), vec!["alpha"]);
+    assert_project_looks_absent(addr, &auth_ref, "beta", &TaskUid::generate()).await;
+}

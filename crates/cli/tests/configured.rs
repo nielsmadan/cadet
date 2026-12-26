@@ -1123,7 +1123,7 @@ fn unexposed_projects_look_unknown_on_every_route() {
 }
 
 #[test]
-fn the_served_projects_are_fixed_at_startup() {
+fn projects_added_and_removed_follow_the_filter_without_a_restart() {
     let f = Fixture::new("markdown");
     add_local(
         &f.studio(),
@@ -1131,12 +1131,54 @@ fn the_served_projects_are_fixed_at_startup() {
         "markdown",
         &f.dir.path().join("later"),
     );
-    assert!(matches!(
-        f.remote_for("later").scan(None),
-        Err(BackendError::NotFound)
-    ));
+    assert!(f.remote_for("later").scan(None).is_ok());
     ok(&f.studio(), &["project", "rm", "work"]);
     assert!(matches!(f.remote().scan(None), Err(BackendError::NotFound)));
+
+    let filtered = Fixture::new("markdown");
+    let filter = cadet_registry::ProjectFilter::parse(
+        Some(&["work".into(), "*-team".into()]),
+        Some(&["sec-team".into()]),
+    )
+    .unwrap();
+    let storage = Arc::new(ConfiguredStorage::open_with_filter(filtered.studio(), filter).unwrap());
+    let server = Server::start(storage);
+    let client = |id: &str| RemoteBackend::new(&server.url, id, TOKEN).unwrap();
+
+    add_local(
+        &filtered.studio(),
+        "new-team",
+        "markdown",
+        &filtered.dir.path().join("new-team"),
+    );
+    add_local(
+        &filtered.studio(),
+        "sec-team",
+        "markdown",
+        &filtered.dir.path().join("sec-team"),
+    );
+    add_local(
+        &filtered.studio(),
+        "other",
+        "markdown",
+        &filtered.dir.path().join("other"),
+    );
+
+    assert!(client("new-team").scan(None).is_ok());
+    assert!(matches!(
+        client("sec-team").scan(None),
+        Err(BackendError::NotFound)
+    ));
+    assert!(matches!(
+        client("other").scan(None),
+        Err(BackendError::NotFound)
+    ));
+
+    ok(&filtered.studio(), &["project", "rm", "new-team"]);
+    assert!(matches!(
+        client("new-team").scan(None),
+        Err(BackendError::NotFound)
+    ));
 }
 
 #[test]

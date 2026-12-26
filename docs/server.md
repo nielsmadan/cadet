@@ -41,23 +41,49 @@ On the machine that stores the tasks, with its projects already registered
 CADET_SERVER_TOKEN="$TOKEN" cadet-server
 ```
 
-This serves every local project in the Cadet home on `127.0.0.1:8080`. To serve only one, write
-`<cadet home>/server.toml`, or any file you pass with `--config`:
+This serves every local project in the Cadet home on `127.0.0.1:8080`. To choose which projects
+to share, write `<cadet home>/server.toml`, or any file you pass with `--config`:
 
 ```toml
-projects = ["work"]
+projects = ["*"]
+exclude = ["private-*"]
 ```
 
 | Key | Default | Meaning |
 |---|---|---|
 | `cadet_config` | The [Cadet home](configuration.md) of the server process | A Cadet `config.toml`, or the directory holding it. A relative path starts at the server config file |
-| `projects` | Every local project | Project ids to serve. Any other project answers as if it did not exist |
+| `projects` | Every local project | Project ids or `*` patterns to serve. Any other project answers as if it did not exist |
+| `exclude` | None | Project ids or `*` patterns to leave out. Exclusions always win over `projects` |
 
-An unknown key, an empty list, or an id that is missing or belongs to a remote project stops the
-server at startup. Without `projects`, remote projects are skipped with a warning. Projects of a
-source are never served. The set is
-fixed at startup: restart the server to serve a project added later. A project removed from the
-registry stops being served at once.
+In both `projects` and `exclude`, `*` matches any run of characters and everything else is literal
+and case-sensitive, using the same characters as project ids (`ASCII letters, digits, -, _, .`, up
+to 64 characters, not `.` or `..`). An unknown key, an empty `projects` list, or an invalid pattern
+stops the server at startup, naming the file and entry. An exact name in `projects` that is missing
+or belongs to a remote project also stops the server at startup. A wildcard in `projects` that
+matches nothing, an exact name in `projects` that is excluded by `exclude`, or an `exclude` entry
+that matches no configured project warns only. Without `projects`, remote projects are skipped with
+a warning. Projects of a source are never served.
+
+The running server notices projects added to or removed from its Cadet home and applies `projects`
+and `exclude` to them without a restart. A removal takes effect from the moment the server can read
+the updated home config. If the Cadet home `config.toml` is transiently unreadable or invalid TOML,
+the server logs a warning and keeps serving the projects that were already shared until it can be
+read again (`/healthz` still reports `503` while the home config cannot be read); if `config.toml`
+is missing altogether, the server fails closed (`503`) and serves nothing until it returns. Changing
+`server.toml` itself still requires a restart.
+
+If an unshared Markdown project lies inside the folder of a shared Markdown project, or both point
+at the same store, its tasks may still be visible through the shared project. The server logs a
+warning naming both at startup and whenever a new overlap appears, without refusing to start.
+Symlinks inside a shared folder are followed and not detected by this check.
+
+One exception to "as if it did not exist": when a task in an unshared project interacts with a
+shared project, operations that must protect data still refuse — a claim waits for an unshared
+prerequisite, a delete is refused when an unshared task depends on it, and a transfer refuses a
+duplicate UID already present in an unshared project. Those refusals say that something is there,
+never its project id, name, key, title, or path. A claim still reveals whether the hidden
+prerequisite is finished, and deletes and transfers are refused while an unshared project cannot be
+read.
 
 On the other machine, add this one as a [source](configuration.md#sources) to use every project it
 serves, or attach to one existing project by its id:
@@ -296,7 +322,7 @@ replace `cadet.db` with the backup, and start `cadet-server` again.
   empty. All `/v1/*` endpoints require `Authorization: Bearer <token>` (RFC 6750
   case-insensitive scheme) checked with constant-time comparison.
 - **One token, all served projects**: anyone with the token can read and write every project the
-  server serves. Use `projects` to limit them. Responses leave out server paths; the log has them.
+  server serves. Use `projects` and `exclude` to limit them. Responses leave out server paths; the log has them.
 - **No secret logging**: HTTP request spans record only method and path, never `Authorization`
   headers or query strings; CLI and server `Debug` impls redact tokens.
 - **Client credentials**: `config.toml` never stores tokens. Tokens live in environment

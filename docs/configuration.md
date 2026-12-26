@@ -134,8 +134,18 @@ and JSON output, without an entry of its own in `config.toml`.
 |---|---|
 | `[sources.<name>] type` | `cadet`. A source of another type is reported and left out |
 | `[sources.<name>] url` | Base URL of the server |
-| `[sources.<name>] projects` | Optional list of the only project ids to show (`source add --only <id>`) |
+| `[sources.<name>] projects` | Optional list of project ids or `*` patterns to show (`source add --only <pattern>`). Missing means all |
+| `[sources.<name>] exclude` | Optional list of project ids or `*` patterns to hide (`source add --exclude <pattern>`). Exclusions always win |
 | `[sources.<name>] token_env` | Optional environment variable name holding the token |
+
+In both `projects` and `exclude`, `*` matches any run of characters and everything else is literal
+and case-sensitive; an invalid pattern is a config error naming the file and entry. Naming a project
+that the client hides refuses with an error saying whether `projects` or `exclude` hides it.
+`cadet source ls` warns when an `exclude` entry matches no project the server lists.
+
+An older Cadet (before wildcard and exclusion support) silently ignores `exclude` (so excluded
+projects remain visible there) and rejects a source whose `projects` contains `*` as an invalid
+project id, leaving local projects and other sources usable.
 
 A name has up to 64 ASCII letters, digits, `-`, `_` or `.`. A mistake in one source never stops
 commands on local projects or other sources.
@@ -167,7 +177,8 @@ id; `source ls` says so. Cadet refuses to create a new overlap.
 ### Sources in the desktop app
 
 Preferences (`Cmd+,`) > Sources adds, edits and removes the same `[sources.<name>]` entries and
-tokens as `cadet source`. The app looks at both files every two seconds, so a change made by the
+tokens as `cadet source`, including both `Only projects` and `Exclude projects` with `*` wildcards.
+The app looks at both files every two seconds, so a change made by the
 CLI or by hand appears without a restart. A name cannot be changed in the form.
 
 When the address is plain HTTP to another machine, the form says so and sends the token only after

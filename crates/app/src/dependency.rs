@@ -54,6 +54,9 @@ pub trait ForeignProjectReader: Send + Sync {
     fn cached_source_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
         Ok(Vec::new())
     }
+    fn is_project_served(&self, _project_id: &str) -> bool {
+        true
+    }
     fn is_allowed_in_source(&self, _project_id: &str) -> bool {
         true
     }

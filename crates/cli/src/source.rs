@@ -13,9 +13,12 @@ pub enum SourceCmd {
         /// Base URL of its cadet-server
         #[arg(long)]
         url: String,
-        /// Show only this project of the source. Repeatable.
-        #[arg(long = "only", value_name = "PROJECT")]
+        /// Show only matching projects of the source (supports `*` wildcards). Repeatable.
+        #[arg(long = "only", value_name = "PATTERN")]
         only: Vec<String>,
+        /// Hide matching projects of the source (supports `*` wildcards). Repeatable.
+        #[arg(long = "exclude", value_name = "PATTERN")]
+        exclude: Vec<String>,
         /// Read the token from standard input
         #[arg(long, conflicts_with = "token_env")]
         token_stdin: bool,
@@ -60,6 +63,7 @@ pub fn run(cmd: SourceCmd, mut reg: Registry) -> Result<(), String> {
             name,
             url,
             only,
+            exclude,
             token_stdin,
             token_env,
             force,
@@ -67,6 +71,7 @@ pub fn run(cmd: SourceCmd, mut reg: Registry) -> Result<(), String> {
             let config = CadetSource {
                 url,
                 projects: (!only.is_empty()).then_some(only),
+                exclude,
                 token_env,
             };
             add(&mut reg, &name, config, token_stdin, force)
@@ -146,10 +151,11 @@ fn add(
         cadet_sources::check_source(reg, name, config.clone(), new_token, force, &print_note)
             .map_err(|e| rejected_new_token(name, e))?;
     cadet_sources::save_source(reg, &checked, jiff_now_ms()).map_err(|e| e.to_string())?;
+    let filter = config.filter()?;
     let ids: Vec<String> = checked
         .projects
         .iter()
-        .filter(|id| config.offers(id))
+        .filter(|id| filter.matches(id))
         .map(|id| format!("{name}/{id}"))
         .collect();
     let action = if existed { "updated" } else { "added" };
@@ -159,7 +165,12 @@ fn add(
         format_args!("{action} source `{name}` at {}", config.url),
     );
     if ids.is_empty() {
-        crate::output::push_line(&mut out, format_args!("  it serves no project yet"));
+        let note = if checked.projects.is_empty() {
+            "  it serves no project yet"
+        } else {
+            "  none of its projects match your filter"
+        };
+        crate::output::push_line(&mut out, format_args!("{note}"));
     }
     for id in ids {
         crate::output::push_line(&mut out, format_args!("  {id}"));
@@ -225,14 +236,27 @@ fn list(reg: &Registry) -> Result<(), String> {
                 format_args!("  {id}  hidden by the local project of the same id"),
             );
         }
-        let limit = source
-            .config
-            .iter()
-            .flat_map(|c| c.projects.iter().flatten());
-        for id in limit.map(|id| format!("{}/{id}", source.name)) {
-            let seen = source.projects.iter().any(|known| known.project.id == id);
-            if answered && !seen && !source.hidden.contains(&id) {
-                crate::output::push_line(&mut out, format_args!("  {id}  not served"));
+        if answered {
+            for pattern in &source.unmatched_excludes {
+                crate::output::push_line(
+                    &mut out,
+                    format_args!("  exclude `{pattern}` matched no project"),
+                );
+            }
+        }
+        if let Ok(config) = &source.config
+            && let Ok(filter) = config.filter()
+            && let Some(patterns) = &filter.projects
+        {
+            for pattern in patterns
+                .iter()
+                .filter(|pattern| !pattern.is_wildcard() && filter.matches(pattern.as_str()))
+            {
+                let id = format!("{}/{}", source.name, pattern.as_str());
+                let seen = source.projects.iter().any(|known| known.project.id == id);
+                if answered && !seen && !source.hidden.contains(&id) {
+                    crate::output::push_line(&mut out, format_args!("  {id}  not served"));
+                }
             }
         }
     }

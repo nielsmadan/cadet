@@ -194,7 +194,7 @@ pub fn forget_project(
         })?;
     if known.listed {
         return Err(SourceError::Config(format!(
-            "source `{source}` serves `{project}` — limit the source with `projects` in config.toml, or remove it with `cadet source rm {source}`"
+            "source `{source}` serves `{project}` — limit the source with `projects` or `exclude` in config.toml, or remove it with `cadet source rm {source}`"
         )));
     }
     let _locks = lock_ids(reg, &[id.to_string()], on_wait)?;

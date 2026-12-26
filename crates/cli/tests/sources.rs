@@ -3757,3 +3757,255 @@ fn unsynced_listed_source_project_warns_on_foreign_write_not_read() {
         write_out.err
     );
 }
+
+#[test]
+fn source_add_wildcards_exclude_refusal_and_live_server_discovery() {
+    let m = Machines::new();
+
+    let added = finish(
+        cadet(&m.mac())
+            .args([
+                "source",
+                "add",
+                "studio",
+                "--url",
+                &m.url(),
+                "--only",
+                "*",
+                "--exclude",
+                "private-*",
+                "--exclude",
+                "base",
+                "--token-stdin",
+                "--force",
+            ])
+            .write_stdin(format!("{TOKEN}\n")),
+    );
+    assert!(added.ok, "{}", added.err);
+    assert!(added.out.contains("studio/work"), "{}", added.out);
+    assert!(!added.out.contains("studio/base"), "{}", added.out);
+
+    let cfg = std::fs::read_to_string(m.mac().join("config.toml")).unwrap();
+    assert!(cfg.contains("projects = [\"*\"]"), "{cfg}");
+    assert!(cfg.contains("exclude = [\"private-*\", \"base\"]"), "{cfg}");
+
+    let ls = ok(&m.mac(), &["source", "ls"]);
+    assert!(ls.contains("studio/work"), "{ls}");
+    assert!(!ls.contains("studio/base"), "{ls}");
+    assert!(!ls.contains("studio/*"), "{ls}");
+    assert!(
+        ls.contains("exclude `private-*` matched no project"),
+        "{ls}"
+    );
+
+    let refused_excl = run(&m.mac(), &["--project", "studio/base", "ls"]);
+    assert!(!refused_excl.ok);
+    assert!(
+        refused_excl.err.contains("`exclude`") && refused_excl.err.contains("base"),
+        "{}",
+        refused_excl.err
+    );
+
+    add_markdown_with_prefix(&m, &m.studio(), "extra", "EXT");
+    add_markdown_with_prefix(&m, &m.studio(), "private-vault", "PRV");
+    ok(
+        &m.studio(),
+        &["--project", "extra", "add", "Live from server"],
+    );
+
+    let ls_after = ok(&m.mac(), &["source", "ls"]);
+    assert!(ls_after.contains("studio/extra"), "{ls_after}");
+    assert!(!ls_after.contains("studio/private-vault"), "{ls_after}");
+
+    let extra_tasks = ok(&m.mac(), &["--project", "studio/extra", "ls"]);
+    assert!(extra_tasks.contains("Live from server"), "{extra_tasks}");
+
+    let refused_priv = run(&m.mac(), &["--project", "studio/private-vault", "ls"]);
+    assert!(!refused_priv.ok);
+    assert!(
+        refused_priv.err.contains("`exclude`") && refused_priv.err.contains("private-*"),
+        "{}",
+        refused_priv.err
+    );
+
+    for flag in ["--only", "--exclude"] {
+        let bad = finish(
+            cadet(&m.mac())
+                .args([
+                    "source",
+                    "add",
+                    "badsrc",
+                    "--url",
+                    &m.url(),
+                    flag,
+                    "bad/pat",
+                    "--token-stdin",
+                ])
+                .write_stdin(format!("{TOKEN}\n")),
+        );
+        assert!(!bad.ok);
+        assert!(bad.err.contains("bad/pat"), "{flag}: {}", bad.err);
+    }
+}
+
+#[test]
+fn source_foreign_reader_respects_wildcards_and_exclusions() {
+    let m = Machines::new();
+    add_markdown_with_prefix(&m, &m.studio(), "peer", "PER");
+    let work_out = ok(&m.studio(), &["--project", "work", "add", "Work task"]);
+    let work_key = work_out.split_whitespace().next().unwrap().to_string();
+    ok(&m.studio(), &["--project", "peer", "add", "Peer prereq"]);
+    let base_out = ok(&m.studio(), &["--project", "base", "add", "Base hidden"]);
+    let base_key = base_out.split_whitespace().next().unwrap().to_string();
+
+    let added = finish(
+        cadet(&m.mac())
+            .args([
+                "source",
+                "add",
+                "studio",
+                "--url",
+                &m.url(),
+                "--only",
+                "*",
+                "--exclude",
+                "base",
+                "--token-stdin",
+                "--force",
+            ])
+            .write_stdin(format!("{TOKEN}\n")),
+    );
+    assert!(added.ok, "{}", added.err);
+
+    let linked = ok(
+        &m.mac(),
+        &[
+            "--project",
+            "studio/work",
+            "depends",
+            "add",
+            &work_key,
+            "studio/peer/PER-1",
+        ],
+    );
+    assert!(linked.contains(&work_key), "{linked}");
+
+    let shown = ok(&m.mac(), &["--project", "studio/work", "show", &work_key]);
+    assert!(shown.contains("PER-1"), "{shown}");
+
+    let hidden_ref = format!("studio/base/{base_key}");
+    let hidden_link = run(
+        &m.mac(),
+        &[
+            "--project",
+            "studio/work",
+            "depends",
+            "add",
+            &work_key,
+            &hidden_ref,
+        ],
+    );
+    assert!(!hidden_link.ok, "{}", hidden_link.out);
+    assert!(
+        hidden_link.err.contains("not among the projects"),
+        "{}",
+        hidden_link.err
+    );
+}
+
+#[test]
+fn project_excluded_after_restart_stays_hidden_from_cached_client_prereq_and_transfer() {
+    let mut m = Machines::new();
+    add_markdown_with_prefix(&m, &m.studio(), "secret", "SEC");
+    let work_out = ok(&m.studio(), &["--project", "work", "add", "Work waiting"]);
+    let work_key = work_out.split_whitespace().next().unwrap().to_string();
+    let move_out = ok(&m.studio(), &["--project", "work", "add", "Will move"]);
+    let move_key = move_out.split_whitespace().next().unwrap().to_string();
+    ok(
+        &m.studio(),
+        &["--project", "secret", "add", "Secret prereq"],
+    );
+
+    ok(
+        &m.studio(),
+        &[
+            "--project",
+            "work",
+            "depends",
+            "add",
+            &work_key,
+            "secret/SEC-1",
+        ],
+    );
+    ok(
+        &m.studio(),
+        &["--project", "work", "transfer", &move_key, "--to", "secret"],
+    );
+
+    ok(&m.mac(), &["source", "ls"]);
+    let cached_secret = ok(&m.mac(), &["--project", "studio/secret", "ls"]);
+    assert!(cached_secret.contains("Secret prereq"), "{cached_secret}");
+    ok(&m.mac(), &["--project", "studio/work", "ls"]);
+
+    let listener = m.stop_keeping_port();
+    let filter =
+        cadet_registry::ProjectFilter::parse(Some(&["*".into()]), Some(&["secret".into()]))
+            .unwrap();
+    let storage = Arc::new(ConfiguredStorage::open_with_filter(m.studio(), filter).unwrap());
+    m.server = Some(Server::start_with(storage, listener));
+
+    let ls_after = ok(&m.mac(), &["source", "ls"]);
+    assert!(ls_after.contains("studio/work"), "{ls_after}");
+    assert!(
+        ls_after.contains("studio/secret  not listed now"),
+        "{ls_after}"
+    );
+
+    let write_excluded = run(&m.mac(), &["--project", "studio/secret", "add", "Blocked"]);
+    assert!(!write_excluded.ok, "{}", write_excluded.out);
+    assert!(
+        write_excluded.err.contains("does not serve `secret`"),
+        "{}",
+        write_excluded.err
+    );
+
+    let shown_work: Value = serde_json::from_str(&ok(
+        &m.mac(),
+        &["--project", "studio/work", "show", &work_key, "--json"],
+    ))
+    .unwrap();
+    let uid = shown_work["task"]["uid"].as_str().unwrap();
+    let claim_blocked = run(
+        &m.mac(),
+        &[
+            "--project",
+            "studio/work",
+            "claim",
+            &work_key,
+            "--uid",
+            uid,
+            "--owner",
+            "mac",
+            "--from",
+            "todo",
+            "--to",
+            "doing",
+        ],
+    );
+    assert!(!claim_blocked.ok, "{}", claim_blocked.out);
+    assert!(
+        !claim_blocked.err.contains("secret")
+            && !claim_blocked.err.contains("SEC-1")
+            && !claim_blocked.err.contains("Secret prereq"),
+        "{}",
+        claim_blocked.err
+    );
+
+    let transferred_lookup = run(&m.mac(), &["--project", "studio/work", "show", &move_key]);
+    assert!(!transferred_lookup.ok, "{}", transferred_lookup.out);
+    assert!(
+        !transferred_lookup.err.contains("secret") && !transferred_lookup.err.contains("SEC-2"),
+        "{}",
+        transferred_lookup.err
+    );
+}
