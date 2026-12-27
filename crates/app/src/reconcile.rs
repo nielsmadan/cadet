@@ -500,6 +500,26 @@ impl App {
             .is_some_and(|cached| cached != current))
     }
 
+    fn reconcile_cursor(&self) -> Result<Option<Cursor>, AppError> {
+        if self.index.needs_timestamp_backfill(&self.project)? {
+            return Ok(None);
+        }
+        let cursor = if self.cached_values_are_outdated()? {
+            None
+        } else {
+            self.index.cursor(&self.project)?
+        };
+        if cursor.as_ref().is_some_and(Cursor::is_snapshot_digest)
+            && self
+                .index
+                .cached_hierarchy(&self.project)?
+                .is_none_or(|hierarchy| hierarchy.incomplete)
+        {
+            return Ok(None);
+        }
+        Ok(Some(cursor.unwrap_or_else(|| Cursor(b"0".to_vec()))))
+    }
+
     pub(crate) fn last_key_number(&self) -> Result<u32, AppError> {
         let shown = self.index.shown_keys(&self.project)?.into_values().max();
         let cfg = self.backend.load_project()?;
@@ -804,27 +824,12 @@ impl App {
             .last_incomplete_paths
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = (Vec::new(), Vec::new());
-        // A backend that has never handed out a cursor gets asked from
-        // sequence zero rather than `None`. `ChangeSet::Snapshot` carries no
-        // cursor, so a reconcile that took the snapshot path would have
-        // nothing to store and the next scan would be a full scan again,
-        // forever. Asking from zero instead makes a delta-capable backend
-        // return everything it has *and* a cursor — the same outcome as a
-        // snapshot, plus what makes the next scan cheap.
-        // `backend-markdown` ignores the argument and always returns a
-        // `Snapshot`, so this changes nothing for it.
-        let since = if self.index.needs_timestamp_backfill(&self.project)? {
-            None
-        } else if self.cached_values_are_outdated()? {
-            Some(Cursor(b"0".to_vec()))
-        } else {
-            Some(
-                self.index
-                    .cursor(&self.project)?
-                    .unwrap_or_else(|| Cursor(b"0".to_vec())),
-            )
+        let Some(scan) = self.backend.scan_for_reconcile(self.reconcile_cursor()?)? else {
+            self.cache_complete
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(ReconcileReport::default());
         };
-        let (snap, mut parsed, snap_cursor) = match self.backend.scan(since)? {
+        let (snap, mut parsed, snap_cursor) = match scan {
             ChangeSet::Snapshot {
                 snapshot,
                 tasks,
@@ -1253,7 +1258,7 @@ impl App {
         let max_transferred = self
             .max_transferred_key_number(&cfg.prefix)?
             .max(self.max_open_transfer_target_key_number(&cfg.prefix)?);
-        if max_transferred > 0 {
+        if max_transferred > self.index.high_water(&self.project)? {
             self.index.bump_high_water(&self.project, max_transferred)?;
         }
         let view = self.index.view(&self.project)?;
@@ -1269,20 +1274,26 @@ impl App {
             && self.index.pending_renumbers(&self.project)?.is_empty()
             && cache_matches(parsed.len(), parsed.values(), &cached_by_uid, None)
         {
-            self.index.commit_snapshot(
-                &self.project,
-                SnapshotCommit {
-                    clear_pending: false,
-                    high_water: None,
-                    entries: None,
-                    tasks: None,
-                    observed_tasks: None,
-                    reap_live_paths: None,
-                    config_toml: cfg_toml,
-                    cursor: snap_cursor.as_ref(),
-                    hierarchy: self.hierarchy_for_cache(snap.complete)?,
-                },
-            )?;
+            let hierarchy = self.hierarchy_for_cache(snap.complete)?;
+            if self.index.cached_project_config(&self.project)?.as_deref() != Some(cfg_toml)
+                || self.index.cursor(&self.project)? != snap_cursor
+                || self.index.cached_hierarchy(&self.project)? != hierarchy
+            {
+                self.index.commit_snapshot(
+                    &self.project,
+                    SnapshotCommit {
+                        clear_pending: false,
+                        high_water: None,
+                        entries: None,
+                        tasks: None,
+                        observed_tasks: None,
+                        reap_live_paths: None,
+                        config_toml: cfg_toml,
+                        cursor: snap_cursor.as_ref(),
+                        hierarchy,
+                    },
+                )?;
+            }
             self.cache_complete
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return Ok(ReconcileReport::default());
@@ -1308,8 +1319,38 @@ impl App {
             .filter(|uid| !observed_uids.contains(*uid))
             .count();
 
-        let resolved = self.resolve_duplicates(&mut parsed, &cfg.prefix, &Default::default())?;
+        let is_snapshot_digest = snap_cursor.as_ref().is_some_and(Cursor::is_snapshot_digest);
+        let keeps_key = |task: &Task| {
+            is_snapshot_digest
+                && cached_by_uid
+                    .get(task.uid.as_str())
+                    .is_some_and(|cached| cached.task.key == task.key)
+        };
+        let resolved = self.resolve_duplicates_preserving(
+            &mut parsed,
+            &cfg.prefix,
+            &Default::default(),
+            keeps_key,
+        )?;
         self.report_unsettled(&resolved);
+        for group in &resolved.unresolved {
+            if group
+                .members
+                .first()
+                .is_some_and(|member| keeps_key(&member.task))
+            {
+                let dropped = group.members[1..]
+                    .iter()
+                    .map(|member| member.path.as_str())
+                    .collect();
+                self.hold_back_rows(
+                    &mut parsed,
+                    &dropped,
+                    group.floor,
+                    &mut report.held_from_list,
+                );
+            }
+        }
         let mut updated_revs: std::collections::BTreeMap<TaskUid, Revision> =
             std::collections::BTreeMap::new();
         for (i, change) in resolved.changes.iter().enumerate() {
@@ -1700,6 +1741,16 @@ impl App {
         prefix: &str,
         shown: &std::collections::BTreeMap<TaskUid, u32>,
     ) -> Result<DuplicateResolution, AppError> {
+        self.resolve_duplicates_preserving(parsed, prefix, shown, |_| false)
+    }
+
+    fn resolve_duplicates_preserving(
+        &self,
+        parsed: &mut std::collections::BTreeMap<String, Task>,
+        prefix: &str,
+        shown: &std::collections::BTreeMap<TaskUid, u32>,
+        keep: impl Fn(&Task) -> bool,
+    ) -> Result<DuplicateResolution, AppError> {
         // One live path per uid, chosen exactly as `resolve_identity`
         // chooses: the path the index already records for that uid keeps it
         // (that is the `Update` arm), and only when the index records
@@ -1749,7 +1800,8 @@ impl App {
         // to be total over exactly that domain or it hands the index a
         // duplicate it was never taught to resolve.
         let high_water = self.index.high_water(&self.project)?;
-        let outcome = resolve_collisions(collision_candidates(parsed), high_water, shown);
+        let outcome =
+            resolve_collisions_preserving(collision_candidates(parsed), high_water, shown, keep);
         // A member of an unresolved group kept the key it came with, and the
         // number it was queued to move to can never be minted, so a standing
         // `pending_renumbers` row for it is obsolete in `settled`'s sense.

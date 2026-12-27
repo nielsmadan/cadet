@@ -55,6 +55,7 @@ These items are current limitations, not implemented behavior.
 - Quitting `cadet-desktop` from its Dock icon, or by logging out, does not ask about unsaved text, which is then lost. Changes already sent get up to 2 seconds for a source and 15 seconds for local projects. `Cmd+Q`, `Cmd+W` and the close button ask. Closing the Preferences window drops what was typed in its source form without asking.
 - Nothing on a server announces changes, so `cadet-desktop` shows a change made there up to 60 seconds later.
 - `cadet-desktop` checks `local-db` projects for external changes by reading file metadata for all of them in one background pass, so a hung filesystem blocks that check for every `local-db` project until it answers.
+- A `local-db` restore can leave a cached description stale if two edits of that task produced different descriptions with the same change number and update timestamp and all other task data matches.
 
 ## Backend parity
 

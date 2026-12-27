@@ -238,8 +238,7 @@ reported as soon as the queue can see them.
    - Writes go through `App` (`crates/app/src/write.rs`): validate in `core`, allocate keys
      via `Backend::allocate_key_number` when supported (else local `high_water`), then
      `Backend::put` with the revision the task was read at, then commit the written files to the
-     git safety net, then refresh the display cache (via incremental delta reconcile when a
-     cursor exists, or `scan(None)` on Markdown). A failed cache refresh or commit becomes
+     git safety net, then refresh the display cache from the backend. A failed cache refresh or commit becomes
      a warning, never an error, because the backend write has already landed and a retry would
      duplicate it. `App::begin_write` and `App::begin_create` note each write before it starts, so
      that `undo` can tell when one is missing from the history.

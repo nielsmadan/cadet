@@ -1,196 +1,207 @@
+use crate::database::{DatabaseFile, path_error};
 use crate::place::{OpenPlace, Place};
 use crate::schema;
 use cadet_core::{
-    Backend, BackendError, ChangeSet, Cursor, FieldValue, Observed, ProjectConfig, PutOptions,
-    Revision, Snapshot, Task, TaskKey, TaskUid, TransferRecord, TransferRecords,
+    Backend, BackendError, ChangeSet, Cursor, Observed, ProjectConfig, PutOptions, Revision,
+    Snapshot, Task, TaskKey, TaskUid, TransferRecord, TransferRecords,
     fieldcodec::{coerce_stored_field, encode_field},
     priority_from_legacy_i64, priority_to_legacy_i64, raw_stored_priority, resolve_stored_priority,
     revision,
 };
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    types::ValueRef,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
 
 pub struct LocalDbBackend {
     conn: Connection,
     config_path: PathBuf,
     place: Option<OpenPlace>,
+    file: Option<DatabaseFile>,
     config: OnceLock<ProjectConfig>,
     has_task_priorities: bool,
     has_task_parents: bool,
+    has_task_dependencies: bool,
+    has_transfers: bool,
 }
 
 type StoredPriorityRow = (i64, Option<(String, i64)>);
 
+enum OpenMode {
+    Open,
+    Initialize,
+    Existing,
+    ReadOnly,
+}
+
 impl LocalDbBackend {
-    /// `db_path` is the SQLite file. The project config is read from the
-    /// sibling `.toml` — `scratch.db` pairs with `scratch.toml`.
     pub fn open(db_path: &Path) -> Result<Self, BackendError> {
-        let config_path = db_path.with_extension("toml");
-        let conn = Connection::open(db_path).map_err(Self::io)?;
-        Self::from_connection(conn, config_path, None, false, true)
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(db_path)
+        {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(path_error(db_path, error)),
+        }
+        let path = db_path
+            .canonicalize()
+            .map_err(|error| path_error(db_path, error))?;
+        Self::open_file(&path, db_path.with_extension("toml"), None, OpenMode::Open)
     }
 
-    // `place` has its links resolved already, so a link found in it now would lead to another
-    // database: SQLite refuses it before anything is created or written.
     pub fn open_at(place: &Place) -> Result<Self, BackendError> {
-        let (conn, open) = Self::connect(place, true)?;
-        Self::from_connection(conn, place.config.clone(), Some(open), false, true)
+        Self::open_place(place, OpenMode::Open)
     }
 
-    // As `open_at`, for a database that is meant to be new if it is missing or blank.
     pub fn initialize(place: &Place) -> Result<Self, BackendError> {
-        let (conn, open) = Self::connect(place, true)?;
-        Self::from_connection(conn, place.config.clone(), Some(open), true, true)
+        Self::open_place(place, OpenMode::Initialize)
     }
 
-    // As `open_at`, but a missing or blank database is refused and left as it is.
     pub fn open_existing(place: &Place) -> Result<Self, BackendError> {
-        let (conn, open) = Self::connect(place, false)?;
-        if Self::is_blank(&conn)? {
-            return Err(Self::empty_store(&place.store));
-        }
-        let backend = Self::from_connection(conn, place.config.clone(), Some(open), false, true)?;
-        match backend.store_id()? {
-            Some(_) => Ok(backend),
-            None => Err(Self::empty_store(&place.store)),
-        }
+        Self::open_place(place, OpenMode::Existing)
     }
 
     pub fn open_read_only(place: &Place) -> Result<Self, BackendError> {
-        let open = place.open().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
+        Self::open_place(place, OpenMode::ReadOnly)
+    }
+
+    fn open_place(place: &Place, mode: OpenMode) -> Result<Self, BackendError> {
+        let create = matches!(mode, OpenMode::Open | OpenMode::Initialize);
+        let open = place.open().map_err(|error| {
+            if !create && error.kind() == std::io::ErrorKind::NotFound {
                 Self::missing_store(&place.store)
             } else {
-                Self::lost(e)
+                Self::place_error(&place.store, error)
             }
         })?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&place.store, flags).map_err(|e| {
-            if std::fs::symlink_metadata(&place.store)
-                .is_err_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
-            {
-                Self::missing_store(&place.store)
-            } else {
-                BackendError::Io(format!("{}: {e}", place.store.display()))
-            }
-        })?;
-        open.check().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Self::missing_store(&place.store)
-            } else {
-                Self::lost(e)
-            }
-        })?;
-        conn.busy_timeout(Duration::from_secs(5))
-            .map_err(Self::io)?;
-        if Self::is_blank(&conn)? {
-            return Err(Self::empty_store(&place.store));
+        if create {
+            open.create_store(&place.store)
+                .map_err(|error| path_error(&place.store, error))?;
         }
-        let has_task_priorities: bool = conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_priorities')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(Self::io)?;
-        let has_task_parents: bool = conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_parents')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(Self::io)?;
+        Self::open_file(&place.store, place.config.clone(), Some(open), mode)
+    }
+
+    fn open_file(
+        db_path: &Path,
+        config_path: PathBuf,
+        place: Option<OpenPlace>,
+        mode: OpenMode,
+    ) -> Result<Self, BackendError> {
+        let file = DatabaseFile::new(db_path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Self::missing_store(db_path)
+            } else {
+                path_error(db_path, error)
+            }
+        })?;
+        let schema = file.inspect(place.is_some())?;
+        if matches!(mode, OpenMode::Existing | OpenMode::ReadOnly) && schema.is_blank() {
+            return Err(Self::empty_store(db_path));
+        }
+        let readonly = matches!(mode, OpenMode::ReadOnly);
+        let access = if readonly {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        };
+        let mut flags = access | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        flags.set(OpenFlags::SQLITE_OPEN_NOFOLLOW, place.is_some());
+        let conn =
+            Connection::open_with_flags(db_path, flags).map_err(|error| file.error(error))?;
+        file.check()?;
+        let schema = if readonly {
+            let read = conn
+                .unchecked_transaction()
+                .map_err(|error| file.error(error))?;
+            let schema = file.validate_schema(&read)?;
+            read.commit().map_err(|error| file.error(error))?;
+            if schema.is_blank() {
+                return Err(Self::empty_store(db_path));
+            }
+            schema
+        } else {
+            schema
+        };
         let backend = Self {
             conn,
-            config_path: place.config.clone(),
-            place: Some(open),
+            config_path,
+            place,
+            file: Some(file),
             config: OnceLock::new(),
-            has_task_priorities,
-            has_task_parents,
+            has_task_priorities: !readonly || schema.has("task_priorities"),
+            has_task_parents: !readonly || schema.has("task_parents"),
+            has_task_dependencies: !readonly || schema.has("task_dependencies"),
+            has_transfers: !readonly || schema.has("transfers"),
         };
-        let is_stand_in: bool = backend
-            .conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM meta WHERE k = 'stand_in')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(Self::io)?;
-        let has_tasks: bool = backend
-            .conn
-            .query_row("SELECT EXISTS (SELECT 1 FROM tasks)", [], |r| r.get(0))
-            .map_err(Self::io)?;
-        if is_stand_in && !has_tasks {
-            return Err(Self::empty_store(&place.store));
+        backend.check_place()?;
+        if readonly {
+            let is_stand_in: bool = backend
+                .conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM meta WHERE k = 'stand_in')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| backend.db_error(error))?;
+            if is_stand_in {
+                let has_tasks: bool = backend
+                    .conn
+                    .query_row("SELECT EXISTS (SELECT 1 FROM tasks)", [], |row| row.get(0))
+                    .map_err(|error| backend.db_error(error))?;
+                if !has_tasks {
+                    return Err(Self::empty_store(db_path));
+                }
+            }
+        } else {
+            backend.initialize_schema(matches!(mode, OpenMode::Initialize))?;
+            backend.check_place()?;
+            let _: String = backend
+                .conn
+                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                .map_err(|error| backend.db_error(error))?;
+            if matches!(mode, OpenMode::Existing) && backend.store_id()?.is_none() {
+                return Err(Self::empty_store(db_path));
+            }
         }
         Ok(backend)
     }
 
-    // SQLite opens by path, so it never creates the file itself, and the folders are checked
-    // again once it has it open.
-    fn connect(place: &Place, create: bool) -> Result<(Connection, OpenPlace), BackendError> {
-        let open = place.open().map_err(|e| {
-            if !create && e.kind() == std::io::ErrorKind::NotFound {
-                Self::missing_store(&place.store)
-            } else {
-                Self::lost(e)
+    fn place_error(path: &Path, error: std::io::Error) -> BackendError {
+        match error.kind() {
+            std::io::ErrorKind::StaleNetworkFileHandle => {
+                BackendError::Unavailable(format!("{}: {error}", path.display()))
             }
-        })?;
-        if create {
-            open.create_store(&place.store).map_err(Self::io)?;
-        }
-        let flags = (OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)
-            & !OpenFlags::SQLITE_OPEN_CREATE;
-        let conn = Connection::open_with_flags(&place.store, flags).map_err(|e| {
-            if !create
-                && std::fs::symlink_metadata(&place.store)
-                    .is_err_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
-            {
-                Self::missing_store(&place.store)
-            } else {
-                BackendError::Io(format!("{}: {e}", place.store.display()))
-            }
-        })?;
-        open.check().map_err(|e| {
-            if !create && e.kind() == std::io::ErrorKind::NotFound {
-                Self::missing_store(&place.store)
-            } else {
-                Self::lost(e)
-            }
-        })?;
-        Ok((conn, open))
-    }
-
-    fn lost(e: std::io::Error) -> BackendError {
-        match e.kind() {
-            std::io::ErrorKind::StaleNetworkFileHandle => BackendError::Unavailable(e.to_string()),
-            _ => Self::io(e),
+            _ => path_error(path, error),
         }
     }
 
     fn check_place(&self) -> Result<(), BackendError> {
-        match &self.place {
-            Some(place) => place.check().map_err(Self::lost),
-            None => Ok(()),
+        if let Some(file) = &self.file {
+            if let Some(place) = &self.place {
+                place
+                    .check()
+                    .map_err(|error| Self::place_error(&file.path, error))?;
+            }
+            file.check()?;
         }
+        Ok(())
     }
 
     // SQLite keeps its journal by path, so nothing is written once that path leads elsewhere.
     fn begin(&self) -> Result<Transaction<'_>, BackendError> {
         self.check_place()?;
-        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate).map_err(Self::io)
+        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(|error| self.db_error(error))
     }
 
     fn commit(&self, tx: Transaction<'_>) -> Result<(), BackendError> {
         self.check_place()?;
-        tx.commit().map_err(Self::io)
+        tx.commit().map_err(|error| self.db_error(error))
     }
 
     fn shell_quote(path: &Path) -> String {
@@ -198,105 +209,91 @@ impl LocalDbBackend {
     }
 
     fn missing_store(path: &Path) -> BackendError {
-        let display = path.display();
-        let quoted = Self::shell_quote(path);
-        BackendError::Io(format!(
-            "database file {display} is missing: put it back, or start empty with `cadet project add <id> --backend local-db --path {quoted} --force`"
-        ))
+        Self::absent_store(path, "missing")
     }
 
     fn empty_store(path: &Path) -> BackendError {
-        let display = path.display();
+        Self::absent_store(path, "empty")
+    }
+
+    fn absent_store(path: &Path, state: &str) -> BackendError {
         let quoted = Self::shell_quote(path);
         BackendError::Io(format!(
-            "database file {display} is empty: put it back, or start empty with `cadet project add <id> --backend local-db --path {quoted} --force`"
+            "database file is {state}: put it back, or start empty with `cadet project add <id> --backend local-db --path {quoted} --force`"
         ))
     }
 
-    fn is_blank(conn: &Connection) -> Result<bool, BackendError> {
-        conn.query_row(
-            "SELECT NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'meta')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(Self::io)
-    }
-
     pub fn open_in_memory(config_path: PathBuf) -> Result<Self, BackendError> {
-        let conn = Connection::open_in_memory().map_err(Self::io)?;
-        Self::from_connection(conn, config_path, None, true, false)
+        let conn =
+            Connection::open_in_memory().map_err(|error| BackendError::Io(error.to_string()))?;
+        let backend = Self {
+            conn,
+            config_path,
+            place: None,
+            file: None,
+            config: OnceLock::new(),
+            has_task_priorities: true,
+            has_task_parents: true,
+            has_task_dependencies: true,
+            has_transfers: true,
+        };
+        backend.initialize_schema(true)?;
+        Ok(backend)
     }
 
-    fn from_connection(
-        conn: Connection,
-        config_path: PathBuf,
-        place: Option<OpenPlace>,
-        deliberate: bool,
-        file_backed: bool,
-    ) -> Result<Self, BackendError> {
-        conn.busy_timeout(Duration::from_secs(5))
-            .map_err(Self::io)?;
-        if file_backed {
-            let _: String = conn
-                .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
-                .map_err(Self::io)?;
-        }
-        let blank = Self::is_blank(&conn)?;
-        conn.execute_batch(schema::DDL).map_err(Self::io)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO meta (k, v) VALUES ('change_seq', '0')",
+    fn initialize_schema(&self, deliberate: bool) -> Result<(), BackendError> {
+        let tx = self.begin()?;
+        let blank = match &self.file {
+            Some(file) => file.validate_schema(&tx)?.is_blank(),
+            None => true,
+        };
+        tx.execute_batch(schema::DDL)
+            .map_err(|error| self.db_error(error))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO meta (k, v) VALUES ('change_seq', '0'), ('prune_floor', '-1')",
             [],
         )
-        .map_err(Self::io)?;
-        // `-1` means "no cursor has ever been served" — every real seq is
-        // >= 0, so no incoming cursor can be older than that. Once a delta
-        // has been served for some seq, this becomes a watermark: a cursor
-        // presented later that is older than the watermark may reference
-        // tombstones this backend has already pruned, so `scan` must refuse
-        // to serve it incrementally rather than silently under-report.
-        conn.execute(
-            "INSERT OR IGNORE INTO meta (k, v) VALUES ('prune_floor', '-1')",
-            [],
-        )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
         // A database created merely by opening its path may be standing in for one that is
         // briefly missing, so it has no identity until it holds a task.
         if deliberate {
-            conn.execute("DELETE FROM meta WHERE k = 'stand_in'", [])
-                .map_err(Self::io)?;
+            tx.execute("DELETE FROM meta WHERE k = 'stand_in'", [])
+                .map_err(|error| self.db_error(error))?;
         } else if blank {
-            conn.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO meta (k, v) VALUES ('stand_in', '1')",
                 [],
             )
-            .map_err(Self::io)?;
+            .map_err(|error| self.db_error(error))?;
         }
-        conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO meta (k, v)
              SELECT 'store_id', lower(hex(randomblob(16)))
              WHERE EXISTS (SELECT 1 FROM tasks)
                 OR NOT EXISTS (SELECT 1 FROM meta WHERE k = 'stand_in')",
             [],
         )
-        .map_err(Self::io)?;
-        Ok(Self {
-            conn,
-            config_path,
-            place,
-            config: OnceLock::new(),
-            has_task_priorities: true,
-            has_task_parents: true,
-        })
+        .map_err(|error| self.db_error(error))?;
+        self.commit(tx)
     }
 
-    fn io<E: std::fmt::Display>(e: E) -> BackendError {
-        BackendError::Io(e.to_string())
+    fn db_error(&self, error: impl std::fmt::Display) -> BackendError {
+        match &self.file {
+            Some(file) => file.error(error),
+            None => BackendError::Io(error.to_string()),
+        }
     }
 
-    /// Cached project config: parsed from the sibling `.toml` at most once
-    /// per process, since `load_fields` needs it — to coerce every stored
-    /// field to its currently declared type — on every task read a scan
-    /// touches. Mirrors `MarkdownBackend::config`.
+    fn malformed_task(&self, uid: &str, reason: impl std::fmt::Display) -> BackendError {
+        BackendError::Malformed {
+            path: self
+                .file
+                .as_ref()
+                .map_or_else(|| uid.to_string(), |file| file.path.display().to_string()),
+            reason: format!("task {uid}: {reason}"),
+        }
+    }
+
     fn config(&self) -> Result<&ProjectConfig, BackendError> {
         if let Some(c) = self.config.get() {
             return Ok(c);
@@ -305,30 +302,26 @@ impl LocalDbBackend {
         Ok(self.config.get_or_init(|| cfg))
     }
 
-    /// Takes `&Connection` rather than `&self` so it can run against either
-    /// the plain connection (unused today, kept for symmetry) or a
-    /// `Transaction` — `Transaction` derefs to `Connection`, so `&tx` coerces
-    /// straight in and the bump becomes part of the same atomic write.
-    fn bump_seq(conn: &Connection) -> Result<i64, BackendError> {
+    fn bump_seq(&self, conn: &Connection) -> Result<i64, BackendError> {
         conn.execute(
             "UPDATE meta SET v = CAST(v AS INTEGER) + 1 WHERE k = 'change_seq'",
             [],
         )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
         conn.query_row(
             "SELECT CAST(v AS INTEGER) FROM meta WHERE k = 'change_seq'",
             [],
             |r| r.get::<_, i64>(0),
         )
-        .map_err(Self::io)
+        .map_err(|error| self.db_error(error))
     }
 
     fn query_raw_priority(
+        &self,
         conn: &Connection,
-        has_task_priorities: bool,
         uid: &TaskUid,
     ) -> Result<Option<StoredPriorityRow>, BackendError> {
-        let row = if has_task_priorities {
+        let row = if self.has_task_priorities {
             conn.query_row(
                 "SELECT t.priority, tp.priority_name, tp.legacy_priority
                  FROM tasks t
@@ -343,7 +336,7 @@ impl LocalDbBackend {
                 },
             )
             .optional()
-            .map_err(Self::io)?
+            .map_err(|error| self.db_error(error))?
         } else {
             conn.query_row(
                 "SELECT priority FROM tasks WHERE uid = ?1",
@@ -351,79 +344,216 @@ impl LocalDbBackend {
                 |r| Ok((r.get::<_, i64>(0)?, None)),
             )
             .optional()
-            .map_err(Self::io)?
+            .map_err(|error| self.db_error(error))?
         };
         Ok(row)
     }
 
-    fn load_dependencies(&self, uid: &TaskUid) -> Result<Vec<String>, BackendError> {
-        let has_table: bool = self
-            .conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_dependencies')",
-                [],
-                |r| r.get(0),
+    fn read_tasks(&self, uid: Option<&TaskUid>) -> Result<BTreeMap<String, Task>, BackendError> {
+        let (priority, join_priority) = if self.has_task_priorities {
+            (
+                "tp.priority_name, tp.legacy_priority",
+                "LEFT JOIN task_priorities tp ON tp.uid = t.uid",
             )
-            .map_err(Self::io)?;
-        if !has_table {
-            return Ok(Vec::new());
-        }
+        } else {
+            ("NULL, NULL", "")
+        };
+        let (parent, join_parent) = if self.has_task_parents {
+            ("p.parent_uid", "LEFT JOIN task_parents p ON p.uid = t.uid")
+        } else {
+            ("NULL", "")
+        };
+        let filter = if uid.is_some() { " WHERE uid = ?1" } else { "" };
+        let task_filter = if uid.is_some() {
+            " WHERE t.uid = ?1"
+        } else {
+            ""
+        };
+        let params = uid.map(TaskUid::as_str);
         let mut st = self
             .conn
-            .prepare("SELECT prerequisite FROM task_dependencies WHERE uid = ?1 ORDER BY ord")
-            .map_err(Self::io)?;
-        let rows = st
-            .query_map(params![uid.as_str()], |r| r.get::<_, String>(0))
-            .map_err(Self::io)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Self::io)
-    }
-
-    fn load_tags(&self, uid: &TaskUid) -> Result<Vec<String>, BackendError> {
-        let mut st = self
-            .conn
-            .prepare("SELECT tag FROM task_tags WHERE uid = ?1 ORDER BY ord")
-            .map_err(Self::io)?;
-        let rows = st
-            .query_map(params![uid.as_str()], |r| r.get::<_, String>(0))
-            .map_err(Self::io)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(Self::io)?);
-        }
-        Ok(out)
-    }
-
-    /// Only a field the project currently declares enters `task.fields`,
-    /// coerced to its currently declared type — mirrors
-    /// `MarkdownBackend::read_task`. A stored key the project no longer
-    /// declares is not Cadet's to keep reporting: if it stayed, every
-    /// future `validate_task` on this task would reject it as unknown, and
-    /// changing or removing a field declaration is an ordinary edit to
-    /// `project.toml`, not something that should be able to brick a
-    /// project.
-    fn load_fields(&self, uid: &TaskUid) -> Result<BTreeMap<String, FieldValue>, BackendError> {
+            .prepare_cached(&format!(
+                "SELECT t.uid, t.key_prefix, t.key_num, t.title, t.state, t.created,
+                    t.updated, t.due, t.priority, t.body, t.renumbered_from,
+                    t.possible_duplicate_of, {priority}, {parent}
+             FROM tasks t {join_priority} {join_parent}{task_filter}"
+            ))
+            .map_err(|error| self.db_error(error))?;
+        let mut rows = st
+            .query(rusqlite::params_from_iter(params))
+            .map_err(|error| self.db_error(error))?;
+        let Some(first) = rows.next().map_err(|error| self.db_error(error))? else {
+            return Ok(BTreeMap::new());
+        };
         let cfg = self.config()?;
+        let (id, task) = self.task_from_row(first, cfg)?;
+        let mut tasks = BTreeMap::new();
+        tasks.insert(id, task);
+        while let Some(row) = rows.next().map_err(|error| self.db_error(error))? {
+            let (id, task) = self.task_from_row(row, cfg)?;
+            tasks.insert(id, task);
+        }
+        self.read_relation(
+            &format!("SELECT uid, tag FROM task_tags{filter} ORDER BY uid, ord"),
+            params,
+            &mut tasks,
+            |task, row| {
+                task.tags.push(row.get(1)?);
+                Ok(())
+            },
+        )?;
+        if self.has_task_dependencies {
+            self.read_relation(
+                &format!(
+                    "SELECT uid, prerequisite FROM task_dependencies{filter} ORDER BY uid, ord"
+                ),
+                params,
+                &mut tasks,
+                |task, row| {
+                    task.depends_on.push(row.get(1)?);
+                    Ok(())
+                },
+            )?;
+        }
+        self.read_relation(
+            &format!("SELECT uid, name, value FROM task_fields{filter}"),
+            params,
+            &mut tasks,
+            |task, row| {
+                let name: String = row.get(1)?;
+                if let Some(def) = cfg.fields.iter().find(|def| def.name == name) {
+                    let value: String = row.get(2)?;
+                    task.fields
+                        .insert(name, coerce_stored_field(&def.ty, &value));
+                }
+                Ok(())
+            },
+        )?;
+        Ok(tasks)
+    }
+
+    fn read_relation(
+        &self,
+        sql: &str,
+        uid: Option<&str>,
+        tasks: &mut BTreeMap<String, Task>,
+        load: impl Fn(&mut Task, &rusqlite::Row<'_>) -> rusqlite::Result<()>,
+    ) -> Result<(), BackendError> {
         let mut st = self
             .conn
-            .prepare("SELECT name, value FROM task_fields WHERE uid = ?1")
-            .map_err(Self::io)?;
-        let rows = st
-            .query_map(params![uid.as_str()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(Self::io)?;
-        let mut raw: BTreeMap<String, String> = BTreeMap::new();
-        for row in rows {
-            let (name, value) = row.map_err(Self::io)?;
-            raw.insert(name, value);
-        }
-        let mut out = BTreeMap::new();
-        for def in &cfg.fields {
-            if let Some(value) = raw.get(def.name.as_str()) {
-                out.insert(def.name.clone(), coerce_stored_field(&def.ty, value));
+            .prepare_cached(sql)
+            .map_err(|error| self.db_error(error))?;
+        let mut rows = st
+            .query(rusqlite::params_from_iter(uid))
+            .map_err(|error| self.db_error(error))?;
+        while let Some(row) = rows.next().map_err(|error| self.db_error(error))? {
+            let id: String = row.get(0).map_err(|error| self.db_error(error))?;
+            if let Some(task) = tasks.get_mut(&id) {
+                load(task, row).map_err(|error| self.db_error(error))?;
             }
         }
-        Ok(out)
+        Ok(())
+    }
+
+    fn task_from_row(
+        &self,
+        row: &rusqlite::Row<'_>,
+        cfg: &ProjectConfig,
+    ) -> Result<(String, Task), BackendError> {
+        let read = || -> rusqlite::Result<_> {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?
+                    .zip(row.get::<_, Option<i64>>(13)?),
+                row.get::<_, Option<String>>(14)?,
+            ))
+        };
+        let (
+            id,
+            key_prefix,
+            key_num,
+            title,
+            state,
+            created,
+            updated,
+            due,
+            priority,
+            body,
+            renumbered_from,
+            possible_duplicate_of,
+            custom_priority,
+            raw_parent,
+        ) = read().map_err(|error| self.db_error(error))?;
+        let uid = TaskUid::parse(&id)
+            .ok_or_else(|| self.malformed_task(&id, "invalid uid stored in tasks table"))?;
+        let created = created.parse().map_err(|error| {
+            self.malformed_task(&id, format_args!("invalid `created` timestamp: {error}"))
+        })?;
+        let updated = updated.parse().map_err(|error| {
+            self.malformed_task(&id, format_args!("invalid `updated` timestamp: {error}"))
+        })?;
+        let renumbered_from = renumbered_from
+            .as_deref()
+            .map(|s| {
+                TaskKey::parse(s).ok_or_else(|| {
+                    self.malformed_task(&id, format_args!("invalid `renumbered_from` key: {s}"))
+                })
+            })
+            .transpose()?;
+        let possible_duplicate_of = possible_duplicate_of
+            .as_deref()
+            .map(|s| {
+                TaskUid::parse(s).ok_or_else(|| {
+                    self.malformed_task(
+                        &id,
+                        format_args!("invalid `possible_duplicate_of` uid: {s}"),
+                    )
+                })
+            })
+            .transpose()?;
+        let parent = raw_parent
+            .as_deref()
+            .map(|s| {
+                TaskUid::parse(s).ok_or_else(|| {
+                    self.malformed_task(&id, format_args!("invalid `parent` uid: {s}"))
+                })
+            })
+            .transpose()?;
+        Ok((
+            id,
+            Task {
+                uid,
+                key: TaskKey::new(key_prefix, key_num as u32),
+                title,
+                state,
+                created,
+                updated,
+                due,
+                priority: resolve_stored_priority(
+                    priority,
+                    custom_priority.as_ref().map(|(n, l)| (n.as_str(), *l)),
+                    &cfg.priorities,
+                ),
+                tags: Vec::new(),
+                renumbered_from,
+                possible_duplicate_of,
+                depends_on: Vec::new(),
+                parent,
+                fields: BTreeMap::new(),
+                body,
+            },
+        ))
     }
 
     /// Every task currently in the store, as a complete `Snapshot`. `scan`
@@ -431,33 +561,21 @@ impl LocalDbBackend {
     /// below the prune floor — RFC 6578's fallback to full synchronization
     /// when an incremental sync token can no longer be honoured.
     fn full_snapshot(&self) -> Result<ChangeSet, BackendError> {
-        let uids = self.query_uids("SELECT uid FROM tasks", None, "tasks")?;
+        self.snapshot(Cursor(self.current_seq()?.to_string().into_bytes()))
+    }
 
-        let mut observed = Vec::new();
-        let mut tasks = BTreeMap::new();
-        for uid in uids {
-            let task = self
-                .get(uid.clone())?
-                .ok_or_else(|| BackendError::Malformed {
-                    path: uid.as_str().to_string(),
-                    reason: "task vanished mid-scan".into(),
-                })?;
-            let rev = revision(&task);
-            observed.push(Observed {
+    fn snapshot(&self, cursor: Cursor) -> Result<ChangeSet, BackendError> {
+        let tasks = self.read_tasks(None)?;
+        let observed = tasks
+            .iter()
+            .map(|(path, task)| Observed {
                 unsafe_dependency_target: false,
                 unidentified_dependencies: Vec::new(),
-                uid: Some(uid.clone()),
-                path: uid.as_str().to_string(),
-                revision: rev,
-            });
-            tasks.insert(uid.as_str().to_string(), task);
-        }
-
-        // Unlike a filesystem, this backend always has a resume point, even
-        // when falling back to a full snapshot (a stale or lost cursor) — so
-        // the caller can resume incrementally from here rather than falling
-        // back to a full snapshot forever.
-        let head = self.current_seq()?;
+                uid: Some(task.uid.clone()),
+                path: path.clone(),
+                revision: revision(task),
+            })
+            .collect();
         Ok(ChangeSet::Snapshot {
             snapshot: Snapshot {
                 complete: true,
@@ -465,31 +583,22 @@ impl LocalDbBackend {
                 ..Default::default()
             },
             tasks,
-            cursor: Some(Cursor(head.to_string().into_bytes())),
+            cursor: Some(cursor),
         })
     }
 
-    /// Shared by `full_snapshot`, `tasks_since` and `deletes_since`: read a
-    /// column of stored uid strings and parse each into a `TaskUid`, naming
-    /// `table` in the error a malformed row produces. `since` filters to
-    /// `seq > since` when given, or reads the whole table when `None`.
-    fn query_uids(
-        &self,
-        sql: &str,
-        since: Option<i64>,
-        table: &str,
-    ) -> Result<Vec<TaskUid>, BackendError> {
-        let mut st = self.conn.prepare(sql).map_err(Self::io)?;
-        let bound: Vec<i64> = since.into_iter().collect();
+    fn query_uids(&self, sql: &str, since: i64, table: &str) -> Result<Vec<TaskUid>, BackendError> {
+        let mut st = self
+            .conn
+            .prepare(sql)
+            .map_err(|error| self.db_error(error))?;
         let rows = st
-            .query_map(rusqlite::params_from_iter(&bound), |r| {
-                r.get::<_, String>(0)
-            })
-            .map_err(Self::io)?;
+            .query_map([since], |r| r.get::<_, String>(0))
+            .map_err(|error| self.db_error(error))?;
 
         let mut out = Vec::new();
         for row in rows {
-            let uid_str = row.map_err(Self::io)?;
+            let uid_str = row.map_err(|error| self.db_error(error))?;
             let uid = TaskUid::parse(&uid_str).ok_or_else(|| BackendError::Malformed {
                 path: uid_str.clone(),
                 reason: format!("invalid uid stored in {table} table"),
@@ -506,7 +615,7 @@ impl LocalDbBackend {
                 [],
                 |r| r.get::<_, i64>(0),
             )
-            .map_err(Self::io)
+            .map_err(|error| self.db_error(error))
     }
 
     /// The newest `seq` any `scan(Some(_))` call has ever been served for —
@@ -519,24 +628,29 @@ impl LocalDbBackend {
                 [],
                 |r| r.get::<_, i64>(0),
             )
-            .map_err(Self::io)
+            .map_err(|error| self.db_error(error))
     }
 
-    /// Takes `&Connection` rather than `&self` for the same reason as
-    /// `bump_seq`: a `Transaction` derefs to `Connection`, so this runs
-    /// against either a plain connection or as part of a larger transaction.
-    fn raise_prune_floor(conn: &Connection, seq: i64) -> Result<(), BackendError> {
+    fn raise_prune_floor(&self, conn: &Connection, seq: i64) -> Result<(), BackendError> {
         conn.execute(
             "UPDATE meta SET v = CAST(MAX(CAST(v AS INTEGER), ?1) AS TEXT)
              WHERE k = 'prune_floor'",
             params![seq],
         )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
         Ok(())
     }
 
+    fn prune_deleted(&self, through: i64) -> Result<(), BackendError> {
+        let tx = self.begin()?;
+        tx.execute("DELETE FROM deleted WHERE seq <= ?1", [through])
+            .map_err(|error| self.db_error(error))?;
+        self.raise_prune_floor(&tx, through)?;
+        self.commit(tx)
+    }
+
     fn tasks_since(&self, seq: i64) -> Result<Vec<Task>, BackendError> {
-        let uids = self.query_uids("SELECT uid FROM tasks WHERE seq > ?1", Some(seq), "tasks")?;
+        let uids = self.query_uids("SELECT uid FROM tasks WHERE seq > ?1", seq, "tasks")?;
         let mut out = Vec::new();
         for uid in uids {
             let task = self
@@ -551,11 +665,126 @@ impl LocalDbBackend {
     }
 
     fn deletes_since(&self, seq: i64) -> Result<Vec<TaskUid>, BackendError> {
-        self.query_uids(
-            "SELECT uid FROM deleted WHERE seq > ?1",
-            Some(seq),
-            "deleted",
-        )
+        self.query_uids("SELECT uid FROM deleted WHERE seq > ?1", seq, "deleted")
+    }
+
+    fn scan_from(&self, since: Option<Cursor>) -> Result<ChangeSet, BackendError> {
+        self.config()?;
+        self.check_place()?;
+        let read = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|error| self.db_error(error))?;
+        let Some(seq) = since.as_ref().and_then(parse_cursor) else {
+            let snapshot = self.full_snapshot()?;
+            self.commit(read)?;
+            return Ok(snapshot);
+        };
+        let head = self.current_seq()?;
+        if seq > head {
+            let snapshot = self.full_snapshot()?;
+            self.commit(read)?;
+            return Ok(snapshot);
+        }
+        let floor = self.prune_floor()?;
+        if seq < floor {
+            let snapshot = self.full_snapshot()?;
+            self.commit(read)?;
+            return Ok(snapshot);
+        }
+        let deletes = self.deletes_since(seq)?;
+        let upserts = self.tasks_since(seq)?;
+        self.commit(read)?;
+
+        if seq > floor {
+            self.prune_deleted(seq)?;
+        }
+        Ok(ChangeSet::Delta {
+            upserts,
+            deletes,
+            cursor: Cursor(head.to_string().into_bytes()),
+        })
+    }
+
+    fn reconcile_cursor(&self, head: i64) -> Result<Cursor, BackendError> {
+        let mut digest = blake3::Hasher::new();
+        let queries = [
+            (
+                true,
+                "SELECT uid, seq, key_prefix, key_num, title, state, created, updated,
+                    due, priority, renumbered_from, possible_duplicate_of FROM tasks ORDER BY uid",
+            ),
+            (
+                true,
+                "SELECT uid, ord, tag FROM task_tags ORDER BY uid, ord",
+            ),
+            (
+                true,
+                "SELECT uid, name, kind, value FROM task_fields ORDER BY uid, name",
+            ),
+            (
+                self.has_task_dependencies,
+                "SELECT uid, ord, prerequisite FROM task_dependencies ORDER BY uid, ord",
+            ),
+            (
+                self.has_task_priorities,
+                "SELECT uid, priority_name, legacy_priority FROM task_priorities ORDER BY uid",
+            ),
+            (
+                self.has_task_parents,
+                "SELECT uid, parent_uid FROM task_parents ORDER BY uid",
+            ),
+            (
+                self.has_transfers,
+                "SELECT key_prefix, key_num, uid, to_project, to_key, transferred_at
+                 FROM transfers ORDER BY key_prefix, key_num",
+            ),
+        ];
+        let mut bytes = Vec::new();
+        for (available, sql) in queries {
+            digest.update(&[0xff]);
+            if !available {
+                continue;
+            }
+            let mut statement = self
+                .conn
+                .prepare(sql)
+                .map_err(|error| self.db_error(error))?;
+            let columns = statement.column_count();
+            let mut rows = statement.query([]).map_err(|error| self.db_error(error))?;
+            while let Some(row) = rows.next().map_err(|error| self.db_error(error))? {
+                for column in 0..columns {
+                    let value = row.get_ref(column).map_err(|error| self.db_error(error))?;
+                    match value {
+                        ValueRef::Null => bytes.push(0),
+                        ValueRef::Integer(value) => {
+                            bytes.push(1);
+                            bytes.extend(value.to_le_bytes());
+                        }
+                        ValueRef::Real(value) => {
+                            bytes.push(2);
+                            bytes.extend(value.to_le_bytes());
+                        }
+                        ValueRef::Text(text) | ValueRef::Blob(text) => {
+                            bytes.push(if matches!(value, ValueRef::Text(_)) {
+                                3
+                            } else {
+                                4
+                            });
+                            bytes.extend((text.len() as u64).to_le_bytes());
+                            bytes.extend(text);
+                        }
+                    }
+                }
+                digest.update(&bytes);
+                bytes.clear();
+            }
+        }
+        let mut cursor = Cursor::SNAPSHOT_DIGEST_PREFIX.to_vec();
+        cursor.extend(b"1:");
+        cursor.extend(head.to_le_bytes());
+        cursor.extend(digest.finalize().as_bytes());
+        Ok(Cursor(cursor))
     }
 }
 
@@ -569,10 +798,11 @@ impl Backend for LocalDbBackend {
     }
 
     fn store_id(&self) -> Result<Option<String>, BackendError> {
+        self.check_place()?;
         self.conn
             .query_row("SELECT v FROM meta WHERE k = 'store_id'", [], |r| r.get(0))
             .optional()
-            .map_err(Self::io)
+            .map_err(|error| self.db_error(error))
     }
 
     fn unowned_task_uids(&self) -> Result<Vec<TaskUid>, BackendError> {
@@ -594,7 +824,7 @@ impl Backend for LocalDbBackend {
             Some(place) => place.read_config(),
             None => std::fs::read_to_string(&self.config_path),
         }
-        .map_err(Self::io)?;
+        .map_err(|error| path_error(&self.config_path, error))?;
         ProjectConfig::parse(&src)
             .map_err(|e| BackendError::malformed_project_config(&self.config_path, e))
     }
@@ -614,197 +844,15 @@ impl Backend for LocalDbBackend {
     }
 
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
-        let row = match (self.has_task_priorities, self.has_task_parents) {
-            (true, true) => self.conn.query_row(
-                "SELECT t.key_prefix, t.key_num, t.title, t.state, t.created, t.updated, t.due,
-                        t.priority, t.body, t.renumbered_from, t.possible_duplicate_of,
-                        tp.priority_name, tp.legacy_priority, tpar.parent_uid
-                 FROM tasks t
-                 LEFT JOIN task_priorities tp ON tp.uid = t.uid
-                 LEFT JOIN task_parents tpar ON tpar.uid = t.uid
-                 WHERE t.uid = ?1",
-                params![uid.as_str()],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, Option<String>>(6)?,
-                        r.get::<_, i64>(7)?,
-                        r.get::<_, String>(8)?,
-                        r.get::<_, Option<String>>(9)?,
-                        r.get::<_, Option<String>>(10)?,
-                        r.get::<_, Option<String>>(11)?
-                            .zip(r.get::<_, Option<i64>>(12)?),
-                        r.get::<_, Option<String>>(13)?,
-                    ))
-                },
-            ),
-            (true, false) => self.conn.query_row(
-                "SELECT t.key_prefix, t.key_num, t.title, t.state, t.created, t.updated, t.due,
-                        t.priority, t.body, t.renumbered_from, t.possible_duplicate_of,
-                        tp.priority_name, tp.legacy_priority
-                 FROM tasks t
-                 LEFT JOIN task_priorities tp ON tp.uid = t.uid
-                 WHERE t.uid = ?1",
-                params![uid.as_str()],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, Option<String>>(6)?,
-                        r.get::<_, i64>(7)?,
-                        r.get::<_, String>(8)?,
-                        r.get::<_, Option<String>>(9)?,
-                        r.get::<_, Option<String>>(10)?,
-                        r.get::<_, Option<String>>(11)?
-                            .zip(r.get::<_, Option<i64>>(12)?),
-                        None,
-                    ))
-                },
-            ),
-            (false, true) => self.conn.query_row(
-                "SELECT t.key_prefix, t.key_num, t.title, t.state, t.created, t.updated, t.due,
-                        t.priority, t.body, t.renumbered_from, t.possible_duplicate_of,
-                        tpar.parent_uid
-                 FROM tasks t
-                 LEFT JOIN task_parents tpar ON tpar.uid = t.uid
-                 WHERE t.uid = ?1",
-                params![uid.as_str()],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, Option<String>>(6)?,
-                        r.get::<_, i64>(7)?,
-                        r.get::<_, String>(8)?,
-                        r.get::<_, Option<String>>(9)?,
-                        r.get::<_, Option<String>>(10)?,
-                        None,
-                        r.get::<_, Option<String>>(11)?,
-                    ))
-                },
-            ),
-            (false, false) => self.conn.query_row(
-                "SELECT key_prefix, key_num, title, state, created, updated, due, priority, body,
-                        renumbered_from, possible_duplicate_of
-                 FROM tasks WHERE uid = ?1",
-                params![uid.as_str()],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, Option<String>>(6)?,
-                        r.get::<_, i64>(7)?,
-                        r.get::<_, String>(8)?,
-                        r.get::<_, Option<String>>(9)?,
-                        r.get::<_, Option<String>>(10)?,
-                        None,
-                        None,
-                    ))
-                },
-            ),
-        };
-        let (
-            key_prefix,
-            key_num,
-            title,
-            state,
-            created,
-            updated,
-            due,
-            priority,
-            body,
-            renumbered_from,
-            possible_duplicate_of,
-            custom_priority,
-            raw_parent,
-        ) = match row {
-            Ok(v) => v,
-            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
-            Err(e) => return Err(Self::io(e)),
-        };
-        let cfg = self.config()?;
-        let created = created.parse().map_err(|e| BackendError::Malformed {
-            path: uid.as_str().to_string(),
-            reason: format!("invalid `created` timestamp: {e}"),
-        })?;
-        let updated = updated.parse().map_err(|e| BackendError::Malformed {
-            path: uid.as_str().to_string(),
-            reason: format!("invalid `updated` timestamp: {e}"),
-        })?;
-        let renumbered_from = renumbered_from
-            .as_deref()
-            .map(|s| {
-                TaskKey::parse(s).ok_or_else(|| BackendError::Malformed {
-                    path: uid.as_str().to_string(),
-                    reason: format!("invalid `renumbered_from` key: {s}"),
-                })
-            })
-            .transpose()?;
-        let possible_duplicate_of = possible_duplicate_of
-            .as_deref()
-            .map(|s| {
-                TaskUid::parse(s).ok_or_else(|| BackendError::Malformed {
-                    path: uid.as_str().to_string(),
-                    reason: format!("invalid `possible_duplicate_of` uid: {s}"),
-                })
-            })
-            .transpose()?;
-        let parent = raw_parent
-            .as_deref()
-            .map(|s| {
-                TaskUid::parse(s).ok_or_else(|| BackendError::Malformed {
-                    path: uid.as_str().to_string(),
-                    reason: format!("invalid `parent` uid: {s}"),
-                })
-            })
-            .transpose()?;
-        let tags = self.load_tags(&uid)?;
-        let fields = self.load_fields(&uid)?;
-        let depends_on = self.load_dependencies(&uid)?;
-        Ok(Some(Task {
-            uid,
-            key: TaskKey::new(key_prefix, key_num as u32),
-            title,
-            state,
-            created,
-            updated,
-            due,
-            priority: resolve_stored_priority(
-                priority,
-                custom_priority.as_ref().map(|(n, l)| (n.as_str(), *l)),
-                &cfg.priorities,
-            ),
-            tags,
-            renumbered_from,
-            possible_duplicate_of,
-            depends_on,
-            parent,
-            fields,
-            body,
-        }))
+        self.check_place()?;
+        let task = self.read_tasks(Some(&uid))?.into_values().next();
+        self.check_place()?;
+        Ok(task)
     }
 
     fn raw_priority(&self, uid: TaskUid) -> Result<Option<Option<String>>, BackendError> {
-        let Some((legacy, side)) =
-            Self::query_raw_priority(&self.conn, self.has_task_priorities, &uid)?
-        else {
+        self.check_place()?;
+        let Some((legacy, side)) = self.query_raw_priority(&self.conn, &uid)? else {
             return Ok(None);
         };
         let raw = raw_stored_priority(legacy, side.as_ref().map(|(n, l)| (n.as_str(), *l)));
@@ -852,7 +900,7 @@ impl Backend for LocalDbBackend {
         // threads, so the lack of a compile-time exclusivity check is safe
         // in practice.
         let tx = self.begin()?;
-        let existing_raw = Self::query_raw_priority(&tx, self.has_task_priorities, &task.uid)?;
+        let existing_raw = self.query_raw_priority(&tx, &task.uid)?;
         let preserve_undeclared_legacy =
             existing_raw.as_ref().and_then(|(old_legacy, old_side)| {
                 let raw = raw_stored_priority(
@@ -866,7 +914,7 @@ impl Backend for LocalDbBackend {
             });
         let legacy_priority = preserve_undeclared_legacy
             .unwrap_or_else(|| priority_to_legacy_i64(&task.priority, &cfg.priorities));
-        let seq = Self::bump_seq(&tx)?;
+        let seq = self.bump_seq(&tx)?;
         tx.execute(
             "INSERT OR REPLACE INTO tasks
              (uid, key_prefix, key_num, title, state, created, updated, due, priority, body,
@@ -888,7 +936,7 @@ impl Backend for LocalDbBackend {
                 seq,
             ],
         )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
 
         if preserve_undeclared_legacy.is_none() {
             if task.priority != priority_from_legacy_i64(legacy_priority) {
@@ -897,13 +945,13 @@ impl Backend for LocalDbBackend {
                      VALUES (?1, ?2, ?3)",
                     params![task.uid.as_str(), task.priority.as_str(), legacy_priority],
                 )
-                .map_err(Self::io)?;
+                .map_err(|error| self.db_error(error))?;
             } else {
                 tx.execute(
                     "DELETE FROM task_priorities WHERE uid = ?1",
                     params![task.uid.as_str()],
                 )
-                .map_err(Self::io)?;
+                .map_err(|error| self.db_error(error))?;
             }
         }
 
@@ -911,26 +959,26 @@ impl Backend for LocalDbBackend {
             "DELETE FROM task_tags WHERE uid = ?1",
             params![task.uid.as_str()],
         )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
         for (i, tag) in task.tags.iter().enumerate() {
             tx.execute(
                 "INSERT INTO task_tags (uid, ord, tag) VALUES (?1, ?2, ?3)",
                 params![task.uid.as_str(), i as i64, tag],
             )
-            .map_err(Self::io)?;
+            .map_err(|error| self.db_error(error))?;
         }
 
         tx.execute(
             "DELETE FROM task_dependencies WHERE uid = ?1",
             params![task.uid.as_str()],
         )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
         for (i, prerequisite) in task.depends_on.iter().enumerate() {
             tx.execute(
                 "INSERT INTO task_dependencies (uid, ord, prerequisite) VALUES (?1, ?2, ?3)",
                 params![task.uid.as_str(), i as i64, prerequisite],
             )
-            .map_err(Self::io)?;
+            .map_err(|error| self.db_error(error))?;
         }
         match &task.parent {
             Some(parent) => {
@@ -938,14 +986,14 @@ impl Backend for LocalDbBackend {
                     "INSERT OR REPLACE INTO task_parents (uid, parent_uid) VALUES (?1, ?2)",
                     params![task.uid.as_str(), parent.as_str()],
                 )
-                .map_err(Self::io)?;
+                .map_err(|error| self.db_error(error))?;
             }
             None => {
                 tx.execute(
                     "DELETE FROM task_parents WHERE uid = ?1",
                     params![task.uid.as_str()],
                 )
-                .map_err(Self::io)?;
+                .map_err(|error| self.db_error(error))?;
             }
         }
         for name in declared_and_absent {
@@ -953,7 +1001,7 @@ impl Backend for LocalDbBackend {
                 "DELETE FROM task_fields WHERE uid = ?1 AND name = ?2",
                 params![task.uid.as_str(), name],
             )
-            .map_err(Self::io)?;
+            .map_err(|error| self.db_error(error))?;
         }
         for (name, value) in &task.fields {
             let (kind, encoded) = encode_field(value);
@@ -961,14 +1009,14 @@ impl Backend for LocalDbBackend {
                 "INSERT OR REPLACE INTO task_fields (uid, name, kind, value) VALUES (?1, ?2, ?3, ?4)",
                 params![task.uid.as_str(), name, kind, encoded],
             )
-            .map_err(Self::io)?;
+            .map_err(|error| self.db_error(error))?;
         }
 
         tx.execute(
             "DELETE FROM deleted WHERE uid = ?1",
             params![task.uid.as_str()],
         )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
 
         self.commit(tx)?;
         Ok(revision(&task))
@@ -985,39 +1033,39 @@ impl Backend for LocalDbBackend {
         // Same atomicity argument as `put`: the row, its tags, its fields
         // and the tombstone insert must land together or not at all.
         let tx = self.begin()?;
-        let seq = Self::bump_seq(&tx)?;
+        let seq = self.bump_seq(&tx)?;
         tx.execute(
             "DELETE FROM task_dependencies WHERE uid = ?1",
             params![uid.as_str()],
         )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
         tx.execute(
             "DELETE FROM task_parents WHERE uid = ?1",
             params![uid.as_str()],
         )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
         tx.execute(
             "DELETE FROM task_priorities WHERE uid = ?1",
             params![uid.as_str()],
         )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
         tx.execute("DELETE FROM tasks WHERE uid = ?1", params![uid.as_str()])
-            .map_err(Self::io)?;
+            .map_err(|error| self.db_error(error))?;
         tx.execute(
             "DELETE FROM task_tags WHERE uid = ?1",
             params![uid.as_str()],
         )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
         tx.execute(
             "DELETE FROM task_fields WHERE uid = ?1",
             params![uid.as_str()],
         )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
         tx.execute(
             "INSERT OR REPLACE INTO deleted (uid, seq) VALUES (?1, ?2)",
             params![uid.as_str(), seq],
         )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
         self.commit(tx)?;
         Ok(())
     }
@@ -1037,59 +1085,41 @@ impl Backend for LocalDbBackend {
     }
 
     fn scan(&self, since: Option<Cursor>) -> Result<ChangeSet, BackendError> {
-        // A broken or unreadable `project.toml` is a genuine failure and
-        // must error out — unlike an individual task row below, there is no
-        // meaningful way to "skip" the project config. Loading it here also
-        // warms the cache once, up front, so no task read below can
-        // independently fail on it.
+        // Direct Backend callers use numeric cursors. The app uses scan_for_reconcile.
+        self.scan_from(since)
+    }
+
+    fn scan_for_reconcile(&self, since: Option<Cursor>) -> Result<Option<ChangeSet>, BackendError> {
         self.config()?;
         self.check_place()?;
-        let Some(cursor) = since else {
-            return self.full_snapshot();
-        };
-        let Some(seq) = parse_cursor(&cursor) else {
-            return self.full_snapshot();
-        };
+        let read = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|error| self.db_error(error))?;
         let head = self.current_seq()?;
-        // A cursor greater than the current head is not a valid delta
-        // request — malformed input, a cursor from another project's DB, a
-        // corrupted `cursors` row — and must be rejected before it can touch
-        // `prune_floor` at all: accepting it would raise the floor past
-        // every legitimately-issued cursor still in flight, permanently
-        // forcing every later `scan(Some(_))` onto the full-snapshot path.
-        if seq > head {
-            return self.full_snapshot();
+        let cursor = self.reconcile_cursor(head)?;
+        if since.as_ref() == Some(&cursor) {
+            self.commit(read)?;
+            return Ok(None);
         }
-        // A cursor older than the watermark of some previously served delta
-        // may reference tombstones this backend has already pruned in
-        // response to that earlier call, so it cannot be served
-        // incrementally. RFC 6578 calls for exactly this fallback when a
-        // sync token is no longer valid.
-        if seq < self.prune_floor()? {
-            return self.full_snapshot();
+        let snapshot = self.snapshot(cursor)?;
+        let prune: bool = !self
+            .conn
+            .is_readonly(rusqlite::MAIN_DB)
+            .map_err(|error| self.db_error(error))?
+            && self
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM deleted WHERE seq <= ?1)",
+                    [head],
+                    |row| row.get(0),
+                )
+                .map_err(|error| self.db_error(error))?;
+        self.commit(read)?;
+        if prune {
+            self.prune_deleted(head)?;
         }
-
-        let upserts = self.tasks_since(seq)?;
-        let deletes = self.deletes_since(seq)?;
-
-        // A consumer that has acknowledged `seq` will never ask for anything
-        // at or below it again, so those tombstones can go. Single consumer
-        // per database — see the spec. The prune and the floor raise must
-        // land together: same atomicity argument as `put` and `delete` — a
-        // mid-sequence failure must never leave tombstones pruned with the
-        // floor unraised, which would silently hide the deletions that
-        // pruning is supposed to have already handed to the caller.
-        let tx = self.begin()?;
-        tx.execute("DELETE FROM deleted WHERE seq <= ?1", params![seq])
-            .map_err(Self::io)?;
-        Self::raise_prune_floor(&tx, seq)?;
-        self.commit(tx)?;
-
-        Ok(ChangeSet::Delta {
-            upserts,
-            deletes,
-            cursor: Cursor(head.to_string().into_bytes()),
-        })
+        Ok(Some(snapshot))
     }
 
     fn record_transfer(&self, record: TransferRecord) -> Result<(), BackendError> {
@@ -1107,7 +1137,7 @@ impl Backend for LocalDbBackend {
                 record.transferred_at.to_string(),
             ],
         )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
         self.commit(tx)?;
         Ok(())
     }
@@ -1118,21 +1148,19 @@ impl Backend for LocalDbBackend {
             "DELETE FROM transfers WHERE key_prefix = ?1 AND key_num = ?2 AND uid = ?3",
             params![from_key.prefix, i64::from(from_key.number), uid.as_str()],
         )
-        .map_err(Self::io)?;
+        .map_err(|error| self.db_error(error))?;
         self.commit(tx)?;
         Ok(())
     }
 
     fn list_transfers(&self) -> Result<TransferRecords, BackendError> {
         self.check_place()?;
-        let has_table: bool = self
-            .conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transfers')",
+        let has_table = self.has_transfers
+            || self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transfers')",
                 [],
-                |r| r.get(0),
-            )
-            .map_err(Self::io)?;
+                |row| row.get(0),
+            ).map_err(|error| self.db_error(error))?;
         if !has_table {
             return Ok(TransferRecords::default());
         }
@@ -1143,7 +1171,7 @@ impl Backend for LocalDbBackend {
                  FROM transfers
                  ORDER BY key_prefix, key_num",
             )
-            .map_err(Self::io)?;
+            .map_err(|error| self.db_error(error))?;
         let rows = st
             .query_map([], |r| {
                 Ok((
@@ -1155,12 +1183,12 @@ impl Backend for LocalDbBackend {
                     r.get::<_, String>(5)?,
                 ))
             })
-            .map_err(Self::io)?;
+            .map_err(|error| self.db_error(error))?;
         let mut records = Vec::new();
         let mut malformed = Vec::new();
         for row in rows {
             let (key_prefix, key_num, uid_raw, to_project, to_key_raw, at_raw) =
-                row.map_err(Self::io)?;
+                row.map_err(|error| self.db_error(error))?;
             let label = format!("{key_prefix}-{key_num}");
             if key_prefix.trim().is_empty() || cadet_core::has_unsafe_transfer_chars(&key_prefix) {
                 malformed.push((label, format!("invalid key prefix `{key_prefix}`")));
@@ -1205,19 +1233,20 @@ impl Backend for LocalDbBackend {
         &self,
         uid: TaskUid,
     ) -> Result<Vec<cadet_core::TransferExtra>, BackendError> {
+        self.check_place()?;
         let cfg = self.config()?;
         let mut st = self
             .conn
             .prepare("SELECT name, value FROM task_fields WHERE uid = ?1 ORDER BY name")
-            .map_err(Self::io)?;
+            .map_err(|error| self.db_error(error))?;
         let rows = st
             .query_map(params![uid.as_str()], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
-            .map_err(Self::io)?;
+            .map_err(|error| self.db_error(error))?;
         let mut extras = Vec::new();
         for row in rows {
-            let (name, value) = row.map_err(Self::io)?;
+            let (name, value) = row.map_err(|error| self.db_error(error))?;
             if !cfg.fields.iter().any(|d| d.name == name) {
                 extras.push(cadet_core::TransferExtra {
                     name,
@@ -1236,6 +1265,7 @@ impl Backend for LocalDbBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cadet_core::FieldValue;
 
     /// `get` (and so `delete`, which always calls it) reads the declared
     /// fields via `config()` on every call now, so the config path must

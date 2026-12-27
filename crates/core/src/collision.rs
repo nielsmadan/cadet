@@ -52,6 +52,15 @@ pub fn resolve_collisions(
     high_water: u32,
     assigned: &BTreeMap<TaskUid, u32>,
 ) -> CollisionOutcome {
+    resolve_collisions_preserving(candidates, high_water, assigned, |_| false)
+}
+
+pub fn resolve_collisions_preserving(
+    candidates: Vec<Candidate>,
+    high_water: u32,
+    assigned: &BTreeMap<TaskUid, u32>,
+    keep: impl Fn(&Task) -> bool,
+) -> CollisionOutcome {
     let observed_max = candidates
         .iter()
         .map(|c| c.task.key.number)
@@ -79,9 +88,9 @@ pub fn resolve_collisions(
             continue;
         }
         group.sort_by(|a, b| {
-            a.task
-                .created
-                .cmp(&b.task.created)
+            (!keep(&a.task))
+                .cmp(&!keep(&b.task))
+                .then_with(|| a.task.created.cmp(&b.task.created))
                 .then_with(|| canonical_projection(&a.task).cmp(&canonical_projection(&b.task)))
                 .then_with(|| a.path.cmp(&b.path))
         });

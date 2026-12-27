@@ -133,6 +133,43 @@ fn help_cross_references_mv_and_transfer() {
 }
 
 #[test]
+fn restoring_both_local_databases_immediately_after_a_transfer_rebuilds_both_lists() {
+    let h = Home::new();
+    let source = h.add_local_db("source", "S");
+    let target = h.add_local_db("target", "T");
+    h.ok(Some("source"), &["add", "source task"]);
+    h.ok(Some("target"), &["add", "target task"]);
+    let listed = |id| {
+        let json = h.ok(Some(id), &["ls", "--all", "--json"]);
+        let value: Value = serde_json::from_str(&json).unwrap();
+        value["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| task["title"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed("source"), ["source task"]);
+    assert_eq!(listed("target"), ["target task"]);
+    for db in [&source, &target] {
+        let backup = db.with_extension("backup");
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+            .unwrap();
+    }
+
+    h.ok(Some("source"), &["transfer", "S-1", "--to", "target"]);
+    for db in [&source, &target] {
+        std::fs::rename(db.with_extension("backup"), db).unwrap();
+    }
+
+    assert_eq!(listed("source"), ["source task"]);
+    assert_eq!(listed("target"), ["target task"]);
+    let next = h.ok(Some("target"), &["add", "after restore"]);
+    assert!(next.starts_with("T-3"), "{next}");
+}
+
+#[test]
 fn markdown_to_local_db_and_back_preserves_uid_created_and_fields() {
     let h = Home::new();
     let md_dir = h.add_markdown("alpha", "ALF");

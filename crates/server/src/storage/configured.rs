@@ -1233,6 +1233,62 @@ mod tests {
     }
 
     #[test]
+    fn a_request_with_an_open_database_stops_at_a_restore_and_the_next_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("work.db");
+        let registry_toml = format!(
+            "[projects.work]\nbackend = 'local-db'\npath = '{}'\n",
+            db.display()
+        );
+        std::fs::write(dir.path().join("config.toml"), registry_toml).unwrap();
+        std::fs::write(
+            dir.path().join("work.toml"),
+            concat!(
+                "[project]\nid = 'work'\nprefix = 'W'\n",
+                "[workflow]\nstates = ['todo', 'done']\ninitial = 'todo'\n",
+            ),
+        )
+        .unwrap();
+        let registry = Registry::load_existing(dir.path().to_path_buf()).unwrap();
+        let project = registry.find("work").unwrap();
+        let lock = registry.lock_tasks(project, |_| {}).unwrap();
+        cadet_backend_local_db::LocalDbBackend::initialize(&project.place().unwrap()).unwrap();
+        let logged_incomplete = Mutex::default();
+        let served_ids = std::collections::BTreeSet::new();
+        let served = || Served {
+            project: project.clone(),
+            registry: registry.clone(),
+            lock: &lock,
+            served: &served_ids,
+            logged_incomplete: &logged_incomplete,
+        };
+        let original = served()
+            .with_reconciled(None, |app| app.add("original"))
+            .unwrap();
+        let backup = dir.path().join("backup.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+            .unwrap();
+        drop(conn);
+        served()
+            .with_reconciled(None, |app| app.add("later"))
+            .unwrap();
+
+        let result = served().with_reconciled(None, |app| {
+            std::fs::rename(&backup, &db).unwrap();
+            app.get_by_uid(&original.uid)
+        });
+        assert!(
+            matches!(result, Err(StorageError::Unavailable(_))),
+            "{result:?}"
+        );
+        let tasks = served()
+            .with_reconciled(None, |app| app.reconciled_tasks())
+            .unwrap();
+        assert_eq!(tasks, [original]);
+    }
+
+    #[test]
     fn a_request_never_pairs_a_database_with_the_config_of_another_selection() {
         for target in ["direct", "sub/tasks.db", "chain.db", "../home/sub/tasks.db"] {
             check_selection(target);

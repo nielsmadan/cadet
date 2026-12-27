@@ -931,6 +931,7 @@ dependencies = [
 name = "cadet-backend-local-db"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "cadet-core",
  "jiff 0.2.35",
  "rusqlite",
