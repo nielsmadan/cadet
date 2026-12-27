@@ -1152,6 +1152,7 @@ impl CadetService {
             due,
             priority: draft.priority,
             tags,
+            parent: None,
             fields: draft.fields,
             body,
         };
@@ -4283,6 +4284,7 @@ mod tests {
             target_written_revision: None,
             target_written_text_hash: None,
             target_committed: false,
+            with_sub_tasks: false,
             source_path: None,
             source_text_hash: None,
             source_text: None,
@@ -4424,6 +4426,7 @@ mod tests {
                 state_override: None,
                 priority_override: None,
                 drop_fields: false,
+                with_sub_tasks: false,
                 stop_after: None,
             },
             |_| {},
@@ -4482,5 +4485,50 @@ mod tests {
         assert!(bad_db.error.is_some());
         assert!(!bad_db.lock_busy);
         assert_eq!(bad_db.db_stamp, Some(DbStamp::read(&db_path, &cfg_path)));
+    }
+
+    #[test]
+    fn desktop_edits_preserve_task_parent_on_markdown_and_local_db() {
+        let (_dir, home, _md_dir, _db_path) = seed_workspace(std_workflow(), "", None);
+        let reg = cadet_registry::Registry::load_existing(home.clone()).unwrap();
+        for proj_id in ["md", "db"] {
+            let proj = reg.find(proj_id).unwrap();
+            let lock = reg.lock_tasks(proj, |_| {}).unwrap();
+            let app = reg.open_local_app(proj, &lock).unwrap();
+            let parent = app.add("Parent task").unwrap();
+            let child = app
+                .add_with(TaskDraft {
+                    title: "Child task".into(),
+                    parent: Some(parent.uid.clone()),
+                    ..Default::default()
+                })
+                .unwrap();
+            drop(lock);
+
+            let svc = CadetService::new(home.clone());
+            let detail = svc.load_task_detail(proj_id, child.uid.as_str()).unwrap();
+            let changes = TaskChanges {
+                title: Some("Child edited in desktop".into()),
+                ..Default::default()
+            };
+            svc.update_task(
+                proj_id,
+                child.uid.as_str(),
+                &detail.revision,
+                changes,
+                today(),
+            )
+            .unwrap();
+
+            let lock2 = reg.lock_tasks(proj, |_| {}).unwrap();
+            let app2 = reg.open_local_app(proj, &lock2).unwrap();
+            let reloaded = app2.get_by_uid(&child.uid).unwrap().unwrap();
+            assert_eq!(reloaded.title, "Child edited in desktop");
+            assert_eq!(
+                reloaded.parent,
+                Some(parent.uid),
+                "desktop edit on `{proj_id}` must preserve parent"
+            );
+        }
     }
 }

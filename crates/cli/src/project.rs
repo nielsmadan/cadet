@@ -1694,6 +1694,31 @@ fn check_no_open_transfers_for_project_rm(root: &Path, id: &str) -> Result<(), S
             intent.cancel_leave_copy_command(),
         ));
     }
+    let (batches, malformed_batches) =
+        cadet_app::load_open_transfer_batches(&transfers_dir).map_err(|e| e.to_string())?;
+    if let Some((path, reason)) = malformed_batches
+        .iter()
+        .find(|(path, _)| cadet_app::malformed_batch_concerns_project(path, id))
+    {
+        return Err(cadet_app::format_malformed_batch_error(
+            &format!("remove project `{id}`"),
+            path,
+            reason,
+        ));
+    }
+    if let Some(batch) = batches
+        .iter()
+        .find(|b| b.source_project == id || b.target_project == id)
+    {
+        return Err(format!(
+            "cannot remove project `{id}` while {}/{} has an unfinished transfer to `{}` — finish it with `{}` or cancel with `{}`",
+            batch.source_project,
+            batch.primary_key(),
+            batch.target_project,
+            batch.resume_command(),
+            batch.cancel_command(),
+        ));
+    }
     Ok(())
 }
 

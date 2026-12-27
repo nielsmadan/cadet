@@ -65,6 +65,7 @@ Users land on a blank page
 | `priority` | A value from the project's `[priorities]` (defaults to `high`, `normal`, `low`, matched ignoring case); any undeclared value reads as the project's default |
 | `tags` | Inline list of quoted strings; block lists and bare comma lists are read too; the key is removed when there are no tags |
 | `depends_on` | List of permanent prerequisite UIDs; absent means empty |
+| `parent` | Optional ULID of this task's parent; absent means none; non-ULID values (such as note links, text, or numbers) are left untouched as user data |
 | `renumbered_from` | The key this task held before a collision renumbered it |
 | `possible_duplicate_of` | The `uid` this file was copied from, set when a copy got its own identity |
 | any declared field | Custom fields from `project.toml`, coerced to their declared type on read |
@@ -111,7 +112,8 @@ per key, sync tools replicate it cleanly, concurrent moves on two machines merge
 and older Cadet versions ignore `.toml` files during Markdown scans. Each file stores `key`,
 `uid`, `to_project`, `to_key`, and `transferred_at`. Reconcile floors the project's `high_water`
 mark at the highest transferred key number, so transferred keys are never reused even if `index.db`
-is deleted.
+is deleted. A sub-task added in another project while its parent is being transferred to another
+machine can end up split from its parent.
 
 ### Reading quirks
 
@@ -191,6 +193,11 @@ is deleted.
   the key when its last entry is removed. Unrelated edits preserve the original prerequisite
   field, including malformed text. A malformed field remains visible as an invalid wait until
   it is repaired.
+- Parent links are stored as a single ULID under `parent:`. A non-ULID `parent:` value
+  (such as a wiki-link, text, number, list, or nested map) is treated as user data,
+  preserved byte-for-byte on every edit, and never treated as a task parent (`cadet parent set`
+  refuses to overwrite it until it is edited or removed). Setting or removing a valid parent
+  splices only `parent:`, removing the key when cleared.
 - Reconciliation never rewrites a file merely because formatting differs.
 - Filenames are cosmetic and may change independently of identity. The immutable `uid` is
   authoritative; the human-facing key may be renumbered after deterministic collision
@@ -206,6 +213,16 @@ the frontmatter key in the task files. In local-db rename the corresponding `nam
 canonical database's `task_fields` rows in a transaction. Keep the existing type and values.
 Rebuild the disposable index on the copy, verify the renamed field values and only then
 upgrade the project. Cadet reports the conflicting declaration and leaves the task data in place.
+
+## Upgrading a custom `parent` field
+
+Cadet reserves `parent` for sub-task links. A project that previously declared `[[fields]] name = "parent"`
+must rename that custom field before opening with the new version. Follow the same rehearsal
+process as for `depends_on`: pick an unused custom field name, rename the declaration in
+`project.toml`, rename the frontmatter key in Markdown task files (or `task_fields.name` in a
+`local-db` transaction), rebuild the disposable index on a copy, verify the values, and then
+switch. Existing Markdown files with an undeclared non-ULID `parent:` line (such as a note link)
+do not conflict and stay untouched.
 
 ## Git safety net
 
@@ -397,10 +414,10 @@ path to `<cadet home>/projects/<id>.db`.
   uses the new settings. This check needs a Unix system.
 - A different database file put at the same path in the same directory is not noticed.
 - Tables (`crates/backend-local-db/src/schema.rs`): `tasks`, `task_tags`, `task_fields`, `task_dependencies`,
-  `transfers` (forwarded keys keyed by `(key_prefix, key_num)`), `deleted` (tombstones) and `meta`
-  (`change_seq`, `prune_floor`, `store_id`, `stand_in`). Existing databases gain an empty
-  `transfers` table on write open; read-only opens of older databases without it treat the table as
-  empty, and older Cadet builds ignore the extra table.
+  `task_parents`, `transfers` (forwarded keys keyed by `(key_prefix, key_num)`), `deleted` (tombstones) and `meta`
+  (`change_seq`, `prune_floor`, `store_id`, `stand_in`). Existing databases gain empty
+  `transfers` and `task_parents` tables on write open; read-only opens of older databases without them treat them as
+  empty, and older Cadet builds ignore the extra tables.
 - `store_id` identifies the database, so a different one at the same path is noticed even when it
   is empty. A missing or empty database file (no `meta` table, or a `stand_in` without a `store_id`)
   is refused by every command and by the desktop app with an error naming its path; only creating or
@@ -426,6 +443,13 @@ path to `<cadet home>/projects/<id>.db`.
 - `task_dependencies` stores ordered UID links alongside tasks. Existing databases gain an
   empty relation table when opened, and existing records have no prerequisites. The task
   revision includes nonempty prerequisite lists.
+- `task_parents` stores `(uid PRIMARY KEY, parent_uid)` alongside tasks (without a foreign key to
+  `tasks` so cross-project parents work). Existing databases gain an empty `task_parents` table on
+  write open; read-only opens of older databases treat it as empty. Older Cadet builds ignore
+  `task_parents`, so opening or editing a `local-db` file with an older build keeps every parent
+  link intact (only deleting a task from an older build would leave a harmless orphan row that is
+  ignored once the task is gone). The task revision includes `parent` only when present, so tasks
+  without a parent keep the exact same revision as before.
 - `task_priorities` stores custom priority names `(uid, priority_name, legacy_priority)` alongside
   `tasks.priority`. `tasks.priority` stays an integer (`0`/`1`/`2`, the nearest of `high`/`normal`/`low`
   by rank relative to the project's default), so existing databases open without rewriting rows and
@@ -493,7 +517,7 @@ fully recovered for local backends ([reconcile.md](reconcile.md#gotchas)).
 | `pending`, `pending_deletions`, `pending_renumbers` | Grace-period bookkeeping for reconcile |
 | `shown_keys` | Key number the list shows for a task whose file still has the old one. Other tasks do not get it |
 | `high_water` | Highest key number allocated per project |
-| `tasks`, `task_tags`, `task_fields`, `task_dependencies`, `task_priorities` | Full task cache (`body`, `created`, `updated`, `renumbered_from`, `possible_duplicate_of`, tags, fields, dependencies, custom priority names) read by `ls` and offline `show`; unique per project and key |
+| `tasks`, `task_tags`, `task_fields`, `task_dependencies`, `task_parents`, `task_priorities` | Full task cache (`body`, `created`, `updated`, `renumbered_from`, `possible_duplicate_of`, tags, fields, dependencies, parent links, custom priority names) read by `ls`, `tree`, and offline `show`; unique per project and key |
 | `project_configs` | Last reconciled `project.toml` per project, used for offline remote `ls`/`show` |
 | `cursors` | Last delta cursor per project |
 | `sources` | Location and database id the project's rows came from |

@@ -3936,6 +3936,7 @@ mod tests {
                 priority: cadet_core::Priority::Normal,
                 tags: Vec::new(),
                 depends_on: Vec::new(),
+                parent: None,
                 fields: BTreeMap::new(),
                 updated: None,
             },

@@ -380,10 +380,16 @@ impl ForeignProjectReader for RigForeignReader {
                 Ok(ForeignProjectSnapshot {
                     complete: snapshot.complete,
                     incomplete_paths,
+                    states: cfg.workflow.states,
                     terminal: cfg.workflow.terminal,
+                    priorities: cfg.priorities,
                     tasks: tasks.into_values().collect(),
                     unsafe_uids,
                     unidentified,
+                    unidentified_parents: snapshot.unidentified_parents,
+                    hidden_sub_task_uids: snapshot.hidden_sub_task_uids,
+                    sub_tasks_incomplete: snapshot.sub_tasks_incomplete,
+                    sub_task_projects: snapshot.sub_task_projects,
                     transfers,
                 })
             }
@@ -605,6 +611,7 @@ fn options(_to: &str, stop_after: Option<TransferStopPoint>) -> TransferOptions 
         state_override: None,
         priority_override: None,
         drop_fields: false,
+        with_sub_tasks: false,
         stop_after,
     }
 }
@@ -2258,6 +2265,7 @@ Body paragraph preserved.\n",
         state_override: None,
         priority_override: None,
         drop_fields: true,
+        with_sub_tasks: false,
         stop_after: Some(TransferStopPoint::AfterReserved),
     };
     assert!(
@@ -2281,6 +2289,7 @@ Body paragraph preserved.\n",
         state_override: None,
         priority_override: None,
         drop_fields: true,
+        with_sub_tasks: false,
         stop_after: None,
     };
     let done = execute_transfer_plan(&runner, &plan, &opts_go, |_| {});
@@ -2638,6 +2647,7 @@ fn shell_quoting_and_cancel_leave_copy_work_when_target_is_gone() {
         state_override: Some("in progress".into()),
         priority_override: None,
         drop_fields: false,
+        with_sub_tasks: false,
         stop_after: Some(TransferStopPoint::AfterWritten),
     };
     assert!(
@@ -2891,6 +2901,7 @@ fn unmanaged_markdown_edits_while_open_are_never_lost_across_all_four_cases_and_
         state_override: None,
         priority_override: None,
         drop_fields: true,
+        with_sub_tasks: false,
         stop_after: Some(TransferStopPoint::AfterWritten),
     };
     assert!(
@@ -2908,6 +2919,7 @@ fn unmanaged_markdown_edits_while_open_are_never_lost_across_all_four_cases_and_
         state_override: None,
         priority_override: None,
         drop_fields: true,
+        with_sub_tasks: false,
         stop_after: None,
     };
     let done6 = execute_transfer_plan(&runner_db, &plan6, &opts_drop_go, |_| {});
@@ -3677,6 +3689,7 @@ fn remote_transfer_taken_reserved_key_reallocates_without_overwriting_and_record
                 renumbered_from: None,
                 possible_duplicate_of: None,
                 depends_on: vec![],
+                parent: None,
                 fields: BTreeMap::new(),
                 body: String::new(),
             },
@@ -4069,6 +4082,7 @@ fn remote_transfer_old_key_lookup_follows_hops_and_respects_hidden_and_source_al
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: vec![],
+        parent: None,
         fields: BTreeMap::new(),
         body: String::new(),
     };
@@ -4333,7 +4347,9 @@ fn remote_transfer_allows_prerequisite_already_on_remote_target_or_peer() {
             Ok(ForeignProjectSnapshot {
                 complete: true,
                 incomplete_paths: Vec::new(),
+                states: vec!["todo".into(), "done".into()],
                 terminal: vec!["done".into()],
+                priorities: cadet_core::Priorities::default(),
                 tasks: vec![Task {
                     uid: self.peer_uid.clone(),
                     key: TaskKey::new("PER", 1),
@@ -4347,11 +4363,16 @@ fn remote_transfer_allows_prerequisite_already_on_remote_target_or_peer() {
                     renumbered_from: None,
                     possible_duplicate_of: None,
                     depends_on: Vec::new(),
+                    parent: None,
                     fields: BTreeMap::new(),
                     body: String::new(),
                 }],
                 unsafe_uids: BTreeSet::new(),
                 unidentified: Vec::new(),
+                unidentified_parents: Vec::new(),
+                hidden_sub_task_uids: BTreeSet::new(),
+                sub_tasks_incomplete: false,
+                sub_task_projects: Vec::new(),
                 transfers: Vec::new(),
             })
         }
@@ -4437,6 +4458,7 @@ fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
                 state_override: None,
                 priority_override: None,
                 drop_fields: false,
+                with_sub_tasks: false,
                 stop_after: Some(TransferStopPoint::AfterWritten),
             },
             |_| {},
@@ -4453,6 +4475,7 @@ fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
             state_override: Some("doing".into()),
             priority_override: None,
             drop_fields: false,
+            with_sub_tasks: false,
             stop_after: None,
         },
         |_| {},
@@ -4488,6 +4511,7 @@ fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
             state_override: None,
             priority_override: None,
             drop_fields: false,
+            with_sub_tasks: false,
             stop_after: None,
         },
         |_| {},
@@ -4505,6 +4529,7 @@ fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
             state_override: None,
             priority_override: None,
             drop_fields: true,
+            with_sub_tasks: false,
             stop_after: None,
         },
         |_| {},
@@ -4551,6 +4576,7 @@ fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
                 state_override: None,
                 priority_override: None,
                 drop_fields: false,
+                with_sub_tasks: false,
                 stop_after: Some(TransferStopPoint::AfterWritten),
             },
             |_| {},
@@ -4566,6 +4592,7 @@ fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
             state_override: Some("doing".into()),
             priority_override: None,
             drop_fields: false,
+            with_sub_tasks: false,
             stop_after: None,
         },
         |_| {},
@@ -4599,6 +4626,7 @@ fn resume_drop_fields_adopted_and_mismatched_state_refused_local_and_remote() {
             state_override: None,
             priority_override: None,
             drop_fields: true,
+            with_sub_tasks: false,
             stop_after: None,
         },
         |_| {},

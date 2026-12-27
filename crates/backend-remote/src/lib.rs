@@ -1,7 +1,7 @@
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, Observed, ProjectConfig, PutOptions,
     RemoteTransferLookup, Revision, Snapshot, Task, TaskKey, TaskUid,
-    UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE, revision,
+    UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE, UNSUPPORTED_PARENT_MESSAGE, revision,
 };
 use cadet_remote_protocol::{
     COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
@@ -36,6 +36,7 @@ struct CachedConfig {
     toml: String,
     config: ProjectConfig,
     supports_custom_priorities: Option<bool>,
+    supports_parent: Option<bool>,
 }
 
 struct FetchedConfig {
@@ -44,6 +45,7 @@ struct FetchedConfig {
     config: ProjectConfig,
     supports_transfer: Option<bool>,
     supports_custom_priorities: Option<bool>,
+    supports_parent: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -62,6 +64,7 @@ pub struct RemoteBackend {
     command: Option<TaskUid>,
     warnings: Arc<Mutex<Vec<String>>>,
     read_timeout: Option<Duration>,
+    last_scan_meta: Arc<Mutex<cadet_core::ScanSubTaskMeta>>,
 }
 
 impl fmt::Debug for RemoteServer {
@@ -147,6 +150,7 @@ impl RemoteServer {
             command: None,
             warnings: Arc::default(),
             read_timeout: None,
+            last_scan_meta: Arc::default(),
         })
     }
 
@@ -346,6 +350,7 @@ impl RemoteBackend {
                     payload.config_toml,
                     cfg,
                     Some(payload.supports_custom_priorities),
+                    Some(payload.supports_parent),
                 );
                 Ok(true)
             }
@@ -388,7 +393,7 @@ impl RemoteBackend {
 
         let summary: ProjectSummaryDto = self.server.read_json(resp)?;
         let cfg = self.parse_config(&summary.config_toml)?;
-        self.store_cached_config(summary.config_version, summary.config_toml, cfg, None);
+        self.store_cached_config(summary.config_version, summary.config_toml, cfg, None, None);
         Ok(())
     }
 
@@ -448,6 +453,7 @@ impl RemoteBackend {
             payload.config_toml,
             cfg,
             Some(payload.supports_custom_priorities),
+            Some(payload.supports_parent),
         );
         Ok(payload.version)
     }
@@ -506,6 +512,7 @@ impl RemoteBackend {
                             config: cached.config.clone(),
                             supports_transfer: None,
                             supports_custom_priorities: cached.supports_custom_priorities,
+                            supports_parent: cached.supports_parent,
                         });
                     }
                 }
@@ -526,6 +533,7 @@ impl RemoteBackend {
                     payload.config_toml.clone(),
                     cfg.clone(),
                     Some(payload.supports_custom_priorities),
+                    Some(payload.supports_parent),
                 );
                 Ok(FetchedConfig {
                     toml: payload.config_toml,
@@ -533,6 +541,7 @@ impl RemoteBackend {
                     config: cfg,
                     supports_transfer: Some(payload.supports_transfer),
                     supports_custom_priorities: Some(payload.supports_custom_priorities),
+                    supports_parent: Some(payload.supports_parent),
                 })
             }
             _ => {
@@ -560,6 +569,7 @@ impl RemoteBackend {
         toml: String,
         config: ProjectConfig,
         supports_custom_priorities: Option<bool>,
+        supports_parent: Option<bool>,
     ) {
         let mut cache = self.config_cache.write().unwrap_or_else(|e| e.into_inner());
         if cache
@@ -573,6 +583,7 @@ impl RemoteBackend {
             toml,
             config,
             supports_custom_priorities,
+            supports_parent,
         });
     }
 
@@ -580,20 +591,22 @@ impl RemoteBackend {
         *self.config_cache.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    fn cached_config_and_support(&self) -> Result<(ProjectConfig, bool), BackendError> {
+    fn cached_config_and_support(&self) -> Result<(ProjectConfig, bool, bool), BackendError> {
         if let Some(cached) = self
             .config_cache
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            && let Some(supported) = cached.supports_custom_priorities
+            && let (Some(supported_prio), Some(supported_parent)) =
+                (cached.supports_custom_priorities, cached.supports_parent)
         {
-            return Ok((cached.config.clone(), supported));
+            return Ok((cached.config.clone(), supported_prio, supported_parent));
         }
         let fetched = self.fetch_project_config_with(None, false, false)?;
         Ok((
             fetched.config,
             fetched.supports_custom_priorities.unwrap_or(false),
+            fetched.supports_parent.unwrap_or(false),
         ))
     }
 
@@ -778,11 +791,14 @@ impl Backend for RemoteBackend {
         expected: Option<Revision>,
         options: PutOptions,
     ) -> Result<Revision, BackendError> {
-        let (cfg, supports_custom) = self.cached_config_and_support()?;
+        let (cfg, supports_custom, supports_parent) = self.cached_config_and_support()?;
         if !supports_custom && !task.priority.is_legacy() {
             return Err(BackendError::Refused(
                 UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE.into(),
             ));
+        }
+        if !supports_parent && (task.parent.is_some() || options.set.contains("parent")) {
+            return Err(BackendError::Refused(UNSUPPORTED_PARENT_MESSAGE.into()));
         }
         let url = self.task_url(&task.uid);
         let is_transfer = options.transfer_from.is_some();
@@ -799,6 +815,8 @@ impl Backend for RemoteBackend {
             normalize_due_spelling: options.normalize_due_spelling,
             set: options.set,
             transfer_from: options.transfer_from,
+            parent_aware: supports_parent,
+            allow_open_sub_tasks: options.allow_open_sub_tasks,
         };
         let mut req = self
             .server
@@ -869,6 +887,13 @@ impl Backend for RemoteBackend {
         std::mem::take(&mut *warnings)
     }
 
+    fn last_scan_sub_task_meta(&self) -> cadet_core::ScanSubTaskMeta {
+        self.last_scan_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn adopt(
         &self,
         _path: String,
@@ -909,15 +934,22 @@ impl Backend for RemoteBackend {
                 complete,
                 tasks,
                 cursor,
+                sub_tasks_incomplete,
+                sub_task_projects,
             } => {
                 let mut observed = Vec::with_capacity(tasks.len());
                 let mut task_map = BTreeMap::new();
+                let mut hidden_sub_task_uids = std::collections::BTreeSet::new();
                 for dto in tasks {
                     let path = dto.uid.clone();
+                    let has_hidden = dto.has_hidden_sub_tasks;
                     let task = Task::try_from(dto).map_err(|reason| BackendError::Malformed {
                         path,
                         reason: self.server.redact(&reason),
                     })?;
+                    if has_hidden {
+                        hidden_sub_task_uids.insert(task.uid.clone());
+                    }
                     let uid_str = task.uid.as_str().to_string();
                     observed.push(Observed {
                         uid: Some(task.uid.clone()),
@@ -928,10 +960,29 @@ impl Backend for RemoteBackend {
                     });
                     task_map.insert(uid_str, task);
                 }
+                for raw_id in &sub_task_projects {
+                    if validate_project_id(raw_id).is_err() {
+                        return Err(BackendError::Malformed {
+                            path: raw_id.clone(),
+                            reason: "invalid project id in scan sub_task_projects".into(),
+                        });
+                    }
+                }
+                *self
+                    .last_scan_meta
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = cadet_core::ScanSubTaskMeta {
+                    sub_task_projects: sub_task_projects.clone(),
+                    hidden_sub_task_uids: hidden_sub_task_uids.clone(),
+                    sub_tasks_incomplete,
+                };
                 Ok(ChangeSet::Snapshot {
                     snapshot: Snapshot {
                         complete,
                         observed,
+                        hidden_sub_task_uids,
+                        sub_tasks_incomplete,
+                        sub_task_projects,
                         ..Default::default()
                     },
                     tasks: task_map,
@@ -942,6 +993,8 @@ impl Backend for RemoteBackend {
                 upserts,
                 deletes,
                 cursor,
+                sub_tasks_incomplete,
+                sub_task_projects,
             } => {
                 let mut parsed_upserts = Vec::with_capacity(upserts.len());
                 for dto in upserts {
@@ -952,6 +1005,14 @@ impl Backend for RemoteBackend {
                     })?;
                     parsed_upserts.push(task);
                 }
+                for raw_id in &sub_task_projects {
+                    if validate_project_id(raw_id).is_err() {
+                        return Err(BackendError::Malformed {
+                            path: raw_id.clone(),
+                            reason: "invalid project id in scan delta sub_task_projects".into(),
+                        });
+                    }
+                }
                 let mut parsed_deletes = Vec::with_capacity(deletes.len());
                 for raw in deletes {
                     let uid = TaskUid::parse(&raw).ok_or_else(|| BackendError::Malformed {
@@ -959,6 +1020,14 @@ impl Backend for RemoteBackend {
                         reason: "invalid uid in scan delta deletes".into(),
                     })?;
                     parsed_deletes.push(uid);
+                }
+                {
+                    let mut meta = self
+                        .last_scan_meta
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    meta.sub_task_projects = sub_task_projects;
+                    meta.sub_tasks_incomplete = sub_tasks_incomplete;
                 }
                 Ok(ChangeSet::Delta {
                     upserts: parsed_upserts,
@@ -1004,6 +1073,10 @@ impl Backend for RemoteBackend {
 
     fn supports_custom_priorities(&self) -> Result<bool, BackendError> {
         Ok(self.cached_config_and_support()?.1)
+    }
+
+    fn supports_parent(&self) -> Result<bool, BackendError> {
+        Ok(self.cached_config_and_support()?.2)
     }
 
     fn is_remote(&self) -> bool {
@@ -1064,7 +1137,8 @@ impl RemoteBackend {
         if let Some(rev) = expected {
             req = req
                 .query("expected_revision", rev.as_str())
-                .query("strict_revision", "true");
+                .query("strict_revision", "true")
+                .query("parent_aware", "true");
         }
         let expected_key_str = expected_key.as_ref().map(TaskKey::to_string);
         if let Some(key_str) = expected_key_str.as_deref() {
@@ -1377,8 +1451,8 @@ mod tests {
         let cfg_v1 = ProjectConfig::parse(toml_v1).unwrap();
         let cfg_v2 = ProjectConfig::parse(toml_v2).unwrap();
 
-        backend.store_cached_config(2, toml_v2.into(), cfg_v2, Some(true));
-        backend.store_cached_config(1, toml_v1.into(), cfg_v1, Some(false));
+        backend.store_cached_config(2, toml_v2.into(), cfg_v2, Some(true), Some(true));
+        backend.store_cached_config(1, toml_v1.into(), cfg_v1, Some(false), Some(false));
 
         let guard = backend.config_cache.read().unwrap();
         let cached = guard.as_ref().unwrap();
@@ -1403,6 +1477,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: None,
             fields,
             body: "body".into(),
         }

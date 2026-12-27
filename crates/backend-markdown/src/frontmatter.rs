@@ -27,6 +27,8 @@ enum Value {
 pub struct Frontmatter {
     values: BTreeMap<String, Value>,
     dependencies: Vec<String>,
+    parent: Option<cadet_core::TaskUid>,
+    has_unrecognized_parent: bool,
     pub body: String,
 }
 
@@ -110,6 +112,14 @@ impl Frontmatter {
 
     pub fn dependencies(&self) -> Vec<String> {
         self.dependencies.clone()
+    }
+
+    pub fn parent_uid(&self) -> Option<cadet_core::TaskUid> {
+        self.parent.clone()
+    }
+
+    pub fn has_unrecognized_parent(&self) -> bool {
+        self.has_unrecognized_parent
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &str> {
@@ -349,6 +359,10 @@ pub(crate) struct Entry {
 /// map is never split from its header.
 fn dependency_key(key: &str) -> bool {
     ["depends_on", "\"depends_on\"", "'depends_on'"].contains(&key)
+}
+
+fn parent_key(key: &str) -> bool {
+    ["parent", "\"parent\"", "'parent'"].contains(&key)
 }
 
 fn trivia(line: &str) -> bool {
@@ -780,6 +794,9 @@ pub fn parse_frontmatter(src: &str) -> Option<Frontmatter> {
     let mut values = BTreeMap::new();
     let mut dependencies = Vec::new();
     let mut dependency_keys = 0;
+    let mut parent = None;
+    let mut parent_keys = 0;
+    let mut has_unrecognized_parent = false;
     for e in &entries {
         let continuation = &block[e.header_idx + 1..e.end_idx];
         let lines: Vec<_> = continuation
@@ -806,12 +823,35 @@ pub fn parse_frontmatter(src: &str) -> Option<Frontmatter> {
             }
             dependencies.extend(dependency_list(&value));
         }
+        if parent_key(&e.key) {
+            parent_keys += 1;
+            if e.key == "parent"
+                && parent_keys == 1
+                && lines.is_empty()
+                && let Value::Scalar { raw, .. } = &value
+            {
+                let stripped = strip_scalar_comment(raw);
+                let candidate =
+                    decode_quoted_string(stripped).unwrap_or_else(|| stripped.to_string());
+                if let Some(uid) = cadet_core::TaskUid::parse(&candidate) {
+                    parent = Some(uid);
+                } else {
+                    parent = None;
+                    has_unrecognized_parent = true;
+                }
+            } else {
+                parent = None;
+                has_unrecognized_parent = true;
+            }
+        }
         values.insert(e.key.clone(), value);
     }
     let body = join_lines(&all_lines[close_idx + 1..]);
     Some(Frontmatter {
         values,
         dependencies,
+        parent,
+        has_unrecognized_parent,
         body,
     })
 }

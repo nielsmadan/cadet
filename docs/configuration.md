@@ -313,7 +313,7 @@ possible (so `/tmp/x` matches `/private/tmp/x` on macOS). When several projects 
 pattern with more literal leading components wins; a tie between two projects is an error.
 
 Commands that take a task key (`show`, `set`, `mv`, `done`, `claim`, `release`, `edit`, `rm`,
-`depends`, and `transfer`) resolve the target project through `lookup::resolve_project_for_key`
+`depends`, `parent`, `tree`, and `transfer`) resolve the target project through `lookup::resolve_project_for_key`
 (`crates/cli/src/lookup.rs`) using the rules in [Naming a task](#naming-a-task).
 
 `cadet ls --all-projects` ignores selection and lists every registered project (projects that
@@ -423,8 +423,8 @@ required = false
   `date`, `datetime`, `enum` and `list<string>`; it defaults to `string`. An `enum` lists its
   options under `values` (or `choices`). A field name may not repeat or reuse a built-in name:
   `uid`, `key`, `title`, `state`, `created`, `updated`, `due`, `priority`, `tags`, `body`,
-  `renumbered_from`, `possible_duplicate_of`, `depends_on`. Existing projects that declared
-  a custom `depends_on` must [rename that field before upgrading](storage.md#upgrading-a-custom-depends_on-field).
+  `renumbered_from`, `possible_duplicate_of`, `depends_on`, `parent`. Existing projects that declared
+  a custom `depends_on` or `parent` must rename that field before upgrading ([`depends_on`](storage.md#upgrading-a-custom-depends_on-field), [`parent`](storage.md#upgrading-a-custom-parent-field)).
   Creating a task or transferring one into a project checks every declared and required field in
   full (`validate_task`). Editing an existing task checks title, key prefix, workflow state, and
   tags, and of the declared fields only those that changed between the old and new task, including

@@ -21,6 +21,7 @@ pub struct LocalDbBackend {
     place: Option<OpenPlace>,
     config: OnceLock<ProjectConfig>,
     has_task_priorities: bool,
+    has_task_parents: bool,
 }
 
 type StoredPriorityRow = (i64, Option<(String, i64)>);
@@ -99,12 +100,20 @@ impl LocalDbBackend {
                 |r| r.get(0),
             )
             .map_err(Self::io)?;
+        let has_task_parents: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_parents')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Self::io)?;
         let backend = Self {
             conn,
             config_path: place.config.clone(),
             place: Some(open),
             config: OnceLock::new(),
             has_task_priorities,
+            has_task_parents,
         };
         let is_stand_in: bool = backend
             .conn
@@ -276,6 +285,7 @@ impl LocalDbBackend {
             place,
             config: OnceLock::new(),
             has_task_priorities: true,
+            has_task_parents: true,
         })
     }
 
@@ -604,8 +614,36 @@ impl Backend for LocalDbBackend {
     }
 
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError> {
-        let row = if self.has_task_priorities {
-            self.conn.query_row(
+        let row = match (self.has_task_priorities, self.has_task_parents) {
+            (true, true) => self.conn.query_row(
+                "SELECT t.key_prefix, t.key_num, t.title, t.state, t.created, t.updated, t.due,
+                        t.priority, t.body, t.renumbered_from, t.possible_duplicate_of,
+                        tp.priority_name, tp.legacy_priority, tpar.parent_uid
+                 FROM tasks t
+                 LEFT JOIN task_priorities tp ON tp.uid = t.uid
+                 LEFT JOIN task_parents tpar ON tpar.uid = t.uid
+                 WHERE t.uid = ?1",
+                params![uid.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?
+                            .zip(r.get::<_, Option<i64>>(12)?),
+                        r.get::<_, Option<String>>(13)?,
+                    ))
+                },
+            ),
+            (true, false) => self.conn.query_row(
                 "SELECT t.key_prefix, t.key_num, t.title, t.state, t.created, t.updated, t.due,
                         t.priority, t.body, t.renumbered_from, t.possible_duplicate_of,
                         tp.priority_name, tp.legacy_priority
@@ -628,11 +666,37 @@ impl Backend for LocalDbBackend {
                         r.get::<_, Option<String>>(10)?,
                         r.get::<_, Option<String>>(11)?
                             .zip(r.get::<_, Option<i64>>(12)?),
+                        None,
                     ))
                 },
-            )
-        } else {
-            self.conn.query_row(
+            ),
+            (false, true) => self.conn.query_row(
+                "SELECT t.key_prefix, t.key_num, t.title, t.state, t.created, t.updated, t.due,
+                        t.priority, t.body, t.renumbered_from, t.possible_duplicate_of,
+                        tpar.parent_uid
+                 FROM tasks t
+                 LEFT JOIN task_parents tpar ON tpar.uid = t.uid
+                 WHERE t.uid = ?1",
+                params![uid.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        None,
+                        r.get::<_, Option<String>>(11)?,
+                    ))
+                },
+            ),
+            (false, false) => self.conn.query_row(
                 "SELECT key_prefix, key_num, title, state, created, updated, due, priority, body,
                         renumbered_from, possible_duplicate_of
                  FROM tasks WHERE uid = ?1",
@@ -651,9 +715,10 @@ impl Backend for LocalDbBackend {
                         r.get::<_, Option<String>>(9)?,
                         r.get::<_, Option<String>>(10)?,
                         None,
+                        None,
                     ))
                 },
-            )
+            ),
         };
         let (
             key_prefix,
@@ -668,6 +733,7 @@ impl Backend for LocalDbBackend {
             renumbered_from,
             possible_duplicate_of,
             custom_priority,
+            raw_parent,
         ) = match row {
             Ok(v) => v,
             Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
@@ -700,6 +766,15 @@ impl Backend for LocalDbBackend {
                 })
             })
             .transpose()?;
+        let parent = raw_parent
+            .as_deref()
+            .map(|s| {
+                TaskUid::parse(s).ok_or_else(|| BackendError::Malformed {
+                    path: uid.as_str().to_string(),
+                    reason: format!("invalid `parent` uid: {s}"),
+                })
+            })
+            .transpose()?;
         let tags = self.load_tags(&uid)?;
         let fields = self.load_fields(&uid)?;
         let depends_on = self.load_dependencies(&uid)?;
@@ -720,6 +795,7 @@ impl Backend for LocalDbBackend {
             renumbered_from,
             possible_duplicate_of,
             depends_on,
+            parent,
             fields,
             body,
         }))
@@ -856,6 +932,22 @@ impl Backend for LocalDbBackend {
             )
             .map_err(Self::io)?;
         }
+        match &task.parent {
+            Some(parent) => {
+                tx.execute(
+                    "INSERT OR REPLACE INTO task_parents (uid, parent_uid) VALUES (?1, ?2)",
+                    params![task.uid.as_str(), parent.as_str()],
+                )
+                .map_err(Self::io)?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM task_parents WHERE uid = ?1",
+                    params![task.uid.as_str()],
+                )
+                .map_err(Self::io)?;
+            }
+        }
         for name in declared_and_absent {
             tx.execute(
                 "DELETE FROM task_fields WHERE uid = ?1 AND name = ?2",
@@ -896,6 +988,11 @@ impl Backend for LocalDbBackend {
         let seq = Self::bump_seq(&tx)?;
         tx.execute(
             "DELETE FROM task_dependencies WHERE uid = ?1",
+            params![uid.as_str()],
+        )
+        .map_err(Self::io)?;
+        tx.execute(
+            "DELETE FROM task_parents WHERE uid = ?1",
             params![uid.as_str()],
         )
         .map_err(Self::io)?;
@@ -1176,6 +1273,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: None,
             fields: BTreeMap::new(),
             body: String::new(),
         }

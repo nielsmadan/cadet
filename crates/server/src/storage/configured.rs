@@ -219,13 +219,23 @@ fn snapshot_hash(
     location: &str,
     tasks: &[Task],
     priorities: &Priorities,
+    hidden_sub_task_uids: &BTreeSet<TaskUid>,
+    sub_tasks_incomplete: bool,
+    sub_task_projects: &[String],
 ) -> Result<String, StorageError> {
     let tasks: Vec<TaskDto> = tasks
         .iter()
-        .map(|task| TaskDto::from_task(task, priorities))
+        .map(|task| {
+            TaskDto::from_task(task, priorities)
+                .with_hidden_sub_tasks(hidden_sub_task_uids.contains(&task.uid))
+        })
         .collect();
-    let body = serde_json::to_vec(&(location, tasks))
-        .map_err(|err| StorageError::Internal(err.to_string()))?;
+    let body = if !sub_tasks_incomplete && sub_task_projects.is_empty() {
+        serde_json::to_vec(&(location, tasks))
+    } else {
+        serde_json::to_vec(&(location, tasks, sub_tasks_incomplete, sub_task_projects))
+    }
+    .map_err(|err| StorageError::Internal(err.to_string()))?;
     Ok(blake3::hash(&body).to_hex().to_string())
 }
 
@@ -259,6 +269,11 @@ fn app_error(project: &str, uid: Option<&TaskUid>, err: AppError) -> StorageErro
         AppError::Backend(BackendError::UnsafeOwnership(reason)) => {
             StorageError::UnsafeOwnership(reason)
         }
+        AppError::Busy => unavailable(
+            project,
+            "the project is busy — try again",
+            "parent-links lock timed out",
+        ),
         AppError::Backend(err @ BackendError::Malformed { .. }) => {
             tracing::warn!(project, error = %err, "malformed task file");
             StorageError::Conflict(
@@ -268,6 +283,17 @@ fn app_error(project: &str, uid: Option<&TaskUid>, err: AppError) -> StorageErro
         }
         err => unavailable(project, "the project's store is unavailable", err),
     }
+}
+
+struct SnapshotData {
+    tasks: Vec<Task>,
+    cursor: String,
+    seq: i64,
+    complete: bool,
+    priorities: Priorities,
+    hidden_sub_task_uids: BTreeSet<TaskUid>,
+    sub_tasks_incomplete: bool,
+    sub_task_projects: Vec<String>,
 }
 
 struct Served<'a> {
@@ -296,10 +322,23 @@ impl Served<'_> {
         Ok((toml, version))
     }
 
+    fn currently_served(&self) -> BTreeSet<String> {
+        self.served
+            .iter()
+            .filter(|id| {
+                self.registry
+                    .find(id)
+                    .is_some_and(|p| unservable_reason(p).is_none())
+            })
+            .cloned()
+            .collect()
+    }
+
     fn open(&self) -> Result<App, StorageError> {
         self.config()?;
+        let live_served = self.currently_served();
         self.registry
-            .open_local_app_with_served(&self.project, self.lock, Some(self.served))
+            .open_local_app_with_served(&self.project, self.lock, Some(&live_served))
             .map_err(|err| app_error(&self.project.id, None, err))
     }
 
@@ -359,23 +398,40 @@ impl Served<'_> {
         result
     }
 
-    fn snapshot(
-        &self,
-        app: &App,
-    ) -> Result<(Vec<Task>, String, i64, bool, Priorities), StorageError> {
+    fn snapshot(&self, app: &App) -> Result<SnapshotData, StorageError> {
         let failed = |err| app_error(&self.project.id, None, err);
         let priorities = app.load_project().map_err(failed)?.priorities;
         let tasks = app.reconciled_tasks().map_err(failed)?;
-        let hash = snapshot_hash(&self.project.location(), &tasks, &priorities)?;
+        let live_served = self.currently_served();
+        let (hidden_sub_task_uids, sub_tasks_incomplete, sub_task_projects) = app
+            .server_scan_sub_task_info(&tasks, &live_served)
+            .map_err(failed)?;
+        let hash = snapshot_hash(
+            &self.project.location(),
+            &tasks,
+            &priorities,
+            &hidden_sub_task_uids,
+            sub_tasks_incomplete,
+            &sub_task_projects,
+        )?;
         let seq = app.record_snapshot(&hash).map_err(failed)?;
         let complete = !app.scan_incomplete();
-        Ok((tasks, format!("snapshot:{hash}"), seq, complete, priorities))
+        Ok(SnapshotData {
+            tasks,
+            cursor: format!("snapshot:{hash}"),
+            seq,
+            complete,
+            priorities,
+            hidden_sub_task_uids,
+            sub_tasks_incomplete,
+            sub_task_projects,
+        })
     }
 
     // The write has landed, so nothing after it may turn the answer into a failure.
     fn written(&self, app: &App) -> Written {
         let seq = match self.snapshot(app) {
-            Ok((_, _, seq, _, _)) => seq,
+            Ok(snap) => snap.seq,
             Err(err) => {
                 tracing::warn!(project = %self.project.id, error = %err, "change not recorded");
                 app.change_seq().unwrap_or_default()
@@ -964,6 +1020,8 @@ impl Storage for ConfiguredStorage {
                     set: intent.set,
                     transfer_from: intent.transfer_from,
                     priority_from_client_name: intent.priority_from_client_name,
+                    parent_aware: intent.parent_aware,
+                    allow_open_sub_tasks: intent.allow_open_sub_tasks,
                 })?;
                 Ok((revision, served.written(app)))
             })
@@ -977,7 +1035,7 @@ impl Storage for ConfiguredStorage {
         expected: Option<Revision>,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
-        self.delete_task_with_key(project_id, uid, expected, None, false, command)
+        self.delete_task_with_key(project_id, uid, expected, None, false, false, command)
     }
 
     fn delete_task_with_key(
@@ -987,11 +1045,19 @@ impl Storage for ConfiguredStorage {
         expected: Option<Revision>,
         expected_key: Option<TaskKey>,
         strict_revision: bool,
+        parent_aware: bool,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
         self.on_project_write(project_id, move |served| {
             served.with_reconciled(Some(&uid), |app| {
-                app.delete_for_client(&uid, expected, expected_key, strict_revision, command)?;
+                app.delete_for_client(
+                    &uid,
+                    expected,
+                    expected_key,
+                    strict_revision,
+                    parent_aware,
+                    command,
+                )?;
                 Ok(served.written(app))
             })
         })
@@ -1003,13 +1069,15 @@ impl Storage for ConfiguredStorage {
         _since: Option<&str>,
     ) -> BoxFuture<'_, Result<ScanResult, StorageError>> {
         self.on_project(project_id, |served| {
-            let (tasks, cursor, _, complete, priorities) =
-                served.with_reconciled(None, |app| Ok(served.snapshot(app)))??;
+            let snap = served.with_reconciled(None, |app| Ok(served.snapshot(app)))??;
             Ok(ScanResult::Snapshot {
-                complete,
-                tasks,
-                priorities,
-                cursor,
+                complete: snap.complete,
+                tasks: snap.tasks,
+                priorities: snap.priorities,
+                cursor: snap.cursor,
+                hidden_sub_task_uids: snap.hidden_sub_task_uids,
+                sub_tasks_incomplete: snap.sub_tasks_incomplete,
+                sub_task_projects: snap.sub_task_projects,
             })
         })
     }
@@ -1780,6 +1848,7 @@ mod tests {
             target_written_revision: None,
             target_written_text_hash: None,
             target_committed: false,
+            with_sub_tasks: false,
             source_path: None,
             source_text_hash: None,
             source_text: None,
@@ -2201,6 +2270,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: vec![],
+            parent: None,
             fields: BTreeMap::new(),
             body: "body".into(),
         };
@@ -2291,6 +2361,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: vec![],
+            parent: None,
             fields: BTreeMap::new(),
             body: String::new(),
         };
@@ -2333,6 +2404,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: vec![],
+            parent: None,
             fields: BTreeMap::new(),
             body: String::new(),
         };
@@ -2358,6 +2430,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: vec![],
+            parent: None,
             fields: BTreeMap::new(),
             body: String::new(),
         };
@@ -2669,6 +2742,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: None,
             fields: BTreeMap::new(),
             body: String::new(),
         };
@@ -2847,6 +2921,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: None,
             fields: BTreeMap::new(),
             body: String::new(),
         };
@@ -2900,6 +2975,7 @@ mod tests {
                 Some(rev.clone()),
                 Some(TaskKey::new("WRK", 99)),
                 false,
+                true,
                 None,
             )
             .await
@@ -2922,6 +2998,7 @@ mod tests {
                 Some(rev),
                 Some(TaskKey::new("WRK", 1)),
                 false,
+                true,
                 None,
             )
             .await
@@ -3255,5 +3332,29 @@ mod tests {
         );
         let due_disk = std::fs::read_to_string(&due_path).unwrap();
         assert!(due_disk.contains("req:\n  nested: true\n"), "{due_disk}");
+    }
+
+    #[test]
+    fn app_error_preserves_busy_parent_lock_timeout_message() {
+        let mapped = app_error("work", None, AppError::Busy);
+        assert!(
+            matches!(mapped, StorageError::Unavailable(ref msg) if msg == "the project is busy — try again"),
+            "unexpected mapped error: {mapped:?}"
+        );
+    }
+
+    #[test]
+    fn app_error_hides_backend_unavailable_local_path() {
+        let mapped = app_error(
+            "work",
+            None,
+            AppError::Backend(BackendError::Unavailable(
+                "/private/secret/tasks.db was moved or replaced while this command ran".into(),
+            )),
+        );
+        assert!(
+            matches!(mapped, StorageError::Unavailable(ref msg) if msg == "the project's store is unavailable"),
+            "unexpected mapped error: {mapped:?}"
+        );
     }
 }

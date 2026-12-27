@@ -131,6 +131,7 @@ pub struct Task {
     pub renumbered_from: Option<TaskKey>,
     pub possible_duplicate_of: Option<TaskUid>,
     pub depends_on: Vec<String>,
+    pub parent: Option<TaskUid>,
     pub fields: BTreeMap<String, FieldValue>,
     pub body: String,
 }

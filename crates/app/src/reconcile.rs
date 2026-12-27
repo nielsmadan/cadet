@@ -222,6 +222,7 @@ fn cache_matches<'a>(
                         && entry.task.renumbered_from == task.renumbered_from
                         && entry.task.possible_duplicate_of == task.possible_duplicate_of
                         && entry.task.depends_on == task.depends_on
+                        && entry.task.parent == task.parent
                         && entry.task.fields == task.fields
                         && entry.task.body == task.body
                 }
@@ -282,6 +283,8 @@ pub enum AppError {
         client_message: String,
         log_detail: String,
     },
+    #[error("the project is busy — try again")]
+    Busy,
     #[error("the project cannot be read completely: {0}")]
     Incomplete(String),
     #[error("{cause} — {did}: {}; not {did}: {}", keys(.done), keys(.left))]
@@ -430,6 +433,15 @@ impl App {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
+    }
+
+    pub(crate) fn peek_cached_dependency_snapshot(
+        &self,
+    ) -> Option<(Snapshot, std::collections::BTreeMap<String, Task>)> {
+        self.cached_dependency_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn clear_index(&self) -> Result<(), AppError> {
@@ -2399,6 +2411,7 @@ terminal = ["done"]
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: None,
             fields: std::collections::BTreeMap::new(),
             body: String::new(),
         }

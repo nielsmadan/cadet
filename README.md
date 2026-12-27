@@ -47,7 +47,7 @@ cadet undo        # shows the last change and asks before taking it back
 
 `[bug]` in a title becomes a tag when preceded by the start of the title, whitespace, or another tag and followed by the end of the title, whitespace, or another tag (so `[bug][frontend] text` makes two tags, while `Fix arr[i] overflow` keeps its brackets). The text after ` | ` becomes the task body; scripts passing untrusted titles can pass `--literal` to disable shorthand. For multi-line descriptions without an editor, pass `--body-file <path>` (or `-` for standard input, up to 1 MiB) to `cadet add` or `cadet edit`: the text is taken as it is, without shorthand, and works on local, remote, and source projects (`cadet edit --body-file` replaces the entire description without changing fields; `cadet show --json` includes the leading line break, and writing that `body` back via `--body-file` is a no-op). Tasks get keys
 such as `DEMO-1`; a full key finds its project in every task command (`show`, `set`, `mv`, `done`,
-`claim`, `release`, `edit`, `rm`, `depends`, `transfer`) from any directory without `--project`,
+`claim`, `release`, `edit`, `rm`, `depends`, `parent`, `tree`, `transfer`) from any directory without `--project`,
 including cached remote and source projects (`<project>/DEMO-1` or `<source>/<project>/DEMO-1`
 disambiguates when a prefix is shared; writes outside the current project print `<project>/<key>`,
 and `cadet undo` still offers the current project's last change, so use `cadet --project <id> undo`
@@ -136,6 +136,23 @@ of several outstanding prerequisites produces no newly unblocked tasks. An unava
 snapshot produces `unblocked: null` and a warning. A partial batch failure reports the tasks
 that were written and exits nonzero.
 
+## Sub-tasks
+
+Any task can have one parent, at any depth, in the same project or in another project on the same machine or server:
+
+```bash
+cadet add "Write migration" --parent EPIC-1
+cadet parent set DEMO-2 EPIC-1
+cadet parent remove DEMO-2
+cadet tree
+cadet tree EPIC-1 --all
+cadet tree --all-projects --json
+```
+
+A parent is a grouping relation, never a prerequisite: it does not change `--eligible`, `waits`, or `claim`. `ls` shows `[done/total]` beside tasks that have sub-tasks (counting all levels), and `show` displays `parent:` and `sub-tasks:` with the direct children. When another project cannot be read, or when a server has unshared projects, tasks with known sub-tasks show `[done/total+]` (`incomplete: true` in JSON), childless tasks show no count, and the listing emits one notice without naming unshared projects.
+
+Closing a parent (`done`, or `mv` to a terminal state) while any sub-task at any depth is still open is refused and lists the open sub-tasks; pass `--force` to close it anyway. Closing the last open sub-task notes that all sub-tasks of the parent are done without closing the parent automatically, and adding a sub-task to a finished parent is allowed with a note without reopening it. Deleting a task that has sub-tasks is refused until those sub-tasks are unlinked or deleted. Loops are refused across projects and concurrent commands; hand-edited loops never hang or crash reads, and a missing parent (deleted by hand) shows `(missing)` and can be removed with `cadet parent remove`. In Markdown projects, a `parent:` line whose value is not a bare ULID (such as a note link, text, or number) is left untouched as user data and is not treated as a task parent. `cadet undo` reverts setting, changing, and removing a parent, and refuses if undoing would create a loop.
+
 ## Transferring tasks
 
 Move one or more tasks to another project on this machine or to a project of a configured source
@@ -146,6 +163,7 @@ tasks between projects):
 ```bash
 cadet transfer DEMO-1 DEMO-2 --to work --dry-run
 cadet transfer DEMO-1 DEMO-2 --to work
+cadet transfer EPIC-1 --with-sub-tasks --to work
 cadet transfer DEMO-1 --to studio/work
 cadet transfer DEMO-3 --to work --state todo --drop-fields
 ```
@@ -161,8 +179,8 @@ and valid `depends_on` lists); unreadable or undeclared custom fields are listed
 `tags`, `depends_on`, `due`) are refused even with `--drop-fields` until rewritten. If a task's
 state, priority, fields, or unmanaged data do not fit the target project, the command lists the mismatches by
 task and refuses until you pass `--state <state>`, `--priority <priority>`, and/or `--drop-fields`. Claimed tasks keep their
-`owner`, and the preview says so. Links across machines are refused (naming both tasks) unless the
-linked tasks are moved together; moving from a remote project or between two projects of a source
+`owner`, and the preview says so. Pass `--with-sub-tasks` to include all same-project sub-tasks of the named task(s) at any depth (including those below a sub-task in another project) as one transfer operation (covered by `--dry-run`, unfinished transfer resume/cancel, and undo refusal; sub-tasks in other projects stay where they are and keep pointing to the moved parent by UID). Links across machines — both prerequisites and parent links, in either direction (moving a sub-task while its parent stays, or moving a parent while a sub-task stays) — are refused (naming both tasks) unless the
+linked tasks are moved together or the link is removed first; moving from a remote project or between two projects of a source
 must be run on the machine that hosts that source.
 
 The moved task gets the next key in the target project. Its old key stays recorded in the source

@@ -153,7 +153,15 @@ fn render_scalar(value: &str) -> String {
     }
 }
 
-const SETTABLE: [&str; 6] = ["title", "state", "due", "priority", "tags", "depends_on"];
+const SETTABLE: [&str; 7] = [
+    "title",
+    "state",
+    "due",
+    "priority",
+    "tags",
+    "depends_on",
+    "parent",
+];
 
 // Compares with what the file reads as, so a value Cadet cannot read is not an edit.
 fn edits(
@@ -173,6 +181,7 @@ fn edits(
             ("updated", Some(t.updated.to_string())),
             ("due", t.due.as_deref().map(render_single_line_scalar)),
             ("depends_on", list(&t.depends_on)),
+            ("parent", t.parent.as_ref().map(|u| u.as_str().to_string())),
             ("priority", Some(render_scalar(t.priority.as_str()))),
             ("tags", list(&t.tags)),
             (
@@ -366,6 +375,7 @@ impl MarkdownBackend {
                 renumbered_from: fm.get("renumbered_from").and_then(TaskKey::parse),
                 possible_duplicate_of: fm.get("possible_duplicate_of").and_then(TaskUid::parse),
                 depends_on: fm.dependencies(),
+                parent: fm.parent_uid(),
                 fields,
                 body: fm.body,
             },
@@ -639,6 +649,14 @@ impl Backend for MarkdownBackend {
         Ok(Some(priority))
     }
 
+    fn has_unrecognized_parent(&self, uid: TaskUid) -> Result<bool, BackendError> {
+        let Some((path, _)) = self.locate_task(&uid)? else {
+            return Ok(false);
+        };
+        let raw = std::fs::read_to_string(&path).map_err(|e| Self::io_path(&path, e))?;
+        Ok(parse_frontmatter(&raw).is_some_and(|fm| fm.has_unrecognized_parent()))
+    }
+
     // Skips what it cannot read, for the reason `path_for` gives.
     fn find_all(&self, uids: Vec<TaskUid>) -> Result<Vec<StoredTask>, BackendError> {
         self.config()?;
@@ -885,6 +903,7 @@ impl Backend for MarkdownBackend {
         let mut unmaterialised = Vec::new();
         let mut unreadable_keys = Vec::new();
         let mut non_tasks = Vec::new();
+        let mut unidentified_parents = Vec::new();
         let mut complete = true;
         for p in self.markdown_files()? {
             let rel = self.relative(&p);
@@ -930,9 +949,13 @@ impl Backend for MarkdownBackend {
                 Ok(None) => {}
                 Err(BackendError::Malformed { .. }) => match std::fs::read_to_string(&p) {
                     Ok(raw) => {
+                        let fm = parse_frontmatter(&raw);
+                        if let Some(parent) = fm.as_ref().and_then(Frontmatter::parent_uid) {
+                            unidentified_parents.push((rel.clone(), parent));
+                        }
                         observed.push(Observed {
                             unsafe_dependency_target: true,
-                            unidentified_dependencies: parse_frontmatter(&raw)
+                            unidentified_dependencies: fm
                                 .map(|fm| fm.dependencies())
                                 .unwrap_or_default(),
                             uid: None,
@@ -986,6 +1009,8 @@ impl Backend for MarkdownBackend {
                 unmaterialised,
                 unreadable_keys,
                 non_tasks,
+                unidentified_parents,
+                ..Default::default()
             },
             tasks,
             // A filesystem has no cursor to resume from — every scan is a
@@ -1216,6 +1241,10 @@ impl Backend for MarkdownBackend {
             let is_quoted_key = entry.key != canonical;
             let continuation = &block[entry.header_idx + 1..entry.end_idx];
             let has_non_trivia_cont = continuation.iter().any(|(l, _)| !is_trivia_line(l));
+
+            if canonical == "parent" && count == 1 && !is_quoted_key && fm.parent_uid().is_some() {
+                continue;
+            }
 
             if BUILTIN_KEYS.contains(&canonical.as_str()) {
                 if count > 1 || is_quoted_key {
@@ -1701,6 +1730,7 @@ mod tests {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: None,
             fields: std::collections::BTreeMap::new(),
             body: String::new(),
         }

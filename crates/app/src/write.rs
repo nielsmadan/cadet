@@ -16,6 +16,7 @@ pub struct TaskDraft {
     pub due: Option<String>,
     pub priority: Option<Priority>,
     pub tags: Vec<String>,
+    pub parent: Option<TaskUid>,
     pub fields: BTreeMap<String, FieldValue>,
     pub body: String,
 }
@@ -321,6 +322,7 @@ fn partial(did: &'static str, keys: &[TaskKey], done: usize, cause: AppError) ->
 pub struct StateChangeReport {
     pub tasks: Vec<Task>,
     pub unblocked: Option<Vec<Task>>,
+    pub completed_parents: Vec<crate::CompletedParent>,
     pub error: Option<AppError>,
 }
 
@@ -530,6 +532,13 @@ impl App {
     }
 
     pub fn add_with(&self, draft: TaskDraft) -> Result<Task, AppError> {
+        self.add_with_outcome(draft).map(|o| o.task)
+    }
+
+    pub fn add_with_outcome(
+        &self,
+        draft: TaskDraft,
+    ) -> Result<crate::ParentChangeOutcome, AppError> {
         let cfg = self.backend.load_project()?;
         let priority = draft
             .priority
@@ -537,17 +546,18 @@ impl App {
         if !priority.is_legacy() && !self.backend.supports_custom_priorities()? {
             return Err(BackendError::Refused(UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE.into()).into());
         }
-        let next = self.mint_next(&cfg.prefix, self.last_key_number()?)?;
+        if draft.parent.is_some() && !self.backend.supports_parent()? {
+            return Err(BackendError::Refused(UNSUPPORTED_PARENT_MESSAGE.into()).into());
+        }
+        let uid = TaskUid::generate();
+        let placeholder_key = TaskKey::new(cfg.prefix.clone(), 0);
+        let state = draft.state.unwrap_or_else(|| cfg.workflow.initial.clone());
         let now = Self::now();
-        let task = Task {
-            uid: TaskUid::generate(),
-            key: TaskKey::new(cfg.prefix.clone(), next),
+        let preview = Task {
+            uid: uid.clone(),
+            key: placeholder_key.clone(),
             title: draft.title,
-            // Creation has no "from" state, so the transition graph does not
-            // apply — `validate_task` below still requires the state to be
-            // declared, and minting a task straight into `done` to log
-            // something already finished is legitimate, not a bug.
-            state: draft.state.unwrap_or_else(|| cfg.workflow.initial.clone()),
+            state,
             created: now,
             updated: now,
             due: draft.due,
@@ -556,27 +566,60 @@ impl App {
             renumbered_from: None,
             possible_duplicate_of: None,
             depends_on: Vec::new(),
+            parent: draft.parent,
             fields: draft.fields,
             body: draft.body,
         };
-        validate_due(&task.due)?;
-        validate_task(&task, &cfg)?;
-        validate_blocked_entry(&cfg, None, &task.state, &task.fields)?;
+        validate_due(&preview.due)?;
+        validate_task(&preview, &cfg)?;
+        validate_blocked_entry(&cfg, None, &preview.state, &preview.fields)?;
+        let _parent_lock = if preview.parent.is_some() {
+            self.acquire_parent_links_lock()?
+        } else {
+            None
+        };
+        let parent_terminal = match &preview.parent {
+            Some(parent_uid) => {
+                self.validate_parent_assignment(&uid, &placeholder_key, parent_uid, &cfg, false)?
+            }
+            None => None,
+        };
+        let next = self.mint_next(&cfg.prefix, self.last_key_number()?)?;
+        let task = Task {
+            key: TaskKey::new(cfg.prefix.clone(), next),
+            ..preview
+        };
         // Before the write, or a number whose recording fails is given out again.
         self.index.bump_high_water(&self.project, next)?;
         let message = format!("add {}: {}", task.key, task.title);
         let write = self.begin_create(&message, &task.uid);
-        self.backend.put(
+        if let Some(p) = &task.parent {
+            self.index
+                .upsert_parent_link(&self.project, &task.uid, Some(p))?;
+        }
+        if let Err(err) = self.backend.put(
             task.clone(),
             None,
             PutOptions {
                 normalize_due_spelling: true,
                 ..Default::default()
             },
-        )?;
+        ) {
+            if task.parent.is_some() {
+                let _ = self
+                    .index
+                    .upsert_parent_link(&self.project, &task.uid, None);
+            }
+            return Err(err.into());
+        }
+        self.clear_cached_dependency_snapshot();
+        drop(_parent_lock);
         write.record(&message, self.location(&task.uid), None);
         self.refresh_cache_or_warn();
-        Ok(task)
+        Ok(crate::ParentChangeOutcome {
+            task,
+            parent_terminal,
+        })
     }
 
     /// Resolves a key via the index (one query), then reads the full task from
@@ -586,7 +629,7 @@ impl App {
             .ok_or_else(|| AppError::NoSuchKey(key.to_string()))
     }
 
-    fn get_to_change(&self, key: &TaskKey) -> Result<Task, AppError> {
+    pub(crate) fn get_to_change(&self, key: &TaskKey) -> Result<Task, AppError> {
         self.read_to_change(&self.uid_of(key)?)?
             .ok_or_else(|| AppError::NoSuchKey(key.to_string()))
     }
@@ -791,10 +834,22 @@ impl App {
     fn apply_changes_to_task(
         &self,
         cfg: &ProjectConfig,
+        task: Task,
+        expected: Revision,
+        operation: WriteOperation,
+        changes: TaskChanges,
+    ) -> Result<Task, AppError> {
+        self.apply_changes_to_task_with_force(cfg, task, expected, operation, changes, false)
+    }
+
+    fn apply_changes_to_task_with_force(
+        &self,
+        cfg: &ProjectConfig,
         mut task: Task,
         expected: Revision,
         operation: WriteOperation,
         changes: TaskChanges,
+        allow_open_sub_tasks: bool,
     ) -> Result<Task, AppError> {
         if let Some(state) = &changes.state {
             check_transition(&cfg.workflow, &task.state, state)?;
@@ -827,6 +882,12 @@ impl App {
         }
         let previous = task.clone();
         let state_changed = changes.state.is_some();
+        let closing = changes.state.as_deref().is_some_and(|state| {
+            !allow_open_sub_tasks
+                && state != previous.state
+                && !cfg.workflow.terminal.contains(&previous.state)
+                && cfg.workflow.terminal.iter().any(|s| s == state)
+        });
         let normalize_due_spelling = changes.due.is_some();
         let set = changes.named();
 
@@ -862,6 +923,20 @@ impl App {
 
         validate_task_edit(&previous, &task, cfg)?;
         validate_blocked_entry(cfg, Some(&previous.state), &task.state, &task.fields)?;
+        let _parent_lock = if closing {
+            self.acquire_parent_links_lock()?
+        } else {
+            None
+        };
+        if closing {
+            self.check_close_sub_tasks(
+                std::slice::from_ref(&previous),
+                &task.state,
+                allow_open_sub_tasks,
+                cfg,
+                false,
+            )?;
+        }
         let key = self.listed_key(&task)?;
         let message = if state_changed {
             format!("{key} -> {}", task.state)
@@ -876,9 +951,11 @@ impl App {
                 normalize_due_spelling,
                 set,
                 operation,
+                allow_open_sub_tasks,
                 ..Default::default()
             },
         )?;
+        drop(_parent_lock);
         if operation == WriteOperation::Claim
             && !task.depends_on.is_empty()
             && !self.backend.rechecks_claims()
@@ -938,6 +1015,7 @@ impl App {
             };
             let options = PutOptions {
                 operation: WriteOperation::MoveUnchecked,
+                allow_open_sub_tasks: true,
                 ..Default::default()
             };
             if let Err(e) = self.backend.put(next, Some(revision(task)), options) {
@@ -1061,13 +1139,35 @@ impl App {
         keys: &[TaskKey],
         reconciled: bool,
     ) -> Result<StateChangeReport, AppError> {
+        self.complete_tasks_with_force(keys, reconciled, false)
+    }
+
+    pub fn complete_tasks_with_force(
+        &self,
+        keys: &[TaskKey],
+        reconciled: bool,
+        force: bool,
+    ) -> Result<StateChangeReport, AppError> {
         let cfg = self.backend.load_project()?;
-        let tasks = self.resolve_batch(keys)?;
+        let tasks = self.order_tasks_children_before_parents(self.resolve_batch(keys)?);
         let keys = self.listed_keys(&tasks)?;
         for task in &tasks {
             check_transition(&cfg.workflow, &task.state, "done")?;
         }
         let terminal = cfg.workflow.terminal.iter().any(|state| state == "done");
+        let closing_any = !force
+            && terminal
+            && tasks
+                .iter()
+                .any(|t| t.state != "done" && !cfg.workflow.terminal.contains(&t.state));
+        let _parent_lock = if closing_any {
+            self.acquire_parent_links_lock()?
+        } else {
+            None
+        };
+        if closing_any {
+            self.check_close_sub_tasks(&tasks, "done", force, &cfg, false)?;
+        }
         let before = if terminal {
             self.completion_snapshot(reconciled)
         } else {
@@ -1077,16 +1177,23 @@ impl App {
         let write = self.begin_write(&what, self.locations(&tasks));
         let now = Self::now();
         let mut completed = Vec::new();
+        let mut newly_closed = Vec::new();
         let mut error = None;
         for task in &tasks {
+            let was_open = !cfg.workflow.terminal.contains(&task.state);
             let next = Task {
                 state: "done".to_string(),
                 updated: now,
                 ..task.clone()
             };
-            let written =
-                self.backend
-                    .put(next.clone(), Some(revision(task)), PutOptions::default());
+            let written = self.backend.put(
+                next.clone(),
+                Some(revision(task)),
+                PutOptions {
+                    allow_open_sub_tasks: force,
+                    ..Default::default()
+                },
+            );
             if let Err(failure) = written {
                 if completed.is_empty() {
                     return Err(failure.into());
@@ -1094,8 +1201,12 @@ impl App {
                 error = Some(partial("done", &keys, completed.len(), failure.into()));
                 break;
             }
+            if was_open {
+                newly_closed.push(next.clone());
+            }
             completed.push(next);
         }
+        drop(_parent_lock);
         let message = match &keys[..completed.len()] {
             [] => None,
             [one] => Some(format!("{one} -> done")),
@@ -1110,10 +1221,16 @@ impl App {
         } else {
             Some(Vec::new())
         };
+        let completed_parents = if terminal {
+            self.completed_parents_after_close(&newly_closed, &cfg)
+        } else {
+            Vec::new()
+        };
         let completed = completed.into_iter().zip(keys);
         Ok(StateChangeReport {
             tasks: completed.map(|(task, key)| Task { key, ..task }).collect(),
             unblocked,
+            completed_parents,
             error,
         })
     }
@@ -1123,6 +1240,16 @@ impl App {
         key: &TaskKey,
         state: &str,
         reconciled: bool,
+    ) -> Result<StateChangeReport, AppError> {
+        self.move_task_with_force(key, state, reconciled, false)
+    }
+
+    pub fn move_task_with_force(
+        &self,
+        key: &TaskKey,
+        state: &str,
+        reconciled: bool,
+        force: bool,
     ) -> Result<StateChangeReport, AppError> {
         let cfg = self.backend.load_project()?;
         let terminal = cfg
@@ -1135,7 +1262,20 @@ impl App {
         } else {
             None
         };
-        let mut task = self.set_state(key, state)?;
+        let existing = self.get_to_change(key)?;
+        let was_open = !cfg.workflow.terminal.contains(&existing.state);
+        let expected_rev = revision(&existing);
+        let mut task = self.apply_changes_to_task_with_force(
+            &cfg,
+            existing,
+            expected_rev,
+            WriteOperation::Edit,
+            TaskChanges {
+                state: Some(state.to_string()),
+                ..Default::default()
+            },
+            force,
+        )?;
         task.key = key.clone();
         let tasks = vec![task];
         let unblocked = if terminal {
@@ -1143,9 +1283,15 @@ impl App {
         } else {
             Some(Vec::new())
         };
+        let completed_parents = if terminal && was_open {
+            self.completed_parents_after_close(&tasks, &cfg)
+        } else {
+            Vec::new()
+        };
         Ok(StateChangeReport {
             tasks,
             unblocked,
+            completed_parents,
             error: None,
         })
     }
@@ -1160,10 +1306,23 @@ impl App {
         tasks: &[Task],
         command: Option<&TaskUid>,
     ) -> Result<DeletionReport, AppError> {
+        self.delete_tasks_with_origin(tasks, command, false)
+    }
+
+    pub(crate) fn delete_tasks_with_origin(
+        &self,
+        tasks: &[Task],
+        command: Option<&TaskUid>,
+        on_server: bool,
+    ) -> Result<DeletionReport, AppError> {
         for task in tasks {
             self.check_no_open_transfer(&task.uid)?;
         }
-        self.check_deletion_dependencies(tasks)?;
+        let _parent_lock = self.acquire_parent_links_lock()?;
+        let preloaded_peers = self.check_deletion_dependencies(tasks)?;
+        self.check_deletion_sub_tasks(tasks, on_server, preloaded_peers.as_deref())?;
+        let ordered = self.order_tasks_children_before_parents(tasks.to_vec());
+        let tasks = ordered.as_slice();
         let listed = self.listed_keys(tasks)?;
         // Resolved before the first delete: afterwards there is no file to locate.
         let paths = tasks.iter().map(|task| self.location(&task.uid));
@@ -1197,6 +1356,7 @@ impl App {
             }
             keys.push(key.clone());
         }
+        drop(_parent_lock);
         let message = match keys.as_slice() {
             [] => return error.map_or(Ok(DeletionReport { keys, error: None }), Err),
             [one] => format!("remove {one}"),
@@ -1267,6 +1427,50 @@ impl App {
         edited: String,
     ) -> Result<(), AppError> {
         self.check_no_open_transfer(&original.uid)?;
+        let cfg = self.backend.load_project()?;
+        let live_task = self.backend.get(original.uid.clone())?;
+        let old_fm = parse_frontmatter(&original.text);
+        let new_fm = parse_frontmatter(&edited);
+        let orig_state = old_fm
+            .as_ref()
+            .and_then(|fm| fm.get("state"))
+            .map(str::trim);
+        let live_state = live_task.as_ref().map(|t| t.state.as_str()).or(orig_state);
+        let new_state = new_fm
+            .as_ref()
+            .and_then(|fm| fm.get("state"))
+            .map(str::trim);
+        let edited_changed_state = new_state != orig_state;
+        let closing = edited_changed_state
+            && matches!(
+                (live_state, new_state),
+                (Some(old), Some(new))
+                    if old != new
+                        && !cfg.workflow.terminal.iter().any(|s| s == old)
+                        && cfg.workflow.terminal.iter().any(|s| s == new)
+            );
+        let orig_parent = old_fm.as_ref().and_then(|fm| fm.parent_uid());
+        let live_parent = live_task
+            .as_ref()
+            .map_or_else(|| orig_parent.clone(), |t| t.parent.clone());
+        let new_parent = new_fm.as_ref().and_then(|fm| fm.parent_uid());
+        let edited_changed_parent = new_parent != orig_parent;
+        let setting_parent =
+            edited_changed_parent && new_parent.is_some() && new_parent != live_parent;
+        let _parent_lock = if closing || setting_parent {
+            self.acquire_parent_links_lock()?
+        } else {
+            None
+        };
+        if setting_parent && let Some(parent_uid) = &new_parent {
+            self.validate_parent_assignment(&original.uid, key, parent_uid, &cfg, false)?;
+        }
+        if closing
+            && let Some(new_s) = new_state
+            && let Some(cur) = &live_task
+        {
+            self.check_close_sub_tasks(std::slice::from_ref(cur), new_s, false, &cfg, false)?;
+        }
         let message = format!("edit {key}");
         // The backend writes the file that was opened, and a copy with the same uid may come first.
         let paths = self.location(&original.uid).map(|mut paths| {
@@ -1276,7 +1480,41 @@ impl App {
             paths
         });
         let write = self.begin_write(&message, paths);
-        match self.backend.merge_text(original, edited)? {
+        let task_uid = original.uid.clone();
+        if setting_parent && let Some(parent_uid) = &new_parent {
+            self.index
+                .upsert_parent_link(&self.project, &task_uid, Some(parent_uid))?;
+        }
+        let merged = match self.backend.merge_text(original, edited) {
+            Ok(merged) => merged,
+            Err(err) => {
+                if setting_parent {
+                    let _ = self.index.upsert_parent_link(
+                        &self.project,
+                        &task_uid,
+                        live_parent.as_ref(),
+                    );
+                }
+                return Err(err.into());
+            }
+        };
+        if matches!(merged, TextMerge::Saved { .. }) {
+            self.clear_cached_dependency_snapshot();
+            if edited_changed_parent
+                && new_parent.is_none()
+                && let Err(err) = self
+                    .index
+                    .upsert_parent_link(&self.project, &task_uid, None)
+            {
+                self.warn(format!("parent index could not be updated: {err}"));
+            }
+        } else if setting_parent {
+            let _ = self
+                .index
+                .upsert_parent_link(&self.project, &task_uid, live_parent.as_ref());
+        }
+        drop(_parent_lock);
+        match merged {
             TextMerge::Saved { path } => {
                 write.record(&message, Ok(vec![path]), None);
                 Ok(())
@@ -1388,12 +1626,15 @@ impl App {
 
     /// What `undo` would take back now. An error if it would refuse.
     pub fn next_undo(&self, force: bool) -> Result<UndoneChange, AppError> {
-        Ok(described(&self.plan_undo(force)?.1, &self.waiting_keys()?))
+        Ok(described(
+            &self.plan_undo(force, true)?.1,
+            &self.waiting_keys()?,
+        ))
     }
 
     /// Undoes the last change, and only if it is still the one with this `id`.
     pub fn undo_change(&self, id: Option<&str>, force: bool) -> Result<UndoneChange, AppError> {
-        let (git, undo) = self.plan_undo(force)?;
+        let (git, undo) = self.plan_undo(force, false)?;
         if let Some(id) = id
             && !undo.is(id)
         {
@@ -1403,13 +1644,82 @@ impl App {
             }
             .into());
         }
+        let needs_lock = self.undo_touches_hierarchy(&undo)?;
+        let _parent_lock = if needs_lock {
+            self.acquire_parent_links_lock()?
+        } else {
+            None
+        };
+        if needs_lock {
+            self.check_undo_hierarchy(&undo)?;
+        }
         let change = described(&undo, &self.waiting_keys()?);
-        git.carry_out(&undo)?;
+        let mut pre_written: Vec<(TaskUid, Option<TaskUid>)> = Vec::new();
+        let mut post_clear: Vec<TaskUid> = Vec::new();
+        if needs_lock {
+            for (next_bytes, now_bytes) in undo.files() {
+                let next_fm = next_bytes
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .and_then(parse_frontmatter);
+                let now_fm = now_bytes
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .and_then(parse_frontmatter);
+                match (&next_fm, &now_fm) {
+                    (Some(next), cur) => {
+                        if let Some(uid) = next.get("uid").and_then(TaskUid::parse) {
+                            let next_parent = next.parent_uid();
+                            let now_parent = cur.as_ref().and_then(|fm| fm.parent_uid());
+                            if let Some(p) = &next_parent {
+                                if let Err(err) =
+                                    self.index.upsert_parent_link(&self.project, &uid, Some(p))
+                                {
+                                    for (prev_uid, prev_parent) in pre_written {
+                                        let _ = self.index.upsert_parent_link(
+                                            &self.project,
+                                            &prev_uid,
+                                            prev_parent.as_ref(),
+                                        );
+                                    }
+                                    return Err(err.into());
+                                }
+                                pre_written.push((uid, now_parent));
+                            } else if now_parent.is_some() {
+                                post_clear.push(uid);
+                            }
+                        }
+                    }
+                    (None, Some(now)) => {
+                        if let Some(uid) = now.get("uid").and_then(TaskUid::parse) {
+                            post_clear.push(uid);
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        if let Err(err) = git.carry_out(&undo) {
+            for (uid, prev) in pre_written {
+                let _ = self
+                    .index
+                    .upsert_parent_link(&self.project, &uid, prev.as_ref());
+            }
+            return Err(err.into());
+        }
+        for uid in post_clear {
+            if let Err(err) = self.index.upsert_parent_link(&self.project, &uid, None) {
+                self.warn(format!("parent index could not be updated: {err}"));
+            }
+        }
+        drop(_parent_lock);
         self.clear_cached_dependency_snapshot();
         Ok(change)
     }
 
-    fn plan_undo(&self, force: bool) -> Result<(&crate::GitNet, Undo), AppError> {
+    fn plan_undo(
+        &self,
+        force: bool,
+        check_hierarchy: bool,
+    ) -> Result<(&crate::GitNet, Undo), AppError> {
         self.check_no_open_transfer_for_project()?;
         let Some(git) = &self.git else {
             return Err(BackendError::Unsupported {
@@ -1418,6 +1728,9 @@ impl App {
             .into());
         };
         let undo = git.plan_undo(force)?;
+        if check_hierarchy {
+            self.check_undo_hierarchy(&undo)?;
+        }
         if !force {
             let cfg = self.backend.load_project()?;
             check_restored_states(&undo, &cfg.workflow.states)?;

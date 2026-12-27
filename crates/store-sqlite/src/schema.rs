@@ -99,6 +99,13 @@ CREATE TABLE IF NOT EXISTS task_priorities (
     legacy_priority INTEGER NOT NULL,
     PRIMARY KEY (project, uid)
 );
+CREATE TABLE IF NOT EXISTS task_parents (
+    project    TEXT NOT NULL,
+    uid        TEXT NOT NULL,
+    parent_uid TEXT NOT NULL,
+    PRIMARY KEY (project, uid)
+);
+CREATE INDEX IF NOT EXISTS idx_task_parents_parent ON task_parents (parent_uid);
 -- The delta cursor for a backend that serves them. Disposable with the rest
 -- of the index: losing it forces a full snapshot, which is exactly the
 -- recovery path, not a failure.

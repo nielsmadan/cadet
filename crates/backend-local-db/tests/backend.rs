@@ -49,6 +49,7 @@ fn task(n: u32, title: &str) -> Task {
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: Vec::new(),
+        parent: None,
         fields,
         body: "some body\n".into(),
     }
@@ -417,4 +418,75 @@ fn custom_priority_side_table_survives_older_title_edit_and_yields_to_older_prio
     .unwrap();
     let after_prio = b.get(t.uid.clone()).unwrap().unwrap();
     assert_eq!(after_prio.priority, Priority::Low);
+}
+
+#[test]
+fn task_parents_round_trip_cleans_up_on_delete_and_survives_older_build_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("t.toml");
+    std::fs::write(&cfg, CONFIG).unwrap();
+    let db_path = dir.path().join("t.db");
+    let b = LocalDbBackend::open(&db_path).unwrap();
+
+    let parent = task(1, "Parent");
+    b.put(parent.clone(), None, PutOptions::default()).unwrap();
+    let mut child = task(2, "Child");
+    child.parent = Some(parent.uid.clone());
+    b.put(child.clone(), None, PutOptions::default()).unwrap();
+
+    let loaded = b.get(child.uid.clone()).unwrap().unwrap();
+    assert_eq!(loaded.parent, Some(parent.uid.clone()));
+
+    // Simulate an older Cadet editing `tasks` directly without knowing `task_parents`.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE tasks SET title = 'Edited by older build', seq = seq + 1 WHERE uid = ?1",
+            [child.uid.as_str()],
+        )
+        .unwrap();
+    }
+    let after_old_edit = b.get(child.uid.clone()).unwrap().unwrap();
+    assert_eq!(after_old_edit.title, "Edited by older build");
+    assert_eq!(after_old_edit.parent, Some(parent.uid.clone()));
+
+    // Clearing parent removes the `task_parents` row.
+    let mut unlinked = after_old_edit.clone();
+    unlinked.parent = None;
+    b.put(
+        unlinked,
+        Some(cadet_core::revision(&after_old_edit)),
+        PutOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(b.get(child.uid.clone()).unwrap().unwrap().parent, None);
+
+    // Setting again then deleting removes the `task_parents` row too.
+    let mut relinked = b.get(child.uid.clone()).unwrap().unwrap();
+    relinked.parent = Some(parent.uid.clone());
+    b.put(relinked.clone(), None, PutOptions::default())
+        .unwrap();
+    b.delete(child.uid.clone(), None).unwrap();
+    drop(b);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM task_parents WHERE uid = ?1",
+            [child.uid.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+
+    // Pre-`task_parents` database opens read-only cleanly with parent = None.
+    conn.execute("DROP TABLE task_parents", []).unwrap();
+    conn.execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
+    drop(conn);
+    let place = cadet_backend_local_db::Place::new(
+        std::fs::canonicalize(&db_path).unwrap(),
+        std::fs::canonicalize(&cfg).unwrap(),
+    );
+    let ro = LocalDbBackend::open_read_only(&place).unwrap();
+    let got_parent = ro.get(parent.uid.clone()).unwrap().unwrap();
+    assert_eq!(got_parent.parent, None);
 }

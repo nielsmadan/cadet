@@ -1273,6 +1273,7 @@ mod tests {
                 updated: None,
                 tags: vec![],
                 depends_on: vec![],
+                parent: None,
                 fields: Default::default(),
             })
             .collect()

@@ -1862,6 +1862,7 @@ impl cadet_server::storage::Storage for FaultStorage {
         expected: Option<cadet_core::Revision>,
         expected_key: Option<cadet_core::TaskKey>,
         strict_revision: bool,
+        parent_aware: bool,
         command: Option<cadet_core::TaskUid>,
     ) -> cadet_server::storage::BoxFuture<
         '_,
@@ -1873,6 +1874,7 @@ impl cadet_server::storage::Storage for FaultStorage {
             expected,
             expected_key,
             strict_revision,
+            parent_aware,
             command,
         )
     }
@@ -2771,6 +2773,7 @@ fn transfer_to_source_faults_drop_answer_before_and_after_put_and_kill_between_p
         target_written_revision: None,
         target_written_text_hash: None,
         target_committed: false,
+        with_sub_tasks: false,
         source_path: None,
         source_text_hash: None,
         source_text: None,

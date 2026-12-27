@@ -5,8 +5,8 @@ use super::{
 use cadet_core::{
     CoreError, FieldType, FieldValue, ProjectConfig, Revision, Task, TaskKey, TaskUid,
     fieldcodec::{coerce_stored_field, encode_field},
-    is_valid_transfer_from, legacy_revision, priority_from_legacy_i64, priority_to_legacy_i64,
-    raw_stored_priority, resolve_stored_priority, revision, validate_task,
+    is_valid_transfer_from, matches_client_revision, priority_from_legacy_i64,
+    priority_to_legacy_i64, raw_stored_priority, resolve_stored_priority, revision, validate_task,
 };
 use cadet_remote_protocol::{TransferLookupResponse, validate_project_id};
 use rusqlite::{
@@ -81,6 +81,7 @@ struct RawTaskRow {
     body: String,
     renumbered_from: Option<String>,
     possible_duplicate_of: Option<String>,
+    parent_uid: Option<String>,
 }
 
 impl SqliteStorage {
@@ -701,11 +702,17 @@ impl Storage for SqliteStorage {
                 if let Some(want) = &expected {
                     let current = load_task_tx(&tx, &project_id, &task.uid, &cfg)?
                         .ok_or(StorageError::RevisionMismatch)?;
-                    let matches_exact = &revision(&current) == want;
-                    let matches_legacy = !intent.priority_from_client_name
-                        && &legacy_revision(&current, &cfg.priorities) == want;
-                    if !matches_exact && !matches_legacy {
+                    if !matches_client_revision(
+                        &current,
+                        want,
+                        &cfg.priorities,
+                        intent.priority_from_client_name,
+                        intent.parent_aware,
+                    ) {
                         return Err(StorageError::RevisionMismatch);
+                    }
+                    if !intent.parent_aware {
+                        task.parent = current.parent.clone();
                     }
                     if !intent.priority_from_client_name
                         && !intent.set.contains("priority")
@@ -722,6 +729,25 @@ impl Storage for SqliteStorage {
                             }
                             .to_string(),
                         ));
+                    }
+                    if task.state != current.state
+                        && !intent.allow_open_sub_tasks
+                        && cfg.workflow.terminal.contains(&task.state)
+                        && !cfg.workflow.terminal.contains(&current.state)
+                    {
+                        let open = sqlite_open_descendants(&tx, &project_id, &task.uid)?;
+                        if !open.is_empty() {
+                            return Err(StorageError::Conflict(format_sqlite_open_sub_tasks(
+                                &task.key,
+                                &task.state,
+                                &open,
+                            )));
+                        }
+                    }
+                    if task.parent != current.parent
+                        && let Some(parent_uid) = &task.parent
+                    {
+                        sqlite_validate_parent_link(&tx, &task.uid, &task.key, parent_uid)?;
                     }
                 } else if let Some(from) = intent.transfer_from.as_deref() {
                     if !is_valid_transfer_from(from) {
@@ -798,14 +824,58 @@ impl Storage for SqliteStorage {
                         })?;
                         task.key = TaskKey::new(cfg.prefix.clone(), next);
                     }
-                } else if !cfg.priorities.contains(&task.priority) {
-                    return Err(StorageError::BadRequest(
-                        CoreError::UnknownPriority {
-                            value: task.priority.as_str().to_string(),
-                            declared: cfg.priorities.values.clone(),
+                    if let Some(parent_uid) = &task.parent {
+                        sqlite_validate_parent_link(&tx, &task.uid, &task.key, parent_uid)?;
+                    }
+                } else {
+                    if let Some(current) = load_task_tx(&tx, &project_id, &task.uid, &cfg)? {
+                        if !intent.parent_aware {
+                            task.parent = current.parent.clone();
                         }
-                        .to_string(),
-                    ));
+                        if task.priority != current.priority
+                            && !cfg.priorities.contains(&task.priority)
+                        {
+                            return Err(StorageError::BadRequest(
+                                CoreError::UnknownPriority {
+                                    value: task.priority.as_str().to_string(),
+                                    declared: cfg.priorities.values.clone(),
+                                }
+                                .to_string(),
+                            ));
+                        }
+                        if task.state != current.state
+                            && !intent.allow_open_sub_tasks
+                            && cfg.workflow.terminal.contains(&task.state)
+                            && !cfg.workflow.terminal.contains(&current.state)
+                        {
+                            let open = sqlite_open_descendants(&tx, &project_id, &task.uid)?;
+                            if !open.is_empty() {
+                                return Err(StorageError::Conflict(format_sqlite_open_sub_tasks(
+                                    &task.key,
+                                    &task.state,
+                                    &open,
+                                )));
+                            }
+                        }
+                        if task.parent != current.parent
+                            && let Some(parent_uid) = &task.parent
+                        {
+                            sqlite_validate_parent_link(&tx, &task.uid, &task.key, parent_uid)?;
+                        }
+                    } else {
+                        if !cfg.priorities.contains(&task.priority) {
+                            return Err(StorageError::BadRequest(
+                                CoreError::UnknownPriority {
+                                    value: task.priority.as_str().to_string(),
+                                    declared: cfg.priorities.values.clone(),
+                                }
+                                .to_string(),
+                            ));
+                        }
+                        if let Some(parent_uid) = &task.parent {
+                            sqlite_validate_parent_link(&tx, &task.uid, &task.key, parent_uid)?;
+                        }
+                    }
                 }
 
                 let uid_str = task.uid.as_str();
@@ -930,6 +1000,26 @@ impl Storage for SqliteStorage {
                     .map_err(internal_err)?;
                 }
 
+                match &task.parent {
+                    Some(parent_uid) => {
+                        tx.execute(
+                            "INSERT INTO task_parents (project_id, uid, parent_uid)
+                             VALUES (?1, ?2, ?3)
+                             ON CONFLICT(project_id, uid) DO UPDATE SET
+                                 parent_uid = excluded.parent_uid",
+                            params![project_id, uid_str, parent_uid.as_str()],
+                        )
+                        .map_err(internal_err)?;
+                    }
+                    None => {
+                        tx.execute(
+                            "DELETE FROM task_parents WHERE project_id = ?1 AND uid = ?2",
+                            params![project_id, uid_str],
+                        )
+                        .map_err(internal_err)?;
+                    }
+                }
+
                 for def in &cfg.fields {
                     if !task.fields.contains_key(def.name.as_str()) {
                         tx.execute(
@@ -988,7 +1078,7 @@ impl Storage for SqliteStorage {
         expected: Option<Revision>,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
-        self.delete_task_with_key(project_id, uid, expected, None, false, command)
+        self.delete_task_with_key(project_id, uid, expected, None, false, false, command)
     }
 
     fn delete_task_with_key(
@@ -998,6 +1088,7 @@ impl Storage for SqliteStorage {
         expected: Option<Revision>,
         expected_key: Option<TaskKey>,
         strict_revision: bool,
+        parent_aware: bool,
         _command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
         let project_id = project_id.to_string();
@@ -1031,13 +1122,31 @@ impl Storage for SqliteStorage {
                     )));
                 }
                 if let Some(want) = expected
-                    && revision(&current) != want
-                    && (strict_revision || legacy_revision(&current, &cfg.priorities) != want)
+                    && !matches_client_revision(
+                        &current,
+                        &want,
+                        &cfg.priorities,
+                        strict_revision,
+                        parent_aware,
+                    )
                 {
                     return Err(StorageError::RevisionMismatch);
                 }
+                let children = sqlite_direct_children(&tx, &project_id, &uid)?;
+                if !children.is_empty() {
+                    return Err(StorageError::Conflict(format!(
+                        "cannot delete {}: it has sub-task(s): {} — remove or re-parent them first",
+                        current.key,
+                        children.join(", ")
+                    )));
+                }
 
                 let uid_str = uid.as_str();
+                tx.execute(
+                    "DELETE FROM task_parents WHERE project_id = ?1 AND uid = ?2",
+                    params![project_id, uid_str],
+                )
+                .map_err(internal_err)?;
                 tx.execute(
                     "DELETE FROM task_priorities WHERE project_id = ?1 AND uid = ?2",
                     params![project_id, uid_str],
@@ -1096,6 +1205,7 @@ impl Storage for SqliteStorage {
                     .ok_or_else(|| StorageError::ProjectNotFound(project_id.clone()))?;
                 let cfg = parse_stored_config(&project_id, &config_toml)?;
                 let cursor = format!("{epoch}:{change_seq}");
+                let sub_task_projects = sqlite_sub_task_projects(&tx, &project_id)?;
                 match parse_cursor(since.as_deref(), &epoch, prune_floor) {
                     Some(since_seq)
                         if since_seq >= 0
@@ -1109,6 +1219,8 @@ impl Storage for SqliteStorage {
                             deletes,
                             priorities: cfg.priorities,
                             cursor,
+                            sub_tasks_incomplete: false,
+                            sub_task_projects,
                         })
                     }
                     _ => {
@@ -1118,6 +1230,9 @@ impl Storage for SqliteStorage {
                             tasks,
                             priorities: cfg.priorities,
                             cursor,
+                            hidden_sub_task_uids: std::collections::BTreeSet::new(),
+                            sub_tasks_incomplete: false,
+                            sub_task_projects,
                         })
                     }
                 }
@@ -1259,10 +1374,12 @@ fn load_task_with_undeclared_tx(
         .query_row(
             "SELECT t.uid, t.key_prefix, t.key_num, t.title, t.state, t.created, t.updated, t.due,
                     t.priority, t.body, t.renumbered_from, t.possible_duplicate_of,
-                    tp.priority_name, tp.legacy_priority
+                    tp.priority_name, tp.legacy_priority, tpr.parent_uid
              FROM tasks t
              LEFT JOIN task_priorities tp
                ON tp.project_id = t.project_id AND tp.uid = t.uid
+             LEFT JOIN task_parents tpr
+               ON tpr.project_id = t.project_id AND tpr.uid = t.uid
              WHERE t.project_id = ?1 AND t.uid = ?2",
             params![project_id, uid_str],
             read_raw_task_row,
@@ -1341,10 +1458,12 @@ fn hydrate_tasks(
                 .prepare(
                     "SELECT t.uid, t.key_prefix, t.key_num, t.title, t.state, t.created, t.updated,
                             t.due, t.priority, t.body, t.renumbered_from, t.possible_duplicate_of,
-                            tp.priority_name, tp.legacy_priority
+                            tp.priority_name, tp.legacy_priority, tpr.parent_uid
                      FROM tasks t
                      LEFT JOIN task_priorities tp
                        ON tp.project_id = t.project_id AND tp.uid = t.uid
+                     LEFT JOIN task_parents tpr
+                       ON tpr.project_id = t.project_id AND tpr.uid = t.uid
                      WHERE t.project_id = ?1
                      ORDER BY t.uid",
                 )
@@ -1359,10 +1478,12 @@ fn hydrate_tasks(
                 .prepare(
                     "SELECT t.uid, t.key_prefix, t.key_num, t.title, t.state, t.created, t.updated,
                             t.due, t.priority, t.body, t.renumbered_from, t.possible_duplicate_of,
-                            tp.priority_name, tp.legacy_priority
+                            tp.priority_name, tp.legacy_priority, tpr.parent_uid
                      FROM tasks t
                      LEFT JOIN task_priorities tp
                        ON tp.project_id = t.project_id AND tp.uid = t.uid
+                     LEFT JOIN task_parents tpr
+                       ON tpr.project_id = t.project_id AND tpr.uid = t.uid
                      WHERE t.project_id = ?1 AND t.seq > ?2
                      ORDER BY t.uid",
                 )
@@ -1561,6 +1682,7 @@ fn read_raw_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawTaskRow> {
         possible_duplicate_of: r.get(11)?,
         custom_priority_name: r.get(12)?,
         custom_priority_legacy: r.get(13)?,
+        parent_uid: r.get(14)?,
     })
 }
 
@@ -1615,6 +1737,18 @@ fn build_task(
             })
         })
         .transpose()?;
+    let parent = row
+        .parent_uid
+        .as_deref()
+        .map(|s| {
+            TaskUid::parse(s).ok_or_else(|| {
+                StorageError::Internal(format!(
+                    "invalid stored `parent_uid` `{s}` for task `{}`",
+                    row.uid
+                ))
+            })
+        })
+        .transpose()?;
     let mut fields: BTreeMap<String, FieldValue> = BTreeMap::new();
     for def in &cfg.fields {
         if let Some(value) = raw_fields.get(def.name.as_str()) {
@@ -1640,9 +1774,295 @@ fn build_task(
         renumbered_from,
         possible_duplicate_of,
         depends_on,
+        parent,
         fields,
         body: row.body,
     })
+}
+
+fn sqlite_validate_parent_link(
+    tx: &Transaction<'_>,
+    child_uid: &TaskUid,
+    child_key: &TaskKey,
+    parent_uid: &TaskUid,
+) -> Result<(), StorageError> {
+    if child_uid == parent_uid {
+        return Err(StorageError::Conflict(format!(
+            "{child_key} cannot be its own parent"
+        )));
+    }
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM tasks WHERE uid = ?1 LIMIT 1",
+            params![parent_uid.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal_err)?;
+    if exists.is_none() {
+        return Err(StorageError::Conflict(format!(
+            "parent task {} does not exist",
+            parent_uid.as_str()
+        )));
+    }
+    let mut parent_map: HashMap<String, String> = HashMap::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT tp.uid, tp.parent_uid
+                 FROM task_parents tp
+                 JOIN tasks t ON t.project_id = tp.project_id AND t.uid = tp.uid",
+            )
+            .map_err(internal_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(internal_err)?;
+        for row in rows {
+            let (u, p) = row.map_err(internal_err)?;
+            parent_map.insert(u, p);
+        }
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut cur = parent_uid.as_str().to_string();
+    while visited.insert(cur.clone()) {
+        if cur == child_uid.as_str() {
+            return Err(StorageError::Conflict(format!(
+                "setting parent of {child_key} would create a parent cycle"
+            )));
+        }
+        let Some(next) = parent_map.get(&cur) else {
+            break;
+        };
+        cur = next.clone();
+    }
+    Ok(())
+}
+
+fn sqlite_open_descendants(
+    tx: &Transaction<'_>,
+    root_project: &str,
+    root_uid: &TaskUid,
+) -> Result<Vec<(String, String)>, StorageError> {
+    let has_child: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM task_parents WHERE parent_uid = ?1 LIMIT 1",
+            params![root_uid.as_str()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal_err)?;
+    if has_child.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut children_by_parent: HashMap<String, Vec<(String, String, String, String)>> =
+        HashMap::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT tp.parent_uid, tp.project_id, t.uid, t.key_prefix, t.key_num, t.state
+                 FROM task_parents tp
+                 JOIN tasks t ON t.project_id = tp.project_id AND t.uid = tp.uid",
+            )
+            .map_err(internal_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                let parent_uid: String = r.get(0)?;
+                let proj: String = r.get(1)?;
+                let uid: String = r.get(2)?;
+                let prefix: String = r.get(3)?;
+                let num: i64 = r.get(4)?;
+                let state: String = r.get(5)?;
+                Ok((parent_uid, proj, uid, format!("{prefix}-{num}"), state))
+            })
+            .map_err(internal_err)?;
+        for row in rows {
+            let (parent_uid, proj, uid, key, state) = row.map_err(internal_err)?;
+            children_by_parent
+                .entry(parent_uid)
+                .or_default()
+                .push((proj, uid, key, state));
+        }
+    }
+    if !children_by_parent.contains_key(root_uid.as_str()) {
+        return Ok(Vec::new());
+    }
+    let mut descendants: Vec<(String, String, String)> = Vec::new();
+    let mut descendant_projects: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(root_uid.as_str().to_string());
+    let mut stack = vec![root_uid.as_str().to_string()];
+    while let Some(cur) = stack.pop() {
+        if let Some(children) = children_by_parent.get(&cur) {
+            for (proj, uid, key, state) in children {
+                if !visited.insert(uid.clone()) {
+                    continue;
+                }
+                descendant_projects.insert(proj.clone());
+                descendants.push((proj.clone(), key.clone(), state.clone()));
+                stack.push(uid.clone());
+            }
+        }
+    }
+    let mut terminals: HashMap<String, Vec<String>> = HashMap::new();
+    for id in &descendant_projects {
+        if let Some(toml_src) = tx
+            .query_row(
+                "SELECT config_toml FROM projects WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(internal_err)?
+        {
+            let cfg = parse_stored_config(id, &toml_src)?;
+            terminals.insert(id.clone(), cfg.workflow.terminal);
+        }
+    }
+    let mut open = Vec::new();
+    for (proj, key, state) in descendants {
+        let is_terminal = terminals
+            .get(&proj)
+            .is_some_and(|t| t.iter().any(|s| s == &state));
+        if !is_terminal {
+            let label = if proj == root_project {
+                key
+            } else {
+                format!("{proj}/{key}")
+            };
+            open.push((label, state));
+        }
+    }
+    open.sort();
+    Ok(open)
+}
+
+fn format_sqlite_open_sub_tasks(
+    key: &TaskKey,
+    to_state: &str,
+    open: &[(String, String)],
+) -> String {
+    let listed: Vec<String> = open
+        .iter()
+        .take(10)
+        .map(|(k, s)| format!("{k} ({s})"))
+        .collect();
+    let suffix = if open.len() > 10 {
+        format!(", and {} more", open.len() - 10)
+    } else {
+        String::new()
+    };
+    let force_cmd = if to_state == "done" {
+        format!("cadet done {key} --force")
+    } else if to_state
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\'')
+    {
+        format!("cadet mv {key} {to_state:?} --force")
+    } else {
+        format!("cadet mv {key} {to_state} --force")
+    };
+    format!(
+        "cannot close {key}: {} open sub-task(s): {}{suffix} — run `{force_cmd}` to close anyway",
+        open.len(),
+        listed.join(", ")
+    )
+}
+
+fn sqlite_direct_children(
+    tx: &Transaction<'_>,
+    parent_project: &str,
+    parent_uid: &TaskUid,
+) -> Result<Vec<String>, StorageError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT tp.project_id, t.key_prefix, t.key_num
+             FROM task_parents tp
+             JOIN tasks t ON t.project_id = tp.project_id AND t.uid = tp.uid
+             WHERE tp.parent_uid = ?1
+             ORDER BY tp.project_id, t.key_num",
+        )
+        .map_err(internal_err)?;
+    let rows = stmt
+        .query_map(params![parent_uid.as_str()], |r| {
+            let proj: String = r.get(0)?;
+            let prefix: String = r.get(1)?;
+            let num: i64 = r.get(2)?;
+            Ok(if proj == parent_project {
+                format!("{prefix}-{num}")
+            } else {
+                format!("{proj}/{prefix}-{num}")
+            })
+        })
+        .map_err(internal_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(internal_err)
+}
+
+fn sqlite_sub_task_projects(
+    tx: &Transaction<'_>,
+    project_id: &str,
+) -> Result<Vec<String>, StorageError> {
+    let mut links: Vec<(String, String, String)> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT tp.project_id, tp.uid, tp.parent_uid
+                 FROM task_parents tp
+                 JOIN tasks t ON t.project_id = tp.project_id AND t.uid = tp.uid",
+            )
+            .map_err(internal_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(internal_err)?;
+        for row in rows {
+            links.push(row.map_err(internal_err)?);
+        }
+    }
+    if links.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut own_uids = std::collections::HashSet::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT uid FROM tasks WHERE project_id = ?1")
+            .map_err(internal_err)?;
+        let rows = stmt
+            .query_map(params![project_id], |r| r.get::<_, String>(0))
+            .map_err(internal_err)?;
+        for row in rows {
+            own_uids.insert(row.map_err(internal_err)?);
+        }
+    }
+    let mut children_by_parent: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    for (proj, uid, parent_uid) in &links {
+        children_by_parent
+            .entry(parent_uid.as_str())
+            .or_default()
+            .push((proj.as_str(), uid.as_str()));
+    }
+    let mut visited: std::collections::HashSet<&str> =
+        own_uids.iter().map(String::as_str).collect();
+    let mut queue: std::collections::VecDeque<&str> = own_uids.iter().map(String::as_str).collect();
+    let mut out = std::collections::BTreeSet::new();
+    while let Some(cur) = queue.pop_front() {
+        if let Some(children) = children_by_parent.get(cur) {
+            for &(proj, cuid) in children {
+                if proj != project_id {
+                    out.insert(proj.to_string());
+                }
+                if visited.insert(cuid) {
+                    queue.push_back(cuid);
+                }
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
 }
 
 fn internal_err<E: std::fmt::Display>(err: E) -> StorageError {

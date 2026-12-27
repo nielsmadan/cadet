@@ -10,6 +10,10 @@ pub enum CoreError {
         "`depends_on` is now reserved for task prerequisites; before upgrading, rename the existing custom field and migrate its values (see storage documentation)"
     )]
     LegacyDependencyField,
+    #[error(
+        "`parent` is now reserved for task sub-tasks; before upgrading, rename the existing custom field and migrate its values (see storage documentation)"
+    )]
+    LegacyParentField,
     #[error("state `{0}` is not declared in the workflow")]
     UnknownState(String),
     #[error(

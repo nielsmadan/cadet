@@ -32,12 +32,17 @@ pub enum ScanResult {
         tasks: Vec<Task>,
         priorities: Priorities,
         cursor: String,
+        hidden_sub_task_uids: BTreeSet<TaskUid>,
+        sub_tasks_incomplete: bool,
+        sub_task_projects: Vec<String>,
     },
     Delta {
         upserts: Vec<Task>,
         deletes: Vec<TaskUid>,
         priorities: Priorities,
         cursor: String,
+        sub_tasks_incomplete: bool,
+        sub_task_projects: Vec<String>,
     },
 }
 
@@ -49,6 +54,8 @@ pub struct WriteIntent {
     pub set: BTreeSet<String>,
     pub transfer_from: Option<String>,
     pub priority_from_client_name: bool,
+    pub parent_aware: bool,
+    pub allow_open_sub_tasks: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +95,9 @@ pub trait Storage: Send + Sync + 'static {
         false
     }
     fn supports_custom_priorities(&self) -> bool {
+        true
+    }
+    fn supports_parent(&self) -> bool {
         true
     }
     fn check_transfer_readiness(
@@ -171,6 +181,7 @@ pub trait Storage: Send + Sync + 'static {
         expected: Option<Revision>,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>>;
+    #[allow(clippy::too_many_arguments)]
     fn delete_task_with_key(
         &self,
         project_id: &str,
@@ -178,6 +189,7 @@ pub trait Storage: Send + Sync + 'static {
         expected: Option<Revision>,
         _expected_key: Option<TaskKey>,
         _strict_revision: bool,
+        _parent_aware: bool,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
         self.delete_task(project_id, uid, expected, command)

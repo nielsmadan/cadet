@@ -48,6 +48,7 @@ fn sample_task(key_num: u32, title: &str) -> Task {
         renumbered_from: Some(TaskKey::new("OLD", key_num + 10)),
         possible_duplicate_of: Some(TaskUid::generate()),
         depends_on: vec![TaskUid::generate().as_str().into(), "legacy-ref".into()],
+        parent: None,
         fields: BTreeMap::new(),
         body: "---\ntitle: fake\n---\nbody\tline\n".into(),
     }
@@ -301,6 +302,7 @@ async fn assert_contract_task_crud_and_undeclared_fields(s: &dyn Storage) {
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: vec![],
+        parent: None,
         fields: BTreeMap::new(),
         body: String::new(),
     };
@@ -367,6 +369,7 @@ async fn assert_contract_task_crud_and_undeclared_fields(s: &dyn Storage) {
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: vec![],
+        parent: None,
         fields: BTreeMap::new(),
         body: String::new(),
     };
@@ -1252,6 +1255,7 @@ async fn sqlite_storage_transfer_put_is_idempotent_reallocates_taken_key_and_rej
             Some(rev2.clone()),
             Some(TaskKey::new("WRK", 99)),
             false,
+            true,
             None,
         )
         .await
@@ -1272,6 +1276,7 @@ async fn sqlite_storage_transfer_put_is_idempotent_reallocates_taken_key_and_rej
         Some(rev2),
         Some(TaskKey::new("WRK", 3)),
         false,
+        true,
         None,
     )
     .await

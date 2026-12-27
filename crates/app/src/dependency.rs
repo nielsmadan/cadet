@@ -25,10 +25,16 @@ pub struct ForeignProjectInfo {
 pub struct ForeignProjectSnapshot {
     pub complete: bool,
     pub incomplete_paths: Vec<String>,
+    pub states: Vec<String>,
     pub terminal: Vec<String>,
+    pub priorities: cadet_core::Priorities,
     pub tasks: Vec<Task>,
     pub unsafe_uids: BTreeSet<String>,
     pub unidentified: Vec<(String, Vec<String>)>,
+    pub unidentified_parents: Vec<(String, TaskUid)>,
+    pub hidden_sub_task_uids: BTreeSet<TaskUid>,
+    pub sub_tasks_incomplete: bool,
+    pub sub_task_projects: Vec<String>,
     pub transfers: Vec<TransferRecord>,
 }
 
@@ -63,11 +69,23 @@ pub trait ForeignProjectReader: Send + Sync {
     fn is_remote_project(&self, _project_id: &str) -> bool {
         false
     }
+    fn has_unshown_projects(&self) -> bool {
+        false
+    }
+    fn unserved_local_project_ids(&self, _served: &BTreeSet<String>) -> Vec<String> {
+        Vec::new()
+    }
+    fn is_project_config_readable(&self, _project_id: &str) -> bool {
+        true
+    }
     fn lookup_transfer(
         &self,
         _project_id: &str,
         _key: &TaskKey,
     ) -> Result<Option<RemoteTransferLookup>, AppError> {
+        Ok(None)
+    }
+    fn lock_parent_links(&self) -> Result<Option<std::fs::File>, AppError> {
         Ok(None)
     }
 }
@@ -100,6 +118,7 @@ pub(crate) struct DependencySnapshot {
     pub cached: Vec<TaskSummary>,
     pub unsafe_uids: BTreeSet<String>,
     pub unidentified: Vec<(String, Vec<String>)>,
+    pub unidentified_parents: Vec<(String, TaskUid)>,
     pub incomplete_paths: Vec<String>,
     pub foreign: ForeignResolution,
 }
@@ -197,6 +216,7 @@ impl App {
             cached,
             unsafe_uids: BTreeSet::new(),
             unidentified: Vec::new(),
+            unidentified_parents: Vec::new(),
             incomplete_paths: Vec::new(),
             foreign: ForeignResolution::default(),
         })
@@ -261,6 +281,7 @@ impl App {
             cached,
             unsafe_uids,
             unidentified,
+            unidentified_parents: snapshot.unidentified_parents,
             incomplete_paths,
             foreign: ForeignResolution::default(),
         })
@@ -430,10 +451,16 @@ impl App {
                             return Ok(ForeignProjectSnapshot {
                                 complete: true,
                                 incomplete_paths: Vec::new(),
+                                states: Vec::new(),
                                 terminal: Vec::new(),
+                                priorities: cadet_core::Priorities::default(),
                                 tasks: Vec::new(),
                                 unsafe_uids: BTreeSet::new(),
                                 unidentified: Vec::new(),
+                                unidentified_parents: Vec::new(),
+                                hidden_sub_task_uids: BTreeSet::new(),
+                                sub_tasks_incomplete: false,
+                                sub_task_projects: Vec::new(),
                                 transfers: Vec::new(),
                             });
                         }
@@ -450,10 +477,16 @@ impl App {
                         Ok(ForeignProjectSnapshot {
                             complete: true,
                             incomplete_paths: Vec::new(),
+                            states: cfg.workflow.states,
                             terminal: cfg.workflow.terminal,
+                            priorities: cfg.priorities,
                             tasks,
                             unsafe_uids: BTreeSet::new(),
                             unidentified: Vec::new(),
+                            unidentified_parents: Vec::new(),
+                            hidden_sub_task_uids: BTreeSet::new(),
+                            sub_tasks_incomplete: false,
+                            sub_task_projects: Vec::new(),
                             transfers: Vec::new(),
                         })
                     })()
@@ -1471,7 +1504,10 @@ impl App {
         Some(unblocked)
     }
 
-    pub(crate) fn check_deletion_dependencies(&self, tasks: &[Task]) -> Result<(), AppError> {
+    pub(crate) fn check_deletion_dependencies(
+        &self,
+        tasks: &[Task],
+    ) -> Result<Option<Vec<(ForeignProjectInfo, ForeignProjectSnapshot)>>, AppError> {
         let snapshot = self.dependency_snapshot()?;
         if !snapshot.complete {
             return Err(AppError::Dependency(format!(
@@ -1516,6 +1552,7 @@ impl App {
         if (!is_remote || !self.backend.rechecks_claims())
             && let Some(reader) = &self.foreign_reader
         {
+            let mut loaded_peers = Vec::new();
             for info in reader.other_projects()? {
                 if (!is_remote && !info.is_local) || info.id == self.project {
                     continue;
@@ -1580,9 +1617,11 @@ impl App {
                         }
                     }
                 }
+                loaded_peers.push((info, snap));
             }
+            return Ok(Some(loaded_peers));
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1641,6 +1680,7 @@ mod source_tests {
             created: jiff::Timestamp::UNIX_EPOCH,
             updated: jiff::Timestamp::UNIX_EPOCH,
             depends_on: deps,
+            parent: None,
             fields: BTreeMap::new(),
             body: String::new(),
             renumbered_from: None,
@@ -1691,10 +1731,16 @@ mod source_tests {
                 ForeignProjectSnapshot {
                     complete: true,
                     incomplete_paths: Vec::new(),
+                    states: vec!["todo".into(), "done".into()],
                     terminal: vec!["done".into()],
+                    priorities: cadet_core::Priorities::default(),
                     tasks: target_tasks,
                     unsafe_uids: BTreeSet::new(),
                     unidentified: Vec::new(),
+                    unidentified_parents: Vec::new(),
+                    hidden_sub_task_uids: BTreeSet::new(),
+                    sub_tasks_incomplete: false,
+                    sub_task_projects: Vec::new(),
                     transfers: Vec::new(),
                 },
             )]),
@@ -1886,10 +1932,16 @@ mod source_tests {
                 ForeignProjectSnapshot {
                     complete: true,
                     incomplete_paths: Vec::new(),
+                    states: vec!["todo".into(), "done".into()],
                     terminal: vec!["done".into()],
+                    priorities: cadet_core::Priorities::default(),
                     tasks: vec![alf_task],
                     unsafe_uids: BTreeSet::new(),
                     unidentified: Vec::new(),
+                    unidentified_parents: Vec::new(),
+                    hidden_sub_task_uids: BTreeSet::new(),
+                    sub_tasks_incomplete: false,
+                    sub_task_projects: Vec::new(),
                     transfers: Vec::new(),
                 },
             )]),
@@ -1919,10 +1971,16 @@ mod source_tests {
                 ForeignProjectSnapshot {
                     complete: true,
                     incomplete_paths: Vec::new(),
+                    states: vec!["todo".into(), "done".into()],
                     terminal: vec!["done".into()],
+                    priorities: cadet_core::Priorities::default(),
                     tasks: vec![make_task(&alf_uid, "ALF", 1, "todo", Vec::new())],
                     unsafe_uids: BTreeSet::new(),
                     unidentified: Vec::new(),
+                    unidentified_parents: Vec::new(),
+                    hidden_sub_task_uids: BTreeSet::new(),
+                    sub_tasks_incomplete: false,
+                    sub_task_projects: Vec::new(),
                     transfers: Vec::new(),
                 },
             )]),
@@ -2012,10 +2070,16 @@ mod source_tests {
                 ForeignProjectSnapshot {
                     complete: true,
                     incomplete_paths: Vec::new(),
+                    states: vec!["todo".into(), "done".into()],
                     terminal: vec!["done".into()],
+                    priorities: cadet_core::Priorities::default(),
                     tasks: vec![bet_task],
                     unsafe_uids: BTreeSet::new(),
                     unidentified: Vec::new(),
+                    unidentified_parents: Vec::new(),
+                    hidden_sub_task_uids: BTreeSet::new(),
+                    sub_tasks_incomplete: false,
+                    sub_task_projects: Vec::new(),
                     transfers: Vec::new(),
                 },
             )]),
@@ -2069,10 +2133,16 @@ mod source_tests {
                 ForeignProjectSnapshot {
                     complete: false,
                     incomplete_paths: Vec::new(),
+                    states: vec!["todo".into(), "done".into()],
                     terminal: vec!["done".into()],
+                    priorities: cadet_core::Priorities::default(),
                     tasks: Vec::new(),
                     unsafe_uids: BTreeSet::new(),
                     unidentified: Vec::new(),
+                    unidentified_parents: Vec::new(),
+                    hidden_sub_task_uids: BTreeSet::new(),
+                    sub_tasks_incomplete: false,
+                    sub_task_projects: Vec::new(),
                     transfers: Vec::new(),
                 },
             )]),

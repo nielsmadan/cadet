@@ -19,6 +19,10 @@ pub struct Snapshot {
     pub unmaterialised: Vec<String>,
     pub unreadable_keys: Vec<TaskKey>,
     pub non_tasks: Vec<String>,
+    pub unidentified_parents: Vec<(String, TaskUid)>,
+    pub hidden_sub_task_uids: BTreeSet<TaskUid>,
+    pub sub_tasks_incomplete: bool,
+    pub sub_task_projects: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

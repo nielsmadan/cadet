@@ -294,6 +294,7 @@ mod tests {
             created: jiff::Timestamp::UNIX_EPOCH,
             updated: jiff::Timestamp::UNIX_EPOCH,
             depends_on: deps,
+            parent: None,
             fields: BTreeMap::new(),
             body: String::new(),
             renumbered_from: None,

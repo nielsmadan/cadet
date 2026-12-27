@@ -105,6 +105,7 @@ fn make_task(prefix: &str, num: u32, title: &str) -> Task {
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: Vec::new(),
+        parent: None,
         fields,
         body: "hello".into(),
     }

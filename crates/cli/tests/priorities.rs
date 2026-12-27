@@ -523,6 +523,7 @@ fn transfer_refuses_incompatible_priority_and_accepts_override() {
         target_written_revision: None,
         target_written_text_hash: None,
         target_committed: false,
+        with_sub_tasks: false,
         source_path: None,
         source_text_hash: None,
         source_text: None,
@@ -609,6 +610,7 @@ fn old_client_against_new_server_preserves_custom_priority_and_refuses_undeclare
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: Vec::new(),
+        parent: None,
         fields: Default::default(),
         body: String::new(),
     };
@@ -690,6 +692,7 @@ fn old_client_against_new_server_preserves_custom_priority_and_refuses_undeclare
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: Vec::new(),
+        parent: None,
         fields: Default::default(),
         body: String::new(),
     };
@@ -909,6 +912,7 @@ fn new_client_against_old_server_works_for_three_and_refuses_custom_before_writi
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: Vec::new(),
+        parent: None,
         fields: Default::default(),
         body: String::new(),
     };
@@ -1052,6 +1056,7 @@ fn new_client_against_old_server_works_for_three_and_refuses_custom_before_writi
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: Vec::new(),
+        parent: None,
         fields: Default::default(),
         body: String::new(),
     };
@@ -1261,6 +1266,7 @@ fn standalone_server_case_rename_legacy_renewal_undeclared_row_and_strict_delete
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: Vec::new(),
+        parent: None,
         fields: Default::default(),
         body: String::new(),
     };
@@ -1403,6 +1409,7 @@ impl Storage for FaultyStorage {
         expected: Option<Revision>,
         expected_key: Option<TaskKey>,
         strict_revision: bool,
+        parent_aware: bool,
         command: Option<TaskUid>,
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
         self.inner.delete_task_with_key(
@@ -1411,6 +1418,7 @@ impl Storage for FaultyStorage {
             expected,
             expected_key,
             strict_revision,
+            parent_aware,
             command,
         )
     }

@@ -74,6 +74,7 @@ impl Backend for Rounds {
                     renumbered_from: None,
                     possible_duplicate_of: None,
                     depends_on: Vec::new(),
+                    parent: None,
                     fields: BTreeMap::new(),
                     body: String::new(),
                 };

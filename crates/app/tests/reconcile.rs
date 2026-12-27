@@ -2034,6 +2034,7 @@ fn add_with_writes_every_field_to_the_file() {
             due: Some("2026-08-10".into()),
             priority: Some(cadet_core::Priority::High),
             tags: vec!["home".into(), "urgent".into()],
+            parent: None,
             fields,
             body: "\nOne-line description.\n".into(),
         })
@@ -2636,6 +2637,7 @@ fn a_delta_with_one_upsert_colliding_against_an_already_cached_task_does_not_bri
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: Vec::new(),
+        parent: None,
         fields: Default::default(),
         body: String::new(),
     };
@@ -3064,6 +3066,7 @@ fn arriving_task(key: &cadet_core::TaskKey, title: &str, created_ms: i64) -> cad
         renumbered_from: None,
         possible_duplicate_of: None,
         depends_on: Vec::new(),
+        parent: None,
         fields: Default::default(),
         body: String::new(),
     }
