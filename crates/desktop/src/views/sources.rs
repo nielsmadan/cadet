@@ -1,8 +1,11 @@
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use cadet_sources::credentials::insecure_url_warning;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -13,8 +16,8 @@ use crate::remote::{
     ProblemContext, ProblemKind, RemoteProblem, SaveClaim, Secret, SourceForm, format_synced,
 };
 use crate::service::today_local;
+use crate::shortcuts::SettingsData;
 use crate::state::SourceState;
-use crate::window::CadetWindow;
 
 const PLAIN_HTTP: &str = "This address uses plain HTTP, so anyone on the network in between can read the token. Use HTTPS if the server offers it.";
 
@@ -126,9 +129,46 @@ impl SourceEditor {
     }
 }
 
-// The sources in Preferences. What it shows and does goes through the main window.
+pub struct SourceList {
+    pub states: Vec<SourceState>,
+    pub error: Option<String>,
+    pub project_counts: HashMap<String, usize>,
+}
+
+pub type SaveSourceFn = Rc<dyn Fn(SourceForm, &mut App) -> Option<SaveClaim>>;
+pub type RemoveSourceFn = Rc<dyn Fn(String, &mut App) -> bool>;
+pub type RefreshSourceFn = Rc<dyn Fn(&str, &mut App)>;
+
+impl PartialEq for SourceList {
+    fn eq(&self, other: &Self) -> bool {
+        self.error == other.error
+            && self.project_counts == other.project_counts
+            && self.states.len() == other.states.len()
+            && self.states.iter().zip(&other.states).all(|(a, b)| {
+                a.source == b.source
+                    && a.asking == b.asking
+                    && a.problem == b.problem
+                    && a.warnings == b.warnings
+            })
+    }
+}
+
+impl SourceList {
+    fn find(&self, name: &str) -> Option<&SourceState> {
+        self.states.iter().find(|state| state.source.name == name)
+    }
+}
+
+#[derive(Clone)]
+pub struct SourceActions {
+    pub save: SaveSourceFn,
+    pub remove: RemoveSourceFn,
+    pub refresh: RefreshSourceFn,
+}
+
 pub struct SourcesView {
-    cadet: WeakEntity<CadetWindow>,
+    data: Entity<SettingsData>,
+    actions: SourceActions,
     editor: Option<SourceEditor>,
     confirming: Option<String>,
     removing: Option<String>,
@@ -137,16 +177,15 @@ pub struct SourcesView {
     keep_focus: FocusHandle,
     // Takes the focus once it is drawn, so the keyboard always continues from somewhere.
     focus_next: Option<FocusHandle>,
-    _observed: Option<Subscription>,
+    _observed: Subscription,
 }
 
 impl SourcesView {
-    pub fn new(cadet: WeakEntity<CadetWindow>, cx: &mut Context<Self>) -> Self {
-        let observed = cadet
-            .upgrade()
-            .map(|cadet| cx.observe(&cadet, |_, _, cx| cx.notify()));
+    pub fn new(data: Entity<SettingsData>, actions: SourceActions, cx: &mut Context<Self>) -> Self {
+        let observed = cx.observe(&data, |_, _, cx| cx.notify());
         Self {
-            cadet,
+            data,
+            actions,
             editor: None,
             confirming: None,
             removing: None,
@@ -183,10 +222,12 @@ impl SourcesView {
 
     pub fn open_source(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let state = self
-            .cadet
-            .read_with(cx, |w, _| w.model().source_state(name).cloned())
-            .ok()
-            .flatten();
+            .data
+            .read(cx)
+            .sources
+            .as_ref()
+            .and_then(|list| list.find(name))
+            .cloned();
         if let Some(state) = state.filter(|state| state.source.config.is_ok()) {
             self.open_editor(Some(&state), window, cx);
         }
@@ -321,9 +362,11 @@ impl SourcesView {
             Ok(form) => {
                 let exists = !form.replace
                     && self
-                        .cadet
-                        .read_with(cx, |w, _| w.model().source_state(&form.name).is_some())
-                        .unwrap_or(false);
+                        .data
+                        .read(cx)
+                        .sources
+                        .as_ref()
+                        .is_some_and(|list| list.find(&form.name).is_some());
                 if exists {
                     Err(format!(
                         "A source named {} already exists. Edit that one, or choose another name.",
@@ -339,10 +382,7 @@ impl SourcesView {
             Ok(form) => {
                 editor.error = None;
                 let name = form.name.clone();
-                let sent = self
-                    .cadet
-                    .update(cx, |w, cx| w.request_save_source(form, cx));
-                editor.saving = sent.ok().map(|claim| (name, claim));
+                editor.saving = (self.actions.save)(form, cx).map(|claim| (name, claim));
             }
             Err(err) => editor.error = Some(err),
         }
@@ -352,10 +392,7 @@ impl SourcesView {
     pub fn remove(&mut self, name: &str, cx: &mut Context<Self>) {
         self.confirming = None;
         self.error = None;
-        let sent = self
-            .cadet
-            .update(cx, |w, cx| w.request_remove_source(name.to_string(), cx));
-        self.removing = sent.is_ok().then(|| name.to_string());
+        self.removing = (self.actions.remove)(name.to_string(), cx).then(|| name.to_string());
         self.focus_list(cx);
     }
 
@@ -392,19 +429,9 @@ impl SourcesView {
         cx.notify();
     }
 
-    fn render_row(&self, state: &SourceState, cx: &Context<Self>) -> AnyElement {
+    fn render_row(&self, state: &SourceState, projects: usize, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let name = state.source.name.clone();
-        let projects = self
-            .cadet
-            .read_with(cx, |w, _| {
-                let projects = &w.model().snapshot.projects;
-                projects
-                    .iter()
-                    .filter(|p| p.project.source.as_ref() == Some(&name))
-                    .count()
-            })
-            .unwrap_or(0);
         let synced = match state.source.synced_ms {
             _ if state.asking => "asking…".to_string(),
             Some(ms) => {
@@ -474,9 +501,7 @@ impl SourcesView {
                         button("refresh", "Refresh")
                             .disabled(state.asking)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let _ = this
-                                    .cadet
-                                    .update(cx, |w, cx| w.request_refresh_source(&to_refresh, cx));
+                                (this.actions.refresh)(&to_refresh, cx);
                             })),
                     )
                     .child(button("edit", "Edit…").on_click(cx.listener(
@@ -697,33 +722,32 @@ impl Render for SourcesView {
         if let Some(focus) = self.focus_next.take() {
             focus.focus(window, cx);
         }
-        let states = self
-            .cadet
-            .read_with(cx, |w, _| {
-                (
-                    w.model().sources.clone(),
-                    w.model().snapshot.sources_error.clone(),
-                )
-            })
-            .ok();
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
-        let Some((states, sources_error)) = states else {
+        let Some(list) = &self.data.read(cx).sources else {
             return div()
                 .text_xs()
                 .text_color(muted)
                 .child("Open the Cadet window to see its sources.")
                 .into_any_element();
         };
-        let error = self.error.clone().or(sources_error);
+        let error = self.error.clone().or_else(|| list.error.clone());
         let editor = self
             .editor
             .as_ref()
             .map(|editor| self.render_editor(editor, cx));
-        let is_empty = states.is_empty() && editor.is_none();
-        let rows: Vec<AnyElement> = states
+        let is_empty = list.states.is_empty() && editor.is_none();
+        let rows: Vec<AnyElement> = list
+            .states
             .iter()
-            .map(|state| self.render_row(state, cx))
+            .map(|state| {
+                let projects = list
+                    .project_counts
+                    .get(&state.source.name)
+                    .copied()
+                    .unwrap_or(0);
+                self.render_row(state, projects, cx)
+            })
             .collect();
 
         v_flex()

@@ -38,8 +38,9 @@ use crate::service::{
 };
 use crate::shortcuts::{
     AppAction, CTX_APP, CTX_DETAIL, CTX_LIST, CommandContext, DetailAction, GlobalAction,
-    ListAction, SecondaryWindowSlot, SettingsCallbacks, SettingsTarget, SettingsWindow,
-    SettingsWindowController, ShortcutRuntime, WindowCommand, build_shortcut_registry,
+    ListAction, SecondaryWindowSlot, SettingsCallbacks, SettingsData, SettingsTarget,
+    SettingsWindow, SettingsWindowController, ShortcutRuntime, WindowCommand,
+    build_shortcut_registry,
 };
 use crate::state::{AppModel, NavTarget, Route, SmartView, allowed_transitions};
 use crate::theme::{CadetPalette, apply_theme};
@@ -56,7 +57,7 @@ use crate::views::list::{
     ListViewProps, banner_box, render_list_view, render_remote_notice, selected_child_index,
 };
 use crate::views::sidebar::render_sidebar;
-use crate::views::sources::SourcesView;
+use crate::views::sources::{SourceActions, SourceList, SourcesView};
 use crate::views::triage::{
     CloseDialogFn, DeleteConfirmView, TriageContext, open_delete_confirm, open_due_picker,
     open_priority_picker, open_state_picker, open_tag_picker,
@@ -784,7 +785,7 @@ pub struct CadetWindow {
     _subscriptions: Vec<Subscription>,
 }
 
-// `update_in` and `defer_in` take the window that drew the view last, and Preferences draws it too.
+// `update_in` and `defer_in` take the window that drew the view last, which can be a different window.
 fn update_here<R>(
     weak: &WeakEntity<CadetWindow>,
     cx: &mut AsyncWindowContext,
@@ -886,6 +887,14 @@ impl CadetWindow {
         };
 
         let settings_controller = SettingsWindowController::new(cx);
+        let settings_sub = cx.observe_self(|this, cx| {
+            this.settings_controller
+                .update_data(|| this.settings_data(), cx);
+        });
+        let settings_release = cx.on_release(|this, cx| {
+            this.settings_controller
+                .update_data(SettingsData::default, cx);
+        });
         let focus_handle = cx.focus_handle();
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tasks…"));
         let window_handle = window.window_handle();
@@ -1077,7 +1086,14 @@ impl CadetWindow {
             sidebar_drag: None,
             today_override: None,
             _tasks: tasks,
-            _subscriptions: vec![search_sub, appearance_sub, activation_sub, on_quit],
+            _subscriptions: vec![
+                search_sub,
+                appearance_sub,
+                activation_sub,
+                on_quit,
+                settings_sub,
+                settings_release,
+            ],
         };
         this.request_refresh_workspace(cx);
         this
@@ -2383,18 +2399,33 @@ impl CadetWindow {
         cx.notify();
     }
 
+    fn settings_data(&self) -> SettingsData {
+        let mut project_counts = HashMap::new();
+        for project in &self.model.snapshot.projects {
+            if let Some(source) = &project.project.source {
+                *project_counts.entry(source.clone()).or_default() += 1;
+            }
+        }
+        SettingsData {
+            theme_mode: self.prefs.theme_mode,
+            persistence_notice: self.shortcuts.persistence_notice(),
+            global_error: self.shortcuts.global_activator_notice(),
+            sources: Some(SourceList {
+                states: self.model.sources.clone(),
+                error: self.model.snapshot.sources_error.clone(),
+                project_counts,
+            }),
+        }
+    }
+
     fn open_settings(&mut self, target: Option<SettingsTarget>, cx: &mut Context<Self>) {
-        let weak_get = cx.weak_entity();
         let weak_set = cx.weak_entity();
         let weak_hints = cx.weak_entity();
-        let weak_persist = cx.weak_entity();
-        let weak_global = cx.weak_entity();
+        let save = cx.weak_entity();
+        let remove = cx.weak_entity();
+        let refresh = cx.weak_entity();
         let callbacks = SettingsCallbacks {
-            get_theme_mode: std::rc::Rc::new(move |app| {
-                weak_get
-                    .read_with(app, |this, _| this.prefs.theme_mode)
-                    .unwrap_or_default()
-            }),
+            data: cx.new(|_| self.settings_data()),
             set_theme_mode: std::rc::Rc::new(move |mode, app| {
                 let _ = weak_set.update(app, |this, cx| {
                     this.set_theme_mode(mode, None, cx);
@@ -2406,19 +2437,20 @@ impl CadetWindow {
                     this.save_prefs(cx);
                 });
             }),
-            get_persistence_notice: std::rc::Rc::new(move |app| {
-                weak_persist
-                    .read_with(app, |this, _| this.shortcuts.persistence_notice())
-                    .ok()
-                    .flatten()
-            }),
-            get_global_activator_error: std::rc::Rc::new(move |app| {
-                weak_global
-                    .read_with(app, |this, _| this.shortcuts.global_activator_notice())
-                    .ok()
-                    .flatten()
-            }),
-            cadet: cx.weak_entity(),
+            source_actions: SourceActions {
+                save: Rc::new(move |form, app| {
+                    save.update(app, |w, cx| w.request_save_source(form, cx))
+                        .ok()
+                }),
+                remove: Rc::new(move |name, app| {
+                    remove
+                        .update(app, |w, cx| w.request_remove_source(name, cx))
+                        .is_ok()
+                }),
+                refresh: Rc::new(move |name, app| {
+                    let _ = refresh.update(app, |w, cx| w.request_refresh_source(name, cx));
+                }),
+            },
         };
         self.settings_controller.open_or_focus(
             self.shortcuts.registry.clone(),
@@ -7336,6 +7368,68 @@ type = "list<string>"
         reg.set_default("rich").unwrap();
         reg.save().unwrap();
         (dir, home, md_dir)
+    }
+
+    #[gpui::test]
+    fn preferences_redraw_preserves_detail_keyboard_focus(cx: &mut TestAppContext) {
+        let (_dir, home, _, _) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let task = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Original".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| {
+                w.model().smart_view_count(SmartView::Active) == 1
+            })
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.push_detail(task.created.clone(), window, cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| w.detail_editor().is_some())
+        });
+        view.update(&mut vcx, |w, cx| w.open_source_settings(None, cx));
+        vcx.run_until_parked();
+        let preferences = view.read_with(&vcx, |w, _| {
+            w.settings_controller().slot().handle().unwrap()
+        });
+        vcx.update(|window, cx| {
+            let title = view.read(cx).detail_editor().unwrap().title_input.clone();
+            title.update(cx, |input, cx| input.focus(window, cx));
+        });
+        vcx.simulate_keystrokes("cmd-a backspace");
+        vcx.simulate_input("Revised");
+        vcx.run_until_parked();
+        preferences
+            .update(&mut vcx, |_, window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            })
+            .unwrap();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            svc.load_task_detail("md", &task.created.uid)
+                .is_ok_and(|detail| detail.task.title == "Revised")
+                && view.read_with(cx, |w, _| !w.detail_has_unsaved_edits())
+        });
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().route.clone()),
+            Route::Detail(task.created.clone())
+        );
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.model().route.clone()),
+            Route::List
+        );
     }
 
     #[gpui::test]
