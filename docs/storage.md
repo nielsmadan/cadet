@@ -241,9 +241,9 @@ do not conflict and stay untouched.
   be written, Cadet falls back to polling the lock file directly; if the system clock is set
   back, ticket order by name is momentarily out of order while mutual exclusion still holds.
   Concurrent adds each return the key of their own task. Interactive add prompts and
-  `--body-file` reads (including `-` from standard input) finish before locking, and
+  `--body-file` and `--append-body-file` reads (including `-` from standard input) finish before locking, and
   `cadet edit` releases the lock while the editor runs.
-- `cadet edit` without `--body-file`, and "Open in External Editor" in `cadet-desktop`, open a copy of the task's file, `<cadet home>/edits/<uid>-<id>/<file name>`, readable
+- `cadet edit` without a file option, and "Open in External Editor" in `cadet-desktop`, open a copy of the task's file, `<cadet home>/edits/<uid>-<id>/<file name>`, readable
   only by its owner, with `.original` beside it holding the merge base. When `cadet edit` exits, or
   when `cadet-desktop` sees a saved, non-empty change in the copy, Cadet takes the lock and merges
   the copy into the file as it is by then: per frontmatter key, and per changed stretch of the
@@ -264,9 +264,16 @@ do not conflict and stay untouched.
   lock, leaving fields, tags, dates, unknown frontmatter keys, and comments as they are. A leading
   `\n` is added only when the text does not already start with `\n` or `\r\n`, and `cadet show
   --json` includes that leading line break, so writing `show --json`'s `body` back with
-  `--body-file` is idempotent. Because `--body-file` replaces the whole description rather than
-  merging lines, reading a description, editing it, and writing it back overwrites what someone
-  else wrote to the description in between.
+  `--body-file` is idempotent. An unconditional replacement can overwrite someone else's changes
+  since your read, so use `--append-body-file` for notes or guard the replacement with
+  `--if-revision <revision>` and the top-level `revision` from `cadet show <KEY> --json`.
+  A stale revision refuses the write. The revision is
+  Cadet's existing revision of the task. It includes the state and fields, normalizes CRLF to LF,
+  and trims trailing whitespace from each line for the comparison.
+- `cadet edit <KEY> --append-body-file <path>` appends a nonblank note to the description read
+  under the lock. It joins the old text and the note with one empty line. An empty description
+  gets the note as its body. The note can come from standard input with `-` and must fit within
+  the same 1 MiB input limit.
 - The copy is removed once it is saved. One that comes back unchanged stays, with its path in a note,
   because an editor may return while its window is open. Text saved to it later does not reach the
   task, but the next edit of the task names the copy. A later `cadet edit` removes copies that are
@@ -476,9 +483,9 @@ path to `<cadet home>/projects/<id>.db`.
 - Only declared fields are reported; stored values of a field the config no longer declares are
   kept, not deleted.
 - `Observed.path` holds the uid, since there are no files. This is a known abstraction wart:
-  treat it as an opaque locator until the contract is renamed. `adopt`, `edit` (without
-  `--body-file`), and `undo` report that the backend does not support them; `cadet add --body-file`
-  and `cadet edit --body-file` work the same way as on Markdown.
+  treat it as an opaque locator until the contract is renamed. This backend supports file-based
+  description edits and their revision conditions as on Markdown. `adopt`, `edit` with an editor,
+  and `undo` report that the backend does not support them.
 
 ## Remote backend
 
@@ -500,9 +507,13 @@ for server configuration, deployment, HTTP API, and backup/restore.
   (default 30 days) rather than pruned on `scan`. Cursors are `<epoch>:<seq>`; a stale cursor or changed
   epoch triggers a complete snapshot resync.
 - `put` sends its operation, whether to rewrite the `due` spelling and the names of the fields the
-  command sets (`set`); a standalone server ignores all three. Undeclared custom fields survive writes on the server, and `adopt`, `edit` (without `--body-file`), and `undo`
-  report that the backend does not support them; `cadet add --body-file` and `cadet edit --body-file`
-  work over the same `put` path.
+  command sets (`set`); a standalone server ignores all three. Undeclared custom fields survive writes
+  on the server. `adopt`, `edit` with an editor, and `undo` report that the backend does not support them.
+- File-based description edits use the server's existing `expected_revision` check. A conditional
+  replacement refuses on any revision conflict. An append retries definite revision conflicts a
+  bounded number of times, reading the latest body for each attempt. If Cadet cannot confirm
+  whether an append saved, it tells you to check the task with `cadet show` before trying again.
+  The resulting task must fit in the [server's request body limit](server.md#configuration).
 
 ## Index
 

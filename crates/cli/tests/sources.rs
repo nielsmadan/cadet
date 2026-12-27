@@ -1046,6 +1046,54 @@ fn source_add_and_edit_body_file_on_markdown_and_local_db_projects() {
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(err.contains(&format!("{key} was not changed")), "{err}");
         }
+
+        cadet(&m.mac())
+            .args([
+                "--project",
+                project,
+                "edit",
+                &key,
+                "--append-body-file",
+                "-",
+            ])
+            .write_stdin("Source note")
+            .assert()
+            .success();
+        let show = || -> Value {
+            serde_json::from_str(&ok(
+                &m.mac(),
+                &["--project", project, "show", &key, "--json"],
+            ))
+            .unwrap()
+        };
+        let appended = show();
+        assert_eq!(
+            appended["task"]["body"],
+            format!("{expected_body}\nSource note\n")
+        );
+        let replace = |revision: &str| {
+            cadet(&m.mac())
+                .args([
+                    "--project",
+                    project,
+                    "edit",
+                    &key,
+                    "--body-file",
+                    "-",
+                    "--if-revision",
+                    revision,
+                ])
+                .write_stdin(expected_body)
+                .assert()
+        };
+        replace(edited["revision"].as_str().unwrap())
+            .failure()
+            .stderr(predicates::str::contains(format!(
+                "cadet show {project}/{key} --json"
+            )));
+        assert_eq!(show(), appended);
+        replace(appended["revision"].as_str().unwrap()).success();
+        assert_eq!(show()["task"]["body"], expected_body);
     }
 }
 

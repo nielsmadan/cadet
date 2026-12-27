@@ -8,6 +8,7 @@ use serde_json::Value;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -1735,12 +1736,23 @@ enum WriteFault {
         admin_home: std::path::PathBuf,
         uid: String,
     },
+    AppendBeforeForward(std::path::PathBuf),
+    AppendAfterForwardAndDrop(std::path::PathBuf),
+}
+
+fn competing_append(home: &Path) {
+    cadet(home)
+        .args(["edit", "WRK-1", "--append-body-file", "-"])
+        .write_stdin("Concurrent note")
+        .assert()
+        .success();
 }
 
 struct FaultProxy {
     url: String,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    task_puts: Arc<AtomicUsize>,
 }
 
 impl FaultProxy {
@@ -1749,13 +1761,15 @@ impl FaultProxy {
         fault: WriteFault,
         remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> Self {
-        use std::io::{Read, Write};
+        use std::io::{BufRead, BufReader, Read, Write};
         let upstream = upstream_url.strip_prefix("http://").unwrap().to_string();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_loop = stop.clone();
+        let task_puts = Arc::new(AtomicUsize::new(0));
+        let task_puts_loop = task_puts.clone();
         let thread = std::thread::spawn(move || {
             let mut workers = Vec::new();
             while !stop_loop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1764,6 +1778,7 @@ impl FaultProxy {
                         let upstream = upstream.clone();
                         let remaining = remaining.clone();
                         let fault = fault.clone();
+                        let task_puts = task_puts_loop.clone();
                         workers.push(std::thread::spawn(move || {
                             let _ = client.set_nonblocking(false);
                             let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(2)));
@@ -1786,16 +1801,6 @@ impl FaultProxy {
                                 }
                             }
                             let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-                            let forward_buf = if head.to_ascii_lowercase().contains("\r\nconnection:")
-                            {
-                                buf.clone()
-                            } else {
-                                let mut out = Vec::with_capacity(buf.len() + 19);
-                                out.extend_from_slice(&buf[..header_end - 2]);
-                                out.extend_from_slice(b"Connection: close\r\n\r\n");
-                                out.extend_from_slice(&buf[header_end..]);
-                                out
-                            };
                             let content_len: usize = head
                                 .lines()
                                 .find_map(|l| {
@@ -1811,7 +1816,20 @@ impl FaultProxy {
                                     Ok(n) => buf.extend_from_slice(&tmp[..n]),
                                 }
                             }
+                            let forward_buf = if head.to_ascii_lowercase().contains("\r\nconnection:")
+                            {
+                                buf
+                            } else {
+                                let mut out = Vec::with_capacity(buf.len() + 19);
+                                out.extend_from_slice(&buf[..header_end - 2]);
+                                out.extend_from_slice(b"Connection: close\r\n\r\n");
+                                out.extend_from_slice(&buf[header_end..]);
+                                out
+                            };
                             let request_line = head.lines().next().unwrap_or("");
+                            if request_line.starts_with("PUT /v1/projects/") && request_line.contains("/tasks/") {
+                                task_puts.fetch_add(1, Ordering::Relaxed);
+                            }
                             let is_write = request_line.starts_with("PUT /v1/projects/")
                                 || request_line.starts_with("DELETE /v1/projects/");
                             let is_scan = request_line.starts_with("GET /v1/projects/")
@@ -1872,7 +1890,9 @@ impl FaultProxy {
                                         let _ = client.shutdown(std::net::Shutdown::Both);
                                         return;
                                     }
-                                    WriteFault::DropAfterForward => {
+                                    WriteFault::AppendBeforeForward(home) => competing_append(home),
+                                    WriteFault::DropAfterForward
+                                    | WriteFault::AppendAfterForwardAndDrop(_) => {
                                         if let Ok(mut server_stream) =
                                             std::net::TcpStream::connect(&upstream)
                                         {
@@ -1881,8 +1901,15 @@ impl FaultProxy {
                                             let _ = server_stream.set_read_timeout(Some(
                                                 std::time::Duration::from_secs(2),
                                             ));
-                                            let mut resp_buf = [0u8; 4096];
-                                            let _ = server_stream.read(&mut resp_buf);
+                                            let mut status = String::new();
+                                            let read = BufReader::new(server_stream)
+                                                .read_line(&mut status);
+                                            if let WriteFault::AppendAfterForwardAndDrop(home) = &fault
+                                            {
+                                                read.unwrap();
+                                                assert!(status.starts_with("HTTP/1.1 200"));
+                                                competing_append(home);
+                                            }
                                         }
                                         let _ = client.shutdown(std::net::Shutdown::Both);
                                         return;
@@ -1926,6 +1953,7 @@ impl FaultProxy {
             url: format!("http://{addr}"),
             stop,
             thread: Some(thread),
+            task_puts,
         }
     }
 }
@@ -1939,7 +1967,7 @@ impl Drop for FaultProxy {
     }
 }
 
-fn task_uid(home: &Path, key: &str) -> String {
+fn task_json(home: &Path, key: &str) -> Value {
     let out = cadet(home)
         .args(["show", key, "--json"])
         .assert()
@@ -1947,8 +1975,138 @@ fn task_uid(home: &Path, key: &str) -> String {
         .get_output()
         .stdout
         .clone();
-    let val: Value = serde_json::from_slice(&out).unwrap();
+    serde_json::from_slice(&out).unwrap()
+}
+
+fn task_uid(home: &Path, key: &str) -> String {
+    let val = task_json(home, key);
     val["task"]["uid"].as_str().unwrap().to_string()
+}
+
+struct BodyEditRace {
+    proxy: FaultProxy,
+    _server: LiveServer,
+    direct: tempfile::TempDir,
+    proxied: tempfile::TempDir,
+}
+
+impl BodyEditRace {
+    fn new(fault: impl FnOnce(std::path::PathBuf) -> WriteFault) -> Self {
+        let server = LiveServer::start();
+        setup_claimable_remote_project(&server.base_url);
+        let direct = tempfile::tempdir().unwrap();
+        let proxied = tempfile::tempdir().unwrap();
+        let proxy = FaultProxy::start(
+            &server.base_url,
+            fault(direct.path().to_path_buf()),
+            Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+        );
+        for (home, url) in [
+            (direct.path(), &server.base_url),
+            (proxied.path(), &proxy.url),
+        ] {
+            cadet(home)
+                .args([
+                    "project",
+                    "add",
+                    "work",
+                    "--backend",
+                    "remote",
+                    "--url",
+                    url,
+                    "--token",
+                    TEST_TOKEN,
+                ])
+                .assert()
+                .success();
+        }
+        cadet(direct.path())
+            .args(["add", "Target task | Original body"])
+            .assert()
+            .success();
+        Self {
+            proxy,
+            _server: server,
+            direct,
+            proxied,
+        }
+    }
+
+    fn append(&self) -> assert_cmd::assert::Assert {
+        cadet(self.proxied.path())
+            .args(["edit", "WRK-1", "--append-body-file", "-"])
+            .write_stdin("My note")
+            .assert()
+    }
+
+    fn shown(&self) -> Value {
+        task_json(self.direct.path(), "WRK-1")
+    }
+}
+
+#[test]
+fn remote_body_replacement_checks_revision_at_the_server_write() {
+    let race = BodyEditRace::new(WriteFault::AppendBeforeForward);
+    let initial = task_json(race.proxied.path(), "WRK-1");
+    let revision = initial["revision"].as_str().unwrap();
+    cadet(race.proxied.path())
+        .args([
+            "edit",
+            "WRK-1",
+            "--body-file",
+            "-",
+            "--if-revision",
+            revision,
+        ])
+        .write_stdin("Replacement")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cadet show WRK-1 --json"));
+
+    let current = race.shown();
+    assert_eq!(
+        current["task"]["body"],
+        "\nOriginal body\n\nConcurrent note\n"
+    );
+
+    let replacement = "Replacement".repeat(512);
+    cadet(race.proxied.path())
+        .args([
+            "edit",
+            "WRK-1",
+            "--body-file",
+            "-",
+            "--if-revision",
+            current["revision"].as_str().unwrap(),
+        ])
+        .write_stdin(replacement.clone())
+        .assert()
+        .success();
+    assert_eq!(race.shown()["task"]["body"], format!("\n{replacement}\n"));
+}
+
+#[test]
+fn remote_body_append_retries_a_definite_revision_conflict() {
+    let race = BodyEditRace::new(WriteFault::AppendBeforeForward);
+    race.append().success();
+    assert_eq!(
+        race.shown()["task"]["body"],
+        "\nOriginal body\n\nConcurrent note\n\nMy note\n"
+    );
+}
+
+#[test]
+fn remote_body_append_with_an_uncertain_answer_is_not_replayed() {
+    let race = BodyEditRace::new(WriteFault::AppendAfterForwardAndDrop);
+    race.append()
+        .failure()
+        .stderr(predicate::str::contains("the change may have been saved"))
+        .stderr(predicate::str::contains("cadet show WRK-1"));
+    assert_eq!(race.proxy.task_puts.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        race.shown()["task"]["body"],
+        "\nOriginal body\n\nMy note\n\nConcurrent note\n"
+    );
 }
 
 fn setup_claimable_remote_project(base_url: &str) {

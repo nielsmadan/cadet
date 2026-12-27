@@ -69,7 +69,7 @@ pub fn prepare(
         }
     }
     if let Some(path) = body_file.as_deref() {
-        let raw = crate::read_body_file(path)?;
+        let raw = crate::read_body_file(path, "--body-file")?;
         seed.body_from_file = Some(crate::format_body_file_text(&raw));
     }
     let stdin = std::io::stdin();

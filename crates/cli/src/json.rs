@@ -1,5 +1,7 @@
 use cadet_app::{CompletedParent, TaskHierarchy};
-use cadet_core::{Dependency, FieldValue, ParentLink, SubTaskCounts, SubTaskItem, Task, TaskKey};
+use cadet_core::{
+    Dependency, FieldValue, ParentLink, Revision, SubTaskCounts, SubTaskItem, Task, TaskKey,
+};
 use cadet_sources::ProjectNames;
 use cadet_store_sqlite::TaskSummary;
 use serde::Serialize;
@@ -81,6 +83,8 @@ pub struct ShowOutput {
     moved_from: Option<MovedFromOutput>,
     task: TaskOutput,
     #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cached: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     as_of: Option<String>,
@@ -94,10 +98,16 @@ impl ShowOutput {
             schema_version: SCHEMA_VERSION,
             moved_from: None,
             task,
+            revision: None,
             cached: None,
             as_of: None,
             warnings: Vec::new(),
         }
+    }
+
+    pub fn with_revision(mut self, revision: Revision) -> Self {
+        self.revision = Some(revision.as_str().to_string());
+        self
     }
 
     pub fn with_moved_from(mut self, names: &ProjectNames, key: &TaskKey) -> Self {
