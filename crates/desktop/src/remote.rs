@@ -191,6 +191,7 @@ pub struct RemoteNotice {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteState {
+    pub names: cadet_sources::ProjectNames,
     pub synced_ms: Option<i64>,
     pub listed: bool,
     pub problem: Option<RemoteProblem>,

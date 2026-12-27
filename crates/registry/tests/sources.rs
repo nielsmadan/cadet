@@ -1,4 +1,4 @@
-use cadet_registry::{BackendKind, CadetSource, Project, Registry};
+use cadet_registry::{BackendKind, CadetSource, Project, ProjectRename, Registry};
 use std::path::Path;
 
 fn load(home: &Path, config: &str) -> Registry {
@@ -16,6 +16,7 @@ fn source(url: &str) -> CadetSource {
         projects: None,
         exclude: Vec::new(),
         token_env: None,
+        renames: Default::default(),
     }
 }
 
@@ -51,6 +52,34 @@ fn a_bad_source_leaves_local_projects_and_other_sources_usable() {
         (
             "type = \"cadet\"\nurl = \"http://h\"\ntoken = \"hush\"",
             "cadet source token bad",
+        ),
+        (
+            "type = \"cadet\"\nurl = \"http://h\"\nrename = \"work\"",
+            "`rename` must be a table",
+        ),
+        (
+            "type = \"cadet\"\nurl = \"http://h\"\nrename.work.prefix = \"  \"",
+            "`rename.work`: `prefix` must not be empty",
+        ),
+        (
+            "type = \"cadet\"\nurl = \"http://h\"\nrename.work.prefix = \"own/OWN\"",
+            "use a prefix without `/`, whitespace or control characters",
+        ),
+        (
+            "type = \"cadet\"\nurl = \"http://h\"\nrename.work.prefix = \"DAY PLAN\"",
+            "use a prefix without `/`, whitespace or control characters",
+        ),
+        (
+            "type = \"cadet\"\nurl = \"http://h\"\nrename.work.prefix = \"DAY\\u001BPLAN\"",
+            "use a prefix without `/`, whitespace or control characters",
+        ),
+        (
+            "type = \"cadet\"\nurl = \"http://h\"\nrename.work.name = 1",
+            "`rename.work`: `name` must be a string",
+        ),
+        (
+            "type = \"cadet\"\nurl = \"http://h\"\nrename.\"a/b\".prefix = \"A\"",
+            "invalid project id",
         ),
     ];
     for (entry, expected) in cases {
@@ -274,6 +303,7 @@ fn put_source_round_trips_wildcards_and_exclude() {
         projects: Some(vec!["*".into()]),
         exclude: vec!["private-*".into()],
         token_env: None,
+        renames: Default::default(),
     };
     reg.update(|reg| reg.put_source("studio", &src, false))
         .unwrap();
@@ -287,4 +317,65 @@ fn put_source_round_trips_wildcards_and_exclude() {
     let text = saved(home.path());
     assert!(!text.contains("exclude"), "{text}");
     assert!(!text.contains("projects"), "{text}");
+}
+
+#[test]
+fn a_rename_is_per_project_and_survives_replacing_the_source() {
+    let home = tempfile::tempdir().unwrap();
+    let mut reg = load(
+        home.path(),
+        "[sources.office]\ntype = \"cadet\"\nurl = \"http://h\"\n\
+         [sources.office.rename.\"work.a\"]\nname = 'Work' # my name\ncolour = 'blue'\n\
+         [sources.other]\ntype = \"cadet\"\nurl = \"http://h\"\n\
+         [sources.other.rename.\"work.a\"]\nprefix = 'OTHER'\n",
+    );
+    let id = "office/work.a";
+    let rename = ProjectRename {
+        prefix: Some("DESK".into()),
+        name: Some("Work".into()),
+    };
+    reg.update(|reg| reg.put_rename(id, &rename)).unwrap();
+    let mut replacement = source("http://h");
+    replacement.exclude = vec!["work.*".into()];
+    reg.update(|reg| reg.put_source("office", &replacement, true))
+        .unwrap();
+    assert_eq!(reg.project_rename(id), None);
+    reg.update(|reg| reg.put_source("office", &source("http://h"), true))
+        .unwrap();
+    let reloaded = Registry::load_from(home.path().to_path_buf()).unwrap();
+    assert_eq!(reloaded.project_rename(id), Some(&rename));
+    assert_eq!(
+        reloaded
+            .project_rename("other/work.a")
+            .unwrap()
+            .prefix
+            .as_deref(),
+        Some("OTHER")
+    );
+    assert!(saved(home.path()).contains("name = 'Work' # my name"));
+    reg.update(|reg| reg.put_rename(id, &ProjectRename::default()))
+        .unwrap();
+    assert!(saved(home.path()).contains("colour = 'blue'"));
+    assert_eq!(reg.project_rename(id).unwrap(), &ProjectRename::default());
+}
+
+#[test]
+fn a_source_in_an_inline_table_can_gain_and_lose_a_rename() {
+    let home = tempfile::tempdir().unwrap();
+    let mut reg = load(
+        home.path(),
+        "sources = { office = { type = 'cadet', url = 'http://h' } }\n",
+    );
+    let rename = ProjectRename {
+        prefix: Some("DAY".into()),
+        name: None,
+    };
+    reg.update(|reg| reg.put_rename("office/work", &rename))
+        .unwrap();
+    let reloaded = Registry::load_from(home.path().to_path_buf()).unwrap();
+    assert_eq!(reloaded.project_rename("office/work"), Some(&rename));
+    reg.update(|reg| reg.put_rename("office/work", &ProjectRename::default()))
+        .unwrap();
+    let reloaded = Registry::load_from(home.path().to_path_buf()).unwrap();
+    assert_eq!(reloaded.project_rename("office/work"), None);
 }

@@ -554,8 +554,10 @@ impl App {
             if let Some(number) = before.get(&change.uid).filter(|n| **n != change.to.number) {
                 let given_away = TaskKey::new(change.to.prefix.clone(), *number);
                 self.warn(format!(
-                    "{given_away} was given to another task — `{}` is now {}",
-                    change.path, change.to
+                    "{} was given to another task — `{}` is now {}",
+                    self.display_key(&given_away),
+                    change.path,
+                    self.display_key(&change.to)
                 ));
             }
         }
@@ -642,7 +644,7 @@ impl App {
                 self.warn(unresolvable_duplicate_warning(
                     group.floor,
                     needed,
-                    &group.key,
+                    &self.display_key(&group.key),
                     &member.task.title,
                 ));
             }
@@ -651,6 +653,25 @@ impl App {
 
     pub fn project(&self) -> &str {
         &self.project
+    }
+
+    pub fn foreign_reader(&self) -> Option<&dyn crate::ForeignProjectReader> {
+        self.foreign_reader.as_deref()
+    }
+
+    pub(crate) fn display_key<'a>(&self, key: &'a TaskKey) -> std::borrow::Cow<'a, TaskKey> {
+        self.display_key_in(&self.project, key)
+    }
+
+    pub(crate) fn display_key_in<'a>(
+        &self,
+        project: &str,
+        key: &'a TaskKey,
+    ) -> std::borrow::Cow<'a, TaskKey> {
+        match self.foreign_reader() {
+            Some(reader) => reader.display_key(project, key),
+            None => std::borrow::Cow::Borrowed(key),
+        }
     }
 
     /// Takes and clears every warning queued since the last drain. Intended
@@ -1889,7 +1910,7 @@ impl App {
             if !keys.insert(task.key.clone()) {
                 hidden.push(duplicate_key_warning(
                     key_claims.get(&task.key).copied().unwrap_or(2),
-                    &task.key,
+                    &self.display_key(&task.key),
                     &task.title,
                 ));
                 continue;

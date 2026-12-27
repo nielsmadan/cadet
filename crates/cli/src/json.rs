@@ -1,5 +1,6 @@
 use cadet_app::{CompletedParent, TaskHierarchy};
-use cadet_core::{Dependency, FieldValue, ParentLink, SubTaskCounts, SubTaskItem, Task};
+use cadet_core::{Dependency, FieldValue, ParentLink, SubTaskCounts, SubTaskItem, Task, TaskKey};
+use cadet_sources::ProjectNames;
 use cadet_store_sqlite::TaskSummary;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -38,9 +39,39 @@ impl ListOutput {
 }
 
 #[derive(Serialize)]
+pub(crate) struct KeyOutput {
+    pub(crate) key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) server_key: Option<String>,
+}
+
+impl KeyOutput {
+    pub(crate) fn new(names: &ProjectNames, key: &TaskKey) -> Self {
+        Self::in_project(names, &names.id, key)
+    }
+
+    fn in_project(names: &ProjectNames, project: &str, key: &TaskKey) -> Self {
+        let client = names.client_key_in(project, key);
+        Self {
+            key: client.to_string(),
+            server_key: (client.as_ref() != key).then(|| key.to_string()),
+        }
+    }
+
+    pub(crate) fn from_text(names: &ProjectNames, project: Option<&str>, raw: &str) -> Self {
+        let client = names.client_key_text(project, raw);
+        Self {
+            server_key: (client != raw).then(|| raw.to_string()),
+            key: client.into_owned(),
+        }
+    }
+}
+
+#[derive(Serialize)]
 pub struct MovedFromOutput {
-    pub project: String,
-    pub key: String,
+    project: String,
+    #[serde(flatten)]
+    key: KeyOutput,
 }
 
 #[derive(Serialize)]
@@ -69,8 +100,11 @@ impl ShowOutput {
         }
     }
 
-    pub fn with_moved_from(mut self, project: String, key: String) -> Self {
-        self.moved_from = Some(MovedFromOutput { project, key });
+    pub fn with_moved_from(mut self, names: &ProjectNames, key: &TaskKey) -> Self {
+        self.moved_from = Some(MovedFromOutput {
+            project: names.id.clone(),
+            key: KeyOutput::new(names, key),
+        });
         self
     }
 
@@ -85,8 +119,11 @@ impl ShowOutput {
 #[derive(Serialize)]
 pub struct TaskSummaryOutput {
     project: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_name: Option<String>,
     uid: String,
-    key: String,
+    #[serde(flatten)]
+    key: KeyOutput,
     title: String,
     state: String,
     updated: Option<String>,
@@ -102,15 +139,16 @@ pub struct TaskSummaryOutput {
 
 impl TaskSummaryOutput {
     pub fn from_summary(
-        project: &str,
+        names: &ProjectNames,
         task: &TaskSummary,
         dependencies: &[Dependency],
         counts: Option<SubTaskCounts>,
     ) -> Self {
         Self {
-            project: project.to_string(),
+            project: names.id.clone(),
+            project_name: names.name().map(str::to_string),
             uid: task.uid.clone(),
-            key: task.key.to_string(),
+            key: KeyOutput::new(names, &task.key),
             title: task.title.clone(),
             state: task.state.clone(),
             updated: task.updated.clone(),
@@ -118,11 +156,14 @@ impl TaskSummaryOutput {
             due: task.due.clone(),
             tags: task.tags.clone(),
             fields: fields(&task.fields),
-            depends_on: dependencies.iter().map(DependencyOutput::from).collect(),
+            depends_on: dependencies
+                .iter()
+                .map(|d| DependencyOutput::new(names, d))
+                .collect(),
             waits: dependencies
                 .iter()
                 .filter(|d| d.reason.is_some())
-                .map(DependencyOutput::from)
+                .map(|d| DependencyOutput::new(names, d))
                 .collect(),
             sub_tasks: counts
                 .filter(|c| c.total > 0)
@@ -134,8 +175,11 @@ impl TaskSummaryOutput {
 #[derive(Serialize)]
 pub struct TaskOutput {
     project: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_name: Option<String>,
     uid: String,
-    key: String,
+    #[serde(flatten)]
+    key: KeyOutput,
     title: String,
     state: String,
     priority: String,
@@ -153,46 +197,62 @@ pub struct TaskOutput {
     created: String,
     updated: String,
     renumbered_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_renumbered_from: Option<String>,
     possible_duplicate_of: Option<String>,
     body: String,
 }
 
 impl TaskOutput {
     pub fn from_task(
-        project: &str,
+        names: &ProjectNames,
         task: &Task,
         dependencies: &[Dependency],
         hierarchy: Option<&TaskHierarchy>,
     ) -> Self {
+        let from = task
+            .renumbered_from
+            .as_ref()
+            .map(|key| KeyOutput::new(names, key));
         Self {
-            project: project.to_string(),
+            project: names.id.clone(),
+            project_name: names.name().map(str::to_string),
             uid: task.uid.as_str().to_string(),
-            key: task.key.to_string(),
+            key: KeyOutput::new(names, &task.key),
             title: task.title.clone(),
             state: task.state.clone(),
             priority: task.priority.as_str().to_string(),
             due: task.due.clone(),
             tags: task.tags.clone(),
             fields: fields(&task.fields),
-            depends_on: dependencies.iter().map(DependencyOutput::from).collect(),
+            depends_on: dependencies
+                .iter()
+                .map(|d| DependencyOutput::new(names, d))
+                .collect(),
             waits: dependencies
                 .iter()
                 .filter(|d| d.reason.is_some())
-                .map(DependencyOutput::from)
+                .map(|d| DependencyOutput::new(names, d))
                 .collect(),
             parent: hierarchy
                 .and_then(|h| h.parent.as_ref())
-                .map(ParentOutput::from),
+                .map(|parent| ParentOutput::new(names, parent)),
             sub_tasks: hierarchy
                 .and_then(|h| h.counts)
                 .filter(|c| c.total > 0)
                 .map(SubTaskCountsOutput::from),
             children: hierarchy
-                .map(|h| h.sub_tasks.iter().map(SubTaskOutput::from).collect())
+                .map(|h| {
+                    h.sub_tasks
+                        .iter()
+                        .map(|child| SubTaskOutput::new(names, child))
+                        .collect()
+                })
                 .unwrap_or_default(),
             created: task.created.to_string(),
             updated: task.updated.to_string(),
-            renumbered_from: task.renumbered_from.as_ref().map(ToString::to_string),
+            renumbered_from: from.as_ref().map(|k| k.key.clone()),
+            server_renumbered_from: from.and_then(|k| k.server_key),
             possible_duplicate_of: task
                 .possible_duplicate_of
                 .as_ref()
@@ -212,18 +272,24 @@ pub struct StateChangeOutput {
 }
 
 impl StateChangeOutput {
-    pub fn new(report: &cadet_app::StateChangeReport) -> Self {
+    pub fn new(names: &ProjectNames, report: &cadet_app::StateChangeReport) -> Self {
+        let task = |task: &Task| StateChangeTask {
+            uid: task.uid.as_str().to_string(),
+            key: KeyOutput::new(names, &task.key),
+            title: task.title.clone(),
+            state: task.state.clone(),
+        };
         Self {
             schema_version: SCHEMA_VERSION,
-            tasks: report.tasks.iter().map(StateChangeTask::from).collect(),
+            tasks: report.tasks.iter().map(task).collect(),
             unblocked: report
                 .unblocked
                 .as_ref()
-                .map(|tasks| tasks.iter().map(StateChangeTask::from).collect()),
+                .map(|tasks| tasks.iter().map(task).collect()),
             parents_completed: report
                 .completed_parents
                 .iter()
-                .map(CompletedParentOutput::from)
+                .map(|parent| CompletedParentOutput::new(names, parent))
                 .collect(),
         }
     }
@@ -235,18 +301,25 @@ pub struct ParentOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<String>,
     key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_key: Option<String>,
     title: Option<String>,
     state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
 }
 
-impl From<&ParentLink> for ParentOutput {
-    fn from(value: &ParentLink) -> Self {
+impl ParentOutput {
+    pub(crate) fn new(names: &ProjectNames, value: &ParentLink) -> Self {
+        let key = value
+            .key
+            .as_deref()
+            .map(|raw| KeyOutput::from_text(names, value.project.as_deref(), raw));
         Self {
             uid: value.uid.clone(),
             project: value.project.clone(),
-            key: value.key.clone(),
+            key: key.as_ref().map(|key| key.key.clone()),
+            server_key: key.and_then(|key| key.server_key),
             title: value.title.clone(),
             state: value.state.clone(),
             reason: value.reason,
@@ -276,18 +349,19 @@ struct SubTaskOutput {
     uid: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<String>,
-    key: String,
+    #[serde(flatten)]
+    key: KeyOutput,
     title: String,
     state: String,
     is_terminal: bool,
 }
 
-impl From<&SubTaskItem> for SubTaskOutput {
-    fn from(value: &SubTaskItem) -> Self {
+impl SubTaskOutput {
+    fn new(names: &ProjectNames, value: &SubTaskItem) -> Self {
         Self {
             uid: value.uid.clone(),
             project: value.project.clone(),
-            key: value.key.clone(),
+            key: KeyOutput::from_text(names, value.project.as_deref(), &value.key),
             title: value.title.clone(),
             state: value.state.clone(),
             is_terminal: value.is_terminal,
@@ -300,17 +374,22 @@ struct CompletedParentOutput {
     uid: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<String>,
-    key: String,
+    #[serde(flatten)]
+    key: KeyOutput,
     title: String,
     state: String,
 }
 
-impl From<&CompletedParent> for CompletedParentOutput {
-    fn from(value: &CompletedParent) -> Self {
+impl CompletedParentOutput {
+    fn new(names: &ProjectNames, value: &CompletedParent) -> Self {
         Self {
             uid: value.uid.as_str().to_string(),
             project: value.project.clone(),
-            key: value.key.to_string(),
+            key: KeyOutput::in_project(
+                names,
+                value.project.as_deref().unwrap_or(&names.id),
+                &value.key,
+            ),
             title: value.title.clone(),
             state: value.state.clone(),
         }
@@ -320,20 +399,10 @@ impl From<&CompletedParent> for CompletedParentOutput {
 #[derive(Serialize)]
 struct StateChangeTask {
     uid: String,
-    key: String,
+    #[serde(flatten)]
+    key: KeyOutput,
     title: String,
     state: String,
-}
-
-impl From<&Task> for StateChangeTask {
-    fn from(task: &Task) -> Self {
-        Self {
-            uid: task.uid.as_str().to_string(),
-            key: task.key.to_string(),
-            title: task.title.clone(),
-            state: task.state.clone(),
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -342,17 +411,21 @@ struct DependencyOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<String>,
     key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_key: Option<String>,
     title: Option<String>,
     state: Option<String>,
     reason: Option<&'static str>,
 }
 
-impl From<&Dependency> for DependencyOutput {
-    fn from(value: &Dependency) -> Self {
+impl DependencyOutput {
+    fn new(names: &ProjectNames, value: &Dependency) -> Self {
+        let key = names.dependency_key(value);
         Self {
             uid: value.uid.clone(),
             project: value.project.clone(),
-            key: value.key.clone(),
+            server_key: (key != value.key).then(|| value.key.clone()).flatten(),
+            key,
             title: value.title.clone(),
             state: value.state.clone(),
             reason: value.reason,

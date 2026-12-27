@@ -232,14 +232,24 @@ impl LoadedHierarchy {
     }
 }
 
-fn format_task_label(project: Option<&str>, key: &str) -> String {
+fn format_task_label(app: &App, project: Option<&str>, key: &str) -> String {
+    let key = TaskKey::parse(key)
+        .map(|key| {
+            app.display_key_in(project.unwrap_or(app.project()), &key)
+                .to_string()
+        })
+        .unwrap_or_else(|| key.to_string());
     match project {
         Some(p) => format!("{p}/{key}"),
-        None => key.to_string(),
+        None => key,
     }
 }
 
-fn close_force_command(parent_key: &TaskKey, to_state: &str) -> String {
+fn close_force_command(app: &App, parent_key: &TaskKey, to_state: &str) -> String {
+    let parent_key = match app.foreign_reader() {
+        Some(reader) => reader.key_for_command(app.project(), parent_key),
+        None => parent_key.to_string(),
+    };
     if to_state == "done" {
         format!("cadet done {parent_key} --force")
     } else if to_state
@@ -254,11 +264,10 @@ fn close_force_command(parent_key: &TaskKey, to_state: &str) -> String {
 
 fn format_open_sub_tasks_error(
     parent_key: &TaskKey,
-    to_state: &str,
+    force_cmd: &str,
     served_open: &[String],
     has_unserved_open: bool,
 ) -> String {
-    let force_cmd = close_force_command(parent_key, to_state);
     let mut parts: Vec<String> = served_open.iter().take(10).cloned().collect();
     if served_open.len() > 10 {
         parts.push(format!("and {} more", served_open.len() - 10));
@@ -323,13 +332,14 @@ impl App {
         let mut task = self.get_to_change(key)?;
         if task.key != *key {
             return Err(AppError::Refused(format!(
-                "{key} is being renumbered; retry after reconciliation"
+                "{} is being renumbered; retry after reconciliation",
+                self.display_key(key)
             )));
         }
         if self.backend.has_unrecognized_parent(task.uid.clone())? {
+            let shown = self.display_key(&task.key);
             return Err(AppError::Refused(format!(
-                "{} already has a non-task `parent` line in frontmatter; rename or remove it with `cadet edit {}` first",
-                task.key, task.key
+                "{shown} already has a non-task `parent` line in frontmatter; rename or remove it with `cadet edit {shown}` first"
             )));
         }
         let cfg = self.backend.load_project()?;
@@ -380,14 +390,15 @@ impl App {
         let mut task = self.get_to_change(key)?;
         if task.key != *key {
             return Err(AppError::Refused(format!(
-                "{key} is being renumbered; retry after reconciliation"
+                "{} is being renumbered; retry after reconciliation",
+                self.display_key(key)
             )));
         }
         if task.parent.is_none() {
             if self.backend.has_unrecognized_parent(task.uid.clone())? {
+                let shown = self.display_key(&task.key);
                 return Err(AppError::Refused(format!(
-                    "{} has a non-task `parent` line that Cadet does not manage — edit it with `cadet edit {}`",
-                    task.key, task.key
+                    "{shown} has a non-task `parent` line that Cadet does not manage — edit it with `cadet edit {shown}`"
                 )));
             }
             return Ok(task);
@@ -418,6 +429,7 @@ impl App {
         cfg: &ProjectConfig,
         on_server: bool,
     ) -> Result<Option<(String, String)>, AppError> {
+        let child_key = self.display_key(child_key);
         if child_uid == parent_uid {
             return Err(AppError::Refused(format!(
                 "{child_key} cannot be its own parent"
@@ -603,7 +615,8 @@ impl App {
             )));
         };
 
-        let parent_label = format_task_label(parent_proj.as_deref(), &parent_task.key.to_string());
+        let parent_label =
+            format_task_label(self, parent_proj.as_deref(), &parent_task.key.to_string());
 
         let mut seen = HashSet::new();
         seen.insert(child_uid.clone());
@@ -1355,8 +1368,9 @@ impl App {
                         Ok(snap) => {
                             if !snap.complete {
                                 if has_known_link {
-                                    let key = &closing[0].key;
-                                    let force_cmd = close_force_command(key, to_state);
+                                    let key = self.display_key(&closing[0].key);
+                                    let force_cmd =
+                                        close_force_command(self, &closing[0].key, to_state);
                                     if on_server && !is_served {
                                         return Err(AppError::Refused(format!(
                                             "cannot close {key}: cannot check sub-tasks in another project not shared by this server — run `{force_cmd}` to close anyway"
@@ -1389,8 +1403,9 @@ impl App {
                         }
                         Err(err) => {
                             if has_known_link {
-                                let key = &closing[0].key;
-                                let force_cmd = close_force_command(key, to_state);
+                                let key = self.display_key(&closing[0].key);
+                                let force_cmd =
+                                    close_force_command(self, &closing[0].key, to_state);
                                 if on_server && !is_served {
                                     return Err(AppError::Refused(format!(
                                         "cannot close {key}: cannot check sub-tasks in another project not shared by this server — run `{force_cmd}` to close anyway"
@@ -1435,7 +1450,7 @@ impl App {
                 .map(|item| {
                     format!(
                         "{} ({})",
-                        format_task_label(item.project.as_deref(), &item.key),
+                        format_task_label(self, item.project.as_deref(), &item.key),
                         item.state
                     )
                 })
@@ -1468,22 +1483,22 @@ impl App {
 
             if !served_open.is_empty() || has_unserved_open {
                 return Err(AppError::Refused(format_open_sub_tasks_error(
-                    &task.key,
-                    to_state,
+                    &self.display_key(&task.key),
+                    &close_force_command(self, &task.key, to_state),
                     &served_open,
                     has_unserved_open,
                 )));
             }
             if !local_complete && graph.counts(task.uid.as_str()).total > 0 {
-                let force_cmd = close_force_command(&task.key, to_state);
+                let key = self.display_key(&task.key);
+                let force_cmd = close_force_command(self, &task.key, to_state);
                 let suffix = if on_server {
                     String::new()
                 } else {
                     local_incomplete_suffix.clone()
                 };
                 return Err(AppError::Refused(format!(
-                    "cannot close {}: incomplete project snapshot{suffix} — run `{force_cmd}` to close anyway",
-                    task.key
+                    "cannot close {key}: incomplete project snapshot{suffix} — run `{force_cmd}` to close anyway"
                 )));
             }
         }
@@ -1510,7 +1525,7 @@ impl App {
             };
             return Err(AppError::Refused(format!(
                 "cannot delete {}: incomplete project snapshot{suffix} — cannot verify sub-tasks",
-                tasks[0].key
+                self.display_key(&tasks[0].key)
             )));
         }
 
@@ -1524,7 +1539,7 @@ impl App {
                     .entry(p.as_str().to_string())
                     .or_default()
                     .0
-                    .push(t.key.to_string());
+                    .push(self.display_key(&t.key).to_string());
             }
         }
         for (path, p) in &local_unidentified_parents {
@@ -1557,7 +1572,10 @@ impl App {
                         if unserved {
                             entry.1 += 1;
                         } else {
-                            entry.0.push(format!("{proj_id}/{}", t.key));
+                            entry.0.push(format!(
+                                "{proj_id}/{}",
+                                self.display_key_in(proj_id, &t.key)
+                            ));
                         }
                     }
                 }
@@ -1592,14 +1610,14 @@ impl App {
                 if served_children.is_empty() {
                     return Err(AppError::Refused(format!(
                         "cannot delete {}: it has sub-task(s) in another project not shared by this server",
-                        task.key
+                        self.display_key(&task.key)
                     )));
                 }
                 let mut sorted = served_children.clone();
                 sorted.sort();
                 return Err(AppError::Refused(format!(
                     "cannot delete {}: it has sub-task(s): {} — remove or re-parent them first",
-                    task.key,
+                    self.display_key(&task.key),
                     sorted.join(", ")
                 )));
             }

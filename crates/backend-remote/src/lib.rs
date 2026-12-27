@@ -53,6 +53,7 @@ pub struct RemoteServer {
     agent: Agent,
     base_url: String,
     token: String,
+    label_messages: bool,
 }
 
 #[derive(Clone)]
@@ -65,7 +66,10 @@ pub struct RemoteBackend {
     warnings: Arc<Mutex<Vec<String>>>,
     read_timeout: Option<Duration>,
     last_scan_meta: Arc<Mutex<cadet_core::ScanSubTaskMeta>>,
+    display_key: Option<DisplayKey>,
 }
+
+type DisplayKey = Arc<dyn Fn(&TaskKey) -> String + Send + Sync>;
 
 impl fmt::Debug for RemoteServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -108,6 +112,7 @@ impl RemoteServer {
             agent: Self::agent(&base_url, || {}),
             base_url,
             token,
+            label_messages: false,
         })
     }
 
@@ -143,7 +148,10 @@ impl RemoteServer {
         let project_id = project_id.into();
         validate_project_id(&project_id).map_err(BackendError::Io)?;
         Ok(RemoteBackend {
-            server: self.clone(),
+            server: Self {
+                label_messages: false,
+                ..self.clone()
+            },
             project_id,
             config_cache: Arc::new(RwLock::new(None)),
             checks_operations: Arc::new(AtomicBool::new(false)),
@@ -151,6 +159,7 @@ impl RemoteServer {
             warnings: Arc::default(),
             read_timeout: None,
             last_scan_meta: Arc::default(),
+            display_key: None,
         })
     }
 
@@ -228,16 +237,28 @@ impl RemoteServer {
 
     fn format_fallback_message(&self, status: u16, body: &[u8]) -> String {
         let text = String::from_utf8_lossy(body);
-        let redacted = self.one_line(&text);
+        let redacted = self.redacted_line(&text);
         if redacted.is_empty() {
             return format!("HTTP {status}");
         }
         let truncated: String = redacted.chars().take(MAX_ERROR_SNIPPET_CHARS).collect();
-        format!("HTTP {status}: {truncated}")
+        format!("HTTP {status}: {}", self.server_message(truncated))
     }
 
     fn one_line(&self, msg: &str) -> String {
+        self.server_message(self.redacted_line(msg))
+    }
+
+    fn redacted_line(&self, msg: &str) -> String {
         self.redact(&msg.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+
+    fn server_message(&self, text: String) -> String {
+        if self.label_messages && !text.is_empty() {
+            format!("the server says: \"{text}\"")
+        } else {
+            text
+        }
     }
 
     fn redact(&self, msg: &str) -> String {
@@ -299,6 +320,23 @@ impl RemoteBackend {
 
     pub fn server(&self) -> &RemoteServer {
         &self.server
+    }
+
+    pub fn with_client_messages(
+        mut self,
+        display_key: impl Fn(&TaskKey) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.server.label_messages = true;
+        self.display_key = Some(Arc::new(display_key));
+        self
+    }
+
+    fn uncertain_put(&self, error: BackendError, key: &TaskKey) -> BackendError {
+        let shown = self
+            .display_key
+            .as_ref()
+            .map_or_else(|| key.to_string(), |display| display(key));
+        uncertain_put_error(error, &shown)
     }
 
     // Runs `then` once, when the server has accepted the token. A note it returns becomes a warning.
@@ -835,7 +873,7 @@ impl Backend for RemoteBackend {
                     if let Some(rev) = self.confirm_put(&task, is_transfer) {
                         return Ok(rev);
                     }
-                    return Err(uncertain_put_error(mapped, &task.key));
+                    return Err(self.uncertain_put(mapped, &task.key));
                 }
                 return Err(mapped);
             }
@@ -852,7 +890,7 @@ impl Backend for RemoteBackend {
                 if status == 503 && serde_json::from_slice::<ErrorResponse>(&bytes).is_ok() {
                     return Err(mapped);
                 }
-                return Err(uncertain_put_error(mapped, &task.key));
+                return Err(self.uncertain_put(mapped, &task.key));
             }
             return Err(mapped);
         }
@@ -864,7 +902,7 @@ impl Backend for RemoteBackend {
                 if let Some(rev) = self.confirm_put(&task, is_transfer) {
                     return Ok(rev);
                 }
-                Err(uncertain_put_error(mapped, &task.key))
+                Err(self.uncertain_put(mapped, &task.key))
             }
         }
     }
@@ -1361,7 +1399,7 @@ fn error_reason(err: BackendError) -> String {
     }
 }
 
-fn uncertain_put_error(err: BackendError, key: &TaskKey) -> BackendError {
+fn uncertain_put_error(err: BackendError, key: &str) -> BackendError {
     BackendError::Unavailable(format!(
         "{}; the change may have been saved — check with `cadet show {key}`",
         error_reason(err)
@@ -1429,6 +1467,27 @@ mod tests {
             server.error_for_status(503, proxy_body),
             BackendError::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn server_messages_keep_their_keys_and_their_error_classification() {
+        let backend = RemoteBackend::new("http://127.0.0.1:8080", "work", "secret")
+            .unwrap()
+            .with_client_messages(|key| format!("desk/{}", key.number));
+        let body = br#"{"code":"conflict","message":"WRK-4 refers to WRK-2: secret"}"#;
+        let error = backend.classify_error_status(409, body, false);
+        assert!(matches!(error, BackendError::Refused(_)));
+        assert_eq!(
+            error.to_string(),
+            "the server says: \"WRK-4 refers to WRK-2: [REDACTED]\""
+        );
+        let unrenamed = backend.server().project("other").unwrap();
+        assert_eq!(
+            unrenamed
+                .classify_error_status(409, body, false)
+                .to_string(),
+            "WRK-4 refers to WRK-2: [REDACTED]"
+        );
     }
 
     #[test]
@@ -1501,10 +1560,8 @@ mod tests {
 
     #[test]
     fn uncertain_errors_do_not_double_prefix_unavailable() {
-        let put_err = uncertain_put_error(
-            BackendError::Unavailable("timeout: global".into()),
-            &TaskKey::new("WRK", 1),
-        );
+        let put_err =
+            uncertain_put_error(BackendError::Unavailable("timeout: global".into()), "WRK-1");
         assert_eq!(
             put_err.to_string(),
             "backend unavailable: timeout: global; the change may have been saved — check with `cadet show WRK-1`"

@@ -34,8 +34,7 @@ use crate::remote::{RemoteProblem, SaveClaim, SourceForm};
 use crate::service::{
     CadetService, CadetWorker, CreateDraft, ExternalMergeError, PreparedExternalEdit,
     ProjectSnapshot, ServiceError, SourceLoad, TagChange, TaskRef, UndoAnswer, UndoOutcome,
-    UndoQuestion, WorkerCommand, WorkerEnqueue, WorkerEvent, now_ms, project_display_name,
-    today_local,
+    UndoQuestion, WorkerCommand, WorkerEnqueue, WorkerEvent, now_ms, today_local,
 };
 use crate::shortcuts::{
     AppAction, CTX_APP, CTX_DETAIL, CTX_LIST, CommandContext, DetailAction, GlobalAction,
@@ -2371,11 +2370,10 @@ impl CadetWindow {
             .iter()
             .map(|proj| CreateProjectOption {
                 id: proj.project.id.clone(),
-                name: project_display_name(&proj.project, proj.config.as_ref()),
+                name: proj.display_name(),
                 prefix: proj
-                    .config
-                    .as_ref()
-                    .map(|c| c.prefix.clone())
+                    .prefix()
+                    .map(str::to_string)
                     .unwrap_or_else(|| proj.project.id.clone()),
                 backend: proj.project.backend,
                 config: proj.config.clone(),
@@ -5270,7 +5268,7 @@ impl CadetWindow {
     fn project_label(&self, project_id: &str) -> String {
         self.model
             .project_snapshot(project_id)
-            .map(|p| project_display_name(&p.project, p.config.as_ref()))
+            .map(ProjectSnapshot::display_name)
             .unwrap_or_else(|| project_id.to_string())
     }
 
@@ -10609,6 +10607,7 @@ type = "list<string>"
             known_paths: HashSet::new(),
             db_stamp: None,
             remote: Some(crate::remote::RemoteState {
+                names: Default::default(),
                 synced_ms: Some(1000),
                 listed: true,
                 problem,

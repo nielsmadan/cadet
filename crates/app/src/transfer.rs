@@ -1431,14 +1431,20 @@ pub fn reverse_transfer_notice_with_remote(
 ) -> String {
     let keys_arg: String = to_keys
         .iter()
-        .map(TaskKey::to_string)
+        .map(|key| {
+            if side == "source" && target_is_remote {
+                format!("{to_project}/{key}")
+            } else {
+                key.to_string()
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let quoted_to = shell_quote_arg(to_project);
     let quoted_from = shell_quote_arg(from_project);
     match side {
         "source" if target_is_remote => format!(
-            "the last change transferred task(s) to `{to_project}` and cannot be undone here — remove or move {keys_arg} on `{to_project}` manually if needed"
+            "the last change transferred task(s) to `{to_project}` and cannot be undone here — remove or move {keys_arg} manually if needed"
         ),
         "source" => format!(
             "the last change transferred task(s) to `{to_project}` and cannot be undone here — run `cadet --project {quoted_to} transfer {keys_arg} --to {quoted_from}` to move them back"
@@ -1455,6 +1461,9 @@ pub trait TransferRunner {
     fn with_target<T>(&self, f: impl FnOnce(&App) -> Result<T, AppError>) -> Result<T, AppError>;
     fn target_config(&self) -> Option<&ProjectConfig> {
         None
+    }
+    fn display_target_key<'a>(&self, key: &'a TaskKey) -> std::borrow::Cow<'a, TaskKey> {
+        std::borrow::Cow::Borrowed(key)
     }
     fn lock_transfer(&self) -> Result<Box<dyn std::any::Any>, AppError> {
         lock_transfer_fallback(self.transfers_dir())
@@ -2530,7 +2539,10 @@ fn execute_one_local_locked(
                 {
                     return Err(AppError::Refused(format!(
                         "both `{}/{}` and `{}/{}` changed while transfer was open — nothing was deleted; resolve the difference manually and remove one copy",
-                        plan.from_project, item.from_key, plan.to_project, current_target.key
+                        plan.from_project,
+                        item.from_key,
+                        plan.to_project,
+                        runner.display_target_key(&current_target.key)
                     )));
                 }
                 if recomputed.has_blockers() {
@@ -2799,10 +2811,11 @@ pub fn cancel_open_transfer_with_options(
                 {
                     let actual = target_key.as_ref().expect("checked is_some");
                     return Err(AppError::Refused(format!(
-                        "cannot cancel {}: target copy `{}/{}` may come from another move (this transfer reserved {rk}) — finish with `{}` or close without touching the target with `{}`",
+                        "cannot cancel {}: target copy `{}/{}` may come from another move (this transfer reserved {}) — finish with `{}` or close without touching the target with `{}`",
                         intent.source_key,
                         intent.target_project,
-                        actual,
+                        runner.display_target_key(actual),
+                        runner.display_target_key(&rk),
                         intent.resume_command(),
                         intent.cancel_leave_copy_command()
                     )));
@@ -2969,6 +2982,13 @@ impl App {
         action: &str,
     ) -> Result<(), AppError> {
         if existing.key.prefix != cfg.prefix {
+            let shown = self.display_key(&existing.key);
+            if shown.as_ref() != &existing.key {
+                return Err(AppError::Refused(format!(
+                    "cannot {action}: task {shown} in `{}` has an old prefix on the server",
+                    self.project
+                )));
+            }
             return Err(AppError::Refused(format!(
                 "cannot {action}: found task {} in `{}` (expected prefix `{}`) — refusing to treat it as the target copy",
                 existing.key, self.project, cfg.prefix
@@ -3233,7 +3253,8 @@ impl App {
                 if !same_content && existing.updated == task.updated {
                     return Err(AppError::Refused(format!(
                         "written copy {}/{} does not match the planned transfer for {from_project}/{from_key} — source was not deleted; close this transfer with `{cancel_leave_copy_cmd}`",
-                        self.project, existing.key
+                        self.project,
+                        self.display_key(&existing.key)
                     )));
                 }
                 return Ok(RemoteWriteOutcome::Existing(Box::new(existing)));
@@ -3243,7 +3264,8 @@ impl App {
             }
             return Err(AppError::Refused(format!(
                 "{}/{} already holds this task with different content — nothing was deleted; inspect both copies or close this transfer with `{cancel_leave_copy_cmd}`",
-                self.project, existing.key
+                self.project,
+                self.display_key(&existing.key)
             )));
         }
         validate_due(&task.due)?;
@@ -3285,7 +3307,9 @@ impl App {
         let Some(existing) = self.backend.get(uid.clone())? else {
             return Err(AppError::Refused(format!(
                 "{from_key} has an open transfer to `{}` ({}), but its copy in `{}` is missing — source was not deleted; cancel with `{cancel_cmd}`",
-                self.project, planned_task.key, self.project
+                self.project,
+                self.display_key(&planned_task.key),
+                self.project
             )));
         };
         self.ensure_target_key_fits(&existing, cfg, None, "finish transfer")?;
@@ -3296,13 +3320,15 @@ impl App {
                 if just_put && existing.updated == planned_task.updated {
                     return Err(AppError::Refused(format!(
                         "written copy {}/{} does not match the planned transfer for {from_project}/{from_key} — source was not deleted; close this transfer with `{cancel_leave_copy_cmd}`",
-                        self.project, existing.key
+                        self.project,
+                        self.display_key(&existing.key)
                     )));
                 }
             } else {
                 return Err(AppError::Refused(format!(
                     "{}/{} already holds this task with different content — nothing was deleted; inspect both copies or close this transfer with `{cancel_leave_copy_cmd}`",
-                    self.project, existing.key
+                    self.project,
+                    self.display_key(&existing.key)
                 )));
             }
         }
@@ -3494,7 +3520,8 @@ impl App {
             if current_raw.as_deref().map(text_hash).as_deref() != Some(exp_hash) {
                 return Err(AppError::Refused(format!(
                     "{}/{} changed while transfer was open — nothing was overwritten",
-                    self.project, task.key
+                    self.project,
+                    self.display_key(&task.key)
                 )));
             }
         }
@@ -3535,7 +3562,7 @@ impl App {
         if let Err(e) = self.upsert_index_task(&stored, &cfg_toml) {
             self.warn(format!(
                 "{} was updated, but the task list could not be updated: {e}",
-                stored.key
+                self.display_key(&stored.key)
             ));
         }
         Ok((stored, stored_text_hash))

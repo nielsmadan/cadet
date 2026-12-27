@@ -21,6 +21,7 @@ use cadet_core::{
     ProjectConfig, SubTaskCounts, Task, TaskFilter, TaskKey, TaskUid,
 };
 use cadet_registry::{BackendKind, Project, Registry};
+use cadet_sources::ProjectNames;
 use cadet_sources::{KnownSource, SourceError};
 use cadet_store_sqlite::TaskSummary;
 use clap::{Parser, Subcommand};
@@ -75,7 +76,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<project::ProjectCmd>,
     },
-    /// Manage other machines whose projects appear here as `<source>/<project>`
+    /// Manage other machines and rename their projects on this client
     Source {
         #[arg(long, hide = true)]
         project: Option<String>,
@@ -197,9 +198,12 @@ enum Cmd {
     },
     /// Show one task
     Show {
+        #[arg(
+            long_help = "Task key, number or start of the title. For a renamed source project use its prefix on this client. With source/project/key or --project source/project either prefix works."
+        )]
         /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
         key: String,
-        /// Emit stable machine-readable JSON
+        /// Emit JSON with the client's key and, for a changed key, server_key
         #[arg(long)]
         json: bool,
     },
@@ -314,14 +318,14 @@ enum DependsCmd {
     Add {
         /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
         key: String,
-        /// Prerequisite key (e.g. OTHER-1 or project/OTHER-1)
+        /// Prerequisite key (e.g. OTHER-1 or project/OTHER-1) or its number in the task's project
         prerequisite: String,
     },
     /// Remove a prerequisite by key or the UID of an unavailable task
     Remove {
         /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
         key: String,
-        /// Prerequisite key (e.g. OTHER-1 or project/OTHER-1) or UID
+        /// Prerequisite key, its number in the task's project, or UID
         prerequisite: String,
     },
 }
@@ -513,7 +517,11 @@ fn reconcile_error(project: &Project, err: AppError) -> Box<dyn std::error::Erro
     }
 }
 
-fn explain(project: &Project, err: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+fn explain(
+    reg: &Registry,
+    project: &Project,
+    err: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
     let backend = match err.downcast_ref::<AppError>() {
         Some(AppError::Backend(err)) => Some(err),
         _ => err.downcast_ref::<BackendError>(),
@@ -527,7 +535,12 @@ fn explain(project: &Project, err: Box<dyn std::error::Error>) -> Box<dyn std::e
             ),
             Some(source),
         ) => SourceError::from_backend(source, cause).into(),
-        _ => err,
+        _ => match err.downcast::<AppError>() {
+            Ok(error) => ProjectNames::new(reg, &project.id)
+                .display_error(*error)
+                .into(),
+            Err(error) => error,
+        },
     }
 }
 
@@ -1298,7 +1311,7 @@ struct ShowRequest<'a> {
 }
 
 fn show_task(
-    reg: &Registry,
+    names: &ProjectNames,
     project: &Project,
     app: &App,
     req: ShowRequest<'_>,
@@ -1315,6 +1328,7 @@ fn show_task(
         Ok(r) => r,
         Err(e) if allow_offline && e.is_unavailable() => {
             return Ok(ShowOutcome::Rendered(show_task_cached(
+                names,
                 project,
                 app,
                 raw_key,
@@ -1325,18 +1339,13 @@ fn show_task(
         }
         Err(e) => return Err(reconcile_error(project, e)),
     };
-    check_fresh_remote_prefix(project, app, prefix_assumed_keys)?;
+    check_fresh_remote_prefix(names, project, app, prefix_assumed_keys)?;
     let warnings = collect_reconcile_warnings(&report, stderr);
     collect_warnings(app, stderr);
     let online = (|| -> Result<ShowOutcome, Box<dyn std::error::Error>> {
-        let k = match parse_key(reg, app, raw_key) {
-            Ok(k) => k,
-            Err(err) => {
-                if let Some(moved) = lookup::lookup_transferred(app, raw_key)? {
-                    return Ok(ShowOutcome::Transferred(moved));
-                }
-                return Err(err);
-            }
+        let k = match lookup::resolve(app, names, raw_key, Titles::Match)? {
+            lookup::KeyMatch::Found(k) => k,
+            lookup::KeyMatch::Moved(moved) => return Ok(ShowOutcome::Transferred(*moved)),
         };
         let live = match app.get_by_key(&k) {
             Ok(task) => task,
@@ -1363,7 +1372,7 @@ fn show_task(
         }
         let default_priority = project_default_priority(app);
         Ok(ShowOutcome::Rendered(format_show(
-            &project.id,
+            names,
             &t,
             &default_priority,
             &dependencies,
@@ -1379,6 +1388,7 @@ fn show_task(
         Ok(outcome) => Ok(outcome),
         Err(e) if allow_offline && is_unavailable_err(&*e) => {
             Ok(ShowOutcome::Rendered(show_task_cached(
+                names,
                 project,
                 app,
                 raw_key,
@@ -1392,6 +1402,7 @@ fn show_task(
 }
 
 fn show_task_cached(
+    names: &ProjectNames,
     project: &Project,
     app: &App,
     raw_key: &str,
@@ -1408,7 +1419,7 @@ fn show_task_cached(
         let cfg = app
             .load_cached_project()
             .map_err(|err| nothing_cached(project, reason_text, err.into()))?;
-        let k = parse_key_cached(app, raw_key)?;
+        let k = parse_key_cached(app, names, raw_key, &cfg.prefix)?;
         let t = app.get_cached_by_key(&k)?;
         let dependencies = app.cached_task_dependencies(&t)?;
         let hierarchy = app.cached_task_hierarchy(&t)?;
@@ -1426,7 +1437,7 @@ fn show_task_cached(
         collect_note(&format!("⚠ {w}"), stderr);
     }
     format_show(
-        &project.id,
+        names,
         &t,
         &default_priority,
         &dependencies,
@@ -1448,60 +1459,63 @@ fn render_transferred_show(
     use cadet_app::TransferDestination;
 
     let from_project = resolved.from_project.clone();
-    let from_key = resolved.from_key.clone();
+    let from_names = ProjectNames::new(reg, &from_project);
+    let from_key = from_names.client_key(&resolved.from_key);
+    let destination =
+        |id: &str, key: &TaskKey| format!("{id}/{}", ProjectNames::new(reg, id).client_key(key));
     match resolved.destination {
         TransferDestination::Live {
             project: target_id,
-            key: target_key,
+            key: _,
             task,
         } => {
             let mut stderr = Vec::new();
-            let (live_task, default_priority, deps, hierarchy, warnings) = if resolved.from_standalone_remote {
-                (*task, Priority::Normal, Vec::new(), None, Vec::new())
-            } else {
-                match find_project(reg, &target_id)? {
-                    Some(target_project) => {
-                        let lock = lock_project(reg, &target_project)?;
-                        type LiveDetail = (
-                            Task,
-                            Priority,
-                            Vec<Dependency>,
-                            Option<TaskHierarchy>,
-                            Vec<String>,
-                        );
-                        let res = (|| -> Result<LiveDetail, Box<dyn std::error::Error>> {
-                            let app = open_app_with_remote(
-                                reg,
-                                &target_project,
-                                &lock,
-                                None,
-                                &mut stderr,
-                            )?;
-                            let report = app.reconcile(now)?;
-                            let mut warnings = collect_reconcile_warnings(&report, &mut stderr);
-                            collect_warnings(&app, &mut stderr);
-                            let live = app.get_by_uid(&resolved.uid)?.unwrap_or(*task);
-                            let deps = app.task_dependencies(&live)?;
-                            let hierarchy = app.task_hierarchy(&live)?;
-                            for w in &hierarchy.warnings {
-                                collect_note(&format!("⚠ {w}"), &mut stderr);
-                                if !warnings.contains(w) {
-                                    warnings.push(w.clone());
+            let (live_task, default_priority, deps, hierarchy, warnings) =
+                if resolved.from_standalone_remote {
+                    (*task, Priority::Normal, Vec::new(), None, Vec::new())
+                } else {
+                    match find_project(reg, &target_id)? {
+                        Some(target_project) => {
+                            let lock = lock_project(reg, &target_project)?;
+                            type LiveDetail = (
+                                Task,
+                                Priority,
+                                Vec<Dependency>,
+                                Option<TaskHierarchy>,
+                                Vec<String>,
+                            );
+                            let res = (|| -> Result<LiveDetail, Box<dyn std::error::Error>> {
+                                let app = open_app_with_remote(
+                                    reg,
+                                    &target_project,
+                                    &lock,
+                                    None,
+                                    &mut stderr,
+                                )?;
+                                let report = app.reconcile(now)?;
+                                let mut warnings = collect_reconcile_warnings(&report, &mut stderr);
+                                collect_warnings(&app, &mut stderr);
+                                let live = app.get_by_uid(&resolved.uid)?.unwrap_or(*task);
+                                let deps = app.task_dependencies(&live)?;
+                                let hierarchy = app.task_hierarchy(&live)?;
+                                for w in &hierarchy.warnings {
+                                    collect_note(&format!("⚠ {w}"), &mut stderr);
+                                    if !warnings.contains(w) {
+                                        warnings.push(w.clone());
+                                    }
                                 }
-                            }
-                            let default_priority = project_default_priority(&app);
-                            Ok((live, default_priority, deps, Some(hierarchy), warnings))
-                        })();
-                        drop(lock);
-                        output::write_stderr_lines(&stderr);
-                        res?
+                                let default_priority = project_default_priority(&app);
+                                Ok((live, default_priority, deps, Some(hierarchy), warnings))
+                            })();
+                            drop(lock);
+                            output::write_stderr_lines(&stderr);
+                            res?
+                        }
+                        None => (*task, Priority::Normal, Vec::new(), None, Vec::new()),
                     }
-                    None => (*task, Priority::Normal, Vec::new(), None, Vec::new()),
-                }
-            };
-            let _ = target_key;
+                };
             let stdout = format_show(
-                &target_id,
+                &ProjectNames::new(reg, &target_id),
                 &live_task,
                 &default_priority,
                 &deps,
@@ -1510,7 +1524,7 @@ fn render_transferred_show(
                 false,
                 None,
                 warnings,
-                Some((&from_project, &from_key)),
+                Some((&from_names, &resolved.from_key)),
             )?;
             output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None))
         }
@@ -1518,9 +1532,10 @@ fn render_transferred_show(
             project: target_id,
             key: target_key,
         } => {
+            let target = destination(&target_id, &target_key);
             let Some(target_project) = find_project(reg, &target_id)? else {
                 return Err(format!(
-                    "{from_key} moved to {target_id}/{target_key}, which is not registered on this machine"
+                    "{from_key} moved to {target}, which is not registered on this machine"
                 )
                 .into());
             };
@@ -1548,7 +1563,7 @@ fn render_transferred_show(
                     }
                     let default_priority = project_default_priority(&app);
                     return Ok(RemoteHopOutcome::Rendered(format_show(
-                        &target_id,
+                        &ProjectNames::new(reg, &target_id),
                         &live,
                         &default_priority,
                         &deps,
@@ -1557,14 +1572,14 @@ fn render_transferred_show(
                         false,
                         None,
                         warnings,
-                        Some((&from_project, &from_key)),
+                        Some((&from_names, &resolved.from_key)),
                     )?));
                 }
                 if let Some(mut further) = app.resolve_transferred_key(&target_key)?
                     && further.uid == resolved.uid
                 {
                     further.from_project = from_project.clone();
-                    further.from_key = from_key.clone();
+                    further.from_key = resolved.from_key.clone();
                     return Ok(RemoteHopOutcome::Follow(further));
                 }
                 Ok(RemoteHopOutcome::Missing)
@@ -1579,24 +1594,23 @@ fn render_transferred_show(
                     render_transferred_show(reg, further, json, now)
                 }
                 Ok(RemoteHopOutcome::Missing) => Err(format!(
-                    "{from_key} moved to {target_id}/{target_key}, where it is no longer present"
+                    "{from_key} moved to {target}, where it is no longer present"
                 )
                 .into()),
-                Err(e) => Err(format!(
-                    "{from_key} moved to {target_id}/{target_key}, which cannot be read: {e}"
-                )
-                .into()),
+                Err(e) => {
+                    Err(format!("{from_key} moved to {target}, which cannot be read: {e}").into())
+                }
             }
         }
-        TransferDestination::Hidden => Err(format!(
-            "{from_key} moved to a project this server does not show"
-        )
-        .into()),
+        TransferDestination::Hidden => {
+            Err(format!("{from_key} moved to a project this server does not show").into())
+        }
         TransferDestination::DeletedAt {
             project: target_id,
             key: target_key,
         } => Err(format!(
-            "{from_key} moved to {target_id}/{target_key}, where it is no longer present"
+            "{from_key} moved to {}, where it is no longer present",
+            destination(&target_id, &target_key)
         )
         .into()),
         TransferDestination::Unreadable {
@@ -1604,21 +1618,26 @@ fn render_transferred_show(
             key: target_key,
             reason,
         } => Err(format!(
-            "{from_key} moved to {target_id}/{target_key}, which cannot be read: {reason}"
+            "{from_key} moved to {}, which cannot be read: {reason}",
+            destination(&target_id, &target_key)
         )
         .into()),
         TransferDestination::RecordedOnly {
             project: target_id,
             key: target_key,
         } => Err(format!(
-            "{from_key} moved to {target_id}/{target_key} (project `{target_id}` is not on this machine)"
+            "{from_key} moved to {} (project `{target_id}` is not on this machine)",
+            destination(&target_id, &target_key)
         )
         .into()),
     }
 }
 
-fn parent_label(parent: &ParentLink) -> String {
-    let raw_target = parent.key.as_deref().unwrap_or(&parent.uid);
+fn parent_label(names: &ProjectNames, parent: &ParentLink) -> String {
+    let raw_target = names.client_key_text(
+        parent.project.as_deref(),
+        parent.key.as_deref().unwrap_or(&parent.uid),
+    );
     let target = match &parent.project {
         Some(project) => format!("{project}/{raw_target}"),
         None => raw_target.to_string(),
@@ -1643,7 +1662,7 @@ fn parent_label(parent: &ParentLink) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn format_show(
-    project_id: &str,
+    names: &ProjectNames,
     t: &Task,
     default_priority: &Priority,
     dependencies: &[Dependency],
@@ -1652,19 +1671,19 @@ fn format_show(
     cached: bool,
     as_of: Option<String>,
     warnings: Vec<String>,
-    moved_from: Option<(&str, &TaskKey)>,
+    moved_from: Option<(&ProjectNames, &TaskKey)>,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let mut out = String::new();
     if json {
         let mut payload = json::ShowOutput::new(json::TaskOutput::from_task(
-            project_id,
+            names,
             t,
             dependencies,
             hierarchy,
         ))
         .with_meta(cached, as_of, warnings);
         if let Some((from_proj, from_key)) = moved_from {
-            payload = payload.with_moved_from(from_proj.to_string(), from_key.to_string());
+            payload = payload.with_moved_from(from_proj, from_key);
         }
         output::push_line(
             &mut out,
@@ -1672,22 +1691,34 @@ fn format_show(
         );
         return Ok(out);
     }
-    if let Some((_, from_key)) = moved_from {
+    let key = names.client_key(&t.key);
+    if let Some((from, from_key)) = moved_from {
         output::push_line(
             &mut out,
             format_args!(
                 "{} is now {}/{}",
-                terminal_safe(&from_key.to_string()),
-                terminal_safe(project_id),
-                terminal_safe(&t.key.to_string()),
+                terminal_safe(&from.client_key(from_key).to_string()),
+                terminal_safe(&names.id),
+                terminal_safe(&key.to_string()),
             ),
         );
     }
     output::push_line(
         &mut out,
-        format_args!("{}  {}", t.key, terminal_safe(&t.title)),
+        format_args!(
+            "{}  {}",
+            terminal_safe(&key.to_string()),
+            terminal_safe(&t.title)
+        ),
     );
-    let mut rows = vec![("state".to_string(), t.state.clone())];
+    let mut rows = Vec::new();
+    if let Some(name) = names.name() {
+        rows.push(("project".to_string(), name.to_string()));
+    }
+    if key.as_ref() != &t.key {
+        rows.push(("server key".to_string(), t.key.to_string()));
+    }
+    rows.push(("state".to_string(), t.state.clone()));
     // Omit the project's default priority so it does not repeat on every task.
     if &t.priority != default_priority {
         rows.push(("priority".to_string(), t.priority.as_str().to_string()));
@@ -1699,7 +1730,7 @@ fn format_show(
         rows.push(("tags".to_string(), t.tags.join(", ")));
     }
     if let Some(parent) = hierarchy.and_then(|h| h.parent.as_ref()) {
-        rows.push(("parent".to_string(), parent_label(parent)));
+        rows.push(("parent".to_string(), parent_label(names, parent)));
     }
     // `fields` is a `BTreeMap`, so this order is already stable
     // across runs without a sort.
@@ -1726,9 +1757,10 @@ fn format_show(
     push_labelled(&mut out, &rows);
     if let Some(h) = hierarchy {
         for child in &h.sub_tasks {
+            let shown = names.client_key_text(child.project.as_deref(), &child.key);
             let key = match &child.project {
-                Some(project) => format!("{project}/{}", child.key),
-                None => child.key.clone(),
+                Some(project) => format!("{project}/{shown}"),
+                None => shown.into_owned(),
             };
             output::push_line(
                 &mut out,
@@ -1744,7 +1776,7 @@ fn format_show(
     for dependency in dependencies {
         output::push_line(
             &mut out,
-            format_args!("  {}", terminal_safe(&dependency_label(dependency))),
+            format_args!("  {}", terminal_safe(&dependency_label(names, dependency))),
         );
     }
     if !t.body.trim().is_empty() {
@@ -1766,10 +1798,14 @@ fn column_width<'a>(min: usize, values: impl Iterator<Item = &'a str>) -> usize 
 
 #[cfg(test)]
 fn task_rows(tasks: &[TaskSummary]) -> Vec<String> {
-    task_rows_with_default(tasks, &Priority::Normal)
+    task_rows_with_default(&ProjectNames::default(), tasks, &Priority::Normal)
 }
 
-fn task_rows_with_default(tasks: &[TaskSummary], default_priority: &Priority) -> Vec<String> {
+fn task_rows_with_default(
+    names: &ProjectNames,
+    tasks: &[TaskSummary],
+    default_priority: &Priority,
+) -> Vec<String> {
     let show_priority = tasks.iter().any(|t| &t.priority != default_priority);
     let rows = tasks
         .iter()
@@ -1780,7 +1816,7 @@ fn task_rows_with_default(tasks: &[TaskSummary], default_priority: &Priority) ->
                 terminal_safe(t.priority.as_str())
             };
             (
-                t.key.to_string(),
+                terminal_safe(&names.client_key(&t.key).to_string()),
                 terminal_safe(&t.state),
                 priority,
                 terminal_safe(&t.title),
@@ -1805,8 +1841,9 @@ fn task_rows_with_default(tasks: &[TaskSummary], default_priority: &Priority) ->
         .collect()
 }
 
-fn dependency_label(dependency: &Dependency) -> String {
-    let raw_target = dependency.key.as_deref().unwrap_or(&dependency.uid);
+fn dependency_label(names: &ProjectNames, dependency: &Dependency) -> String {
+    let key = names.dependency_key(dependency);
+    let raw_target = key.as_deref().unwrap_or(&dependency.uid);
     let target = match &dependency.project {
         Some(project) => format!("{project}/{raw_target}"),
         None => raw_target.to_string(),
@@ -1822,7 +1859,7 @@ fn dependency_label(dependency: &Dependency) -> String {
 }
 
 fn format_list(
-    project_id: &str,
+    names: &ProjectNames,
     tasks: &ListedTasks,
     json: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
@@ -1833,7 +1870,7 @@ fn format_list(
             .iter()
             .map(|task| {
                 json::TaskSummaryOutput::from_summary(
-                    project_id,
+                    names,
                     task,
                     tasks
                         .dependencies
@@ -1860,13 +1897,13 @@ fn format_list(
         if tasks.rows.is_empty() {
             output::push_line(&mut out, format_args!("no tasks"));
         }
-        push_task_rows(&mut out, tasks);
+        push_task_rows(&mut out, names, tasks);
     }
     Ok(out)
 }
 
-fn push_task_rows(out: &mut String, tasks: &ListedTasks) {
-    for (row, task) in task_rows_with_default(&tasks.rows, &tasks.default_priority)
+fn push_task_rows(out: &mut String, names: &ProjectNames, tasks: &ListedTasks) {
+    for (row, task) in task_rows_with_default(names, &tasks.rows, &tasks.default_priority)
         .into_iter()
         .zip(&tasks.rows)
     {
@@ -1883,7 +1920,7 @@ fn push_task_rows(out: &mut String, tasks: &ListedTasks) {
             for dependency in dependencies {
                 output::push_line(
                     out,
-                    format_args!("  {}", terminal_safe(&dependency_label(dependency))),
+                    format_args!("  {}", terminal_safe(&dependency_label(names, dependency))),
                 );
             }
         }
@@ -2011,7 +2048,7 @@ fn list_source_project(
         ),
     };
     output::write_stderr_lines(&stderr);
-    res.map_err(|err| explain(project, err))
+    res.map_err(|err| explain(reg, project, err))
 }
 
 // The source has just failed to answer, so asking it again for each project would only add waiting.
@@ -2081,6 +2118,7 @@ fn cached_source_tasks(
 #[allow(clippy::too_many_arguments)]
 fn tree_task(
     reg: &Registry,
+    names: &ProjectNames,
     project: &Project,
     app: &App,
     raw_key: Option<&str>,
@@ -2096,6 +2134,7 @@ fn tree_task(
         Ok(r) => r,
         Err(e) if allow_offline && e.is_unavailable() => {
             return tree_task_cached(
+                names,
                 project,
                 app,
                 raw_key,
@@ -2108,20 +2147,29 @@ fn tree_task(
         }
         Err(e) => return Err(reconcile_error(project, e)),
     };
-    check_fresh_remote_prefix(project, app, prefix_assumed_keys)?;
+    check_fresh_remote_prefix(names, project, app, prefix_assumed_keys)?;
     let warnings = collect_reconcile_warnings(&report, stderr);
     collect_warnings(app, stderr);
     let online = (|| -> Result<String, Box<dyn std::error::Error>> {
-        let root_key = raw_key.map(|k| parse_key(reg, app, k)).transpose()?;
+        let root_key = raw_key.map(|k| parse_key(reg, app, names, k)).transpose()?;
         let result = app.build_tree(root_key.as_ref(), all, all_projects)?;
         for w in &result.warnings {
             collect_note(&format!("⚠ {w}"), stderr);
         }
-        tree::format_tree(&result, Some(&project.id), json, false, None, warnings)
+        tree::format_tree(
+            &result,
+            names,
+            Some(&project.id),
+            json,
+            false,
+            None,
+            warnings,
+        )
     })();
     match online {
         Ok(out) => Ok(out),
         Err(e) if allow_offline && is_unavailable_err(&*e) => tree_task_cached(
+            names,
             project,
             app,
             raw_key,
@@ -2137,6 +2185,7 @@ fn tree_task(
 
 #[allow(clippy::too_many_arguments)]
 fn tree_task_cached(
+    names: &ProjectNames,
     project: &Project,
     app: &App,
     raw_key: Option<&str>,
@@ -2151,10 +2200,12 @@ fn tree_task_cached(
         OfflineReason::BusyLock => "project is in use by another Cadet command",
     };
     let (result, as_of_ms) = app.read_together(|| {
-        let _ = app
+        let cfg = app
             .load_cached_project()
             .map_err(|err| nothing_cached(project, reason_text, err.into()))?;
-        let root_key = raw_key.map(|k| parse_key_cached(app, k)).transpose()?;
+        let root_key = raw_key
+            .map(|k| parse_key_cached(app, names, k, &cfg.prefix))
+            .transpose()?;
         let result = app.build_cached_tree(root_key.as_ref(), all, all_projects)?;
         let as_of_ms = app.last_sync_ms()?;
         Ok::<_, Box<dyn std::error::Error>>((result, as_of_ms))
@@ -2165,6 +2216,7 @@ fn tree_task_cached(
     }
     tree::format_tree(
         &result,
+        names,
         Some(&project.id),
         json,
         true,
@@ -2323,6 +2375,7 @@ fn tree_all_projects(
     result.warnings = warnings;
     let stdout = tree::format_tree(
         &result,
+        &ProjectNames::all(reg),
         None,
         json,
         any_cached,
@@ -2336,46 +2389,47 @@ fn tree_all_projects(
     Ok(())
 }
 
-fn resolve_parent_arg(
+#[allow(clippy::too_many_arguments)]
+fn resolve_link(
     reg: &Registry,
     project: &Project,
     app: &App,
-    raw_parent: &str,
-    foreign_write: bool,
+    names: &ProjectNames,
+    raw: &str,
+    explicit_flag: bool,
+    add: bool,
+    keys: &mut Option<cadet_sources::ServerKeys>,
 ) -> Result<TaskUid, Box<dyn std::error::Error>> {
-    let req = raw_parent.trim();
-    if foreign_write
-        && lookup::split_qualified_key(req).is_none()
-        && lookup::parse_bare_full_key(req).is_none()
-    {
-        return Err(format!(
-            "cannot use `{}` as a parent when the target task is outside the current project — write the full key (e.g. `PREFIX-1` or `<project>/PREFIX-1`)",
-            terminal_safe(req),
-        )
-        .into());
-    }
+    let req = raw.trim();
     if let Some((proj_id, key_str)) = req.rsplit_once('/') {
         let target_key =
             TaskKey::parse(key_str.trim()).ok_or_else(|| format!("`{req}` is not a task key"))?;
-        return Ok(app.parent_target_in_project(proj_id.trim(), &target_key)?);
+        return Ok(names.dependency_target(app, Some(proj_id.trim()), &target_key, add, keys)?);
     }
     if let Some(target_key) = TaskKey::parse(req)
-        && !app.has_key(&target_key)?
-        && (!target_key
-            .prefix
-            .eq_ignore_ascii_case(&app.load_project()?.prefix)
-            || project.backend == BackendKind::Remote
-            || app
-                .list_transfers()?
-                .records
-                .iter()
-                .any(|r| r.from_key == target_key))
+        && (names.has_prefixes()
+            || (!app.has_key(&target_key)?
+                && (!target_key
+                    .prefix
+                    .eq_ignore_ascii_case(&app.load_project()?.prefix)
+                    || project.backend == BackendKind::Remote
+                    || app
+                        .list_transfers()?
+                        .records
+                        .iter()
+                        .any(|r| r.from_key == target_key))))
     {
-        return Ok(app.parent_target(&target_key)?);
+        let named_project =
+            if explicit_flag && names.is_server_key(app, &target_key, keys.as_ref())? {
+                Some(project.id.as_str())
+            } else {
+                None
+            };
+        return Ok(names.dependency_target(app, named_project, &target_key, add, keys)?);
     }
-    if let Some(num_str) = lookup::parse_number(req)
+    let target = if let Some(num_str) = lookup::parse_number(req)
         && let Ok(num) = num_str.parse::<u32>()
-        && let target_key = TaskKey::new(app.load_project()?.prefix, num)
+        && let target_key = lookup::key_for_number(app, names, num, keys)?
         && !app.has_key(&target_key)?
         && (project.backend == BackendKind::Remote
             || app
@@ -2384,10 +2438,15 @@ fn resolve_parent_arg(
                 .iter()
                 .any(|r| r.from_key == target_key))
     {
-        return Ok(app.parent_target(&target_key)?);
-    }
-    let target = parse_key(reg, app, req)?;
-    Ok(app.parent_target(&target)?)
+        target_key
+    } else {
+        lookup::resolve_key(reg, app, names, raw, Titles::Match, keys)?
+    };
+    Ok(if add {
+        app.dependency_target(&target)?
+    } else {
+        app.dependency_target_for_remove(&target)?
+    })
 }
 
 fn format_broken_project_warning(id: &str, err: &dyn std::fmt::Display) -> String {
@@ -2568,9 +2627,10 @@ fn list_all_projects(
         let tasks = groups
             .iter()
             .flat_map(|(project, tasks)| {
-                tasks.rows.iter().map(|task| {
+                let names = ProjectNames::new(reg, project);
+                tasks.rows.iter().map(move |task| {
                     json::TaskSummaryOutput::from_summary(
-                        project,
+                        &names,
                         task,
                         tasks
                             .dependencies
@@ -2596,8 +2656,16 @@ fn list_all_projects(
             if printed {
                 out.push('\n');
             }
-            output::push_line(&mut out, format_args!("{project}:"));
-            push_task_rows(&mut out, &tasks);
+            let names = ProjectNames::new(reg, &project);
+            if let Some(name) = names.name() {
+                output::push_line(
+                    &mut out,
+                    format_args!("{project} ({}):", terminal_safe(name)),
+                );
+            } else {
+                output::push_line(&mut out, format_args!("{project}:"));
+            }
+            push_task_rows(&mut out, &names, &tasks);
             printed = true;
         }
         if !printed && !had_broken {
@@ -3080,17 +3148,17 @@ fn run_undo_op(
     })
 }
 
-pub(crate) fn format_write_key(project_id: &str, key: &TaskKey, foreign_write: bool) -> String {
-    let key = terminal_safe(&key.to_string());
+pub(crate) fn format_write_key(names: &ProjectNames, key: &TaskKey, foreign_write: bool) -> String {
+    let key = terminal_safe(&names.client_key(key).to_string());
     if foreign_write {
-        format!("{}/{key}", terminal_safe(project_id))
+        format!("{}/{key}", terminal_safe(&names.id))
     } else {
         key
     }
 }
 
 fn format_state_change(
-    project_id: &str,
+    names: &ProjectNames,
     app: &App,
     report: cadet_app::StateChangeReport,
     json: bool,
@@ -3103,12 +3171,12 @@ fn format_state_change(
             &mut out,
             format_args!(
                 "{}",
-                serde_json::to_string(&json::StateChangeOutput::new(&report))?
+                serde_json::to_string(&json::StateChangeOutput::new(names, &report))?
             ),
         );
     } else {
         for task in &report.tasks {
-            let key = format_write_key(project_id, &task.key, foreign_write);
+            let key = format_write_key(names, &task.key, foreign_write);
             if done {
                 output::push_line(&mut out, format_args!("{key} done"));
             } else {
@@ -3120,7 +3188,7 @@ fn format_state_change(
         }
         if let Some(unblocked) = &report.unblocked {
             for task in unblocked {
-                let key = format_write_key(project_id, &task.key, foreign_write);
+                let key = format_write_key(names, &task.key, foreign_write);
                 output::push_line(
                     &mut out,
                     format_args!("unblocked {key}  {}", terminal_safe(&task.title)),
@@ -3132,9 +3200,9 @@ fn format_state_change(
                 Some(p) => format!(
                     "{}/{}",
                     terminal_safe(p),
-                    terminal_safe(&parent.key.to_string())
+                    terminal_safe(&names.client_key_in(p, &parent.key).to_string())
                 ),
-                None => format_write_key(project_id, &parent.key, foreign_write),
+                None => format_write_key(names, &parent.key, foreign_write),
             };
             output::push_line(
                 &mut out,
@@ -3277,13 +3345,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let foreign_write =
         selection.as_ref().map(|s| s.project.id.as_str()) != Some(project.id.as_str());
     let run_ctx = RunContext {
+        explicit_flag,
         foreign_write,
         prefix_assumed_keys: resolved.prefix_assumed_keys,
         unreadable_projects: resolved.unreadable_projects.clone(),
         pre_warnings: resolved.pre_warnings,
     };
     run_in_project(&reg, project.clone(), resolved.command, run_ctx)
-        .map_err(|err| explain(&project, err))
+        .map_err(|err| explain(&reg, &project, err))
         .map_err(|err| {
             if explicit_flag && let Some(spec) = resolved.spec {
                 lookup::annotate_explicit_project_missing_key(&reg, &project, spec, err)
@@ -3303,6 +3372,7 @@ struct ResolvedCommand {
 }
 
 struct RunContext {
+    explicit_flag: bool,
     foreign_write: bool,
     prefix_assumed_keys: Vec<TaskKey>,
     unreadable_projects: Vec<String>,
@@ -3310,11 +3380,15 @@ struct RunContext {
 }
 
 fn check_fresh_remote_prefix(
+    names: &ProjectNames,
     project: &Project,
     app: &App,
     prefix_assumed_keys: &[TaskKey],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if project.backend != BackendKind::Remote || prefix_assumed_keys.is_empty() {
+    if project.backend != BackendKind::Remote
+        || prefix_assumed_keys.is_empty()
+        || names.prefix().is_some()
+    {
         return Ok(());
     }
     let fresh_cfg = app.load_project()?;
@@ -3485,11 +3559,13 @@ fn run_in_project(
     ctx: RunContext,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let RunContext {
+        explicit_flag,
         foreign_write,
         prefix_assumed_keys,
         unreadable_projects,
         pre_warnings,
     } = ctx;
+    let names = &ProjectNames::new(reg, &project.id);
     let started_at = jiff_now_ms();
     enum Prepared {
         Add {
@@ -3729,9 +3805,10 @@ fn run_in_project(
                         OfflineReason::BusyLock,
                         &mut stderr,
                     )?;
-                    format_list(&project.id, &tasks, json)?
+                    format_list(names, &tasks, json)?
                 }
                 Prepared::Other(Cmd::Show { key, json }) => show_task_cached(
+                    names,
                     &project,
                     &app,
                     &key,
@@ -3745,6 +3822,7 @@ fn run_in_project(
                     all_projects,
                     json,
                 }) => tree_task_cached(
+                    names,
                     &project,
                     &app,
                     key.as_deref(),
@@ -3813,7 +3891,7 @@ fn run_in_project(
                     };
                     let tasks =
                         list_project(project, app, &options, today(now)?, now, false, stderr)?;
-                    let stdout = format_list(&project.id, &tasks, json)?;
+                    let stdout = format_list(names, &tasks, json)?;
                     return Ok(LockedOutcome::Done(CommandOutput {
                         stdout,
                         post_stderr: Vec::new(),
@@ -3823,7 +3901,7 @@ fn run_in_project(
                 }
                 Prepared::Other(Cmd::Show { key, json }) => {
                     match show_task(
-                        reg,
+                        names,
                         project,
                         app,
                         ShowRequest {
@@ -3855,6 +3933,7 @@ fn run_in_project(
                 }) => {
                     let stdout = tree_task(
                         reg,
+                        names,
                         project,
                         app,
                         key.as_deref(),
@@ -3882,7 +3961,7 @@ fn run_in_project(
                     reconcile_error(project, err)
                 }
             })?;
-            check_fresh_remote_prefix(project, app, &prefix_assumed_keys)?;
+            check_fresh_remote_prefix(names, project, app, &prefix_assumed_keys)?;
             collect_reconcile_warnings(&report, stderr);
             if matches!(&prepared, Prepared::Other(Cmd::Claim(_) | Cmd::Release(_))) {
                 require_complete_ownership_scan(&report)?;
@@ -3919,12 +3998,24 @@ fn run_in_project(
                 Prepared::Add { mut draft, parent } => {
                     if let Some(raw_parent) = parent {
                         check_not_blank(&raw_parent)?;
-                        draft.parent =
-                            Some(resolve_parent_arg(reg, project, app, &raw_parent, false)?);
+                        draft.parent = Some(resolve_link(
+                            reg,
+                            project,
+                            app,
+                            names,
+                            &raw_parent,
+                            explicit_flag,
+                            true,
+                            &mut None,
+                        )?);
                     }
                     let outcome = app.add_with_outcome(draft)?;
                     let t = outcome.task;
-                    let stdout = format!("{}  {}\n", t.key, terminal_safe(&t.title));
+                    let stdout = format!(
+                        "{}  {}\n",
+                        format_write_key(names, &t.key, false),
+                        terminal_safe(&t.title)
+                    );
                     let mut post_stderr = Vec::new();
                     if let Some((parent_label, state)) = outcome.parent_terminal {
                         post_stderr.push(format!(
@@ -3944,7 +4035,7 @@ fn run_in_project(
                 }
                 Prepared::AddError(error) => return Err(error),
                 Prepared::EditBody { key, body } => {
-                    let k = parse_key(reg, app, &key)?;
+                    let k = parse_key(reg, app, names, &key)?;
                     let (_t, changed) = app.update_checking_noop(
                         &k,
                         TaskChanges {
@@ -3952,7 +4043,7 @@ fn run_in_project(
                             ..Default::default()
                         },
                     )?;
-                    let written_key = format_write_key(&project.id, &k, foreign_write);
+                    let written_key = format_write_key(names, &k, foreign_write);
                     if !changed {
                         stderr.push(format!("note: {written_key} was not changed"));
                         return Ok(LockedOutcome::Done(CommandOutput {
@@ -4002,7 +4093,7 @@ fn run_in_project(
                         );
                     }
                     let uid = TaskUid::parse(&args.uid).ok_or("invalid task UID")?;
-                    let key = parse_key(reg, app, &args.key)?;
+                    let key = parse_key(reg, app, names, &args.key)?;
                     let mut changes = TaskChanges {
                         state: Some(args.to),
                         ..Default::default()
@@ -4057,7 +4148,7 @@ fn run_in_project(
                             "{}\n",
                             serde_json::to_string(
                                 &json::ShowOutput::new(json::TaskOutput::from_task(
-                                    &project.id,
+                                    names,
                                     &task,
                                     &deps,
                                     hierarchy.as_ref(),
@@ -4068,7 +4159,7 @@ fn run_in_project(
                     } else {
                         format!(
                             "{}  {}\n",
-                            format_write_key(&project.id, &task.key, foreign_write),
+                            format_write_key(names, &task.key, foreign_write),
                             terminal_safe(&task.title)
                         )
                     };
@@ -4086,14 +4177,18 @@ fn run_in_project(
                         DependsCmd::Add { key, prerequisite }
                         | DependsCmd::Remove { key, prerequisite } => (key, prerequisite),
                     };
-                    let key = parse_key(reg, app, &key)?;
+                    let mut keys = None;
+                    let key = lookup::resolve_key(reg, app, names, &key, Titles::Match, &mut keys)?;
                     check_not_blank(&prerequisite)?;
                     let req = prerequisite.trim();
                     let is_remove_uid = !add
                         && (TaskUid::parse(req).is_some()
                             || app.get_by_key(&key)?.depends_on.contains(&prerequisite));
+                    let client_number =
+                        names.prefix().is_some() && lookup::parse_number(req).is_some();
                     if foreign_write
                         && !is_remove_uid
+                        && !client_number
                         && lookup::split_qualified_key(req).is_none()
                         && lookup::parse_bare_full_key(req).is_none()
                     {
@@ -4105,7 +4200,7 @@ fn run_in_project(
                         return Err(format!(
                             "cannot use `{}` as a prerequisite when `{}` is outside the current project — write {expected}",
                             terminal_safe(req),
-                            format_write_key(&project.id, &key, true)
+                            format_write_key(names, &key, true)
                         )
                         .into());
                     }
@@ -4115,71 +4210,24 @@ fn run_in_project(
                         } else {
                             prerequisite
                         }
-                    } else if let Some((proj_id, key_str)) = req.rsplit_once('/') {
-                        let target_key = TaskKey::parse(key_str.trim()).ok_or_else(|| {
-                            format!("`{}` is not a task key", prerequisite.trim())
-                        })?;
-                        if add {
-                            app.dependency_target_in_project(proj_id.trim(), &target_key)?
-                        } else {
-                            app.dependency_target_in_project_for_remove(
-                                proj_id.trim(),
-                                &target_key,
-                            )?
-                        }
-                        .as_str()
-                        .to_string()
-                    } else if let Some(target_key) = TaskKey::parse(prerequisite.trim())
-                        && !app.has_key(&target_key)?
-                        && (!target_key
-                            .prefix
-                            .eq_ignore_ascii_case(&app.load_project()?.prefix)
-                            || project.backend == BackendKind::Remote
-                            || app
-                                .list_transfers()?
-                                .records
-                                .iter()
-                                .any(|r| r.from_key == target_key))
-                    {
-                        if add {
-                            app.dependency_target(&target_key)?
-                        } else {
-                            app.dependency_target_for_remove(&target_key)?
-                        }
-                        .as_str()
-                        .to_string()
-                    } else if let Some(num_str) = lookup::parse_number(prerequisite.trim())
-                        && let Ok(num) = num_str.parse::<u32>()
-                        && let target_key = TaskKey::new(app.load_project()?.prefix, num)
-                        && !app.has_key(&target_key)?
-                        && (project.backend == BackendKind::Remote
-                            || app
-                                .list_transfers()?
-                                .records
-                                .iter()
-                                .any(|r| r.from_key == target_key))
-                    {
-                        if add {
-                            app.dependency_target(&target_key)?
-                        } else {
-                            app.dependency_target_for_remove(&target_key)?
-                        }
-                        .as_str()
-                        .to_string()
                     } else {
-                        let target = parse_key(reg, app, &prerequisite)?;
-                        if add {
-                            app.dependency_target(&target)?
-                        } else {
-                            app.dependency_target_for_remove(&target)?
-                        }
+                        resolve_link(
+                            reg,
+                            project,
+                            app,
+                            names,
+                            &prerequisite,
+                            explicit_flag,
+                            add,
+                            &mut keys,
+                        )?
                         .as_str()
                         .to_string()
                     };
                     let task = app.change_dependency(&key, &target, add)?;
                     let stdout = format!(
                         "{}  {}\n",
-                        format_write_key(&project.id, &task.key, foreign_write),
+                        format_write_key(names, &task.key, foreign_write),
                         terminal_safe(&task.title)
                     );
                     let mut post_stderr = Vec::new();
@@ -4193,14 +4241,36 @@ fn run_in_project(
                 }
                 Cmd::Parent { cmd } => match cmd {
                     ParentCmd::Set { key, parent } => {
-                        let key = parse_key(reg, app, &key)?;
+                        let mut keys = None;
+                        let key =
+                            lookup::resolve_key(reg, app, names, &key, Titles::Match, &mut keys)?;
                         check_not_blank(&parent)?;
-                        let parent_uid =
-                            resolve_parent_arg(reg, project, app, &parent, foreign_write)?;
+                        let req = parent.trim();
+                        if foreign_write
+                            && !(names.prefix().is_some() && lookup::parse_number(req).is_some())
+                            && lookup::split_qualified_key(req).is_none()
+                            && lookup::parse_bare_full_key(req).is_none()
+                        {
+                            return Err(format!(
+                                "cannot use `{}` as a parent when the target task is outside the current project — write the full key (e.g. `PREFIX-1` or `<project>/PREFIX-1`)",
+                                terminal_safe(req),
+                            )
+                            .into());
+                        }
+                        let parent_uid = resolve_link(
+                            reg,
+                            project,
+                            app,
+                            names,
+                            &parent,
+                            explicit_flag,
+                            true,
+                            &mut keys,
+                        )?;
                         let outcome = app.set_parent(&key, &parent_uid)?;
                         let stdout = format!(
                             "{}  {}\n",
-                            format_write_key(&project.id, &outcome.task.key, foreign_write),
+                            format_write_key(names, &outcome.task.key, foreign_write),
                             terminal_safe(&outcome.task.title)
                         );
                         let mut post_stderr = Vec::new();
@@ -4221,11 +4291,11 @@ fn run_in_project(
                         }))
                     }
                     ParentCmd::Remove { key } => {
-                        let key = parse_key(reg, app, &key)?;
+                        let key = parse_key(reg, app, names, &key)?;
                         let task = app.remove_parent(&key)?;
                         let stdout = format!(
                             "{}  {}\n",
-                            format_write_key(&project.id, &task.key, foreign_write),
+                            format_write_key(names, &task.key, foreign_write),
                             terminal_safe(&task.title)
                         );
                         let mut post_stderr = Vec::new();
@@ -4242,7 +4312,7 @@ fn run_in_project(
                 Cmd::Project { .. } | Cmd::Source { .. } => unreachable!("handled above"),
                 Cmd::Add { .. } => unreachable!("prepared before opening the app"),
                 Cmd::Set { key, assignments } => {
-                    let k = parse_key(reg, app, &key)?;
+                    let k = parse_key(reg, app, names, &key)?;
                     reject_duplicate_names(&assignments)?;
                     let (cfg, config_path) = load_config_for_app(project, app)?;
                     let mut changes = TaskChanges::default();
@@ -4258,7 +4328,7 @@ fn run_in_project(
                     let t = app.update(&k, changes)?;
                     let stdout = format!(
                         "{}  {}\n",
-                        format_write_key(&project.id, &k, foreign_write),
+                        format_write_key(names, &k, foreign_write),
                         terminal_safe(&t.title)
                     );
                     let mut post_stderr = Vec::new();
@@ -4275,13 +4345,13 @@ fn run_in_project(
                     key,
                     body_file: None,
                 } => {
-                    let k = parse_key(reg, app, &key)?;
+                    let k = parse_key(reg, app, names, &key)?;
                     let original = app.edit_text(&k)?;
                     Draft::sweep(&reg.root, std::time::SystemTime::now());
                     for path in Draft::others(&reg.root, &original.uid) {
                         stderr.push(format!(
-                            "note: another edit of {k} is still open or was not saved; its text is in {}",
-                            path.display()
+                            "note: another edit of {} is still open or was not saved; its text is in {}",
+                            names.client_key(&k), path.display()
                         ));
                     }
                     let draft = Draft::create(&reg.root, &original)?;
@@ -4297,12 +4367,12 @@ fn run_in_project(
                 Cmd::Show { .. } => unreachable!("handled above"),
                 Cmd::Done { keys, force, json } => {
                     let report = app.complete_tasks_with_force(
-                        &resolve_keys(reg, app, &keys, Titles::Match)?,
+                        &resolve_keys(reg, app, names, &keys, Titles::Match)?,
                         reconciled,
                         force,
                     )?;
                     Ok(LockedOutcome::Done(format_state_change(
-                        &project.id,
+                        names,
                         app,
                         report,
                         json,
@@ -4316,10 +4386,10 @@ fn run_in_project(
                     force,
                     json,
                 } => {
-                    let k = parse_key(reg, app, &key)?;
+                    let k = parse_key(reg, app, names, &key)?;
                     let report = app.move_task_with_force(&k, &state, reconciled, force)?;
                     Ok(LockedOutcome::Done(format_state_change(
-                        &project.id,
+                        names,
                         app,
                         report,
                         json,
@@ -4330,10 +4400,10 @@ fn run_in_project(
                 Cmd::Transfer { .. } => unreachable!("handled before locking"),
                 Cmd::Rm { keys } => {
                     let report =
-                        app.delete_many(&resolve_keys(reg, app, &keys, Titles::Refuse)?)?;
+                        app.delete_many(&resolve_keys(reg, app, names, &keys, Titles::Refuse)?)?;
                     let mut stdout = String::new();
                     for k in &report.keys {
-                        let key = format_write_key(&project.id, k, foreign_write);
+                        let key = format_write_key(names, k, foreign_write);
                         output::push_line(&mut stdout, format_args!("{key} removed"));
                     }
                     let mut post_stderr = Vec::new();
@@ -4568,6 +4638,23 @@ fn run_in_project(
                         );
                     }
                     let (dup_prefixes, prefix_errors) = reg.duplicate_prefixes();
+                    match cadet_sources::prefix_warnings(reg) {
+                        Ok(warnings) => {
+                            for warning in warnings {
+                                output::push_line(
+                                    &mut stdout,
+                                    format_args!("{}", terminal_safe(&warning)),
+                                );
+                            }
+                        }
+                        Err(error) => output::push_line(
+                            &mut stdout,
+                            format_args!(
+                                "prefix check failed: {}",
+                                terminal_safe(&error.to_string())
+                            ),
+                        ),
+                    }
                     for (prefix, projects) in dup_prefixes {
                         let safe_projects: Vec<String> =
                             projects.iter().map(|p| terminal_safe(p)).collect();
@@ -4707,7 +4794,11 @@ fn run_in_project(
                                                 "transferred key reused: {} is both a live task and a transfer record to {}/{}",
                                                 terminal_safe(&rec.from_key.to_string()),
                                                 terminal_safe(&rec.to_project),
-                                                terminal_safe(&rec.to_key.to_string()),
+                                                terminal_safe(
+                                                    &ProjectNames::new(reg, &rec.to_project)
+                                                        .client_key(&rec.to_key)
+                                                        .to_string()
+                                                ),
                                             ),
                                         );
                                     }
@@ -4800,7 +4891,7 @@ fn run_in_project(
                 format!("{e}; your edit is saved in {}", draft.path().display())
             };
             let edited = draft.read().map_err(|e| kept(&e))?;
-            let written_key = format_write_key(&project.id, &k, foreign_write);
+            let written_key = format_write_key(names, &k, foreign_write);
             if edited == original.text {
                 output::write_stderr_line(&format!(
                     "note: {written_key} was not changed. If your editor is still open, what you save there goes to {} and not to the task; set $EDITOR to make it wait, such as `code --wait`",
@@ -4812,7 +4903,7 @@ fn run_in_project(
             match with_locked_app(reg, &project, lock, false, None, |app, stderr| {
                 app.save_edit(&k, original, edited).map_err(|e| match e {
                     AppError::Backend(BackendError::NotFound) => {
-                        format!("{k} is no longer there")
+                        format!("{} is no longer there", names.client_key(&k))
                     }
                     e => e.to_string(),
                 })?;

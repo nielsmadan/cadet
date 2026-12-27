@@ -409,7 +409,7 @@ impl AppModel {
     pub fn remote_advice(&self, project_id: &str) -> Option<String> {
         let problem = self.remote_problem(project_id)?;
         let project = self.project_snapshot(project_id)?;
-        let own_name = project_display_name(&project.project, project.config.as_ref());
+        let own_name = project.display_name();
         let advice = problem.what_to_do(ProblemContext {
             name: project.project.source.as_deref().unwrap_or(&own_name),
             token_env: project.project.token_env.as_deref(),
@@ -454,7 +454,7 @@ impl AppModel {
             })
             .filter_map(|project| {
                 let notice = self.project_notice(&project.project.id)?;
-                let name = project_display_name(&project.project, project.config.as_ref());
+                let name = project.display_name();
                 Some(match notice.source {
                     Some(_) => RemoteNotice {
                         message: format!("{name}: {}", notice.message),
@@ -731,7 +731,7 @@ impl AppModel {
                     }
                     Some(TaskGroup {
                         id: format!("smart:{}:{}", view.key(), proj.project.id),
-                        label: project_display_name(&proj.project, proj.config.as_ref()),
+                        label: proj.display_name(),
                         project_id: Some(proj.project.id.clone()),
                         is_terminal: false,
                         tasks,
@@ -1139,12 +1139,13 @@ fn merge_cached(prev: &ProjectSnapshot, incoming: ProjectSnapshot) -> ProjectSna
     }
     let remote = |synced_ms| {
         Some(crate::remote::RemoteState {
+            names: cached.names.clone(),
             synced_ms,
             listed: cached.listed,
             problem: shown.problem.clone(),
         })
     };
-    if prev.config.is_some() && shown.synced_ms >= cached.synced_ms {
+    if prev.config.is_some() && shown.synced_ms >= cached.synced_ms && shown.names == cached.names {
         return ProjectSnapshot {
             project: incoming.project.clone(),
             remote: remote(shown.synced_ms),

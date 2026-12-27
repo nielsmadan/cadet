@@ -654,6 +654,10 @@ fn a_source_and_local_ids_do_not_shadow_each_other() {
 #[test]
 fn an_attached_remote_project_works_beside_a_source_on_the_same_server() {
     let mut m = Machines::new();
+    ok(
+        &m.mac(),
+        &["source", "rename", "studio/base", "--prefix", "WOR"],
+    );
     let attached = finish(cadet(&m.mac()).args([
         "project",
         "add",
@@ -668,6 +672,18 @@ fn an_attached_remote_project_works_beside_a_source_on_the_same_server() {
         TOKEN,
     ]));
     assert!(attached.ok, "{}", attached.err);
+    assert!(
+        attached
+            .err
+            .contains("prefix `WOR` is already used by project `studio/base`"),
+        "{}",
+        attached.err
+    );
+    assert!(
+        attached.err.contains("cadet source rename studio/base"),
+        "{}",
+        attached.err
+    );
     ok(&m.mac(), &["--project", "mine", "add", "by hand"]);
     assert!(ok(&m.mac(), &["--project", "studio/work", "ls"]).contains("by hand"));
     ok(&m.mac(), &["source", "rm", "studio"]);
@@ -3157,6 +3173,13 @@ fn transfer_two_client_homes_provenance_and_cancel_at_reserved_and_written() {
     }
     cadet_app::save_open_transfer(&mac_b.join("transfers"), &intent2).unwrap();
 
+    ok(
+        &mac_b,
+        &["source", "rename", "studio/work", "--prefix", "SHIP"],
+    );
+    let shown = |raw: &str| format!("SHIP-{}", cadet_core::TaskKey::parse(raw).unwrap().number);
+    let actual = shown(&a_key2);
+    let reserved = shown(intent2.reserved_key.as_deref().unwrap());
     let cancel_wr = run(
         &mac_b,
         &["--project", "own", "transfer", "--cancel", "OWN-3"],
@@ -3164,6 +3187,12 @@ fn transfer_two_client_homes_provenance_and_cancel_at_reserved_and_written() {
     assert!(!cancel_wr.ok);
     assert!(
         cancel_wr.err.contains("another move")
+            && cancel_wr
+                .err
+                .contains(&format!("target copy `studio/work/{actual}`"))
+            && cancel_wr
+                .err
+                .contains(&format!("this transfer reserved {reserved}"))
             && cancel_wr.err.contains("transfer OWN-3 --to studio/work")
             && cancel_wr.err.contains("--cancel --leave-copy"),
         "{}",
@@ -3184,7 +3213,7 @@ fn transfer_two_client_homes_provenance_and_cancel_at_reserved_and_written() {
         ],
     );
     assert!(
-        b_fin.contains(&format!("OWN-3 -> studio/work/{a_key2}")),
+        b_fin.contains(&format!("OWN-3 -> studio/work/{actual}")),
         "{b_fin}"
     );
 
@@ -3494,6 +3523,1156 @@ fn add_markdown_with_prefix(m: &Machines, home: &Path, id: &str, prefix: &str) -
         ],
     );
     path
+}
+
+fn machines_with_shared_prefix() -> Machines {
+    let mut m = Machines::studio_only();
+    for (home, id) in [(m.studio(), "cadet"), (m.mac(), "local")] {
+        let project = add_markdown_with_prefix(&m, &home, id, "CADET");
+        let config = project.join("project.toml");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("\n[[fields]]\nname = \"owner\"\ntype = \"str\"\n");
+        std::fs::write(config, text).unwrap();
+        ok(&home, &["project", "use", id]);
+        for n in 1..=4 {
+            ok(&home, &["add", &format!("{id} {n}")]);
+        }
+    }
+    m.start();
+    m.add_source("studio", &[]);
+    m
+}
+
+#[test]
+fn source_rename_routes_reads_and_writes_on_both_sides_of_a_shared_prefix() {
+    let m = machines_with_shared_prefix();
+    let home = m.mac();
+    let config = m.path("cadet").join("project.toml");
+    let before = std::fs::read(&config).unwrap();
+    for args in [
+        &["ls", "--all-projects"][..],
+        &["ls", "--all-projects", "--json"],
+        &["project", "ls"],
+    ] {
+        let listing = run(&home, args);
+        assert!(
+            listing.ok && listing.err.is_empty(),
+            "{args:?}: {}",
+            listing.err
+        );
+    }
+    let sources = run(&home, &["source", "ls"]);
+    assert!(
+        sources.ok && sources.err.contains("shared prefix `CADET`"),
+        "{}",
+        sources.err
+    );
+    ok(
+        &home,
+        &[
+            "source",
+            "rename",
+            "studio/cadet",
+            "--prefix",
+            "SCADET",
+            "--name",
+            "Server work",
+        ],
+    );
+    assert_eq!(
+        ok(&home, &["show", "CADET-4"]),
+        "CADET-4  local 4\nstate: todo\n"
+    );
+    let shown = ok(&home, &["show", "SCADET-4"]);
+    assert!(
+        shown.contains("SCADET-4  cadet 4") && shown.contains("server key: CADET-4"),
+        "{shown}"
+    );
+    for key in ["studio/cadet/CADET-4", "studio/cadet/SCADET-4"] {
+        assert_eq!(ok(&home, &["show", key]), shown);
+    }
+    assert_eq!(
+        ok(&home, &["--project", "studio/cadet", "show", "CADET-4"]),
+        shown
+    );
+    let list = ok(&home, &["ls", "--all-projects"]);
+    assert!(
+        list.contains("studio/cadet (Server work):") && list.contains("SCADET-4"),
+        "{list}"
+    );
+    let json: Value = serde_json::from_str(&ok(&home, &["show", "SCADET-4", "--json"])).unwrap();
+    assert_eq!(json["task"]["key"], "SCADET-4");
+    assert_eq!(json["task"]["server_key"], "CADET-4");
+    assert_eq!(json["task"]["project_name"], "Server work");
+    let uid = json["task"]["uid"].as_str().unwrap();
+    let body = m.path("body.txt");
+    std::fs::write(&body, "Keep CADET-4 here.").unwrap();
+    for (key, output) in [
+        ("SCADET-4", "studio/cadet/SCADET-4"),
+        ("CADET-4", "CADET-4"),
+    ] {
+        let title = format!("changed {key} with CADET-4");
+        assert_eq!(
+            ok(&home, &["set", key, &format!("title={title}")]),
+            format!("{output}  {title}\n")
+        );
+        ok(&home, &["edit", key, "--body-file", body.to_str().unwrap()]);
+        let task: Value = serde_json::from_str(&ok(&home, &["show", key, "--json"])).unwrap();
+        assert_eq!(
+            task["task"]["body"].as_str().unwrap().trim(),
+            "Keep CADET-4 here."
+        );
+        assert_eq!(task["task"]["title"], title);
+        let id = task["task"]["uid"].as_str().unwrap();
+        for (command, from, to) in [("claim", "todo", "doing"), ("release", "doing", "todo")] {
+            let output: Value = serde_json::from_str(&ok(
+                &home,
+                &[
+                    command, key, "--uid", id, "--owner", "alex", "--from", from, "--to", to,
+                    "--json",
+                ],
+            ))
+            .unwrap();
+            assert_eq!(output["task"]["key"], key);
+            assert_eq!(output["task"]["state"], to);
+            if key == "SCADET-4" {
+                assert_eq!(output["task"]["server_key"], "CADET-4");
+            }
+        }
+        assert_eq!(
+            ok(&home, &["mv", key, "doing"]),
+            format!("{output} -> doing\n")
+        );
+        assert_eq!(ok(&home, &["done", key]), format!("{output} done\n"));
+    }
+    let server: Value =
+        serde_json::from_str(&ok(&m.studio(), &["show", "CADET-4", "--json"])).unwrap();
+    assert_eq!(server["task"]["uid"], uid);
+    assert_eq!(server["task"]["key"], "CADET-4");
+    assert_eq!(server["task"]["title"], "changed SCADET-4 with CADET-4");
+    assert_eq!(server["task"]["state"], "done");
+    assert_eq!(std::fs::read(config).unwrap(), before);
+    assert_eq!(
+        ok(&home, &["rm", "SCADET-4"]),
+        "studio/cadet/SCADET-4 removed\n"
+    );
+    assert!(ok(&home, &["show", "CADET-4"]).contains("changed CADET-4"));
+    assert_eq!(ok(&home, &["rm", "CADET-4"]), "CADET-4 removed\n");
+    refused(
+        &m.studio(),
+        &["show", "CADET-4"],
+        "no task with key CADET-4",
+    );
+    refused(&home, &["show", "SCADET-4"], "no task with key SCADET-4");
+}
+
+#[test]
+fn source_rename_survives_the_server_adopting_the_same_prefix() {
+    let mut m = machines_with_shared_prefix();
+    let home = m.mac();
+    ok(
+        &home,
+        &["source", "rename", "studio/cadet", "--prefix", "SCADET"],
+    );
+    let original = ok(&home, &["show", "SCADET-4"]);
+    let config = m.path("cadet").join("project.toml");
+    let toml = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        toml.replace("prefix = \"CADET\"", "prefix = \"SCADET\""),
+    )
+    .unwrap();
+    assert_eq!(ok(&home, &["show", "SCADET-4"]), original);
+    assert_eq!(
+        ok(&home, &["--project", "studio/cadet", "show", "4"]),
+        original
+    );
+    assert_eq!(ok(&home, &["show", "studio/cadet/CADET-4"]), original);
+    assert_eq!(
+        ok(&home, &["show", "CADET-4"]),
+        "CADET-4  local 4\nstate: todo\n"
+    );
+    assert_eq!(
+        ok(&home, &["--project", "studio/cadet", "add", "new"]),
+        "SCADET-5  new\n"
+    );
+    ok(&home, &["depends", "add", "SCADET-5", "4"]);
+    assert!(ok(&home, &["show", "SCADET-5"]).contains("waiting for SCADET-4 cadet 4"));
+    refused(
+        &home,
+        &["set", "SCADET-4", "title=changed"],
+        "old prefix on the server",
+    );
+    assert!(ok(&home, &["set", "SCADET-5", "title=changed"]).contains("SCADET-5  changed"));
+    ok(&home, &["ls", "--all-projects"]);
+    m.stop();
+    assert!(ok(&home, &["show", "SCADET-4"]).contains("server key: CADET-4"));
+}
+
+#[test]
+fn source_rename_uses_the_prerequisites_project_and_keeps_offline_keys_available() {
+    let mut m = machines_with_shared_prefix();
+    let home = m.mac();
+    ok(
+        &m.studio(),
+        &["--project", "base", "add", "In the other project"],
+    );
+    ok(
+        &home,
+        &["source", "rename", "studio/cadet", "--prefix", "SCADET"],
+    );
+    refused(
+        &home,
+        &["--project", "studio/cadet", "show", "OWN-1"],
+        "OWN-1 belongs to project `own`",
+    );
+    ok(
+        &home,
+        &["source", "rename", "studio/base", "--prefix", "ARCH"],
+    );
+    ok(&home, &["depends", "add", "SCADET-4", "SCADET-1"]);
+    ok(&home, &["depends", "add", "SCADET-4", "studio/base/ARCH-1"]);
+    ok(&home, &["depends", "add", "CADET-4", "CADET-1"]);
+    let shown: Value = serde_json::from_str(&ok(&home, &["show", "SCADET-4", "--json"])).unwrap();
+    let waits = shown["task"]["waits"].as_array().unwrap();
+    assert_eq!(waits.len(), 2);
+    assert_eq!(waits[0]["key"], "SCADET-1");
+    assert_eq!(waits[0]["server_key"], "CADET-1");
+    assert_eq!(waits[1]["project"], "studio/base");
+    assert_eq!(waits[1]["key"], "ARCH-1");
+    assert_eq!(waits[1]["server_key"], "BAS-1");
+    let text = ok(&home, &["show", "SCADET-4"]);
+    assert!(
+        text.contains("waiting for studio/base/ARCH-1") && text.contains("waiting for SCADET-1"),
+        "{text}"
+    );
+    refused(
+        &home,
+        &["rm", "SCADET-1"],
+        "cannot delete SCADET-1: SCADET-4 depends on it",
+    );
+    ok(&home, &["depends", "remove", "SCADET-4", "ARCH-1"]);
+    let done: Value = serde_json::from_str(&ok(&home, &["done", "SCADET-1", "--json"])).unwrap();
+    assert_eq!(done["unblocked"][0]["key"], "SCADET-4");
+    assert_eq!(done["unblocked"][0]["server_key"], "CADET-4");
+    let local = ok(&home, &["show", "CADET-4"]);
+    assert!(local.contains("waiting for CADET-1 local 1"), "{local}");
+    ok(&home, &["project", "use", "studio/cadet"]);
+    assert_eq!(ok(&home, &["show", "CADET-4"]), local);
+    assert!(ok(&home, &["show", "4"]).contains("SCADET-4  cadet 4"));
+    ok(&home, &["ls", "--all-projects"]);
+    m.stop();
+    assert!(ok(&home, &["show", "SCADET-4"]).contains("depends on SCADET-1"));
+    assert!(ok(&home, &["ls"]).contains("SCADET-4"));
+    assert_eq!(ok(&home, &["show", "CADET-4"]), local);
+    refused(
+        &home,
+        &["done", "SCADET-4"],
+        "source `studio` is unreachable",
+    );
+}
+
+fn renamed_hierarchy() -> Machines {
+    let m = machines_with_shared_prefix();
+    let home = m.mac();
+    for (project, prefix) in [("studio/cadet", "SCADET"), ("studio/base", "ARCH")] {
+        ok(&home, &["source", "rename", project, "--prefix", prefix]);
+    }
+    assert_eq!(
+        ok(
+            &home,
+            &[
+                "--project",
+                "studio/cadet",
+                "add",
+                "Child",
+                "--parent",
+                "SCADET-1"
+            ]
+        ),
+        "SCADET-5  Child\n"
+    );
+    ok(
+        &home,
+        &[
+            "--project",
+            "studio/base",
+            "add",
+            "Peer",
+            "--parent",
+            "studio/cadet/CADET-1",
+        ],
+    );
+    m
+}
+
+#[test]
+fn source_rename_projects_hierarchy_keys_in_each_owning_project() {
+    let mut m = renamed_hierarchy();
+    let home = m.mac();
+    assert_eq!(
+        ok(&home, &["parent", "remove", "studio/cadet/CADET-5"]),
+        "studio/cadet/SCADET-5  Child\n"
+    );
+    ok(&home, &["parent", "set", "SCADET-5", "1"]);
+    ok(
+        &home,
+        &[
+            "--project",
+            "studio/cadet",
+            "parent",
+            "set",
+            "CADET-5",
+            "CADET-1",
+        ],
+    );
+    ok(&home, &["parent", "set", "ARCH-1", "SCADET-1"]);
+    let json = |args: &[&str]| serde_json::from_str::<Value>(&ok(&home, args)).unwrap();
+    let shown = json(&["show", "SCADET-1", "--json"]);
+    let children = &shown["task"]["children"];
+    assert_eq!(children[0]["key"], "SCADET-5");
+    assert_eq!(children[0]["server_key"], "CADET-5");
+    assert_eq!(children[1]["key"], "ARCH-1");
+    assert_eq!(children[1]["server_key"], "BAS-1");
+    let child = json(&["show", "ARCH-1", "--json"]);
+    assert_eq!(child["task"]["parent"]["key"], "SCADET-1");
+    assert_eq!(child["task"]["parent"]["server_key"], "CADET-1");
+    let text = ok(&home, &["show", "SCADET-1"]);
+    assert!(
+        text.contains("studio/base/ARCH-1") && text.contains("SCADET-5"),
+        "{text}"
+    );
+    assert!(ok(&home, &["show", "ARCH-1"]).contains("studio/cadet/SCADET-1"));
+    let list = json(&["ls", "--all-projects", "--json"]);
+    let parent = list["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == "SCADET-1")
+        .unwrap();
+    assert_eq!(parent["sub_tasks"]["total"], 2);
+    assert_eq!(parent["server_key"], "CADET-1");
+    assert!(ok(&home, &["--project", "studio/cadet", "ls"]).contains("[0/2]"));
+    for args in [
+        &["tree", "SCADET-1", "--json"][..],
+        &["tree", "--all-projects", "--json"],
+    ] {
+        let data = json(args);
+        let root = data["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["key"] == "SCADET-1")
+            .unwrap();
+        assert_eq!(root["server_key"], "CADET-1");
+        let peer = root["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|child| child["project"] == "studio/base")
+            .unwrap();
+        assert_eq!(peer["key"], "ARCH-1");
+        assert_eq!(peer["server_key"], "BAS-1");
+    }
+    let tree = json(&["tree", "ARCH-1", "--json"]);
+    assert_eq!(tree["roots"][0]["parent"]["key"], "SCADET-1");
+    assert_eq!(tree["roots"][0]["parent"]["server_key"], "CADET-1");
+    assert_eq!(
+        ok(&home, &["tree", "SCADET-1"]),
+        ok(&home, &["tree", "studio/cadet/CADET-1"])
+    );
+    ok(&home, &["done", "SCADET-5"]);
+    let report = json(&["done", "ARCH-1", "--json"]);
+    assert_eq!(report["parents_completed"][0]["key"], "SCADET-1");
+    assert_eq!(report["parents_completed"][0]["server_key"], "CADET-1");
+    ok(&home, &["mv", "ARCH-1", "todo"]);
+    assert!(
+        ok(&home, &["done", "ARCH-1"]).contains("all sub-tasks of studio/cadet/SCADET-1 are done")
+    );
+    let server =
+        serde_json::from_str::<Value>(&ok(&m.studio(), &["show", "CADET-1", "--json"])).unwrap();
+    assert_eq!(server["task"]["children"][0]["key"], "CADET-5");
+    assert_eq!(server["task"]["children"][1]["key"], "BAS-1");
+    assert_eq!(
+        ok(&home, &["show", "CADET-1"]),
+        "CADET-1  local 1\nstate: todo\n"
+    );
+    let before = ok(&home, &["tree", "SCADET-1", "--all"]);
+    m.stop();
+    assert_eq!(ok(&home, &["tree", "SCADET-1", "--all"]), before);
+    assert_eq!(
+        json(&["show", "ARCH-1", "--json"])["task"]["parent"]["key"],
+        "SCADET-1"
+    );
+}
+
+#[test]
+fn source_rename_uses_client_keys_in_parent_advice_and_labels_server_refusals() {
+    let m = renamed_hierarchy();
+    let home = m.mac();
+    refused(
+        &home,
+        &["parent", "set", "SCADET-1", "ARCH-1"],
+        "setting parent of SCADET-1 to studio/base/ARCH-1 would create a parent cycle",
+    );
+    refused(
+        &home,
+        &["rm", "SCADET-1"],
+        "cannot delete SCADET-1: it has sub-task(s): SCADET-5",
+    );
+    let close = run(&home, &["done", "SCADET-1", "--json"]);
+    assert!(
+        !close.ok
+            && close
+                .err
+                .contains("SCADET-5 (todo), studio/base/ARCH-1 (todo)"),
+        "{}",
+        close.err
+    );
+    ok(
+        &home,
+        &["source", "rename", "studio/base", "--prefix", "SCADET"],
+    );
+    refused(&home, &["done", "SCADET-1"], "matches multiple projects");
+    let close = run(&home, &["done", "studio/cadet/SCADET-1"]);
+    let force = "cadet done studio/cadet/SCADET-1 --force";
+    let suggested = close
+        .err
+        .split('`')
+        .find(|s| *s == force)
+        .expect(&close.err);
+    let args: Vec<_> = suggested.split_whitespace().skip(1).collect();
+    ok(&home, &args);
+    ok(
+        &home,
+        &["source", "rename", "studio/base", "--prefix", "ARCH"],
+    );
+    let note = run(&home, &["parent", "set", "ARCH-1", "SCADET-1"]);
+    assert!(
+        note.ok
+            && note
+                .err
+                .contains("parent studio/cadet/SCADET-1 is already done"),
+        "{}",
+        note.err
+    );
+    ok(&home, &["mv", "SCADET-1", "todo"]);
+    ok(&home, &["parent", "set", "SCADET-5", "ARCH-1"]);
+    m.add_source("studio", &["--force", "--exclude", "base"]);
+    refused(
+        &home,
+        &["parent", "set", "SCADET-1", "SCADET-5"],
+        "the server says: \"setting parent of CADET-1 to CADET-5 would create a parent cycle\"",
+    );
+    refused(
+        &home,
+        &["done", "SCADET-1"],
+        "the server says: \"cannot close CADET-1:",
+    );
+    refused(
+        &home,
+        &["rm", "SCADET-1"],
+        "the server says: \"cannot delete CADET-1: it has sub-task(s): base/BAS-1",
+    );
+    assert_eq!(
+        ok(&home, &["show", "CADET-1"]),
+        "CADET-1  local 1\nstate: todo\n"
+    );
+}
+
+#[test]
+fn source_rename_resolves_a_foreign_key_with_the_same_requests() {
+    let mut m = Machines::studio_only();
+    let faults = FaultState::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    m.addr = listener.local_addr().unwrap().to_string();
+    m.server = Some(start_fault_server(
+        m.studio(),
+        None,
+        Arc::clone(&faults),
+        listener,
+    ));
+    m.add_source("studio", &[]);
+    let home = m.mac();
+    ok(&m.studio(), &["add", "first"]);
+    ok(&m.studio(), &["--project", "base", "add", "other"]);
+    let config = m.path("base").with_extension("toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        before.replace("prefix = \"BAS\"", "prefix = \"BANK\""),
+    )
+    .unwrap();
+    assert_eq!(
+        ok(&m.studio(), &["--project", "base", "add", "new key"]),
+        "BANK-2  new key\n"
+    );
+    ok(&home, &["ls", "--all-projects"]);
+    faults.clear_requests();
+    let add = |key, prerequisite| {
+        ok(
+            &home,
+            &[
+                "--project",
+                "studio/work",
+                "depends",
+                "add",
+                key,
+                prerequisite,
+            ],
+        )
+    };
+    add("WOR-1", "studio/base/BAS-1");
+    let original = faults.take_requests();
+    ok(&home, &["depends", "remove", "WOR-1", "studio/base/BAS-1"]);
+    ok(
+        &home,
+        &["source", "rename", "studio/work", "--prefix", "SHIP"],
+    );
+    ok(
+        &home,
+        &["source", "rename", "studio/base", "--prefix", "LAND"],
+    );
+    faults.clear_requests();
+    add("SHIP-1", "studio/base/LAND-1");
+    let renamed = faults.take_requests();
+    assert_eq!(renamed, original);
+    let output: Value = serde_json::from_str(&ok(&home, &["show", "SHIP-1", "--json"])).unwrap();
+    let prerequisite = &output["task"]["waits"][0];
+    assert_eq!(prerequisite["project"], "studio/base");
+    assert_eq!(prerequisite["key"], "LAND-1");
+    assert_eq!(prerequisite["server_key"], "BAS-1");
+}
+
+#[test]
+fn source_rename_reports_an_unreadable_prefix_without_blocking_local_registration() {
+    let m = Machines::new();
+    let home = m.mac();
+    ok(
+        &home,
+        &["source", "rename", "studio/work", "--prefix", "SHIP"],
+    );
+    m.add_source("nearby", &["--only", "work"]);
+    SqliteIndex::open(&home.join("index.db"))
+        .unwrap()
+        .cache_project_config("studio/base", "broken TOML")
+        .unwrap();
+    let registration = run(
+        &home,
+        &[
+            "project",
+            "add",
+            "new",
+            "--path",
+            m.path("new").to_str().unwrap(),
+            "--prefix",
+            "NEW",
+        ],
+    );
+    assert!(registration.ok, "{}", registration.err);
+    assert!(
+        registration.err.contains(
+            "could not check prefix of studio/base, nearby/work — run `cadet doctor` to inspect"
+        ),
+        "{}",
+        registration.err
+    );
+    assert!(ok(&home, &["--project", "new", "add", "local"]).contains("NEW-1  local"));
+    ok(&m.studio(), &["add", "remote"]);
+    ok(
+        &home,
+        &["source", "rename", "nearby/work", "--prefix", "NEW"],
+    );
+    ok(&home, &["project", "use", "new"]);
+    refused(&home, &["done", "NEW-1"], "nearby/work/NEW-1, new/NEW-1");
+    rusqlite::Connection::open(home.join("index.db"))
+        .unwrap()
+        .execute(
+            "UPDATE source_listings SET synced_ms = 'bad' WHERE source = 'nearby'",
+            [],
+        )
+        .unwrap();
+    refused(&home, &["done", "NEW-1"], "synced_ms");
+    assert!(ok(&home, &["--project", "new", "show", "NEW-1"]).contains("state: todo"));
+    assert!(ok(&m.studio(), &["show", "WOR-1"]).contains("state: todo"));
+    let updated = run(
+        &home,
+        &[
+            "project",
+            "add",
+            "new",
+            "--force",
+            "--path",
+            m.path("new").to_str().unwrap(),
+        ],
+    );
+    assert!(updated.ok, "{}", updated.err);
+    assert!(
+        updated
+            .err
+            .contains("could not check prefix of source `nearby`")
+            && updated.err.contains("studio/base — run `cadet doctor`"),
+        "{}",
+        updated.err
+    );
+    let diagnosis = ok(&home, &["doctor"]);
+    assert!(
+        diagnosis.contains("project `studio/base` cached config") && diagnosis.contains("index.db"),
+        "{diagnosis}"
+    );
+    refused(
+        &home,
+        &[
+            "project",
+            "add",
+            "other",
+            "--path",
+            m.path("other").to_str().unwrap(),
+            "--prefix",
+            "SHIP",
+        ],
+        "already used by project `studio/work`",
+    );
+}
+
+#[test]
+fn source_rename_is_independent_of_filters_and_reports_prefix_clashes() {
+    let m = Machines::new();
+    let home = m.mac();
+    ok(&m.studio(), &["add", "first"]);
+    ok(
+        &home,
+        &["source", "rename", "studio/work", "--name", "Road map"],
+    );
+    assert!(ok(&home, &["show", "studio/work/WOR-1"]).contains("Road map"));
+    ok(
+        &home,
+        &["source", "rename", "studio/work", "--prefix", "MAP"],
+    );
+    let shown = ok(&home, &["show", "MAP-1"]);
+    assert!(
+        shown.contains("Road map") && shown.contains("server key: WOR-1"),
+        "{shown}"
+    );
+    refused(
+        &home,
+        &["source", "rename", "studio/work", "--prefix", "  "],
+        "must not be empty",
+    );
+    refused(
+        &home,
+        &["source", "rename", "studio/work", "--name", "  "],
+        "--name must not be empty",
+    );
+    assert_eq!(ok(&home, &["show", "MAP-1"]), shown);
+    refused(
+        &home,
+        &[
+            "project",
+            "add",
+            "new",
+            "--path",
+            m.path("new").to_str().unwrap(),
+            "--prefix",
+            "map",
+        ],
+        "already used by project `studio/work`",
+    );
+    let clash = run(
+        &home,
+        &["source", "rename", "studio/base", "--prefix", "MAP"],
+    );
+    assert!(
+        clash.ok
+            && clash.err.contains("shared prefix `MAP`")
+            && clash.err.contains("cadet source rename"),
+        "{}",
+        clash.err
+    );
+    refused(
+        &home,
+        &["show", "MAP-1"],
+        "studio/base/MAP-1, studio/work/MAP-1",
+    );
+    assert_eq!(ok(&home, &["show", "studio/work/MAP-1"]), shown);
+    ok(&home, &["source", "rename", "studio/base", "--clear"]);
+    m.add_source("studio", &["--force", "--exclude", "work"]);
+    refused(&home, &["show", "studio/work/MAP-1"], "hides `work`");
+    refused(&home, &["show", "MAP-1"], "no task with key MAP-1");
+    let restored = m.add_source("studio", &["--force"]);
+    assert!(
+        restored.contains("prefix `MAP`  name `Road map`"),
+        "{restored}"
+    );
+    assert_eq!(ok(&home, &["show", "MAP-1"]), shown);
+    ok(&home, &["source", "rename", "studio/work", "--clear-name"]);
+    assert_eq!(
+        ok(&home, &["show", "MAP-1"]),
+        "MAP-1  first\nserver key: WOR-1\nstate:      todo\n"
+    );
+    ok(
+        &home,
+        &["source", "rename", "studio/work", "--clear-prefix"],
+    );
+    assert_eq!(ok(&home, &["show", "WOR-1"]), "WOR-1  first\nstate: todo\n");
+    refused(&home, &["show", "MAP-1"], "no task with key MAP-1");
+    for bad in ["own/OWN", "Day Plan", " Day", "Day\u{1b}"] {
+        refused(
+            &home,
+            &["source", "rename", "studio/work", "--prefix", bad],
+            "use a prefix without `/`, whitespace or control characters",
+        );
+    }
+    refused(
+        &home,
+        &["source", "rename", "studio/work", "--prefix", "a/b"],
+        "--prefix `a/b`: use a prefix without `/`, whitespace or control characters",
+    );
+    assert!(ok(&home, &["show", "own/OWN-1"]).contains("a local task"));
+    ok(
+        &home,
+        &["source", "rename", "studio/work", "--prefix", "wor"],
+    );
+    refused(&home, &["show", "WOR-1"], "did you mean wor-1?");
+    let renamed = ok(&home, &["show", "wor-1"]);
+    assert_eq!(ok(&home, &["show", "studio/work/WOR-1"]), renamed);
+    assert_eq!(
+        ok(&home, &["--project", "studio/work", "show", "WOR-1"]),
+        renamed
+    );
+    let path = m.path("work").join("project.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        config.replace("prefix = \"WOR\"", "prefix = \"NEW\""),
+    )
+    .unwrap();
+    assert_eq!(
+        ok(&m.studio(), &["--project", "work", "add", "next"]),
+        "NEW-2  next\n"
+    );
+    ok(
+        &home,
+        &[
+            "--project",
+            "studio/work",
+            "depends",
+            "add",
+            "wor-2",
+            "WOR-1",
+        ],
+    );
+    assert!(ok(&home, &["show", "wor-2"]).contains("waiting for wor-1 first"));
+    ok(
+        &home,
+        &[
+            "--project",
+            "studio/work",
+            "depends",
+            "remove",
+            "wor-2",
+            "WOR-1",
+        ],
+    );
+    assert_eq!(ok(&home, &["show", "studio/work/WOR-1"]), renamed);
+    assert_eq!(
+        ok(&home, &["--project", "studio/work", "show", "WOR-1"]),
+        renamed
+    );
+    refused(&home, &["show", "WOR-1"], "did you mean wor-1?");
+    std::fs::write(&path, &config).unwrap();
+    assert_eq!(ok(&home, &["show", "studio/work/WOR-1"]), renamed);
+    ok(&home, &["source", "rename", "studio/work", "--clear"]);
+    assert_eq!(ok(&home, &["show", "WOR-1"]), "WOR-1  first\nstate: todo\n");
+
+    ok(
+        &home,
+        &["source", "rename", "studio/work", "--prefix", "MAP"],
+    );
+    let config = std::fs::read_to_string(m.path("work").join("project.toml")).unwrap();
+    for (id, owner) in [("existing", "studio/work"), ("archive", "existing")] {
+        let folder = m.path(id);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("project.toml"), config.replace("WOR", "MAP")).unwrap();
+        let registration = run(
+            &home,
+            &[
+                "project",
+                "add",
+                id,
+                "--force",
+                "--path",
+                folder.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            registration.ok
+                && registration
+                    .err
+                    .contains(&format!("already used by project `{owner}`")),
+            "{}",
+            registration.err
+        );
+        if owner == "studio/work" {
+            assert!(
+                registration.err.contains("cadet source rename studio/work"),
+                "{}",
+                registration.err
+            );
+        }
+    }
+    ok(&home, &["project", "use", "existing"]);
+    ok(&home, &["add", "local map"]);
+    refused(&home, &["show", "MAP-1"], "studio/work/MAP-1");
+    m.add_source("studio", &["--force", "--exclude", "work"]);
+    assert!(ok(&home, &["show", "MAP-1"]).contains("local map"));
+}
+
+#[test]
+fn source_rename_displays_both_ends_of_a_transfer_and_keeps_its_server_key() {
+    let m = Machines::new();
+    let home = m.mac();
+    ok(
+        &home,
+        &["source", "rename", "studio/work", "--prefix", "SHIP"],
+    );
+    ok(
+        &home,
+        &["source", "rename", "studio/base", "--prefix", "LAND"],
+    );
+    let transfer: Value = serde_json::from_str(&ok(
+        &home,
+        &["transfer", "OWN-1", "--to", "studio/work", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(transfer["moved"][0]["to_key"], "SHIP-1");
+    assert_eq!(transfer["moved"][0]["server_key"], "WOR-1");
+    assert!(ok(&home, &["show", "OWN-1"]).contains("OWN-1 is now studio/work/SHIP-1"));
+    assert!(m.work_file().contains("key: WOR-1"));
+    let history = run(&home, &["--project", "own", "undo"]);
+    assert!(
+        history.err.contains("remove or move studio/work/WOR-1"),
+        "{}",
+        history.err
+    );
+    assert!(
+        ok(&home, &["--project", "studio/work", "show", "WOR-1"]).contains("SHIP-1  a local task")
+    );
+    refused(
+        &home,
+        &["transfer", "SHIP-1", "--to", "own"],
+        "cannot transfer from remote project `studio/work`",
+    );
+    ok(&m.studio(), &["transfer", "WOR-1", "--to", "base"]);
+    let moved: Value = serde_json::from_str(&ok(&home, &["show", "SHIP-1", "--json"])).unwrap();
+    assert_eq!(moved["moved_from"]["key"], "SHIP-1");
+    assert_eq!(moved["moved_from"]["server_key"], "WOR-1");
+    assert_eq!(moved["task"]["key"], "LAND-1");
+    assert_eq!(moved["task"]["server_key"], "BAS-1");
+    assert!(ok(&home, &["show", "OWN-1"]).contains("OWN-1 is now studio/base/LAND-1"));
+    refused(
+        &home,
+        &["done", "SHIP-1"],
+        "SHIP-1 moved to studio/base/LAND-1",
+    );
+    ok(&m.studio(), &["--project", "base", "rm", "BAS-1"]);
+    ok(&home, &["--project", "studio/base", "add", "next"]);
+    refused(
+        &home,
+        &["depends", "add", "LAND-2", "studio/work/SHIP-1"],
+        "SHIP-1 was transferred to `studio/base` (LAND-1)",
+    );
+    refused(
+        &home,
+        &["show", "SHIP-1"],
+        "SHIP-1 moved to studio/base/LAND-1, where it is no longer present",
+    );
+}
+
+#[test]
+fn source_rename_preserves_the_resume_command_and_a_server_reservation() {
+    let mut m = Machines::studio_only();
+    let faults = FaultState::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    m.addr = listener.local_addr().unwrap().to_string();
+    m.server = Some(start_fault_server(
+        m.studio(),
+        None,
+        Arc::clone(&faults),
+        listener,
+    ));
+    m.add_source("studio", &[]);
+    let home = m.mac();
+    ok(
+        &home,
+        &["source", "rename", "studio/work", "--prefix", "SHIP"],
+    );
+    faults
+        .drop_after_put
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let args = [
+        "--project",
+        "own",
+        "transfer",
+        "OWN-1",
+        "--to",
+        "studio/work",
+    ];
+    let failed = run(&home, &args);
+    assert!(!failed.ok, "{}", failed.out);
+    let resume = "cadet --project own transfer OWN-1 --to studio/work";
+    assert_eq!(failed.err.matches(resume).count(), 1, "{}", failed.err);
+    assert!(
+        failed.err.contains("cadet show studio/work/SHIP-1"),
+        "{}",
+        failed.err
+    );
+    let (open, _) = cadet_app::load_all_open_transfers(&home.join("transfers")).unwrap();
+    assert_eq!(open[0].reserved_key.as_deref(), Some("WOR-1"));
+    ok(
+        &home,
+        &["source", "rename", "studio/work", "--prefix", "DOCK"],
+    );
+    let (unchanged, _) = cadet_app::load_all_open_transfers(&home.join("transfers")).unwrap();
+    assert_eq!(unchanged, open);
+    faults
+        .offline
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let copied = failed.err.split('`').find(|s| *s == resume).unwrap();
+    let args: Vec<_> = copied.split_whitespace().skip(1).collect();
+    assert!(ok(&home, &args).contains("OWN-1 -> studio/work/DOCK-1"));
+    assert_eq!(m.work_files().len(), 1);
+    assert!(m.work_file().contains("key: WOR-1"));
+
+    ok(&home, &["add", "Root"]);
+    ok(&home, &["add", "Child", "--parent", "OWN-2"]);
+    let batch = [
+        "transfer",
+        "OWN-2",
+        "--with-sub-tasks",
+        "--to",
+        "studio/work",
+    ];
+    faults
+        .drop_after_put
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let interrupted = run(&home, &batch);
+    assert!(
+        !interrupted.ok && interrupted.err.contains("cadet show studio/work/DOCK-2"),
+        "{}",
+        interrupted.err
+    );
+    let resume = "cadet --project own transfer OWN-2 --to studio/work --with-sub-tasks";
+    let copied = interrupted.err.split('`').find(|s| *s == resume).unwrap();
+    let mut args: Vec<_> = copied.split_whitespace().skip(1).collect();
+    args.push("--json");
+    faults
+        .offline
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    ok(
+        &home,
+        &["source", "rename", "studio/work", "--prefix", "HARBOR"],
+    );
+    let moved: Value = serde_json::from_str(&ok(&home, &args)).unwrap();
+    assert_eq!(moved["moved"][0]["to_key"], "HARBOR-2");
+    assert_eq!(moved["moved"][0]["server_key"], "WOR-2");
+    assert_eq!(moved["moved"][1]["to_key"], "HARBOR-3");
+    assert_eq!(moved["moved"][1]["server_key"], "WOR-3");
+    let child: Value = serde_json::from_str(&ok(&home, &["show", "HARBOR-3", "--json"])).unwrap();
+    assert_eq!(child["task"]["parent"]["key"], "HARBOR-2");
+    ok(&home, &["add", "Cancel root"]);
+    ok(&home, &["add", "Cancel child", "--parent", "OWN-4"]);
+    faults
+        .drop_after_put
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    refused(
+        &home,
+        &[
+            "transfer",
+            "OWN-4",
+            "--with-sub-tasks",
+            "--to",
+            "studio/work",
+        ],
+        "cadet show studio/work/HARBOR-4",
+    );
+    faults
+        .offline
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let cancel: Value = serde_json::from_str(&ok(
+        &home,
+        &[
+            "transfer",
+            "OWN-4",
+            "--with-sub-tasks",
+            "--cancel",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(cancel["cancelled"][0]["target_key"], "HARBOR-4");
+    assert_eq!(cancel["cancelled"][0]["server_key"], "WOR-4");
+    assert_eq!(cancel["cancelled"][0]["removed_target_copy"], true);
+    assert!(ok(&home, &["show", "OWN-5"]).contains("parent: OWN-4"));
+}
+
+#[test]
+fn source_rename_refuses_a_clash_with_the_current_servers_fresh_prefix() {
+    let m = Machines::new();
+    let home = m.mac();
+    ok(&m.studio(), &["add", "first"]);
+    for n in 1..=4 {
+        ok(
+            &m.studio(),
+            &["--project", "base", "add", &format!("other {n}")],
+        );
+    }
+    ok(&home, &["project", "use", "studio/work"]);
+    ok(&home, &["ls"]);
+    ok(
+        &home,
+        &["source", "rename", "studio/base", "--prefix", "NEW"],
+    );
+    let config = m.path("work").join("project.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        before.replace("prefix = \"WOR\"", "prefix = \"NEW\""),
+    )
+    .unwrap();
+    for n in 2..=4 {
+        assert_eq!(
+            ok(&m.studio(), &["add", &format!("new {n}")]),
+            format!("NEW-{n}  new {n}\n")
+        );
+    }
+    refused(
+        &home,
+        &["done", "NEW-4"],
+        "studio/work/NEW-4, studio/base/NEW-4",
+    );
+    assert!(ok(&m.studio(), &["--project", "work", "show", "NEW-4"]).contains("state: todo"));
+    assert!(ok(&m.studio(), &["--project", "base", "show", "BAS-4"]).contains("state: todo"));
+    assert!(ok(&home, &["show", "studio/base/NEW-4"]).contains("other 4"));
+}
+
+#[test]
+fn source_rename_with_a_bad_name_cannot_turn_an_ambiguous_key_into_a_write() {
+    let m = Machines::new();
+    let home = m.mac();
+    add_markdown_with_prefix(&m, &home, "mine", "BAS");
+    ok(&home, &["project", "use", "mine"]);
+    ok(&home, &["add", "local"]);
+    ok(&m.studio(), &["--project", "base", "add", "remote"]);
+    m.append_config("[sources.bad]\ntype = \"broken\"\n");
+    ok(
+        &home,
+        &["source", "rename", "studio/base", "--prefix", "BAS"],
+    );
+    refused(&home, &["done", "BAS-1"], "mine/BAS-1, studio/base/BAS-1");
+    let config = home.join("config.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        before.replace("prefix = \"BAS\"", "prefix = \"BAS\"\nname = 1"),
+    )
+    .unwrap();
+    refused(&home, &["done", "BAS-1"], "source `studio`");
+    assert!(ok(&home, &["--project", "mine", "show", "BAS-1"]).contains("state: todo"));
+    assert!(ok(&m.studio(), &["--project", "base", "show", "BAS-1"]).contains("state: todo"));
+    assert_eq!(ok(&home, &["done", "mine/BAS-1"]), "BAS-1 done\n");
+}
+
+#[test]
+fn source_rename_reports_hidden_and_unlisted_projects_without_a_request() {
+    let mut m = Machines::studio_only();
+    let faults = FaultState::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    m.addr = listener.local_addr().unwrap().to_string();
+    m.server = Some(start_fault_server(
+        m.studio(),
+        None,
+        Arc::clone(&faults),
+        listener,
+    ));
+    m.add_source("studio", &["--exclude", "base"]);
+    let home = m.mac();
+    faults.clear_requests();
+    for (id, message) in [
+        ("studio/wrok", "not in the known list"),
+        ("studio/base", "hides `base`"),
+    ] {
+        let changed = run(&home, &["source", "rename", id, "--prefix", "SHIP"]);
+        assert!(
+            changed.ok && changed.err.contains(message),
+            "{}",
+            changed.err
+        );
+        assert!(changed.out.contains(id), "{}", changed.out);
+    }
+    assert!(faults.take_requests().is_empty());
+    let saved = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(
+        saved.contains("[sources.studio.rename.wrok]")
+            && saved.contains("[sources.studio.rename.base]"),
+        "{saved}"
+    );
+}
+
+#[test]
+fn source_rename_accepts_a_dashed_prefix_for_a_batch_of_keys() {
+    let m = Machines::new();
+    let home = m.mac();
+    ok(&m.studio(), &["add", "first"]);
+    ok(&m.studio(), &["add", "second"]);
+    ok(
+        &home,
+        &["source", "rename", "studio/work", "--prefix", "ON-SITE"],
+    );
+    let result: Value =
+        serde_json::from_str(&ok(&home, &["done", "ON-SITE-1", "ON-SITE-2", "--json"])).unwrap();
+    for (i, task) in result["tasks"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(task["key"], format!("ON-SITE-{}", i + 1));
+        assert_eq!(task["server_key"], format!("WOR-{}", i + 1));
+        assert_eq!(task["state"], "done");
+    }
+    assert_eq!(result["tasks"].as_array().unwrap().len(), 2);
+    assert!(ok(&m.studio(), &["show", "WOR-2"]).contains("state: done"));
+    assert!(ok(&home, &["show", "studio/work/ON-SITE-1"]).contains("first"));
+}
+
+#[test]
+fn source_rename_suggests_a_different_prefix_for_two_tasks_with_the_same_number() {
+    let m = Machines::new();
+    let home = m.mac();
+    ok(&m.studio(), &["add", "original"]);
+    let config = m.path("work").join("project.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        before.replace("prefix = \"WOR\"", "prefix = \"NEW\""),
+    )
+    .unwrap();
+    let uid = cadet_core::TaskUid::generate();
+    std::fs::write(
+        m.path("work").join("imported.md"),
+        format!("---\nuid: {}\nkey: NEW-1\ntitle: Imported\nstate: todo\ncreated: 2026-01-02T00:00:00Z\nupdated: 2026-01-02T00:00:00Z\n---\n", uid.as_str()),
+    ).unwrap();
+    ok(
+        &home,
+        &["source", "rename", "studio/work", "--prefix", "WOR"],
+    );
+    refused(
+        &home,
+        &["show", "studio/work/WOR-1"],
+        "cadet source rename studio/work --prefix",
+    );
+    ok(
+        &home,
+        &["source", "rename", "studio/work", "--prefix", "SHIP"],
+    );
+    assert!(ok(&home, &["show", "studio/work/WOR-1"]).contains("original"));
+    assert!(ok(&home, &["show", "studio/work/NEW-1"]).contains("Imported"));
 }
 
 #[test]

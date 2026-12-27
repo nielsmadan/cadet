@@ -667,7 +667,8 @@ impl App {
         let mut task = self.get_to_change(key)?;
         if task.key != *key {
             return Err(AppError::Dependency(format!(
-                "{key} is being renumbered; retry after reconciliation"
+                "{} is being renumbered; retry after reconciliation",
+                self.display_key(key)
             )));
         }
         let expected = revision(&task);
@@ -678,7 +679,7 @@ impl App {
         {
             return Err(AppError::Dependency(format!(
                 "{} has malformed depends_on frontmatter; repair it with cadet edit first",
-                task.key
+                self.display_key(&task.key)
             )));
         }
         let cfg = self.backend.load_project()?;
@@ -698,7 +699,7 @@ impl App {
         if !snapshot.graph(terminal).contains(task.uid.as_str()) {
             return Err(AppError::Dependency(format!(
                 "{} has an ambiguous or missing UID",
-                task.key
+                self.display_key(&task.key)
             )));
         }
         let target_uid = TaskUid::parse(target);
@@ -963,7 +964,7 @@ impl App {
             self.warn(format!(
                 "this server does not recheck prerequisites when it applies a claim — {} was \
                  checked against the last scan only",
-                task.key
+                self.display_key(&task.key)
             ));
         }
         write.record(&message, self.location(&task.uid), None);
@@ -1347,7 +1348,8 @@ impl App {
             match self.delete_and_forget(task) {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => self.warn(format!(
-                    "{key} was removed, but the task list could not be updated: {e}"
+                    "{} was removed, but the task list could not be updated: {e}",
+                    self.display_key(key)
                 )),
                 Err(e) => {
                     error = Some(partial("removed", &listed, keys.len(), e));

@@ -400,13 +400,12 @@ impl CommandContext {
             .iter()
             .map(|proj| {
                 let prefix = proj
-                    .config
-                    .as_ref()
-                    .map(|cfg| cfg.prefix.clone())
+                    .prefix()
+                    .map(str::to_string)
                     .unwrap_or_else(|| proj.project.id.to_ascii_uppercase());
                 CommandProjectInfo {
                     id: proj.project.id.clone(),
-                    name: project_display_name(&proj.project, proj.config.as_ref()),
+                    name: proj.display_name(),
                     prefix,
                     backend: proj.project.backend,
                     pending_adoption: proj.pending_adoption,

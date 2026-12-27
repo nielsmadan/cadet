@@ -1,8 +1,8 @@
-use crate::{OpenError, SourceError, credentials};
+use crate::{OpenError, ProjectNames, ServerKeys, SourceError, credentials};
 use cadet_app::{App, AppError, ForeignProjectInfo, ForeignProjectReader, ForeignProjectSnapshot};
 use cadet_backend_remote::{RemoteBackend, RemoteServer};
 use cadet_core::{
-    Backend, BackendError, ChangeSet, ProjectConfig, RemoteTransferLookup, TaskKey, TaskUid,
+    Backend, BackendError, ChangeSet, ProjectConfig, RemoteTransferLookup, Task, TaskKey, TaskUid,
 };
 use cadet_registry::{BackendKind, Project, ProjectFilter, Registry, parse_project_config};
 use cadet_store_sqlite::SqliteIndex;
@@ -39,7 +39,21 @@ pub fn open_remote(reg: &Registry, project: &Project) -> Result<OpenedRemote, So
     let mut warnings = token.warnings.clone();
     warnings.extend(credentials::insecure_url_warning(url));
     let backend = credentials::connect_project(reg, project, url, token)?;
+    let backend = if reg.client_prefix(&project.id).is_some() {
+        client_messages(backend, &ProjectNames::new(reg, &project.id), &project.id)
+    } else {
+        backend
+    };
     Ok(OpenedRemote { backend, warnings })
+}
+
+fn client_messages(backend: RemoteBackend, names: &ProjectNames, id: &str) -> RemoteBackend {
+    if names.prefix_for(id).is_none() {
+        return backend;
+    }
+    let names = names.clone();
+    let id = id.to_string();
+    backend.with_client_messages(move |key| format!("{id}/{}", names.client_key_in(&id, key)))
 }
 
 // Needs no token, project lock or network. `None` when nothing is cached for this address.
@@ -59,7 +73,7 @@ pub fn open_cached(reg: &Registry, project: &Project) -> Result<Option<App>, Ope
         let app = App::only_cached_remote(index, project.id.clone());
         match project.source.as_deref() {
             Some(src) => {
-                app.with_foreign_reader(Arc::new(SourceForeignReader::new(reg, src, None)))
+                app.with_foreign_reader(Arc::new(SourceForeignReader::new(reg, project, src, None)))
             }
             None => app,
         }
@@ -100,9 +114,12 @@ pub fn open_project(
     let backend = backend.for_command(TaskUid::generate());
     let app = reg.open_app(project, lock, Box::new(backend), None)?;
     let app = match project.source.as_deref() {
-        Some(src) => {
-            app.with_foreign_reader(Arc::new(SourceForeignReader::new(reg, src, Some(server))))
-        }
+        Some(src) => app.with_foreign_reader(Arc::new(SourceForeignReader::new(
+            reg,
+            project,
+            src,
+            Some(server),
+        ))),
         None => app,
     };
     Ok(OpenedProject { app, warnings })
@@ -110,6 +127,7 @@ pub fn open_project(
 
 struct SourceForeignReader {
     source_name: String,
+    names: ProjectNames,
     index_path: PathBuf,
     filter: Option<ProjectFilter>,
     server: Option<RemoteServer>,
@@ -119,10 +137,16 @@ struct SourceForeignReader {
 }
 
 impl SourceForeignReader {
-    fn new(reg: &Registry, source_name: &str, server: Option<RemoteServer>) -> Self {
+    fn new(
+        reg: &Registry,
+        project: &Project,
+        source_name: &str,
+        server: Option<RemoteServer>,
+    ) -> Self {
         let filter = reg.source(source_name).ok().and_then(|s| s.filter().ok());
         Self {
             source_name: source_name.to_string(),
+            names: ProjectNames::new(reg, &project.id),
             index_path: reg.index_path(),
             filter,
             server,
@@ -136,6 +160,19 @@ impl SourceForeignReader {
         self.filter
             .as_ref()
             .is_some_and(|filter| filter.matches(remote_id))
+    }
+
+    fn remote_project(
+        &self,
+        server: &RemoteServer,
+        remote_id: &str,
+    ) -> Result<RemoteBackend, AppError> {
+        let id = format!("{}/{remote_id}", self.source_name);
+        Ok(client_messages(
+            server.project(remote_id)?,
+            &self.names,
+            &id,
+        ))
     }
 
     fn project_ids_cached(&self, server: &RemoteServer) -> Result<Vec<String>, AppError> {
@@ -169,7 +206,7 @@ impl SourceForeignReader {
         {
             return Ok(cfg);
         }
-        let cfg = server.project(remote_id)?.load_project()?;
+        let cfg = self.remote_project(server, remote_id)?.load_project()?;
         self.config_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -186,6 +223,45 @@ impl SourceForeignReader {
 }
 
 impl ForeignProjectReader for SourceForeignReader {
+    fn display_key<'a>(&self, id: &str, key: &'a TaskKey) -> std::borrow::Cow<'a, TaskKey> {
+        self.names.client_key_in(id, key)
+    }
+
+    fn key_for_command(&self, id: &str, key: &TaskKey) -> String {
+        if self.names.prefix_for(id).is_some() {
+            cadet_app::shell_quote_arg(&format!("{id}/{}", self.display_key(id, key)))
+        } else {
+            key.to_string()
+        }
+    }
+
+    fn server_key(
+        &self,
+        project_id: &str,
+        key: &TaskKey,
+        tasks: &[Task],
+    ) -> Result<TaskKey, AppError> {
+        if self.names.prefix_for(project_id).is_none() {
+            return Ok(key.clone());
+        }
+        let remote_id = project_id
+            .strip_prefix(&format!("{}/", self.source_name))
+            .ok_or_else(|| AppError::Dependency(format!("unknown project `{project_id}`")))?;
+        let prefix = self
+            .config_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(remote_id)
+            .map(|config| config.prefix.clone())
+            .ok_or_else(|| AppError::NoCachedProject(project_id.to_string()))?;
+        let candidates = tasks
+            .iter()
+            .filter(|task| task.key.number == key.number)
+            .map(|task| task.key.clone());
+        self.names
+            .server_key_in(project_id, key, &ServerKeys::new(prefix, candidates))
+    }
+
     fn source_name(&self) -> Option<&str> {
         Some(&self.source_name)
     }
@@ -224,7 +300,9 @@ impl ForeignProjectReader for SourceForeignReader {
         if !self.allowed(remote_id) {
             return Ok(None);
         }
-        Ok(server.project(remote_id)?.lookup_remote_transfer(key)?)
+        Ok(self
+            .remote_project(server, remote_id)?
+            .lookup_remote_transfer(key)?)
     }
 
     fn cached_source_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
@@ -343,7 +421,7 @@ impl ForeignProjectReader for SourceForeignReader {
             ))
             .into());
         }
-        let backend = server.project(remote_id)?;
+        let backend = self.remote_project(server, remote_id)?;
         let cfg = self.load_config_cached(server, remote_id)?;
         let ChangeSet::Snapshot {
             snapshot, tasks, ..

@@ -49,6 +49,24 @@ impl ForeignProjectSnapshot {
 }
 
 pub trait ForeignProjectReader: Send + Sync {
+    fn display_key<'a>(
+        &self,
+        _project_id: &str,
+        key: &'a TaskKey,
+    ) -> std::borrow::Cow<'a, TaskKey> {
+        std::borrow::Cow::Borrowed(key)
+    }
+    fn key_for_command(&self, project_id: &str, key: &TaskKey) -> String {
+        self.display_key(project_id, key).to_string()
+    }
+    fn server_key(
+        &self,
+        _project_id: &str,
+        key: &TaskKey,
+        _tasks: &[Task],
+    ) -> Result<TaskKey, AppError> {
+        Ok(key.clone())
+    }
     fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError>;
     fn other_project_ids(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
         self.other_projects()
@@ -113,6 +131,8 @@ impl Default for ForeignResolution {
 }
 
 pub(crate) struct DependencySnapshot {
+    project: String,
+    reader: Option<std::sync::Arc<dyn ForeignProjectReader>>,
     pub complete: bool,
     pub tasks: Vec<Task>,
     pub cached: Vec<TaskSummary>,
@@ -124,6 +144,17 @@ pub(crate) struct DependencySnapshot {
 }
 
 impl DependencySnapshot {
+    fn display_key<'a>(
+        &self,
+        project: Option<&str>,
+        key: &'a TaskKey,
+    ) -> std::borrow::Cow<'a, TaskKey> {
+        match &self.reader {
+            Some(reader) => reader.display_key(project.unwrap_or(&self.project), key),
+            None => std::borrow::Cow::Borrowed(key),
+        }
+    }
+
     pub fn incomplete_suffix(&self) -> String {
         if self.incomplete_paths.is_empty() {
             " (the server's log names the files)".to_string()
@@ -168,7 +199,7 @@ impl DependencySnapshot {
         if uid == task.uid {
             return Err(AppError::Dependency(format!(
                 "{} cannot depend on itself",
-                task.key
+                self.display_key(None, &task.key)
             )));
         }
         Ok(uid)
@@ -184,14 +215,22 @@ impl DependencySnapshot {
         if let Some(reason) = graph.invalid_reason(task.uid.as_str()) {
             return Err(AppError::Dependency(format!(
                 "{} already has invalid prerequisites ({reason}); repair them before adding another",
-                task.key
+                self.display_key(None, &task.key)
             )));
         }
         let link = target.as_str().to_string();
         let target_key = graph
             .direct(std::slice::from_ref(&link))
             .into_iter()
-            .find_map(|dependency| dependency.key)
+            .find_map(|dependency| {
+                let raw = dependency.key?;
+                Some(match TaskKey::parse(&raw) {
+                    Some(key) => self
+                        .display_key(dependency.project.as_deref(), &key)
+                        .to_string(),
+                    None => raw,
+                })
+            })
             .unwrap_or_else(|| link.clone());
         task.depends_on.push(link);
         self.tasks.retain(|t| t.uid != task.uid);
@@ -199,7 +238,7 @@ impl DependencySnapshot {
         match self.graph(terminal).invalid_reason(task.uid.as_str()) {
             Some(reason) => Err(AppError::Dependency(format!(
                 "{} cannot depend on {target_key}: {reason}",
-                task.key
+                self.display_key(None, &task.key)
             ))),
             None => Ok(()),
         }
@@ -211,6 +250,8 @@ impl App {
         let tasks = self.index.list_cached_tasks(&self.project)?;
         let cached = self.index.list_tasks(&self.project, true, &[])?;
         Ok(DependencySnapshot {
+            project: self.project.clone(),
+            reader: self.foreign_reader.clone(),
             complete: true,
             tasks,
             cached,
@@ -276,6 +317,8 @@ impl App {
             .map(|o| (o.path, o.unidentified_dependencies))
             .collect();
         Ok(DependencySnapshot {
+            project: self.project.clone(),
+            reader: self.foreign_reader.clone(),
             complete: snapshot.complete,
             tasks,
             cached,
@@ -1064,14 +1107,20 @@ impl App {
                 if is_unserved {
                     return Err(AppError::Dependency(format!(
                         "{} is waiting for {} ({reason})",
-                        task.key, dependency.uid
+                        self.display_key(&task.key),
+                        dependency.uid
                     )));
                 }
-                let label = match (&dependency.project, &dependency.key) {
-                    (Some(proj), Some(key)) => format!("{proj}/{key}"),
-                    (Some(proj), None) => format!("{proj}/{}", dependency.uid),
-                    (None, Some(key)) => key.clone(),
-                    (None, None) => dependency.uid.clone(),
+                let target = dependency.key.as_deref().unwrap_or(&dependency.uid);
+                let shown = match TaskKey::parse(target) {
+                    Some(key) => snapshot
+                        .display_key(dependency.project.as_deref(), &key)
+                        .to_string(),
+                    None => target.to_string(),
+                };
+                let label = match &dependency.project {
+                    Some(proj) => format!("{proj}/{shown}"),
+                    None => shown,
                 };
                 let detail = if snapshot.foreign.unreadable_details.is_empty()
                     || !matches!(reason, "unreadable_project" | "incomplete_snapshot")
@@ -1082,7 +1131,7 @@ impl App {
                 };
                 return Err(AppError::Dependency(format!(
                     "{} is waiting for {label} ({reason}){detail}",
-                    task.key
+                    self.display_key(&task.key)
                 )));
             }
         }
@@ -1105,7 +1154,8 @@ impl App {
         match self.get_by_key(key) {
             Ok(task) if task.key == *key => Ok(task.uid),
             Ok(_) => Err(AppError::Dependency(format!(
-                "{key} is being renumbered; retry after reconciliation"
+                "{} is being renumbered; retry after reconciliation",
+                self.display_key(key)
             ))),
             Err(AppError::NoSuchKey(_)) => {
                 if require_live {
@@ -1149,22 +1199,29 @@ impl App {
         &self,
         resolved: &crate::transfer::ResolvedTransfer,
     ) -> Result<TaskUid, AppError> {
+        let target = |project: &str, key: &TaskKey| match self.foreign_reader() {
+            Some(reader) => reader.display_key(project, key).to_string(),
+            None => key.to_string(),
+        };
+        let from = target(&resolved.from_project, &resolved.from_key);
         match &resolved.destination {
             crate::transfer::TransferDestination::Live { .. } => Ok(resolved.uid.clone()),
             crate::transfer::TransferDestination::Hidden => Err(AppError::Dependency(format!(
                 "{} moved to a project this server does not show",
-                resolved.from_key
+                from
             ))),
             crate::transfer::TransferDestination::Remote { project, key } => {
                 Err(AppError::Dependency(format!(
-                    "{} was transferred to `{project}` ({key}): prerequisites must be in a local project on this machine",
-                    resolved.from_key
+                    "{} was transferred to `{project}` ({}): prerequisites must be in a local project on this machine",
+                    from,
+                    target(project, key)
                 )))
             }
             crate::transfer::TransferDestination::DeletedAt { project, key } => {
                 Err(AppError::Dependency(format!(
-                    "{} was transferred to `{project}` ({key}), where it is no longer present",
-                    resolved.from_key
+                    "{} was transferred to `{project}` ({}), where it is no longer present",
+                    from,
+                    target(project, key)
                 )))
             }
             crate::transfer::TransferDestination::Unreadable {
@@ -1172,13 +1229,15 @@ impl App {
                 key,
                 reason,
             } => Err(AppError::Dependency(format!(
-                "{} was transferred to `{project}` ({key}), which cannot be read: {reason}",
-                resolved.from_key
+                "{} was transferred to `{project}` ({}), which cannot be read: {reason}",
+                from,
+                target(project, key)
             ))),
             crate::transfer::TransferDestination::RecordedOnly { project, key } => {
                 Err(AppError::Dependency(format!(
-                    "{} was transferred to `{project}` ({key}), which is not available on this machine",
-                    resolved.from_key
+                    "{} was transferred to `{project}` ({}), which is not available on this machine",
+                    from,
+                    target(project, key)
                 )))
             }
         }
@@ -1202,7 +1261,8 @@ impl App {
             return match self.get_by_key(key) {
                 Ok(task) if task.key == *key => Ok(task.uid),
                 Ok(_) => Err(AppError::Dependency(format!(
-                    "{key} is being renumbered; retry after reconciliation"
+                    "{} is being renumbered; retry after reconciliation",
+                    self.display_key(key)
                 ))),
                 Err(AppError::NoSuchKey(_)) => {
                     if require_live {
@@ -1254,13 +1314,16 @@ impl App {
             )));
         }
         let resolved_id = info.id;
+        let shown = reader.display_key(&resolved_id, key);
         let snap = reader.read_project_fresh(&resolved_id)?;
         if !snap.complete {
             return Err(AppError::Dependency(format!(
-                "cannot resolve {resolved_id}/{key}: project `{resolved_id}` has incomplete files{}",
+                "cannot resolve {resolved_id}/{shown}: project `{resolved_id}` has incomplete files{}",
                 snap.incomplete_suffix()
             )));
         }
+        let server_key = reader.server_key(&resolved_id, key, &snap.tasks)?;
+        let key = &server_key;
         let matching: Vec<&Task> = snap.tasks.iter().filter(|t| t.key == *key).collect();
         match matching.as_slice() {
             [task] => Ok(task.uid.clone()),
@@ -1285,14 +1348,19 @@ impl App {
                     .find(|t| {
                         t.key.number == key.number && t.key.prefix.eq_ignore_ascii_case(&key.prefix)
                     })
-                    .map(|t| format!("; did you mean {resolved_id}/{}?", t.key))
+                    .map(|t| {
+                        format!(
+                            "; did you mean {resolved_id}/{}?",
+                            reader.display_key(&resolved_id, &t.key)
+                        )
+                    })
                     .unwrap_or_default();
                 Err(AppError::Dependency(format!(
-                    "no task with key {resolved_id}/{key}{ci_hint}"
+                    "no task with key {resolved_id}/{shown}{ci_hint}"
                 )))
             }
             _ => Err(AppError::Dependency(format!(
-                "{resolved_id}/{key} matches multiple tasks; repair duplicate keys first"
+                "{resolved_id}/{shown} matches multiple tasks; repair duplicate keys first"
             ))),
         }
     }
@@ -1525,13 +1593,13 @@ impl App {
         let references = snapshot
             .tasks
             .iter()
-            .map(|task| (task.key.to_string(), &task.depends_on))
+            .map(|task| (self.display_key(&task.key).to_string(), &task.depends_on))
             .chain(
                 snapshot
                     .cached
                     .iter()
                     .filter(|task| !live_uids.contains(task.uid.as_str()))
-                    .map(|task| (task.key.to_string(), &task.depends_on)),
+                    .map(|task| (self.display_key(&task.key).to_string(), &task.depends_on)),
             )
             .chain(
                 snapshot
@@ -1543,7 +1611,8 @@ impl App {
             for target in links {
                 if let Some(key) = TaskUid::parse(target).and_then(|uid| deleting.get(&uid)) {
                     return Err(AppError::Dependency(format!(
-                        "cannot delete {key}: {dependent} depends on it; remove the prerequisite first"
+                        "cannot delete {}: {dependent} depends on it; remove the prerequisite first",
+                        self.display_key(key)
                     )));
                 }
             }
@@ -1589,12 +1658,22 @@ impl App {
                 let foreign_refs = snap
                     .tasks
                     .iter()
-                    .map(|task| (task.key.to_string(), &task.depends_on))
+                    .map(|task| {
+                        (
+                            reader.display_key(&info.id, &task.key).to_string(),
+                            &task.depends_on,
+                        )
+                    })
                     .chain(
                         cached_foreign
                             .iter()
                             .filter(|task| !foreign_live_uids.contains(task.uid.as_str()))
-                            .map(|task| (task.key.to_string(), &task.depends_on)),
+                            .map(|task| {
+                                (
+                                    reader.display_key(&info.id, &task.key).to_string(),
+                                    &task.depends_on,
+                                )
+                            }),
                     )
                     .chain(
                         snap.unidentified
@@ -1607,12 +1686,14 @@ impl App {
                         {
                             if info.is_served {
                                 return Err(AppError::Dependency(format!(
-                                    "cannot delete {key}: {dependent} (in {}) depends on it; remove the prerequisite first",
+                                    "cannot delete {}: {dependent} (in {}) depends on it; remove the prerequisite first",
+                                    self.display_key(key),
                                     info.id
                                 )));
                             }
                             return Err(AppError::Dependency(format!(
-                                "cannot delete {key}: another task depends on it; remove the prerequisite first"
+                                "cannot delete {}: another task depends on it; remove the prerequisite first",
+                                self.display_key(key)
                             )));
                         }
                     }

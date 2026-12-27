@@ -6,6 +6,7 @@ use cadet_desktop::remote::ProblemKind;
 use cadet_desktop::service::CadetService;
 use cadet_desktop::shortcuts::WindowCommand;
 use cadet_desktop::state::{NavTarget, Route, SmartView};
+use cadet_registry::{ProjectRename, Registry};
 use gpui::TestAppContext;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -262,6 +263,143 @@ fn work_on_a_source_reaches_the_files_it_is_served_from(cx: &mut TestAppContext)
     assert_eq!(
         desk.toast(),
         "Undo is only supported for Markdown projects."
+    );
+}
+
+#[gpui::test]
+fn a_source_rename_updates_an_open_page_and_the_prerequisite_picker(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+    let service = CadetService::new(machines.mac());
+    let first = desk.task(WORK, "first of work");
+    let alternative = service
+        .create_task(WORK, draft("another task"), today())
+        .unwrap();
+    let second = service
+        .create_task(WORK, draft("second of work"), today())
+        .unwrap();
+    desk.act(|w, _, cx| w.request_refresh_project(WORK, cx));
+    desk.wait_task(WORK, "second of work");
+    desk.open_task(&first);
+    let revision = desk.read(|w| w.detail_editor().unwrap().detail.revision.clone());
+    let mut reg = Registry::load_from(machines.mac()).unwrap();
+    reg.update(|reg| {
+        reg.put_rename(
+            WORK,
+            &ProjectRename {
+                prefix: Some("DESK".into()),
+                name: Some("Day work".into()),
+            },
+        )
+    })
+    .unwrap();
+    desk.pass(Duration::from_secs(3));
+    desk.wait("the changed settings", |w| {
+        w.detail_editor()
+            .is_some_and(|e| e.detail.task.key.to_string() == "DESK-1")
+            && w.model()
+                .project_snapshot(WORK)
+                .is_some_and(|p| p.short_name() == "Day work")
+    });
+    assert_eq!(
+        desk.read(|w| w.detail_editor().unwrap().detail.revision.clone()),
+        revision
+    );
+    assert_eq!(desk.task(WORK, "second of work").key.to_string(), "DESK-3");
+    let matches = desk
+        .read(|w| cadet_desktop::shortcuts::CommandContext::from_model(w.model(), "DESK-3").tasks);
+    assert_eq!(matches[0].task_ref.uid, second.created.uid);
+    assert_eq!(matches[0].project_name, "Day work · studio");
+    desk.click("detail-copy-key-btn");
+    assert_eq!(
+        desk.cx
+            .update(|_, cx| cx.read_from_clipboard().unwrap().text()),
+        Some("DESK-1".into())
+    );
+    desk.act(|w, window, cx| w.open_add_prerequisite_picker(window, cx));
+    desk.cx.simulate_input("DESK-3");
+    desk.keys("enter");
+    desk.wait("the prerequisite", |w| {
+        w.detail_editor().is_some_and(|e| {
+            e.detail
+                .dependencies
+                .iter()
+                .any(|dep| dep.uid == second.created.uid && dep.key.as_deref() == Some("DESK-3"))
+        })
+    });
+    let blocker = service.load_cached_eligibility(WORK).unwrap();
+    assert_eq!(
+        blocker[&first.uid].eligibility.waits[0].key.as_deref(),
+        Some("DESK-3")
+    );
+    let server = CadetService::new(machines.studio())
+        .load_task_detail("work", &first.uid)
+        .unwrap();
+    assert_eq!(server.task.key.to_string(), "WRK-1");
+    assert_eq!(server.dependencies[0].key.as_deref(), Some("WRK-3"));
+    for key in ["DESK-2", "studio/work/WRK-2"] {
+        let changed = service
+            .add_dependency(WORK, &second.created.uid, key, today())
+            .unwrap();
+        assert_eq!(
+            changed.written.depends_on.as_slice(),
+            std::slice::from_ref(&alternative.created.uid)
+        );
+        service
+            .remove_dependency(WORK, &second.created.uid, key, today())
+            .unwrap();
+    }
+    reg.update(|reg| reg.put_rename(WORK, &ProjectRename::default()))
+        .unwrap();
+    desk.pass(Duration::from_secs(3));
+    desk.wait("the original keys", |w| {
+        w.detail_editor().is_some_and(|e| {
+            e.detail.task.key.to_string() == "WRK-1"
+                && e.detail.dependencies[0].key.as_deref() == Some("WRK-3")
+        })
+    });
+    assert_eq!(desk.task(WORK, "second of work").key.to_string(), "WRK-3");
+}
+
+#[gpui::test]
+fn saving_a_source_in_preferences_preserves_its_project_rename(cx: &mut TestAppContext) {
+    let machines = Machines::new();
+    let service = CadetService::new(machines.mac());
+    service.save_source(form(&machines), &|_| {}).unwrap();
+    let mut reg = Registry::load_from(machines.mac()).unwrap();
+    let renamed = ProjectRename {
+        prefix: Some("DAY".into()),
+        name: Some("Day work".into()),
+    };
+    reg.update(|reg| reg.put_rename(WORK, &renamed)).unwrap();
+    let mut desk = Desk::open(&machines, cx);
+    desk.wait_synced();
+    let mut prefs = Preferences::open(&mut desk, cx, WindowCommand::AddSource);
+    prefs.cx.update(|window, cx| {
+        prefs
+            .view
+            .update(cx, |s, cx| s.open_source("studio", window, cx))
+    });
+    prefs.cx.update(|window, cx| {
+        let exclude = prefs.view.read(cx).editor().unwrap().exclude.clone();
+        exclude.update(cx, |input, cx| input.focus(window, cx));
+    });
+    prefs.type_text("private-*");
+    prefs.keys("enter");
+    prefs.wait("the source to be saved", |p| !p.is_editing());
+    desk.wait_synced();
+    let saved = Registry::load_from(machines.mac()).unwrap();
+    assert_eq!(saved.source("studio").unwrap().exclude, ["private-*"]);
+    assert_eq!(saved.project_rename(WORK), Some(&renamed));
+    assert_eq!(
+        desk.read(|w| w
+            .model()
+            .project_snapshot(WORK)
+            .unwrap()
+            .prefix()
+            .unwrap()
+            .to_string()),
+        "DAY"
     );
 }
 
