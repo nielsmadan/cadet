@@ -419,17 +419,20 @@ path to `<cadet home>/projects/<id>.db`.
   change is saved. If another directory has taken the path of either one, the command stops and
   saves nothing. Editing or replacing the `.toml` inside its directory is fine: the next command
   uses the new settings. This check needs a Unix system.
-- A different database file put at the same path in the same directory is not noticed.
+- On Unix, Cadet checks the database file's identity at the start and end of a scan and before
+  committing a write. If the file was replaced, the next command opens the replacement.
 - Tables (`crates/backend-local-db/src/schema.rs`): `tasks`, `task_tags`, `task_fields`, `task_dependencies`,
   `task_parents`, `transfers` (forwarded keys keyed by `(key_prefix, key_num)`), `deleted` (tombstones) and `meta`
   (`change_seq`, `prune_floor`, `store_id`, `stand_in`). Existing databases gain empty
   `transfers` and `task_parents` tables on write open; read-only opens of older databases without them treat them as
   empty, and older Cadet builds ignore the extra tables.
 - `store_id` identifies the database, so a different one at the same path is noticed even when it
-  is empty. A missing or empty database file (no `meta` table, or a `stand_in` without a `store_id`)
+  is empty. A missing or empty database file (no schema, or a `stand_in` without a `store_id`)
   is refused by every command and by the desktop app with an error naming its path; only creating or
   re-adding a project (`cadet project add`) creates the database file.
   `cadet-server` answers `503` when the database file is missing or empty.
+- Cadet checks SQLite ownership before switching the journal mode or migrating the schema.
+  It refuses foreign databases and names the project database in SQLite errors.
 - Complete snapshots from `local-db` are authoritative: restoring a backup replaces the local index
   immediately without Markdown's large-drop guard or 60-second grace period, while keeping the
   index's `high_water` mark so previously issued key numbers are not reused.
@@ -441,12 +444,9 @@ path to `<cadet home>/projects/<id>.db`.
     Remove any leftover `<path>-wal` and `<path>-shm` files first, then copy the backup to
     `<path>` as the last step; otherwise SQLite replays the old WAL onto the restored database and
     damages it.
-  - Cadet notices an ordinary restore by itself. Delete `index.db` (with its `-wal` and `-shm`)
-    only when the restored file has a history this home has not followed: another Cadet home wrote
-    to it, or it was backed up from a different state than the one restored before it (back up,
-    write, back up again, restore the first, write, restore the second). `ls` can otherwise show
-    tasks the file does not have. `index.db` belongs to all projects of the home, so a number that
-    was shown and is no longer in a project's store can then be given out again.
+  - The next read reconciles the restored file automatically, including a backup with the same
+    change number on a different history. Keep `index.db` so Cadet remembers numbers it already
+    gave out.
 - `task_dependencies` stores ordered UID links alongside tasks. Existing databases gain an
   empty relation table when opened, and existing records have no prerequisites. The task
   revision includes nonempty prerequisite lists.
@@ -470,12 +470,14 @@ path to `<cadet home>/projects/<id>.db`.
   the database until priority is explicitly set.
 - Every write runs in one transaction and stamps the row with the next value of a monotonic
   `change_seq`; a delete leaves a tombstone so a later delta can remove the indexed task.
-- `scan(cursor)` returns a delta of everything with a higher sequence. It falls back to a
-  complete snapshot, which still carries a cursor, when the cursor is missing, unparseable,
-  ahead of the current sequence, or older than `prune_floor`.
-- Serving a delta prunes the tombstones the cursor has acknowledged and raises `prune_floor`,
-  so a tombstone goes only once the consumer has acknowledged a cursor beyond it. This assumes
-  a single consumer per database, which is the local index.
+- Reconciliation compares the change number and a digest of task metadata, relations and transfers with
+  the cursor stored in the home's index. A match reuses the index. A mismatch reads a complete
+  snapshot in the same SQLite transaction. Older builds treat the digest cursor as unparseable
+  and read a complete snapshot.
+- The numeric `scan(cursor)` API returns everything with a higher sequence. It reads a complete
+  snapshot for a missing, unparseable or out-of-range cursor. Serving a numeric delta prunes its
+  acknowledged tombstones. A fresh reconciliation snapshot prunes tombstones through its change
+  number. Both update `prune_floor` so numeric consumers with an older cursor get a complete snapshot.
 - Applying every delta after a cursor must reconstruct the same state as a fresh complete
   snapshot. That equivalence is the backend's central conformance property
   (`assert_deltas_reconstruct_the_snapshot`, `crates/core/src/conformance.rs:235`).

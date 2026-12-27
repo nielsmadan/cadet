@@ -10,6 +10,14 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor(pub Vec<u8>);
 
+impl Cursor {
+    pub const SNAPSHOT_DIGEST_PREFIX: &'static [u8] = b"snapshot-digest/";
+
+    pub fn is_snapshot_digest(&self) -> bool {
+        self.0.starts_with(Self::SNAPSHOT_DIGEST_PREFIX)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChangeSet {
     /// `snapshot` drives identity resolution; `tasks` (keyed by path) is the
@@ -184,6 +192,11 @@ pub trait Backend {
     ) -> Result<Task, BackendError>;
 
     fn scan(&self, since: Option<Cursor>) -> Result<ChangeSet, BackendError>;
+
+    // None means the previous reconcile's cursor still describes this project.
+    fn scan_for_reconcile(&self, since: Option<Cursor>) -> Result<Option<ChangeSet>, BackendError> {
+        self.scan(since).map(Some)
+    }
 
     /// Where this backend stores `uid`, if it stores tasks as files.
     ///

@@ -2615,7 +2615,15 @@ fn a_delta_with_one_upsert_colliding_against_an_already_cached_task_does_not_bri
 
     let backend = LocalDbBackend::open(&db_path).unwrap();
     let index = SqliteIndex::open_in_memory().unwrap();
-    let app = App::new(Box::new(backend), index, None, "p".into());
+    let app = App::new(
+        Box::new(DeltaBackend {
+            inner: backend,
+            canonicalize_due: false,
+        }),
+        index,
+        None,
+        "p".into(),
+    );
     let first = app.add("first").unwrap();
     app.reconcile(1_000).unwrap();
 
@@ -2921,11 +2929,12 @@ fn a_renumber_leaves_a_handwritten_due_spelling_alone() {
 /// names the task's day. `expected` has to be checked here rather than passed
 /// down, because a revision the caller took from this canonical view would
 /// never match `inner`'s own raw row.
-struct DeltaBackendPreservingDueSpelling {
+struct DeltaBackend {
     inner: LocalDbBackend,
+    canonicalize_due: bool,
 }
 
-impl DeltaBackendPreservingDueSpelling {
+impl DeltaBackend {
     fn canonical(mut task: cadet_core::Task) -> cadet_core::Task {
         if let Some(due) = task.due.as_deref()
             && let Ok(day) = cadet_core::canonical_due_date(due)
@@ -2936,7 +2945,7 @@ impl DeltaBackendPreservingDueSpelling {
     }
 }
 
-impl cadet_core::Backend for DeltaBackendPreservingDueSpelling {
+impl cadet_core::Backend for DeltaBackend {
     fn load_project(&self) -> Result<cadet_core::ProjectConfig, cadet_core::BackendError> {
         self.inner.load_project()
     }
@@ -2949,7 +2958,12 @@ impl cadet_core::Backend for DeltaBackendPreservingDueSpelling {
         &self,
         uid: cadet_core::TaskUid,
     ) -> Result<Option<cadet_core::Task>, cadet_core::BackendError> {
-        Ok(self.inner.get(uid)?.map(Self::canonical))
+        let task = self.inner.get(uid)?;
+        Ok(if self.canonicalize_due {
+            task.map(Self::canonical)
+        } else {
+            task
+        })
     }
 
     fn put(
@@ -2958,6 +2972,9 @@ impl cadet_core::Backend for DeltaBackendPreservingDueSpelling {
         expected: Option<cadet_core::Revision>,
         options: cadet_core::PutOptions,
     ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
+        if !self.canonicalize_due {
+            return self.inner.put(task, expected, options);
+        }
         let stored = self.inner.get(task.uid.clone())?;
         if let Some(want) = expected {
             let current = stored
@@ -2999,7 +3016,11 @@ impl cadet_core::Backend for DeltaBackendPreservingDueSpelling {
         &self,
         since: Option<cadet_core::Cursor>,
     ) -> Result<cadet_core::ChangeSet, cadet_core::BackendError> {
-        Ok(match self.inner.scan(since)? {
+        let scan = self.inner.scan(since)?;
+        if !self.canonicalize_due {
+            return Ok(scan);
+        }
+        Ok(match scan {
             cadet_core::ChangeSet::Snapshot {
                 snapshot,
                 tasks,
@@ -3023,6 +3044,10 @@ impl cadet_core::Backend for DeltaBackendPreservingDueSpelling {
             },
         })
     }
+
+    fn snapshots_are_complete_truth(&self) -> bool {
+        !self.canonicalize_due
+    }
 }
 
 fn delta_key_fixture(dir: &tempfile::TempDir, mark: u32) -> (App, LocalDbBackend) {
@@ -3031,19 +3056,28 @@ fn delta_key_fixture(dir: &tempfile::TempDir, mark: u32) -> (App, LocalDbBackend
     let backend = LocalDbBackend::open(&db_path).unwrap();
     let index = SqliteIndex::open_in_memory().unwrap();
     index.bump_high_water("p", mark).unwrap();
-    let app = App::new(Box::new(backend), index, None, "p".into());
+    let app = App::new(
+        Box::new(DeltaBackend {
+            inner: backend,
+            canonicalize_due: false,
+        }),
+        index,
+        None,
+        "p".into(),
+    );
     (app, LocalDbBackend::open(&db_path).unwrap())
 }
 
-/// An `App` over `DeltaBackendPreservingDueSpelling`, plus a plain handle onto
+/// An `App` over a due-normalizing delta backend, plus a plain handle onto
 /// the same database. Assertions read through the plain handle: what is at
 /// stake is the stored text, and the wrapper's own `get` canonicalizes it away.
 fn delta_due_fixture(dir: &tempfile::TempDir) -> (App, LocalDbBackend) {
     std::fs::write(dir.path().join("p.toml"), CFG).unwrap();
     let db_path = dir.path().join("p.db");
     let app = App::new(
-        Box::new(DeltaBackendPreservingDueSpelling {
+        Box::new(DeltaBackend {
             inner: LocalDbBackend::open(&db_path).unwrap(),
+            canonicalize_due: true,
         }),
         SqliteIndex::open_in_memory().unwrap(),
         None,

@@ -7,7 +7,18 @@ use cadet_core::{
     priority_from_legacy_i64, priority_to_legacy_i64, resolve_stored_priority,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+const TASK_COLUMN_MIGRATIONS: &[(&str, &str)] = &[
+    ("body", "TEXT NOT NULL DEFAULT ''"),
+    ("created", "TEXT NOT NULL DEFAULT ''"),
+    ("updated", "TEXT"),
+    ("renumbered_from", "TEXT"),
+    ("possible_duplicate_of", "TEXT"),
+];
+
+const MISSING_UPDATED_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS tasks_missing_updated ON tasks(project) WHERE updated IS NULL";
 
 #[derive(Debug, thiserror::Error)]
 pub enum IndexError {
@@ -154,6 +165,72 @@ fn begin_immediate(conn: &Connection) -> Result<Transaction<'_>, rusqlite::Error
     Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
 }
 
+fn task_columns(conn: &Connection) -> rusqlite::Result<BTreeSet<String>> {
+    let mut statement = conn.prepare("PRAGMA table_info(tasks)")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+    rows.collect()
+}
+
+fn digest_invalidation_triggers()
+-> impl Iterator<Item = (String, &'static str, &'static str, &'static str)> {
+    ["entries", "tasks", "task_parents"]
+        .into_iter()
+        .flat_map(|table| {
+            [
+                ("insert", "NEW.project"),
+                ("delete", "OLD.project"),
+                ("update", "OLD.project, NEW.project"),
+            ]
+            .into_iter()
+            .map(move |(event, projects)| {
+                (
+                    format!("invalidate_digest_{table}_{event}"),
+                    table,
+                    event,
+                    projects,
+                )
+            })
+        })
+}
+
+fn create_digest_invalidation_triggers(conn: &Connection) -> rusqlite::Result<()> {
+    let prefix = Cursor::SNAPSHOT_DIGEST_PREFIX;
+    let prefix_text = String::from_utf8_lossy(prefix);
+    for (name, table, event, projects) in digest_invalidation_triggers() {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS {name} AFTER {event} ON {table}
+             BEGIN DELETE FROM cursors
+             WHERE project IN ({projects}) AND substr(cursor, 1, {}) = CAST('{prefix_text}' AS BLOB);
+             END;",
+            prefix.len()
+        ))?;
+    }
+    Ok(())
+}
+
+fn schema_is_current(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare("SELECT name FROM sqlite_schema")?;
+    let names = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let names: BTreeSet<_> = names.collect::<Result<_, _>>()?;
+    let mut objects = schema::DDL
+        .lines()
+        .chain(schema::UNIQUE_KEY_INDEX.lines())
+        .chain([MISSING_UPDATED_INDEX])
+        .filter(|line| line.starts_with("CREATE "))
+        .filter_map(|line| line.split_once(" IF NOT EXISTS "))
+        .filter_map(|(_, definition)| definition.split([' ', '(']).next());
+    if names.contains("tasks_by_key")
+        || !objects.all(|name| names.contains(name))
+        || !digest_invalidation_triggers().all(|(name, _, _, _)| names.contains(&name))
+    {
+        return Ok(false);
+    }
+    let columns = task_columns(conn)?;
+    Ok(TASK_COLUMN_MIGRATIONS
+        .iter()
+        .all(|(name, _)| columns.contains(*name)))
+}
+
 impl SqliteIndex {
     pub fn open(path: &std::path::Path) -> Result<Self, IndexError> {
         Self::from_connection(Connection::open(path)?, true)
@@ -167,6 +244,9 @@ impl SqliteIndex {
         conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
         if file_backed {
             let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
+            if schema_is_current(&conn)? {
+                return Ok(Self { conn });
+            }
         }
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let had_dependency_table: bool = tx.query_row(
@@ -189,28 +269,15 @@ impl SqliteIndex {
             [],
             |row| row.get(0),
         )?;
-        let mut existing_task_cols = std::collections::BTreeSet::new();
-        if had_tasks_table {
-            let mut st = tx.prepare("PRAGMA table_info(tasks)")?;
-            let rows = st.query_map([], |r| r.get::<_, String>(1))?;
-            for row in rows {
-                existing_task_cols.insert(row?);
-            }
-        }
+        let existing_task_cols = task_columns(&tx)?;
         tx.execute_batch(schema::DDL)?;
+        create_digest_invalidation_triggers(&tx)?;
         if !had_dependency_table || !had_priorities_table || !had_parents_table {
             tx.execute("DELETE FROM cursors", [])?;
         }
         if had_tasks_table {
-            let required = [
-                ("body", "TEXT NOT NULL DEFAULT ''"),
-                ("created", "TEXT NOT NULL DEFAULT ''"),
-                ("updated", "TEXT"),
-                ("renumbered_from", "TEXT"),
-                ("possible_duplicate_of", "TEXT"),
-            ];
             let mut migrated = false;
-            for (col, spec) in required {
+            for &(col, spec) in TASK_COLUMN_MIGRATIONS {
                 if !existing_task_cols.contains(col) {
                     tx.execute(&format!("ALTER TABLE tasks ADD COLUMN {col} {spec}"), [])?;
                     migrated = true;
@@ -226,10 +293,7 @@ impl SqliteIndex {
                 tx.execute("DELETE FROM cursors", [])?;
             }
         }
-        tx.execute(
-            "CREATE INDEX IF NOT EXISTS tasks_missing_updated ON tasks(project) WHERE updated IS NULL",
-            [],
-        )?;
+        tx.execute(MISSING_UPDATED_INDEX, [])?;
         tx.commit()?;
         if conn.execute_batch(schema::UNIQUE_KEY_INDEX).is_err() {
             // A cache built before the constraint existed may already hold
@@ -1235,6 +1299,8 @@ impl SqliteIndex {
         Self::upsert_project_config_in(&tx, project, commit.config_toml)?;
         if let Some(cursor) = commit.cursor {
             Self::set_cursor_in(&tx, project, cursor)?;
+        } else if commit.clear_pending {
+            tx.execute("DELETE FROM cursors WHERE project = ?1", [project])?;
         }
         if let Some(hierarchy) = commit.hierarchy {
             Self::store_hierarchy(&tx, project, hierarchy)?;

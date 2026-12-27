@@ -19,18 +19,19 @@ permission to delete. Entry point: `App::reconcile_with` (`crates/app/src/reconc
 
 ## Snapshots and deltas
 
-`Backend::scan` returns a `ChangeSet` (`crates/core/src/backend.rs:11`). The two variants are
-distinct contracts:
+`Backend::scan_for_reconcile` returns a `ChangeSet` when the index needs refreshing. The two
+variants are distinct contracts:
 
 - **`Snapshot`**: every task the backend can see, a `complete` flag, and an optional resume
   cursor. The Markdown backend always returns one, without a cursor. Only a complete snapshot
   may establish that a task is gone.
-- **`Delta`**: upserts, deleted uids and the next cursor, nothing else. The local-db backend
-  returns one when the index holds a cursor it can still serve
-  ([storage.md](storage.md#local-db-backend)).
+- **`Delta`**: upserts, deleted uids and the next cursor, nothing else. The remote backend
+  can return a delta.
 
-Reconcile always passes the stored cursor, or `0` when there is none, so a delta-capable
-backend answers a first scan with everything plus a cursor.
+Reconcile passes the stored cursor when it can be used. Local-db verifies the digest in its
+cursor and reuses the index on a match. Otherwise it reads a snapshot. Direct consumers of
+local-db's numeric `Backend::scan` API can still request deltas
+([storage.md](storage.md#local-db-backend)).
 
 A delta is authoritative: deletes are forgotten at once and upserts are applied without any
 waiting period. Complete snapshots from `local-db` and remote backends are authoritative too, so
@@ -141,7 +142,8 @@ renumber. If the file is copied in that time, the rewrite waits until the task i
 and the key in the list stays the same. Commands take the new key and report it, and `cadet undo`
 names the change by it; `depends`, `claim` and `release` refuse until
 the file has it. On the delta path the loser is rewritten at once, and an upsert whose key collides
-with a different uid already in the display cache is renumbered too. A task the resolver could
+with a different uid already in the display cache is renumbered too. A local-db snapshot also
+keeps a live cached task's key when another task claims the same key. A task the resolver could
 not place in the display cache (a duplicate `uid` or key carried over from the previous cache)
 is dropped from the list with a warning instead of failing the command.
 
