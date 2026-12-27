@@ -130,6 +130,40 @@ impl ProjectNames {
         Cow::Borrowed(raw)
     }
 
+    pub fn display_hierarchy_refusal(&self, message: &str) -> String {
+        if !self.has_prefixes() {
+            return message.to_string();
+        }
+        message
+            .split_inclusive(char::is_whitespace)
+            .map(|part| {
+                let item =
+                    part.trim_end_matches(|c: char| c.is_whitespace() || c == ':' || c == ',');
+                let (project, key) = item
+                    .rsplit_once('/')
+                    .map_or((None, item), |(project, key)| (Some(project), key));
+                let qualified = project.map(|project| {
+                    if project.contains('/') {
+                        project.to_string()
+                    } else {
+                        let source = self.id.split_once('/').map_or("", |(source, _)| source);
+                        format!("{source}/{project}")
+                    }
+                });
+                let shown = self.client_key_text(qualified.as_deref(), key);
+                if shown == key {
+                    part.to_string()
+                } else {
+                    format!(
+                        "{}{shown}{}",
+                        &item[..item.len() - key.len()],
+                        &part[item.len()..]
+                    )
+                }
+            })
+            .collect()
+    }
+
     pub fn display_error(&self, error: AppError) -> AppError {
         if self.prefix().is_none() {
             return error;

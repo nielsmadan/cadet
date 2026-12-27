@@ -303,6 +303,10 @@ impl Render for StatePickerView {
                 let weak_click = cx.weak_entity();
                 h_flex()
                     .id(format!("state-opt-{state}"))
+                    .debug_selector({
+                        let state = state.clone();
+                        move || format!("state-opt-{state}")
+                    })
                     .h(px(32.))
                     .w_full()
                     .px(px(10.))
@@ -1400,6 +1404,10 @@ impl Render for DeleteConfirmView {
             .when_some(self.error.clone(), |el, err| {
                 el.child(
                     h_flex()
+                        .debug_selector({
+                            let message = err.clone();
+                            move || format!("delete-error-{message}")
+                        })
                         .w_full()
                         .p(px(8.))
                         .gap(px(6.))
@@ -1451,6 +1459,7 @@ impl Render for DeleteConfirmView {
                     .child(
                         div()
                             .id("delete-confirm-btn")
+                            .debug_selector(|| "delete-confirm-btn".to_string())
                             .h(px(28.))
                             .px(px(12.))
                             .rounded(px(5.))

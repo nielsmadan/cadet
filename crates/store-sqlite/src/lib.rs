@@ -22,6 +22,13 @@ pub struct CachedTask {
     pub updated_known: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CachedHierarchy {
+    pub supported: bool,
+    pub incomplete: bool,
+    pub meta: cadet_core::ScanSubTaskMeta,
+}
+
 pub struct SnapshotCommit<'a> {
     pub clear_pending: bool,
     pub high_water: Option<u32>,
@@ -31,6 +38,7 @@ pub struct SnapshotCommit<'a> {
     pub reap_live_paths: Option<&'a std::collections::BTreeSet<String>>,
     pub config_toml: &'a str,
     pub cursor: Option<&'a Cursor>,
+    pub hierarchy: Option<CachedHierarchy>,
 }
 
 pub struct DeltaCommit<'a> {
@@ -43,6 +51,7 @@ pub struct DeltaCommit<'a> {
     pub upsert_tasks: &'a [Task],
     pub config_toml: &'a str,
     pub cursor: Option<&'a Cursor>,
+    pub hierarchy: Option<CachedHierarchy>,
 }
 
 /// What a list view needs. Deliberately not a full `Task`: rendering a list
@@ -1130,6 +1139,64 @@ impl SqliteIndex {
         )?)
     }
 
+    pub fn mark_hierarchy_incomplete(&self, project: &str) -> Result<(), IndexError> {
+        self.conn.execute(
+            "INSERT INTO cached_hierarchy (project, supported, incomplete, unshared, hidden, peers)
+             VALUES (?1, 1, 1, 0, '', '')
+             ON CONFLICT(project) DO UPDATE SET incomplete = 1",
+            [project],
+        )?;
+        Ok(())
+    }
+
+    pub fn cached_hierarchy(&self, project: &str) -> Result<Option<CachedHierarchy>, IndexError> {
+        let row = self.conn.query_row(
+            "SELECT supported, incomplete, unshared, hidden, peers FROM cached_hierarchy WHERE project = ?1",
+            [project],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)),
+        ).optional()?;
+        let Some((supported, incomplete, sub_tasks_incomplete, hidden, peers)) = row else {
+            return Ok(None);
+        };
+        let hidden_sub_task_uids = hidden
+            .lines()
+            .map(|s| {
+                TaskUid::parse(s)
+                    .ok_or_else(|| IndexError::Malformed("invalid sub-task hint".into()))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Some(CachedHierarchy {
+            supported,
+            incomplete,
+            meta: cadet_core::ScanSubTaskMeta {
+                sub_tasks_incomplete,
+                hidden_sub_task_uids,
+                sub_task_projects: peers.lines().map(str::to_string).collect(),
+            },
+        }))
+    }
+
+    fn store_hierarchy(
+        conn: &Connection,
+        project: &str,
+        hierarchy: CachedHierarchy,
+    ) -> Result<(), IndexError> {
+        let meta = hierarchy.meta;
+        let hidden = meta
+            .hidden_sub_task_uids
+            .iter()
+            .map(TaskUid::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        conn.execute(
+            "INSERT OR REPLACE INTO cached_hierarchy (project, supported, incomplete, unshared, hidden, peers)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![project, hierarchy.supported, hierarchy.incomplete, meta.sub_tasks_incomplete,
+                hidden, meta.sub_task_projects.join("\n")],
+        )?;
+        Ok(())
+    }
+
     pub fn commit_snapshot(
         &self,
         project: &str,
@@ -1169,6 +1236,9 @@ impl SqliteIndex {
         if let Some(cursor) = commit.cursor {
             Self::set_cursor_in(&tx, project, cursor)?;
         }
+        if let Some(hierarchy) = commit.hierarchy {
+            Self::store_hierarchy(&tx, project, hierarchy)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1197,6 +1267,9 @@ impl SqliteIndex {
         Self::upsert_project_config_in(&tx, project, commit.config_toml)?;
         if let Some(cursor) = commit.cursor {
             Self::set_cursor_in(&tx, project, cursor)?;
+        }
+        if let Some(hierarchy) = commit.hierarchy {
+            Self::store_hierarchy(&tx, project, hierarchy)?;
         }
         tx.commit()?;
         Ok(())
@@ -1834,6 +1907,7 @@ impl SqliteIndex {
             "task_parents",
             "cursors",
             "project_configs",
+            "cached_hierarchy",
             "syncs",
             "key_reservations",
         ] {
@@ -1862,6 +1936,7 @@ impl SqliteIndex {
             "cursors",
             "high_water",
             "project_configs",
+            "cached_hierarchy",
             "sources",
             "syncs",
             "snapshots",
@@ -1886,6 +1961,48 @@ mod tests {
     fn idx() -> SqliteIndex {
         SqliteIndex::open_in_memory().unwrap()
     }
+    #[test]
+    fn a_failed_first_read_marks_a_legacy_local_cache_incomplete() {
+        let index = idx();
+        index.mark_hierarchy_incomplete("p").unwrap();
+        let hints = index.cached_hierarchy("p").unwrap().unwrap();
+        assert!(hints.supported && hints.incomplete);
+    }
+
+    #[test]
+    fn a_legacy_cursor_write_invalidates_the_server_hints_even_at_the_same_cursor() {
+        let index = idx();
+        let cursor = Cursor(b"7".to_vec());
+        let hints = CachedHierarchy {
+            supported: true,
+            incomplete: false,
+            meta: cadet_core::ScanSubTaskMeta {
+                sub_task_projects: vec!["other".into()],
+                hidden_sub_task_uids: [TaskUid::generate()].into(),
+                sub_tasks_incomplete: true,
+            },
+        };
+        index
+            .commit_snapshot(
+                "p",
+                SnapshotCommit {
+                    clear_pending: false,
+                    high_water: None,
+                    entries: None,
+                    tasks: None,
+                    observed_tasks: None,
+                    reap_live_paths: None,
+                    config_toml: "",
+                    cursor: Some(&cursor),
+                    hierarchy: Some(hints.clone()),
+                },
+            )
+            .unwrap();
+        assert_eq!(index.cached_hierarchy("p").unwrap(), Some(hints));
+        index.set_cursor("p", &cursor).unwrap();
+        assert_eq!(index.cached_hierarchy("p").unwrap(), None);
+    }
+
     fn entry(path: &str) -> IndexEntry {
         IndexEntry {
             uid: TaskUid::generate(),

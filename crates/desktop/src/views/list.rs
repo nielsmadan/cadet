@@ -923,22 +923,31 @@ fn render_task_row(
                 .child(key_str),
         )
         .child(
-            div()
+            h_flex()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_size(px(13.))
-                .font_weight(if is_selected {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if is_terminal {
-                    palette.text_muted
-                } else {
-                    palette.text_primary
-                })
-                .child(row.summary.title.clone()),
+                .gap(px(7.))
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.))
+                        .font_weight(if is_selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_terminal {
+                            palette.text_muted
+                        } else {
+                            palette.text_primary
+                        })
+                        .child(row.summary.title.clone()),
+                )
+                .when_some(row.progress.as_ref(), |el, progress| {
+                    el.child(super::subtasks::count(progress, palette, &row.summary.uid))
+                }),
         )
         .child(
             h_flex()

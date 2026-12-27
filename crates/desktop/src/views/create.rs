@@ -59,6 +59,7 @@ enum SentRequiredFieldValue {
 
 #[derive(Debug, Clone)]
 struct SentCreateSnapshot {
+    parent: Option<DraftParent>,
     project_id: String,
     title: String,
     body: String,
@@ -325,7 +326,16 @@ pub fn open_quick_create_modal(
     (dialog_id, view)
 }
 
+#[derive(Debug, Clone)]
+pub struct DraftParent {
+    pub project_id: String,
+    pub uid: cadet_core::TaskUid,
+    pub key: cadet_core::TaskKey,
+    pub title: String,
+}
+
 pub struct QuickCreateView {
+    parent: Option<DraftParent>,
     projects: Vec<CreateProjectOption>,
     selected_project_idx: usize,
     retained_unavailable_project: Option<String>,
@@ -528,6 +538,7 @@ impl QuickCreateView {
             active_popover: None,
             create_more: false,
             is_submitting: false,
+            parent: None,
             pending_more_draft: None,
             failed_more_drafts: Vec::new(),
             form_error: None,
@@ -539,6 +550,15 @@ impl QuickCreateView {
         this.rebuild_required_fields(window, cx);
         this.refresh_due_preview(cx);
         this
+    }
+
+    pub fn set_parent(&mut self, parent: DraftParent, cx: &mut Context<Self>) {
+        self.parent = Some(parent);
+        cx.notify();
+    }
+
+    pub fn parent(&self) -> Option<&DraftParent> {
+        self.parent.as_ref()
     }
 
     pub fn focus_title(&self, window: &mut Window, cx: &mut App) {
@@ -690,6 +710,7 @@ impl QuickCreateView {
 
     fn capture_snapshot(&self, cx: &App) -> SentCreateSnapshot {
         SentCreateSnapshot {
+            parent: self.parent.clone(),
             project_id: self.selected_project().id.clone(),
             title: self.title_input.read(cx).value().to_string(),
             body: self.body_textarea.read(cx).value().to_string(),
@@ -744,6 +765,7 @@ impl QuickCreateView {
         if self.selected_project_idx != project_idx {
             self.select_project(project_idx, window, cx);
         }
+        self.parent = snapshot.parent;
         let valid_state = self
             .selected_project()
             .config
@@ -1041,6 +1063,13 @@ impl QuickCreateView {
             self.retained_unavailable_project = None;
         }
         self.selected_project_idx = idx;
+        if self
+            .parent
+            .as_ref()
+            .is_some_and(|p| p.project_id != self.projects[idx].id)
+        {
+            self.parent = None;
+        }
         self.state = self.projects[idx]
             .config
             .as_ref()
@@ -1396,6 +1425,7 @@ impl QuickCreateView {
         let body = self.body_textarea.read(cx).value().to_string();
 
         let draft = CreateDraft {
+            parent: self.parent.as_ref().map(|p| p.uid.clone()),
             title: raw_title,
             body,
             literal: self.literal,
@@ -2384,6 +2414,36 @@ impl Render for QuickCreateView {
                                     ),
                             ),
                     )
+                    .when_some(self.parent.as_ref(), |el, parent| {
+                        let weak = cx.weak_entity();
+                        el.child(
+                            h_flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .text_size(px(12.))
+                                .child(div().text_color(palette.text_muted).child("Parent"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(format!("{}  {}", parent.key, parent.title)),
+                                )
+                                .child(crate::views::subtasks::button(
+                                    "create-remove-parent",
+                                    "Remove",
+                                    !self.is_submitting,
+                                    &palette,
+                                    move |window, cx| {
+                                        let _ = weak.update(cx, |form, cx| {
+                                            form.parent = None;
+                                            form.focus_title(window, cx);
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                        )
+                    })
                     .child(
                         v_flex()
                             .gap(px(4.))

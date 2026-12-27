@@ -402,6 +402,7 @@ impl App {
                     reap_live_paths: None,
                     config_toml: &cfg.render_toml(),
                     cursor: None,
+                    hierarchy: None,
                 },
             )?;
         }

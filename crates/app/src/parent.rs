@@ -15,6 +15,7 @@ pub struct TaskHierarchy {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListHierarchy {
+    pub incomplete_only: BTreeSet<String>,
     pub counts: BTreeMap<String, SubTaskCounts>,
     pub warnings: Vec<String>,
 }
@@ -309,6 +310,27 @@ impl App {
         self.backend.last_scan_sub_task_meta()
     }
 
+    pub fn cached_parent_support(&self) -> Result<Option<bool>, AppError> {
+        if !self.backend.is_remote() {
+            return Ok(Some(true));
+        }
+        Ok(self
+            .index
+            .cached_hierarchy(&self.project)?
+            .map(|cached| cached.supported))
+    }
+
+    fn display_meta(&self, cached_only: bool) -> Result<ScanSubTaskMeta, AppError> {
+        if cached_only {
+            return Ok(self
+                .index
+                .cached_hierarchy(&self.project)?
+                .map(|cached| cached.meta)
+                .unwrap_or_default());
+        }
+        Ok(self.backend.last_scan_sub_task_meta())
+    }
+
     pub fn parent_target(&self, key: &TaskKey) -> Result<TaskUid, AppError> {
         self.dependency_target(key)
     }
@@ -321,21 +343,55 @@ impl App {
         self.dependency_target_in_project(project_id, key)
     }
 
-    pub fn set_parent(
-        &self,
-        key: &TaskKey,
-        parent_uid: &TaskUid,
-    ) -> Result<ParentChangeOutcome, AppError> {
+    fn parent_change_task(&self, key: &TaskKey) -> Result<Task, AppError> {
         if !self.backend.supports_parent()? {
             return Err(BackendError::Refused(UNSUPPORTED_PARENT_MESSAGE.into()).into());
         }
-        let mut task = self.get_to_change(key)?;
+        let task = self.get_to_change(key)?;
         if task.key != *key {
             return Err(AppError::Refused(format!(
                 "{} is being renumbered; retry after reconciliation",
                 self.display_key(key)
             )));
         }
+        Ok(task)
+    }
+
+    pub fn change_parent_if(
+        &self,
+        key: &TaskKey,
+        uid: &TaskUid,
+        expected_parent: Option<&TaskUid>,
+        target: Option<&TaskUid>,
+    ) -> Result<(Task, Revision), AppError> {
+        let task = self.parent_change_task(key)?;
+        if task.uid != *uid || task.parent.as_ref() != expected_parent {
+            return Err(AppError::Refused(format!(
+                "The parent of {} has changed. Reload the task and try again.",
+                self.display_key(key)
+            )));
+        }
+        let before = revision(&task);
+        let written = match target {
+            Some(parent) => self.set_parent_of(task, parent)?.task,
+            None => self.remove_parent_of(task)?,
+        };
+        Ok((written, before))
+    }
+
+    pub fn set_parent(
+        &self,
+        key: &TaskKey,
+        parent_uid: &TaskUid,
+    ) -> Result<ParentChangeOutcome, AppError> {
+        self.set_parent_of(self.parent_change_task(key)?, parent_uid)
+    }
+
+    fn set_parent_of(
+        &self,
+        mut task: Task,
+        parent_uid: &TaskUid,
+    ) -> Result<ParentChangeOutcome, AppError> {
         if self.backend.has_unrecognized_parent(task.uid.clone())? {
             let shown = self.display_key(&task.key);
             return Err(AppError::Refused(format!(
@@ -384,16 +440,10 @@ impl App {
     }
 
     pub fn remove_parent(&self, key: &TaskKey) -> Result<Task, AppError> {
-        if !self.backend.supports_parent()? {
-            return Err(BackendError::Refused(UNSUPPORTED_PARENT_MESSAGE.into()).into());
-        }
-        let mut task = self.get_to_change(key)?;
-        if task.key != *key {
-            return Err(AppError::Refused(format!(
-                "{} is being renumbered; retry after reconciliation",
-                self.display_key(key)
-            )));
-        }
+        self.remove_parent_of(self.parent_change_task(key)?)
+    }
+
+    fn remove_parent_of(&self, mut task: Task) -> Result<Task, AppError> {
         if task.parent.is_none() {
             if self.backend.has_unrecognized_parent(task.uid.clone())? {
                 let shown = self.display_key(&task.key);
@@ -653,11 +703,7 @@ impl App {
         tasks: &[TaskSummary],
         cached_only: bool,
     ) -> Result<ListHierarchy, AppError> {
-        let meta = if cached_only {
-            ScanSubTaskMeta::default()
-        } else {
-            self.backend.last_scan_sub_task_meta()
-        };
+        let meta = self.display_meta(cached_only)?;
         let has_local_parent = tasks.iter().any(|t| t.parent.is_some());
         let any_cached = self.index.any_cached_parents()?;
         if !any_cached
@@ -678,16 +724,24 @@ impl App {
                 (c.total > 0).then(|| (t.uid.clone(), c))
             })
             .collect();
-        let any_listed_has_sub_tasks = !counts.is_empty()
-            || tasks
-                .iter()
-                .any(|t| loaded.hidden_sub_task_uids.contains(t.uid.as_str()));
+        let incomplete_only: BTreeSet<_> = tasks
+            .iter()
+            .filter(|t| {
+                loaded.hidden_sub_task_uids.contains(&t.uid) && !counts.contains_key(&t.uid)
+            })
+            .map(|t| t.uid.clone())
+            .collect();
+        let any_listed_has_sub_tasks = !counts.is_empty() || !incomplete_only.is_empty();
         let warnings = if any_listed_has_sub_tasks {
             loaded.warnings
         } else {
             Vec::new()
         };
-        Ok(ListHierarchy { counts, warnings })
+        Ok(ListHierarchy {
+            counts,
+            warnings,
+            incomplete_only,
+        })
     }
 
     pub fn task_hierarchy(&self, task: &Task) -> Result<TaskHierarchy, AppError> {
@@ -703,11 +757,7 @@ impl App {
         task: &Task,
         cached_only: bool,
     ) -> Result<TaskHierarchy, AppError> {
-        let meta = if cached_only {
-            ScanSubTaskMeta::default()
-        } else {
-            self.backend.last_scan_sub_task_meta()
-        };
+        let meta = self.display_meta(cached_only)?;
         let any_cached = self.index.any_cached_parents()?;
         if !any_cached
             && task.parent.is_none()
@@ -805,17 +855,21 @@ impl App {
             self.backend.load_project()?
         };
         let local_tasks = self.index.list_cached_tasks(&self.project)?;
-        let meta = if cached_only {
-            ScanSubTaskMeta::default()
-        } else {
-            self.backend.last_scan_sub_task_meta()
-        };
+        let meta = self.display_meta(cached_only)?;
         let mut hidden_sub_task_uids: HashSet<String> = meta
             .hidden_sub_task_uids
             .iter()
             .map(|u| u.as_str().to_string())
             .collect();
         let mut global_incomplete = !cached_only && self.scan_incomplete();
+        let mut unknown_cache = false;
+        if cached_only {
+            match self.index.cached_hierarchy(&self.project)? {
+                Some(cached) => global_incomplete = cached.incomplete,
+                None if self.backend.is_remote() => unknown_cache = true,
+                None => {}
+            }
+        }
         let mut has_unshared_incomplete = meta.sub_tasks_incomplete;
         let mut has_unshown_source_incomplete = false;
         let mut unreadable_projects: Vec<String> = Vec::new();
@@ -936,6 +990,20 @@ impl App {
                             && let Ok(pcfg) = ProjectConfig::parse(&toml_src)
                         {
                             let tasks = self.index.list_cached_tasks(&full_id)?;
+                            match self.index.cached_hierarchy(&full_id)? {
+                                Some(cached) => {
+                                    global_incomplete |= cached.incomplete;
+                                    has_unshared_incomplete |= cached.meta.sub_tasks_incomplete;
+                                    hidden_sub_task_uids.extend(
+                                        cached
+                                            .meta
+                                            .hidden_sub_task_uids
+                                            .iter()
+                                            .map(|uid| uid.as_str().to_string()),
+                                    );
+                                }
+                                None => unknown_cache = true,
+                            }
                             peers.push(PeerProjectData {
                                 id: full_id,
                                 states: pcfg.workflow.states,
@@ -1012,7 +1080,11 @@ impl App {
                         .iter()
                         .any(|u| other_uids.get(u).is_none_or(Vec::is_empty));
                 let indexed = self.index.indexed_projects()?;
-                let others = reader.other_projects()?;
+                let others = if cached_only {
+                    reader.cached_local_projects()?
+                } else {
+                    reader.other_projects()?
+                };
                 for info in others {
                     if !info.is_local || info.id == self.project {
                         continue;
@@ -1044,6 +1116,15 @@ impl App {
                         && let Ok(pcfg) = ProjectConfig::parse(&toml_src)
                     {
                         let tasks = self.index.list_cached_tasks(&info.id)?;
+                        if cached_only
+                            && self
+                                .index
+                                .cached_hierarchy(&info.id)?
+                                .is_some_and(|cached| cached.incomplete)
+                        {
+                            unreadable_projects.push(info.id.clone());
+                            global_incomplete = true;
+                        }
                         peers.push(PeerProjectData {
                             id: info.id,
                             states: pcfg.workflow.states,
@@ -1081,6 +1162,24 @@ impl App {
         }
 
         let mut warnings = Vec::new();
+        if unknown_cache {
+            global_incomplete = true;
+            warnings.push(
+                "sub-task counts may be incomplete: sync the project to check for sub-tasks".into(),
+            );
+        }
+        if global_incomplete && unreadable_projects.is_empty() && !unknown_cache {
+            warnings.push("sub-task counts may be incomplete: incomplete project snapshot".into());
+        }
+        if !hidden_sub_task_uids.is_empty() && !has_unshared_incomplete {
+            warnings.push(
+                "sub-task counts may be incomplete: another project on this server is not shared"
+                    .into(),
+            );
+        }
+        if global_incomplete && missing_reason == "missing" {
+            missing_reason = "unreadable";
+        }
         unreadable_projects.sort();
         unreadable_projects.dedup();
         if !unreadable_projects.is_empty() {

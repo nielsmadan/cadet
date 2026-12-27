@@ -229,7 +229,10 @@ otherwise stays a thin caller of `App`. The server applies client writes through
      another lock while holding it — so a busy project never delays unrelated projects while
      concurrent cross-project cycles and close races serialize without deadlocks. Display
      counts (`ls`, `show`, `tree`) read `index.db` `task_parents` without reconciling
-     unrelated local projects.
+     unrelated local projects. The desktop worker reads cached hierarchy for list rows and
+     task pages. After a linked task changes, it refreshes counts from the index for the
+     other projects on the same machine or source. When a close is refused because of
+     open sub-tasks, the window asks before resending that task's state change with force.
 
 For a Markdown project each command walks and probes every `.md` file under the project folder
 at least once, so command latency grows with the folder size.

@@ -775,6 +775,17 @@ impl App {
         )
     }
 
+    fn hierarchy_for_cache(
+        &self,
+        complete: bool,
+    ) -> Result<Option<cadet_store_sqlite::CachedHierarchy>, AppError> {
+        Ok(Some(cadet_store_sqlite::CachedHierarchy {
+            supported: self.backend.supports_parent()?,
+            incomplete: !complete,
+            meta: self.backend.last_scan_sub_task_meta(),
+        }))
+    }
+
     fn reconcile_with_options_and_config(
         &self,
         now_ms: i64,
@@ -901,6 +912,7 @@ impl App {
                     reap_live_paths: None,
                     config_toml: &cfg_toml,
                     cursor: snap_cursor.as_ref(),
+                    hierarchy: self.hierarchy_for_cache(snap.complete)?,
                 },
             )?;
             if snap.observed.iter().any(|o| o.unsafe_dependency_target)
@@ -1217,6 +1229,7 @@ impl App {
                 reap_live_paths: snap.complete.then_some(&live_paths),
                 config_toml: &cfg_toml,
                 cursor,
+                hierarchy: self.hierarchy_for_cache(snap.complete && report.held_from_list == 0)?,
             },
         )?;
         if rewritten.is_empty()
@@ -1267,6 +1280,7 @@ impl App {
                     reap_live_paths: None,
                     config_toml: cfg_toml,
                     cursor: snap_cursor.as_ref(),
+                    hierarchy: self.hierarchy_for_cache(snap.complete)?,
                 },
             )?;
             self.cache_complete
@@ -1379,6 +1393,7 @@ impl App {
                 reap_live_paths: None,
                 config_toml: cfg_toml,
                 cursor,
+                hierarchy: self.hierarchy_for_cache(snap.complete && report.held_from_list == 0)?,
             },
         )?;
         self.cache_complete.store(
@@ -1654,6 +1669,9 @@ impl App {
                 upsert_tasks: &swept,
                 config_toml: &cfg_toml,
                 cursor: next_cursor,
+                hierarchy: self.hierarchy_for_cache(
+                    !held_back && !resolved.refused() && report.held_from_list == 0,
+                )?,
             },
         )?;
         self.cache_complete.store(

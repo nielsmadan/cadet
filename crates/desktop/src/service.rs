@@ -139,6 +139,7 @@ impl TaskRef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskRow {
+    pub progress: Option<Progress>,
     pub project_id: String,
     pub project_name: String,
     pub project_prefix: String,
@@ -150,6 +151,53 @@ pub struct TaskRow {
     pub is_terminal: bool,
     pub is_overdue: bool,
     pub is_due_today: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    pub counts: cadet_core::SubTaskCounts,
+    pub explanation: String,
+}
+
+impl Progress {
+    pub fn label(&self) -> String {
+        if self.counts.total == 0 {
+            return "Incomplete".into();
+        }
+        let marker = if self.counts.incomplete {
+            " · incomplete"
+        } else {
+            ""
+        };
+        format!("{} of {}{marker}", self.counts.done, self.counts.total)
+    }
+}
+
+fn progress(app: &App, tasks: &[TaskSummary]) -> Result<BTreeMap<String, Progress>, AppError> {
+    let list = app.cached_list_hierarchy(tasks)?;
+    let explanation = list.warnings.join("\n");
+    Ok(list
+        .counts
+        .into_iter()
+        .chain(list.incomplete_only.into_iter().map(|uid| {
+            (
+                uid,
+                cadet_core::SubTaskCounts {
+                    incomplete: true,
+                    ..Default::default()
+                },
+            )
+        }))
+        .map(|(uid, counts)| {
+            (
+                uid,
+                Progress {
+                    counts,
+                    explanation: explanation.clone(),
+                },
+            )
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +258,8 @@ pub struct SourceLoad {
 
 #[derive(Debug, Clone)]
 pub struct TaskDetailData {
+    pub hierarchy: cadet_app::TaskHierarchy,
+    pub parent_support: Option<bool>,
     pub project: Project,
     pub config: ProjectConfig,
     pub task: Task,
@@ -221,6 +271,7 @@ pub struct TaskDetailData {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceError {
+    ConfirmClose(Box<CloseQuestion>),
     RevisionConflict {
         project_id: String,
         uid: String,
@@ -237,6 +288,54 @@ pub enum ServiceError {
     },
     TaskGone,
     Message(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseQuestion {
+    pub task: TaskRef,
+    pub state: String,
+    pub reason: String,
+}
+
+impl CloseQuestion {
+    fn from_refusal(
+        project_id: &str,
+        uid: &str,
+        key: &TaskKey,
+        state: &str,
+        err: &AppError,
+    ) -> Option<Self> {
+        let message = match err {
+            AppError::Refused(message) | AppError::Backend(BackendError::Refused(message)) => {
+                message
+            }
+            _ => return None,
+        };
+        let reason = message
+            .strip_prefix(&format!("cannot close {key}: "))?
+            .rsplit_once(" — run `cadet ")?
+            .0;
+        let reason = match reason.split_once("open sub-task(s): ") {
+            Some((prefix, items))
+                if prefix.is_empty() || prefix.trim().parse::<usize>().is_ok() =>
+            {
+                format!("Open sub-tasks: {items}")
+            }
+            _ => reason.to_string(),
+        };
+        if !message.ends_with(" --force` to close anyway") {
+            return None;
+        }
+        Some(Self {
+            task: TaskRef {
+                project_id: project_id.into(),
+                uid: uid.into(),
+                key: key.clone(),
+            },
+            state: state.into(),
+            reason,
+        })
+    }
 }
 
 impl ServiceError {
@@ -308,6 +407,7 @@ impl fmt::Display for ServiceError {
                 was_write: false,
                 ..
             } => write!(f, "Internal error: {detail}"),
+            ServiceError::ConfirmClose(question) => f.write_str(&question.reason),
             ServiceError::TaskGone => f.write_str("this task no longer exists"),
             ServiceError::Message(msg) => f.write_str(msg),
         }
@@ -337,6 +437,7 @@ impl From<std::io::Error> for ServiceError {
 #[derive(Debug, Clone, Default)]
 pub struct CreateDraft {
     pub title: String,
+    pub parent: Option<TaskUid>,
     pub body: String,
     pub literal: bool,
     pub state: Option<String>,
@@ -627,8 +728,30 @@ impl Opened {
         self.project.backend == BackendKind::Remote
     }
 
+    fn display_error(&self, err: AppError) -> AppError {
+        match err {
+            AppError::Refused(ref message)
+            | AppError::Backend(BackendError::Refused(ref message))
+                if message.starts_with("parent task ") && message.ends_with(" does not exist") =>
+            {
+                AppError::Refused(
+                    "The selected parent is no longer available. Choose another task.".into(),
+                )
+            }
+            AppError::Backend(BackendError::Refused(message))
+                if message.starts_with("cannot delete ")
+                    || message.starts_with("cannot close ")
+                    || message.contains("parent")
+                    || message.contains("sub-task") =>
+            {
+                AppError::Refused(self.names.display_hierarchy_refusal(&message))
+            }
+            other => self.names.display_error(other),
+        }
+    }
+
     fn error(&self, step: Step, err: AppError) -> ServiceError {
-        service_error(&self.project, step, self.names.display_error(err))
+        service_error(&self.project, step, self.display_error(err))
     }
 
     fn config(&self) -> Result<ProjectConfig, ServiceError> {
@@ -694,6 +817,7 @@ impl Opened {
         }
         .unwrap_or_default();
         detail_data(
+            self.app(),
             &self.names,
             &self.project,
             config,
@@ -740,9 +864,10 @@ impl Opened {
         self.keep_warnings();
         self.warnings.extend(reconcile_warnings(report));
         let mut snapshot = match self.app().cached_list() {
-            Ok(list) => cached_rows(&self.project, &self.names, list, today),
+            Ok(list) => cached_rows(self.app(), &self.project, &self.names, list, today),
             Err(err) => error_snapshot(&self.project, Some(config), err.to_string()),
         };
+        self.warnings.extend(snapshot.warnings);
         snapshot.warnings = dedup_warnings(std::mem::take(&mut self.warnings));
         snapshot.reconciled_clean = is_clean(report);
         snapshot
@@ -951,6 +1076,8 @@ impl CadetService {
         let list = app
             .cached_list()
             .map_err(|err| ServiceError::Message(err.to_string()))?;
+        let mut progress = progress(&app, &list.tasks)
+            .map_err(|err| ServiceError::Message(format!("Could not read sub-tasks: {err}")))?;
         let depends_by_uid: BTreeMap<String, Vec<String>> = list
             .tasks
             .into_iter()
@@ -963,9 +1090,11 @@ impl CadetService {
             .map(|(uid, mut eligibility)| {
                 names.display_dependencies(&mut eligibility.waits);
                 let depends_on = depends_by_uid.get(&uid).cloned().unwrap_or_default();
+                let count = progress.remove(&uid);
                 (
                     uid,
                     CachedTaskEligibility {
+                        progress: count,
                         depends_on,
                         eligibility,
                     },
@@ -1123,6 +1252,7 @@ impl CadetService {
             .cached_detail(&task_uid)
             .map_err(|err| service_error(&project, Step::Read, err))?;
         Ok(detail_data(
+            &app,
             &ProjectNames::new(&reg, &project.id),
             &project,
             cached.config,
@@ -1184,7 +1314,7 @@ impl CadetService {
             due,
             priority: draft.priority,
             tags,
-            parent: None,
+            parent: draft.parent,
             fields: draft.fields,
             body,
         };
@@ -1311,7 +1441,7 @@ impl CadetService {
         target_state: &str,
         today: jiff::civil::Date,
     ) -> Result<MoveOutcome, ServiceError> {
-        self.move_task_with_wait(project_id, uid, target_state, today, &|_| {})
+        self.move_task_with_wait(project_id, uid, target_state, false, today, &|_| {})
     }
 
     pub(crate) fn move_task_with_wait(
@@ -1319,10 +1449,11 @@ impl CadetService {
         project_id: &str,
         uid: &str,
         target_state: &str,
+        force: bool,
         today: jiff::civil::Date,
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<MoveOutcome, ServiceError> {
-        self.change_state(project_id, uid, today, on_lock_wait, |_| {
+        self.change_state(project_id, uid, force, today, on_lock_wait, |_| {
             Ok(target_state.to_string())
         })
     }
@@ -1343,7 +1474,7 @@ impl CadetService {
         today: jiff::civil::Date,
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<MoveOutcome, ServiceError> {
-        self.change_state(project_id, uid, today, on_lock_wait, |cfg| {
+        self.change_state(project_id, uid, false, today, on_lock_wait, |cfg| {
             resolve_default_terminal_state(cfg)
                 .map(str::to_string)
                 .ok_or_else(|| {
@@ -1358,6 +1489,7 @@ impl CadetService {
         &self,
         project_id: &str,
         uid: &str,
+        force: bool,
         today: jiff::civil::Date,
         on_lock_wait: &dyn Fn(&str),
         target_state: impl FnOnce(&ProjectConfig) -> Result<String, ServiceError>,
@@ -1374,8 +1506,18 @@ impl CadetService {
         mark_write_started();
         let changed = opened
             .app()
-            .move_task(&key, &target_state, is_clean(&report))
-            .map_err(|err| opened.error(Step::Write, err))?;
+            .move_task_with_force(&key, &target_state, is_clean(&report), force)
+            .map_err(|err| {
+                let err = opened.display_error(err);
+                let shown = opened.names.client_key(&key);
+                if !force
+                    && let Some(question) =
+                        CloseQuestion::from_refusal(project_id, uid, &shown, &target_state, &err)
+                {
+                    return ServiceError::ConfirmClose(Box::new(question));
+                }
+                service_error(&opened.project, Step::Write, err)
+            })?;
         #[cfg(test)]
         self.maybe_crash(CrashMoment::During, project_id);
         opened.keep_warnings();
@@ -1483,6 +1625,73 @@ impl CadetService {
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<UpdateOutcome, ServiceError> {
         self.change_dependency(project_id, uid, target, false, today, on_lock_wait)
+    }
+
+    fn change_parent(
+        &self,
+        project_id: &str,
+        uid: &str,
+        expected_parent: Option<&TaskUid>,
+        target: Option<&str>,
+        today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<UpdateOutcome, ServiceError> {
+        let task_uid = parse_uid(uid)?;
+        let mut opened = self.open(project_id, on_lock_wait)?;
+        let report = opened.reconcile()?;
+        if !is_clean(&report) {
+            return Err(ServiceError::Message(
+                "cannot change parent while reconciliation is incomplete".into(),
+            ));
+        }
+        let cfg = opened.config()?;
+        let key = opened.canonical_key(&task_uid)?;
+        let parent = target
+            .map(|raw| {
+                if let Some(uid) = TaskUid::parse(raw) {
+                    Ok(uid)
+                } else if let Some((project, key)) = parse_qualified_target(raw) {
+                    opened.names.dependency_target(
+                        opened.app(),
+                        Some(project),
+                        &key,
+                        true,
+                        &mut None,
+                    )
+                } else if let Some(key) = TaskKey::parse(raw.trim()) {
+                    opened
+                        .names
+                        .dependency_target(opened.app(), None, &key, true, &mut None)
+                } else {
+                    Err(AppError::Refused(format!("`{raw}` is not a task key")))
+                }
+            })
+            .transpose()
+            .map_err(|err| opened.error(Step::Read, err))?;
+        mark_write_started();
+        let (mut written, pre_revision) = opened
+            .app()
+            .change_parent_if(&key, &task_uid, expected_parent, parent.as_ref())
+            .map_err(|err| opened.error(Step::Write, err))?;
+        opened.keep_warnings();
+        opened.remember_written(&written);
+        let detail = opened
+            .written_detail(cfg.clone(), &task_uid, Some(written.clone()))
+            .unwrap_or_else(|err| {
+                opened
+                    .warnings
+                    .push(format!("saved changes, but could not reload detail: {err}"));
+                opened.detail_of(cfg.clone(), written.clone())
+            });
+        opened.names.display_task(&mut written);
+        let snapshot = opened.snapshot(cfg, &report, today);
+        Ok(UpdateOutcome {
+            warnings: snapshot.warnings.clone(),
+            snapshot,
+            written,
+            detail,
+            pre_revision,
+        })
     }
 
     fn change_dependency(
@@ -2067,6 +2276,14 @@ impl CadetService {
                 },
             },
         };
+        if snapshot.error.is_some()
+            && let Ok(Some(index)) = reg.open_index_if_present()
+            && let Err(err) = index.mark_hierarchy_incomplete(&project.id)
+        {
+            snapshot
+                .warnings
+                .push(format!("Could not mark sub-task counts incomplete: {err}"));
+        }
         snapshot.db_stamp = match (stamp_before_cfg, db_stamp_for_project(project)) {
             (Some(before), Some(after)) => Some(after.with_config_from(&before)),
             (_, after) => after,
@@ -2197,16 +2414,21 @@ fn cached_snapshot(
     listed: bool,
     today: jiff::civil::Date,
 ) -> ProjectSnapshot {
+    let names = ProjectNames::new(reg, &project.id);
     let cached = open_cached(reg, project)
         .map_err(|err| err.to_string())
-        .and_then(|app| match app.map(|app| app.cached_list()) {
-            None | Some(Err(AppError::NoCachedProject(_))) => Ok(None),
-            Some(Ok(list)) => Ok(Some(list)),
-            Some(Err(err)) => Err(err.to_string()),
+        .and_then(|app| {
+            let Some(app) = app else {
+                return Ok(None);
+            };
+            match app.cached_list() {
+                Err(AppError::NoCachedProject(_)) => Ok(None),
+                Ok(list) => Ok(Some(cached_rows(&app, project, &names, list, today))),
+                Err(err) => Err(err.to_string()),
+            }
         });
-    let names = ProjectNames::new(reg, &project.id);
     let mut snapshot = match cached {
-        Ok(Some(list)) => cached_rows(project, &names, list, today),
+        Ok(Some(snapshot)) => snapshot,
         Ok(None) => ProjectSnapshot {
             error: None,
             ..error_snapshot(project, None, String::new())
@@ -2229,6 +2451,7 @@ fn cached_snapshot(
 }
 
 fn cached_rows(
+    app: &App,
     project: &Project,
     names: &ProjectNames,
     list: CachedList,
@@ -2249,8 +2472,18 @@ fn cached_rows(
     for entry in eligibility.values_mut() {
         names.display_dependencies(&mut entry.waits);
     }
-    let tasks = task_rows(project, &config, tasks, &eligibility, today);
+    let mut warnings = Vec::new();
+    let tasks = task_rows(
+        app,
+        project,
+        &config,
+        tasks,
+        &eligibility,
+        today,
+        &mut warnings,
+    );
     ProjectSnapshot {
+        warnings,
         tasks,
         error: None,
         reconciled_clean: true,
@@ -2265,25 +2498,34 @@ fn cached_rows(
 }
 
 fn task_rows(
+    app: &App,
     project: &Project,
     cfg: &ProjectConfig,
     summaries: Vec<TaskSummary>,
     eligibility: &BTreeMap<String, TaskEligibility>,
     today: jiff::civil::Date,
+    warnings: &mut Vec<String>,
 ) -> Vec<TaskRow> {
     let project_name = project_display_name(project, Some(cfg));
     let today_str = today.to_string();
+    let mut progress = progress(app, &summaries).unwrap_or_else(|err| {
+        warnings.push(format!("Could not read sub-tasks: {err}"));
+        BTreeMap::new()
+    });
     summaries
         .into_iter()
         .map(|summary| {
-            build_task_row(
+            let count = progress.remove(&summary.uid);
+            let mut row = build_task_row(
                 project,
                 cfg,
                 &project_name,
                 summary,
                 eligibility,
                 &today_str,
-            )
+            );
+            row.progress = count;
+            row
         })
         .collect()
 }
@@ -2321,6 +2563,7 @@ fn resolve_canonical_key(app: &App, uid: &TaskUid) -> Result<TaskKey, ServiceErr
 }
 
 fn detail_data(
+    app: &App,
     names: &ProjectNames,
     project: &Project,
     mut config: ProjectConfig,
@@ -2332,7 +2575,34 @@ fn detail_data(
     names.display_config(&mut config);
     names.display_task(&mut task);
     names.display_dependencies(&mut dependencies);
+    let (parent_support, mut hierarchy) = match app.cached_parent_support().and_then(|support| {
+        app.cached_task_hierarchy(&task)
+            .map(|hierarchy| (support, hierarchy))
+    }) {
+        Ok(data) => data,
+        Err(err) => (
+            None,
+            cadet_app::TaskHierarchy {
+                warnings: vec![format!("Could not read sub-tasks: {err}")],
+                ..Default::default()
+            },
+        ),
+    };
+    if let Some(parent) = &mut hierarchy.parent
+        && let Some(key) = &mut parent.key
+    {
+        *key = names
+            .client_key_text(parent.project.as_deref(), key)
+            .into_owned();
+    }
+    for child in &mut hierarchy.sub_tasks {
+        child.key = names
+            .client_key_text(child.project.as_deref(), &child.key)
+            .into_owned();
+    }
     TaskDetailData {
+        hierarchy,
+        parent_support,
         project: project.clone(),
         config,
         revision,
@@ -2353,6 +2623,7 @@ fn build_detail(
     Ok(TaskDetailData {
         file_path,
         ..detail_data(
+            app,
             &ProjectNames::default(),
             project,
             config,
@@ -2483,7 +2754,15 @@ fn snapshot_from_app(
         }
     };
 
-    let tasks = task_rows(project, &cfg, summaries, &eligibility, today);
+    let tasks = task_rows(
+        app,
+        project,
+        &cfg,
+        summaries,
+        &eligibility,
+        today,
+        &mut raw_warnings,
+    );
 
     ProjectSnapshot {
         project: project.clone(),
@@ -2527,6 +2806,7 @@ fn build_task_row(
         .unwrap_or((false, false));
 
     TaskRow {
+        progress: None,
         project_id: project.id.clone(),
         project_name: project_name.to_string(),
         project_prefix: cfg.prefix.clone(),
@@ -2629,6 +2909,7 @@ pub enum WorkerCommand {
     MoveTask {
         project_id: String,
         uid: String,
+        force: bool,
         target_state: String,
         generation: u64,
         today: jiff::civil::Date,
@@ -2643,6 +2924,16 @@ pub enum WorkerCommand {
         project_id: String,
         uid: String,
         generation: u64,
+        today: jiff::civil::Date,
+    },
+    SetParent {
+        project_id: String,
+        uid: String,
+        expected_parent: Option<TaskUid>,
+        target: Option<String>,
+        target_project: Option<String>,
+        detail_generation: u64,
+        project_generation: u64,
         today: jiff::civil::Date,
     },
     AddDependency {
@@ -2695,6 +2986,7 @@ pub enum WorkerCommand {
 
 #[derive(Debug, Clone)]
 pub struct CachedTaskEligibility {
+    pub progress: Option<Progress>,
     pub depends_on: Vec<String>,
     pub eligibility: cadet_app::TaskEligibility,
 }
@@ -2939,6 +3231,7 @@ pub(crate) fn execute_command_with_wait(
         WorkerCommand::MoveTask {
             project_id,
             uid,
+            force,
             target_state,
             generation,
             today,
@@ -2947,6 +3240,7 @@ pub(crate) fn execute_command_with_wait(
                 &project_id,
                 &uid,
                 &target_state,
+                force,
                 today,
                 on_lock_wait,
             ),
@@ -2975,6 +3269,29 @@ pub(crate) fn execute_command_with_wait(
             project_id,
             uid,
             generation,
+        },
+        WorkerCommand::SetParent {
+            project_id,
+            uid,
+            expected_parent,
+            target,
+            detail_generation,
+            project_generation,
+            today,
+            ..
+        } => WorkerEvent::DependencyChanged {
+            result: service.change_parent(
+                &project_id,
+                &uid,
+                expected_parent.as_ref(),
+                target.as_deref(),
+                today,
+                on_lock_wait,
+            ),
+            project_id,
+            uid,
+            detail_generation,
+            project_generation,
         },
         WorkerCommand::AddDependency {
             project_id,
