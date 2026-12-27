@@ -272,7 +272,7 @@ async fn healthz_is_public_and_reports_unhealthy_storage() {
     assert_eq!(resp.status, 200);
     let body: HealthResponse = resp.json();
     assert_eq!(body.status, "ok");
-    assert_eq!(body.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(body.version, env!("CADET_VERSION"));
 
     let bad_addr = spawn_server(Arc::new(FailingStorage), 1024).await;
     let resp = send(bad_addr, "GET", "/healthz", &[], "").await;
@@ -830,7 +830,7 @@ fn binary_reports_version_and_fails_closed_without_token() {
     );
     assert_eq!(
         String::from_utf8_lossy(&ver.stdout).trim(),
-        format!("cadet-server {}", env!("CARGO_PKG_VERSION"))
+        format!("cadet-server {}", env!("CADET_VERSION"))
     );
 
     let missing = Command::new(bin)

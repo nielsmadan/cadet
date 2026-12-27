@@ -65,7 +65,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          expected=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          expected=$(python3 scripts/build_version.py)
           actual=$("target/$TARGET/release/cadet" --version)
           test "$actual" = "cadet $expected"
           actual_server=$("target/$TARGET/release/cadet-server" --version)

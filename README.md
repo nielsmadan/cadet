@@ -33,6 +33,9 @@ just install      # cargo install --path crates/cli --locked --force
 cadet --version
 ```
 
+Development builds include the source commit in their version, with `.dirty` when tracked files
+have changed; clean release tags and builds without Git data show the plain version.
+
 ## Quick start
 
 ```bash

@@ -29,7 +29,7 @@ use lookup::{Titles, check_not_blank, parse_key, parse_key_cached, resolve_keys}
 use std::collections::BTreeMap;
 
 #[derive(Parser)]
-#[command(name = "cadet", version, about = "Tasks that live in your files")]
+#[command(name = "cadet", version = env!("CADET_VERSION"), about = "Tasks that live in your files")]
 struct Cli {
     /// Select a project (overrides CADET_PROJECT, folder match, default, and key-based lookup)
     #[arg(long, global = true)]

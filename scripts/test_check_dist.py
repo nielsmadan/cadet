@@ -9,11 +9,40 @@ TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux
 
 
 class CheckDistTests(unittest.TestCase):
+    def test_expected_version_tracks_git_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            (root / "scripts/build_version.py").write_bytes((ROOT / "scripts/build_version.py").read_bytes())
+            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0"\n')
+            env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            env.update(HOME=directory, GIT_CONFIG_GLOBAL=str(root / "gitconfig"), GIT_CONFIG_NOSYSTEM="1")
+            def run(*args):
+                return subprocess.check_output(args, cwd=root, env=env, text=True).strip()
+            def version():
+                return run("python3", "scripts/build_version.py")
+            self.assertEqual(version(), "0.1.0")
+            run("git", "init", "-q")
+            run("git", "add", "Cargo.toml", "scripts/build_version.py")
+            run("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "initial")
+            sha = run("git", "rev-parse", "HEAD")[:7]
+            self.assertEqual(version(), "0.1.0+" + sha)
+            (root / "untracked").write_text("ignored")
+            self.assertEqual(version(), "0.1.0+" + sha)
+            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0"\n# changed\n')
+            self.assertEqual(version(), "0.1.0+" + sha + ".dirty")
+            run("git", "checkout", "--", "Cargo.toml")
+            run("git", "tag", "v0.1.0")
+            self.assertEqual(version(), "0.1.0")
+            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0"\n# changed\n')
+            self.assertEqual(version(), "0.1.0+" + sha + ".dirty")
+
     def test_version_matches_workspace_and_rejects_mismatch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "scripts").mkdir()
             (root / "scripts/build-release.sh").write_bytes((ROOT / "scripts/build-release.sh").read_bytes())
+            (root / "scripts/build_version.py").write_bytes((ROOT / "scripts/build_version.py").read_bytes())
             (root / "Justfile").write_bytes((ROOT / "Justfile").read_bytes())
             (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0"\n')
             binaries = root / 'binaries "$(touch injected)'
@@ -31,7 +60,8 @@ class CheckDistTests(unittest.TestCase):
             lipo = tools / "lipo"
             lipo.write_text('#!/bin/bash\nif [ "$1" = "-info" ]; then exit 0; fi\ncp "$4" "$3"\n')
             lipo.chmod(0o755)
-            env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}")
+            env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            env.update(PATH=f"{tools}:{os.environ['PATH']}", HOME=str(root), GIT_CONFIG_GLOBAL=str(root / "gitconfig"), GIT_CONFIG_NOSYSTEM="1")
             def run():
                 return subprocess.run(["just", "check-dist", str(binaries)], cwd=root, env=env, capture_output=True, text=True)
             result = run()
@@ -50,6 +80,20 @@ class CheckDistTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("does not match workspace version 0.2.0", result.stderr)
             self.assertEqual((root / "dist/SHA256SUMS").read_bytes(), original)
+            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0"\n')
+            git_env = dict(env, HOME=str(root), GIT_CONFIG_GLOBAL=str(root / "gitconfig"), GIT_CONFIG_NOSYSTEM="1")
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, env=git_env, text=True).strip()
+            git("init", "-q")
+            git("add", "Cargo.toml", "Justfile", "scripts")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "initial")
+            sha = git("rev-parse", "HEAD")[:7]
+            for name in ("cadet", "cadet-server"):
+                path = binaries / "binary-aarch64-apple-darwin" / name
+                path.write_text(f'#!/bin/sh\necho "{name} 0.1.0+{sha}"\n')
+            result = run()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("dist verified at version 0.1.0+" + sha, result.stdout)
 
 
 if __name__ == "__main__":

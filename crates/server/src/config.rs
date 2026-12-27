@@ -10,7 +10,7 @@ pub const LEGACY_DB: &str = "cadet.db";
 const DEFAULT_PORT: &str = "8080";
 
 #[derive(Parser)]
-#[command(name = "cadet-server", version)]
+#[command(name = "cadet-server", version = env!("CADET_VERSION"))]
 pub struct Cli {
     #[arg(long, env = "CADET_SERVER_BIND")]
     pub bind: Option<String>,
