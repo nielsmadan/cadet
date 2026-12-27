@@ -1425,6 +1425,7 @@ impl QuickCreateView {
         let body = self.body_textarea.read(cx).value().to_string();
 
         let draft = CreateDraft {
+            uid: None,
             parent: self.parent.as_ref().map(|p| p.uid.clone()),
             title: raw_title,
             body,
@@ -2422,13 +2423,11 @@ impl Render for QuickCreateView {
                                 .items_center()
                                 .text_size(px(12.))
                                 .child(div().text_color(palette.text_muted).child("Parent"))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(format!("{}  {}", parent.key, parent.title)),
-                                )
+                                .child(div().flex_1().min_w_0().truncate().child(format!(
+                                    "{}  {}",
+                                    crate::task_changes::task_number_label(&parent.key),
+                                    parent.title
+                                )))
                                 .child(crate::views::subtasks::button(
                                     "create-remove-parent",
                                     "Remove",

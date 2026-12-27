@@ -1,0 +1,503 @@
+use super::{CadetWindow, ProjectSnapshot, ServiceError, WorkerCommand, WorkerEnqueue};
+use crate::service::{QueuedMutation, TagChange, TaskQueue, TaskRef};
+use crate::task_changes;
+use crate::task_sync::{RetryTargets, SyncEvent};
+use crate::views::triage::{CloseSlot, OwnedDialogSpec, open_owned_dialog};
+use crate::worker::CommandReply;
+use cadet_app::outbox::{ChangeId, OutboxProject, ProblemResolution};
+use gpui::{
+    AppContext as _, Context, IntoElement as _, ParentElement as _, Styled as _, Window, div, px,
+};
+use gpui_component::input::{Input, InputState};
+use std::{cell::RefCell, rc::Rc};
+
+impl CadetWindow {
+    pub(crate) fn refresh_source_now(&mut self, source: &str, cx: &mut Context<Self>) {
+        self.task_sync
+            .try_now(RetryTargets::Source(source.to_owned()));
+        self.request_refresh_source(source, cx);
+    }
+
+    pub(crate) fn refresh_project_now(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        if let Some(target) = self
+            .model
+            .project_snapshot(project_id)
+            .and_then(|project| cadet_sources::outbox::target(&project.project).ok())
+        {
+            self.task_sync.try_now(RetryTargets::Project(target));
+        }
+        self.request_refresh_project(project_id, cx);
+    }
+
+    pub(crate) fn confirm_sync_drop(
+        &mut self,
+        project: OutboxProject,
+        id: ChangeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let close: CloseSlot = Rc::new(RefCell::new(None));
+        let actions = close.clone();
+        let weak = cx.weak_entity();
+        let palette = self.palette;
+        let (_, dismiss) = open_owned_dialog(
+            self.shortcuts.registry.clone(),
+            OwnedDialogSpec {
+                title: "Drop this change?".into(),
+                width: 410.,
+                initial_focus: Rc::new(|_, _| {}),
+                body: Rc::new(move |_, _| {
+                    let cancel = actions.clone();
+                    let confirm = actions.clone();
+                    let (project, id, weak) = (project.clone(), id.clone(), weak.clone());
+                    gpui_component::v_flex()
+                        .gap(px(14.))
+                        .p(px(12.))
+                        .text_size(px(13.))
+                        .child(div().child("This removes your saved change from the list."))
+                        .child(
+                            gpui_component::h_flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(crate::views::sync::action(
+                                    "sync-cancel-drop",
+                                    "Cancel",
+                                    &palette,
+                                    move |window, cx| {
+                                        if let Some(close) = cancel.borrow().as_ref() {
+                                            close(window, cx);
+                                        }
+                                    },
+                                ))
+                                .child(crate::views::sync::action(
+                                    "sync-confirm-drop",
+                                    "Drop change",
+                                    &palette,
+                                    move |window, cx| {
+                                        if let Some(close) = confirm.borrow().as_ref() {
+                                            close(window, cx);
+                                        }
+                                        let _ = weak.update(cx, |view, cx| {
+                                            view.resolve_sync_problem(
+                                                project.clone(),
+                                                id.clone(),
+                                                ProblemResolution::Drop,
+                                                None,
+                                                cx,
+                                            )
+                                        });
+                                    },
+                                )),
+                        )
+                        .into_any_element()
+                }),
+                on_dismiss: None,
+            },
+            window,
+            cx,
+        );
+        *close.borrow_mut() = Some(dismiss);
+    }
+
+    pub(super) fn ask_for_hold_reason(
+        &mut self,
+        task: &TaskRef,
+        state: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if state != "blocked" {
+            return false;
+        }
+        let Some(project) = self.model.project_snapshot(&task.project_id) else {
+            return false;
+        };
+        if !project
+            .config
+            .as_ref()
+            .is_some_and(|cfg| cfg.require_hold_reason)
+        {
+            return false;
+        }
+        let Some(row) = self.model.detail_row(task) else {
+            return false;
+        };
+        if row.summary.state == state
+            || matches!(row.summary.fields.get("hold_reason"), Some(cadet_core::FieldValue::Str(reason)) if !reason.trim().is_empty())
+        {
+            return false;
+        }
+        let task = task.clone();
+        let (handle, weak) = (self.window_handle, cx.weak_entity());
+        let (registry, palette) = (self.shortcuts.registry.clone(), self.palette);
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let reason = cx.new(|cx| {
+                    InputState::new(window, cx).placeholder("Reason for blocking this task")
+                });
+                let focus = reason.clone();
+                let close: CloseSlot = Rc::new(RefCell::new(None));
+                let actions = close.clone();
+                let (_, dismiss) = open_owned_dialog(
+                    registry,
+                    OwnedDialogSpec {
+                        title: "Why is this task blocked?".into(),
+                        width: 410.,
+                        initial_focus: Rc::new(move |window, cx| {
+                            focus.update(cx, |reason, cx| reason.focus(window, cx))
+                        }),
+                        body: Rc::new(move |_, _| {
+                            let (reason, task, weak) = (reason.clone(), task.clone(), weak.clone());
+                            let cancel = actions.clone();
+                            let submit = actions.clone();
+                            gpui_component::v_flex()
+                                .p(px(12.))
+                                .gap(px(12.))
+                                .child(Input::new(&reason))
+                                .child(
+                                    gpui_component::h_flex()
+                                        .justify_end()
+                                        .gap(px(8.))
+                                        .child(crate::views::sync::action(
+                                            "hold-reason-cancel",
+                                            "Cancel",
+                                            &palette,
+                                            move |window, cx| {
+                                                if let Some(close) = cancel.borrow().as_ref() {
+                                                    close(window, cx);
+                                                }
+                                            },
+                                        ))
+                                        .child(crate::views::sync::action(
+                                            "hold-reason-save",
+                                            "Move to blocked",
+                                            &palette,
+                                            move |window, cx| {
+                                                let text =
+                                                    reason.read(cx).value().trim().to_owned();
+                                                if text.is_empty() {
+                                                    reason.update(cx, |reason, cx| {
+                                                        reason.focus(window, cx)
+                                                    });
+                                                    return;
+                                                }
+                                                let changes = cadet_app::TaskChanges {
+                                                    state: Some("blocked".into()),
+                                                    fields: [(
+                                                        "hold_reason".into(),
+                                                        Some(cadet_core::FieldValue::Str(text)),
+                                                    )]
+                                                    .into(),
+                                                    ..Default::default()
+                                                };
+                                                if let Some(close) = submit.borrow().as_ref() {
+                                                    close(window, cx);
+                                                }
+                                                let _ = weak.update(cx, |view, cx| {
+                                                    view.change_task(
+                                                        task.clone(),
+                                                        changes,
+                                                        TagChange::default(),
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        )),
+                                )
+                                .into_any_element()
+                        }),
+                        on_dismiss: None,
+                    },
+                    window,
+                    cx,
+                );
+                *close.borrow_mut() = Some(dismiss);
+            });
+        });
+        true
+    }
+
+    pub(crate) fn set_sync_page(
+        &mut self,
+        opened: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_page_open = opened;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn try_sync_project(&mut self, project: OutboxProject, cx: &mut Context<Self>) {
+        let id = cadet_sources::outbox::client_project_id(&project);
+        if self.model.project_snapshot(&id).is_some_and(|p| {
+            cadet_sources::outbox::target(&p.project)
+                .as_ref()
+                .is_ok_and(|target| *target == project)
+        }) {
+            self.request_refresh_project(&id, cx);
+        }
+        self.task_sync.try_now(RetryTargets::Project(project));
+        cx.notify();
+    }
+
+    pub(crate) fn resolve_sync_problem(
+        &mut self,
+        project: OutboxProject,
+        id: ChangeId,
+        action: ProblemResolution,
+        shown: Option<Box<cadet_core::Task>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.task_sync.resolve(project, id, action, shown);
+        cx.notify();
+    }
+
+    pub(crate) fn take_back_sync_change(
+        &mut self,
+        project: OutboxProject,
+        id: ChangeId,
+        cx: &mut Context<Self>,
+    ) {
+        self.task_sync.take_back(project, id);
+        cx.notify();
+    }
+
+    pub(super) fn queue_enabled(&self, project_id: &str) -> bool {
+        self.model
+            .project_snapshot(project_id)
+            .and_then(|project| project.remote.as_ref())
+            .is_some_and(|remote| remote.queue.enabled())
+    }
+
+    pub(super) fn send_task_change(
+        &mut self,
+        mut command: WorkerCommand,
+        cx: &mut Context<Self>,
+    ) -> WorkerEnqueue {
+        let project_id = command
+            .project_id()
+            .expect("a task change has a project")
+            .to_owned();
+        if let Some(editor) = &self.detail_editor
+            && (self.is_remote(&project_id)
+                || editor.detail.project.backend == cadet_registry::BackendKind::Remote)
+            && match &command {
+                WorkerCommand::UpdateTask { uid, .. } => editor.matches(&project_id, uid),
+                command => command
+                    .changed_task()
+                    .is_some_and(|(project, uid)| editor.matches(&project, &uid)),
+            }
+            && self
+                .model
+                .project_snapshot(&project_id)
+                .is_some_and(|current| {
+                    current.project.backend != editor.detail.project.backend
+                        || current.project.location() != editor.detail.project.location()
+                })
+        {
+            return self.rejected_change(&command, ServiceError::TaskTargetChanged, cx);
+        }
+        let generation =
+            task_changes::generation(&command).expect("a task change has a generation");
+        let today = self.today();
+        let queued = self.queue_enabled(&project_id);
+        let direct_target = (!queued)
+            .then(|| {
+                self.model
+                    .project_snapshot(&project_id)
+                    .map(|p| p.project.clone())
+            })
+            .flatten();
+        if !queued && self.is_remote(&project_id) {
+            return self.send_worker(bound_direct_change(command, direct_target));
+        }
+        let editor_base = if queued
+            && let WorkerCommand::UpdateTask {
+                uid,
+                expected_revision,
+                ..
+            } = &command
+        {
+            let detail = self
+                .detail_editor
+                .as_ref()
+                .filter(|editor| editor.matches(&project_id, uid))
+                .and_then(|editor| {
+                    if &editor.detail.revision == expected_revision {
+                        Some(&editor.detail)
+                    } else {
+                        editor
+                            .conflict
+                            .as_ref()?
+                            .latest_detail
+                            .as_ref()
+                            .filter(|detail| &detail.revision == expected_revision)
+                    }
+                });
+            let Some(detail) = detail else {
+                let error = ServiceError::RevisionConflict {
+                    project_id,
+                    uid: uid.clone(),
+                };
+                return self.rejected_change(&command, error, cx);
+            };
+            Some(detail.task.clone())
+        } else {
+            None
+        };
+        let change = match task_changes::prepare(
+            &self.model,
+            &mut command,
+            editor_base,
+            today,
+            jiff::Timestamp::now(),
+        ) {
+            Ok(Some(change)) => change,
+            Ok(None) if !queued => {
+                return self.send_worker(bound_direct_change(command, direct_target));
+            }
+            Ok(None) => return self.rejected_change(&command, ServiceError::TaskGone, cx),
+            Err(error) => return self.rejected_change(&command, error, cx),
+        };
+        let target = if queued {
+            let project = &self
+                .model
+                .project_snapshot(&project_id)
+                .expect("known project")
+                .project;
+            match cadet_sources::outbox::target(project) {
+                Ok(target) => Some(target),
+                Err(error) => {
+                    return self.rejected_change(
+                        &command,
+                        ServiceError::Message(error.to_string()),
+                        cx,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let selected = self.model.selected_task().cloned();
+        self.model
+            .pending_changes
+            .stage(&project_id, generation, change.clone(), today);
+        self.model.refresh_pending_changes(&project_id);
+        if self.model.selected_task() != selected.as_ref() {
+            self.scroll_selection_into_view();
+        }
+        let command = if let Some(target) = target {
+            let preview = self
+                .model
+                .pending_changes
+                .preview(&project_id)
+                .expect("a staged change has a project preview");
+            WorkerCommand::StoreTaskChange(Box::new(QueuedMutation {
+                command,
+                target,
+                change,
+                preview,
+                today,
+            }))
+        } else {
+            bound_direct_change(command, direct_target)
+        };
+        let status = self.send_worker(command);
+        if status == WorkerEnqueue::Shutdown {
+            self.model.pending_changes.finish(&project_id, generation);
+            self.model.refresh_pending_changes(&project_id);
+            self.show_toast(
+                "The window is closing. This change could not be saved.",
+                true,
+                cx,
+            );
+        }
+        status
+    }
+
+    fn rejected_change(
+        &mut self,
+        command: &WorkerCommand,
+        error: ServiceError,
+        cx: &mut Context<Self>,
+    ) -> WorkerEnqueue {
+        let event = CommandReply::from_command(command)
+            .into_service_error(error)
+            .expect("a task change has a reply");
+        self.active_requests += 1;
+        self.unanswered_writes
+            .push(command.project_id().map(str::to_owned));
+        self.unanswered_changes.extend(command.changed_task());
+        let handle = self.window_handle;
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| this.handle_worker_event(event, window, cx));
+            });
+        });
+        WorkerEnqueue::Enqueued
+    }
+
+    pub(super) fn handle_sync_event(&mut self, event: SyncEvent, cx: &mut Context<Self>) {
+        match event {
+            SyncEvent::Error(error) => self.show_toast(error, true, cx),
+            SyncEvent::Warning(project, message) => {
+                let label = cadet_sources::outbox::client_project_id(&project);
+                self.push_persistent_alert(format!("{label}. {message}"), cx);
+            }
+            SyncEvent::Status { status, projects } => {
+                self.model.sync_status = status;
+                let ids: Vec<_> = self
+                    .model
+                    .projects()
+                    .filter_map(|project| {
+                        let target = cadet_sources::outbox::target(&project.project).ok()?;
+                        projects
+                            .contains(&target)
+                            .then(|| project.project.id.clone())
+                    })
+                    .collect();
+                for project_id in ids {
+                    let today = self.today();
+                    self.send_worker(WorkerCommand::ReadQueuedProject { project_id, today });
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn note_sync_compatibility(
+        &mut self,
+        snapshot: &ProjectSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(remote) = &snapshot.remote else {
+            return;
+        };
+        if !matches!(remote.queue, TaskQueue::Unsupported) {
+            return;
+        }
+        let project = &snapshot.project;
+        let key = project.source.clone().unwrap_or_else(|| project.id.clone());
+        if self.sync_compatibility_notices.insert(key) {
+            self.show_toast(
+                format!("{} requires a connection to save changes. The server does not support background saving.", snapshot.display_name()),
+                false,
+                cx,
+            );
+        }
+    }
+}
+
+fn bound_direct_change(
+    command: WorkerCommand,
+    project: Option<cadet_registry::Project>,
+) -> WorkerCommand {
+    match project {
+        Some(project) => WorkerCommand::SaveTaskChange {
+            command: Box::new(command),
+            project: Box::new(project),
+        },
+        None => command,
+    }
+}

@@ -68,7 +68,10 @@ impl LocalScope {
 impl WorkerCommand {
     pub(crate) fn project_id(&self) -> Option<&str> {
         match self {
-            Self::RefreshProject { project_id, .. }
+            Self::StoreTaskChange(mutation) => mutation.command.project_id(),
+            Self::SaveTaskChange { command, .. } => command.project_id(),
+            Self::ReadQueuedProject { project_id, .. }
+            | Self::RefreshProject { project_id, .. }
             | Self::RetryRefreshProject { project_id, .. }
             | Self::RefreshCachedEligibility { project_id }
             | Self::LoadDetail { project_id, .. }
@@ -95,7 +98,9 @@ impl WorkerCommand {
     pub(crate) fn is_write(&self) -> bool {
         matches!(
             self,
-            Self::CreateTask { .. }
+            Self::StoreTaskChange(_)
+                | Self::SaveTaskChange { .. }
+                | Self::CreateTask { .. }
                 | Self::UpdateTask { .. }
                 | Self::ChangeTask { .. }
                 | Self::MoveTask { .. }
@@ -115,6 +120,8 @@ impl WorkerCommand {
     // The task a command may change. The window tracks detail saves separately.
     pub(crate) fn changed_task(&self) -> Option<(String, String)> {
         match self {
+            Self::StoreTaskChange(mutation) => mutation.command.changed_task(),
+            Self::SaveTaskChange { command, .. } => command.changed_task(),
             Self::ChangeTask {
                 project_id, uid, ..
             }
@@ -142,9 +149,8 @@ impl WorkerCommand {
 
     fn local_scope(&self, is_remote: impl Fn(&str) -> bool) -> LocalScope {
         match self {
-            Self::RefreshCachedEligibility { .. } | Self::LoadDetail { cached: true, .. } => {
-                LocalScope::Unscoped
-            }
+            Self::RefreshCachedEligibility { .. } => LocalScope::Unscoped,
+            Self::SaveTaskChange { command, .. } => command.local_scope(is_remote),
             Self::SetParent {
                 project_id,
                 target: Some(target),
@@ -188,13 +194,16 @@ impl WorkerCommand {
     }
 }
 
-enum CommandReply {
+pub(crate) enum CommandReply {
     Workspace {
         generation: u64,
     },
     RefreshProject {
         project_id: String,
         generation: u64,
+    },
+    ReadQueuedProject {
+        project_id: String,
     },
     Eligibility {
         project_id: String,
@@ -262,10 +271,15 @@ enum CommandReply {
 }
 
 impl CommandReply {
-    fn from_command(cmd: &WorkerCommand) -> Self {
+    pub(crate) fn from_command(cmd: &WorkerCommand) -> Self {
         match cmd {
+            WorkerCommand::StoreTaskChange(mutation) => Self::from_command(&mutation.command),
+            WorkerCommand::SaveTaskChange { command, .. } => Self::from_command(command),
             WorkerCommand::RefreshWorkspace { generation, .. } => Self::Workspace {
                 generation: *generation,
+            },
+            WorkerCommand::ReadQueuedProject { project_id, .. } => Self::ReadQueuedProject {
+                project_id: project_id.clone(),
             },
             WorkerCommand::RefreshProject {
                 project_id,
@@ -421,7 +435,7 @@ impl CommandReply {
         }
     }
 
-    fn into_service_error(self, err: ServiceError) -> Option<WorkerEvent> {
+    pub(crate) fn into_service_error(self, err: ServiceError) -> Option<WorkerEvent> {
         Some(match self {
             Self::RefreshProject {
                 project_id,
@@ -429,6 +443,10 @@ impl CommandReply {
             } => WorkerEvent::ProjectLoaded {
                 project_id,
                 generation,
+                result: Err(err),
+            },
+            Self::ReadQueuedProject { project_id } => WorkerEvent::QueuedProjectRead {
+                project_id,
                 result: Err(err),
             },
             Self::Eligibility { project_id } => WorkerEvent::EligibilityRefreshed {
@@ -702,6 +720,7 @@ impl WorkerEvent {
             | Self::ProjectUndone { .. }
             | Self::WorkspaceLoaded { .. }
             | Self::ProjectLoaded { .. }
+            | Self::QueuedProjectRead { .. }
             | Self::EligibilityRefreshed { .. }
             | Self::DetailLoaded { .. }
             | Self::SourceWarning { .. }
@@ -780,6 +799,18 @@ impl WorkerEvent {
     }
 
     pub(crate) fn is_internal_write_error(&self) -> bool {
+        self.task_write_error()
+            .is_some_and(ServiceError::is_internal)
+            || matches!(
+                self,
+                Self::ExternalEditMerged {
+                    result: Err(ExternalMergeError::Internal { .. }),
+                    ..
+                }
+            )
+    }
+
+    pub(crate) fn task_write_error(&self) -> Option<&ServiceError> {
         match self {
             Self::TaskCreated { result: Err(e), .. }
             | Self::TaskUpdated { result: Err(e), .. }
@@ -787,12 +818,8 @@ impl WorkerEvent {
             | Self::TaskMoved { result: Err(e), .. }
             | Self::TaskDeleted { result: Err(e), .. }
             | Self::ProjectUndone { result: Err(e), .. }
-            | Self::PendingAdopted { result: Err(e), .. } => e.is_internal(),
-            Self::ExternalEditMerged {
-                result: Err(ExternalMergeError::Internal { .. }),
-                ..
-            } => true,
-            _ => false,
+            | Self::PendingAdopted { result: Err(e), .. } => Some(e),
+            _ => None,
         }
     }
 
@@ -1442,6 +1469,8 @@ impl Shared {
     fn route(&self, cmd: &WorkerCommand) -> Lane {
         match cmd {
             WorkerCommand::RefreshWorkspace { .. }
+            | WorkerCommand::ReadQueuedProject { .. }
+            | WorkerCommand::StoreTaskChange(_)
             | WorkerCommand::RefreshCachedEligibility { .. }
             | WorkerCommand::LoadDetail { cached: true, .. } => Lane::Local,
             WorkerCommand::SaveSource { .. } | WorkerCommand::RemoveSource(_) => Lane::Settings,
@@ -2026,11 +2055,14 @@ impl CadetWorker {
                 }
             }
             WorkerCommand::RefreshProject { ref project_id, .. }
-            | WorkerCommand::RetryRefreshProject { ref project_id, .. } => {
+            | WorkerCommand::RetryRefreshProject { ref project_id, .. }
+            | WorkerCommand::ReadQueuedProject { ref project_id, .. } => {
                 let project_id = project_id.clone();
-                if let Some((_, queued)) =
-                    state.refreshes.iter_mut().find(|(id, _)| *id == project_id)
-                {
+                let cache_only = matches!(cmd, WorkerCommand::ReadQueuedProject { .. });
+                if let Some((_, queued)) = state.refreshes.iter_mut().find(|(id, queued)| {
+                    *id == project_id
+                        && cache_only == matches!(queued, WorkerCommand::ReadQueuedProject { .. })
+                }) {
                     coalesce_project_refresh(queued, cmd);
                     WorkerEnqueue::Coalesced
                 } else {
@@ -3107,6 +3139,7 @@ mod tests {
             known_paths: HashSet::new(),
             db_stamp: None,
             remote: Some(crate::remote::RemoteState {
+                queue: Default::default(),
                 names: Default::default(),
                 synced_ms: None,
                 listed: true,

@@ -163,8 +163,8 @@ fn a_variable_that_is_not_set_says_why(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn nothing_can_be_changed_while_the_source_is_gone(cx: &mut TestAppContext) {
-    let mut machines = Machines::new();
+fn an_older_source_cannot_save_while_it_is_gone(cx: &mut TestAppContext) {
+    let mut machines = Machines::legacy();
     let mut desk = Desk::with_source(&machines, cx);
     let task = desk.task(WORK, "first of work");
     desk.open_task(&task);
@@ -184,8 +184,8 @@ fn nothing_can_be_changed_while_the_source_is_gone(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_controls_of_a_source_that_is_gone_do_nothing_until_it_is_back(cx: &mut TestAppContext) {
-    let mut machines = Machines::new();
+fn an_older_sources_controls_wait_for_its_return(cx: &mut TestAppContext) {
+    let mut machines = Machines::legacy();
     let mut desk = Desk::with_source(&machines, cx);
     let task = desk.task(WORK, "first of work");
     let circle = format!("task-status-{}-{}", task.project_id, task.uid);
@@ -327,11 +327,13 @@ fn a_source_rename_updates_an_open_page_and_the_prerequisite_picker(cx: &mut Tes
                 .any(|dep| dep.uid == second.created.uid && dep.key.as_deref() == Some("DESK-3"))
         })
     });
-    let blocker = service.load_cached_eligibility(WORK).unwrap();
-    assert_eq!(
-        blocker[&first.uid].eligibility.waits[0].key.as_deref(),
-        Some("DESK-3")
-    );
+    desk.wait("the prerequisite in the server cache", |_| {
+        service.load_cached_eligibility(WORK).unwrap()[&first.uid]
+            .eligibility
+            .waits
+            .iter()
+            .any(|dep| dep.key.as_deref() == Some("DESK-3"))
+    });
     let server = CadetService::new(machines.studio())
         .load_task_detail("work", &first.uid)
         .unwrap();
@@ -462,7 +464,7 @@ fn a_page_whose_task_was_deleted_on_the_server_does_not_pass_its_keys_on(cx: &mu
 
 #[gpui::test]
 fn unsaved_text_meets_a_change_from_the_server_as_a_conflict(cx: &mut TestAppContext) {
-    let machines = Machines::new();
+    let machines = Machines::legacy();
     let mut desk = Desk::with_source(&machines, cx);
     let task = desk.task(WORK, "first of work");
     desk.open_task(&task);
@@ -515,10 +517,7 @@ fn a_silent_source_delays_nothing_else_and_keeps_its_tasks_readable(cx: &mut Tes
     }));
 
     desk.act(|w, window, cx| w.commit_detail_title(window, cx));
-    assert_eq!(
-        desk.toast(),
-        "studio is unreachable. Editing is off until it answers."
-    );
+    desk.wait_task(WORK, "typed while it was up");
     assert_eq!(desk.typed_title(), "typed while it was up");
 
     machines.set_mode(Mode::Serve);
@@ -526,14 +525,25 @@ fn a_silent_source_delays_nothing_else_and_keeps_its_tasks_readable(cx: &mut Tes
     desk.wait("the source to answer again", |w| {
         w.model().remote_problem(WORK).is_none()
     });
-    desk.act(|w, window, cx| w.commit_detail_title(window, cx));
-    desk.wait_task(WORK, "typed while it was up");
+    desk.wait("the queued title to reach the server", |_| {
+        machines.work_files()[0].contains("typed while it was up")
+    });
 }
 
 #[gpui::test]
 fn a_stopped_source_and_a_rejected_token_are_told_apart(cx: &mut TestAppContext) {
     let mut machines = Machines::new();
     let mut desk = Desk::with_source(&machines, cx);
+    desk.wait("background saving support", |w| {
+        w.model()
+            .project_snapshot(WORK)
+            .unwrap()
+            .remote
+            .as_ref()
+            .unwrap()
+            .queue
+            .enabled()
+    });
 
     machines.set_mode(Mode::Reject);
     desk.act(|w, _, cx| w.request_refresh_workspace(cx));
@@ -541,10 +551,7 @@ fn a_stopped_source_and_a_rejected_token_are_told_apart(cx: &mut TestAppContext)
         w.model().remote_problem(WORK).is_some()
     });
     assert_eq!(desk.problem(WORK), Some(ProblemKind::TokenRejected));
-    assert_eq!(
-        desk.read(|w| w.model().edit_block(WORK)).unwrap(),
-        "studio rejected its token. Give it a new one."
-    );
+    assert_eq!(desk.read(|w| w.model().edit_block(WORK)), None);
 
     machines.stop();
     desk.act(|w, _, cx| w.request_refresh_workspace(cx));
@@ -580,7 +587,7 @@ fn the_last_known_tasks_are_drawn_before_the_source_answers(cx: &mut TestAppCont
 
 #[gpui::test]
 fn text_survives_a_save_that_did_not_arrive(cx: &mut TestAppContext) {
-    let mut machines = Machines::new();
+    let mut machines = Machines::legacy();
     let mut desk = Desk::with_source(&machines, cx);
     let task = desk.task(WORK, "first of work");
     desk.open_task(&task);
@@ -622,7 +629,7 @@ fn one_project_that_is_not_available_leaves_the_others_editable(cx: &mut TestApp
 
 #[gpui::test]
 fn a_save_answered_with_cadet_503_says_not_saved(cx: &mut TestAppContext) {
-    let machines = Machines::new();
+    let machines = Machines::legacy();
     let mut desk = Desk::with_source(&machines, cx);
     let task = desk.task(WORK, "first of work");
     desk.open_task(&task);
@@ -642,7 +649,7 @@ fn a_save_answered_with_cadet_503_says_not_saved(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_create_without_an_answer_is_sent_once(cx: &mut TestAppContext) {
-    let machines = Machines::new();
+    let machines = Machines::legacy();
     let mut desk = Desk::with_source(&machines, cx);
     let before = machines.creates.load(Ordering::SeqCst);
     machines.set_mode(Mode::CreateUnanswered);
@@ -772,7 +779,12 @@ fn a_remote_project_with_its_own_entry_works_too(cx: &mut TestAppContext) {
         w.request_create_task("legacy".into(), draft("through the old entry"), cx);
     });
     desk.wait_task("legacy", "through the old entry");
-    assert!(machines.work_files()[0].contains("through the old entry"));
+    desk.wait("the new task to arrive", |_| {
+        machines
+            .work_files()
+            .iter()
+            .any(|text| text.contains("through the old entry"))
+    });
 
     machines.set_mode(Mode::Reject);
     desk.act(|w, _, cx| w.request_refresh_workspace(cx));
