@@ -45,7 +45,17 @@ cadet done DEMO-2
 cadet undo        # shows the last change and asks before taking it back
 ```
 
-`[bug]` in a title becomes a tag when preceded by the start of the title, whitespace, or another tag and followed by the end of the title, whitespace, or another tag (so `[bug][frontend] text` makes two tags, while `Fix arr[i] overflow` keeps its brackets). The text after ` | ` becomes the task body; scripts passing untrusted titles can pass `--literal` to disable shorthand. For multi-line descriptions without an editor, pass `--body-file <path>` (or `-` for standard input, up to 1 MiB) to `cadet add` or `cadet edit`: the text is taken as it is, without shorthand, and works on local, remote, and source projects (`cadet edit --body-file` replaces the entire description without changing fields; `cadet show --json` includes the leading line break, and writing that `body` back via `--body-file` is a no-op). Tasks get keys
+`[bug]` in a title becomes a tag when preceded by the start of the title, whitespace, or another tag and followed by the end of the title, whitespace, or another tag (so `[bug][frontend] text` makes two tags, while `Fix arr[i] overflow` keeps its brackets). The text after ` | ` becomes the task body; scripts passing untrusted titles can pass `--literal` to disable shorthand.
+
+Use `cadet add --body-file <path>` to set a multi-line description. An unconditional replacement
+can overwrite changes made since your read, so use `cadet edit DEMO-1 --append-body-file <path>`
+to add a note or `cadet edit DEMO-1 --body-file <path> --if-revision <revision>` to guard a
+replacement. Read the top-level `revision` from `cadet show DEMO-1 --json`. A change of state or
+any other change to the task's revision makes the condition fail. The file options accept `-` for
+standard input and up to 1 MiB of UTF-8 text without shorthand. They work on Markdown, local
+database, remote, and source projects.
+
+Tasks get keys
 such as `DEMO-1`; a full key finds its project in every task command (`show`, `set`, `mv`, `done`,
 `claim`, `release`, `edit`, `rm`, `depends`, `parent`, `tree`, `transfer`) from any directory without `--project`,
 including cached remote and source projects (`<project>/DEMO-1` or `<source>/<project>/DEMO-1`
@@ -253,8 +263,9 @@ no project has it). It performs one
 additional backend scan and requires the optional string `owner` field above. A pending
 key renumber can still make a listed key fail on re-read; retry after reconciliation.
 
-Success exits 0; `--json` returns the same versioned task object as `show --json` on
-stdout. A conflict, invalid input, disallowed transition or backend error exits nonzero,
+Success exits 0. With `--json`, the receipt includes the same nested `task` object as
+`show --json`. Use `show --json` to read the task revision. A conflict, invalid input,
+disallowed transition or backend error exits nonzero,
 prints an error to stderr, and does not return a success receipt. Warnings can also appear
 on stderr after a successful write. All competing Cadet processes must use the same
 `CADET_HOME` and project ID to share the project lock. External editors and separate Cadet

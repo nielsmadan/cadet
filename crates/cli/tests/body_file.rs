@@ -391,6 +391,18 @@ fn body_file_rejects_invalid_inputs_and_flag_collisions_without_changes() {
     let missing = e.scratch.join("does-not-exist.md");
 
     e.cadet(&[
+        "edit",
+        "WRK-1",
+        "--append-body-file",
+        valid.to_str().unwrap(),
+        "--if-revision",
+        "stale",
+    ])
+    .assert()
+    .code(2)
+    .stderr(predicates::str::contains("cannot be used with"));
+
+    e.cadet(&[
         "add",
         "Title | inline body",
         "--body-file",
@@ -556,5 +568,163 @@ fn edit_body_file_reads_stdin_before_locking_so_concurrent_change_survives() {
         assert_eq!(shown["task"]["title"], "Renamed while piped");
         assert_eq!(shown["task"]["priority"], "high");
         assert_eq!(shown["task"]["body"], "\nUpdated line 1\nUpdated line 2\n");
+    }
+}
+
+#[test]
+fn append_body_file_preserves_text_with_one_empty_line_at_the_join() {
+    for backend in ["markdown", "local-db"] {
+        let e = Env::new(backend);
+        let original = e.write_file("original.md", b"Original  \r\n \r\n\r\n");
+        e.cadet(&[
+            "add",
+            "With body",
+            "--body-file",
+            original.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+        let before = e.show_json("WRK-1");
+
+        let expected = "\nOriginal  \r\n\r\n    Indented note [literal] | line\n";
+        e.cadet(&["edit", "WRK-1", "--append-body-file", "-"])
+            .write_stdin("\n \n    Indented note [literal] | line")
+            .assert()
+            .success();
+        let after = e.show_json("WRK-1");
+        assert_eq!(after["task"]["body"], expected);
+        assert!(
+            after["task"]["updated"]
+                .as_str()
+                .unwrap()
+                .parse::<jiff::Timestamp>()
+                .unwrap()
+                > before["task"]["updated"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<jiff::Timestamp>()
+                    .unwrap()
+        );
+
+        e.cadet(&["add", "Without body"]).assert().success();
+        let note = e.write_file("note.md", b"First note");
+        e.cadet(&[
+            "edit",
+            "WRK-2",
+            "--append-body-file",
+            note.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+        let with_note = e.show_json("WRK-2");
+        assert_eq!(with_note["task"]["body"], "\nFirst note\n");
+        e.cadet(&["edit", "WRK-2", "--append-body-file", "-"])
+            .write_stdin(" \r\n\t")
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("refusing empty note"));
+        assert_eq!(e.show_json("WRK-2"), with_note);
+    }
+}
+
+#[test]
+fn simultaneous_body_appends_keep_both_notes() {
+    for backend in ["markdown", "local-db"] {
+        let e = Env::new(backend);
+        e.cadet(&["add", "Race task | Original body"])
+            .assert()
+            .success();
+
+        let children = ["First note", "Second note"].map(|note| {
+            let mut child = e
+                .std_cadet(&["edit", "WRK-1", "--append-body-file", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(note.as_bytes()).unwrap();
+            (child, stdin)
+        });
+        let [(first, first_stdin), (second, second_stdin)] = children;
+        drop(first_stdin);
+        drop(second_stdin);
+        for child in [first, second] {
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let shown = e.show_json("WRK-1");
+        let parts: Vec<_> = shown["task"]["body"]
+            .as_str()
+            .unwrap()
+            .trim_matches('\n')
+            .split("\n\n")
+            .collect();
+        assert_eq!(parts[0], "Original body");
+        let mut notes = parts[1..].to_vec();
+        notes.sort_unstable();
+        assert_eq!(notes, ["First note", "Second note"]);
+    }
+}
+
+#[test]
+fn body_file_condition_rejects_an_old_task_revision() {
+    for backend in ["markdown", "local-db"] {
+        let e = Env::new(backend);
+        e.cadet(&["add", "Task | Original body"]).assert().success();
+        let initial = e.show_json("WRK-1");
+        let initial_revision = initial["revision"].as_str().unwrap();
+
+        e.cadet(&["mv", "WRK-1", "doing"]).assert().success();
+        let in_progress = e.show_json("WRK-1");
+        e.cadet(&[
+            "edit",
+            "WRK-1",
+            "--body-file",
+            "-",
+            "--if-revision",
+            initial_revision,
+        ])
+        .write_stdin("Proposal")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("changed since it was read"))
+        .stderr(predicates::str::contains("cadet show WRK-1 --json"));
+        assert_eq!(e.show_json("WRK-1"), in_progress);
+
+        let current_revision = in_progress["revision"].as_str().unwrap();
+        e.cadet(&[
+            "edit",
+            "WRK-1",
+            "--body-file",
+            "-",
+            "--if-revision",
+            current_revision,
+        ])
+        .write_stdin("Proposal")
+        .assert()
+        .success();
+        let changed = e.show_json("WRK-1");
+        assert_eq!(changed["task"]["body"], "\nProposal\n");
+        assert_eq!(changed["task"]["state"], "doing");
+        e.cadet(&[
+            "edit",
+            "WRK-1",
+            "--body-file",
+            "-",
+            "--if-revision",
+            current_revision,
+        ])
+        .write_stdin("Proposal")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("changed since it was read"));
+        assert_eq!(e.show_json("WRK-1"), changed);
     }
 }

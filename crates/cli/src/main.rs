@@ -12,13 +12,13 @@ mod transfer;
 mod tree;
 
 use cadet_app::{
-    App, AppError, Draft, ReconcileReport, RejectReason, TaskChanges, TaskHierarchy, check_title,
-    parse_priority_for, parse_tag, render_field_value,
+    App, AppError, BodyEdit, Draft, ReconcileReport, RejectReason, TaskChanges, TaskHierarchy,
+    check_title, parse_priority_for, parse_tag, render_field_value,
 };
 use cadet_backend_remote::RemoteBackend;
 use cadet_core::{
     Backend, BackendError, Dependency, DueBucket, FieldType, FieldValue, ParentLink, Priority,
-    ProjectConfig, SubTaskCounts, Task, TaskFilter, TaskKey, TaskUid,
+    ProjectConfig, Revision, SubTaskCounts, Task, TaskFilter, TaskKey, TaskUid, revision,
 };
 use cadet_registry::{BackendKind, Project, Registry};
 use cadet_sources::ProjectNames;
@@ -203,18 +203,19 @@ enum Cmd {
         )]
         /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
         key: String,
-        /// Emit JSON with the client's key and, for a changed key, server_key
+        /// Emit JSON with the task revision, the client's key and, for a changed key, server_key
         #[arg(long)]
         json: bool,
     },
     /// Edit a copy of a task's file in $EDITOR and save it when the editor exits,
-    /// or replace the description from a file with `--body-file`
+    /// or change its description from a file
     ///
     /// With `$EDITOR`, changes others make to the task meanwhile are kept. If they touch the same
     /// field or lines as your edit, nothing is saved and the error names the file that holds your
-    /// text. With `--body-file`, the whole description is replaced (reading, editing, and writing
-    /// back overwrites what someone else wrote to the description in between); other fields are
-    /// not affected.
+    /// text. An unconditional `--body-file` can overwrite someone else's description changes, so
+    /// use `--append-body-file` to add a note or pair `--body-file` with `--if-revision` and the
+    /// revision from `show --json` to guard the replacement.
+    /// Changes elsewhere in the task, such as a new state, also make the revision stale.
     Edit {
         /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
         key: String,
@@ -222,6 +223,17 @@ enum Cmd {
         /// The text is taken as it is, without shorthand.
         #[arg(long = "body-file", value_name = "PATH")]
         body_file: Option<String>,
+        /// Append a note from a file, or `-` for standard input
+        #[arg(long, value_name = "PATH", conflicts_with = "body_file")]
+        append_body_file: Option<String>,
+        /// Replace only if the task still matches this revision from `show --json`
+        #[arg(
+            long,
+            value_name = "REVISION",
+            requires = "body_file",
+            conflicts_with = "append_body_file"
+        )]
+        if_revision: Option<String>,
     },
     /// Mark one or more tasks done
     Done {
@@ -1681,6 +1693,7 @@ fn format_show(
             dependencies,
             hierarchy,
         ))
+        .with_revision(revision(t))
         .with_meta(cached, as_of, warnings);
         if let Some((from_proj, from_key)) = moved_from {
             payload = payload.with_moved_from(from_proj, from_key);
@@ -3575,7 +3588,7 @@ fn run_in_project(
         AddError(Box<dyn std::error::Error>),
         EditBody {
             key: String,
-            body: String,
+            edit: BodyEdit,
         },
         Other(Cmd),
     }
@@ -3639,10 +3652,12 @@ fn run_in_project(
                 );
             }
             Prepared::Other(Cmd::Edit {
-                body_file: None, ..
+                body_file: None,
+                append_body_file: None,
+                ..
             }) => {
                 return Err(
-                    "this backend does not support edit without `--body-file` — remote tasks have no local file to open in $EDITOR; use `cadet edit <KEY> --body-file <path>` or `cadet set` instead"
+                    "this backend does not support editing in $EDITOR. Use `cadet edit <KEY> --body-file <path>`, `cadet edit <KEY> --append-body-file <path>` or `cadet set`"
                         .into(),
                 );
             }
@@ -3721,8 +3736,10 @@ fn run_in_project(
         Prepared::Other(Cmd::Edit {
             key,
             body_file: Some(path),
+            if_revision,
+            ..
         }) => {
-            let raw = read_body_file(&path)?;
+            let raw = read_body_file(&path, "--body-file")?;
             if raw.trim().is_empty() {
                 let display_key = if foreign_write {
                     format!(
@@ -3746,7 +3763,24 @@ fn run_in_project(
             }
             Prepared::EditBody {
                 key,
-                body: format_body_file_text(&raw),
+                edit: BodyEdit::Replace {
+                    body: format_body_file_text(&raw),
+                    expected: if_revision.map(Revision::from_raw),
+                },
+            }
+        }
+        Prepared::Other(Cmd::Edit {
+            key,
+            append_body_file: Some(path),
+            ..
+        }) => {
+            let raw = read_body_file(&path, "--append-body-file")?;
+            if raw.trim().is_empty() {
+                return Err("refusing empty note for `--append-body-file`".into());
+            }
+            Prepared::EditBody {
+                key,
+                edit: BodyEdit::Append(format_body_file_text(&raw)),
             }
         }
         other => other,
@@ -4034,16 +4068,29 @@ fn run_in_project(
                     }));
                 }
                 Prepared::AddError(error) => return Err(error),
-                Prepared::EditBody { key, body } => {
+                Prepared::EditBody { key, edit } => {
                     let k = parse_key(reg, app, names, &key)?;
-                    let (_t, changed) = app.update_checking_noop(
-                        &k,
-                        TaskChanges {
-                            body: Some(body),
-                            ..Default::default()
-                        },
-                    )?;
                     let written_key = format_write_key(names, &k, foreign_write);
+                    let conflict_help = match &edit {
+                        BodyEdit::Replace {
+                            expected: Some(_), ..
+                        } => {
+                            Some("review the current task and pass its revision to `--if-revision`")
+                        }
+                        BodyEdit::Append(_) => {
+                            Some("review the current task before appending again")
+                        }
+                        BodyEdit::Replace { expected: None, .. } => None,
+                    };
+                    let changed = app.edit_body(&k, edit).map_err(|err| match (err, conflict_help) {
+                        (AppError::Backend(BackendError::RevisionMismatch), Some(help)) => {
+                            let show_key = format_write_key(names, &k, foreign_write || explicit_flag);
+                            AppError::Refused(format!(
+                                "{written_key} changed since it was read. Its revision includes the description, state, and other task fields. This command did not write the description. Run `cadet show {show_key} --json` to {help}"
+                            ))
+                        }
+                        (err, _) => err,
+                    })?;
                     if !changed {
                         stderr.push(format!("note: {written_key} was not changed"));
                         return Ok(LockedOutcome::Done(CommandOutput {
@@ -4344,6 +4391,8 @@ fn run_in_project(
                 Cmd::Edit {
                     key,
                     body_file: None,
+                    append_body_file: None,
+                    ..
                 } => {
                     let k = parse_key(reg, app, names, &key)?;
                     let original = app.edit_text(&k)?;
@@ -4361,9 +4410,7 @@ fn run_in_project(
                         draft,
                     })
                 }
-                Cmd::Edit {
-                    body_file: Some(_), ..
-                } => unreachable!("prepared before locking"),
+                Cmd::Edit { .. } => unreachable!("prepared before locking"),
                 Cmd::Show { .. } => unreachable!("handled above"),
                 Cmd::Done { keys, force, json } => {
                     let report = app.complete_tasks_with_force(
@@ -5004,7 +5051,11 @@ pub(crate) fn jiff_now_ms() -> i64 {
 
 const MAX_BODY_FILE_BYTES: usize = 1024 * 1024;
 
-fn read_bounded_utf8<R: std::io::Read>(reader: R, label: &str) -> Result<String, String> {
+fn read_bounded_utf8<R: std::io::Read>(
+    reader: R,
+    label: &str,
+    flag: &str,
+) -> Result<String, String> {
     use std::io::Read;
 
     let mut bytes = Vec::new();
@@ -5014,16 +5065,20 @@ fn read_bounded_utf8<R: std::io::Read>(reader: R, label: &str) -> Result<String,
         .map_err(|e| format!("could not read {label}: {e}"))?;
     if bytes.len() > MAX_BODY_FILE_BYTES {
         return Err(format!(
-            "{label} exceeds the {MAX_BODY_FILE_BYTES}-byte (1 MiB) `--body-file` limit"
+            "{label} exceeds the {MAX_BODY_FILE_BYTES}-byte (1 MiB) `{flag}` limit"
         ));
     }
     String::from_utf8(bytes)
         .map_err(|_| format!("could not read {label}: input is not valid UTF-8"))
 }
 
-pub(crate) fn read_body_file(path: &str) -> Result<String, String> {
+pub(crate) fn read_body_file(path: &str, flag: &str) -> Result<String, String> {
     if path == "-" {
-        return read_bounded_utf8(std::io::stdin(), "`--body-file -` (standard input)");
+        return read_bounded_utf8(
+            std::io::stdin(),
+            &format!("`{flag} -` (standard input)"),
+            flag,
+        );
     }
     let label = format!("`{path}`");
     let file = std::fs::File::open(path).map_err(|e| format!("could not read {label}: {e}"))?;
@@ -5035,10 +5090,10 @@ pub(crate) fn read_body_file(path: &str) -> Result<String, String> {
     }
     if meta.len() > MAX_BODY_FILE_BYTES as u64 {
         return Err(format!(
-            "{label} exceeds the {MAX_BODY_FILE_BYTES}-byte (1 MiB) `--body-file` limit"
+            "{label} exceeds the {MAX_BODY_FILE_BYTES}-byte (1 MiB) `{flag}` limit"
         ));
     }
-    read_bounded_utf8(file, &label)
+    read_bounded_utf8(file, &label, flag)
 }
 
 pub(crate) fn format_body_file_text(raw: &str) -> String {

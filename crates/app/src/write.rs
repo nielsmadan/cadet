@@ -326,6 +326,36 @@ pub struct StateChangeReport {
     pub error: Option<AppError>,
 }
 
+pub enum BodyEdit {
+    Replace {
+        body: String,
+        expected: Option<Revision>,
+    },
+    Append(String),
+}
+
+fn append_description(body: &str, note: &str) -> String {
+    let content_end = body.trim_end().len();
+    if content_end == 0 {
+        return note.to_owned();
+    }
+
+    let last_line_tail = body[content_end..].split('\n').next().unwrap_or_default();
+    let (last_line_tail, eol) = match last_line_tail.strip_suffix('\r') {
+        Some(tail) => (tail, "\r\n"),
+        None => (last_line_tail, "\n"),
+    };
+    let leading_whitespace = &note[..note.len() - note.trim_start().len()];
+    let note_start = leading_whitespace
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    format!(
+        "{}{last_line_tail}{eol}{eol}{}",
+        &body[..content_end],
+        &note[note_start..],
+    )
+}
+
 impl App {
     pub fn unowned_task_uids(&self) -> Result<std::collections::BTreeSet<TaskUid>, AppError> {
         let cfg = self.backend.load_project()?;
@@ -753,6 +783,57 @@ impl App {
         changes: TaskChanges,
     ) -> Result<(Task, bool), AppError> {
         self.update_checked_reporting(key, changes, None)
+    }
+
+    pub fn edit_body(&self, key: &TaskKey, edit: BodyEdit) -> Result<bool, AppError> {
+        if let BodyEdit::Replace {
+            body,
+            expected: None,
+        } = edit
+        {
+            return self
+                .update_checking_noop(
+                    key,
+                    TaskChanges {
+                        body: Some(body),
+                        ..Default::default()
+                    },
+                )
+                .map(|(_, changed)| changed);
+        }
+
+        let cfg = self.backend.load_project()?;
+        let mut retries = if self.backend.is_remote() && matches!(edit, BodyEdit::Append(_)) {
+            7
+        } else {
+            0
+        };
+        loop {
+            let task = self.get_to_change(key)?;
+            let current = revision(&task);
+            let body = match &edit {
+                BodyEdit::Replace { body, expected } => {
+                    if expected.as_ref() != Some(&current) {
+                        return Err(BackendError::RevisionMismatch.into());
+                    }
+                    body.clone()
+                }
+                BodyEdit::Append(note) => append_description(&task.body, note),
+            };
+            let changes = TaskChanges {
+                body: Some(body),
+                ..Default::default()
+            };
+            if changes_are_noop(&task, &changes) {
+                return Ok(false);
+            }
+            match self.apply_changes_to_task(&cfg, task, current, WriteOperation::Edit, changes) {
+                Err(AppError::Backend(BackendError::RevisionMismatch)) if retries > 0 => {
+                    retries -= 1
+                }
+                result => return result.map(|_| true),
+            }
+        }
     }
 
     pub fn update_with_expected_revision(
