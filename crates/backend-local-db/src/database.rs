@@ -325,7 +325,9 @@ fn inspect_connection(conn: &Connection) -> rusqlite::Result<Option<Schema>> {
         }
     }
 
-    let mut st = conn.prepare("SELECT k, v FROM meta")?;
+    let mut st = conn.prepare(
+        "SELECT k, v FROM meta WHERE k IN ('change_seq', 'prune_floor', 'store_id', 'stand_in')",
+    )?;
     let mut rows = st.query([])?;
     let mut has_sequence = false;
     while let Some(row) = rows.next()? {

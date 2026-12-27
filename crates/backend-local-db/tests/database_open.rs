@@ -27,6 +27,30 @@ fn assert_refused(path: &Path) {
 }
 
 #[test]
+fn cadet_databases_preserve_extra_metadata_in_the_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("work.db");
+    let place = Place::new(path.clone(), path.with_extension("toml"));
+    drop(LocalDbBackend::initialize(&place).unwrap());
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             INSERT INTO meta VALUES ('extra', X'00FF');",
+        )
+        .unwrap();
+
+    drop(LocalDbBackend::open_read_only(&place).unwrap());
+    drop(LocalDbBackend::open_existing(&place).unwrap());
+    drop(LocalDbBackend::initialize(&place).unwrap());
+
+    let extra: Vec<u8> = writer
+        .query_row("SELECT v FROM meta WHERE k = 'extra'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(extra, [0, 255]);
+}
+
+#[test]
 fn foreign_databases_are_refused_before_journal_or_schema_writes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -38,7 +62,7 @@ fn foreign_databases_are_refused_before_journal_or_schema_writes() {
         (
             "other-meta",
             "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
-                        INSERT INTO meta VALUES ('version', '2');",
+                        INSERT INTO meta VALUES ('change_seq', '0'), ('version', '2');",
         ),
         ("application", "PRAGMA application_id = 932;"),
     ] {
