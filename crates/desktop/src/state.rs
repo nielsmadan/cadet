@@ -182,6 +182,8 @@ pub struct AppModel {
     pub workspace_loaded: bool,
     pub workspace_gen: u64,
     pub project_gens: HashMap<String, u64>,
+    pub applied_project_gens: HashMap<String, u64>,
+    workspace_start_project_gens: HashMap<String, u64>,
     pub detail_gen: u64,
 }
 
@@ -246,6 +248,8 @@ impl AppModel {
             workspace_loaded: false,
             workspace_gen: 0,
             project_gens: HashMap::new(),
+            applied_project_gens: HashMap::new(),
+            workspace_start_project_gens: HashMap::new(),
             detail_gen: 0,
         }
     }
@@ -260,6 +264,7 @@ impl AppModel {
 
     pub fn next_workspace_gen(&mut self) -> u64 {
         self.workspace_gen += 1;
+        self.workspace_start_project_gens = self.applied_project_gens.clone();
         self.workspace_gen
     }
 
@@ -491,6 +496,20 @@ impl AppModel {
             .into_iter()
             .map(|incoming| match previous.get(&incoming.project.id) {
                 Some(prev) if incoming.remote.is_some() => merge_cached(prev, incoming),
+                Some(prev)
+                    if self
+                        .applied_project_gens
+                        .get(&incoming.project.id)
+                        .copied()
+                        .unwrap_or(0)
+                        > self
+                            .workspace_start_project_gens
+                            .get(&incoming.project.id)
+                            .copied()
+                            .unwrap_or(0) =>
+                {
+                    prev.clone()
+                }
                 Some(prev) if incoming.error.is_some() => {
                     merge_error_snapshot(prev.clone(), incoming)
                 }
@@ -555,16 +574,25 @@ impl AppModel {
             self.last_mutated_project = None;
         }
         self.project_gens.retain(|id, _| has_project(id));
+        self.applied_project_gens.retain(|id, _| has_project(id));
+        self.workspace_start_project_gens
+            .retain(|id, _| has_project(id));
         self.own_changes
             .retain(|change| has_project(&change.project_id));
     }
 
     pub fn apply_project_snapshot(&mut self, generation: u64, snap: ProjectSnapshot) -> bool {
         let id = snap.project.id.clone();
+        let Some(pos) = self
+            .snapshot
+            .projects
+            .iter()
+            .position(|p| p.project.id == id)
+        else {
+            return false;
+        };
         if snap.remote.is_some()
-            && self
-                .project_snapshot(&id)
-                .is_none_or(|current| current.project.location() != snap.project.location())
+            && self.snapshot.projects[pos].project.location() != snap.project.location()
         {
             return false;
         }
@@ -573,30 +601,24 @@ impl AppModel {
             return false;
         }
         self.project_gens.insert(id.clone(), generation);
+        if snap.error.is_none() {
+            self.applied_project_gens.insert(id.clone(), generation);
+        }
         let has_tasks = snap.error.is_none();
 
-        if let Some(pos) = self
-            .snapshot
-            .projects
-            .iter()
-            .position(|p| p.project.id == id)
-        {
-            if snap.remote.is_some() && snap.config.is_none() {
-                let prev = self.snapshot.projects[pos].clone();
-                self.snapshot.projects[pos] = ProjectSnapshot {
-                    remote: snap.remote,
-                    error: snap.error,
-                    warnings: snap.warnings,
-                    ..prev
-                };
-            } else if snap.error.is_some() {
-                let prev = self.snapshot.projects[pos].clone();
-                self.snapshot.projects[pos] = merge_error_snapshot(prev, snap);
-            } else {
-                self.snapshot.projects[pos] = snap;
-            }
+        if snap.remote.is_some() && snap.config.is_none() {
+            let prev = self.snapshot.projects[pos].clone();
+            self.snapshot.projects[pos] = ProjectSnapshot {
+                remote: snap.remote,
+                error: snap.error,
+                warnings: snap.warnings,
+                ..prev
+            };
+        } else if snap.error.is_some() {
+            let prev = self.snapshot.projects[pos].clone();
+            self.snapshot.projects[pos] = merge_error_snapshot(prev, snap);
         } else {
-            self.snapshot.projects.push(snap);
+            self.snapshot.projects[pos] = snap;
         }
         self.follow_selection();
         if has_tasks {
@@ -1137,7 +1159,9 @@ fn merge_cached(prev: &ProjectSnapshot, incoming: ProjectSnapshot) -> ProjectSna
 
 fn merge_error_snapshot(mut prev: ProjectSnapshot, incoming: ProjectSnapshot) -> ProjectSnapshot {
     prev.error = incoming.error;
+    prev.lock_busy = incoming.lock_busy;
     prev.warnings = incoming.warnings;
+    prev.db_stamp = incoming.db_stamp;
     prev.reconciled_clean = false;
     prev
 }
@@ -1404,11 +1428,13 @@ mod tests {
             tasks,
             warnings: Vec::new(),
             error: None,
+            lock_busy: false,
             pending_adoption: 0,
             earliest_pending_since_ms: earliest_pending,
             can_undo: false,
             reconciled_clean: true,
             known_paths: HashSet::new(),
+            db_stamp: None,
             remote: None,
         }
     }
@@ -1761,5 +1787,58 @@ mod tests {
             .map(|p| p.as_str().to_string())
             .collect();
         assert_eq!(avail_alpha, vec!["high", "normal", "low"]);
+    }
+
+    #[test]
+    fn merge_error_snapshot_takes_incoming_db_stamp_including_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("p.db");
+        let cfg_path = dir.path().join("p.toml");
+        std::fs::write(&db, b"one").unwrap();
+        std::fs::write(&cfg_path, "v = 1\n").unwrap();
+        let stamp_one = crate::db_stamp::DbStamp::read(&db, &cfg_path);
+
+        std::fs::write(&cfg_path, "v = 2 (broken\n").unwrap();
+        let stamp_two = crate::db_stamp::DbStamp::read(&db, &cfg_path);
+        assert_ne!(stamp_one, stamp_two);
+
+        let mut prev = project_snap("a", vec![row("a", "u1", 1, "Keep", "todo")], None);
+        prev.db_stamp = Some(stamp_one);
+
+        let mut incoming_some = project_snap("a", vec![], None);
+        incoming_some.error = Some("bad toml".into());
+        incoming_some.db_stamp = Some(stamp_two.clone());
+        let merged = merge_error_snapshot(prev, incoming_some);
+        assert_eq!(merged.db_stamp, Some(stamp_two));
+        assert_eq!(merged.tasks.len(), 1);
+
+        let mut incoming_none = project_snap("a", vec![], None);
+        incoming_none.error = Some("locked".into());
+        incoming_none.lock_busy = true;
+        incoming_none.db_stamp = None;
+        let merged_none = merge_error_snapshot(merged, incoming_none);
+        assert_eq!(merged_none.db_stamp, None);
+        assert!(merged_none.lock_busy);
+    }
+
+    #[test]
+    fn apply_project_snapshot_does_not_resurrect_removed_project() {
+        let mut model = seeded_model();
+        assert!(model.project_snapshot("a").is_some());
+
+        assert!(model.apply_workspace_snapshot(
+            2,
+            WorkspaceSnapshot {
+                cadet_home: PathBuf::from("/tmp/cadet"),
+                projects: vec![],
+                ..Default::default()
+            },
+        ));
+        assert!(model.project_snapshot("a").is_none());
+
+        let late = project_snap("a", vec![row("a", "u9", 9, "Ghost", "todo")], None);
+        assert!(!model.apply_project_snapshot(99, late));
+        assert!(model.project_snapshot("a").is_none());
+        assert!(!model.project_gens.contains_key("a"));
     }
 }

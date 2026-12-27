@@ -9,21 +9,56 @@ use cadet_core::{
 use cadet_registry::{BackendKind, CadetSource, Project, Registry, load_project_config};
 use cadet_sources::{SourceError, credentials, known_sources, open_cached, open_project};
 use cadet_store_sqlite::TaskSummary;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+thread_local! {
+    static WRITE_STARTED: Cell<bool> = const { Cell::new(false) };
+    static WRITE_ORDER: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(crate) fn reset_write_started() {
+    WRITE_STARTED.with(|flag| flag.set(false));
+}
+
+pub(crate) fn take_write_started() -> bool {
+    WRITE_STARTED.with(|flag| flag.replace(false))
+}
+
+fn mark_write_started() {
+    WRITE_STARTED.with(|flag| flag.set(true));
+}
+
+pub(crate) fn set_write_order(order: u64) {
+    WRITE_ORDER.with(|slot| slot.set(order));
+}
+
+pub(crate) fn clear_write_order() {
+    WRITE_ORDER.with(|slot| slot.set(0));
+}
+
+fn current_write_order() -> u64 {
+    WRITE_ORDER.with(Cell::get)
+}
 
 pub use crate::worker::{CadetWorker, WorkerEnqueue};
 
+use crate::db_stamp::DbStamp;
 use crate::remote::{
     ProblemKind, RemoteProblem, RemoteState, SaveClaim, SourceForm, SourceSnapshot,
 };
 
 // How often a tag change is tried again when somebody writes the task in between.
 const CHANGE_TRIES: usize = 3;
-const EXTERNAL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+const EXTERNAL_LOCK_WAIT: Duration = Duration::from_millis(250);
+pub(crate) const LOCK_RETRY_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub enum PreparedExternalEdit {
@@ -54,9 +89,20 @@ pub struct ExternalMergeOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalMergeError {
-    LockBusy { path: PathBuf },
-    Conflict { message: String },
-    Other { message: String },
+    LockBusy {
+        path: PathBuf,
+    },
+    Conflict {
+        message: String,
+    },
+    Internal {
+        message: String,
+        path: PathBuf,
+        may_be_saved: bool,
+    },
+    Other {
+        message: String,
+    },
 }
 
 impl fmt::Display for ExternalMergeError {
@@ -67,7 +113,9 @@ impl fmt::Display for ExternalMergeError {
                 "Project is locked; your edit is kept in {}.",
                 path.display()
             ),
-            Self::Conflict { message } | Self::Other { message } => f.write_str(message),
+            Self::Conflict { message }
+            | Self::Internal { message, .. }
+            | Self::Other { message } => f.write_str(message),
         }
     }
 }
@@ -109,11 +157,13 @@ pub struct ProjectSnapshot {
     pub tasks: Vec<TaskRow>,
     pub warnings: Vec<String>,
     pub error: Option<String>,
+    pub lock_busy: bool,
     pub pending_adoption: usize,
     pub earliest_pending_since_ms: Option<i64>,
     pub can_undo: bool,
     pub reconciled_clean: bool,
     pub known_paths: HashSet<PathBuf>,
+    pub db_stamp: Option<DbStamp>,
     pub remote: Option<RemoteState>,
 }
 
@@ -157,6 +207,11 @@ pub enum ServiceError {
         problem: RemoteProblem,
         may_be_saved: bool,
     },
+    Internal {
+        detail: String,
+        was_write: bool,
+        may_be_saved: bool,
+    },
     TaskGone,
     Message(String),
 }
@@ -165,6 +220,21 @@ impl ServiceError {
     pub fn problem(&self) -> Option<&RemoteProblem> {
         match self {
             Self::Remote { problem, .. } => Some(problem),
+            _ => None,
+        }
+    }
+
+    pub fn is_internal(&self) -> bool {
+        matches!(self, Self::Internal { .. })
+    }
+
+    pub fn internal_write_may_be_saved(&self) -> Option<bool> {
+        match self {
+            Self::Internal {
+                was_write: true,
+                may_be_saved,
+                ..
+            } => Some(*may_be_saved),
             _ => None,
         }
     }
@@ -194,6 +264,27 @@ impl fmt::Display for ServiceError {
             ServiceError::Remote { problem, .. } => {
                 write!(f, "Not saved, {}: {}", problem.label(), problem.detail)
             }
+            ServiceError::Internal {
+                detail,
+                was_write: true,
+                may_be_saved: true,
+            } => write!(
+                f,
+                "This change may not have been saved after an internal error ({detail}). Check after reload before trying again."
+            ),
+            ServiceError::Internal {
+                detail,
+                was_write: true,
+                may_be_saved: false,
+            } => write!(
+                f,
+                "This change was not saved because of an internal error ({detail})."
+            ),
+            ServiceError::Internal {
+                detail,
+                was_write: false,
+                ..
+            } => write!(f, "Internal error: {detail}"),
             ServiceError::TaskGone => f.write_str("this task no longer exists"),
             ServiceError::Message(msg) => f.write_str(msg),
         }
@@ -279,9 +370,10 @@ struct OwnWrite {
     project_id: String,
     // `None` for a change that is not in the history.
     id: Option<String>,
+    order: u64,
 }
 
-// The changes made through one service and its clones, oldest first.
+// The changes made through one service and its clones, oldest first by user issue order.
 #[derive(Debug, Clone, Default)]
 struct OwnWrites(Arc<Mutex<Vec<OwnWrite>>>);
 
@@ -290,15 +382,21 @@ impl OwnWrites {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn add(&self, project_id: &str, write: LastWrite) {
+    fn add(&self, project_id: &str, write: LastWrite, order: u64) {
         let id = match write {
             LastWrite::Recorded(id) => Some(id),
             LastWrite::Unrecorded | LastWrite::NoHistory => None,
         };
-        self.lock().push(OwnWrite {
-            project_id: project_id.to_string(),
-            id,
-        });
+        let mut writes = self.lock();
+        let pos = writes.partition_point(|own| own.order <= order);
+        writes.insert(
+            pos,
+            OwnWrite {
+                project_id: project_id.to_string(),
+                id,
+                order,
+            },
+        );
     }
 
     fn contains(&self, project_id: &str, id: &str) -> bool {
@@ -410,10 +508,38 @@ pub fn project_short_name(project: &Project, config: Option<&ProjectConfig>) -> 
         .to_string()
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CrashMoment {
+    Before,
+    During,
+    After,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct CrashPlan {
+    pub moment: CrashMoment,
+    pub project_id: Option<String>,
+    pub message: String,
+    pub fired: bool,
+    pub write_count: Arc<AtomicUsize>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CadetService {
     cadet_home: PathBuf,
     own_writes: OwnWrites,
+    lock_wait_limit: Option<Duration>,
+    index_init: Arc<Mutex<bool>>,
+    #[cfg(test)]
+    crash_plan: Arc<Mutex<Option<CrashPlan>>>,
+}
+
+pub(crate) struct WorkspaceMeta {
+    pub reg: Option<Registry>,
+    pub local_slots: Vec<(usize, Project)>,
+    pub base_snapshot: WorkspaceSnapshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,25 +550,52 @@ enum Step {
 }
 
 struct Opened {
-    app: App,
+    app: Option<App>,
     project: Project,
     reg: Registry,
     local_config: Option<ProjectConfig>,
+    stamp_before_cfg: Option<DbStamp>,
     warnings: Vec<String>,
     own_writes: OwnWrites,
+    write_order: u64,
     _lock: File,
 }
 
 // Here and not in each command, so that one that fails after its write is noted too.
 impl Drop for Opened {
     fn drop(&mut self) {
-        if let Some(write) = self.app.last_write() {
-            self.own_writes.add(&self.project.id, write);
+        if let Some(app) = self.app.as_ref()
+            && let Some(write) = app.last_write()
+        {
+            self.own_writes
+                .add(&self.project.id, write, self.write_order);
         }
     }
 }
 
 impl Opened {
+    fn app(&self) -> &App {
+        self.app.as_ref().expect("app closed before use")
+    }
+
+    fn close_app(&mut self) {
+        if let Some(app) = self.app.take() {
+            if let Some(write) = app.last_write() {
+                self.own_writes
+                    .add(&self.project.id, write, self.write_order);
+            }
+            drop(app);
+        }
+    }
+
+    fn db_stamp(&self) -> Option<DbStamp> {
+        let after = db_stamp_for_project(&self.project)?;
+        Some(match &self.stamp_before_cfg {
+            Some(before) => after.with_config_from(before),
+            None => after,
+        })
+    }
+
     fn is_remote(&self) -> bool {
         self.project.backend == BackendKind::Remote
     }
@@ -455,19 +608,19 @@ impl Opened {
         if let Some(config) = &self.local_config {
             return Ok(config.clone());
         }
-        self.app
+        self.app()
             .load_cached_project()
-            .or_else(|_| self.app.load_project())
+            .or_else(|_| self.app().load_project())
             .map_err(|err| self.error(Step::Project, err))
     }
 
     fn keep_warnings(&mut self) {
-        self.warnings.extend(self.app.drain_warnings());
+        self.warnings.extend(self.app().drain_warnings());
     }
 
     fn reconcile(&mut self) -> Result<ReconcileReport, ServiceError> {
         let report = self
-            .app
+            .app()
             .reconcile(now_ms())
             .map_err(|err| self.error(Step::Project, err))?;
         self.keep_warnings();
@@ -475,7 +628,7 @@ impl Opened {
     }
 
     fn revision_of(&self, key: &TaskKey) -> Result<Revision, ServiceError> {
-        self.app
+        self.app()
             .get_by_key(key)
             .map(|task| revision(&task))
             .map_err(|err| self.error(Step::Read, err))
@@ -484,10 +637,10 @@ impl Opened {
     // A write that saved but could not refresh the cache would show the old task until the next
     // refresh.
     fn remember_written(&mut self, task: &Task) {
-        let cached = self.app.cached_detail(&task.uid);
+        let cached = self.app().cached_detail(&task.uid);
         if self.is_remote()
             && !cached.is_ok_and(|cached| revision(&cached.task) == revision(task))
-            && let Err(err) = self.app.cache_written(task)
+            && let Err(err) = self.app().cache_written(task)
         {
             self.warnings
                 .push(format!("change saved, but it could not be cached: {err}"));
@@ -496,10 +649,10 @@ impl Opened {
 
     fn detail(&self, config: ProjectConfig, uid: &TaskUid) -> Result<TaskDetailData, ServiceError> {
         if !self.is_remote() {
-            return build_detail(&self.project, config, &self.app, uid);
+            return build_detail(&self.project, config, self.app(), uid);
         }
         let task = self
-            .app
+            .app()
             .get_by_uid(uid)
             .map_err(|err| self.error(Step::Read, err))?
             .ok_or(ServiceError::TaskGone)?;
@@ -508,9 +661,9 @@ impl Opened {
 
     fn detail_of(&self, config: ProjectConfig, task: Task) -> TaskDetailData {
         let dependencies = if self.is_remote() {
-            self.app.cached_task_dependencies(&task)
+            self.app().cached_task_dependencies(&task)
         } else {
-            self.app.task_dependencies(&task)
+            self.app().task_dependencies(&task)
         }
         .unwrap_or_default();
         detail_data(
@@ -518,7 +671,7 @@ impl Opened {
             config,
             task,
             dependencies,
-            self.app.can_undo(),
+            self.app().can_undo(),
         )
     }
 
@@ -542,24 +695,44 @@ impl Opened {
         today: jiff::civil::Date,
     ) -> ProjectSnapshot {
         if !self.is_remote() {
-            return snapshot_from_app(
+            let extra_warnings = std::mem::take(&mut self.warnings);
+            let mut snapshot = snapshot_from_app(
                 &self.project,
                 config,
-                &self.app,
+                self.app(),
                 report,
                 today,
-                std::mem::take(&mut self.warnings),
+                extra_warnings,
             );
+            // Close the SQLite connection while holding `_lock` so the stamp sees the checkpointed files.
+            self.close_app();
+            snapshot.db_stamp = self.db_stamp();
+            return snapshot;
         }
         self.keep_warnings();
         self.warnings.extend(reconcile_warnings(report));
-        let mut snapshot = match self.app.cached_list() {
+        let mut snapshot = match self.app().cached_list() {
             Ok(list) => cached_rows(&self.project, list, today),
             Err(err) => error_snapshot(&self.project, Some(config), err.to_string()),
         };
         snapshot.warnings = dedup_warnings(std::mem::take(&mut self.warnings));
         snapshot.reconciled_clean = is_clean(report);
         snapshot
+    }
+}
+
+pub(crate) fn db_stamp_for_project(project: &Project) -> Option<DbStamp> {
+    if project.backend != BackendKind::LocalDb {
+        return None;
+    }
+    let place = project.place()?;
+    Some(DbStamp::read(&place.store, &place.config))
+}
+
+pub(crate) fn lock_busy_snapshot(project: &Project, detail: impl Into<String>) -> ProjectSnapshot {
+    ProjectSnapshot {
+        lock_busy: true,
+        ..error_snapshot(project, None, detail.into())
     }
 }
 
@@ -589,6 +762,71 @@ impl CadetService {
         Self {
             cadet_home,
             own_writes: OwnWrites::default(),
+            lock_wait_limit: None,
+            index_init: Arc::default(),
+            #[cfg(test)]
+            crash_plan: Arc::default(),
+        }
+    }
+
+    // Concurrent opens of a brand-new index.db can race on initial WAL mode setup.
+    fn ensure_index_ready(&self, reg: &Registry) -> Result<(), ServiceError> {
+        let path = reg.index_path();
+        let mut ready = self.index_init.lock().unwrap_or_else(|e| e.into_inner());
+        if *ready && path.exists() {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                ServiceError::Message(format!(
+                    "failed to prepare index directory {}: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        cadet_store_sqlite::SqliteIndex::open(&path).map_err(|err| {
+            ServiceError::Message(format!("failed to open index {}: {err}", path.display()))
+        })?;
+        *ready = true;
+        Ok(())
+    }
+
+    pub fn with_lock_wait_limit(mut self, limit: Duration) -> Self {
+        self.lock_wait_limit = Some(limit);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_crash_plan(&self, plan: Option<CrashPlan>) {
+        *self.crash_plan.lock().unwrap_or_else(|e| e.into_inner()) = plan;
+    }
+
+    #[cfg(test)]
+    fn maybe_crash(&self, moment: CrashMoment, project_id: &str) {
+        let panic_msg = {
+            let mut guard = self.crash_plan.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(plan) = guard.as_mut() else {
+                return;
+            };
+            if plan
+                .project_id
+                .as_deref()
+                .is_some_and(|id| id != project_id)
+            {
+                return;
+            }
+            if moment == CrashMoment::During {
+                plan.write_count.fetch_add(1, Ordering::SeqCst);
+            }
+            if !plan.fired && plan.moment == moment {
+                plan.fired = true;
+                Some(plan.message.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(msg) = panic_msg {
+            panic!("{msg}");
         }
     }
 
@@ -596,27 +834,37 @@ impl CadetService {
         &self.cadet_home
     }
 
-    // Asks no source: their projects come from the last known state.
-    pub fn load_workspace(&self, today: jiff::civil::Date) -> WorkspaceSnapshot {
+    pub(crate) fn load_workspace_meta(&self, today: jiff::civil::Date) -> WorkspaceMeta {
         let reg = match Registry::load_from(self.cadet_home.clone()) {
             Ok(reg) => reg,
             Err(err) => {
-                return WorkspaceSnapshot {
-                    cadet_home: self.cadet_home.clone(),
-                    registry_error: Some(format!("failed to load registry: {err}")),
-                    ..Default::default()
+                return WorkspaceMeta {
+                    reg: None,
+                    local_slots: Vec::new(),
+                    base_snapshot: WorkspaceSnapshot {
+                        cadet_home: self.cadet_home.clone(),
+                        registry_error: Some(format!("failed to load registry: {err}")),
+                        ..Default::default()
+                    },
                 };
             }
         };
-        let ts = now_ms();
-        let mut projects: Vec<ProjectSnapshot> = reg
-            .projects
-            .iter()
-            .map(|project| match project.backend {
-                BackendKind::Remote => cached_snapshot(&reg, project, true, today),
-                _ => self.load_project_with_reg(&reg, project, today, ts),
-            })
-            .collect();
+        let mut local_slots = Vec::new();
+        let mut projects: Vec<ProjectSnapshot> = Vec::with_capacity(reg.projects.len());
+        for (idx, project) in reg.projects.iter().enumerate() {
+            match project.backend {
+                BackendKind::Remote => {
+                    projects.push(cached_snapshot(&reg, project, true, today));
+                }
+                _ => {
+                    local_slots.push((idx, project.clone()));
+                    projects.push(ProjectSnapshot {
+                        error: None,
+                        ..error_snapshot(project, None, String::new())
+                    });
+                }
+            }
+        }
         let (known, known_error) = match known_sources(&reg) {
             Ok(known) => (known, None),
             Err(err) => (Vec::new(), Some(err.to_string())),
@@ -631,7 +879,7 @@ impl CadetService {
             .into_iter()
             .map(|(_, path)| path)
             .collect();
-        WorkspaceSnapshot {
+        let base_snapshot = WorkspaceSnapshot {
             cadet_home: self.cadet_home.clone(),
             default_project: reg.default.clone(),
             global_due_default: reg.defaults.due.clone(),
@@ -640,7 +888,26 @@ impl CadetService {
             sources_error: reg.sources_error.clone().or(known_error),
             registry_error: None,
             pending_external_edits,
+        };
+        WorkspaceMeta {
+            reg: Some(reg),
+            local_slots,
+            base_snapshot,
         }
+    }
+
+    // Asks no source: their projects come from the last known state.
+    pub fn load_workspace(&self, today: jiff::civil::Date) -> WorkspaceSnapshot {
+        let mut meta = self.load_workspace_meta(today);
+        let Some(reg) = meta.reg.as_ref() else {
+            return meta.base_snapshot;
+        };
+        let ts = now_ms();
+        for (slot, project) in meta.local_slots {
+            meta.base_snapshot.projects[slot] =
+                self.load_project_with_reg(reg, &project, today, ts);
+        }
+        meta.base_snapshot
     }
 
     pub fn load_cached_eligibility(
@@ -682,10 +949,27 @@ impl CadetService {
         project_id: &str,
         today: jiff::civil::Date,
     ) -> Result<ProjectSnapshot, ServiceError> {
+        self.load_project_with_limit(project_id, today, None, |_| {})
+    }
+
+    pub(crate) fn load_project_with_limit(
+        &self,
+        project_id: &str,
+        today: jiff::civil::Date,
+        lock_limit: Option<Duration>,
+        on_wait: impl FnOnce(Duration),
+    ) -> Result<ProjectSnapshot, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
         Ok(match project.backend {
             BackendKind::Remote => self.refresh_remote(&reg, &project, today),
-            _ => self.load_project_with_reg(&reg, &project, today, now_ms()),
+            _ => self.load_local_project_with_limit(
+                &reg,
+                &project,
+                today,
+                now_ms(),
+                lock_limit,
+                on_wait,
+            ),
         })
     }
 
@@ -695,7 +979,7 @@ impl CadetService {
         project: &Project,
         today: jiff::civil::Date,
     ) -> ProjectSnapshot {
-        let refreshed = self.open_in(reg, project).and_then(|mut opened| {
+        let refreshed = self.open_in(reg, project, &|_| {}).and_then(|mut opened| {
             let report = opened.reconcile()?;
             let config = opened.config()?;
             Ok(opened.snapshot(config, &report, today))
@@ -718,6 +1002,8 @@ impl CadetService {
         today: jiff::civil::Date,
         warn: &dyn Fn(&str),
     ) -> Result<SourceLoad, RemoteProblem> {
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::Before, name);
         let reg = self.registry()?;
         cadet_sources::refresh_source(&reg, name, now_ms(), warn)?;
         let known = known_sources(&reg)?
@@ -756,12 +1042,15 @@ impl CadetService {
         if !may_save() {
             return Ok(false);
         }
+        mark_write_started();
         cadet_sources::save_source(&mut reg, &checked, now_ms())?;
         Ok(true)
     }
 
     pub fn remove_source(&self, name: &str) -> Result<(), RemoteProblem> {
-        cadet_sources::remove_source(&mut self.registry()?, name, |_, _| {})?;
+        let mut reg = self.registry()?;
+        mark_write_started();
+        cadet_sources::remove_source(&mut reg, name, |_, _| {})?;
         Ok(())
     }
 
@@ -775,8 +1064,17 @@ impl CadetService {
         project_id: &str,
         uid: &str,
     ) -> Result<TaskDetailData, ServiceError> {
+        self.load_task_detail_with_wait(project_id, uid, &|_| {})
+    }
+
+    pub(crate) fn load_task_detail_with_wait(
+        &self,
+        project_id: &str,
+        uid: &str,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<TaskDetailData, ServiceError> {
         let task_uid = parse_uid(uid)?;
-        let opened = self.open(project_id)?;
+        let opened = self.open(project_id, on_lock_wait)?;
         opened.detail(opened.config()?, &task_uid)
     }
 
@@ -808,7 +1106,17 @@ impl CadetService {
         draft: CreateDraft,
         today: jiff::civil::Date,
     ) -> Result<CreateOutcome, ServiceError> {
-        let mut opened = self.open(project_id)?;
+        self.create_task_with_wait(project_id, draft, today, &|_| {})
+    }
+
+    pub(crate) fn create_task_with_wait(
+        &self,
+        project_id: &str,
+        draft: CreateDraft,
+        today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<CreateOutcome, ServiceError> {
+        let mut opened = self.open(project_id, on_lock_wait)?;
         let report = opened.reconcile()?;
         let cfg = opened.config()?;
 
@@ -847,10 +1155,15 @@ impl CadetService {
             fields: draft.fields,
             body,
         };
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::Before, project_id);
+        mark_write_started();
         let task = opened
-            .app
+            .app()
             .add_with(task_draft)
             .map_err(|err| opened.error(Step::Write, err))?;
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::During, project_id);
         opened.keep_warnings();
         opened.remember_written(&task);
         let created = TaskRef {
@@ -859,6 +1172,8 @@ impl CadetService {
             key: task.key,
         };
         let snapshot = opened.snapshot(cfg, &report, today);
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::After, project_id);
         Ok(CreateOutcome {
             warnings: snapshot.warnings.clone(),
             snapshot,
@@ -874,12 +1189,32 @@ impl CadetService {
         changes: TaskChanges,
         today: jiff::civil::Date,
     ) -> Result<UpdateOutcome, ServiceError> {
+        self.update_task_with_wait(project_id, uid, expected_revision, changes, today, &|_| {})
+    }
+
+    pub(crate) fn update_task_with_wait(
+        &self,
+        project_id: &str,
+        uid: &str,
+        expected_revision: &Revision,
+        changes: TaskChanges,
+        today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<UpdateOutcome, ServiceError> {
         let task_uid = parse_uid(uid)?;
         let changes = checked_changes(changes, today)?;
-        let opened = self.open(project_id)?;
+        let opened = self.open(project_id, on_lock_wait)?;
         let cfg = opened.config()?;
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::Before, project_id);
+        mark_write_started();
         let updated_task = opened.update(&task_uid, expected_revision, changes)?;
-        Ok(opened.updated(cfg, updated_task, expected_revision.clone(), today))
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::During, project_id);
+        let outcome = opened.updated(cfg, updated_task, expected_revision.clone(), today);
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::After, project_id);
+        Ok(outcome)
     }
 
     // For changes that do not depend on what the user saw: `changes` without its tags, and `tags`.
@@ -891,9 +1226,21 @@ impl CadetService {
         tags: &TagChange,
         today: jiff::civil::Date,
     ) -> Result<UpdateOutcome, ServiceError> {
+        self.change_task_with_wait(project_id, uid, changes, tags, today, &|_| {})
+    }
+
+    pub(crate) fn change_task_with_wait(
+        &self,
+        project_id: &str,
+        uid: &str,
+        changes: TaskChanges,
+        tags: &TagChange,
+        today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<UpdateOutcome, ServiceError> {
         let task_uid = parse_uid(uid)?;
         let changes = checked_changes(changes, today)?;
-        let opened = self.open(project_id)?;
+        let opened = self.open(project_id, on_lock_wait)?;
         let cfg = opened.config()?;
         let mut tries = CHANGE_TRIES;
         loop {
@@ -904,10 +1251,22 @@ impl CadetService {
                 ..changes.clone()
             };
             tries -= 1;
+            #[cfg(test)]
+            self.maybe_crash(CrashMoment::Before, project_id);
+            mark_write_started();
             match opened.update(&task_uid, &before.revision, changes) {
-                Err(ServiceError::RevisionConflict { .. }) if tries > 0 => {}
+                Err(ServiceError::RevisionConflict { .. }) if tries > 0 => {
+                    reset_write_started();
+                }
                 Err(err) => return Err(err),
-                Ok(written) => return Ok(opened.updated(cfg, written, before.revision, today)),
+                Ok(written) => {
+                    #[cfg(test)]
+                    self.maybe_crash(CrashMoment::During, project_id);
+                    let outcome = opened.updated(cfg, written, before.revision, today);
+                    #[cfg(test)]
+                    self.maybe_crash(CrashMoment::After, project_id);
+                    return Ok(outcome);
+                }
             }
         }
     }
@@ -919,7 +1278,20 @@ impl CadetService {
         target_state: &str,
         today: jiff::civil::Date,
     ) -> Result<MoveOutcome, ServiceError> {
-        self.change_state(project_id, uid, today, |_| Ok(target_state.to_string()))
+        self.move_task_with_wait(project_id, uid, target_state, today, &|_| {})
+    }
+
+    pub(crate) fn move_task_with_wait(
+        &self,
+        project_id: &str,
+        uid: &str,
+        target_state: &str,
+        today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<MoveOutcome, ServiceError> {
+        self.change_state(project_id, uid, today, on_lock_wait, |_| {
+            Ok(target_state.to_string())
+        })
     }
 
     pub fn complete_task(
@@ -928,7 +1300,17 @@ impl CadetService {
         uid: &str,
         today: jiff::civil::Date,
     ) -> Result<MoveOutcome, ServiceError> {
-        self.change_state(project_id, uid, today, |cfg| {
+        self.complete_task_with_wait(project_id, uid, today, &|_| {})
+    }
+
+    pub(crate) fn complete_task_with_wait(
+        &self,
+        project_id: &str,
+        uid: &str,
+        today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<MoveOutcome, ServiceError> {
+        self.change_state(project_id, uid, today, on_lock_wait, |cfg| {
             resolve_default_terminal_state(cfg)
                 .map(str::to_string)
                 .ok_or_else(|| {
@@ -944,19 +1326,25 @@ impl CadetService {
         project_id: &str,
         uid: &str,
         today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
         target_state: impl FnOnce(&ProjectConfig) -> Result<String, ServiceError>,
     ) -> Result<MoveOutcome, ServiceError> {
         let task_uid = parse_uid(uid)?;
-        let mut opened = self.open(project_id)?;
+        let mut opened = self.open(project_id, on_lock_wait)?;
         let report = opened.reconcile()?;
         let cfg = opened.config()?;
         let target_state = target_state(&cfg)?;
         let key = opened.canonical_key(&task_uid)?;
         let pre_revision = opened.revision_of(&key)?;
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::Before, project_id);
+        mark_write_started();
         let changed = opened
-            .app
+            .app()
             .move_task(&key, &target_state, is_clean(&report))
             .map_err(|err| opened.error(Step::Write, err))?;
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::During, project_id);
         opened.keep_warnings();
         let written = changed.tasks.into_iter().next();
         if let Some(task) = &written {
@@ -970,6 +1358,8 @@ impl CadetService {
             .collect();
         let detail = opened.written_detail(cfg.clone(), &task_uid, written).ok();
         let snapshot = opened.snapshot(cfg, &report, today);
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::After, project_id);
         Ok(MoveOutcome {
             warnings: snapshot.warnings.clone(),
             snapshot,
@@ -985,8 +1375,18 @@ impl CadetService {
         uid: &str,
         today: jiff::civil::Date,
     ) -> Result<ProjectSnapshot, ServiceError> {
+        self.delete_task_with_wait(project_id, uid, today, &|_| {})
+    }
+
+    pub(crate) fn delete_task_with_wait(
+        &self,
+        project_id: &str,
+        uid: &str,
+        today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<ProjectSnapshot, ServiceError> {
         let task_uid = parse_uid(uid)?;
-        let mut opened = self.open(project_id)?;
+        let mut opened = self.open(project_id, on_lock_wait)?;
         let report = opened.reconcile()?;
         if report.scan_rejected.is_some() {
             return Err(ServiceError::Message(
@@ -995,11 +1395,19 @@ impl CadetService {
         }
         let cfg = opened.config()?;
         let key = opened.canonical_key(&task_uid)?;
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::Before, project_id);
+        mark_write_started();
         opened
-            .app
+            .app()
             .delete(&key)
             .map_err(|err| opened.error(Step::Write, err))?;
-        Ok(opened.snapshot(cfg, &report, today))
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::During, project_id);
+        let snapshot = opened.snapshot(cfg, &report, today);
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::After, project_id);
+        Ok(snapshot)
     }
 
     pub fn add_dependency(
@@ -1009,7 +1417,18 @@ impl CadetService {
         target: &str,
         today: jiff::civil::Date,
     ) -> Result<UpdateOutcome, ServiceError> {
-        self.change_dependency(project_id, uid, target, true, today)
+        self.change_dependency(project_id, uid, target, true, today, &|_| {})
+    }
+
+    pub(crate) fn add_dependency_with_wait(
+        &self,
+        project_id: &str,
+        uid: &str,
+        target: &str,
+        today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<UpdateOutcome, ServiceError> {
+        self.change_dependency(project_id, uid, target, true, today, on_lock_wait)
     }
 
     pub fn remove_dependency(
@@ -1019,7 +1438,18 @@ impl CadetService {
         target: &str,
         today: jiff::civil::Date,
     ) -> Result<UpdateOutcome, ServiceError> {
-        self.change_dependency(project_id, uid, target, false, today)
+        self.change_dependency(project_id, uid, target, false, today, &|_| {})
+    }
+
+    pub(crate) fn remove_dependency_with_wait(
+        &self,
+        project_id: &str,
+        uid: &str,
+        target: &str,
+        today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<UpdateOutcome, ServiceError> {
+        self.change_dependency(project_id, uid, target, false, today, on_lock_wait)
     }
 
     fn change_dependency(
@@ -1029,9 +1459,10 @@ impl CadetService {
         target: &str,
         add: bool,
         today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
     ) -> Result<UpdateOutcome, ServiceError> {
         let task_uid = parse_uid(uid)?;
-        let mut opened = self.open(project_id)?;
+        let mut opened = self.open(project_id, on_lock_wait)?;
         let report = opened.reconcile()?;
         if !is_clean(&report) {
             return Err(ServiceError::Message(
@@ -1041,29 +1472,28 @@ impl CadetService {
         let cfg = opened.config()?;
         let key = opened.canonical_key(&task_uid)?;
         let before = opened
-            .app
+            .app()
             .get_by_key(&key)
             .map_err(|err| opened.error(Step::Read, err))?;
         let resolved_target = if TaskUid::parse(target).is_some()
             || (!add && before.depends_on.iter().any(|link| link == target))
         {
             target.to_string()
-        } else if let Some((proj_id, key_str)) = target.trim().rsplit_once('/') {
-            let target_key = TaskKey::parse(key_str.trim()).ok_or_else(|| {
-                opened.error(
-                    Step::Read,
-                    AppError::Dependency(format!("`{}` is not a task key", target.trim())),
-                )
-            })?;
+        } else if let Some((proj_id, target_key)) = parse_qualified_target(target) {
             opened
-                .app
-                .dependency_target_in_project(proj_id.trim(), &target_key)
+                .app()
+                .dependency_target_in_project(proj_id, &target_key)
                 .map_err(|err| opened.error(Step::Read, err))?
                 .as_str()
                 .to_string()
+        } else if target.contains('/') {
+            return Err(opened.error(
+                Step::Read,
+                AppError::Dependency(format!("`{}` is not a task key", target.trim())),
+            ));
         } else if let Some(target_key) = TaskKey::parse(target.trim()) {
             opened
-                .app
+                .app()
                 .dependency_target(&target_key)
                 .map_err(|err| opened.error(Step::Read, err))?
                 .as_str()
@@ -1071,14 +1501,21 @@ impl CadetService {
         } else {
             target.to_string()
         };
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::Before, project_id);
+        mark_write_started();
         let written = opened
-            .app
+            .app()
             .change_dependency(&key, &resolved_target, add)
             .map_err(|err| opened.error(Step::Write, err))?;
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::During, project_id);
         opened.keep_warnings();
         opened.remember_written(&written);
         let detail = opened.written_detail(cfg.clone(), &task_uid, Some(written.clone()))?;
         let snapshot = opened.snapshot(cfg, &report, today);
+        #[cfg(test)]
+        self.maybe_crash(CrashMoment::After, project_id);
         Ok(UpdateOutcome {
             warnings: snapshot.warnings.clone(),
             snapshot,
@@ -1101,15 +1538,25 @@ impl CadetService {
         agreed: Option<UndoQuestion>,
         today: jiff::civil::Date,
     ) -> Result<UndoAnswer, ServiceError> {
+        self.undo_project_with_wait(project_id, agreed, today, &|_| {})
+    }
+
+    pub(crate) fn undo_project_with_wait(
+        &self,
+        project_id: &str,
+        agreed: Option<UndoQuestion>,
+        today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<UndoAnswer, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
         if project.backend == BackendKind::Remote {
             return Err(ServiceError::Message(
                 "Undo is only supported for Markdown projects.".into(),
             ));
         }
-        let mut opened = self.open_in(&reg, &project)?;
+        let mut opened = self.open_in(&reg, &project, on_lock_wait)?;
         let cfg = opened.config()?;
-        let before = opened.app.list(true)?;
+        let before = opened.app().list(true)?;
         let force = agreed.as_ref().is_some_and(|shown| shown.refusal.is_some());
         if force {
             // `force` would also pass what happened since the question was shown.
@@ -1123,26 +1570,32 @@ impl CadetService {
             let question = self.undo_question(&opened, &cfg)?;
             return Ok(UndoAnswer::Ask(Box::new(question)));
         };
-        let change = match opened.app.undo_change(Some(&id), force) {
+        mark_write_started();
+        let change = match opened.app().undo_change(Some(&id), force) {
             Ok(change) => change,
             Err(err)
                 if err.yields_to_force()
                     || matches!(err, AppError::Git(GitError::NotLast { .. })) =>
             {
+                reset_write_started();
                 let question = self.undo_question(&opened, &cfg)?;
                 return Ok(UndoAnswer::Ask(Box::new(question)));
             }
             Err(err) => return Err(err.into()),
         };
         self.own_writes.remove_undone(project_id, &change.id);
-        let reconciled = opened.app.reconcile_after_undo(now_ms());
+        let reconciled = opened.app().reconcile_after_undo(now_ms());
         opened.keep_warnings();
         let (snapshot, not_refreshed) = match reconciled {
             Ok(report) => (opened.snapshot(cfg, &report, today), None),
             Err(err) => {
+                let can_undo = opened.app().can_undo();
+                let warnings = dedup_warnings(std::mem::take(&mut opened.warnings));
+                opened.close_app();
                 let snapshot = ProjectSnapshot {
-                    warnings: dedup_warnings(std::mem::take(&mut opened.warnings)),
-                    can_undo: opened.app.can_undo(),
+                    warnings,
+                    can_undo,
+                    db_stamp: opened.db_stamp(),
                     ..error_snapshot(&project, Some(cfg), err.to_string())
                 };
                 (snapshot, Some(err.to_string()))
@@ -1174,9 +1627,9 @@ impl CadetService {
         opened: &Opened,
         cfg: &ProjectConfig,
     ) -> Result<UndoQuestion, ServiceError> {
-        let (change, refusal) = match opened.app.next_undo(false) {
+        let (change, refusal) = match opened.app().next_undo(false) {
             Ok(change) => (change, None),
-            Err(refusal) if refusal.yields_to_force() => match opened.app.next_undo(true) {
+            Err(refusal) if refusal.yields_to_force() => match opened.app().next_undo(true) {
                 Ok(change) => (change, Some(refusal.to_string())),
                 Err(err) => {
                     return Err(ServiceError::Message(format!(
@@ -1199,6 +1652,15 @@ impl CadetService {
         project_id: &str,
         today: jiff::civil::Date,
     ) -> Result<AdoptOutcome, ServiceError> {
+        self.adopt_pending_with_wait(project_id, today, &|_| {})
+    }
+
+    pub(crate) fn adopt_pending_with_wait(
+        &self,
+        project_id: &str,
+        today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<AdoptOutcome, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
         if project.backend != BackendKind::Markdown {
             return Err(ServiceError::Message(
@@ -1206,8 +1668,9 @@ impl CadetService {
                     .into(),
             ));
         }
-        let mut opened = self.open_in(&reg, &project)?;
-        let report = opened.app.adopt_pending(now_ms())?;
+        let mut opened = self.open_in(&reg, &project, on_lock_wait)?;
+        mark_write_started();
+        let report = opened.app().adopt_pending(now_ms())?;
         opened.keep_warnings();
         let adopted = report.adopted + report.copies;
         if adopted == 0 && report.held_adoptions > 0 {
@@ -1250,13 +1713,21 @@ impl CadetService {
         Ok((reg, project))
     }
 
-    fn open(&self, project_id: &str) -> Result<Opened, ServiceError> {
+    fn open(&self, project_id: &str, on_lock_wait: &dyn Fn(&str)) -> Result<Opened, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
-        self.open_in(&reg, &project)
+        self.open_in(&reg, &project, on_lock_wait)
     }
 
-    fn open_in(&self, reg: &Registry, project: &Project) -> Result<Opened, ServiceError> {
-        let lock = reg.lock_tasks(project, |_| {})?;
+    fn open_in(
+        &self,
+        reg: &Registry,
+        project: &Project,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<Opened, ServiceError> {
+        let lock = match self.lock_wait_limit {
+            Some(limit) => reg.lock_tasks_for(project, limit, |_| on_lock_wait(&project.id))?,
+            None => reg.lock_tasks(project, |_| on_lock_wait(&project.id))?,
+        };
         self.open_with_lock(reg, project, lock)
     }
 
@@ -1266,10 +1737,12 @@ impl CadetService {
         project: &Project,
         lock: File,
     ) -> Result<Opened, ServiceError> {
+        let stamp_before_cfg = db_stamp_for_project(project);
         let local_config = match project.backend {
             BackendKind::Remote => None,
             _ => Some(load_project_config(project)?.0),
         };
+        self.ensure_index_ready(reg)?;
         let opened =
             open_project(reg, project, &lock, None).map_err(
                 |err| match RemoteProblem::from_open(project, &err) {
@@ -1280,16 +1753,18 @@ impl CadetService {
                 },
             )?;
         Ok(Opened {
-            app: opened.app,
+            app: Some(opened.app),
             project: project.clone(),
             reg: reg.clone(),
             local_config,
+            stamp_before_cfg,
             // The warnings of a source belong to it, not to each of its projects.
             warnings: match project.source {
                 Some(_) => Vec::new(),
                 None => opened.warnings,
             },
             own_writes: self.own_writes.clone(),
+            write_order: current_write_order(),
             _lock: lock,
         })
     }
@@ -1305,20 +1780,37 @@ impl CadetService {
         watched_for_task: &[(Draft, TaskText)],
         watched_dirs: &[PathBuf],
     ) -> Result<PreparedExternalEdit, ServiceError> {
+        self.prepare_external_edit_with_wait(
+            project_id,
+            uid,
+            watched_for_task,
+            watched_dirs,
+            &|_| {},
+        )
+    }
+
+    pub(crate) fn prepare_external_edit_with_wait(
+        &self,
+        project_id: &str,
+        uid: &str,
+        watched_for_task: &[(Draft, TaskText)],
+        watched_dirs: &[PathBuf],
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<PreparedExternalEdit, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
         if project.backend != BackendKind::Markdown {
             return Ok(PreparedExternalEdit::Unsupported);
         }
         let task_uid = TaskUid::parse(uid).ok_or(ServiceError::TaskGone)?;
-        let mut opened = self.open_in(&reg, &project)?;
+        let mut opened = self.open_in(&reg, &project, on_lock_wait)?;
         opened.reconcile()?;
         let task = opened
-            .app
+            .app()
             .get_by_uid(&task_uid)
             .map_err(|err| opened.error(Step::Read, err))?
             .ok_or(ServiceError::TaskGone)?;
         let original = opened
-            .app
+            .app()
             .edit_text(&task.key)
             .map_err(|err| opened.error(Step::Read, err))?;
         Draft::sweep_excluding(&reg.root, std::time::SystemTime::now(), watched_dirs);
@@ -1358,11 +1850,35 @@ impl CadetService {
         &self,
         project_id: &str,
         uid: &str,
+        original: TaskText,
+        use_memory_base: bool,
+        draft: &Draft,
+        edited: String,
+        today: jiff::civil::Date,
+    ) -> Result<ExternalMergeOutcome, ExternalMergeError> {
+        self.merge_external_edit_with_wait(
+            project_id,
+            uid,
+            original,
+            use_memory_base,
+            draft,
+            edited,
+            today,
+            &|_| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn merge_external_edit_with_wait(
+        &self,
+        project_id: &str,
+        uid: &str,
         mut original: TaskText,
         use_memory_base: bool,
         draft: &Draft,
         edited: String,
         today: jiff::civil::Date,
+        on_lock_wait: &dyn Fn(&str),
     ) -> Result<ExternalMergeOutcome, ExternalMergeError> {
         let kept = |msg: String| ExternalMergeError::Other {
             message: format!("{msg} Your edit is kept in {}.", draft.path().display()),
@@ -1376,21 +1892,22 @@ impl CadetService {
             ));
         }
         let task_uid = TaskUid::parse(uid).ok_or_else(|| kept("Task no longer exists.".into()))?;
-        let lock = match reg.lock_tasks_for(&project, EXTERNAL_LOCK_WAIT, |_| {}) {
-            Ok(lock) => lock,
-            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
-                return Err(ExternalMergeError::LockBusy {
-                    path: draft.path().to_path_buf(),
-                });
-            }
-            Err(err) => return Err(kept(format!("Could not lock project: {err}."))),
-        };
+        let lock =
+            match reg.lock_tasks_for(&project, EXTERNAL_LOCK_WAIT, |_| on_lock_wait(&project.id)) {
+                Ok(lock) => lock,
+                Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                    return Err(ExternalMergeError::LockBusy {
+                        path: draft.path().to_path_buf(),
+                    });
+                }
+                Err(err) => return Err(kept(format!("Could not lock project: {err}."))),
+            };
         let mut opened = self
             .open_with_lock(&reg, &project, lock)
             .map_err(|err| kept(err.to_string()))?;
         opened.reconcile().map_err(|err| kept(err.to_string()))?;
         let current = opened
-            .app
+            .app()
             .get_by_uid(&task_uid)
             .map_err(|err| kept(opened.error(Step::Read, err).to_string()))?
             .ok_or_else(|| kept("Task no longer exists.".into()))?;
@@ -1399,7 +1916,8 @@ impl CadetService {
         if !use_memory_base && let Ok(disk_base) = draft.read_original() {
             original.text = disk_base;
         }
-        match opened.app.save_edit(&key, original, edited.clone()) {
+        mark_write_started();
+        match opened.app().save_edit(&key, original, edited.clone()) {
             Ok(()) => {}
             Err(AppError::EditConflict { key, both }) => {
                 return Err(ExternalMergeError::Conflict {
@@ -1426,7 +1944,7 @@ impl CadetService {
         } else {
             false
         };
-        let can_undo = opened.app.can_undo();
+        let can_undo = opened.app().can_undo();
         let (snapshot, detail) = match opened.reconcile().and_then(|report| {
             let cfg = opened.config()?;
             let detail = opened.written_detail(cfg.clone(), &task_uid, None)?;
@@ -1459,28 +1977,67 @@ impl CadetService {
         today: jiff::civil::Date,
         ts_ms: i64,
     ) -> ProjectSnapshot {
-        let lock = match reg.lock_tasks(project, |_| {}) {
+        self.load_local_project_with_limit(reg, project, today, ts_ms, None, |_| {})
+    }
+
+    pub(crate) fn load_local_project_with_limit(
+        &self,
+        reg: &Registry,
+        project: &Project,
+        today: jiff::civil::Date,
+        ts_ms: i64,
+        lock_limit: Option<Duration>,
+        on_wait: impl FnOnce(Duration),
+    ) -> ProjectSnapshot {
+        let effective_limit = match (lock_limit, self.lock_wait_limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let lock_res = match effective_limit {
+            Some(limit) => reg.lock_tasks_for(project, limit, on_wait),
+            None => reg.lock_tasks(project, on_wait),
+        };
+        let lock = match lock_res {
             Ok(lock) => lock,
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                return lock_busy_snapshot(project, format!("failed to lock project: {err}"));
+            }
             Err(err) => {
                 return error_snapshot(project, None, format!("failed to lock project: {err}"));
             }
         };
-        let cfg = match load_project_config(project) {
-            Ok((cfg, _)) => cfg,
-            Err(err) => return error_snapshot(project, None, err.to_string()),
-        };
-        let app = match reg.open_local_app(project, &lock) {
-            Ok(app) => app,
-            Err(err) => return error_snapshot(project, Some(cfg), err.to_string()),
-        };
-        match app.reconcile(ts_ms) {
-            Ok(report) => snapshot_from_app(project, cfg, &app, &report, today, Vec::new()),
-            Err(err) => ProjectSnapshot {
-                warnings: dedup_warnings(app.drain_warnings()),
-                can_undo: app.can_undo(),
-                ..error_snapshot(project, Some(cfg), err.to_string())
+        // Capture config metadata before reading `.toml` so a concurrent edit during load
+        // leaves the snapshot paired with the earlier config stamp and triggers one more refresh.
+        let stamp_before_cfg = db_stamp_for_project(project);
+        let mut snapshot = match load_project_config(project) {
+            Err(err) => error_snapshot(project, None, err.to_string()),
+            Ok((cfg, _)) => match self.ensure_index_ready(reg) {
+                Err(err) => error_snapshot(project, Some(cfg), err.to_string()),
+                Ok(()) => match reg.open_local_app(project, &lock) {
+                    Err(err) => error_snapshot(project, Some(cfg), err.to_string()),
+                    Ok(app) => {
+                        let snap = match app.reconcile(ts_ms) {
+                            Ok(report) => {
+                                snapshot_from_app(project, cfg, &app, &report, today, Vec::new())
+                            }
+                            Err(err) => ProjectSnapshot {
+                                warnings: dedup_warnings(app.drain_warnings()),
+                                can_undo: app.can_undo(),
+                                ..error_snapshot(project, Some(cfg), err.to_string())
+                            },
+                        };
+                        drop(app);
+                        snap
+                    }
+                },
             },
-        }
+        };
+        snapshot.db_stamp = match (stamp_before_cfg, db_stamp_for_project(project)) {
+            (Some(before), Some(after)) => Some(after.with_config_from(&before)),
+            (_, after) => after,
+        };
+        drop(lock);
+        snapshot
     }
 }
 
@@ -1491,7 +2048,7 @@ impl Opened {
         expected: &Revision,
         changes: TaskChanges,
     ) -> Result<Task, ServiceError> {
-        self.app
+        self.app()
             .update_with_expected_revision(uid, expected, changes)
             .map_err(|err| match err {
                 AppError::Backend(BackendError::RevisionMismatch) => {
@@ -1519,7 +2076,7 @@ impl Opened {
         let reconciled = if self.is_remote() {
             Ok(ReconcileReport::default())
         } else {
-            self.app.reconcile(now_ms())
+            self.app().reconcile(now_ms())
         };
         self.keep_warnings();
         let (detail, snapshot) = match reconciled {
@@ -1538,9 +2095,13 @@ impl Opened {
                 let detail = self
                     .detail(cfg.clone(), &uid)
                     .unwrap_or_else(|_| self.detail_of(cfg.clone(), written.clone()));
+                let can_undo = self.app().can_undo();
+                let warnings = dedup_warnings(std::mem::take(&mut self.warnings));
+                self.close_app();
                 let snapshot = ProjectSnapshot {
-                    warnings: dedup_warnings(std::mem::take(&mut self.warnings)),
-                    can_undo: self.app.can_undo(),
+                    warnings,
+                    can_undo,
+                    db_stamp: self.db_stamp(),
                     ..error_snapshot(&self.project, Some(cfg), err.to_string())
                 };
                 (detail, snapshot)
@@ -1557,9 +2118,9 @@ impl Opened {
 
     fn canonical_key(&self, uid: &TaskUid) -> Result<TaskKey, ServiceError> {
         if !self.is_remote() {
-            return resolve_canonical_key(&self.app, uid);
+            return resolve_canonical_key(self.app(), uid);
         }
-        self.app
+        self.app()
             .cached_detail(uid)
             .map(|cached| cached.task.key)
             .map_err(|err| self.error(Step::Read, err))
@@ -1736,7 +2297,17 @@ fn build_detail(
     })
 }
 
-fn error_snapshot(
+pub(crate) fn parse_qualified_target(target: &str) -> Option<(&str, TaskKey)> {
+    let (proj_id, key_str) = target.trim().rsplit_once('/')?;
+    let proj_id = proj_id.trim();
+    if proj_id.is_empty() {
+        return None;
+    }
+    let key = TaskKey::parse(key_str.trim())?;
+    Some((proj_id, key))
+}
+
+pub(crate) fn error_snapshot(
     project: &Project,
     config: Option<ProjectConfig>,
     error: String,
@@ -1747,11 +2318,13 @@ fn error_snapshot(
         tasks: Vec::new(),
         warnings: Vec::new(),
         error: Some(error),
+        lock_busy: false,
         pending_adoption: 0,
         earliest_pending_since_ms: None,
         can_undo: false,
         reconciled_clean: false,
         known_paths: HashSet::new(),
+        db_stamp: None,
         remote: (project.backend == BackendKind::Remote).then_some(RemoteState {
             synced_ms: None,
             listed: true,
@@ -1806,11 +2379,13 @@ fn snapshot_from_app(
                 tasks: Vec::new(),
                 warnings: dedup_warnings(raw_warnings),
                 error: Some(err.to_string()),
+                lock_busy: false,
                 pending_adoption: report.pending_adoption,
                 earliest_pending_since_ms,
                 can_undo,
                 reconciled_clean: false,
                 known_paths,
+                db_stamp: None,
                 remote: None,
             };
         }
@@ -1828,11 +2403,13 @@ fn snapshot_from_app(
                     tasks: Vec::new(),
                     warnings: dedup_warnings(raw_warnings),
                     error: Some(err.to_string()),
+                    lock_busy: false,
                     pending_adoption: report.pending_adoption,
                     earliest_pending_since_ms,
                     can_undo,
                     reconciled_clean: false,
                     known_paths,
+                    db_stamp: None,
                     remote: None,
                 };
             }
@@ -1847,11 +2424,13 @@ fn snapshot_from_app(
         tasks,
         warnings: dedup_warnings(raw_warnings),
         error: None,
+        lock_busy: false,
         pending_adoption: report.pending_adoption,
         earliest_pending_since_ms,
         can_undo,
         reconciled_clean,
         known_paths,
+        db_stamp: None,
         remote: None,
     }
 }
@@ -1932,6 +2511,11 @@ pub enum WorkerCommand {
         generation: u64,
         today: jiff::civil::Date,
     },
+    RetryRefreshProject {
+        project_id: String,
+        generation: u64,
+        today: jiff::civil::Date,
+    },
     RefreshCachedEligibility {
         project_id: String,
     },
@@ -1998,6 +2582,7 @@ pub enum WorkerCommand {
         project_id: String,
         uid: String,
         target: String,
+        target_project: Option<String>,
         detail_generation: u64,
         project_generation: u64,
         today: jiff::civil::Date,
@@ -2006,6 +2591,7 @@ pub enum WorkerCommand {
         project_id: String,
         uid: String,
         target: String,
+        target_project: Option<String>,
         detail_generation: u64,
         project_generation: u64,
         today: jiff::civil::Date,
@@ -2145,10 +2731,11 @@ pub enum WorkerEvent {
     },
 }
 
-pub(crate) fn execute_command(
+pub(crate) fn execute_command_with_wait(
     service: &CadetService,
     cmd: WorkerCommand,
     warn: &dyn Fn(&str, &str),
+    on_lock_wait: &dyn Fn(&str),
 ) -> WorkerEvent {
     match cmd {
         WorkerCommand::RefreshSource { name, today } => WorkerEvent::SourceRefreshed {
@@ -2185,7 +2772,25 @@ pub(crate) fn execute_command(
             generation,
             today,
         } => WorkerEvent::ProjectLoaded {
-            result: service.load_project(&project_id, today),
+            result: service.load_project_with_limit(&project_id, today, None, |_| {
+                on_lock_wait(&project_id);
+            }),
+            project_id,
+            generation,
+        },
+        WorkerCommand::RetryRefreshProject {
+            project_id,
+            generation,
+            today,
+        } => WorkerEvent::ProjectLoaded {
+            result: service.load_project_with_limit(
+                &project_id,
+                today,
+                Some(LOCK_RETRY_WAIT),
+                |_| {
+                    on_lock_wait(&project_id);
+                },
+            ),
             project_id,
             generation,
         },
@@ -2204,7 +2809,7 @@ pub(crate) fn execute_command(
             result: if cached {
                 service.load_cached_detail(&project_id, &uid)
             } else {
-                service.load_task_detail(&project_id, &uid)
+                service.load_task_detail_with_wait(&project_id, &uid, on_lock_wait)
             },
             project_id,
             uid,
@@ -2217,7 +2822,7 @@ pub(crate) fn execute_command(
             today,
             generation,
         } => WorkerEvent::TaskCreated {
-            result: service.create_task(&project_id, draft, today),
+            result: service.create_task_with_wait(&project_id, draft, today, on_lock_wait),
             project_id,
             generation,
         },
@@ -2230,7 +2835,14 @@ pub(crate) fn execute_command(
             detail_generation,
             project_generation,
         } => WorkerEvent::TaskUpdated {
-            result: service.update_task(&project_id, &uid, &expected_revision, changes, today),
+            result: service.update_task_with_wait(
+                &project_id,
+                &uid,
+                &expected_revision,
+                changes,
+                today,
+                on_lock_wait,
+            ),
             project_id,
             uid,
             detail_generation,
@@ -2244,7 +2856,14 @@ pub(crate) fn execute_command(
             today,
             project_generation,
         } => WorkerEvent::TaskUpdated {
-            result: service.change_task(&project_id, &uid, changes, &tags, today),
+            result: service.change_task_with_wait(
+                &project_id,
+                &uid,
+                changes,
+                &tags,
+                today,
+                on_lock_wait,
+            ),
             project_id,
             uid,
             detail_generation: None,
@@ -2257,7 +2876,13 @@ pub(crate) fn execute_command(
             generation,
             today,
         } => WorkerEvent::TaskMoved {
-            result: service.move_task(&project_id, &uid, &target_state, today),
+            result: service.move_task_with_wait(
+                &project_id,
+                &uid,
+                &target_state,
+                today,
+                on_lock_wait,
+            ),
             project_id,
             uid,
             generation,
@@ -2268,7 +2893,7 @@ pub(crate) fn execute_command(
             generation,
             today,
         } => WorkerEvent::TaskMoved {
-            result: service.complete_task(&project_id, &uid, today),
+            result: service.complete_task_with_wait(&project_id, &uid, today, on_lock_wait),
             project_id,
             uid,
             generation,
@@ -2279,7 +2904,7 @@ pub(crate) fn execute_command(
             generation,
             today,
         } => WorkerEvent::TaskDeleted {
-            result: service.delete_task(&project_id, &uid, today),
+            result: service.delete_task_with_wait(&project_id, &uid, today, on_lock_wait),
             project_id,
             uid,
             generation,
@@ -2291,8 +2916,15 @@ pub(crate) fn execute_command(
             detail_generation,
             project_generation,
             today,
+            ..
         } => WorkerEvent::DependencyChanged {
-            result: service.add_dependency(&project_id, &uid, &target, today),
+            result: service.add_dependency_with_wait(
+                &project_id,
+                &uid,
+                &target,
+                today,
+                on_lock_wait,
+            ),
             project_id,
             uid,
             detail_generation,
@@ -2305,8 +2937,15 @@ pub(crate) fn execute_command(
             detail_generation,
             project_generation,
             today,
+            ..
         } => WorkerEvent::DependencyChanged {
-            result: service.remove_dependency(&project_id, &uid, &target, today),
+            result: service.remove_dependency_with_wait(
+                &project_id,
+                &uid,
+                &target,
+                today,
+                on_lock_wait,
+            ),
             project_id,
             uid,
             detail_generation,
@@ -2318,7 +2957,12 @@ pub(crate) fn execute_command(
             generation,
             today,
         } => WorkerEvent::ProjectUndone {
-            result: service.undo_project(&project_id, agreed.map(|shown| *shown), today),
+            result: service.undo_project_with_wait(
+                &project_id,
+                agreed.map(|shown| *shown),
+                today,
+                on_lock_wait,
+            ),
             project_id,
             generation,
         },
@@ -2327,7 +2971,7 @@ pub(crate) fn execute_command(
             generation,
             today,
         } => WorkerEvent::PendingAdopted {
-            result: service.adopt_pending(&project_id, today),
+            result: service.adopt_pending_with_wait(&project_id, today, on_lock_wait),
             project_id,
             generation,
         },
@@ -2337,11 +2981,12 @@ pub(crate) fn execute_command(
             watched_for_task,
             watched_dirs,
         } => WorkerEvent::ExternalEditPrepared {
-            result: service.prepare_external_edit(
+            result: service.prepare_external_edit_with_wait(
                 &project_id,
                 &uid,
                 &watched_for_task,
                 &watched_dirs,
+                on_lock_wait,
             ),
             project_id,
             uid,
@@ -2357,7 +3002,7 @@ pub(crate) fn execute_command(
             generation,
             today,
         } => WorkerEvent::ExternalEditMerged {
-            result: service.merge_external_edit(
+            result: service.merge_external_edit_with_wait(
                 &project_id,
                 &uid,
                 original,
@@ -2365,6 +3010,7 @@ pub(crate) fn execute_command(
                 &draft,
                 edited,
                 today,
+                on_lock_wait,
             ),
             draft_path,
             project_id,
@@ -3803,5 +4449,38 @@ mod tests {
         assert_eq!(db_after.tasks[0].summary.uid, uid);
         assert_eq!(db_after.tasks[0].summary.key, TaskKey::new("DB", 1));
         assert_eq!(db_after.tasks[0].summary.title, "Desktop transfer task");
+    }
+
+    #[test]
+    fn load_local_project_sets_db_stamp_on_error_paths_after_lock_and_none_when_locked() {
+        let (_dir, home, _md_dir, db_path) = seed_workspace(std_workflow(), "", None);
+        let cfg_path = db_path.with_extension("toml");
+        let svc = CadetService::new(home.clone()).with_lock_wait_limit(Duration::from_millis(80));
+        let reg = Registry::load_from(home.clone()).unwrap();
+        let proj = reg.find("db").unwrap().clone();
+
+        // 1. OS-locked project: lock is NOT acquired, so db_stamp stays None and lock_busy is true.
+        let lock = reg.lock_tasks(&proj, |_| {}).unwrap();
+        let locked = svc.load_project("db", today()).unwrap();
+        assert!(locked.lock_busy);
+        assert!(locked.error.is_some());
+        assert_eq!(locked.db_stamp, None);
+        drop(lock);
+
+        // 2. Config syntax error after lock: db_stamp is captured.
+        let original_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        std::fs::write(&cfg_path, "[project\nbroken = true\n").unwrap();
+        let bad_cfg = svc.load_project("db", today()).unwrap();
+        assert!(bad_cfg.error.is_some());
+        assert!(!bad_cfg.lock_busy);
+        assert_eq!(bad_cfg.db_stamp, Some(DbStamp::read(&db_path, &cfg_path)));
+        std::fs::write(&cfg_path, &original_cfg).unwrap();
+
+        // 3. Corrupted DB refused on open after lock: db_stamp matches post-close on-disk state.
+        std::fs::write(&db_path, b"not a valid sqlite database").unwrap();
+        let bad_db = svc.load_project("db", today()).unwrap();
+        assert!(bad_db.error.is_some());
+        assert!(!bad_db.lock_busy);
+        assert_eq!(bad_db.db_stamp, Some(DbStamp::read(&db_path, &cfg_path)));
     }
 }

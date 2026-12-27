@@ -1741,11 +1741,13 @@ mod tests {
             tasks,
             warnings: Vec::new(),
             error: None,
+            lock_busy: false,
             pending_adoption: 2,
             earliest_pending_since_ms: None,
             can_undo: true,
             reconciled_clean: true,
             known_paths: std::collections::HashSet::new(),
+            db_stamp: None,
             remote: None,
         }
     }
