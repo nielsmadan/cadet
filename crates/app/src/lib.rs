@@ -4,6 +4,7 @@ mod draft;
 mod files;
 mod folder;
 pub mod git;
+pub mod outbox;
 mod parent;
 mod pending;
 pub mod reconcile;

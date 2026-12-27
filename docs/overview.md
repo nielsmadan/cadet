@@ -25,6 +25,7 @@ record that supersedes it.
 - [0005](decisions/0005-wait-before-destructive-reconcile.md): reconcile waits before any destructive or unrequested write
 - [0006](decisions/0006-serve-configured-projects.md): the server can serve the machine's own projects
 - [0007](decisions/0007-sources-of-projects.md): another machine's Cadet is a named source
+- [0008](decisions/0008-private-task-outbox.md) gives queued task changes a durable store
 
 ## Reference
 

@@ -67,6 +67,7 @@ pub struct RemoteBackend {
     read_timeout: Option<Duration>,
     last_scan_meta: Arc<Mutex<cadet_core::ScanSubTaskMeta>>,
     display_key: Option<DisplayKey>,
+    report_unsent_writes: bool,
 }
 
 type DisplayKey = Arc<dyn Fn(&TaskKey) -> String + Send + Sync>;
@@ -160,6 +161,7 @@ impl RemoteServer {
             read_timeout: None,
             last_scan_meta: Arc::default(),
             display_key: None,
+            report_unsent_writes: false,
         })
     }
 
@@ -329,6 +331,27 @@ impl RemoteBackend {
         self.server.label_messages = true;
         self.display_key = Some(Arc::new(display_key));
         self
+    }
+
+    pub fn with_unsent_write_errors(mut self) -> Self {
+        self.report_unsent_writes = true;
+        self
+    }
+
+    fn write_may_have_reached_server(&self, error: &ureq::Error) -> bool {
+        let refused = self.report_unsent_writes
+            && matches!(error, ureq::Error::Io(error)
+                if error.kind() == std::io::ErrorKind::ConnectionRefused);
+        !refused && may_have_reached_server(error)
+    }
+
+    fn unsent_write_error(&self, error: BackendError) -> BackendError {
+        match error {
+            BackendError::Unavailable(reason) if self.report_unsent_writes => {
+                BackendError::WriteUnsent(reason)
+            }
+            other => other,
+        }
     }
 
     fn uncertain_put(&self, error: BackendError, key: &TaskKey) -> BackendError {
@@ -867,7 +890,7 @@ impl Backend for RemoteBackend {
         let mut resp = match req.send_json(&body) {
             Ok(resp) => resp,
             Err(err) => {
-                let uncertain = may_have_reached_server(&err);
+                let uncertain = self.write_may_have_reached_server(&err);
                 let mapped = self.server.map_transport_error(err);
                 if uncertain {
                     if let Some(rev) = self.confirm_put(&task, is_transfer) {
@@ -875,7 +898,7 @@ impl Backend for RemoteBackend {
                     }
                     return Err(self.uncertain_put(mapped, &task.key));
                 }
-                return Err(mapped);
+                return Err(self.unsent_write_error(mapped));
             }
         };
 
@@ -1186,7 +1209,7 @@ impl RemoteBackend {
         let mut resp = match req.call() {
             Ok(resp) => resp,
             Err(err) => {
-                let uncertain = may_have_reached_server(&err);
+                let uncertain = self.write_may_have_reached_server(&err);
                 let mapped = self.server.map_transport_error(err);
                 if uncertain {
                     if self.confirm_delete(&uid) {
@@ -1194,7 +1217,7 @@ impl RemoteBackend {
                     }
                     return Err(uncertain_delete_error(mapped));
                 }
-                return Err(mapped);
+                return Err(self.unsent_write_error(mapped));
             }
         };
         let status = resp.status().as_u16();

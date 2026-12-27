@@ -5,6 +5,7 @@
 - [Source-of-truth boundary](#source-of-truth-boundary)
 - [Crates](#crates)
 - [Boundaries](#boundaries)
+- [Queued task changes](#queued-task-changes)
 - [How a command runs](#how-a-command-runs)
 - [Tests that guard the design](#tests-that-guard-the-design)
 - [Why](#why)
@@ -16,13 +17,15 @@ read model: deleting it and reconciling against the same backend restores everyt
 backend contains ([ADR 0001](decisions/0001-disposable-index.md)), apart from the key
 high-water mark ([reconcile.md](reconcile.md#gotchas)).
 
-Three pieces of local state are not rebuilt by reconciliation:
+Local state that reconciliation cannot rebuild includes
 
 - the registry (`config.toml`) and any stored remote tokens (`credentials.toml`), which tell a
-  fresh installation where each backend lives and how to authenticate;
-- the git safety net of each Markdown project, whose undo history goes with it;
+  fresh installation where each backend lives and how to authenticate
+- the git safety net of each Markdown project, whose undo history goes with it
 - any open transfer intent files under `<cadet home>/transfers/` while a `cadet transfer` is in
-  progress or waiting to be resumed.
+  progress or waiting to be resumed
+- queued changes to a source's tasks and the problems retained for resolution
+  ([ADR 0008](decisions/0008-private-task-outbox.md)).
 
 The local-db and remote backends are themselves canonical storage, so their databases are not
 the same thing as the disposable index.
@@ -31,13 +34,13 @@ the same thing as the disposable index.
 
 | Crate | Owns | Depends on |
 |---|---|---|
-| `core` | Task model, `project.toml` parsing and TOML rendering, shared field codec, validation, workflow transitions, identity resolution, key-collision resolution, revision hashing, due-date parsing, list filters, the `Backend` trait and its conformance suite | no I/O crates |
+| `core` | Task model, `project.toml` parsing and TOML rendering, shared field codec, validation, workflow transitions, field merging, identity resolution, key-collision resolution, revision hashing, due-date parsing, list filters, the `Backend` trait and its conformance suite | no I/O crates |
 | `remote-protocol` | HTTP wire DTOs, `Task` <-> `TaskDto` conversion, `validate_project_id` | `core`, `serde`, `jiff` |
 | `backend-markdown` | One Markdown file per task; frontmatter parsing and splicing; cloud-placeholder probing | `core` |
 | `backend-local-db` | Tasks in a SQLite file, with a change sequence that serves deltas | `core`, `rusqlite` |
 | `backend-remote` | Synchronous HTTP client (`ureq` + `rustls`/`ring`) talking to `cadet-server` | `core`, `remote-protocol`, `ureq`, `rustls` |
 | `store-sqlite` | The disposable read index shared by every project (`SqliteIndex`) | `core`, `rusqlite` |
-| `app` | `App`: reconciliation, the write path, cross-project transfer orchestration (`transfer.rs`), deletion guards, offline cache reads, shorthand parsing, the git safety net | `core`, `store-sqlite`, `backend-markdown` |
+| `app` | Reconciliation, the write path, cross-project transfers, deletion guards, cached reads, the durable task outbox, shorthand parsing and the git safety net | `core`, `store-sqlite`, `backend-markdown`, `remote-protocol`, `rusqlite` |
 | `registry` | `config.toml`, the project lock, and opening a local project as an `App`; shared by the CLI, server, and desktop app | `app`, `backend-markdown`, `backend-local-db`, `store-sqlite` |
 | `sources` | Other machines' projects: asking a source what it serves, the saved listing, `credentials.toml`, adding and removing sources, and opening any project as an `App` | `app`, `registry`, `backend-remote`, `store-sqlite` |
 | `cli` | The `cadet` binary: project selection, argument parsing, output | all client crates |
@@ -141,6 +144,34 @@ otherwise stays a thin caller of `App`. The server applies client writes through
 - **A desktop job holds a project lock only while it runs.** It takes `Registry::lock_tasks` for
   its project and drops it when it is done, so CLI commands wait for one job at most. Both `SqliteIndex` and `LocalDbBackend` enable
   `busy_timeout(5s)`, `PRAGMA journal_mode = WAL`, and `BEGIN IMMEDIATE` write transactions.
+
+## Queued task changes
+
+`cadet_app::outbox` provides an opt-in write path for a source's tasks. The commands and
+current desktop worker use the synchronous write path. An outbox caller saves a creation,
+edit or deletion first and reads through its overlay on the last server snapshot.
+A new task has a client-chosen UID and a temporary display identity. Prerequisite and parent
+links use UIDs, so a link can wait for a creation in another project of the same source.
+`cadet_sources::outbox` resolves the current source, reads its bound cache and publishes
+fresh server state as changes settle. The caller schedules one step at a time for each project.
+The cache and outbox use server keys. The caller applies `ProjectNames` when displaying
+keys. Error text from the server uses its own keys.
+
+The sender reads the task, merges the requested fields, then records the conditional request
+before sending it. Creates reserve a server number before committing their request.
+If the sender stops before the write, it can reuse the recorded request. If the answer
+goes missing, it compares the server's task with the recorded before and after values. A
+successful edit can be recognized even if someone else changed other fields meanwhile.
+Tags and prerequisites merge by membership. If a changed field diverges from both values,
+the server's value is shown and the outbox retains the local intention. Use Mine submits
+that intention against a fresh server read. Drop removes the problem.
+
+A confirmed request and any assigned task number are recorded before refreshing the cache.
+Several confirmations can share a project refresh. If the client stops during that refresh,
+the next sender refreshes again without resubmitting the requests. Retry
+deadlines grow for transport failures and busy projects. A permanent refusal becomes a
+problem and the project can still send later changes. A link to a refused creation has its
+own problem. Cycles among waiting creations are reported as soon as the queue can see them.
 
 ## How a command runs
 

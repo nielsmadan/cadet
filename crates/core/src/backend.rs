@@ -41,6 +41,8 @@ pub enum BackendError {
     Io(String),
     #[error("backend unavailable: {0}")]
     Unavailable(String),
+    #[error("backend unavailable before sending the write: {0}")]
+    WriteUnsent(String),
     #[error("{0}")]
     ProjectUnavailable(String),
     #[error("authentication failed — check your remote token")]
