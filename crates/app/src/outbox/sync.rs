@@ -118,7 +118,9 @@ impl Outbox {
             Plan::Send(mut attempt) => {
                 let unsent_force = entry.phase.unsent_force();
                 attempt.unsent_force = None;
-                self.phase(entry, &Phase::Sending(attempt.clone()))?;
+                if !self.begin_send(entry, &attempt)? {
+                    return Ok(SyncStep::Progress);
+                }
                 let result = send(&attempt, &backend);
                 for warning in backend.drain_warnings() {
                     warn(&warning);
