@@ -29,7 +29,8 @@ const SCHEMA: &str = "
         problem INTEGER NOT NULL CHECK (problem IN (0, 1)),
         creation INTEGER NOT NULL CHECK (creation IN (0, 1)),
         failures INTEGER NOT NULL DEFAULT 0,
-        retry_ms INTEGER
+        retry_ms INTEGER,
+        write_failures INTEGER NOT NULL DEFAULT 0
     ) STRICT;
     CREATE INDEX changes_by_project ON changes (source, endpoint, project, seq);
     CREATE INDEX changes_by_task ON changes (source, endpoint, project, uid, seq);
@@ -45,8 +46,7 @@ const SCHEMA: &str = "
     PRAGMA user_version = 1;
     COMMIT;";
 
-const COLUMNS: &str =
-    "seq, id, source, endpoint, project, uid, change, phase, failures, retry_ms, problem, creation";
+const COLUMNS: &str = "seq, id, source, endpoint, project, uid, change, phase, failures, retry_ms, problem, creation, write_failures";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Phase {
@@ -59,6 +59,14 @@ pub(super) enum Phase {
 impl Phase {
     pub(super) fn is_problem(&self) -> bool {
         matches!(self, Self::Problem(_))
+    }
+
+    pub(super) fn unsent_force(&self) -> Option<bool> {
+        match self {
+            Self::Waiting { force } => Some(*force),
+            Self::Sending(attempt) => attempt.unsent_force,
+            _ => None,
+        }
     }
 
     fn validate(&self, uid: &TaskUid, problem: bool) -> Result<(), OutboxError> {
@@ -109,6 +117,8 @@ pub(super) struct Attempt {
     pub(super) set: BTreeSet<String>,
     pub(super) normalize_due_spelling: bool,
     pub(super) conflict: Option<Box<Problem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unsent_force: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +157,7 @@ pub(super) struct Entry {
     pub(super) phase: Phase,
     pub(super) failures: u32,
     pub(super) retry_ms: Option<i64>,
+    pub(super) write_failures: u32,
 }
 
 impl Entry {
@@ -285,12 +296,12 @@ impl Outbox {
             && resolution == ProblemResolution::Retry
             && let Some(attempt) = problem.attempt
         {
-            save_phase(&tx, id, &Phase::Sending(attempt))?;
+            restart_change(&tx, id, &Phase::Sending(attempt))?;
             tx.commit()?;
             return Ok(Some(id.clone()));
         }
         if problem.kind.retry_action() == Some(resolution) && problem.change.is_create() {
-            save_phase(&tx, id, &Phase::Waiting { force: false })?;
+            restart_change(&tx, id, &Phase::Waiting { force: false })?;
             tx.commit()?;
             return Ok(Some(id.clone()));
         }
@@ -355,6 +366,25 @@ impl Outbox {
             params![entry.id.as_str(), entry.failures.saturating_add(1), next],
         )?;
         Ok(next)
+    }
+
+    pub(super) fn retry_write(
+        &self,
+        entry: &Entry,
+        attempt: Box<Attempt>,
+        now_ms: i64,
+        failures: u32,
+    ) -> Result<(), OutboxError> {
+        self.db.execute(
+            "UPDATE changes SET phase = ?2, write_failures = ?3, retry_ms = ?4 WHERE id = ?1",
+            params![
+                entry.id.as_str(),
+                serde_json::to_string(&Phase::Sending(attempt))?,
+                failures,
+                retry_deadline(now_ms, entry.write_failures),
+            ],
+        )?;
+        Ok(())
     }
 
     pub(super) fn project_retry_at(
@@ -591,14 +621,24 @@ fn remove(db: &Connection, id: &ChangeId) -> Result<(), OutboxError> {
 
 fn save_phase(db: &Connection, id: &ChangeId, phase: &Phase) -> Result<(), OutboxError> {
     db.execute(
-        "UPDATE changes SET phase = ?2, problem = ?3, retry_ms = NULL WHERE id = ?1",
+        "UPDATE changes SET phase = ?2, problem = ?3, retry_ms = NULL,
+         write_failures = CASE WHEN ?4 THEN 0 ELSE write_failures END WHERE id = ?1",
         params![
             id.as_str(),
             serde_json::to_string(phase)?,
-            phase.is_problem()
+            phase.is_problem(),
+            matches!(phase, Phase::Refresh(_)),
         ],
     )?;
     Ok(())
+}
+
+fn restart_change(db: &Connection, id: &ChangeId, phase: &Phase) -> Result<(), OutboxError> {
+    db.execute(
+        "UPDATE changes SET failures = 0, write_failures = 0 WHERE id = ?1",
+        [id.as_str()],
+    )?;
+    save_phase(db, id, phase)
 }
 
 fn retain_problem<'a>(
@@ -711,6 +751,7 @@ fn query(
             phase,
             failures: row.get(8)?,
             retry_ms: row.get(9)?,
+            write_failures: row.get(12)?,
         });
     }
     Ok(entries)

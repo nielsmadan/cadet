@@ -19,5 +19,6 @@ axum.workspace = true
 cadet-backend-local-db = { path = "../backend-local-db" }
 cadet-server = { path = "../server" }
 serde_json.workspace = true
+socket2 = "0.6"
 tempfile = "3"
 tokio.workspace = true

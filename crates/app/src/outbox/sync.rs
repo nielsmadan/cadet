@@ -11,6 +11,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::collections::{BTreeMap, BTreeSet};
 
 const REFRESH_BATCH_SIZE: usize = 16;
+const WRITE_FAILURE_LIMIT: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncStep {
@@ -114,7 +115,9 @@ impl Outbox {
             Err(error) => return self.failed(entry, now_ms, error, None),
         };
         let (problem, key) = match plan {
-            Plan::Send(attempt) => {
+            Plan::Send(mut attempt) => {
+                let unsent_force = entry.phase.unsent_force();
+                attempt.unsent_force = None;
                 self.phase(entry, &Phase::Sending(attempt.clone()))?;
                 let result = send(&attempt, &backend);
                 for warning in backend.drain_warnings() {
@@ -129,19 +132,31 @@ impl Outbox {
                         (attempt.conflict, key)
                     }
                     Err(BackendError::NotFound) if attempt.sent.after().is_none() => (None, None),
-                    Err(error)
-                        if matches!(entry.phase, Phase::Waiting { .. })
-                            && (matches!(error, BackendError::WriteUnsent(_))
-                                || (attempt.sent.before().is_some()
-                                    && matches!(
-                                        error,
-                                        BackendError::RevisionMismatch | BackendError::ProjectBusy
-                                    ))) =>
-                    {
-                        self.phase(entry, &entry.phase)?;
-                        return self.failed(entry, now_ms, error, None);
+                    Err(error) => {
+                        if let Some(force) = unsent_force
+                            && matches!(
+                                error,
+                                BackendError::RevisionMismatch | BackendError::ProjectBusy
+                            )
+                        {
+                            if attempt.sent.is_create() {
+                                attempt.unsent_force = Some(force);
+                                self.phase(entry, &Phase::Sending(attempt))?;
+                            } else {
+                                self.phase(entry, &Phase::Waiting { force })?;
+                            }
+                            return self.failed(entry, now_ms, error, None);
+                        }
+                        if project_failure(&error)
+                            && !matches!(
+                                error,
+                                BackendError::ProjectBusy | BackendError::TokenRejected
+                            )
+                        {
+                            return self.failed_write(entry, now_ms, attempt, error, unsent_force);
+                        }
+                        return self.failed(entry, now_ms, error, Some(attempt));
                     }
-                    Err(error) => return self.failed(entry, now_ms, error, Some(attempt)),
                 }
             }
             Plan::Refresh(problem) => (problem, None),
@@ -282,7 +297,9 @@ impl Outbox {
             .into_iter()
             .filter_map(|uid| creates.get(uid))
             .collect();
-        if let Some(target) = links.iter().find(|target| target.phase.is_problem()) {
+        if let Some(target) = links.iter().find(
+            |target| matches!(&target.phase, Phase::Problem(issue) if issue.attempt.is_none()),
+        ) {
             return Ok(LinkStatus::Refused(format!(
                 "linked task \"{}\" ({}) could not be created in project {}",
                 target.change.task().title,
@@ -321,8 +338,8 @@ impl Outbox {
             _ => None,
         };
         let unshared = matches!(error, BackendError::ProjectNotShared);
-        let issue = if earlier.is_some() && sent.is_some() && entry.change.is_create() && !unshared
-        {
+        let ambiguous = earlier.is_some_and(|attempt| attempt.unsent_force.is_none());
+        let issue = if ambiguous && sent.is_some() && entry.change.is_create() && !unshared {
             problem(
                 &entry.change,
                 format!("{error}; this task may have arrived and then been deleted"),
@@ -331,11 +348,48 @@ impl Outbox {
         } else {
             let mut issue = problem(&entry.change, error.to_string(), ProblemKind::Refusal);
             if unshared || earlier.is_some() {
-                issue.attempt = sent.or_else(|| earlier.cloned());
+                issue.attempt = sent
+                    .map(|mut attempt| {
+                        attempt.unsent_force = entry.phase.unsent_force();
+                        attempt
+                    })
+                    .or_else(|| earlier.cloned());
             }
             issue
         };
         self.finish([(entry, Some(issue))])?;
+        Ok(SyncStep::Progress)
+    }
+
+    fn failed_write(
+        &self,
+        entry: &Entry,
+        now_ms: i64,
+        mut attempt: Box<Attempt>,
+        error: BackendError,
+        unsent_force: Option<bool>,
+    ) -> Result<SyncStep, OutboxError> {
+        self.clear_project_retry(&entry.project)?;
+        let cost = if matches!(error, BackendError::WriteUnsent(_)) {
+            attempt.unsent_force = unsent_force;
+            3
+        } else {
+            1
+        };
+        let failures = entry.write_failures.saturating_add(cost);
+        if failures < WRITE_FAILURE_LIMIT {
+            self.retry_write(entry, attempt, now_ms, failures)?;
+        } else {
+            let mut issue = problem(
+                &entry.change,
+                format!(
+                    "the server did not confirm this change after several attempts. The last error was {error}"
+                ),
+                ProblemKind::Refusal,
+            );
+            issue.attempt = Some(attempt);
+            self.finish([(entry, Some(issue))])?;
+        }
         Ok(SyncStep::Progress)
     }
 
@@ -570,11 +624,18 @@ fn recover(
     backend: &impl Backend,
     now: Timestamp,
 ) -> Result<Plan, BackendError> {
+    if let Some(force) = attempt.unsent_force
+        && !attempt.sent.is_create()
+    {
+        return prepare(entry, backend, now, force);
+    }
     writable_project(backend)?;
     let current = read_task(backend, &entry.change.task().uid)?;
     Ok(
         match (attempt.sent.before(), attempt.sent.after(), current) {
-            (None, Some(sent), Some(current)) if sent.created == current.created => {
+            (None, Some(sent), Some(current))
+                if attempt.unsent_force.is_none() && sent.created == current.created =>
+            {
                 Plan::Created(current.key)
             }
             (None, Some(_), None) => Plan::Send(Box::new(attempt.clone())),
@@ -667,6 +728,7 @@ impl Attempt {
             set,
             sent,
             conflict,
+            unsent_force: None,
         })
     }
 }

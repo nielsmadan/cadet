@@ -26,6 +26,5 @@ records a confirmed write before publishing its new state to the disposable inde
 
 Rebuilding the index preserves waiting changes and problems. Older clients ignore
 the separate database. A client reports damaged or unsupported formats and leaves
-the database in place. A lost key-reservation response or a confirmed failure to
-connect before the task write can leave a gap in server numbering. The sender
-reuses the recorded reservation once a task write may have arrived.
+the database in place. A lost key-reservation response or an abandoned creation can
+leave a gap in server numbering. The sender reuses a recorded reservation on retry.

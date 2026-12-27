@@ -168,13 +168,17 @@ that intention against a fresh server read. Drop removes the problem.
 
 A confirmed request and any assigned task number are recorded before refreshing the cache.
 Several confirmations can share a project refresh. If the client stops during that refresh,
-the next sender refreshes again without resubmitting the requests. Connection, authentication
-and service failures pause the whole project with a growing retry delay. Its changes stay in
-their phases and the caller receives a project-level reason when a send is blocked.
+the next sender refreshes again without resubmitting the requests. Failures opening or reading
+a project pause it with a growing retry delay. Its changes stay in their phases and the caller
+receives a project-level reason when it is blocked. An ambiguous write pauses only that change.
+After eight unconfirmed attempts it becomes a problem with the last error. A connection
+refused before sending counts as three attempts. Retry starts the counter again, using the
+recorded request to check what arrived.
 A workflow refusal, deleted task, conflict or missing source binding becomes a problem for
 the change. If a missing project or source binding interrupts recovery, Retry resumes the
 recorded request by reading the server's task again. Later changes can proceed after a problem.
-A link to a refused creation has its own problem, and cycles among waiting creations are
+Edits and links that need a recoverable creation wait until the task arrives. A definite
+failure or Drop gives those changes their own problems. Cycles among waiting creations are
 reported as soon as the queue can see them.
 
 ## How a command runs

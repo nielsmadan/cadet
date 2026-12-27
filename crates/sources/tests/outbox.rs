@@ -9,6 +9,7 @@ use cadet_server::http::{AppState, build_router};
 use cadet_server::storage::configured::ConfiguredStorage;
 use cadet_sources::{ProjectNames, RemoteBackend, credentials, outbox};
 use jiff::Timestamp;
+use socket2::SockRef;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,6 +28,7 @@ const MAX_REQUEST_BODY: usize = 32 * 1024;
 
 struct Server {
     address: SocketAddr,
+    projects: Mutex<BTreeMap<String, RemoteBackend>>,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -60,18 +62,27 @@ impl Server {
         });
         Self {
             address,
+            projects: Mutex::default(),
             stop: Some(stop),
             worker: Some(worker),
         }
     }
 
     fn project(&self, id: &str) -> RemoteBackend {
-        RemoteBackend::new(format!("http://{}", self.address), id, TOKEN).unwrap()
+        self.projects
+            .lock()
+            .unwrap()
+            .entry(id.into())
+            .or_insert_with(|| {
+                RemoteBackend::new(format!("http://{}", self.address), id, TOKEN).unwrap()
+            })
+            .clone()
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
+        self.projects.get_mut().unwrap().clear();
         let _ = self.stop.take().unwrap().send(());
         self.worker.take().unwrap().join().unwrap();
     }
@@ -93,6 +104,8 @@ struct GatewayState {
     lose: Option<&'static str>,
     busy: bool,
     fail_reply: bool,
+    reset_put: Option<TaskUid>,
+    resets: usize,
     warn_unrecorded: bool,
     gate: Option<Gate>,
     stop: bool,
@@ -120,6 +133,8 @@ impl Gateway {
             lose: None,
             busy: false,
             fail_reply: false,
+            reset_put: None,
+            resets: 0,
             warn_unrecorded: false,
             gate: None,
             stop: false,
@@ -127,11 +142,13 @@ impl Gateway {
         let shared = state.clone();
         let worker = thread::spawn(move || {
             let mut connections = Vec::new();
+            let upstream = Arc::new(Mutex::new(Vec::new()));
             while !shared.lock().unwrap().stop {
                 match listener.accept() {
                     Ok((socket, _)) => {
                         let state = shared.clone();
-                        connections.push(thread::spawn(move || relay(socket, &state)));
+                        let upstream = upstream.clone();
+                        connections.push(thread::spawn(move || relay(socket, &state, &upstream)));
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::park_timeout(Duration::from_millis(2));
@@ -205,7 +222,11 @@ impl Drop for Gateway {
     }
 }
 
-fn relay(mut socket: TcpStream, shared: &Mutex<GatewayState>) {
+fn relay(
+    mut socket: TcpStream,
+    shared: &Mutex<GatewayState>,
+    upstream: &Mutex<Vec<(SocketAddr, BufReader<TcpStream>)>>,
+) {
     socket.set_nonblocking(false).unwrap();
     socket.set_read_timeout(Some(DEADLINE)).unwrap();
     socket.set_write_timeout(Some(DEADLINE)).unwrap();
@@ -234,13 +255,18 @@ fn relay(mut socket: TcpStream, shared: &Mutex<GatewayState>) {
             request.extend_from_slice(line.as_bytes());
         }
     }
-    request.extend_from_slice(b"Connection: close\r\n\r\n");
+    let oversized = len > MAX_REQUEST_BODY;
+    if oversized {
+        request.extend_from_slice(b"Connection: close\r\n");
+    }
+    request.extend_from_slice(b"\r\n");
+    let header_len = request.len();
     let mut body = vec![0; len];
     if reader.read_exact(&mut body).is_err() {
         return;
     }
     request.extend(body);
-    let (address, gate, lose, busy, fail_reply, warn_unrecorded) = {
+    let (address, gate, lose, busy, fail_reply, reset, warn_unrecorded) = {
         let mut state = shared.lock().unwrap();
         state.requests += 1;
         let Some(address) = state.server else { return };
@@ -257,11 +283,33 @@ fn relay(mut socket: TcpStream, shared: &Mutex<GatewayState>) {
         }
         let busy = method == "PUT" && std::mem::take(&mut state.busy);
         let fail_reply = method == "PUT" && std::mem::take(&mut state.fail_reply);
+        let reset = method == "PUT"
+            && state
+                .reset_put
+                .as_ref()
+                .is_some_and(|uid| path.ends_with(uid.as_str()));
+        if reset {
+            state.resets += 1;
+        }
         let warn_unrecorded = method == "PUT" && std::mem::take(&mut state.warn_unrecorded);
-        (address, gate, lose, busy, fail_reply, warn_unrecorded)
+        (
+            address,
+            gate,
+            lose,
+            busy,
+            fail_reply,
+            reset,
+            warn_unrecorded,
+        )
     };
     if busy {
         error_response(&mut socket, 503, "the project is busy — try again");
+        return;
+    }
+    if reset {
+        SockRef::from(&socket)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
         return;
     }
     if let Some(gate) = &gate
@@ -270,9 +318,17 @@ fn relay(mut socket: TcpStream, shared: &Mutex<GatewayState>) {
     {
         return;
     }
-    let mut server = TcpStream::connect_timeout(&address, DEADLINE).unwrap();
-    server.set_read_timeout(Some(DEADLINE)).unwrap();
-    server.set_write_timeout(Some(DEADLINE)).unwrap();
+    let pooled = upstream.lock().unwrap().pop();
+    let mut server = match pooled {
+        Some((previous, server)) if previous == address => server,
+        _ => {
+            let stream = TcpStream::connect_timeout(&address, DEADLINE)
+                .unwrap_or_else(|error| panic!("test server connect for {method} {path}: {error}"));
+            stream.set_read_timeout(Some(DEADLINE)).unwrap();
+            stream.set_write_timeout(Some(DEADLINE)).unwrap();
+            BufReader::new(stream)
+        }
+    };
     {
         let mut state = shared.lock().unwrap();
         if method != "GET" {
@@ -281,19 +337,25 @@ fn relay(mut socket: TcpStream, shared: &Mutex<GatewayState>) {
             state.scans += 1;
         }
     }
-    server.write_all(&request).unwrap();
+    // The oversized request's Content-Length is enough to get the server's 413.
+    let forwarded = if oversized {
+        &request[..header_len]
+    } else {
+        &request
+    };
+    server
+        .get_mut()
+        .write_all(forwarded)
+        .unwrap_or_else(|error| panic!("test server write for {method} {path}: {error}"));
     let mut replied = Vec::new();
-    server.read_to_end(&mut replied).unwrap();
+    let reuse = read_reply(&mut server, &mut replied)
+        .unwrap_or_else(|error| panic!("test server reply for {method} {path}: {error}"));
+    if reuse && !oversized {
+        upstream.lock().unwrap().push((address, server));
+        append_header(&mut replied, b"Connection: close\r\n");
+    }
     if warn_unrecorded {
-        let header = replied
-            .windows(4)
-            .position(|bytes| bytes == b"\r\n\r\n")
-            .unwrap()
-            + 2;
-        replied.splice(
-            header..header,
-            b"x-cadet-unrecorded: true\r\n".iter().copied(),
-        );
+        append_header(&mut replied, b"x-cadet-unrecorded: true\r\n");
     }
     if lose || fail_reply {
         assert!(
@@ -322,6 +384,46 @@ fn relay(mut socket: TcpStream, shared: &Mutex<GatewayState>) {
     let _ = socket.write_all(&replied);
 }
 
+fn append_header(response: &mut Vec<u8>, line: &[u8]) {
+    let end = response
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .unwrap()
+        + 2;
+    response.splice(end..end, line.iter().copied());
+}
+
+fn read_reply(reader: &mut BufReader<TcpStream>, response: &mut Vec<u8>) -> std::io::Result<bool> {
+    let mut length = None;
+    let mut closes = false;
+    loop {
+        let start = response.len();
+        if reader.read_until(b'\n', response)? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        let line = &response[start..];
+        if line == b"\r\n" {
+            break;
+        }
+        let lower = String::from_utf8_lossy(line).to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("content-length:") {
+            length = value.trim().parse::<u64>().ok();
+        }
+        if lower.trim_end() == "connection: close" {
+            closes = true;
+        }
+    }
+    if let Some(length) = length {
+        if reader.take(length).read_to_end(response)? as u64 != length {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+    } else if !response.starts_with(b"HTTP/1.1 204") && !response.starts_with(b"HTTP/1.1 304") {
+        reader.read_to_end(response)?;
+        closes = true;
+    }
+    Ok(!closes)
+}
+
 fn error_response(socket: &mut TcpStream, status: u16, message: &str) {
     let body = serde_json::json!({ "code": "internal", "message": message }).to_string();
     write!(
@@ -338,10 +440,10 @@ fn pass_gate(gate: &Gate) -> bool {
 }
 
 struct Fixture {
+    gateway: Gateway,
+    server: Server,
     client: tempfile::TempDir,
     storage: tempfile::TempDir,
-    server: Server,
-    gateway: Gateway,
 }
 
 impl Fixture {
@@ -451,6 +553,22 @@ type = "list<string>"
         let (_, other) = config.split_once("[projects.other]").unwrap();
         fs::write(path, format!("[projects.other]{other}")).unwrap();
         config
+    }
+
+    fn refuse_write_connection(&mut self, method: &'static str, path: &str, now: Timestamp) {
+        let (arrived, proceed) = self.gateway.gate(method, path, true);
+        let mut sender = Sender::start(self, now);
+        arrived.recv_timeout(DEADLINE).unwrap();
+        let address = self.gateway.address;
+        self.gateway.stop_listening();
+        until(|| {
+            TcpStream::connect_timeout(&address, Duration::from_millis(100))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
+        });
+        proceed.send(true).unwrap();
+        sender.asserts_step(SyncStep::Progress);
+        self.gateway = Gateway::listen(TcpListener::bind(address).unwrap());
+        self.gateway.route(&self.server);
     }
 
     fn task(&self, uid: &TaskUid) -> Task {
@@ -621,10 +739,7 @@ fn lose_once(fixture: &Fixture, change: TaskChange, method: &'static str, observ
     fixture.enqueue("work", change);
     let before = fixture.gateway.writes().len();
     fixture.gateway.lose_answer(method);
-    assert!(matches!(
-        fixture.step("work", later(10)),
-        SyncStep::RetryAt(_)
-    ));
+    assert_eq!(fixture.step("work", later(10)), SyncStep::Progress);
     observed();
     fixture.gateway.route(&fixture.server);
     assert_eq!(fixture.step("work", later(20)), SyncStep::Progress);
@@ -955,10 +1070,7 @@ fn refused_writes_and_a_deleted_task_report_problems() {
         let disappeared = draft("created, then deleted");
         let id = fixture.enqueue("work", TaskChange::create(disappeared.clone()));
         fixture.gateway.lose_answer("PUT");
-        assert!(matches!(
-            fixture.step("work", later(102)),
-            SyncStep::RetryAt(_)
-        ));
+        assert_eq!(fixture.step("work", later(102)), SyncStep::Progress);
         let saved = fixture.task(&disappeared.uid);
         fixture
             .server
@@ -1352,23 +1464,11 @@ fn an_uncertain_edit_rebases_after_an_independent_edit_and_retains_a_revert() {
             task.title = "kept after a refused connection".into()
         }),
     );
-    let (arrived, proceed) = fixture.gateway.gate("GET", original.uid.as_str(), true);
-    let mut sender = Sender::start(&fixture, later(140));
-    arrived.recv_timeout(DEADLINE).unwrap();
-    let address = fixture.gateway.address;
-    fixture.gateway.stop_listening();
-    until(|| {
-        TcpStream::connect_timeout(&address, Duration::from_millis(100))
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
-    });
-    proceed.send(true).unwrap();
-    sender.asserts_step(SyncStep::RetryAt(later(141).as_millisecond()));
+    fixture.refuse_write_connection("GET", original.uid.as_str(), later(140));
     external_edit(&fixture, &updated, |task| task.updated = later(142));
     let touched = fixture.task(&original.uid);
     assert_eq!(touched.updated, later(142));
     assert_eq!(revision(&touched), revision(&updated));
-    fixture.gateway = Gateway::listen(TcpListener::bind(address).unwrap());
-    fixture.gateway.route(&fixture.server);
     assert_eq!(fixture.step("work", later(143)), SyncStep::Progress);
     let updated = fixture.task(&original.uid);
     assert_eq!(updated.title, "kept after a refused connection");
@@ -1379,10 +1479,7 @@ fn an_uncertain_edit_rebases_after_an_independent_edit_and_retains_a_revert() {
         edit(&updated, |task| task.title = "sent once".into()),
     );
     fixture.gateway.lose_answer("PUT");
-    assert!(matches!(
-        fixture.step("work", later(150)),
-        SyncStep::RetryAt(_)
-    ));
+    assert_eq!(fixture.step("work", later(150)), SyncStep::Progress);
     let saved = fixture.task(&original.uid);
     assert_eq!(saved.title, "sent once");
     external_edit(&fixture, &saved, |task| {
@@ -1441,10 +1538,7 @@ fn rejected_preconditions_rebase_and_later_list_edits_do_not_erase_a_problem() {
         edit(&base, |task| task.tags.push("reverted".into())),
     );
     fixture.gateway.lose_answer("PUT");
-    assert!(matches!(
-        fixture.step("work", later(150)),
-        SyncStep::RetryAt(_)
-    ));
+    assert_eq!(fixture.step("work", later(150)), SyncStep::Progress);
     let sent = fixture.task(&uid);
     external_edit(&fixture, &sent, |task| {
         task.tags = base.tags.clone();
@@ -1663,10 +1757,7 @@ fn exercise_project_pause(
     }
     let before = fixture.gateway.writes().len();
     fixture.gateway.lose_answer("PUT");
-    assert_eq!(
-        fixture.step("work", later(10)),
-        SyncStep::RetryAt(later(11).as_millisecond())
-    );
+    assert_eq!(fixture.step("work", later(10)), SyncStep::Progress);
     assert_eq!(fixture.task(&tasks[0].uid).title, titles[&tasks[0].uid]);
     fixture.gateway.route(&fixture.server);
     block();
@@ -1681,7 +1772,7 @@ fn exercise_project_pause(
         }
         assert!(queue.problems().unwrap().is_empty());
     };
-    for (now, next) in [(11, 13), (13, 17)] {
+    for (now, next) in [(11, 12), (12, 14)] {
         let step = fixture.step("work", later(now));
         let SyncStep::Blocked { reason, retry_at } = step else {
             panic!("expected a paused project, got {step:?}");
@@ -1699,9 +1790,9 @@ fn exercise_project_pause(
 
     unblock();
     for _ in &tasks {
-        assert_eq!(fixture.step("work", later(17)), SyncStep::Progress);
+        assert_eq!(fixture.step("work", later(14)), SyncStep::Progress);
     }
-    assert_eq!(fixture.step("work", later(17)), SyncStep::Idle);
+    assert_eq!(fixture.step("work", later(14)), SyncStep::Idle);
     let queue = fixture.queue();
     assert!(queue.problems().unwrap().is_empty());
     let writes = fixture.gateway.writes();
@@ -1759,15 +1850,11 @@ fn retry_recovers_the_recorded_creation_after_the_project_is_shared_again() {
         let task = draft("created once");
         let id = fixture.enqueue("work", TaskChange::create(task.clone()));
         fixture.gateway.state.lock().unwrap().fail_reply = true;
-        let step = fixture.step("work", later(10));
-        let SyncStep::Blocked { reason, retry_at } = step else {
-            panic!("expected a paused project, got {step:?}");
-        };
-        assert!(
-            reason.contains("temporarily unavailable after writing"),
-            "{reason}"
+        assert_eq!(fixture.step("work", later(10)), SyncStep::Progress);
+        assert_eq!(
+            fixture.step("work", later(10)),
+            SyncStep::RetryAt(later(11).as_millisecond())
         );
-        assert_eq!(retry_at, later(11).as_millisecond());
         let key = fixture.task(&task.uid).key;
         fixture.gateway.route(&fixture.server);
 
@@ -1810,6 +1897,15 @@ fn retry_keeps_the_first_reservation_if_the_project_is_hidden_during_the_write()
     fixture.gateway.route(&fixture.server);
     let task = draft("keep the reserved number");
     let id = fixture.enqueue("work", TaskChange::create(task.clone()));
+    fixture.enqueue(
+        "work",
+        edit(&task, |task| {
+            task.title = "later edit after unsharing".into()
+        }),
+    );
+    let mut child = draft("link to the pending creation");
+    child.parent = Some(task.uid.clone());
+    fixture.enqueue("other", TaskChange::create(child.clone()));
     let (arrived, proceed) = fixture.gateway.gate("PUT", task.uid.as_str(), false);
     let mut sender = Sender::start(&fixture, later(10));
     arrived.recv_timeout(DEADLINE).unwrap();
@@ -1822,15 +1918,32 @@ fn retry_keeps_the_first_reservation_if_the_project_is_hidden_during_the_write()
     assert_eq!(problems.len(), 1);
     assert_eq!(problems[0].id, id);
     assert_eq!(problems[0].retry_action, Some(ProblemResolution::Retry));
+    assert_eq!(fixture.step("work", later(10)), SyncStep::WaitingForLink);
+    assert_eq!(fixture.step("other", later(10)), SyncStep::WaitingForLink);
+    assert_eq!(queue.problems().unwrap().len(), 1);
     fs::write(fixture.storage.path().join("config.toml"), config).unwrap();
     assert_eq!(
         queue.resolve(&id, ProblemResolution::Retry).unwrap(),
         Some(id)
     );
     assert_eq!(fixture.step("work", later(11)), SyncStep::Progress);
+    assert_eq!(fixture.step("work", later(11)), SyncStep::Progress);
+    assert_eq!(fixture.step("other", later(11)), SyncStep::Progress);
     assert_eq!(fixture.step("work", later(11)), SyncStep::Idle);
     assert!(queue.problems().unwrap().is_empty());
-    assert_eq!(fixture.task(&task.uid).key.number, 1);
+    let saved = fixture.task(&task.uid);
+    assert_eq!(saved.key.number, 1);
+    assert_eq!(saved.title, "later edit after unsharing");
+    assert_eq!(
+        fixture
+            .server
+            .project("other")
+            .get(child.uid)
+            .unwrap()
+            .unwrap()
+            .parent,
+        Some(task.uid)
+    );
     assert_eq!(
         fixture
             .gateway
@@ -1838,8 +1951,39 @@ fn retry_keeps_the_first_reservation_if_the_project_is_hidden_during_the_write()
             .iter()
             .map(|request| request.split_whitespace().next().unwrap())
             .collect::<Vec<_>>(),
-        ["POST", "PUT", "PUT"]
+        ["POST", "PUT", "PUT", "PUT", "POST", "PUT"]
     );
+}
+
+#[test]
+fn a_workflow_refusal_after_a_confirmed_unsent_creation_can_be_retried() {
+    let mut fixture = Fixture::new(BackendKind::LocalDb);
+    fixture.gateway.route(&fixture.server);
+    let mut task = draft("creation without a hold reason");
+    task.state = "blocked".into();
+    let id = fixture.enqueue("work", TaskChange::create(task.clone()));
+    fixture.refuse_write_connection("POST", "/next-key", later(10));
+    assert_eq!(fixture.step("work", later(11)), SyncStep::Progress);
+
+    let queue = fixture.queue();
+    let issues = queue.problems().unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].id, id);
+    assert_eq!(issues[0].retry_action, Some(ProblemResolution::Retry));
+    assert!(issues[0].reason.contains("hold_reason"));
+    let path = fixture.storage.path().join("work.toml");
+    let updated = fs::read_to_string(&path)
+        .unwrap()
+        .replace("require_hold_reason = true", "require_hold_reason = false");
+    fs::write(path, updated).unwrap();
+    assert_eq!(
+        queue.resolve(&id, ProblemResolution::Retry).unwrap(),
+        Some(id)
+    );
+    assert_eq!(fixture.step("work", later(12)), SyncStep::Progress);
+    assert_eq!(fixture.step("work", later(12)), SyncStep::Idle);
+    assert!(queue.problems().unwrap().is_empty());
+    assert_eq!(fixture.task(&task.uid).key.number, 1);
 }
 
 #[test]
@@ -1866,6 +2010,141 @@ fn an_oversized_edit_becomes_a_problem_and_the_next_change_proceeds() {
     assert_eq!(fixture.step("work", later(10)), SyncStep::Progress);
     assert_eq!(fixture.step("work", later(10)), SyncStep::Idle);
     assert_eq!(fixture.task(&second.uid).title, "kept going");
+}
+
+#[test]
+fn repeated_write_resets_pause_only_that_change_and_retry_starts_over() {
+    let fixture = Fixture::new(BackendKind::LocalDb);
+    fixture.gateway.route(&fixture.server);
+    let task = fixture.create("work", draft("server title"));
+    let second = fixture.create("work", draft("second"));
+    let third = fixture.create("work", draft("third"));
+    let id = fixture.enqueue(
+        "work",
+        edit(&task, |task| task.title = "queued title".into()),
+    );
+    fixture.enqueue(
+        "work",
+        edit(&second, |task| task.title = "second saved".into()),
+    );
+    fixture.enqueue(
+        "work",
+        edit(&third, |task| task.title = "third saved".into()),
+    );
+    let before = fixture.gateway.writes().len();
+    fixture.gateway.state.lock().unwrap().reset_put = Some(task.uid.clone());
+
+    assert_eq!(fixture.step("work", later(10)), SyncStep::Progress);
+    assert_eq!(fixture.step("work", later(10)), SyncStep::Progress);
+    assert_eq!(fixture.step("work", later(10)), SyncStep::Progress);
+    assert_eq!(fixture.task(&second.uid).title, "second saved");
+    assert_eq!(fixture.task(&third.uid).title, "third saved");
+    fixture.enqueue(
+        "work",
+        edit(&task, |task| task.tags.push("later edit".into())),
+    );
+    assert_eq!(
+        fixture.step("work", later(10)),
+        SyncStep::RetryAt(later(11).as_millisecond())
+    );
+
+    for (now, next) in [(11, 13), (13, 17), (17, 25), (25, 41), (41, 73), (73, 133)] {
+        assert_eq!(fixture.step("work", later(now)), SyncStep::Progress);
+        let step = fixture.step("work", later(now));
+        assert_eq!(
+            step,
+            SyncStep::RetryAt(later(next).as_millisecond()),
+            "after retry at {now}, {} resets, problems {:?}",
+            fixture.gateway.state.lock().unwrap().resets,
+            fixture.queue().problems().unwrap()
+        );
+        assert!(fixture.queue().problems().unwrap().is_empty());
+    }
+
+    assert_eq!(fixture.step("work", later(133)), SyncStep::Progress);
+    assert_eq!(fixture.gateway.state.lock().unwrap().resets, 8);
+    assert_eq!(fixture.task(&task.uid).title, "server title");
+    assert!(fixture.task(&task.uid).tags.is_empty());
+    let queue = fixture.queue();
+    let problems = queue.problems().unwrap();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].id, id);
+    assert_eq!(problems[0].retry_action, Some(ProblemResolution::Retry));
+    assert!(
+        problems[0]
+            .reason
+            .starts_with("the server did not confirm this change after several attempts.")
+    );
+    assert!(
+        problems[0]
+            .reason
+            .contains("The last error was backend unavailable:"),
+        "{}",
+        problems[0].reason
+    );
+
+    fixture.gateway.state.lock().unwrap().reset_put = None;
+    assert_eq!(fixture.step("work", later(134)), SyncStep::Progress);
+    assert_eq!(fixture.task(&task.uid).tags, ["later edit"]);
+    assert_eq!(
+        queue.resolve(&id, ProblemResolution::Retry).unwrap(),
+        Some(id)
+    );
+    fixture.gateway.state.lock().unwrap().reset_put = Some(task.uid.clone());
+    assert_eq!(fixture.step("work", later(135)), SyncStep::Progress);
+    assert_eq!(
+        fixture.step("work", later(135)),
+        SyncStep::RetryAt(later(136).as_millisecond())
+    );
+    assert!(queue.problems().unwrap().is_empty());
+
+    fixture.gateway.state.lock().unwrap().reset_put = None;
+    assert_eq!(fixture.step("work", later(136)), SyncStep::Progress);
+    assert_eq!(fixture.step("work", later(136)), SyncStep::Idle);
+    let saved = fixture.task(&task.uid);
+    assert_eq!(saved.title, "queued title");
+    assert_eq!(saved.tags, ["later edit"]);
+    assert_eq!(fixture.gateway.writes().len(), before + 4);
+}
+
+#[test]
+fn confirmed_unsent_connections_count_three_toward_the_write_limit() {
+    let mut fixture = Fixture::new(BackendKind::LocalDb);
+    fixture.gateway.route(&fixture.server);
+    let task = fixture.create("work", draft("connection refused title"));
+    let id = fixture.enqueue(
+        "work",
+        edit(&task, |task| task.title = "queued title".into()),
+    );
+    for (now, next) in [(10, 11), (11, 19)] {
+        fixture.refuse_write_connection("GET", task.uid.as_str(), later(now));
+        assert_eq!(
+            fixture.step("work", later(now)),
+            SyncStep::RetryAt(later(next).as_millisecond())
+        );
+        assert!(fixture.queue().problems().unwrap().is_empty());
+    }
+    fixture.refuse_write_connection("GET", task.uid.as_str(), later(19));
+    let queue = fixture.queue();
+    let problems = queue.problems().unwrap();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].id, id);
+    assert_eq!(problems[0].retry_action, Some(ProblemResolution::Retry));
+    assert!(
+        problems[0]
+            .reason
+            .contains("backend unavailable before sending the write")
+    );
+
+    external_edit(&fixture, &task, |task| task.updated = later(20));
+    assert_eq!(
+        queue.resolve(&id, ProblemResolution::Retry).unwrap(),
+        Some(id)
+    );
+    assert_eq!(fixture.step("work", later(21)), SyncStep::Progress);
+    assert_eq!(fixture.step("work", later(21)), SyncStep::Idle);
+    assert_eq!(fixture.task(&task.uid).title, "queued title");
+    assert_eq!(fixture.gateway.writes().len(), 1);
 }
 
 #[test]
