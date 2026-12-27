@@ -11,6 +11,7 @@ pub mod fieldparse;
 pub mod filter;
 pub mod hierarchy;
 pub mod identity;
+pub mod merge;
 pub mod model;
 pub mod validate;
 pub use backend::*;

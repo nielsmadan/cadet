@@ -58,6 +58,8 @@ These items are current limitations, not implemented behavior.
 
 ## Backend parity
 
+- Queued writes require a named source that enforces configured-project workflow checks.
+- After a lost write response, recovery may repeat an edit if a revert restores the previous timestamp or also changes another field, a deletion if server-side `undo` on a Markdown project restores the original task exactly, or a creation if the task was deleted while its original key reservation still existed.
 - The backends round-trip a padded title, an empty tag and a blank `due` differently: Markdown trims every frontmatter scalar, drops an empty list item and reads a blank `due` as none, while `local-db` and `remote` keep all three. The CLI's own trimming hides this, and the conformance suite asserts neither way (`assert_round_trip` in `crates/core/src/conformance.rs`).
 - `Backend::save_project` is implemented on `remote`, but still returns `Unsupported` on `markdown` and `local-db` (the CLI rewrites local `project.toml` files directly through `render_project_toml` in `crates/cli/src/project.rs`).
 - On `remote` with a standalone server, `claim` and dependency-aware writes verify prerequisite state against a snapshot before issuing a conditional `put` on the target task. A narrow cross-task TOCTOU window remains if another client reopens a prerequisite between the snapshot check and the `put`, because the server's revision check guards only the target task.

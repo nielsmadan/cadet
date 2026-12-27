@@ -4,6 +4,7 @@ mod edit;
 mod error;
 mod names;
 mod open;
+pub mod outbox;
 
 pub use cadet_backend_remote::RemoteBackend;
 pub use discover::{

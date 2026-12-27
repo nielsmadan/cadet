@@ -9,13 +9,16 @@ cadet-backend-remote = { path = "../backend-remote" }
 cadet-core = { path = "../core" }
 cadet-registry = { path = "../registry" }
 cadet-store-sqlite = { path = "../store-sqlite" }
+jiff.workspace = true
+rusqlite.workspace = true
 thiserror.workspace = true
 toml_edit.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+cadet-backend-local-db = { path = "../backend-local-db" }
 cadet-server = { path = "../server" }
-rusqlite.workspace = true
 serde_json.workspace = true
+socket2 = "0.6"
 tempfile = "3"
 tokio.workspace = true

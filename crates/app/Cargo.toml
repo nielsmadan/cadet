@@ -7,17 +7,18 @@ version.workspace = true
 blake3.workspace = true
 cadet-core = { path = "../core" }
 cadet-backend-markdown = { path = "../backend-markdown" }
+cadet-remote-protocol = { path = "../remote-protocol" }
 cadet-store-sqlite = { path = "../store-sqlite" }
 jiff.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
 proptest = "1"
 cadet-backend-local-db = { path = "../backend-local-db" }
-rusqlite.workspace = true

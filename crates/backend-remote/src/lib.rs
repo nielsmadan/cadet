@@ -67,6 +67,7 @@ pub struct RemoteBackend {
     read_timeout: Option<Duration>,
     last_scan_meta: Arc<Mutex<cadet_core::ScanSubTaskMeta>>,
     display_key: Option<DisplayKey>,
+    queued_errors: bool,
 }
 
 type DisplayKey = Arc<dyn Fn(&TaskKey) -> String + Send + Sync>;
@@ -160,6 +161,7 @@ impl RemoteServer {
             read_timeout: None,
             last_scan_meta: Arc::default(),
             display_key: None,
+            queued_errors: false,
         })
     }
 
@@ -329,6 +331,27 @@ impl RemoteBackend {
         self.server.label_messages = true;
         self.display_key = Some(Arc::new(display_key));
         self
+    }
+
+    pub fn with_queued_errors(mut self) -> Self {
+        self.queued_errors = true;
+        self
+    }
+
+    fn write_may_have_reached_server(&self, error: &ureq::Error) -> bool {
+        let refused = self.queued_errors
+            && matches!(error, ureq::Error::Io(error)
+                if error.kind() == std::io::ErrorKind::ConnectionRefused);
+        !refused && may_have_reached_server(error)
+    }
+
+    fn unsent_write_error(&self, error: BackendError) -> BackendError {
+        match error {
+            BackendError::Unavailable(reason) if self.queued_errors => {
+                BackendError::WriteUnsent(reason)
+            }
+            other => other,
+        }
     }
 
     fn uncertain_put(&self, error: BackendError, key: &TaskKey) -> BackendError {
@@ -680,6 +703,9 @@ impl RemoteBackend {
             {
                 return Ok(None);
             }
+            if self.queued_errors {
+                return Err(self.classify_error_status(status, &bytes, false));
+            }
             return Err(BackendError::NotFound);
         }
         if !(200..=299).contains(&status) {
@@ -730,6 +756,9 @@ impl RemoteBackend {
     }
 
     fn classify_delete_404(&self, body: &[u8]) -> BackendError {
+        if self.queued_errors {
+            return self.classify_error_status(404, body, false);
+        }
         let parsed = serde_json::from_slice::<ErrorResponse>(body).ok();
         match parsed {
             Some(err) if err.code == ErrorCode::NotFound => BackendError::NotFound,
@@ -752,6 +781,9 @@ impl RemoteBackend {
                 .is_some_and(|err| err.code == ErrorCode::ProjectNotFound)
         {
             self.clear_cached_config();
+            if self.queued_errors {
+                return BackendError::ProjectNotShared;
+            }
         }
         if status == 400 && is_config {
             return BackendError::MalformedProjectConfig {
@@ -762,7 +794,35 @@ impl RemoteBackend {
                 ),
             };
         }
-        self.server.error_for_status(status, body)
+        let error = self.server.error_for_status(status, body);
+        if !self.queued_errors {
+            return error;
+        }
+        match (status, error) {
+            (503, BackendError::ProjectUnavailable(_))
+                if parsed.as_ref().is_some_and(|err| {
+                    matches!(
+                        err.message.as_str(),
+                        "the project is busy — try again"
+                            | "the client disconnected before the write started"
+                    )
+                }) =>
+            {
+                BackendError::ProjectBusy
+            }
+            (500..=599, BackendError::Unavailable(reason)) => {
+                BackendError::ProjectUnavailable(reason)
+            }
+            (400 | 409 | 413 | 422, BackendError::Io(reason)) => BackendError::Refused(reason),
+            (404, BackendError::NotFound)
+                if parsed
+                    .as_ref()
+                    .is_none_or(|err| err.code != ErrorCode::NotFound) =>
+            {
+                BackendError::Io(self.server.format_fallback_message(status, body))
+            }
+            (_, error) => error,
+        }
     }
 }
 
@@ -867,15 +927,18 @@ impl Backend for RemoteBackend {
         let mut resp = match req.send_json(&body) {
             Ok(resp) => resp,
             Err(err) => {
-                let uncertain = may_have_reached_server(&err);
+                let uncertain = self.write_may_have_reached_server(&err);
                 let mapped = self.server.map_transport_error(err);
-                if uncertain {
-                    if let Some(rev) = self.confirm_put(&task, is_transfer) {
-                        return Ok(rev);
-                    }
-                    return Err(self.uncertain_put(mapped, &task.key));
+                if !uncertain {
+                    return Err(self.unsent_write_error(mapped));
                 }
-                return Err(mapped);
+                if self.queued_errors {
+                    return Err(mapped);
+                }
+                if let Some(rev) = self.confirm_put(&task, is_transfer) {
+                    return Ok(rev);
+                }
+                return Err(self.uncertain_put(mapped, &task.key));
             }
         };
 
@@ -883,7 +946,7 @@ impl Backend for RemoteBackend {
         if !(200..=299).contains(&status) {
             let bytes = read_error_body(&mut resp);
             let mapped = self.classify_error_status(status, &bytes, false);
-            if status == 500 || (502..=504).contains(&status) {
+            if !self.queued_errors && (status == 500 || (502..=504).contains(&status)) {
                 if let Some(rev) = self.confirm_put(&task, is_transfer) {
                     return Ok(rev);
                 }
@@ -898,12 +961,13 @@ impl Backend for RemoteBackend {
         self.note_unrecorded(&resp);
         match self.server.read_json::<PutTaskResponse>(resp) {
             Ok(payload) => Ok(Revision::from_raw(payload.revision)),
-            Err(mapped) => {
+            Err(mapped) if !self.queued_errors => {
                 if let Some(rev) = self.confirm_put(&task, is_transfer) {
                     return Ok(rev);
                 }
                 Err(self.uncertain_put(mapped, &task.key))
             }
+            Err(mapped) => Err(mapped),
         }
     }
 
@@ -1186,15 +1250,18 @@ impl RemoteBackend {
         let mut resp = match req.call() {
             Ok(resp) => resp,
             Err(err) => {
-                let uncertain = may_have_reached_server(&err);
+                let uncertain = self.write_may_have_reached_server(&err);
                 let mapped = self.server.map_transport_error(err);
-                if uncertain {
-                    if self.confirm_delete(&uid) {
-                        return Ok(());
-                    }
-                    return Err(uncertain_delete_error(mapped));
+                if !uncertain {
+                    return Err(self.unsent_write_error(mapped));
                 }
-                return Err(mapped);
+                if self.queued_errors {
+                    return Err(mapped);
+                }
+                if self.confirm_delete(&uid) {
+                    return Ok(());
+                }
+                return Err(uncertain_delete_error(mapped));
             }
         };
         let status = resp.status().as_u16();
@@ -1204,7 +1271,7 @@ impl RemoteBackend {
                 return Err(self.classify_delete_404(&bytes));
             }
             let mapped = self.classify_error_status(status, &bytes, false);
-            if status == 500 || (502..=504).contains(&status) {
+            if !self.queued_errors && (status == 500 || (502..=504).contains(&status)) {
                 if self.confirm_delete(&uid) {
                     return Ok(());
                 }
