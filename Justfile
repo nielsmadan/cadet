@@ -94,7 +94,7 @@ build-release *targets:
 check-dist binaries="binaries":
     #!/usr/bin/env bash
     set -euo pipefail
-    expected="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+    expected="$(python3 scripts/build_version.py)"
     CADET_RELEASE_EXPECTED_VERSION="$expected" bash scripts/build-release.sh --binaries "$1"
     echo "dist verified at version $expected"
 

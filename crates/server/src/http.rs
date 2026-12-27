@@ -254,7 +254,7 @@ async fn healthz(State(state): State<AppState>) -> Result<Json<HealthResponse>, 
     }
     Ok(Json(HealthResponse {
         status: "ok".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: env!("CADET_VERSION").into(),
     }))
 }
 
