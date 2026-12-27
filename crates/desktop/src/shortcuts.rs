@@ -39,8 +39,7 @@ use crate::remote::RemoteProblem;
 use crate::service::{TaskDetailData, TaskRef, TaskRow, project_display_name};
 use crate::state::{AppModel, Route, SmartView, allowed_transitions};
 use crate::theme::CadetPalette;
-use crate::views::sources::SourcesView;
-use crate::window::CadetWindow;
+use crate::views::sources::{SourceActions, SourceList, SourcesView};
 
 pub const CTX_APP: &str = "cadet.app";
 pub const CTX_LIST: &str = "cadet.list";
@@ -1329,19 +1328,23 @@ impl SecondaryWindowSlot {
     }
 }
 
-pub type ThemeModeGetter = Rc<dyn Fn(&App) -> ThemeMode>;
+#[derive(Default, PartialEq)]
+pub struct SettingsData {
+    pub theme_mode: ThemeMode,
+    pub persistence_notice: Option<String>,
+    pub global_error: Option<String>,
+    pub sources: Option<SourceList>,
+}
+
 pub type ThemeModeSetter = Rc<dyn Fn(ThemeMode, &mut App)>;
 pub type HintsToggleHandler = Rc<dyn Fn(bool, &mut App)>;
-pub type NoticeGetter = Rc<dyn Fn(&App) -> Option<String>>;
 
 #[derive(Clone)]
 pub struct SettingsCallbacks {
-    pub get_theme_mode: ThemeModeGetter,
+    pub data: Entity<SettingsData>,
     pub set_theme_mode: ThemeModeSetter,
     pub set_hints_enabled: HintsToggleHandler,
-    pub get_persistence_notice: NoticeGetter,
-    pub get_global_activator_error: NoticeGetter,
-    pub cadet: WeakEntity<CadetWindow>,
+    pub source_actions: SourceActions,
 }
 
 pub struct SettingsWindow {
@@ -1385,7 +1388,10 @@ impl SettingsWindow {
             }
             cx.notify();
         });
-        let sources_view = cx.new(|cx| SourcesView::new(callbacks.cadet.clone(), cx));
+        let data_sub = cx.observe(&callbacks.data, |_, _, cx| cx.notify());
+        let sources_view = cx.new(|cx| {
+            SourcesView::new(callbacks.data.clone(), callbacks.source_actions.clone(), cx)
+        });
         Self {
             registry,
             preferences_view,
@@ -1393,7 +1399,7 @@ impl SettingsWindow {
             shows_sources: false,
             callbacks,
             last_hints_enabled,
-            _subscriptions: vec![reg_sub],
+            _subscriptions: vec![reg_sub, data_sub],
         }
     }
 
@@ -1455,9 +1461,10 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme_mode = (self.callbacks.get_theme_mode)(cx);
-        let persistence_notice = (self.callbacks.get_persistence_notice)(cx);
-        let global_error = (self.callbacks.get_global_activator_error)(cx);
+        let data = self.callbacks.data.read(cx);
+        let theme_mode = data.theme_mode;
+        let persistence_notice = data.persistence_notice.clone();
+        let global_error = data.global_error.clone();
         let theme_idx = match theme_mode {
             ThemeMode::System => 0,
             ThemeMode::Dark => 1,
@@ -1568,6 +1575,7 @@ impl Render for SettingsWindow {
 pub struct SettingsWindowController {
     slot: Rc<RefCell<SecondaryWindowSlot>>,
     active_view: Rc<RefCell<Option<WeakEntity<SettingsWindow>>>>,
+    data: RefCell<Option<WeakEntity<SettingsData>>>,
     _close_sub: Subscription,
 }
 
@@ -1587,6 +1595,7 @@ impl SettingsWindowController {
         Self {
             slot,
             active_view,
+            data: RefCell::new(None),
             _close_sub: close_sub,
         }
     }
@@ -1597,6 +1606,19 @@ impl SettingsWindowController {
 
     pub fn active_view(&self) -> Option<Entity<SettingsWindow>> {
         self.active_view.borrow().as_ref().and_then(|w| w.upgrade())
+    }
+
+    pub(crate) fn update_data(&self, snapshot: impl FnOnce() -> SettingsData, cx: &mut App) {
+        let data = self.data.borrow().as_ref().and_then(WeakEntity::upgrade);
+        if let Some(data) = data {
+            data.update(cx, |data, cx| {
+                let next = snapshot();
+                if *data != next {
+                    *data = next;
+                    cx.notify();
+                }
+            });
+        }
     }
 
     pub fn source_changed(&self, name: String, result: Result<(), RemoteProblem>, cx: &mut App) {
@@ -1636,6 +1658,7 @@ impl SettingsWindowController {
         }
 
         *self.slot.borrow_mut() = SecondaryWindowSlot::Opening;
+        *self.data.borrow_mut() = Some(callbacks.data.downgrade());
         let bounds = Bounds::centered(None, size(px(820.0), px(620.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2199,25 +2222,44 @@ mod tests {
         let theme_mode = Rc::new(RefCell::new(ThemeMode::System));
         let hints_seen = Rc::new(RefCell::new(Vec::<bool>::new()));
 
-        let theme_get = Rc::clone(&theme_mode);
         let theme_set = Rc::clone(&theme_mode);
         let hints_cb = Rc::clone(&hints_seen);
         let callbacks = SettingsCallbacks {
-            get_theme_mode: Rc::new(move |_| *theme_get.borrow()),
+            data: cx.new(|_| SettingsData::default()),
             set_theme_mode: Rc::new(move |mode, _| *theme_set.borrow_mut() = mode),
             set_hints_enabled: Rc::new(move |enabled, _| hints_cb.borrow_mut().push(enabled)),
-            get_persistence_notice: Rc::new(|_| None),
-            get_global_activator_error: Rc::new(|_| None),
-            cadet: WeakEntity::new_invalid(),
+            source_actions: SourceActions {
+                save: Rc::new(|_, _| None),
+                remove: Rc::new(|_, _| false),
+                refresh: Rc::new(|_, _| {}),
+            },
         };
 
         let controller = cx.update(SettingsWindowController::new);
         cx.update(|cx| {
             controller.open_or_focus(runtime.registry.clone(), callbacks.clone(), None, cx);
+            controller.update_data(
+                || SettingsData {
+                    theme_mode: ThemeMode::Dark,
+                    ..SettingsData::default()
+                },
+                cx,
+            );
             controller.open_or_focus(runtime.registry.clone(), callbacks.clone(), None, cx);
         });
         cx.run_until_parked();
         assert_eq!(cx.read(|cx| cx.windows().len()), 1);
+        assert_eq!(
+            cx.read(|cx| controller
+                .active_view()
+                .unwrap()
+                .read(cx)
+                .callbacks
+                .data
+                .read(cx)
+                .theme_mode),
+            ThemeMode::Dark
+        );
         let first_handle = controller.slot().handle().expect("settings window open");
 
         cx.update(|cx| {
@@ -2295,12 +2337,14 @@ mod tests {
         let hints_seen = Rc::new(RefCell::new(Vec::<bool>::new()));
         let hints_cb = Rc::clone(&hints_seen);
         let callbacks = SettingsCallbacks {
-            get_theme_mode: Rc::new(|_| ThemeMode::System),
+            data: cx.new(|_| SettingsData::default()),
             set_theme_mode: Rc::new(|_, _| {}),
             set_hints_enabled: Rc::new(move |enabled, _| hints_cb.borrow_mut().push(enabled)),
-            get_persistence_notice: Rc::new(|_| None),
-            get_global_activator_error: Rc::new(|_| None),
-            cadet: WeakEntity::new_invalid(),
+            source_actions: SourceActions {
+                save: Rc::new(|_, _| None),
+                remove: Rc::new(|_, _| false),
+                refresh: Rc::new(|_, _| {}),
+            },
         };
         let mut settings_slot = None;
         let settings_handle = cx.add_window(|window, cx| {
