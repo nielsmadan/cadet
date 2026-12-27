@@ -76,10 +76,7 @@ pub fn sync_project(
             for warning in remote.warnings {
                 warn(&warning);
             }
-            Ok(remote
-                .backend
-                .with_unsent_write_errors()
-                .for_command(id.clone()))
+            Ok(remote.backend.with_queued_errors().for_command(id.clone()))
         },
         |backend| {
             let (reg, project) = current_project(outbox.home(), target)?;
@@ -87,9 +84,9 @@ pub fn sync_project(
                 .lock_tasks_for(&project, Duration::ZERO, |_| {})
                 .map_err(|err| {
                     if err.kind() == std::io::ErrorKind::TimedOut {
-                        BackendError::Unavailable(err.to_string())
+                        BackendError::ProjectBusy
                     } else {
-                        BackendError::Refused(err.to_string())
+                        BackendError::Io(err.to_string())
                     }
                 })?;
             let app = reg
@@ -109,9 +106,15 @@ fn current_project(
     home: &Path,
     queued: &OutboxProject,
 ) -> Result<(Registry, Project), BackendError> {
-    let reg = Registry::load_from(home.to_path_buf()).map_err(|err| {
-        BackendError::Refused(format!("the source configuration cannot be read: {err}"))
+    let reg = Registry::load_existing(home.to_path_buf()).map_err(|err| {
+        BackendError::Io(format!("the source configuration cannot be read: {err}"))
     })?;
+    if let Some(reason) = &reg.sources_error {
+        return Err(BackendError::Io(reason.clone()));
+    }
+    if reg.has_source(queued.source()) {
+        reg.source(queued.source()).map_err(BackendError::Io)?;
+    }
     let project = reg
         .source_project(queued.source(), queued.project())
         .map_err(BackendError::Refused)?;
@@ -137,7 +140,8 @@ fn source_error(error: SourceError) -> BackendError {
     match error {
         SourceError::Unreachable(reason) => BackendError::Unavailable(reason),
         SourceError::ProjectUnavailable(reason) => BackendError::ProjectUnavailable(reason),
-        other => BackendError::Refused(other.to_string()),
+        SourceError::NotServed(_) => BackendError::ProjectNotShared,
+        other => BackendError::Io(other.to_string()),
     }
 }
 
@@ -152,9 +156,9 @@ fn publish_error(error: AppError) -> BackendError {
                 )
             }) =>
         {
-            BackendError::Unavailable(error.to_string())
+            BackendError::ProjectBusy
         }
-        other => BackendError::Refused(other.to_string()),
+        other => BackendError::Io(other.to_string()),
     }
 }
 

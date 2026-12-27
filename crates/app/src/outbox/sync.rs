@@ -12,12 +12,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const REFRESH_BATCH_SIZE: usize = 16;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncStep {
     Idle,
     Busy,
     Progress,
     RetryAt(i64),
+    Blocked { reason: String, retry_at: i64 },
     WaitingForLink,
 }
 
@@ -49,10 +50,24 @@ impl Outbox {
         publish: impl FnOnce(B) -> Result<(), BackendError>,
         warn: &dyn Fn(&str),
     ) -> Result<SyncStep, OutboxError> {
-        let Some(_lock) = self.lock_project(project)? else {
-            return Ok(SyncStep::Busy);
-        };
         let now_ms = now.as_millisecond();
+        if let Some(time) = self
+            .project_retry_at(project)?
+            .filter(|time| *time > now_ms)
+        {
+            return Ok(SyncStep::RetryAt(time));
+        }
+        let _lock = match self.lock_project(project) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Ok(SyncStep::Busy),
+            Err(error) => return self.defer_project(project, now_ms, Some(error.to_string())),
+        };
+        if let Some(time) = self
+            .project_retry_at(project)?
+            .filter(|time| *time > now_ms)
+        {
+            return Ok(SyncStep::RetryAt(time));
+        }
         let snapshot = Transaction::new_unchecked(&self.db, TransactionBehavior::Deferred)?;
         let entries = project_entries(&snapshot, project)?;
         let ready = receipts(&entries)
@@ -75,13 +90,16 @@ impl Outbox {
             }
             Selection::Idle(_) if !ready.is_empty() => {
                 let backend = open(&ready[0].id.0);
-                return self.publish_receipts(&entries, now_ms, backend.and_then(publish));
+                return self.publish_receipts(project, &entries, now_ms, backend.and_then(publish));
             }
-            Selection::Idle(step) => return Ok(step),
+            Selection::Idle(step) => {
+                self.clear_project_retry(project)?;
+                return Ok(step);
+            }
         };
         let backend = match open(&entry.id.0) {
             Ok(backend) => backend,
-            Err(error) => return self.failed(entry, now_ms, error),
+            Err(error) => return self.failed(entry, now_ms, error, None),
         };
         let plan = match &entry.phase {
             Phase::Waiting { force } => prepare(entry, &backend, now, *force),
@@ -93,7 +111,7 @@ impl Outbox {
         }
         let plan = match plan {
             Ok(plan) => plan,
-            Err(error) => return self.failed(entry, now_ms, error),
+            Err(error) => return self.failed(entry, now_ms, error, None),
         };
         let (problem, key) = match plan {
             Plan::Send(attempt) => {
@@ -115,18 +133,21 @@ impl Outbox {
                         if matches!(entry.phase, Phase::Waiting { .. })
                             && (matches!(error, BackendError::WriteUnsent(_))
                                 || (attempt.sent.before().is_some()
-                                    && (matches!(error, BackendError::RevisionMismatch)
-                                        || busy_before_write(&error)))) =>
+                                    && matches!(
+                                        error,
+                                        BackendError::RevisionMismatch | BackendError::ProjectBusy
+                                    ))) =>
                     {
                         self.phase(entry, &entry.phase)?;
-                        return Ok(SyncStep::RetryAt(self.retry(entry, now_ms)?));
+                        return self.failed(entry, now_ms, error, None);
                     }
-                    Err(error) => return self.failed(entry, now_ms, error),
+                    Err(error) => return self.failed(entry, now_ms, error, Some(attempt)),
                 }
             }
             Plan::Refresh(problem) => (problem, None),
             Plan::Created(key) => (None, Some(key)),
             Plan::Refuse(problem) => {
+                self.clear_project_retry(project)?;
                 self.finish([(entry, Some(*problem))])?;
                 return Ok(SyncStep::Progress);
             }
@@ -140,21 +161,24 @@ impl Outbox {
             });
         self.refresh(entry, problem, key.as_ref())?;
         if defer_refresh {
+            self.clear_project_retry(project)?;
             return Ok(SyncStep::Progress);
         }
         let entries = project_entries(&self.db, project)?;
-        self.publish_receipts(&entries, now_ms, publish(backend))
+        self.publish_receipts(project, &entries, now_ms, publish(backend))
     }
 
     fn publish_receipts(
         &self,
+        project: &OutboxProject,
         entries: &[Entry],
         now_ms: i64,
         result: Result<(), BackendError>,
     ) -> Result<SyncStep, OutboxError> {
         let error = match result {
             Ok(()) => None,
-            Err(error) if retryable(&error) => {
+            Err(BackendError::ProjectBusy) => {
+                self.clear_project_retry(project)?;
                 let next = receipts(entries)
                     .filter(|entry| is_due(entry, now_ms))
                     .try_fold(i64::MAX, |earliest, entry| {
@@ -162,8 +186,12 @@ impl Outbox {
                     })?;
                 return Ok(SyncStep::RetryAt(next));
             }
+            Err(error) if project_failure(&error) => {
+                return self.defer_project(project, now_ms, project_reason(error));
+            }
             Err(error) => Some(error),
         };
+        self.clear_project_retry(project)?;
         self.finish(receipts(entries).map(|entry| {
             let Phase::Refresh(issue) = &entry.phase else {
                 unreachable!("only receipts are published")
@@ -279,45 +307,73 @@ impl Outbox {
         entry: &Entry,
         now_ms: i64,
         error: BackendError,
+        sent: Option<Box<Attempt>>,
     ) -> Result<SyncStep, OutboxError> {
-        if retryable(&error) || matches!(error, BackendError::RevisionMismatch) {
+        if project_failure(&error) {
+            return self.defer_project(&entry.project, now_ms, project_reason(error));
+        }
+        self.clear_project_retry(&entry.project)?;
+        if matches!(error, BackendError::RevisionMismatch) {
             return Ok(SyncStep::RetryAt(self.retry(entry, now_ms)?));
         }
-        let uncertain = matches!(entry.phase, Phase::Sending(_));
-        let reason = if uncertain && entry.change.is_create() {
-            format!("{error}; this task may have arrived and then been deleted")
-        } else {
-            error.to_string()
+        let earlier = match &entry.phase {
+            Phase::Sending(attempt) => Some(attempt),
+            _ => None,
         };
-        let kind = if uncertain {
-            ProblemKind::UnsafeRetry
+        let unshared = matches!(error, BackendError::ProjectNotShared);
+        let issue = if earlier.is_some() && sent.is_some() && entry.change.is_create() && !unshared
+        {
+            problem(
+                &entry.change,
+                format!("{error}; this task may have arrived and then been deleted"),
+                ProblemKind::UnsafeRetry,
+            )
         } else {
-            ProblemKind::Refusal
+            let mut issue = problem(&entry.change, error.to_string(), ProblemKind::Refusal);
+            if unshared || earlier.is_some() {
+                issue.attempt = sent.or_else(|| earlier.cloned());
+            }
+            issue
         };
-        self.finish([(entry, Some(problem(&entry.change, reason, kind)))])?;
+        self.finish([(entry, Some(issue))])?;
         Ok(SyncStep::Progress)
+    }
+
+    fn defer_project(
+        &self,
+        project: &OutboxProject,
+        now_ms: i64,
+        reason: Option<String>,
+    ) -> Result<SyncStep, OutboxError> {
+        let retry_at = self.retry_project(project, now_ms)?;
+        Ok(match reason {
+            Some(reason) => SyncStep::Blocked { reason, retry_at },
+            None => SyncStep::RetryAt(retry_at),
+        })
     }
 }
 
-fn retryable(error: &BackendError) -> bool {
+fn project_failure(error: &BackendError) -> bool {
     matches!(
         error,
-        BackendError::Unavailable(_) | BackendError::WriteUnsent(_)
-    ) || busy_before_write(error)
+        BackendError::Unavailable(_)
+            | BackendError::WriteUnsent(_)
+            | BackendError::ProjectBusy
+            | BackendError::ProjectUnavailable(_)
+            | BackendError::TokenRejected
+            | BackendError::Io(_)
+            | BackendError::Malformed { .. }
+            | BackendError::MalformedProjectConfig { .. }
+    )
 }
 
-fn busy_before_write(error: &BackendError) -> bool {
-    let BackendError::ProjectUnavailable(reason) = error else {
-        return false;
-    };
-    let reason = reason
-        .strip_prefix("the server says: \"")
-        .and_then(|quoted| quoted.strip_suffix('"'))
-        .unwrap_or(reason);
-    matches!(
-        reason,
-        "the project is busy — try again" | "the client disconnected before the write started"
-    )
+fn project_reason(error: BackendError) -> Option<String> {
+    match error {
+        BackendError::Unavailable(_) | BackendError::WriteUnsent(_) | BackendError::ProjectBusy => {
+            None
+        }
+        other => Some(other.to_string()),
+    }
 }
 
 fn problem(change: &TaskChange, reason: impl Into<String>, kind: ProblemKind) -> Problem {
@@ -325,6 +381,7 @@ fn problem(change: &TaskChange, reason: impl Into<String>, kind: ProblemKind) ->
         change: change.clone(),
         reason: reason.into(),
         kind,
+        attempt: None,
     }
 }
 
@@ -422,7 +479,7 @@ fn prepare(
 fn writable_project(backend: &impl Backend) -> Result<ProjectConfig, BackendError> {
     let config = backend.load_project().map_err(|error| {
         if matches!(error, BackendError::NotFound) {
-            BackendError::Refused("the project is no longer shared by the server".into())
+            BackendError::ProjectNotShared
         } else {
             error
         }
@@ -503,6 +560,7 @@ fn field_problem(
             },
         ),
         kind: ProblemKind::FieldConflict,
+        attempt: None,
     })
 }
 

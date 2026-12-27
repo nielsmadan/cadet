@@ -3,7 +3,9 @@ use super::{
 };
 use cadet_core::merge::TaskField;
 use cadet_core::{TaskKey, TaskUid};
-use rusqlite::{Connection, OpenFlags, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -32,6 +34,14 @@ const SCHEMA: &str = "
     CREATE INDEX changes_by_project ON changes (source, endpoint, project, seq);
     CREATE INDEX changes_by_task ON changes (source, endpoint, project, uid, seq);
     CREATE UNIQUE INDEX changes_by_creation ON changes (source, endpoint, uid) WHERE creation = 1;
+    CREATE TABLE project_retries (
+        source TEXT NOT NULL,
+        endpoint TEXT NOT NULL,
+        project TEXT NOT NULL,
+        failures INTEGER NOT NULL,
+        retry_ms INTEGER NOT NULL,
+        PRIMARY KEY (source, endpoint, project)
+    ) STRICT;
     PRAGMA user_version = 1;
     COMMIT;";
 
@@ -66,19 +76,26 @@ impl Phase {
                 "task outbox row has a mismatched status".into(),
             ));
         }
+        let valid_attempt = |attempt: &Attempt| {
+            valid_change(&attempt.sent)?;
+            if attempt.sent.before().is_some() != attempt.expected.is_some() {
+                return Err(OutboxError::Change(
+                    "task outbox request has a mismatched precondition".into(),
+                ));
+            }
+            if let Some(issue) = &attempt.conflict {
+                valid_change(&issue.change)?;
+            }
+            Ok(())
+        };
         match self {
-            Phase::Sending(attempt) => {
-                valid_change(&attempt.sent)?;
-                if attempt.sent.before().is_some() != attempt.expected.is_some() {
-                    return Err(OutboxError::Change(
-                        "task outbox request has a mismatched precondition".into(),
-                    ));
-                }
-                if let Some(issue) = &attempt.conflict {
-                    valid_change(&issue.change)?;
+            Phase::Sending(attempt) => valid_attempt(attempt)?,
+            Phase::Refresh(Some(issue)) | Phase::Problem(issue) => {
+                valid_change(&issue.change)?;
+                if let Some(attempt) = &issue.attempt {
+                    valid_attempt(attempt)?;
                 }
             }
-            Phase::Refresh(Some(issue)) | Phase::Problem(issue) => valid_change(&issue.change)?,
             Phase::Waiting { .. } | Phase::Refresh(None) => {}
         }
         Ok(())
@@ -99,6 +116,8 @@ pub(super) struct Problem {
     pub(super) change: TaskChange,
     pub(super) reason: String,
     pub(super) kind: ProblemKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) attempt: Option<Box<Attempt>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +281,14 @@ impl Outbox {
         let Phase::Problem(problem) = entry.phase else {
             return Err(OutboxError::Change("invalid task outbox problem".into()));
         };
+        if problem.kind.retry_action() == Some(ProblemResolution::Retry)
+            && resolution == ProblemResolution::Retry
+            && let Some(attempt) = problem.attempt
+        {
+            save_phase(&tx, id, &Phase::Sending(attempt))?;
+            tx.commit()?;
+            return Ok(Some(id.clone()));
+        }
         if problem.kind.retry_action() == Some(resolution) && problem.change.is_create() {
             save_phase(&tx, id, &Phase::Waiting { force: false })?;
             tx.commit()?;
@@ -322,13 +349,66 @@ impl Outbox {
     }
 
     pub(super) fn retry(&self, entry: &Entry, now_ms: i64) -> Result<i64, OutboxError> {
-        let pause = (1000_i64 << entry.failures.min(6)).min(60_000);
-        let next = now_ms.saturating_add(pause);
+        let next = retry_deadline(now_ms, entry.failures);
         self.db.execute(
             "UPDATE changes SET failures = ?2, retry_ms = ?3 WHERE id = ?1",
             params![entry.id.as_str(), entry.failures.saturating_add(1), next],
         )?;
         Ok(next)
+    }
+
+    pub(super) fn project_retry_at(
+        &self,
+        project: &OutboxProject,
+    ) -> Result<Option<i64>, OutboxError> {
+        Ok(self.db.query_row(
+            "SELECT retry_ms FROM project_retries WHERE source = ?1 AND endpoint = ?2 AND project = ?3",
+            params![project.source, project.endpoint, project.project],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub(super) fn retry_project(
+        &self,
+        project: &OutboxProject,
+        now_ms: i64,
+    ) -> Result<i64, OutboxError> {
+        let tx = transaction(&self.db)?;
+        let previous = tx.query_row(
+            "SELECT failures, retry_ms FROM project_retries WHERE source = ?1 AND endpoint = ?2 AND project = ?3",
+            params![project.source, project.endpoint, project.project],
+            |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?)),
+        ).optional()?;
+        if let Some((_, deadline)) = previous
+            && deadline > now_ms
+        {
+            return Ok(deadline);
+        }
+        let failures = previous.map_or(0, |(failures, _)| failures);
+        let next = retry_deadline(now_ms, failures);
+        tx.execute(
+            "INSERT INTO project_retries (source, endpoint, project, failures, retry_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (source, endpoint, project) DO UPDATE SET
+               failures = excluded.failures, retry_ms = excluded.retry_ms",
+            params![
+                project.source,
+                project.endpoint,
+                project.project,
+                failures.saturating_add(1),
+                next
+            ],
+        )?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    pub(super) fn clear_project_retry(&self, project: &OutboxProject) -> Result<(), OutboxError> {
+        self.db.execute(
+            "DELETE FROM project_retries WHERE source = ?1 AND endpoint = ?2 AND project = ?3",
+            params![project.source, project.endpoint, project.project],
+        )?;
+        Ok(())
     }
 
     pub(super) fn refresh(
@@ -410,10 +490,16 @@ fn cancel_links_to_creation(
                 task.uid.as_str()
             ),
             kind: ProblemKind::UnsafeRetry,
+            attempt: None,
         }));
         save_phase(db, &entry.id, &phase)?;
     }
     Ok(())
+}
+
+fn retry_deadline(now_ms: i64, failures: u32) -> i64 {
+    let pause = (1000_i64 << failures.min(6)).min(60_000);
+    now_ms.saturating_add(pause)
 }
 
 fn located(path: &Path, error: impl Into<OutboxError>) -> OutboxError {

@@ -45,6 +45,10 @@ pub enum BackendError {
     WriteUnsent(String),
     #[error("{0}")]
     ProjectUnavailable(String),
+    #[error("the project is busy — try again")]
+    ProjectBusy,
+    #[error("the project is no longer shared by the server")]
+    ProjectNotShared,
     #[error("authentication failed — check your remote token")]
     TokenRejected,
     #[error("revision mismatch — the file changed underneath us")]
