@@ -1838,6 +1838,14 @@ impl CadetWindow {
     }
 
     pub fn open_add_prerequisite_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_link_picker(false, window, cx);
+    }
+
+    pub fn open_parent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_link_picker(true, window, cx);
+    }
+
+    fn open_link_picker(&mut self, parent: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse_detail_change(cx) {
             return;
         }
@@ -1850,24 +1858,80 @@ impl CadetWindow {
             .project_snapshot(&project_id)
             .map(|p| p.tasks.as_slice())
             .unwrap_or(&[]);
-        let candidates = detail_prerequisite_candidates(&editor.detail, project_tasks);
-        let key_str = editor.detail.task.key.to_string();
+        let candidates = if parent {
+            project_tasks
+                .iter()
+                .filter(|row| row.summary.uid != editor.detail.task.uid.as_str())
+                .cloned()
+                .collect()
+        } else {
+            detail_prerequisite_candidates(&editor.detail, project_tasks)
+        };
+        let task = TaskRef {
+            project_id,
+            uid: editor.detail.task.uid.as_str().to_string(),
+            key: editor.detail.task.key.clone(),
+        };
+        let expected = editor.detail.task.parent.clone();
+        let key_str = task.key.to_string();
+        let title = if parent {
+            format!("Set Parent · {key_str}")
+        } else {
+            format!("Add Prerequisite · {key_str}")
+        };
         let weak = cx.weak_entity();
         open_prerequisite_picker(
             TriageContext {
                 registry: self.shortcuts.registry.clone(),
                 palette: self.palette,
             },
-            key_str,
+            title,
             candidates,
             move |target_uid, _, app| {
                 let _ = weak.update(app, |this, cx| {
-                    this.request_add_prerequisite(target_uid, cx);
+                    if parent {
+                        this.request_parent_change(
+                            task.clone(),
+                            expected.clone(),
+                            Some(target_uid),
+                            cx,
+                        );
+                    } else {
+                        this.request_add_prerequisite(target_uid, cx);
+                    }
                 });
             },
             window,
             cx,
         );
+    }
+
+    pub fn request_parent_change(
+        &mut self,
+        task: TaskRef,
+        expected_parent: Option<cadet_core::TaskUid>,
+        target: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuse_change(&task.project_id, cx) {
+            return;
+        }
+        let target_project = target
+            .as_deref()
+            .and_then(|value| self.find_project_for_target(value));
+        let project_generation = self.model.next_project_gen(&task.project_id);
+        let detail_generation = self.model.next_detail_gen();
+        self.send_worker(WorkerCommand::SetParent {
+            project_id: task.project_id,
+            uid: task.uid,
+            expected_parent,
+            target,
+            target_project,
+            detail_generation,
+            project_generation,
+            today: self.today(),
+        });
+        cx.notify();
     }
 
     fn find_project_for_target(&self, target: &str) -> Option<String> {
@@ -1944,6 +2008,7 @@ impl CadetWindow {
             return;
         }
         self.push_detail(target_ref, window, cx);
+        self.focus_handle.focus(window, cx);
     }
 
     pub fn reload_detail_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2055,7 +2120,7 @@ impl CadetWindow {
         cx.notify();
     }
 
-    // Whether the open task is about to get another revision from this window itself.
+    // A pending write may change the revision needed by the next save.
     fn awaits_change_of_page(&self) -> bool {
         matches!(self.model.route, Route::Detail(_))
             && (!self.pending_detail_saves.is_empty()
@@ -2394,6 +2459,35 @@ impl CadetWindow {
     }
 
     pub fn open_quick_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_create(None, window, cx);
+    }
+
+    pub fn open_sub_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_detail_change(cx) {
+            return;
+        }
+        let Some(editor) = &self.detail_editor else {
+            return;
+        };
+        let task = &editor.detail.task;
+        self.open_create(
+            Some(crate::views::create::DraftParent {
+                project_id: editor.detail.project.id.clone(),
+                uid: task.uid.clone(),
+                key: task.key.clone(),
+                title: task.title.clone(),
+            }),
+            window,
+            cx,
+        );
+    }
+
+    fn open_create(
+        &mut self,
+        parent: Option<crate::views::create::DraftParent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(active) = &self.active_quick_create
             && let Some(view) = active.view.upgrade()
         {
@@ -2415,16 +2509,20 @@ impl CadetWindow {
             return;
         }
 
-        let default_project_id = match &self.model.nav {
-            NavTarget::Project(id) if projects.iter().any(|p| p.id == *id) => id.clone(),
-            _ => self
-                .model
-                .snapshot
-                .default_project
-                .as_ref()
-                .filter(|id| projects.iter().any(|p| p.id == **id))
-                .cloned()
-                .unwrap_or_else(|| projects[0].id.clone()),
+        let default_project_id = if let Some(parent) = &parent {
+            parent.project_id.clone()
+        } else {
+            match &self.model.nav {
+                NavTarget::Project(id) if projects.iter().any(|p| p.id == *id) => id.clone(),
+                _ => self
+                    .model
+                    .snapshot
+                    .default_project
+                    .as_ref()
+                    .filter(|id| projects.iter().any(|p| p.id == **id))
+                    .cloned()
+                    .unwrap_or_else(|| projects[0].id.clone()),
+            }
         };
 
         let weak_submit = cx.weak_entity();
@@ -2473,6 +2571,9 @@ impl CadetWindow {
             window,
             cx,
         );
+        if let Some(parent) = parent {
+            view.update(cx, |form, cx| form.set_parent(parent, cx));
+        }
         *view_slot.borrow_mut() = Some(view.downgrade());
         self.active_quick_create = Some(ActiveQuickCreate {
             view: view.downgrade(),
@@ -3133,12 +3234,23 @@ impl CadetWindow {
         target_state: String,
         cx: &mut Context<Self>,
     ) {
+        self.move_to_state(task_ref, target_state, false, cx);
+    }
+
+    pub(crate) fn move_to_state(
+        &mut self,
+        task_ref: TaskRef,
+        target_state: String,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.refuse_change(&task_ref.project_id, cx) {
             return;
         }
         let generation = self.model.next_project_gen(&task_ref.project_id);
         let today = self.today();
         self.send_worker(WorkerCommand::MoveTask {
+            force,
             project_id: task_ref.project_id,
             uid: task_ref.uid,
             target_state,
@@ -3970,6 +4082,7 @@ impl CadetWindow {
                 };
                 self.model.pinned_project = self.project_with_unsaved_text();
                 if self.model.apply_workspace_snapshot(generation, snapshot) {
+                    self.refresh_workspace_counts();
                     self.ask_new_sources(cx);
                     self.sync_watcher_roots(cx);
                     self.schedule_grace_timer(window, cx);
@@ -4046,11 +4159,10 @@ impl CadetWindow {
                 }
                 self.sync_lock_retries(Some(&project_id), window, cx);
             }
-            WorkerEvent::EligibilityRefreshed { project_id, result } => {
-                if let Ok(elig_map) = result {
-                    self.apply_cached_eligibility(&project_id, &elig_map, cx);
-                }
-            }
+            WorkerEvent::EligibilityRefreshed { project_id, result } => match result {
+                Ok(elig_map) => self.apply_cached_eligibility(&project_id, &elig_map, cx),
+                Err(err) => self.show_toast(err.to_string(), true, cx),
+            },
             WorkerEvent::DetailLoaded {
                 project_id,
                 uid,
@@ -4143,10 +4255,12 @@ impl CadetWindow {
                 match result {
                     Ok(outcome) => {
                         let created_key = outcome.created.key.clone();
-                        if self
-                            .model
-                            .apply_project_snapshot(generation, outcome.snapshot)
-                        {
+                        if self.apply_snapshot_and_refresh_dependents(
+                            generation,
+                            outcome.snapshot,
+                            window,
+                            cx,
+                        ) {
                             if self.model.route == Route::List
                                 && self.model.flat_visible_tasks().iter().any(|r| {
                                     r.project_id == outcome.created.project_id
@@ -4156,9 +4270,10 @@ impl CadetWindow {
                                 self.model.select(outcome.created);
                             }
                             self.scroll_selection_into_view();
-                            self.sync_watcher_project(&project_id);
-                            self.schedule_grace_timer(window, cx);
-                            self.sync_lock_retries(Some(&project_id), window, cx);
+                            if matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
+                            {
+                                self.redraw_active_detail(cx);
+                            }
                         }
                         self.show_toast(format!("Created {created_key}"), false, cx);
                         let should_close = self
@@ -4389,6 +4504,21 @@ impl CadetWindow {
                         self.show_toast(said.join(". "), false, cx);
                     }
                 }
+                Err(ServiceError::ConfirmClose(question)) => {
+                    self.close_leave_dialog(window, cx);
+                    self.leaving = None;
+                    self.request_refresh_project(&project_id, cx);
+                    crate::views::subtasks::confirm_close(
+                        TriageContext {
+                            registry: self.shortcuts.registry.clone(),
+                            palette: self.palette,
+                        },
+                        *question,
+                        cx.weak_entity(),
+                        window,
+                        cx,
+                    );
+                }
                 Err(err) => {
                     if let Some(may_be_saved) = err.internal_write_may_be_saved() {
                         let alert = self.internal_task_alert(&project_id, &uid, may_be_saved);
@@ -4486,9 +4616,31 @@ impl CadetWindow {
                         {
                             self.model.active_detail = Some(outcome.detail);
                         }
+                    } else if self.detail_editor.as_ref().is_some_and(|editor| {
+                        editor
+                            .detail
+                            .hierarchy
+                            .sub_tasks
+                            .iter()
+                            .any(|child| child.uid == uid)
+                    }) {
+                        self.redraw_active_detail(cx);
                     }
                 }
                 Err(err) => {
+                    if !is_internal_write_error
+                        && self.is_remote(&project_id)
+                        && self.detail_editor.as_ref().is_some_and(|editor| {
+                            editor
+                                .detail
+                                .hierarchy
+                                .sub_tasks
+                                .iter()
+                                .any(|child| child.uid == uid)
+                        })
+                    {
+                        self.request_refresh_project(&project_id, cx);
+                    }
                     if let Some(may_be_saved) = err.internal_write_may_be_saved() {
                         let alert = self.internal_task_alert(&project_id, &uid, may_be_saved);
                         self.push_persistent_alert(alert, cx);
@@ -4837,13 +4989,15 @@ impl CadetWindow {
         };
         let mut any_updated = false;
         for row in &mut snap.tasks {
-            if let Some(entry) = elig_map.get(&row.summary.uid)
-                && entry.depends_on == row.summary.depends_on
-            {
+            if let Some(entry) = elig_map.get(&row.summary.uid) {
+                row.progress = entry.progress.clone();
+                any_updated = true;
+                if snap.remote.is_none() || entry.depends_on != row.summary.depends_on {
+                    continue;
+                }
                 row.waits = entry.eligibility.waits.clone();
                 row.is_eligible = entry.eligibility.is_eligible;
                 row.eligibility_unknown = entry.eligibility.eligibility_unknown;
-                any_updated = true;
             }
         }
         if any_updated
@@ -4855,6 +5009,115 @@ impl CadetWindow {
         cx.notify();
     }
 
+    fn refresh_workspace_counts(&mut self) {
+        let local: Vec<_> = self
+            .model
+            .snapshot
+            .projects
+            .iter()
+            .filter(|p| p.project.source.is_none())
+            .collect();
+        let parents: HashSet<_> = local
+            .iter()
+            .flat_map(|p| &p.tasks)
+            .filter_map(|row| row.summary.parent.as_ref().map(|uid| uid.as_str()))
+            .collect();
+        let refresh: Vec<_> = local
+            .iter()
+            .filter(|p| {
+                p.tasks
+                    .iter()
+                    .any(|row| row.progress.is_some() || parents.contains(row.summary.uid.as_str()))
+            })
+            .map(|p| p.project.id.clone())
+            .collect();
+        for project_id in refresh {
+            self.send_worker(WorkerCommand::RefreshCachedEligibility { project_id });
+        }
+    }
+
+    fn hierarchy_peers(&self, next: &ProjectSnapshot) -> HashSet<String> {
+        let mut affected = HashSet::new();
+        let Some(previous) = self.model.project_snapshot(&next.project.id) else {
+            return affected;
+        };
+        let peers: Vec<_> = self
+            .model
+            .snapshot
+            .projects
+            .iter()
+            .filter(|p| p.project.source == next.project.source && p.project.id != next.project.id)
+            .collect();
+        if peers.is_empty() || next.lock_busy {
+            return affected;
+        }
+        let availability_changed = previous.error.is_some() != next.error.is_some();
+        let mut changes: HashMap<_, _> = previous
+            .tasks
+            .iter()
+            .map(|r| (r.summary.uid.as_str(), r))
+            .collect();
+        let mut parents = Vec::new();
+        for row in &next.tasks {
+            let old = changes.remove(row.summary.uid.as_str());
+            if old.is_some_and(|r| {
+                r.summary.parent == row.summary.parent
+                    && r.is_terminal == row.is_terminal
+                    && r.summary.state == row.summary.state
+                    && r.summary.key == row.summary.key
+                    && r.summary.title == row.summary.title
+            }) {
+                continue;
+            }
+            parents.extend(old.and_then(|r| r.summary.parent.as_ref()));
+            parents.extend(row.summary.parent.as_ref());
+        }
+        parents.extend(changes.values().filter_map(|r| r.summary.parent.as_ref()));
+        if availability_changed {
+            affected.extend(
+                peers
+                    .iter()
+                    .filter(|p| p.tasks.iter().any(|r| r.progress.is_some()))
+                    .map(|p| p.project.id.clone()),
+            );
+        }
+        if let Route::Detail(open) = &self.model.route
+            && let Some(peer) = peers.iter().find(|p| p.project.id == open.project_id)
+            && let Some(parent) = peer
+                .tasks
+                .iter()
+                .find(|r| r.summary.uid == open.uid)
+                .and_then(|r| r.summary.parent.as_ref())
+            && previous
+                .tasks
+                .iter()
+                .chain(&next.tasks)
+                .any(|r| r.summary.uid == parent.as_str())
+        {
+            affected.insert(open.project_id.clone());
+        }
+        if !parents.is_empty() {
+            let rows: HashMap<_, _> = peers
+                .iter()
+                .flat_map(|p| &p.tasks)
+                .chain(&next.tasks)
+                .map(|r| (r.summary.uid.as_str(), r))
+                .collect();
+            let mut seen = HashSet::new();
+            while let Some(uid) = parents.pop() {
+                if seen.insert(uid)
+                    && let Some(row) = rows.get(uid.as_str())
+                {
+                    if row.project_id != next.project.id {
+                        affected.insert(row.project_id.clone());
+                    }
+                    parents.extend(row.summary.parent.as_ref());
+                }
+            }
+        }
+        affected
+    }
+
     fn apply_snapshot_and_refresh_dependents(
         &mut self,
         generation: u64,
@@ -4864,6 +5127,7 @@ impl CadetWindow {
     ) -> bool {
         let project_id = snapshot.project.id.clone();
         let prev_states = self.project_task_states(&project_id);
+        let peers = self.hierarchy_peers(&snapshot);
         if !self.model.apply_project_snapshot(generation, snapshot) {
             return false;
         }
@@ -4872,6 +5136,9 @@ impl CadetWindow {
         self.sync_lock_retries(Some(&project_id), window, cx);
         self.sync_quick_create_projects(cx);
         self.refresh_dependents_if_changed(&project_id, &prev_states, cx);
+        for project_id in peers {
+            self.send_worker(WorkerCommand::RefreshCachedEligibility { project_id });
+        }
         true
     }
 
@@ -5606,6 +5873,7 @@ impl CadetWindow {
         let project_tasks = proj.map(|p| p.tasks.as_slice()).unwrap_or(&[]);
         let weak = cx.weak_entity();
         render_detail_view(DetailViewProps {
+            model: &self.model,
             task_ref: &task_ref,
             editor: self.detail_editor.as_ref(),
             project_tasks,
@@ -10479,6 +10747,7 @@ type = "list<string>"
         deps: Vec<String>,
     ) -> crate::service::TaskRow {
         crate::service::TaskRow {
+            progress: None,
             project_id: project_id.into(),
             project_name: project_name.into(),
             project_prefix: prefix.into(),
@@ -10781,6 +11050,8 @@ type = "list<string>"
                     body: String::new(),
                 };
                 let detail = crate::service::TaskDetailData {
+                    hierarchy: Default::default(),
+                    parent_support: Some(true),
                     project: alf_snap.project.clone(),
                     config: remote_project_cfg("studio/alf", "ALF"),
                     revision: cadet_core::revision(&detail_task),
@@ -10835,6 +11106,7 @@ type = "list<string>"
                 let stale = std::collections::BTreeMap::from([(
                     alf_uid2.clone(),
                     crate::service::CachedTaskEligibility {
+                        progress: None,
                         depends_on: vec![bet_uid1.clone()],
                         eligibility: cadet_app::TaskEligibility {
                             waits: Vec::new(),

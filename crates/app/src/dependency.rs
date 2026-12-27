@@ -68,6 +68,9 @@ pub trait ForeignProjectReader: Send + Sync {
         Ok(key.clone())
     }
     fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError>;
+    fn cached_local_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+        self.other_projects()
+    }
     fn other_project_ids(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
         self.other_projects()
     }

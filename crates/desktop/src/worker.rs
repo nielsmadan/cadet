@@ -78,6 +78,7 @@ impl WorkerCommand {
             | Self::MoveTask { project_id, .. }
             | Self::CompleteTask { project_id, .. }
             | Self::DeleteTask { project_id, .. }
+            | Self::SetParent { project_id, .. }
             | Self::AddDependency { project_id, .. }
             | Self::RemoveDependency { project_id, .. }
             | Self::UndoProject { project_id, .. }
@@ -100,6 +101,7 @@ impl WorkerCommand {
                 | Self::MoveTask { .. }
                 | Self::CompleteTask { .. }
                 | Self::DeleteTask { .. }
+                | Self::SetParent { .. }
                 | Self::AddDependency { .. }
                 | Self::RemoveDependency { .. }
                 | Self::UndoProject { .. }
@@ -110,8 +112,7 @@ impl WorkerCommand {
         )
     }
 
-    // The task whose stored copy will differ after this. A save of the open page is not listed: the
-    // window follows those one by one.
+    // The task a command may change. The window tracks detail saves separately.
     pub(crate) fn changed_task(&self) -> Option<(String, String)> {
         match self {
             Self::ChangeTask {
@@ -124,6 +125,9 @@ impl WorkerCommand {
                 project_id, uid, ..
             }
             | Self::DeleteTask {
+                project_id, uid, ..
+            }
+            | Self::SetParent {
                 project_id, uid, ..
             }
             | Self::AddDependency {
@@ -141,7 +145,13 @@ impl WorkerCommand {
             Self::RefreshCachedEligibility { .. } | Self::LoadDetail { cached: true, .. } => {
                 LocalScope::Unscoped
             }
-            Self::AddDependency {
+            Self::SetParent {
+                project_id,
+                target: Some(target),
+                target_project,
+                ..
+            }
+            | Self::AddDependency {
                 project_id,
                 target,
                 target_project,
@@ -346,7 +356,14 @@ impl CommandReply {
                 uid: uid.clone(),
                 generation: *generation,
             },
-            WorkerCommand::AddDependency {
+            WorkerCommand::SetParent {
+                project_id,
+                uid,
+                detail_generation,
+                project_generation,
+                ..
+            }
+            | WorkerCommand::AddDependency {
                 project_id,
                 uid,
                 detail_generation,
@@ -731,6 +748,10 @@ impl WorkerEvent {
             Self::TaskUpdated { result, .. } | Self::DependencyChanged { result, .. } => {
                 result.as_ref().map(drop)
             }
+            Self::TaskMoved {
+                result: Err(ServiceError::ConfirmClose(_)),
+                ..
+            } => return Some(Ok(())),
             Self::TaskMoved { result, .. } => result.as_ref().map(drop),
             Self::TaskDeleted { result, .. } => result.as_ref().map(drop),
             Self::ProjectUndone { result, .. } => result.as_ref().map(drop),

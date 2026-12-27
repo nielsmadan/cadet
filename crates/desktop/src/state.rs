@@ -1185,6 +1185,7 @@ fn task_row_from_detail(detail: &TaskDetailData, today: jiff::civil::Date) -> Ta
         .map(|due| (due.as_str() < today_str.as_str(), due == today_str))
         .unwrap_or((false, false));
     TaskRow {
+        progress: None,
         project_id: detail.project.id.clone(),
         project_name: project_display_name(&detail.project, Some(&detail.config)),
         project_prefix: detail.config.prefix.clone(),
@@ -1344,6 +1345,7 @@ mod tests {
         let mut fields = BTreeMap::new();
         fields.insert("area".into(), FieldValue::Str(format!("zone-{num}")));
         TaskRow {
+            progress: None,
             project_id: project_id.into(),
             project_name: format!("Name {project_id}"),
             project_prefix: project_id.to_ascii_uppercase(),
@@ -1646,6 +1648,8 @@ mod tests {
             key: TaskKey::new("B", 1),
         });
         model.active_detail = Some(TaskDetailData {
+            hierarchy: Default::default(),
+            parent_support: Some(true),
             project: model.project_snapshot("b").unwrap().project.clone(),
             config: cfg(""),
             task: cadet_core::Task {

@@ -1698,6 +1698,7 @@ mod tests {
 
     fn sample_row(project_id: &str, uid: &str, num: u32, title: &str, state: &str) -> TaskRow {
         TaskRow {
+            progress: None,
             project_id: project_id.into(),
             project_name: format!("Project {project_id}"),
             project_prefix: "PRJ".into(),
@@ -2394,6 +2395,8 @@ mod tests {
             key: target.summary.key.clone(),
         });
         model.active_detail = Some(crate::service::TaskDetailData {
+            hierarchy: Default::default(),
+            parent_support: Some(true),
             project: proj,
             config: cfg,
             task: detail_task,

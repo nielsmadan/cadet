@@ -349,6 +349,7 @@ impl CustomFieldEditor {
 }
 
 pub struct DetailEditorState {
+    pub show_finished: bool,
     pub detail: TaskDetailData,
     pub base_revision: Revision,
     pub title_input: Entity<InputState>,
@@ -622,6 +623,7 @@ impl DetailEditorState {
             build_custom_field_editors(&detail.config.fields, &detail.task.fields, window, cx);
 
         Self {
+            show_finished: false,
             detail,
             base_revision,
             title_input,
@@ -772,6 +774,10 @@ impl DetailEditorState {
         self.detail.config.prefix.clone_from(&detail.config.prefix);
         self.detail.task.key.clone_from(&detail.task.key);
         self.detail.dependencies.clone_from(&detail.dependencies);
+        if detail.revision == self.base_revision {
+            self.detail.hierarchy.clone_from(&detail.hierarchy);
+            self.detail.parent_support = detail.parent_support;
+        }
         if detail.revision != self.base_revision {
             self.conflict = Some(ExternalConflict {
                 latest_detail: Some(detail),
@@ -1490,6 +1496,7 @@ fn is_navigable_prerequisite(dep: &Dependency, project_tasks: &[TaskRow]) -> Opt
 }
 
 pub struct DetailViewProps<'a> {
+    pub model: &'a crate::state::AppModel,
     pub task_ref: &'a TaskRef,
     pub editor: Option<&'a DetailEditorState>,
     pub project_tasks: &'a [TaskRow],
@@ -1503,6 +1510,7 @@ pub struct DetailViewProps<'a> {
 
 pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
     let DetailViewProps {
+        model,
         task_ref,
         editor,
         project_tasks,
@@ -1540,8 +1548,15 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         .as_ref()
         .map(|conflict| render_conflict_banner(conflict, is_blocked, palette, &weak));
     let main_col = render_main_column(editor, is_blocked, palette, &weak, cx);
-    let right_sidebar =
-        render_properties_sidebar(editor, project_tasks, today, is_blocked, palette, &weak);
+    let right_sidebar = render_properties_sidebar(
+        editor,
+        model,
+        project_tasks,
+        today,
+        is_blocked,
+        palette,
+        &weak,
+    );
 
     v_flex()
         .flex_1()
@@ -2421,6 +2436,7 @@ fn mini_button(
 
 fn render_properties_sidebar(
     editor: &DetailEditorState,
+    model: &crate::state::AppModel,
     project_tasks: &[TaskRow],
     today: jiff::civil::Date,
     blocked: bool,
@@ -2747,6 +2763,9 @@ fn render_properties_sidebar(
                                 .into_any_element()
                         }),
                 )
+                .child(super::subtasks::section(
+                    editor, model, blocked, palette, weak,
+                ))
                 .when(!editor.custom_fields.is_empty(), |el| {
                     el.child(
                         v_flex()
@@ -2779,7 +2798,7 @@ fn render_properties_sidebar(
         .into_any_element()
 }
 
-fn section_label(text: &'static str, palette: &CadetPalette) -> AnyElement {
+pub(crate) fn section_label(text: &'static str, palette: &CadetPalette) -> AnyElement {
     div()
         .text_size(px(11.))
         .font_weight(FontWeight::SEMIBOLD)
@@ -3340,7 +3359,7 @@ fn meta_row(label: &'static str, value: String, palette: &CadetPalette) -> AnyEl
 
 pub fn open_prerequisite_picker(
     ctx: TriageContext,
-    task_key: String,
+    title: String,
     candidates: Vec<TaskRow>,
     on_pick: impl Fn(String, &mut Window, &mut App) + 'static,
     window: &mut Window,
@@ -3361,7 +3380,7 @@ pub fn open_prerequisite_picker(
     });
     let focus_input = view.read(cx).input.clone();
     let render_view = view.clone();
-    let title = format!("Add Prerequisite · {task_key}");
+
     let (_, close_fn) = open_owned_dialog(
         ctx.registry,
         OwnedDialogSpec {
@@ -3442,14 +3461,17 @@ impl PrerequisitePickerView {
         if q.is_empty() {
             return self.candidates.iter().collect();
         }
-        self.candidates
+        let mut matches: Vec<_> = self
+            .candidates
             .iter()
             .filter(|row| {
                 row.summary.key.to_string().to_lowercase().contains(&q)
                     || row.summary.title.to_lowercase().contains(&q)
                     || row.summary.state.to_lowercase().contains(&q)
             })
-            .collect()
+            .collect();
+        matches.sort_by_key(|row| !row.summary.key.to_string().eq_ignore_ascii_case(&q));
+        matches
     }
 
     fn foreign_key_input(&self) -> Option<String> {
@@ -3928,6 +3950,7 @@ mod tests {
     #[gpui::test]
     fn foreign_key_is_offered_first_even_when_own_title_matches(cx: &mut gpui::TestAppContext) {
         let candidates = vec![TaskRow {
+            progress: None,
             project_id: "md".into(),
             project_name: "Markdown".into(),
             project_prefix: "MD".into(),

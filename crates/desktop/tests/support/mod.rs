@@ -21,6 +21,7 @@ pub const TOKEN: &str = "desktop-sources-test-token";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Serve,
+    Legacy,
     // Accepts requests and never answers.
     Silent,
     // Accepts requests and answers once the mode is another one.
@@ -46,7 +47,7 @@ impl Drop for Server {
     }
 }
 
-// The studio serves `work` (Markdown) and `base` (local-db); the mac has a project of its own.
+// By default the server serves `work` (Markdown) and `base` (local-db).
 pub struct Machines {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -126,12 +127,12 @@ impl Machines {
             requests: Arc::default(),
             before_put: Arc::default(),
         };
-        machines.serve(listener);
+        machines.serve(listener, None);
         machines
     }
 
-    fn serve(&mut self, listener: TcpListener) {
-        let storage = Arc::new(ConfiguredStorage::open(self.studio(), None).unwrap());
+    fn serve(&mut self, listener: TcpListener, allowed: Option<&[String]>) {
+        let storage = Arc::new(ConfiguredStorage::open(self.studio(), allowed).unwrap());
         listener.set_nonblocking(true).unwrap();
         let (mode, creates) = (Arc::clone(&self.mode), Arc::clone(&self.creates));
         let before_put = Arc::clone(&self.before_put);
@@ -195,8 +196,12 @@ impl Machines {
         self.server = None;
     }
 
-    // A git command started meanwhile may hold a copy of the closed socket for a moment.
     pub fn restart(&mut self) {
+        self.restart_with(None);
+    }
+
+    pub fn restart_with(&mut self, allowed: Option<&[String]>) {
+        // A git command started meanwhile may hold a copy of the closed socket for a moment.
         let deadline = Instant::now() + Duration::from_secs(10);
         let listener = loop {
             match TcpListener::bind(self.addr) {
@@ -205,7 +210,7 @@ impl Machines {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        self.serve(listener);
+        self.serve(listener, allowed);
     }
 
     pub fn root(&self) -> &Path {
@@ -252,6 +257,19 @@ async fn answer(mode: Mode, creates: &AtomicUsize, request: Request, next: Next)
         creates.fetch_add(1, Ordering::SeqCst);
     }
     match mode {
+        Mode::Legacy if path.ends_with("/config") => {
+            let response = next.run(request).await;
+            let (mut parts, body) = response.into_parts();
+            let bytes = axum::body::to_bytes(body, 2 << 20).await.unwrap();
+            let json = String::from_utf8(bytes.to_vec()).unwrap();
+            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            Response::from_parts(
+                parts,
+                axum::body::Body::from(
+                    json.replace("\"supports_parent\":true", "\"supports_parent\":false"),
+                ),
+            )
+        }
         Mode::Silent => std::future::pending().await,
         Mode::Reject => StatusCode::UNAUTHORIZED.into_response(),
         Mode::WorkBusy if path.starts_with("/v1/projects/work") => (

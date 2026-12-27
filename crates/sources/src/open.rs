@@ -78,7 +78,7 @@ pub fn open_cached(reg: &Registry, project: &Project) -> Result<Option<App>, Ope
             None => app,
         }
     } else {
-        App::only_cached(index, project.id.clone())
+        reg.with_local_peers(App::only_cached(index, project.id.clone()))
     };
     Ok(Some(app))
 }

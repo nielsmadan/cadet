@@ -5,5 +5,6 @@ pub mod leave;
 pub mod list;
 pub mod sidebar;
 pub mod sources;
+pub mod subtasks;
 pub mod triage;
 pub mod undo;

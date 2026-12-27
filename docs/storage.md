@@ -518,6 +518,7 @@ fully recovered for local backends ([reconcile.md](reconcile.md#gotchas)).
 | `shown_keys` | Key number the list shows for a task whose file still has the old one. Other tasks do not get it |
 | `high_water` | Highest key number allocated per project |
 | `tasks`, `task_tags`, `task_fields`, `task_dependencies`, `task_parents`, `task_priorities` | Full task cache (`body`, `created`, `updated`, `renumbered_from`, `possible_duplicate_of`, tags, fields, dependencies, parent links, custom priority names) read by `ls`, `tree`, and offline `show`; unique per project and key |
+| `cached_hierarchy` | Parent support and scan hints for incomplete counts, stored with the project snapshot or delta. A cursor write invalidates the previous hints so a refresh by an older client leaves them unknown. |
 | `project_configs` | Last reconciled `project.toml` per project, used for offline remote `ls`/`show` |
 | `cursors` | Last delta cursor per project |
 | `sources` | Location and database id the project's rows came from |

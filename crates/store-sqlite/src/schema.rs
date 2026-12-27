@@ -113,6 +113,20 @@ CREATE TABLE IF NOT EXISTS cursors (
     project TEXT PRIMARY KEY,
     cursor  BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS cached_hierarchy (
+    project TEXT PRIMARY KEY,
+    supported INTEGER NOT NULL,
+    incomplete INTEGER NOT NULL,
+    unshared INTEGER NOT NULL,
+    hidden TEXT NOT NULL,
+    peers TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS invalidate_hierarchy_on_cursor_insert AFTER INSERT ON cursors
+BEGIN DELETE FROM cached_hierarchy WHERE project = NEW.project; END;
+CREATE TRIGGER IF NOT EXISTS invalidate_hierarchy_on_cursor_update AFTER UPDATE ON cursors
+BEGIN DELETE FROM cached_hierarchy WHERE project = NEW.project; END;
+CREATE TRIGGER IF NOT EXISTS invalidate_hierarchy_on_cursor_delete AFTER DELETE ON cursors
+BEGIN DELETE FROM cached_hierarchy WHERE project = OLD.project; END;
 -- The store each project's rows were built from.
 CREATE TABLE IF NOT EXISTS sources (
     project  TEXT PRIMARY KEY,

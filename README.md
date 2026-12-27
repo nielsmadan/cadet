@@ -81,6 +81,16 @@ and token of its `cadet-server`. Its projects then appear in the sidebar under i
 cannot be reached, its tasks stay readable and editing them is off. See
 [Sources in the desktop app](docs/configuration.md#sources-in-the-desktop-app).
 
+On a task page, choose **Set parent** or **Add sub-task**. The parent picker accepts a key
+or `project/key` on the same machine or server. A new sub-task starts in the parent's
+project. Remove the parent in the form to create a separate task, or remove the link from
+either page later. Select a parent or a direct sub-task to open it.
+
+The list shows progress next to the title, such as **3 of 5**. The count includes all
+descendants. Hover over an incomplete count to see what Cadet could not check. Closing a
+task with open sub-tasks names them and asks whether to close anyway. Closing the last
+sub-task leaves its parent open.
+
 | Shortcut | Action |
 |---|---|
 | `Cmd+K` | Command palette |

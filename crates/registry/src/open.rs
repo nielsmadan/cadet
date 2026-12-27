@@ -159,6 +159,13 @@ impl Registry {
         (dups, errors)
     }
 
+    pub fn with_local_peers(&self, app: App) -> App {
+        app.with_foreign_reader(Arc::new(RegistryForeignReader {
+            registry: self.clone(),
+            served: None,
+        }))
+    }
+
     pub fn open_local_app(&self, project: &Project, lock: &File) -> Result<App, AppError> {
         self.open_local_app_with_served(project, lock, None)
     }
@@ -275,6 +282,33 @@ impl ForeignProjectReader for RegistryForeignReader {
         let file =
             crate::lock_parent_links(&self.registry.root, |_| {}).map_err(map_parent_lock_error)?;
         Ok(Some(file))
+    }
+
+    fn cached_local_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
+        let index = self
+            .registry
+            .open_index_if_present()
+            .map_err(BackendError::Io)?;
+        self.registry
+            .projects
+            .iter()
+            .filter(|p| p.source.is_none() && p.backend != BackendKind::Remote)
+            .map(|p| {
+                let prefix = match &index {
+                    Some(index) => index
+                        .cached_project_config(&p.id)?
+                        .and_then(|toml| ProjectConfig::parse(&toml).ok())
+                        .map(|config| config.prefix),
+                    None => None,
+                };
+                Ok(ForeignProjectInfo {
+                    id: p.id.clone(),
+                    prefix,
+                    is_local: true,
+                    is_served: self.is_project_served(&p.id),
+                })
+            })
+            .collect()
     }
 
     fn other_projects(&self) -> Result<Vec<ForeignProjectInfo>, AppError> {
