@@ -187,6 +187,15 @@ impl Entry {
     }
 }
 
+pub(super) struct ProjectLock(File);
+
+impl Drop for ProjectLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold the same open file description.
+        let _ = self.0.unlock();
+    }
+}
+
 impl Outbox {
     pub fn open(home: &Path) -> Result<Self, OutboxError> {
         let directory = home.join("outbox");
@@ -494,7 +503,7 @@ impl Outbox {
     pub(super) fn lock_project(
         &self,
         project: &OutboxProject,
-    ) -> Result<Option<File>, OutboxError> {
+    ) -> Result<Option<ProjectLock>, OutboxError> {
         let key = format!(
             "{}\0{}\0{}",
             project.source, project.endpoint, project.project
@@ -511,7 +520,7 @@ impl Outbox {
         }
         let file = opts.open(&path).map_err(|error| located(&path, error))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
+            Ok(()) => Ok(Some(ProjectLock(file))),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(err)) => Err(located(&path, err)),
         }

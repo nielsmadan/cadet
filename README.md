@@ -33,8 +33,11 @@ just install      # cargo install --path crates/cli --locked --force
 cadet --version
 ```
 
-Development builds include the source commit in their version, with `.dirty` when tracked files
-have changed; clean release tags and builds without Git data show the plain version.
+Development builds include the short source commit in their version. Checkouts add `.dirty`
+when tracked files have changed. Builds from `git archive` use the exported commit and the
+tags visible when Git created the archive. The archive includes Git's ref names for that
+commit in `crates/server/archive-version.txt`. Clean builds at the matching release tag
+and sources without revision metadata show the plain version.
 
 ## Quick start
 

@@ -99,8 +99,21 @@ impl Desk {
             view: controller.active_view().unwrap(),
             cx: VisualTestContext::from_window(cx.windows()[0], cx),
         };
-        desk.wait("the projects", |w| {
-            w.model().workspace_loaded && w.active_requests() == 0
+        let mut last_tick = Instant::now();
+        desk.wait_until("the projects", Duration::from_secs(25), |desk| {
+            let (ready, locked) = desk.read(|w| {
+                let own = w.model().project_snapshot("own");
+                let ready = w.model().workspace_loaded
+                    && w.active_requests() == 0
+                    && own.is_some_and(|p| p.config.is_some());
+                (ready, own.is_some_and(|p| p.lock_busy))
+            });
+            let now = Instant::now();
+            if locked {
+                desk.cx.executor().advance_clock(now - last_tick);
+            }
+            last_tick = now;
+            ready && !locked
         });
         desk
     }
@@ -127,10 +140,19 @@ impl Desk {
         limit: Duration,
         pred: impl Fn(&CadetWindow) -> bool,
     ) -> Duration {
+        self.wait_until(what, limit, |desk| desk.read(&pred))
+    }
+
+    fn wait_until(
+        &mut self,
+        what: &str,
+        limit: Duration,
+        mut pred: impl FnMut(&mut Self) -> bool,
+    ) -> Duration {
         let started = Instant::now();
         loop {
             self.cx.run_until_parked();
-            if self.view.read_with(&self.cx, |w, _| pred(w)) {
+            if pred(self) {
                 return started.elapsed();
             }
             assert!(
