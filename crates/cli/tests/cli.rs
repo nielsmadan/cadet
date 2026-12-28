@@ -11,9 +11,7 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 
 fn cadet(home: &std::path::Path) -> Command {
-    let mut c = Command::cargo_bin("cadet").unwrap();
-    c.env("CADET_HOME", home);
-    c
+    Command::from_std(shared::cadet(home))
 }
 
 fn undo(home: &std::path::Path) -> assert_cmd::assert::Assert {
@@ -1916,7 +1914,9 @@ fn interactive_add_requires_a_terminal_before_creating_a_task() {
 fn interactive_add_persists_a_task_through_a_real_pty() {
     let h = project_harness();
     let bin = assert_cmd::cargo::cargo_bin("cadet");
-    let output = std::process::Command::new("/usr/bin/expect")
+    let mut expect = std::process::Command::new("/usr/bin/expect");
+    shared::isolate(&mut expect);
+    let output = expect
         .env("CADET_HOME", h.home.path())
         .env("CADET_BIN", bin)
         .args([
@@ -4616,7 +4616,9 @@ fn state_rm_moves_tasks_added_while_the_destination_prompt_is_open() {
         h.cadet(&["add", "first", "--state", "doing"])
             .assert()
             .success();
-        Command::new("/usr/bin/expect")
+        let mut expect = std::process::Command::new("/usr/bin/expect");
+        shared::isolate(&mut expect);
+        Command::from_std(expect)
             .env("CADET_HOME", h.home())
             .env("CADET_BIN", assert_cmd::cargo::cargo_bin("cadet"))
             .timeout(std::time::Duration::from_secs(15))
@@ -5687,7 +5689,9 @@ fn local_db_missing_blank_and_stand_in_refuse_with_path_and_recover() {
             line.strip_prefix("cadet")
                 .expect("command starts with cadet")
         );
-        let out = std::process::Command::new("sh")
+        let mut sh = std::process::Command::new("sh");
+        shared::isolate(&mut sh);
+        let out = sh
             .args(["-c", &shell_cmd])
             .env("CADET_HOME", h.home())
             .stdin(std::process::Stdio::null())
@@ -6108,8 +6112,7 @@ fn concurrent_project_add_with_same_prefix_picks_one_winner_and_leaves_no_artifa
             let id = format!("proj-{i}");
             let dir = root.join(&id);
             barrier.wait();
-            let out = assert_cmd::cargo::cargo_bin_cmd!("cadet")
-                .env("CADET_HOME", &home)
+            let out = Command::from_std(shared::cadet(&home))
                 .env("HOME", &root)
                 .env("XDG_CONFIG_HOME", &root)
                 .args([
@@ -6231,9 +6234,8 @@ fn unreadable_project_does_not_block_project_add_and_existing_folder_keeps_prefi
     let three_dir = h.root.path().join("three");
 
     // Another home creates `shared` with WRK-1.
-    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("cadet");
-    cmd.env("CADET_HOME", &other_home)
-        .env("HOME", h.root.path())
+    let mut cmd = Command::from_std(shared::cadet(&other_home));
+    cmd.env("HOME", h.root.path())
         .env("XDG_CONFIG_HOME", h.root.path())
         .args([
             "project",
@@ -6248,9 +6250,8 @@ fn unreadable_project_does_not_block_project_add_and_existing_folder_keeps_prefi
         ])
         .assert()
         .success();
-    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("cadet");
-    cmd.env("CADET_HOME", &other_home)
-        .env("HOME", h.root.path())
+    let mut cmd = Command::from_std(shared::cadet(&other_home));
+    cmd.env("HOME", h.root.path())
         .env("XDG_CONFIG_HOME", h.root.path())
         .args(["--project", "shared", "add", "Shared task"])
         .assert()
@@ -6339,9 +6340,8 @@ fn unreadable_project_does_not_block_project_add_and_existing_folder_keeps_prefi
         .assert()
         .success();
 
-    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("cadet");
-    cmd.env("CADET_HOME", &other_home)
-        .env("HOME", h.root.path())
+    let mut cmd = Command::from_std(shared::cadet(&other_home));
+    cmd.env("HOME", h.root.path())
         .env("XDG_CONFIG_HOME", h.root.path())
         .args(["--project", "shared", "show", "WRK-1"])
         .assert()

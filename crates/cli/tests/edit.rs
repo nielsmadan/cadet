@@ -40,12 +40,8 @@ impl Machine {
     }
 
     fn cadet(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cadet"));
-        cmd.env("CADET_HOME", self.path("home"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("CADET_PROJECT")
-            .args(args);
+        let mut cmd = shared::cadet(&self.path("home"));
+        cmd.args(args);
         cmd
     }
 

@@ -1,3 +1,5 @@
+mod shared;
+
 use cadet_core::{Priority, Task, TaskKey, TaskUid};
 use cadet_store_sqlite::SqliteIndex;
 use serde_json::Value;
@@ -34,14 +36,10 @@ impl Env {
     }
 
     fn cmd(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cadet"));
-        cmd.env("CADET_HOME", &self.cadet_home)
-            .env("HOME", &self.home)
+        let mut cmd = shared::cadet(&self.cadet_home);
+        cmd.env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", &self.home)
             .env("GIT_CONFIG_GLOBAL", &self.git_config)
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("CADET_PROJECT")
-            .env_remove("CADET_REMOTE_TOKEN")
             .current_dir(cwd)
             .args(args);
         cmd

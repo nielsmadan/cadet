@@ -1,9 +1,9 @@
 mod shared;
 
 use serde_json::Value;
-use shared::last_change;
+use shared::{cadet, last_change};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 struct Fixture {
     home: tempfile::TempDir,
@@ -34,10 +34,7 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cadet"));
-        cmd.env("CADET_HOME", self.home.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1");
+        let mut cmd = cadet(self.home.path());
         if args[0] != "project" {
             cmd.args(["--project", "fleet"]);
         }

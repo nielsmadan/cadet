@@ -1,3 +1,5 @@
+mod shared;
+
 use assert_cmd::Command;
 use cadet_server::http::{AppState, build_router};
 use cadet_server::storage::configured::ConfiguredStorage;
@@ -69,13 +71,8 @@ struct Ran {
 }
 
 fn cadet(home: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("cadet").unwrap();
-    cmd.env("CADET_HOME", home)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("CADET_REMOTE_TOKEN")
-        .env_remove("CADET_PROJECT")
-        .current_dir(home.parent().unwrap());
+    let mut cmd = Command::from_std(shared::cadet(home));
+    cmd.current_dir(home.parent().unwrap());
     cmd
 }
 
@@ -883,9 +880,8 @@ fn giving_up_at_the_token_prompt_turns_echo_on_again() {
     let usual = LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG;
     assert!(modes().contains(usual));
 
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("cadet"))
+    let mut child = shared::cadet(&m.mac())
         .args(["source", "add", "again", "--url", &m.url()])
-        .env("CADET_HOME", m.mac())
         .stdin(terminal.try_clone().unwrap())
         .stderr(terminal.try_clone().unwrap())
         .stdout(std::process::Stdio::null())

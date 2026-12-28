@@ -1,5 +1,8 @@
+mod shared;
+
 #[cfg(unix)]
 mod unix_tests {
+    use crate::shared;
     use assert_cmd::Command;
     use cadet_server::http::{AppState, build_router};
     use cadet_server::storage::Storage;
@@ -55,19 +58,15 @@ mod unix_tests {
     }
 
     fn cadet(home: &Path) -> Command {
-        let mut cmd = Command::cargo_bin("cadet").unwrap();
-        cmd.env("CADET_HOME", home)
-            .env("HOME", home)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        let mut cmd = Command::from_std(shared::cadet(home));
+        cmd.env("HOME", home)
             .env("CADET_REMOTE_TOKEN", TOKEN)
             .env_remove("HTTP_PROXY")
             .env_remove("HTTPS_PROXY")
             .env_remove("ALL_PROXY")
             .env_remove("http_proxy")
             .env_remove("https_proxy")
-            .env_remove("all_proxy")
-            .env_remove("CADET_PROJECT");
+            .env_remove("all_proxy");
         cmd
     }
 

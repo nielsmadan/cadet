@@ -59,27 +59,18 @@ impl Env {
     }
 
     fn cadet(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::cargo_bin("cadet").unwrap();
+        let mut cmd = Command::from_std(shared::cadet(&self.cadet_home));
         cmd.env("HOME", &self.home)
-            .env("CADET_HOME", &self.cadet_home)
             .env("GIT_CONFIG_GLOBAL", &self.git_config)
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("CADET_REMOTE_TOKEN")
-            .env_remove("CADET_PROJECT")
             .current_dir(self._root.path())
             .args(args);
         cmd
     }
 
     fn std_cadet(&self, args: &[&str]) -> StdCommand {
-        let bin = assert_cmd::cargo::cargo_bin("cadet");
-        let mut cmd = StdCommand::new(bin);
+        let mut cmd = shared::cadet(&self.cadet_home);
         cmd.env("HOME", &self.home)
-            .env("CADET_HOME", &self.cadet_home)
             .env("GIT_CONFIG_GLOBAL", &self.git_config)
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("CADET_REMOTE_TOKEN")
-            .env_remove("CADET_PROJECT")
             .current_dir(self._root.path())
             .args(args);
         cmd

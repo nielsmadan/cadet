@@ -1,3 +1,5 @@
+mod shared;
+
 use assert_cmd::Command;
 use axum::Router;
 use axum::extract::State;
@@ -72,13 +74,8 @@ impl Drop for TestServer {
 }
 
 fn cadet(home: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("cadet").unwrap();
-    cmd.env("CADET_HOME", home)
-        .env("HOME", home)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("CADET_REMOTE_TOKEN")
-        .env_remove("CADET_PROJECT");
+    let mut cmd = Command::from_std(shared::cadet(home));
+    cmd.env("HOME", home);
     cmd
 }
 
