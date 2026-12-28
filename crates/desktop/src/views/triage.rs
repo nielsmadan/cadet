@@ -148,7 +148,7 @@ pub fn open_state_picker(
     let close_slot: CloseSlot = Rc::new(RefCell::new(None));
     let view = cx.new(|cx| {
         StatePickerView::new(
-            row.summary.key.to_string(),
+            crate::task_changes::task_number_label(&row.summary.key),
             row.summary.state,
             cfg,
             allowed,
@@ -160,7 +160,10 @@ pub fn open_state_picker(
     });
     let focus_view = view.clone();
     let render_view = view.clone();
-    let title = format!("Set State · {}", row.summary.key);
+    let title = format!(
+        "Set State · {}",
+        crate::task_changes::task_number_label(&row.summary.key)
+    );
     let (dialog_id, close_fn) = open_owned_dialog(
         ctx.registry,
         OwnedDialogSpec {
@@ -371,7 +374,10 @@ pub fn open_priority_picker(
     });
     let focus_view = view.clone();
     let render_view = view.clone();
-    let title = format!("Set Priority · {}", row.summary.key);
+    let title = format!(
+        "Set Priority · {}",
+        crate::task_changes::task_number_label(&row.summary.key)
+    );
     let (dialog_id, close_fn) = open_owned_dialog(
         ctx.registry,
         OwnedDialogSpec {
@@ -563,7 +569,10 @@ pub fn open_due_picker(
     });
     let focus_input = view.read(cx).input.clone();
     let render_view = view.clone();
-    let title = format!("Set Due Date · {}", row.summary.key);
+    let title = format!(
+        "Set Due Date · {}",
+        crate::task_changes::task_number_label(&row.summary.key)
+    );
     let (dialog_id, close_fn) = open_owned_dialog(
         ctx.registry,
         OwnedDialogSpec {
@@ -920,7 +929,10 @@ pub fn open_tag_picker(
     });
     let focus_input = view.read(cx).input.clone();
     let render_view = view.clone();
-    let title = format!("Edit Tags · {}", row.summary.key);
+    let title = format!(
+        "Edit Tags · {}",
+        crate::task_changes::task_number_label(&row.summary.key)
+    );
     let (dialog_id, close_fn) = open_owned_dialog(
         ctx.registry,
         OwnedDialogSpec {
@@ -1227,7 +1239,7 @@ pub fn open_delete_confirm(
     let closed_flag = Rc::new(Cell::new(false));
     let view = cx.new(|cx| {
         DeleteConfirmView::new(
-            row.summary.key.to_string(),
+            crate::task_changes::task_number_label(&row.summary.key),
             row.summary.title,
             row.backend,
             ctx.palette,
@@ -1239,7 +1251,10 @@ pub fn open_delete_confirm(
     });
     let focus_view = view.clone();
     let render_view = view.clone();
-    let title = format!("Delete {}?", row.summary.key);
+    let title = format!(
+        "Delete {}?",
+        crate::task_changes::task_number_label(&row.summary.key)
+    );
     let (dialog_id, close_fn) = open_owned_dialog(
         ctx.registry,
         OwnedDialogSpec {

@@ -2,6 +2,7 @@
 mod support;
 
 use cadet_app::TaskChanges;
+use cadet_app::outbox::Outbox;
 use cadet_core::{Priority, Task};
 use cadet_desktop::service::{CadetService, CreateDraft, TaskRef};
 use cadet_desktop::shortcuts::WindowCommand;
@@ -69,6 +70,15 @@ impl Shared {
 
     fn settle(&mut self) {
         self.desk.wait("the answers", |w| w.active_requests() == 0);
+    }
+
+    fn sync(&mut self) {
+        self.settle();
+        let queue = Outbox::open(&self.machines.mac()).unwrap();
+        self.desk.wait("the changes to reach the server", |_| {
+            queue.waiting_changes().unwrap().is_empty()
+        });
+        assert!(queue.problems().unwrap().is_empty());
     }
 
     // Another program changes the body right after Cadet has written `marker` to the file and
@@ -161,7 +171,7 @@ fn removing_a_tag_keeps_the_ones_others_added(cx: &mut TestAppContext) {
         shared.tag_elsewhere(project, &task, "agent");
 
         shared.desk.act(|w, _, cx| w.remove_detail_tag("old", cx));
-        shared.settle();
+        shared.sync();
 
         assert_eq!(shared.tags(project, &task), ["agent", "keep"], "{project}");
     }
@@ -179,7 +189,7 @@ fn the_tag_picker_keeps_the_ones_others_added(cx: &mut TestAppContext) {
 
         shared.desk.cx.simulate_input("mine");
         shared.desk.keys("enter cmd-enter");
-        shared.settle();
+        shared.sync();
 
         assert_eq!(
             shared.tags(project, &task),
@@ -201,7 +211,7 @@ fn a_tag_added_between_reading_and_writing_the_task_is_kept(cx: &mut TestAppCont
             .before_next_change(move || add_tag(&service, &id, &uid, "agent"));
 
         shared.desk.act(|w, _, cx| w.remove_detail_tag("old", cx));
-        shared.settle();
+        shared.sync();
 
         assert_eq!(shared.tags(project, &task), ["agent", "keep"], "{project}");
     }

@@ -45,7 +45,18 @@ impl App {
     }
 
     fn with_remote_required_field(cx: &mut TestAppContext, required_field: bool) -> Self {
-        let machines = Machines::new();
+        Self::with_remote_machine(cx, Machines::new(), required_field)
+    }
+
+    fn with_direct_remote(cx: &mut TestAppContext, required_field: bool) -> Self {
+        Self::with_remote_machine(cx, Machines::legacy(), required_field)
+    }
+
+    fn with_remote_machine(
+        cx: &mut TestAppContext,
+        machines: Machines,
+        required_field: bool,
+    ) -> Self {
         if required_field {
             let work_cfg = machines.root().join("work/project.toml");
             let text = std::fs::read_to_string(&work_cfg).unwrap();
@@ -298,7 +309,7 @@ fn body_edit_keeps_keyboard_during_slow_save_and_releases_on_success(cx: &mut Te
 
 #[gpui::test]
 fn body_edit_keeps_keyboard_and_text_when_save_fails(cx: &mut TestAppContext) {
-    let mut app = App::with_remote(cx);
+    let mut app = App::with_direct_remote(cx, false);
     app.open_task(WORK, "remote task");
     app.enter_body_edit();
     app.type_text("failed ");
@@ -463,7 +474,7 @@ fn create_more_keeps_text_typed_during_save_on_success(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn create_more_restores_sent_text_when_save_fails_and_form_is_empty(cx: &mut TestAppContext) {
-    let mut app = App::with_remote(cx);
+    let mut app = App::with_direct_remote(cx, false);
     app.desk
         .act(|w, window, cx| w.open_quick_create(window, cx));
     let form = app
@@ -505,7 +516,7 @@ fn create_more_restores_sent_text_when_save_fails_and_form_is_empty(cx: &mut Tes
 
 #[gpui::test]
 fn create_more_failed_draft_swaps_and_survives_more_submits(cx: &mut TestAppContext) {
-    let mut app = App::with_remote_required_field(cx, true);
+    let mut app = App::with_direct_remote(cx, true);
     app.desk
         .act(|w, window, cx| w.open_quick_create(window, cx));
     let form = app
@@ -696,7 +707,7 @@ fn palette_focus_commands_keep_their_target_focus(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn closing_during_create_more_save_asks_when_newer_text_would_be_lost(cx: &mut TestAppContext) {
-    let mut app = App::with_remote(cx);
+    let mut app = App::with_direct_remote(cx, false);
     app.desk
         .act(|w, window, cx| w.open_quick_create(window, cx));
     let form = app
@@ -840,7 +851,7 @@ fn body_edit_cmd_enter_with_preferences_open_returns_focus_to_page(cx: &mut Test
 
 #[gpui::test]
 fn create_more_refuses_restore_when_project_is_removed(cx: &mut TestAppContext) {
-    let mut app = App::with_remote_required_field(cx, true);
+    let mut app = App::with_direct_remote(cx, true);
     app.desk
         .act(|w, window, cx| w.open_quick_create(window, cx));
     let form = app
@@ -950,7 +961,7 @@ fn create_more_refuses_restore_when_project_is_removed(cx: &mut TestAppContext) 
 fn create_more_restores_other_project_draft_while_selected_project_is_removed(
     cx: &mut TestAppContext,
 ) {
-    let mut app = App::with_remote(cx);
+    let mut app = App::with_direct_remote(cx, false);
     app.desk
         .act(|w, window, cx| w.open_quick_create(window, cx));
     let form = app
@@ -1062,7 +1073,7 @@ fn create_form_keeps_fields_and_state_across_workspace_refresh(cx: &mut TestAppC
 fn create_form_and_failed_draft_fall_back_to_default_priority_when_removed(
     cx: &mut TestAppContext,
 ) {
-    let machines = Machines::new();
+    let machines = Machines::legacy();
     let work_cfg = machines.root().join("work/project.toml");
     let base_cfg = std::fs::read_to_string(&work_cfg).unwrap();
     std::fs::write(

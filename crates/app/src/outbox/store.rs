@@ -1,8 +1,9 @@
 use super::{
     ChangeId, Outbox, OutboxError, OutboxProblem, OutboxProject, ProblemResolution, TaskChange,
+    WaitingChange,
 };
 use cadet_core::merge::TaskField;
-use cadet_core::{TaskKey, TaskUid};
+use cadet_core::{Task, TaskKey, TaskUid};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
@@ -47,6 +48,13 @@ const SCHEMA: &str = "
     COMMIT;";
 
 const COLUMNS: &str = "seq, id, source, endpoint, project, uid, change, phase, failures, retry_ms, problem, creation, write_failures";
+const PROJECT_CAPABILITIES: &str = "CREATE TABLE IF NOT EXISTS project_capabilities (
+    source TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    project TEXT NOT NULL,
+    queued_writes INTEGER NOT NULL CHECK (queued_writes IN (0, 1)),
+    PRIMARY KEY (source, endpoint, project)
+) STRICT";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Phase {
@@ -130,6 +138,19 @@ pub(super) struct Problem {
     pub(super) attempt: Option<Box<Attempt>>,
 }
 
+impl Problem {
+    fn retry_action(&self) -> Option<ProblemResolution> {
+        if self.kind == ProblemKind::Refusal
+            && !self.change.options.allow_open_sub_tasks
+            && self.reason.starts_with("cannot close ")
+            && self.reason.ends_with(" --force` to close anyway")
+        {
+            return Some(ProblemResolution::CloseAnyway);
+        }
+        self.kind.retry_action()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum ProblemKind {
     FieldConflict,
@@ -208,7 +229,50 @@ impl Outbox {
         db.execute_batch(
             "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;",
         )?;
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'project_capabilities')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            db.execute_batch(PROJECT_CAPABILITIES)?;
+        }
         Ok(Self { directory, db })
+    }
+
+    pub fn data_version(&self) -> Result<i64, OutboxError> {
+        Ok(self
+            .db
+            .pragma_query_value(None, "data_version", |row| row.get(0))?)
+    }
+
+    pub fn queued_writes_supported(
+        &self,
+        project: &OutboxProject,
+    ) -> Result<Option<bool>, OutboxError> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT queued_writes FROM project_capabilities
+             WHERE source = ?1 AND endpoint = ?2 AND project = ?3",
+                params![project.source, project.endpoint, project.project],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn record_queued_write_support(
+        &self,
+        project: &OutboxProject,
+        supported: bool,
+    ) -> Result<(), OutboxError> {
+        self.db.execute(
+            "INSERT INTO project_capabilities (source, endpoint, project, queued_writes)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (source, endpoint, project) DO UPDATE SET queued_writes = excluded.queued_writes
+             WHERE queued_writes != excluded.queued_writes",
+            params![project.source, project.endpoint, project.project, supported],
+        )?;
+        Ok(())
     }
 
     pub fn enqueue(
@@ -250,6 +314,62 @@ impl Outbox {
             .collect::<Result<_, _>>()?)
     }
 
+    pub fn waiting_changes(&self) -> Result<Vec<WaitingChange>, OutboxError> {
+        Ok(query(
+            &self.db,
+            &format!("SELECT {COLUMNS} FROM changes WHERE problem = 0 ORDER BY seq"),
+            [],
+        )?
+        .into_iter()
+        .map(|entry| WaitingChange {
+            id: entry.id,
+            project: entry.project,
+            change: entry.change,
+            can_take_back: entry.phase.unsent_force().is_some(),
+        })
+        .collect())
+    }
+
+    pub fn take_back(&self, id: &ChangeId) -> Result<(), OutboxError> {
+        let tx = transaction(&self.db)?;
+        let entry = query(
+            &tx,
+            &format!("SELECT {COLUMNS} FROM changes WHERE id = ?1 AND problem = 0"),
+            [id.as_str()],
+        )?
+        .pop()
+        .ok_or_else(|| OutboxError::Change("that change is no longer waiting".into()))?;
+        if entry.phase.unsent_force().is_none() {
+            return Err(OutboxError::Change(
+                "this change may already have reached the server".into(),
+            ));
+        }
+        if entry.change.is_create() {
+            cancel_links_to_creation(&tx, &entry.project, &entry.change)?;
+        }
+        remove(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn try_now(&self, project: &OutboxProject) -> Result<(), OutboxError> {
+        let tx = transaction(&self.db)?;
+        let key = params![project.source, project.endpoint, project.project];
+        tx.execute(
+            "UPDATE project_retries SET retry_ms = 0
+             WHERE source = ?1 AND endpoint = ?2 AND project = ?3 AND retry_ms != 0",
+            key,
+        )?;
+        tx.execute(
+            "UPDATE changes SET retry_ms = NULL
+             WHERE source = ?1 AND endpoint = ?2 AND project = ?3
+             AND problem = 0 AND retry_ms IS NOT NULL",
+            key,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn problems(&self) -> Result<Vec<OutboxProblem>, OutboxError> {
         let entries = query(
             &self.db,
@@ -262,6 +382,7 @@ impl Outbox {
                 let Phase::Problem(problem) = entry.phase else {
                     return None;
                 };
+                let retry_action = problem.retry_action();
                 let reason = if problem.kind == ProblemKind::FieldConflict {
                     let fields = problem
                         .change
@@ -279,7 +400,7 @@ impl Outbox {
                     project: entry.project,
                     change: problem.change,
                     reason,
-                    retry_action: problem.kind.retry_action(),
+                    retry_action,
                 })
             })
             .collect())
@@ -289,6 +410,23 @@ impl Outbox {
         &self,
         id: &ChangeId,
         resolution: ProblemResolution,
+    ) -> Result<Option<ChangeId>, OutboxError> {
+        self.resolve_problem(id, resolution, None)
+    }
+
+    pub fn use_mine_against(
+        &self,
+        id: &ChangeId,
+        shown: &Task,
+    ) -> Result<Option<ChangeId>, OutboxError> {
+        self.resolve_problem(id, ProblemResolution::UseMine, Some(shown))
+    }
+
+    fn resolve_problem(
+        &self,
+        id: &ChangeId,
+        resolution: ProblemResolution,
+        shown: Option<&Task>,
     ) -> Result<Option<ChangeId>, OutboxError> {
         let tx = transaction(&self.db)?;
         let entry = query(
@@ -301,7 +439,8 @@ impl Outbox {
         let Phase::Problem(problem) = entry.phase else {
             return Err(OutboxError::Change("invalid task outbox problem".into()));
         };
-        if problem.kind.retry_action() == Some(ProblemResolution::Retry)
+        let retry_action = problem.retry_action();
+        if retry_action == Some(ProblemResolution::Retry)
             && resolution == ProblemResolution::Retry
             && let Some(attempt) = problem.attempt
         {
@@ -309,7 +448,7 @@ impl Outbox {
             tx.commit()?;
             return Ok(Some(id.clone()));
         }
-        if problem.kind.retry_action() == Some(resolution) && problem.change.is_create() {
+        if retry_action == Some(resolution) && problem.change.is_create() {
             restart_change(&tx, id, &Phase::Waiting { force: false })?;
             tx.commit()?;
             return Ok(Some(id.clone()));
@@ -321,13 +460,36 @@ impl Outbox {
                 }
                 None
             }
-            action if problem.kind.retry_action() == Some(action) => Some(insert(
-                &tx,
-                &entry.project,
-                &problem.change,
-                action == ProblemResolution::UseMine,
-            )?),
-            ProblemResolution::UseMine | ProblemResolution::Retry => {
+            action if retry_action == Some(action) => {
+                let mut change = problem.change;
+                if let Some(shown) = shown {
+                    let Some(base) = change.before().filter(|base| base.uid == shown.uid) else {
+                        return Err(OutboxError::Change(
+                            "the task comparison has changed".into(),
+                        ));
+                    };
+                    change = match change.after() {
+                        Some(mine) => TaskChange::edit(
+                            shown.clone(),
+                            cadet_core::merge::apply_task_edit(base, mine, shown).task,
+                            change.options,
+                        ),
+                        None => TaskChange::delete(shown.clone()),
+                    };
+                }
+                if action == ProblemResolution::CloseAnyway {
+                    change.options.allow_open_sub_tasks = true;
+                }
+                Some(insert(
+                    &tx,
+                    &entry.project,
+                    &change,
+                    action == ProblemResolution::UseMine && shown.is_none(),
+                )?)
+            }
+            ProblemResolution::UseMine
+            | ProblemResolution::Retry
+            | ProblemResolution::CloseAnyway => {
                 return Err(OutboxError::Change(
                     "this task change cannot safely be sent again".into(),
                 ));
@@ -366,6 +528,16 @@ impl Outbox {
 
     pub(super) fn phase(&self, entry: &Entry, phase: &Phase) -> Result<(), OutboxError> {
         save_phase(&self.db, &entry.id, phase)
+    }
+
+    pub(super) fn begin_send(&self, entry: &Entry, attempt: &Attempt) -> Result<bool, OutboxError> {
+        Ok(self.db.execute(
+            "UPDATE changes SET phase = ?2, retry_ms = NULL WHERE id = ?1 AND problem = 0",
+            params![
+                entry.id.as_str(),
+                serde_json::to_string(&Phase::Sending(Box::new(attempt.clone())))?
+            ],
+        )? == 1)
     }
 
     pub(super) fn retry(&self, entry: &Entry, now_ms: i64) -> Result<i64, OutboxError> {
@@ -691,7 +863,7 @@ pub(super) fn project_entries(
     )
 }
 
-fn task_entries(
+pub(super) fn task_entries(
     db: &Connection,
     project: &OutboxProject,
     uid: &TaskUid,

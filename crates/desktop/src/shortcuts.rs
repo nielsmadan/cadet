@@ -426,14 +426,12 @@ impl CommandContext {
             let pattern = FuzzyFilter::parse_pattern(trimmed_query);
             let mut fuzzy = FuzzyFilter::new();
             let mut scored: Vec<(u32, usize, CommandTaskInfo)> = model
-                .snapshot
-                .projects
-                .iter()
+                .projects()
                 .flat_map(|proj| proj.tasks.iter())
                 .enumerate()
                 .filter_map(|(idx, row)| {
                     let info = task_info_from_row(row);
-                    let key = info.task_ref.key.to_string();
+                    let key = crate::task_changes::task_number_label(&info.task_ref.key);
                     let display_name = format!("{key} · {}", info.title);
                     let subtitle = format!("{} · {}", info.project_name, info.state);
                     let mut best = fuzzy.score_pattern(&pattern, &display_name);
@@ -731,7 +729,7 @@ impl CommandProvider for CadetCommandProvider {
 
         if let Some(focused) = &ctx.focused_task {
             let task = &focused.info;
-            let key = task.task_ref.key.to_string();
+            let key = crate::task_changes::task_number_label(&task.task_ref.key);
             let base_id = format!("{}/{}", task.task_ref.project_id, task.task_ref.uid);
 
             for state in &focused.allowed_transitions {
@@ -829,7 +827,7 @@ impl CommandProvider for CadetCommandProvider {
         }
 
         for task in ctx.tasks.iter().take(MAX_TASK_COMMANDS) {
-            let key = task.task_ref.key.to_string();
+            let key = crate::task_changes::task_number_label(&task.task_ref.key);
             let mut keywords = vec![
                 key.clone(),
                 task.task_ref.project_id.clone(),

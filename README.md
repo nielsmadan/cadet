@@ -94,7 +94,15 @@ own folder (such as a vault-based notes app) will not find it.
 
 To work on another machine's tasks, add it under Preferences (`Cmd+,`) > Sources with the address
 and token of its `cadet-server`. Its projects then appear in the sidebar under its name. While it
-cannot be reached, its tasks stay readable and editing them is off. See
+cannot be reached, you can keep editing projects that support background saving. Changes appear
+immediately, are saved on this Mac, and are sent in the background when the server is available.
+The clock marks a change waiting to be sent. A diamond marks a new task until the server gives it
+a number. You can close the app and sending resumes when you open it again.
+
+Open **Task sync** from the title bar to see what is waiting or could not be saved on the server.
+**Try now** resumes a paused project. **Take back** is available while an edit is still unsent.
+For a conflict, review both values before choosing **Use mine** or **Keep the server’s**. Changes
+to different fields are combined automatically. Older servers require a connection to save. See
 [Sources in the desktop app](docs/configuration.md#sources-in-the-desktop-app).
 
 On a task page, choose **Set parent** or **Add sub-task**. The parent picker accepts a key
@@ -118,7 +126,7 @@ sub-task leaves its parent open.
 | `Cmd+Z` | Undo your last change in a Markdown project, one for each press; asks before it undoes any other change |
 | `Cmd+Shift+L` | Cycle theme (`System` / `Dark` / `Light`) |
 | `?` (`Shift+/`) | Keyboard shortcuts legend |
-| `Cmd+W` / `Cmd+Q` | Close the window, quit. Asks first when text or a change is not saved yet |
+| `Cmd+W` / `Cmd+Q` | Close the window, quit. Text that has yet to be saved still prompts |
 | `Cmd+,` | Preferences (theme and rebindable shortcuts) |
 
 ## Task prerequisites

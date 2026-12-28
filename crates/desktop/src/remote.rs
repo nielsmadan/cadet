@@ -189,8 +189,9 @@ pub struct RemoteNotice {
     pub project_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RemoteState {
+    pub queue: crate::service::TaskQueue,
     pub names: cadet_sources::ProjectNames,
     pub synced_ms: Option<i64>,
     pub listed: bool,

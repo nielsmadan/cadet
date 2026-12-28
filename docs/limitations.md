@@ -52,14 +52,14 @@ These items are current limitations, not implemented behavior.
 - `dirs` patterns cannot select a source's project. Use `--project`, `CADET_PROJECT`, `cadet project use` or `<source>/<project>/<key>`. A bare key works once the project has been synced into the local cache (`index.db`), or as soon as the source has listed the project if you set a prefix with `cadet source rename`.
 - If two tasks in one source project have the same number and the client prefix matches one of their server prefixes, choose a different client prefix before using the two qualified server keys.
 - `cadet-desktop` edits a source's name only by removing the source and adding it again, and has no form for a `[projects.<id>]` entry with `backend = "remote"`; change those with the CLI or in `config.toml`.
-- Quitting `cadet-desktop` from its Dock icon, or by logging out, does not ask about unsaved text, which is then lost. Changes already sent get up to 2 seconds for a source and 15 seconds for local projects. `Cmd+Q`, `Cmd+W` and the close button ask. Closing the Preferences window drops what was typed in its source form without asking.
+- Quitting `cadet-desktop` from its Dock icon, or by logging out, leaves unsaved editor text behind. `Cmd+Q`, `Cmd+W` and the close button ask about that text. Changes saved in the outbox resume sending at the next start. Closing the Preferences window drops what was typed in its source form without asking.
 - Nothing on a server announces changes, so `cadet-desktop` shows a change made there up to 60 seconds later.
 - `cadet-desktop` checks `local-db` projects for external changes by reading file metadata for all of them in one background pass, so a hung filesystem blocks that check for every `local-db` project until it answers.
 - A `local-db` restore can leave a cached description stale if two edits of that task produced different descriptions with the same change number and update timestamp and all other task data matches.
 
 ## Backend parity
 
-- Queued writes require a named source that enforces configured-project workflow checks.
+- Queued writes require a server that enforces configured-project workflow checks. Connect to each project once after upgrading so the desktop can remember that it supports background saving.
 - After a lost write response, recovery may repeat an edit if a revert restores the previous timestamp or also changes another field, a deletion if server-side `undo` on a Markdown project restores the original task exactly, or a creation if the task was deleted while its original key reservation still existed.
 - The backends round-trip a padded title, an empty tag and a blank `due` differently: Markdown trims every frontmatter scalar, drops an empty list item and reads a blank `due` as none, while `local-db` and `remote` keep all three. The CLI's own trimming hides this, and the conformance suite asserts neither way (`assert_round_trip` in `crates/core/src/conformance.rs`).
 - `Backend::save_project` is implemented on `remote`, but still returns `Unsupported` on `markdown` and `local-db` (the CLI rewrites local `project.toml` files directly through `render_project_toml` in `crates/cli/src/project.rs`).

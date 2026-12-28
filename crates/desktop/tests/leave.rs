@@ -38,7 +38,7 @@ impl App {
     }
 
     fn with_source(cx: &mut TestAppContext) -> Self {
-        let machines = Machines::new();
+        let machines = Machines::legacy();
         let service = CadetService::new(machines.mac());
         service.save_source(form(&machines), &|_| {}).unwrap();
         service

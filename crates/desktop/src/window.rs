@@ -43,6 +43,7 @@ use crate::shortcuts::{
     build_shortcut_registry,
 };
 use crate::state::{AppModel, NavTarget, Route, SmartView, allowed_transitions};
+use crate::task_sync::{RetryTargets, TaskSync};
 use crate::theme::{CadetPalette, apply_theme};
 use crate::views::create::{
     CreateContext, CreateProjectOption, QuickCreateView, open_quick_create_modal,
@@ -64,6 +65,8 @@ use crate::views::triage::{
 };
 use crate::views::undo::{UndoDialog, open_undo_dialog, undone_message};
 use crate::watcher::ProjectWatcher;
+
+mod task_mutations;
 
 const TOAST_DURATION: Duration = Duration::from_secs(4);
 const LEAVE_TICK: Duration = Duration::from_millis(400);
@@ -729,6 +732,9 @@ pub struct CadetWindow {
     palette: CadetPalette,
     model: AppModel,
     worker: CadetWorker,
+    task_sync: TaskSync,
+    sync_page_open: bool,
+    sync_compatibility_notices: HashSet<String>,
     watcher: Option<ProjectWatcher>,
     watcher_notice: Option<String>,
     db_check_task: Option<Task<()>>,
@@ -752,7 +758,7 @@ pub struct CadetWindow {
     queued_detail_save: Option<(TaskChanges, PendingDetailSave)>,
     detail_force_reload_gen: Option<u64>,
     detail_fetched_gen: u64,
-    remote_projects_asked: HashMap<String, Instant>,
+    remote_projects_asked: HashMap<String, (String, Instant)>,
     active_delete_dialog: Option<(u64, WeakEntity<DeleteConfirmView>)>,
     active_quick_create: Option<ActiveQuickCreate>,
     pending_quick_create_on_load: bool,
@@ -871,6 +877,7 @@ impl CadetWindow {
         }
 
         let worker = worker_override.unwrap_or_else(|| CadetWorker::new(config.cadet_home.clone()));
+        let (task_sync, sync_events) = TaskSync::start(config.cadet_home.clone());
         let (watcher, watcher_notice) = if config.enable_watcher {
             let watcher_res = match config.watcher_poll_interval {
                 Some(poll_interval) => {
@@ -938,7 +945,15 @@ impl CadetWindow {
             }
         });
 
-        let mut tasks = vec![worker_task, settings_task];
+        let sync_task = cx.spawn_in(window, async move |weak, cx| {
+            while let Ok(event) = sync_events.recv().await {
+                if update_here(&weak, cx, |this, _, cx| this.handle_sync_event(event, cx)).is_none()
+                {
+                    break;
+                }
+            }
+        });
+        let mut tasks = vec![worker_task, settings_task, sync_task];
         if let Some(watcher_ref) = &watcher {
             let watch_rx = watcher_ref.events();
             tasks.push(cx.spawn_in(window, async move |weak, cx| {
@@ -1035,6 +1050,9 @@ impl CadetWindow {
             palette,
             model,
             worker,
+            task_sync,
+            sync_page_open: false,
+            sync_compatibility_notices: HashSet::new(),
             watcher,
             watcher_notice,
             db_check_task: None,
@@ -1095,7 +1113,8 @@ impl CadetWindow {
                 settings_release,
             ],
         };
-        this.request_refresh_workspace(cx);
+        this.load_workspace(cx);
+        this.refresh_sources(Duration::ZERO, cx);
         this
     }
 
@@ -1244,6 +1263,7 @@ impl CadetWindow {
     }
 
     pub fn select_nav(&mut self, nav: NavTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_page_open = false;
         if self.model.route != Route::List && self.detail_has_unsaved_edits() {
             self.show_toast("Save or discard unsaved edits before leaving.", true, cx);
             return;
@@ -1312,6 +1332,7 @@ impl CadetWindow {
     fn load_detail(&mut self, task: TaskRef, generation: u64, fetch: bool) {
         let remote = self.is_remote(&task.project_id);
         let fetch = !remote || fetch && self.model.remote_problem(&task.project_id).is_none();
+        let fetch = fetch && !self.queue_enabled(&task.project_id);
         for cached in [remote.then_some(true), fetch.then_some(false)]
             .into_iter()
             .flatten()
@@ -1889,7 +1910,7 @@ impl CadetWindow {
             key: editor.detail.task.key.clone(),
         };
         let expected = editor.detail.task.parent.clone();
-        let key_str = task.key.to_string();
+        let key_str = crate::task_changes::task_number_label(&task.key);
         let title = if parent {
             format!("Set Parent · {key_str}")
         } else {
@@ -1937,16 +1958,19 @@ impl CadetWindow {
             .and_then(|value| self.find_project_for_target(value));
         let project_generation = self.model.next_project_gen(&task.project_id);
         let detail_generation = self.model.next_detail_gen();
-        self.send_worker(WorkerCommand::SetParent {
-            project_id: task.project_id,
-            uid: task.uid,
-            expected_parent,
-            target,
-            target_project,
-            detail_generation,
-            project_generation,
-            today: self.today(),
-        });
+        self.send_task_change(
+            WorkerCommand::SetParent {
+                project_id: task.project_id,
+                uid: task.uid,
+                expected_parent,
+                target,
+                target_project,
+                detail_generation,
+                project_generation,
+                today: self.today(),
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1955,7 +1979,7 @@ impl CadetWindow {
         if let Some((proj, _)) = crate::service::parse_qualified_target(trimmed) {
             return Some(proj.to_string());
         }
-        self.model.snapshot.projects.iter().find_map(|p| {
+        self.model.projects().find_map(|p| {
             p.tasks
                 .iter()
                 .any(|t| t.summary.uid == trimmed || t.summary.key.to_string() == trimmed)
@@ -1974,15 +1998,18 @@ impl CadetWindow {
         let project_generation = self.model.next_project_gen(&task_ref.project_id);
         let target_project = self.find_project_for_target(&target_uid);
         let today = self.today();
-        self.send_worker(WorkerCommand::AddDependency {
-            project_id: task_ref.project_id,
-            uid: task_ref.uid,
-            target: target_uid,
-            target_project,
-            detail_generation,
-            project_generation,
-            today,
-        });
+        self.send_task_change(
+            WorkerCommand::AddDependency {
+                project_id: task_ref.project_id,
+                uid: task_ref.uid,
+                target: target_uid,
+                target_project,
+                detail_generation,
+                project_generation,
+                today,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1997,15 +2024,18 @@ impl CadetWindow {
         let project_generation = self.model.next_project_gen(&task_ref.project_id);
         let target_project = self.find_project_for_target(&target_uid);
         let today = self.today();
-        self.send_worker(WorkerCommand::RemoveDependency {
-            project_id: task_ref.project_id,
-            uid: task_ref.uid,
-            target: target_uid,
-            target_project,
-            detail_generation,
-            project_generation,
-            today,
-        });
+        self.send_task_change(
+            WorkerCommand::RemoveDependency {
+                project_id: task_ref.project_id,
+                uid: task_ref.uid,
+                target: target_uid,
+                target_project,
+                detail_generation,
+                project_generation,
+                today,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -2100,7 +2130,7 @@ impl CadetWindow {
         let Route::Detail(task_ref) = self.model.route.clone() else {
             return;
         };
-        if self.awaits_change_of_page() {
+        if !self.queue_enabled(&task_ref.project_id) && self.awaits_change_of_page() {
             match self.queued_detail_save.as_mut() {
                 Some((queued_changes, queued_pending)) => {
                     if changes.title.is_some() {
@@ -2124,15 +2154,18 @@ impl CadetWindow {
         let detail_generation = self.model.next_detail_gen();
         let project_generation = self.model.next_project_gen(&task_ref.project_id);
         self.pending_detail_saves.insert(detail_generation, pending);
-        self.send_worker(WorkerCommand::UpdateTask {
-            project_id: task_ref.project_id,
-            uid: task_ref.uid,
-            expected_revision,
-            changes,
-            today: self.today(),
-            detail_generation: Some(detail_generation),
-            project_generation,
-        });
+        self.send_task_change(
+            WorkerCommand::UpdateTask {
+                project_id: task_ref.project_id,
+                uid: task_ref.uid,
+                expected_revision,
+                changes,
+                today: self.today(),
+                detail_generation: Some(detail_generation),
+                project_generation,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -2448,7 +2481,7 @@ impl CadetWindow {
                         .is_ok()
                 }),
                 refresh: Rc::new(move |name, app| {
-                    let _ = refresh.update(app, |w, cx| w.request_refresh_source(name, cx));
+                    let _ = refresh.update(app, |w, cx| w.refresh_source_now(name, cx));
                 }),
             },
         };
@@ -2781,12 +2814,15 @@ impl CadetWindow {
         let generation = self.model.next_project_gen(&project_id);
         let today = self.today();
         let title = draft.title.trim().to_string();
-        let status = self.send_worker(WorkerCommand::CreateTask {
-            project_id: project_id.clone(),
-            draft,
-            today,
-            generation,
-        });
+        let status = self.send_task_change(
+            WorkerCommand::CreateTask {
+                project_id: project_id.clone(),
+                draft,
+                today,
+                generation,
+            },
+            cx,
+        );
         if status == WorkerEnqueue::Enqueued && !title.is_empty() {
             self.pending_create_titles
                 .insert((project_id, generation), title);
@@ -2797,6 +2833,7 @@ impl CadetWindow {
 
     // Everything the user can see: local projects and every source.
     pub fn request_refresh_workspace(&mut self, cx: &mut Context<Self>) {
+        self.task_sync.try_now(RetryTargets::All);
         self.load_workspace(cx);
         self.refresh_sources(Duration::ZERO, cx);
     }
@@ -2841,17 +2878,24 @@ impl CadetWindow {
         for name in sources {
             self.request_refresh_source(&name, cx);
         }
-        let projects: Vec<String> = self
+        let projects: Vec<_> = self
             .model
             .snapshot
             .projects
             .iter()
             .filter(|p| p.remote.is_some() && p.project.source.is_none())
-            .map(|p| p.project.id.clone())
-            .filter(|id| is_due(self.remote_projects_asked.get(id).copied()))
+            .map(|p| (p.project.id.clone(), p.project.location()))
+            .filter(|(id, location)| {
+                is_due(
+                    self.remote_projects_asked
+                        .get(id)
+                        .and_then(|(previous, asked)| (previous == location).then_some(*asked)),
+                )
+            })
             .collect();
-        for id in projects {
-            self.remote_projects_asked.insert(id.clone(), now);
+        for (id, location) in projects {
+            self.remote_projects_asked
+                .insert(id.clone(), (location, now));
             self.request_refresh_project(&id, cx);
         }
     }
@@ -3279,16 +3323,22 @@ impl CadetWindow {
         if self.refuse_change(&task_ref.project_id, cx) {
             return;
         }
+        if self.ask_for_hold_reason(&task_ref, &target_state, cx) {
+            return;
+        }
         let generation = self.model.next_project_gen(&task_ref.project_id);
         let today = self.today();
-        self.send_worker(WorkerCommand::MoveTask {
-            force,
-            project_id: task_ref.project_id,
-            uid: task_ref.uid,
-            target_state,
-            generation,
-            today,
-        });
+        self.send_task_change(
+            WorkerCommand::MoveTask {
+                force,
+                project_id: task_ref.project_id,
+                uid: task_ref.uid,
+                target_state,
+                generation,
+                today,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -3298,24 +3348,30 @@ impl CadetWindow {
         }
         let generation = self.model.next_project_gen(&task_ref.project_id);
         let today = self.today();
-        self.send_worker(WorkerCommand::CompleteTask {
-            project_id: task_ref.project_id,
-            uid: task_ref.uid,
-            generation,
-            today,
-        });
+        self.send_task_change(
+            WorkerCommand::CompleteTask {
+                project_id: task_ref.project_id,
+                uid: task_ref.uid,
+                generation,
+                today,
+            },
+            cx,
+        );
         cx.notify();
     }
 
     pub fn request_delete_task(&mut self, task_ref: TaskRef, cx: &mut Context<Self>) -> u64 {
         let generation = self.model.next_project_gen(&task_ref.project_id);
         let today = self.today();
-        self.send_worker(WorkerCommand::DeleteTask {
-            project_id: task_ref.project_id,
-            uid: task_ref.uid,
-            generation,
-            today,
-        });
+        self.send_task_change(
+            WorkerCommand::DeleteTask {
+                project_id: task_ref.project_id,
+                uid: task_ref.uid,
+                generation,
+                today,
+            },
+            cx,
+        );
         cx.notify();
         generation
     }
@@ -3352,14 +3408,17 @@ impl CadetWindow {
         }
         let project_generation = self.model.next_project_gen(&task_ref.project_id);
         let today = self.today();
-        self.send_worker(WorkerCommand::ChangeTask {
-            project_id: task_ref.project_id,
-            uid: task_ref.uid,
-            changes,
-            tags,
-            today,
-            project_generation,
-        });
+        self.send_task_change(
+            WorkerCommand::ChangeTask {
+                project_id: task_ref.project_id,
+                uid: task_ref.uid,
+                changes,
+                tags,
+                today,
+                project_generation,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -3375,6 +3434,10 @@ impl CadetWindow {
     }
 
     pub fn request_undo_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        if self.queue_enabled(&project_id) {
+            self.show_toast("Undo is unavailable for server projects. Use Take back in Task sync for changes waiting to be sent.", false, cx);
+            return;
+        }
         self.send_undo(project_id, None, cx);
     }
 
@@ -3692,6 +3755,14 @@ impl CadetWindow {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if self.sync_page_open && matches!(cmd, WindowCommand::List(_) | WindowCommand::Detail(_)) {
+            if matches!(cmd, WindowCommand::Detail(DetailAction::BackToList))
+                && let Some(window) = window
+            {
+                self.set_sync_page(false, window, cx);
+            }
+            return;
+        }
         match cmd {
             WindowCommand::App(action) => self.handle_app_action(action, window, cx),
             WindowCommand::List(action) => self.handle_list_action(action, window, cx),
@@ -3765,7 +3836,7 @@ impl CadetWindow {
                 self.open_settings(Some(SettingsTarget::NewSource), cx);
             }
             WindowCommand::EditSource(name) => self.open_source_settings(Some(name), cx),
-            WindowCommand::RefreshSource(name) => self.request_refresh_source(&name, cx),
+            WindowCommand::RefreshSource(name) => self.refresh_source_now(&name, cx),
             WindowCommand::SetThemeMode(mode) => {
                 self.set_theme_mode(mode, window, cx);
             }
@@ -4014,6 +4085,14 @@ impl CadetWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((project_id, generation)) = crate::task_changes::answered(&event)
+            && self.model.pending_changes.finish(project_id, generation)
+        {
+            self.model.refresh_pending_changes(project_id);
+            if self.queue_enabled(project_id) {
+                self.task_sync.wake();
+            }
+        }
         let answers_request = !matches!(
             event,
             WorkerEvent::SourceWarning { .. }
@@ -4032,6 +4111,10 @@ impl CadetWindow {
         let selected = self.model.selected_task().cloned();
         let written_project = event.written_project().map(str::to_string);
         let is_internal_write_error = event.is_internal_write_error();
+        let target_changed = matches!(
+            event.task_write_error(),
+            Some(ServiceError::TaskTargetChanged)
+        );
         let is_external_lock_retry = matches!(
             event,
             WorkerEvent::ExternalEditMerged {
@@ -4059,6 +4142,7 @@ impl CadetWindow {
         );
         let changed_task = event.changed_task();
         let page_change_failed = failure.is_some()
+            && !target_changed
             && (is_page_save || changed_task.as_ref().is_some_and(|t| self.is_page_of(t)));
         if let Some(task) = changed_task
             && let Some(at) = self
@@ -4092,6 +4176,7 @@ impl CadetWindow {
             }
             WorkerEvent::SourceSaved { name, result } => {
                 if result.is_ok() || result.as_ref().is_err_and(|p| p.may_be_saved) {
+                    self.task_sync.try_now(RetryTargets::Source(name.clone()));
                     self.ask_sources_again();
                     self.load_workspace(cx);
                 }
@@ -4162,6 +4247,7 @@ impl CadetWindow {
             } => {
                 match result {
                     Ok(snapshot) => {
+                        self.note_sync_compatibility(&snapshot, cx);
                         let lock_busy = snapshot.lock_busy;
                         if self
                             .apply_snapshot_and_refresh_dependents(generation, snapshot, window, cx)
@@ -4191,6 +4277,23 @@ impl CadetWindow {
                 }
                 self.sync_lock_retries(Some(&project_id), window, cx);
             }
+            WorkerEvent::QueuedProjectRead { project_id, result } => match result {
+                Ok(snapshot) => {
+                    if self.apply_and_refresh_dependents(
+                        snapshot,
+                        window,
+                        cx,
+                        AppModel::apply_queued_projection,
+                    ) {
+                        self.sync_detail_can_undo_from_snapshot(&project_id);
+                        if matches!(&self.model.route, Route::Detail(task) if task.project_id == project_id)
+                        {
+                            self.redraw_active_detail(cx);
+                        }
+                    }
+                }
+                Err(error) => self.show_toast(error.to_string(), true, cx),
+            },
             WorkerEvent::EligibilityRefreshed { project_id, result } => match result {
                 Ok(elig_map) => self.apply_cached_eligibility(&project_id, &elig_map, cx),
                 Err(err) => self.show_toast(err.to_string(), true, cx),
@@ -4217,13 +4320,25 @@ impl CadetWindow {
                     }
                     result => result,
                 };
-                let force_reload = !cached
+                let force_reload = (!cached || self.queue_enabled(&project_id))
                     && self
                         .detail_force_reload_gen
                         .take_if(|g| *g == generation)
                         .is_some();
                 match result {
-                    Ok(detail) => {
+                    Ok(mut detail) => {
+                        if crate::task_changes::has_projected_links(
+                            &self.model,
+                            &detail,
+                            &detail.task,
+                        ) {
+                            (detail.dependencies, detail.hierarchy) =
+                                crate::task_changes::detail_links(
+                                    &self.model,
+                                    &detail,
+                                    &detail.task,
+                                );
+                        }
                         let applied = self.model.apply_detail(generation, detail.clone());
                         if !applied {
                             return;
@@ -4237,7 +4352,15 @@ impl CadetWindow {
                         if matches_editor {
                             if let Some(editor) = self.detail_editor.as_mut() {
                                 // The cache may be older than the version the conflict is with.
-                                if cached && editor.conflict.is_some() {
+                                if cached
+                                    && !force_reload
+                                    && editor.conflict.is_some()
+                                    && !self
+                                        .model
+                                        .project_snapshot(&project_id)
+                                        .and_then(|project| project.remote.as_ref())
+                                        .is_some_and(|remote| remote.queue.enabled())
+                                {
                                     cx.notify();
                                     return;
                                 }
@@ -4286,8 +4409,9 @@ impl CadetWindow {
                     .remove(&(project_id.clone(), generation));
                 match result {
                     Ok(outcome) => {
-                        let created_key = outcome.created.key.clone();
-                        if self.apply_snapshot_and_refresh_dependents(
+                        let created_key =
+                            crate::task_changes::task_number_label(&outcome.created.key);
+                        if self.apply_mutation_and_refresh_dependents(
                             generation,
                             outcome.snapshot,
                             window,
@@ -4508,7 +4632,13 @@ impl CadetWindow {
                         .tasks
                         .iter()
                         .find(|row| row.summary.uid == uid)
-                        .map(|row| format!("{} {}", row.summary.key, row.summary.state));
+                        .map(|row| {
+                            format!(
+                                "{} {}",
+                                crate::task_changes::task_number_label(&row.summary.key),
+                                row.summary.state
+                            )
+                        });
                     self.show_own_change(generation, outcome.snapshot, window, cx);
                     self.sync_detail_can_undo_from_snapshot(&project_id);
                     if let Some(detail) = outcome.detail
@@ -4925,6 +5055,7 @@ impl CadetWindow {
             self.refresh_active_detail(false, cx);
         }
         if failure.is_some()
+            && !target_changed
             && !is_external_lock_retry
             && let Some(project_id) = written_project.as_deref()
             && self.model.project_snapshot(project_id).is_some_and(|p| {
@@ -5038,6 +5169,11 @@ impl CadetWindow {
         {
             self.redraw_active_detail(cx);
         }
+        if any_updated {
+            self.model
+                .pending_changes
+                .refresh(&self.model.snapshot.projects, Some(project_id));
+        }
         cx.notify();
     }
 
@@ -5070,7 +5206,13 @@ impl CadetWindow {
 
     fn hierarchy_peers(&self, next: &ProjectSnapshot) -> HashSet<String> {
         let mut affected = HashSet::new();
-        let Some(previous) = self.model.project_snapshot(&next.project.id) else {
+        let Some(previous) = self
+            .model
+            .snapshot
+            .projects
+            .iter()
+            .find(|p| p.project.id == next.project.id)
+        else {
             return affected;
         };
         let peers: Vec<_> = self
@@ -5157,10 +5299,34 @@ impl CadetWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.apply_and_refresh_dependents(snapshot, window, cx, |model, snapshot| {
+            model.apply_project_snapshot(generation, snapshot)
+        })
+    }
+
+    fn apply_mutation_and_refresh_dependents(
+        &mut self,
+        generation: u64,
+        snapshot: ProjectSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_and_refresh_dependents(snapshot, window, cx, |model, snapshot| {
+            model.apply_written_snapshot(generation, snapshot)
+        })
+    }
+
+    fn apply_and_refresh_dependents(
+        &mut self,
+        snapshot: ProjectSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut AppModel, ProjectSnapshot) -> bool,
+    ) -> bool {
         let project_id = snapshot.project.id.clone();
         let prev_states = self.project_task_states(&project_id);
         let peers = self.hierarchy_peers(&snapshot);
-        if !self.model.apply_project_snapshot(generation, snapshot) {
+        if !apply(&mut self.model, snapshot) {
             return false;
         }
         self.sync_watcher_project(&project_id);
@@ -5181,7 +5347,7 @@ impl CadetWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.apply_snapshot_and_refresh_dependents(generation, snapshot, window, cx);
+        self.apply_mutation_and_refresh_dependents(generation, snapshot, window, cx);
     }
 
     fn ask_new_sources(&mut self, cx: &mut Context<Self>) {
@@ -5211,6 +5377,8 @@ impl CadetWindow {
             .is_some_and(|editor| editor.matches(project_id, uid));
         let offline = self.model.remote_problem(project_id).is_some();
         match err {
+            ServiceError::TaskGone
+                if cached && self.model.pending_changes.contains(project_id, uid) => {}
             ServiceError::TaskGone if cached && !shown && !offline => {}
             ServiceError::TaskGone if shown && self.detail_has_unsaved_edits() => {
                 self.show_toast(
@@ -5545,20 +5713,22 @@ impl CadetWindow {
             .project_snapshot(project_id)
             .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == uid))
         {
+            let key = crate::task_changes::task_number_label(&row.summary.key);
             return if row.summary.title.trim().is_empty() {
-                row.summary.key.to_string()
+                key
             } else {
-                format!("{} ({})", row.summary.key, row.summary.title)
+                format!("{key} ({})", row.summary.title)
             };
         }
         if let Some(editor) = self.detail_editor.as_ref()
             && editor.matches(project_id, uid)
         {
             let task = &editor.detail.task;
+            let key = crate::task_changes::task_number_label(&task.key);
             return if task.title.trim().is_empty() {
-                task.key.to_string()
+                key
             } else {
-                format!("{} ({})", task.key, task.title)
+                format!("{key} ({})", task.title)
             };
         }
         uid.to_string()
@@ -5922,7 +6092,9 @@ impl CadetWindow {
         project_id: &str,
         weak: &gpui::WeakEntity<Self>,
     ) -> Option<AnyElement> {
-        if let Some(notice) = self.model.project_notice(project_id) {
+        if !self.queue_enabled(project_id)
+            && let Some(notice) = self.model.project_notice(project_id)
+        {
             return Some(render_remote_notice(
                 notice,
                 self.today(),
@@ -6026,23 +6198,33 @@ impl Render for CadetWindow {
         let notices = self.collect_notices();
         let today = self.today();
 
-        let main_pane = match self.model.route {
-            Route::List => render_list_view(ListViewProps {
-                model: &self.model,
-                palette: &palette,
-                search_input: &self.search_input,
-                scroll_handle: &self.list_scroll_handle,
-                today,
-                active_requests: self.active_requests,
-                notices: &notices,
-                weak: weak.clone(),
-            }),
-            Route::Detail(_) => self.render_detail_pane(window, cx),
+        let main_pane = if self.sync_page_open {
+            crate::views::sync::page(&self.model, &palette, weak.clone())
+        } else {
+            match self.model.route {
+                Route::List => render_list_view(ListViewProps {
+                    model: &self.model,
+                    palette: &palette,
+                    search_input: &self.search_input,
+                    scroll_handle: &self.list_scroll_handle,
+                    today,
+                    active_requests: self.active_requests,
+                    notices: &notices,
+                    weak: weak.clone(),
+                }),
+                Route::Detail(_) => self.render_detail_pane(window, cx),
+            }
         };
 
         let toast = self.render_toast(cx);
         let weak_sidebar_toggle = weak.clone();
         let weak_palette = weak.clone();
+        let sync_status = crate::views::sync::status_button(
+            &self.model,
+            self.sync_page_open,
+            &palette,
+            weak.clone(),
+        );
         let sidebar_icon = if self.model.sidebar_collapsed {
             "icons/panel-left-open.svg"
         } else {
@@ -6102,34 +6284,40 @@ impl Render for CadetWindow {
                     )
                     .child(
                         h_flex()
-                            .id("titlebar-palette-btn")
-                            .h(px(22.))
-                            .px(px(6.))
-                            .gap(px(6.))
+                            .gap(px(7.))
                             .items_center()
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |_, window, cx| {
-                                let _ = weak_palette.update(cx, |this, cx| {
-                                    this.handle_app_action(
-                                        AppAction::CommandPalette,
-                                        Some(window),
-                                        cx,
-                                    );
-                                });
-                            })
+                            .when_some(sync_status, |bar, status| bar.child(status))
                             .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(palette.text_muted)
-                                    .child("Commands"),
-                            )
-                            .child(kbd_hint("⌘K", &palette)),
+                                h_flex()
+                                    .id("titlebar-palette-btn")
+                                    .h(px(22.))
+                                    .px(px(6.))
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.surface_hover))
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        let _ = weak_palette.update(cx, |this, cx| {
+                                            this.handle_app_action(
+                                                AppAction::CommandPalette,
+                                                Some(window),
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(palette.text_muted)
+                                            .child("Commands"),
+                                    )
+                                    .child(kbd_hint("⌘K", &palette)),
+                            ),
                     ),
             );
 
@@ -10970,6 +11158,7 @@ type = "list<string>"
             known_paths: HashSet::new(),
             db_stamp: None,
             remote: Some(crate::remote::RemoteState {
+                queue: Default::default(),
                 names: Default::default(),
                 synced_ms: Some(1000),
                 listed: true,
