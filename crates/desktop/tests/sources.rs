@@ -1,7 +1,7 @@
 #[allow(dead_code)]
 mod support;
 
-use cadet_app::TaskChanges;
+use cadet_app::{TaskChanges, outbox::Outbox};
 use cadet_desktop::remote::ProblemKind;
 use cadet_desktop::service::CadetService;
 use cadet_desktop::shortcuts::WindowCommand;
@@ -215,11 +215,27 @@ fn an_older_sources_controls_wait_for_its_return(cx: &mut TestAppContext) {
 fn work_on_a_source_reaches_the_files_it_is_served_from(cx: &mut TestAppContext) {
     let machines = Machines::new();
     let mut desk = Desk::with_source(&machines, cx);
+    desk.wait("both projects to support background saving", |w| {
+        [WORK, BASE].into_iter().all(|project| {
+            w.model()
+                .project_snapshot(project)
+                .and_then(|p| p.remote.as_ref())
+                .is_some_and(|remote| remote.queue.enabled())
+        })
+    });
     let order: Vec<String> = desk.read(|w| {
         let projects = &w.model().snapshot.projects;
         projects.iter().map(|p| p.project.id.clone()).collect()
     });
     assert_eq!(order, ["own", BASE, WORK]);
+
+    let queue = Outbox::open(&machines.mac()).unwrap();
+    let wait_for_delivery = |desk: &mut Desk| {
+        desk.wait("the queued changes to reach the server", |w| {
+            w.active_requests() == 0 && queue.waiting_changes().unwrap().is_empty()
+        });
+        assert!(queue.problems().unwrap().is_empty());
+    };
 
     for project in [WORK, BASE] {
         desk.act(|w, _, cx| {
@@ -237,6 +253,7 @@ fn work_on_a_source_reaches_the_files_it_is_served_from(cx: &mut TestAppContext)
             state_of(w, project, "edited on the mac").as_deref() == Some("doing")
         });
         if project == WORK {
+            wait_for_delivery(&mut desk);
             let files = machines.work_files();
             let file = files.iter().find(|f| f.contains("edited on the mac"));
             assert!(file.unwrap().contains("state: doing"), "{file:?}");
@@ -252,6 +269,7 @@ fn work_on_a_source_reaches_the_files_it_is_served_from(cx: &mut TestAppContext)
             find(w, project, "edited on the mac").is_none()
         });
     }
+    wait_for_delivery(&mut desk);
     let files = machines.work_files();
     assert_eq!(files.len(), 1, "{files:?}");
     assert_eq!(
@@ -262,7 +280,7 @@ fn work_on_a_source_reaches_the_files_it_is_served_from(cx: &mut TestAppContext)
     desk.act(|w, _, cx| w.request_undo_project(WORK.into(), cx));
     assert_eq!(
         desk.toast(),
-        "Undo is only supported for Markdown projects."
+        "Undo is unavailable for server projects. Use Take back in Task sync for changes waiting to be sent."
     );
 }
 
@@ -358,9 +376,8 @@ fn a_source_rename_updates_an_open_page_and_the_prerequisite_picker(cx: &mut Tes
         w.detail_editor().is_some_and(|e| {
             e.detail.task.key.to_string() == "WRK-1"
                 && e.detail.dependencies[0].key.as_deref() == Some("WRK-3")
-        })
+        }) && find(w, WORK, "second of work").is_some_and(|task| task.key.to_string() == "WRK-3")
     });
-    assert_eq!(desk.task(WORK, "second of work").key.to_string(), "WRK-3");
 }
 
 #[gpui::test]
