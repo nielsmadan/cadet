@@ -9,7 +9,7 @@ version = "0.1.0"
 [workspace.dependencies]
 thiserror = "2.0"
 ulid = "3.0"
-jiff = "0.2"
+jiff = "1.1"
 blake3 = "1.8"
 rustix = { version = "1.1", features = ["fs"] }
 toml_edit = { version = "0.25", features = ["serde"] }
