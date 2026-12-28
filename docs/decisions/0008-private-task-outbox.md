@@ -17,8 +17,10 @@ its configured address, the server project ID and the task UID. The store holds
 task values and send state. Credentials are resolved for each connection through
 the source's existing configuration.
 
-An outbox lock per project covers sending and recovery across processes. SQLite
-transactions cover the local state transitions and finish before network I/O.
+An outbox lock per project covers sending and recovery across processes. Each
+step explicitly unlocks the file on exit so a child between fork and exec
+cannot keep the project busy. SQLite transactions cover the local state
+transitions and finish before network I/O.
 The sender commits the conditional request before writing to the server and
 records a confirmed write before publishing its new state to the disposable index.
 
