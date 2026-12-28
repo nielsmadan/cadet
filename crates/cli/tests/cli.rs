@@ -4620,22 +4620,29 @@ fn state_rm_moves_tasks_added_while_the_destination_prompt_is_open() {
             .env("CADET_HOME", h.home())
             .env("CADET_BIN", assert_cmd::cargo::cargo_bin("cadet"))
             .timeout(std::time::Duration::from_secs(15))
-            .args([
-                "-c",
+            .args(["-f", "-"])
+            .write_stdin(
                 r#"
 set timeout 5
 spawn $env(CADET_BIN) project state rm doing
 expect {
     "Move them to which state?" {}
-    timeout {exit 1}
-    eof {exit 1}
+    timeout {error "timed out waiting for the destination prompt"}
+    eof {error "state removal exited before asking for a destination"}
 }
-exec $env(CADET_BIN) add second --state doing
+# Keep stderr in the pipe so Tcl does not need a temporary file.
+puts [exec $env(CADET_BIN) add second --state doing 2>@1]
 send "todo\r"
-expect eof
-exit [lindex [wait] 3]
+expect {
+    eof {}
+    timeout {error "state removal did not exit after the destination response"}
+}
+set result [wait]
+if {[llength $result] != 4 || [lindex $result 2] != 0 || [lindex $result 3] != 0} {
+    error "state removal child failed: $result"
+}
 "#,
-            ])
+            )
             .assert()
             .success();
         for key in ["T-1", "T-2"] {
