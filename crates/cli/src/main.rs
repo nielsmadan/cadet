@@ -698,12 +698,12 @@ impl OfflineReason {
 pub(crate) fn collect_offline_warning(
     project: &Project,
     as_of_ms: Option<i64>,
-    all_projects: bool,
+    name_project: bool,
     reason: OfflineReason,
     stderr: &mut Vec<String>,
 ) {
     let as_of = format_as_of(as_of_ms);
-    let line = match (reason, &project.source, all_projects) {
+    let line = match (reason, &project.source, name_project) {
         (OfflineReason::BusyLock, Some(source), _) => format!(
             "⚠ source `{source}`: project `{}` is in use by another Cadet command; showing `{}` {as_of}",
             project.id, project.id,

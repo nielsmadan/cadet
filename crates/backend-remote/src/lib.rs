@@ -755,7 +755,7 @@ impl RemoteBackend {
         )
     }
 
-    fn classify_delete_404(&self, body: &[u8]) -> BackendError {
+    fn classify_404(&self, body: &[u8]) -> BackendError {
         if self.queued_errors {
             return self.classify_error_status(404, body, false);
         }
@@ -1204,12 +1204,13 @@ impl Backend for RemoteBackend {
         let status = resp.status().as_u16();
         if status == 404 {
             let bytes = read_error_body(&mut resp);
-            if let Ok(err) = serde_json::from_slice::<ErrorResponse>(&bytes)
-                && err.code == ErrorCode::ProjectNotFound
+            // Only Cadet's own `not_found` says the key never moved; a proxy's 404 page is not an answer.
+            if serde_json::from_slice::<ErrorResponse>(&bytes)
+                .is_ok_and(|err| err.code == ErrorCode::NotFound)
             {
-                return Err(self.classify_error_status(status, &bytes, false));
+                return Ok(None);
             }
-            return Ok(None);
+            return Err(self.classify_404(&bytes));
         }
         if !(200..=299).contains(&status) {
             let bytes = read_error_body(&mut resp);
@@ -1268,7 +1269,7 @@ impl RemoteBackend {
         if !(200..=299).contains(&status) {
             let bytes = read_error_body(&mut resp);
             if status == 404 {
-                return Err(self.classify_delete_404(&bytes));
+                return Err(self.classify_404(&bytes));
             }
             let mapped = self.classify_error_status(status, &bytes, false);
             if !self.queued_errors && (status == 500 || (502..=504).contains(&status)) {
@@ -1680,19 +1681,19 @@ mod tests {
         let backend = RemoteBackend::new("http://127.0.0.1:1", "work", "secret-token").unwrap();
         let task_404 = br#"{"code":"not_found","message":"task missing"}"#;
         assert!(matches!(
-            backend.classify_delete_404(task_404),
+            backend.classify_404(task_404),
             BackendError::NotFound
         ));
 
         let proj_404 = br#"{"code":"project_not_found","message":"project work not found"}"#;
         assert!(matches!(
-            backend.classify_delete_404(proj_404),
+            backend.classify_404(proj_404),
             BackendError::ProjectUnavailable(msg) if msg.contains("project work not found")
         ));
 
         let proxy_404 = b"<html>404 Not Found</html>";
         assert!(matches!(
-            backend.classify_delete_404(proxy_404),
+            backend.classify_404(proxy_404),
             BackendError::ProjectUnavailable(_)
         ));
     }
