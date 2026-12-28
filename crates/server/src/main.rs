@@ -33,8 +33,15 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let bound = match listener.local_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("error: failed to read bound address: {err}");
+            std::process::exit(1);
+        }
+    };
 
-    tracing::info!(bind = %cfg.bind, "cadet-server listening");
+    tracing::info!(bind = %bound, "cadet-server listening");
     if let Err(err) = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await

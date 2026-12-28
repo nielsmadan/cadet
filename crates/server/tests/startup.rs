@@ -94,6 +94,21 @@ fn log_until_listening(child: &mut Child) -> String {
     panic!("the server stopped before listening: {log}");
 }
 
+fn listening_address(log: &str) -> std::net::SocketAddr {
+    let addr = log
+        .lines()
+        .find(|line| line.contains("cadet-server listening"))
+        .and_then(|line| {
+            line.split_whitespace()
+                .find_map(|token| token.strip_prefix("bind="))
+        })
+        .unwrap_or_else(|| panic!("missing bind address in log: {log}"))
+        .parse::<std::net::SocketAddr>()
+        .unwrap_or_else(|err| panic!("invalid bind address in log ({err}): {log}"));
+    assert_ne!(addr.port(), 0, "expected bound port in log: {log}");
+    addr
+}
+
 #[test]
 fn a_fresh_installation_serves_configured_projects_on_loopback() {
     let machine = Machine::with_project();
@@ -291,17 +306,12 @@ fn projects_of_a_source_are_not_served_onward() {
 fn a_server_whose_launch_directory_was_removed_still_records_writes() {
     use std::io::Write;
     let machine = Machine::with_project();
-    let address = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
     let mut child = machine
         .command()
-        .env("PORT", address.port().to_string())
         .env("PATH", std::env::var_os("PATH").unwrap())
         .spawn()
         .unwrap();
-    log_until_listening(&mut child);
+    let address = listening_address(&log_until_listening(&mut child));
     std::fs::remove_dir(machine.path("cwd")).unwrap();
     let send = |method: &str, path: &str, body: &str| {
         let mut stream = std::net::TcpStream::connect(address).unwrap();
