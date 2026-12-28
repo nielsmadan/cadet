@@ -627,10 +627,55 @@ fn text_survives_a_save_that_did_not_arrive(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn one_project_that_is_not_available_leaves_the_others_editable(cx: &mut TestAppContext) {
+    use std::io::Write as _;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    struct BeforeDrop<'a> {
+        stage: &'a dyn Fn(&'static str),
+        label: &'static str,
+    }
+
+    impl Drop for BeforeDrop<'_> {
+        fn drop(&mut self) {
+            (self.stage)(self.label);
+        }
+    }
+
+    let (progress, stages) = mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        let mut last = "starting the test";
+        loop {
+            match stages.recv_timeout(Duration::from_secs(90)) {
+                Ok(stage) => last = stage,
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    let _ = writeln!(std::io::stderr(), "busy-project test stalled while {last}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    });
+    let stage = |label| {
+        let _ = progress.send(label);
+        let _ = writeln!(std::io::stderr(), "busy-project test: {label}");
+    };
+
+    stage("starting the source fixture");
     let machines = Machines::new();
+    let before_fixture_drop = BeforeDrop {
+        stage: &stage,
+        label: "stopping the source fixture",
+    };
+    stage("opening the desktop and waiting for initial source data");
     let mut desk = Desk::with_source(&machines, cx);
+    let before_desktop_drop = BeforeDrop {
+        stage: &stage,
+        label: "dropping the desktop handle",
+    };
+    stage("refreshing with one project unavailable");
     machines.set_mode(Mode::WorkBusy);
     desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    stage("waiting for the unavailable project to be marked");
     desk.wait("the project to be marked", |w| {
         w.model().remote_problem(WORK).is_some()
     });
@@ -638,10 +683,25 @@ fn one_project_that_is_not_available_leaves_the_others_editable(cx: &mut TestApp
     assert_eq!(desk.problem(BASE), None);
     assert!(desk.read(|w| w.model().sources[0].problem.is_none()));
 
+    stage("submitting the task in the available project");
     desk.act(|w, _, cx| {
         w.request_create_task(BASE.into(), draft("still editable"), cx);
     });
-    desk.wait_task(BASE, "still editable");
+    stage("waiting for the task to appear");
+    let task = desk.wait_task(BASE, "still editable");
+    let _ = writeln!(
+        std::io::stderr(),
+        "busy-project test: task {} is visible with {} desktop requests active",
+        task.key,
+        desk.read(|w| w.active_requests()),
+    );
+    drop(before_desktop_drop);
+    drop(desk);
+    drop(before_fixture_drop);
+    drop(machines);
+    stage("source fixture stopped; returning to GPUI teardown");
+    drop(progress);
+    watchdog.join().unwrap();
 }
 
 #[gpui::test]
