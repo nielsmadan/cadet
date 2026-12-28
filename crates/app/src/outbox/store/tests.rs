@@ -46,6 +46,94 @@ fn change() -> TaskChange {
 }
 
 #[test]
+fn withdrawing_a_change_prevents_a_sender_with_an_earlier_snapshot_from_sending() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = Outbox::open(home.path()).unwrap();
+    let worker = Outbox::open(home.path()).unwrap();
+    let project = project();
+    let id = queue.enqueue(&project, change()).unwrap();
+    let first = project_entries(&worker.db, &project).unwrap().remove(0);
+    let attempt = Attempt {
+        sent: first.change.clone(),
+        expected: None,
+        set: BTreeSet::new(),
+        normalize_due_spelling: false,
+        conflict: None,
+        unsent_force: None,
+    };
+    assert!(queue.waiting_changes().unwrap()[0].can_take_back);
+    queue.take_back(&id).unwrap();
+    assert!(!worker.begin_send(&first, &attempt).unwrap());
+
+    let next = queue.enqueue(&project, change()).unwrap();
+    let next_entry = project_entries(&worker.db, &project).unwrap().remove(0);
+    let attempt = Attempt {
+        sent: next_entry.change.clone(),
+        ..attempt
+    };
+    assert!(worker.begin_send(&next_entry, &attempt).unwrap());
+    assert!(!queue.waiting_changes().unwrap()[0].can_take_back);
+    assert_eq!(
+        queue.take_back(&next).unwrap_err().to_string(),
+        "this change may already have reached the server"
+    );
+    assert_eq!(queue.waiting_changes().unwrap()[0].id, next);
+}
+
+#[test]
+fn try_now_ends_only_the_selected_projects_pauses() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = Outbox::open(home.path()).unwrap();
+    let work = project();
+    let other = OutboxProject::new("source", "https://example.test", "other").unwrap();
+    for project in [&work, &other] {
+        queue.enqueue(project, change()).unwrap();
+        let entry = project_entries(&queue.db, project).unwrap().remove(0);
+        queue.retry(&entry, 0).unwrap();
+        queue.retry_project(project, 0).unwrap();
+    }
+
+    queue.try_now(&work).unwrap();
+    assert_eq!(queue.project_retry_at(&work).unwrap(), Some(0));
+    assert_eq!(project_entries(&queue.db, &work).unwrap()[0].retry_ms, None);
+    assert_eq!(queue.project_retry_at(&other).unwrap(), Some(1000));
+    assert_eq!(
+        project_entries(&queue.db, &other).unwrap()[0].retry_ms,
+        Some(1000)
+    );
+}
+
+#[test]
+fn queued_write_support_survives_reopening_a_version_one_outbox() {
+    let home = tempfile::tempdir().unwrap();
+    let project = project();
+    let queue = Outbox::open(home.path()).unwrap();
+    queue
+        .db
+        .execute("DROP TABLE project_capabilities", [])
+        .unwrap();
+    let saved = queue.enqueue(&project, change()).unwrap();
+    drop(queue);
+
+    let queue = Outbox::open(home.path()).unwrap();
+    assert_eq!(queue.queued_writes_supported(&project).unwrap(), None);
+    queue.record_queued_write_support(&project, false).unwrap();
+    queue.record_queued_write_support(&project, true).unwrap();
+    drop(queue);
+
+    let queue = Outbox::open(home.path()).unwrap();
+    assert_eq!(queue.queued_writes_supported(&project).unwrap(), Some(true));
+    assert_eq!(queue.waiting_changes().unwrap()[0].id, saved);
+    assert_eq!(
+        queue
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn outbox_transaction_child() {
     let Some(home) = std::env::var_os("CADET_OUTBOX_TRANSACTION_HOME") else {
         return;

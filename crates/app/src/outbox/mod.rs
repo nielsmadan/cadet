@@ -18,6 +18,10 @@ use crate::{App, AppError};
 pub use sync::SyncStep;
 
 impl App {
+    pub fn supports_queued_writes(&self) -> bool {
+        self.backend.rechecks_claims()
+    }
+
     pub fn refresh_outbox_cache(&self, now_ms: i64) -> Result<(), AppError> {
         self.reconcile_completely(now_ms)?;
         self.index.record_sync(&self.project, now_ms)?;
@@ -100,13 +104,13 @@ impl From<EditOperation> for WriteOperation {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditOptions {
     pub operation: EditOperation,
     pub allow_open_sub_tasks: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "TaskDto", into = "TaskDto")]
 struct SavedTask(Task);
 
@@ -124,7 +128,7 @@ impl From<SavedTask> for TaskDto {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskChange {
     before: Option<SavedTask>,
     after: Option<SavedTask>,
@@ -165,7 +169,7 @@ impl TaskChange {
         self.after.as_ref().map(|task| &task.0)
     }
 
-    fn task(&self) -> &Task {
+    pub fn task(&self) -> &Task {
         self.after()
             .or(self.before())
             .expect("validated task change")
@@ -175,7 +179,7 @@ impl TaskChange {
         self.before.is_none()
     }
 
-    fn fields(&self) -> BTreeSet<TaskField> {
+    pub fn fields(&self) -> BTreeSet<TaskField> {
         match (self.before(), self.after()) {
             (Some(before), Some(after)) => merge_task(before, after, before).changed,
             _ => BTreeSet::new(),
@@ -285,7 +289,7 @@ impl ChangeId {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OutboxProblem {
     pub id: ChangeId,
     pub project: OutboxProject,
@@ -294,10 +298,19 @@ pub struct OutboxProblem {
     pub retry_action: Option<ProblemResolution>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaitingChange {
+    pub id: ChangeId,
+    pub project: OutboxProject,
+    pub change: TaskChange,
+    pub can_take_back: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProblemResolution {
     Retry,
     UseMine,
+    CloseAnyway,
     Drop,
 }
 
@@ -334,6 +347,20 @@ impl Outbox {
         let entries = store::project_entries(&self.db, project)?;
         let (cached, metadata) = read_cached()?;
         Ok((project_changes(cached, &entries), metadata))
+    }
+
+    pub fn project_task<T>(
+        &self,
+        project: &OutboxProject,
+        uid: &TaskUid,
+        read_cached: impl FnOnce() -> Result<(Option<Task>, T), OutboxError>,
+    ) -> Result<(Option<ProjectedTask>, T), OutboxError> {
+        let entries = store::task_entries(&self.db, project, uid)?;
+        let (cached, metadata) = read_cached()?;
+        Ok((
+            project_changes(cached.into_iter().collect(), &entries).pop(),
+            metadata,
+        ))
     }
 }
 

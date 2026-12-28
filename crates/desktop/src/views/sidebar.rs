@@ -108,9 +108,7 @@ pub fn render_sidebar(
         .collect();
 
     let local_rows: Vec<AnyElement> = model
-        .snapshot
-        .projects
-        .iter()
+        .projects()
         .filter(|project| project.project.source.is_none())
         .map(|project| render_project(model, project, palette, &weak))
         .collect();
@@ -325,6 +323,10 @@ fn render_project(
         .when(proj.project.source.is_none(), |el| {
             el.child(backend_pill(proj.project.backend, palette, false))
         })
+        .when_some(
+            super::sync::project_waiting(model, proj, palette),
+            |el, mark| el.child(mark),
+        )
         .child(
             div()
                 .flex_shrink_0()
@@ -347,9 +349,7 @@ fn render_source_group(
 ) -> AnyElement {
     let name = state.source.name.clone();
     let rows: Vec<AnyElement> = model
-        .snapshot
-        .projects
-        .iter()
+        .projects()
         .filter(|project| project.project.source.as_ref() == Some(&name))
         .map(|project| render_project(model, project, palette, weak))
         .collect();

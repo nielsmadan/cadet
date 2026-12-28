@@ -9,9 +9,9 @@ use gpui::{
 };
 use gpui_component::{h_flex, tooltip::Tooltip, v_flex};
 
-use super::detail::{DetailEditorState, section_label};
+use super::detail::section_label;
 use super::triage::{CloseSlot, OwnedDialogSpec, TriageContext, open_owned_dialog};
-use crate::service::{CloseQuestion, Progress, TaskRef};
+use crate::service::{CloseQuestion, Progress, TaskDetailData, TaskRef};
 use crate::state::AppModel;
 use crate::theme::CadetPalette;
 use crate::window::CadetWindow;
@@ -77,13 +77,13 @@ pub(super) fn count(progress: &Progress, palette: &CadetPalette, uid: &str) -> A
 }
 
 pub(super) fn section(
-    editor: &DetailEditorState,
+    detail: &TaskDetailData,
     model: &AppModel,
+    show_finished: bool,
     blocked: bool,
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
 ) -> AnyElement {
-    let detail = &editor.detail;
     let hierarchy = &detail.hierarchy;
     let area = v_flex()
         .w_full()
@@ -255,9 +255,7 @@ pub(super) fn section(
         .filter(|item| item.is_terminal)
         .count();
     let rows: std::collections::HashMap<_, _> = model
-        .snapshot
-        .projects
-        .iter()
+        .projects()
         .filter(|p| p.error.is_none() && projects.contains(p.project.id.as_str()))
         .flat_map(|p| {
             p.tasks
@@ -266,7 +264,12 @@ pub(super) fn section(
         })
         .collect();
     let render = |item: &SubTaskItem| {
-        let Some(key) = TaskKey::parse(&item.key) else {
+        let project_id = item.project.as_deref().unwrap_or(&task.project_id);
+        let row = rows.get(&(project_id, item.uid.as_str())).copied();
+        let Some(key) = row
+            .map(|row| row.summary.key.clone())
+            .or_else(|| TaskKey::parse(&item.key))
+        else {
             return div().child(item.key.clone()).into_any_element();
         };
         let target = TaskRef {
@@ -282,8 +285,7 @@ pub(super) fn section(
             .items_center()
             .gap(px(5.))
             .child(link(
-                rows.get(&(target.project_id.as_str(), target.uid.as_str()))
-                    .copied(),
+                row,
                 &task,
                 &target,
                 &item.title,
@@ -311,7 +313,7 @@ pub(super) fn section(
     );
     if finished >= 10 {
         let weak = weak.clone();
-        let label = if editor.show_finished {
+        let label = if show_finished {
             "Hide finished".into()
         } else {
             format!("{finished} finished")
@@ -331,7 +333,7 @@ pub(super) fn section(
             },
         ));
     }
-    if finished < 10 || editor.show_finished {
+    if finished < 10 || show_finished {
         area = area.children(
             hierarchy
                 .sub_tasks
@@ -360,7 +362,10 @@ fn remove_link(
     let label = if parent {
         "Remove parent".into()
     } else {
-        format!("Remove {} from sub-tasks", task.key)
+        format!(
+            "Remove {} from sub-tasks",
+            crate::task_changes::task_number_label(&task.key)
+        )
     };
     let weak = weak.clone();
     let hover = palette.danger.alpha(0.16);
@@ -410,10 +415,11 @@ fn link(
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
 ) -> AnyElement {
+    let number = crate::task_changes::task_number_label(&target.key);
     let key = if target.project_id == from.project_id {
-        target.key.to_string()
+        number
     } else {
-        format!("{}/{}", target.project_id, target.key)
+        format!("{}/{}", target.project_id, number)
     };
     let available = row.is_some();
     let id = format!("detail-link-{}", target.uid);
@@ -490,7 +496,10 @@ pub(crate) fn confirm_close(
     let slot: CloseSlot = Rc::new(RefCell::new(None));
     let close = slot.clone();
     let palette = ctx.palette;
-    let title = format!("Close {}?", question.task.key);
+    let title = format!(
+        "Close {}?",
+        crate::task_changes::task_number_label(&question.task.key)
+    );
     let (_, dismiss) = open_owned_dialog(
         ctx.registry,
         OwnedDialogSpec {
