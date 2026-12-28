@@ -87,6 +87,15 @@ pub fn run() {
                 }
             }
         }
+    } else {
+        let path = root.join("crates/server/archive-version.txt");
+        if let Ok(metadata) = std::fs::read_to_string(&path) {
+            println!("cargo:rerun-if-changed={}", path.display());
+            if let Some((revision, tagged)) = version_format::parse_archive(&metadata, &base) {
+                commit = Some(revision.to_owned());
+                release = tagged;
+            }
+        }
     }
     println!(
         "cargo:rustc-env=CADET_VERSION={}",
