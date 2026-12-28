@@ -30,12 +30,7 @@ impl Machine {
     }
 
     fn cadet(&self) -> Command {
-        let mut cmd = Command::cargo_bin("cadet").unwrap();
-        cmd.env("CADET_HOME", self.path("home"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("CADET_PROJECT");
-        cmd
+        Command::from_std(shared::cadet(&self.path("home")))
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -101,11 +96,7 @@ impl Machine {
     // Runs a command that is already waiting for the project lock when `meanwhile` happens.
     fn queued(&self, args: &[&str], meanwhile: impl FnOnce()) -> (bool, String) {
         let lock = cadet_registry::lock_project(&self.path("home"), "work", |_| {}).unwrap();
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cadet"))
-            .env("CADET_HOME", self.path("home"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("CADET_PROJECT")
+        let mut child = shared::cadet(&self.path("home"))
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

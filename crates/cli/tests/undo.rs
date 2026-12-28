@@ -34,13 +34,8 @@ impl Machine {
     }
 
     fn cadet(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cadet"));
-        cmd.env("CADET_HOME", self.path("home"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("CADET_PROJECT")
-            .current_dir(self.dir.path())
-            .args(args);
+        let mut cmd = shared::cadet(&self.path("home"));
+        cmd.current_dir(self.dir.path()).args(args);
         cmd
     }
 
@@ -378,14 +373,12 @@ fn an_ignored_task_is_recorded_and_the_projects_own_repository_stays_as_it_is() 
 fn from_a_removed_directory(m: &Machine, args: &[&str]) -> Output {
     let gone = m.path("gone");
     std::fs::create_dir(&gone).unwrap();
-    Command::new("/bin/sh")
-        .args(["-c", "rmdir \"$PWD\" && exec \"$@\"", "sh"])
+    let mut sh = Command::new("/bin/sh");
+    shared::isolate(&mut sh);
+    sh.args(["-c", "rmdir \"$PWD\" && exec \"$@\"", "sh"])
         .arg(env!("CARGO_BIN_EXE_cadet"))
         .args(args)
         .env("CADET_HOME", m.path("home"))
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("CADET_PROJECT")
         .current_dir(&gone)
         .output()
         .unwrap()
@@ -604,13 +597,12 @@ fn undo_asks_at_a_terminal() {
             ),
         )
         .unwrap();
-        Command::new("/usr/bin/expect")
+        let mut expect = Command::new("/usr/bin/expect");
+        shared::isolate(&mut expect);
+        expect
             .arg(&script)
             .env("CADET_BIN", env!("CARGO_BIN_EXE_cadet"))
             .env("CADET_HOME", m.path("home"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("CADET_PROJECT")
             .output()
             .unwrap()
     };
@@ -644,13 +636,12 @@ fn undo_asks_at_a_terminal() {
          exit $code\n",
     )
     .unwrap();
-    let out = Command::new("/usr/bin/expect")
+    let mut expect = Command::new("/usr/bin/expect");
+    shared::isolate(&mut expect);
+    let out = expect
         .arg(&script)
         .env("CADET_BIN", env!("CARGO_BIN_EXE_cadet"))
         .env("CADET_HOME", raced.path("home"))
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("CADET_PROJECT")
         .output()
         .unwrap();
     let shown = String::from_utf8_lossy(&out.stdout).into_owned();

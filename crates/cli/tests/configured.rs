@@ -63,13 +63,7 @@ impl Drop for Server {
 }
 
 fn cadet(home: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("cadet").unwrap();
-    cmd.env("CADET_HOME", home)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("CADET_REMOTE_TOKEN")
-        .env_remove("CADET_PROJECT");
-    cmd
+    Command::from_std(shared::cadet(home))
 }
 
 fn ok(home: &Path, args: &[&str]) -> String {

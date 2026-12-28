@@ -1,3 +1,5 @@
+mod shared;
+
 use assert_cmd::Command;
 use std::path::PathBuf;
 
@@ -29,13 +31,8 @@ impl Machine {
     }
 
     fn cadet(&self, args: &[&str]) -> Command {
-        let mut c = Command::cargo_bin("cadet").unwrap();
-        c.env("CADET_HOME", self.dir.path().join("home"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("EDITOR", self.touched_by_editor())
-            .env_remove("CADET_PROJECT")
-            .args(args);
+        let mut c = Command::from_std(shared::cadet(&self.dir.path().join("home")));
+        c.env("EDITOR", self.touched_by_editor()).args(args);
         c
     }
 

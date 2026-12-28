@@ -1,3 +1,5 @@
+mod shared;
+
 use assert_cmd::Command;
 use cadet_backend_remote::RemoteBackend;
 use cadet_server::http::{AppState, build_router};
@@ -82,11 +84,7 @@ impl Drop for LiveServer {
 }
 
 fn cadet(home: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("cadet").unwrap();
-    cmd.env("CADET_HOME", home)
-        .env_remove("CADET_REMOTE_TOKEN")
-        .env_remove("CADET_PROJECT");
-    cmd
+    Command::from_std(shared::cadet(home))
 }
 
 fn add_custom_fields(base_url: &str, remote_id: &str) {
@@ -2373,7 +2371,7 @@ fn claim_with_lost_answer_is_not_confirmed_when_another_caller_holds_it() {
 #[test]
 fn remote_add_and_edit_body_file_round_trip_and_size_limits() {
     use std::io::Write;
-    use std::process::{Command as StdCommand, Stdio};
+    use std::process::Stdio;
 
     let server = LiveServer::start();
     let admin = tempfile::tempdir().unwrap();
@@ -2427,13 +2425,7 @@ fn remote_add_and_edit_body_file_round_trip_and_size_limits() {
     assert_eq!(shown["task"]["body"], expected_body);
 
     for _ in 0..3 {
-        let bin = assert_cmd::cargo::cargo_bin("cadet");
-        let mut child = StdCommand::new(bin)
-            .env("CADET_HOME", admin.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("CADET_REMOTE_TOKEN")
-            .env_remove("CADET_PROJECT")
+        let mut child = shared::cadet(admin.path())
             .args(["edit", &key1, "--body-file", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

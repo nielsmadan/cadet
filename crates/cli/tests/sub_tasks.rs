@@ -1,3 +1,5 @@
+mod shared;
+
 use assert_cmd::Command;
 use axum::Router;
 use axum::extract::State;
@@ -70,13 +72,8 @@ impl Drop for TestServer {
 }
 
 fn cadet(home: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("cadet").unwrap();
-    cmd.env("CADET_HOME", home)
-        .env("HOME", home)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("CADET_REMOTE_TOKEN")
-        .env_remove("CADET_PROJECT");
+    let mut cmd = Command::from_std(shared::cadet(home));
+    cmd.env("HOME", home);
     cmd
 }
 
@@ -1736,10 +1733,7 @@ fn interrupted_transfer_with_sub_tasks_resumes_all_remaining_and_supports_dry_ru
     // Kill the real `cadet transfer` child process right when the 2nd PUT arrives (after LOC-1 finished moving!).
     put_count.store(0, Ordering::SeqCst);
     kill_at_put.store(2, Ordering::SeqCst);
-    let child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("cadet"))
-        .env("CADET_HOME", &home)
-        .env_remove("CADET_PROJECT")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    let child = shared::cadet(&home)
         .args([
             "--project",
             "loc",
@@ -1856,10 +1850,7 @@ fn interrupted_transfer_with_sub_tasks_resumes_all_remaining_and_supports_dry_ru
     );
     put_count.store(0, Ordering::SeqCst);
     kill_at_put.store(2, Ordering::SeqCst);
-    let child2 = std::process::Command::new(assert_cmd::cargo::cargo_bin!("cadet"))
-        .env("CADET_HOME", &home)
-        .env_remove("CADET_PROJECT")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    let child2 = shared::cadet(&home)
         .args([
             "--project",
             "loc",
@@ -2160,10 +2151,7 @@ fn edit_guards_notice_scoping_sqlite_unrelated_config_cross_project_transfer_and
     )
     .unwrap();
     std::fs::set_permissions(&close_editor, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let edit_close = Command::new(assert_cmd::cargo::cargo_bin!("cadet"))
-        .env("CADET_HOME", &home)
-        .env_remove("CADET_PROJECT")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    let edit_close = shared::cadet(&home)
         .env("EDITOR", &close_editor)
         .args(["edit", "ALF-1"])
         .output()
@@ -2185,10 +2173,7 @@ fn edit_guards_notice_scoping_sqlite_unrelated_config_cross_project_transfer_and
     )
     .unwrap();
     std::fs::set_permissions(&loop_editor, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let edit_loop = Command::new(assert_cmd::cargo::cargo_bin!("cadet"))
-        .env("CADET_HOME", &home)
-        .env_remove("CADET_PROJECT")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    let edit_loop = shared::cadet(&home)
         .env("EDITOR", &loop_editor)
         .args(["edit", "ALF-1"])
         .output()

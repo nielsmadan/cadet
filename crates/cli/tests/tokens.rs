@@ -1,3 +1,5 @@
+mod shared;
+
 use assert_cmd::Command;
 use axum::extract::Request;
 use axum::http::StatusCode;
@@ -146,13 +148,8 @@ impl Home {
     }
 
     fn cadet(&self) -> Command {
-        let mut cmd = Command::cargo_bin("cadet").unwrap();
-        cmd.env("CADET_HOME", self.0.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("CADET_REMOTE_TOKEN")
-            .env_remove("CADET_PROJECT")
-            .current_dir(self.0.path());
+        let mut cmd = Command::from_std(shared::cadet(self.0.path()));
+        cmd.current_dir(self.0.path());
         for proxy in ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"] {
             cmd.env_remove(proxy).env_remove(proxy.to_lowercase());
         }

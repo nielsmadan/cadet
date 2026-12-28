@@ -1,14 +1,14 @@
+mod shared;
+
 use serde_json::Value;
+use shared::cadet;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 fn command(home: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cadet"));
-    cmd.env("CADET_HOME", home)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(args);
+    let mut cmd = cadet(home);
+    cmd.args(args);
     cmd
 }
 
