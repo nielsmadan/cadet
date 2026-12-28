@@ -27,6 +27,10 @@ impl LiveServer {
     }
 
     fn start_with_token(token: &str) -> Self {
+        Self::start_with_listener(token, None)
+    }
+
+    fn start_with_listener(token: &str, listener: Option<std::net::TcpListener>) -> Self {
         let token = token.to_string();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -40,7 +44,10 @@ impl LiveServer {
                 let storage = Arc::new(SqliteStorage::open_in_memory(2_592_000).unwrap());
                 let state = AppState::new(storage, token, 2 * 1024 * 1024);
                 let router = build_router(state);
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let listener = match listener {
+                    Some(listener) => TcpListener::from_std(listener).unwrap(),
+                    None => TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                };
                 let addr = listener.local_addr().unwrap();
                 ready_tx.send(addr).unwrap();
                 let _ = axum::serve(listener, router)
@@ -1435,8 +1442,10 @@ fn a_remote_task_is_removed_only_by_its_exact_key_or_number() {
 
 #[test]
 fn six_concurrent_ls_and_show_on_hanging_server_serve_cache() {
-    let mut server = LiveServer::start();
-    let port: u16 = server.base_url.rsplit(':').next().unwrap().parse().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut server =
+        LiveServer::start_with_listener(TEST_TOKEN, Some(listener.try_clone().unwrap()));
     let home = tempfile::tempdir().unwrap();
     cadet(home.path())
         .args([
@@ -1461,8 +1470,6 @@ fn six_concurrent_ls_and_show_on_hanging_server_serve_cache() {
     cadet(home.path()).args(["ls"]).assert().success();
     server.stop();
 
-    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_accept = stop.clone();
     let accept_thread = std::thread::spawn(move || {
