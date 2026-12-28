@@ -669,6 +669,21 @@ fn offline_reads_fall_back_and_writes_fail_fast() {
         .stdout(predicate::str::contains("LOC-1"))
         .stdout(predicate::str::contains("REM-1"));
 
+    let shown = cadet(home.path())
+        .env("CADET_PROJECT", "remote")
+        .args(["show", "LOC-1"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let shown_out = String::from_utf8(shown.stdout.clone()).unwrap();
+    let shown_err = String::from_utf8_lossy(&shown.stderr).to_string();
+    assert!(shown_out.contains("Local task"), "{shown_out}");
+    assert!(
+        shown_err.contains("⚠ project `remote`: remote server unreachable"),
+        "{shown_err}"
+    );
+
     let all_doing = cadet(home.path())
         .args(["ls", "--all-projects", "--state", "doing"])
         .assert()

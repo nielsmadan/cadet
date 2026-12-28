@@ -493,6 +493,46 @@ fn failure_classification_covers_offline_auth_proxy_redirects_and_bad_delta() {
 }
 
 #[test]
+fn transfer_lookup_takes_only_cadets_not_found_as_never_moved() {
+    let key = TaskKey::new("WRK", 1);
+
+    let (url, h) = spawn_one_shot_http(
+        "404 Not Found",
+        &[("Content-Type", "application/json")],
+        r#"{"code":"not_found","message":"no transfer record for WRK-1"}"#,
+    );
+    let backend = RemoteBackend::new(url, "p", TEST_TOKEN).unwrap();
+    assert!(backend.lookup_remote_transfer(&key).unwrap().is_none());
+    h.join().unwrap();
+
+    let (url, h) = spawn_one_shot_http(
+        "404 Not Found",
+        &[("Content-Type", "text/html")],
+        "<html><body>404 Not Found</body></html>",
+    );
+    let backend = RemoteBackend::new(url, "p", TEST_TOKEN).unwrap();
+    let err = backend.lookup_remote_transfer(&key).unwrap_err();
+    assert!(
+        matches!(err, BackendError::ProjectUnavailable(_)),
+        "a proxy page must not read as never moved: {err:?}"
+    );
+    h.join().unwrap();
+
+    let (url, h) = spawn_one_shot_http(
+        "404 Not Found",
+        &[("Content-Type", "application/json")],
+        r#"{"code":"project_not_found","message":"project p not found"}"#,
+    );
+    let backend = RemoteBackend::new(url, "p", TEST_TOKEN).unwrap();
+    let err = backend.lookup_remote_transfer(&key).unwrap_err();
+    assert!(
+        matches!(&err, BackendError::ProjectUnavailable(msg) if msg.contains("project p not found")),
+        "{err:?}"
+    );
+    h.join().unwrap();
+}
+
+#[test]
 fn config_etag_sends_if_none_match_handles_304_retry_and_clears_cache_on_404() {
     let toml_v1 = project_toml("p", "WRK", "");
     let toml_v1_recreated = toml_v1.replace("Test p", "Recreated p");

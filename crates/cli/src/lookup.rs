@@ -392,7 +392,8 @@ impl<'a> LookupCache<'a> {
                         .index()?
                         .and_then(|idx| idx.last_sync(&cur.id).ok().flatten());
                     let mut warnings = Vec::new();
-                    crate::collect_offline_warning(cur, as_of_ms, false, reason, &mut warnings);
+                    // the key may resolve in another project and be shown live — name the unreachable one
+                    crate::collect_offline_warning(cur, as_of_ms, true, reason, &mut warnings);
                     for w in warnings {
                         self.push_warning(w);
                     }
@@ -625,7 +626,10 @@ fn live_keys_from_scan(
     else {
         return CurrentLiveKeys {
             keys: BTreeSet::new(),
-            incomplete: None,
+            incomplete: Some(format!(
+                "project `{}` answered with only its changes, not a full list of tasks",
+                project.id
+            )),
         };
     };
     let mut keys: BTreeSet<TaskKey> = tasks.values().map(|task| task.key.clone()).collect();
@@ -1571,5 +1575,33 @@ mod tests {
         let other: Error = "permission denied".into();
         let unchanged = annotate_missing_key(other, &["gamma".into()]);
         assert_eq!(unchanged.to_string(), "permission denied");
+    }
+
+    #[test]
+    fn a_changes_only_answer_is_incomplete_not_an_empty_project() {
+        let project = Project {
+            id: "demo".into(),
+            path: None,
+            place: None,
+            backend: BackendKind::Markdown,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            source: None,
+            dirs: vec![],
+        };
+        let scan = ChangeSet::Delta {
+            upserts: vec![],
+            deletes: vec![],
+            cursor: cadet_core::Cursor(vec![7]),
+        };
+        let loaded = live_keys_from_scan(&project, None, scan);
+        assert!(loaded.keys.is_empty());
+        assert_eq!(
+            loaded.incomplete.as_deref(),
+            Some("project `demo` answered with only its changes, not a full list of tasks"),
+            "{:?}",
+            loaded.incomplete
+        );
     }
 }
