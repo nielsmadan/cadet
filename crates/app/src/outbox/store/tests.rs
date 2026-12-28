@@ -11,6 +11,20 @@ fn project() -> OutboxProject {
     OutboxProject::new("source", "https://example.test", "work").unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn a_forked_child_cannot_keep_a_finished_sender_locked() {
+    let home = tempfile::tempdir().unwrap();
+    let outbox = Outbox::open(home.path()).unwrap();
+    let project = project();
+    let lock = outbox.lock_project(&project).unwrap().unwrap();
+    let inherited = lock.0.try_clone().unwrap();
+    assert!(outbox.lock_project(&project).unwrap().is_none());
+    drop(lock);
+    assert!(outbox.lock_project(&project).unwrap().is_some());
+    drop(inherited);
+}
+
 fn change() -> TaskChange {
     TaskChange::create(Task {
         uid: TaskUid::generate(),
