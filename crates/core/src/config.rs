@@ -1,5 +1,6 @@
 use crate::error::CoreError;
 use crate::model::Priority;
+use crate::pathfilter::TaskPathFilter;
 
 pub const RESERVED_FIELDS: &[&str] = &[
     "uid",
@@ -17,13 +18,6 @@ pub const RESERVED_FIELDS: &[&str] = &[
     "depends_on",
     "parent",
 ];
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum MatchMode {
-    #[default]
-    Frontmatter,
-    All,
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldType {
@@ -184,6 +178,22 @@ impl Defaults {
 
 fn to_array(v: &[String]) -> toml_edit::Array {
     v.iter().map(String::as_str).collect()
+}
+
+fn parse_glob_list(tbl: &dyn toml_edit::TableLike, key: &str) -> Result<Vec<String>, CoreError> {
+    let Some(item) = tbl.get(key) else {
+        return Ok(Vec::new());
+    };
+    let arr = item.as_array().ok_or_else(|| {
+        CoreError::ConfigParse(format!("tasks.{key} must be an array of strings"))
+    })?;
+    arr.iter()
+        .map(|entry| {
+            entry.as_str().map(str::to_string).ok_or_else(|| {
+                CoreError::ConfigParse(format!("tasks.{key} must contain only strings"))
+            })
+        })
+        .collect()
 }
 
 fn str_vec(item: &toml_edit::Item, k: &str) -> Vec<String> {
@@ -406,7 +416,6 @@ pub struct ProjectConfig {
     pub id: String,
     pub name: String,
     pub prefix: String,
-    pub match_mode: MatchMode,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub workflow: Workflow,
@@ -518,10 +527,17 @@ impl ProjectConfig {
             }
         }
 
-        let tasks = doc.get("tasks");
-        let match_mode = match tasks.map(|t| get(t, "match")).as_deref() {
-            Some("all") => MatchMode::All,
-            _ => MatchMode::Frontmatter,
+        let (include, exclude) = match doc.get("tasks") {
+            None => (Vec::new(), Vec::new()),
+            Some(tasks) => {
+                let Some(tbl) = tasks.as_table_like() else {
+                    return Err(CoreError::ConfigParse("tasks must be a table".into()));
+                };
+                let include = parse_glob_list(tbl, "include")?;
+                let exclude = parse_glob_list(tbl, "exclude")?;
+                TaskPathFilter::compile(&include, &exclude)?;
+                (include, exclude)
+            }
         };
 
         if let Some(rules) = doc.get("rules")
@@ -550,9 +566,8 @@ impl ProjectConfig {
             id: get(project, "id"),
             name: get(project, "name"),
             prefix,
-            match_mode,
-            include: tasks.map(|t| str_vec(t, "include")).unwrap_or_default(),
-            exclude: tasks.map(|t| str_vec(t, "exclude")).unwrap_or_default(),
+            include,
+            exclude,
             workflow,
             priorities,
             defaults,
@@ -570,18 +585,16 @@ impl ProjectConfig {
         project["prefix"] = toml_edit::value(self.prefix.as_str());
         doc["project"] = toml_edit::Item::Table(project);
 
-        let mut tasks = toml_edit::Table::new();
-        tasks["match"] = toml_edit::value(match self.match_mode {
-            MatchMode::Frontmatter => "frontmatter",
-            MatchMode::All => "all",
-        });
-        if !self.include.is_empty() {
-            tasks["include"] = toml_edit::value(to_array(&self.include));
+        if !self.include.is_empty() || !self.exclude.is_empty() {
+            let mut tasks = toml_edit::Table::new();
+            if !self.include.is_empty() {
+                tasks["include"] = toml_edit::value(to_array(&self.include));
+            }
+            if !self.exclude.is_empty() {
+                tasks["exclude"] = toml_edit::value(to_array(&self.exclude));
+            }
+            doc["tasks"] = toml_edit::Item::Table(tasks);
         }
-        if !self.exclude.is_empty() {
-            tasks["exclude"] = toml_edit::value(to_array(&self.exclude));
-        }
-        doc["tasks"] = toml_edit::Item::Table(tasks);
 
         let mut workflow = toml_edit::Table::new();
         self.workflow.write_into(&mut workflow);
@@ -633,6 +646,10 @@ impl ProjectConfig {
         }
 
         doc.to_string()
+    }
+
+    pub fn task_path_filter(&self) -> Result<TaskPathFilter, CoreError> {
+        TaskPathFilter::compile(&self.include, &self.exclude)
     }
 }
 
@@ -687,9 +704,43 @@ values = ["shopping", "admin"]
     }
 
     #[test]
-    fn match_mode_defaults_to_frontmatter() {
-        let cfg = ProjectConfig::parse(SAMPLE).unwrap();
-        assert_eq!(cfg.match_mode, MatchMode::Frontmatter);
+    fn legacy_tasks_match_setting_is_accepted_and_omitted_on_render() {
+        for legacy in ["frontmatter", "all"] {
+            let src = format!("{SAMPLE}\n[tasks]\nmatch = \"{legacy}\"\n");
+            let cfg = ProjectConfig::parse(&src).unwrap();
+            assert!(cfg.include.is_empty());
+            assert!(cfg.exclude.is_empty());
+            let rendered = cfg.render_toml();
+            assert!(!rendered.contains("[tasks]"), "{rendered}");
+            assert!(!rendered.contains("match"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn tasks_table_validates_types_and_globs() {
+        let non_table = format!("tasks = \"nope\"\n{SAMPLE}");
+        assert!(matches!(
+            ProjectConfig::parse(&non_table),
+            Err(CoreError::ConfigParse(_))
+        ));
+        for bad in [
+            "[tasks]\ninclude = \"tasks/*.md\"",
+            "[tasks]\ninclude = [1]",
+            "[tasks]\nexclude = \"archive/**\"",
+            "[tasks]\nexclude = [true]",
+            "[tasks]\ninclude = [\"\"]",
+            "[tasks]\ninclude = [\"/abs/*.md\"]",
+            "[tasks]\ninclude = [\"../escape.md\"]",
+            "[tasks]\nexclude = [\"archive/\"]",
+            "[tasks]\nexclude = [\"tasks/[unclosed.md\"]",
+        ] {
+            let src = format!("{SAMPLE}\n{bad}\n");
+            let err = ProjectConfig::parse(&src).unwrap_err();
+            assert!(
+                matches!(err, CoreError::ConfigParse(_)),
+                "expected ConfigParse for `{bad}`, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -893,7 +944,6 @@ doing = ["done"]
             id: "work".into(),
             name: "Work".into(),
             prefix: "WRK".into(),
-            match_mode: MatchMode::All,
             include: vec!["tasks/**/*.md".into()],
             exclude: vec!["archive/**".into()],
             workflow: Workflow {
@@ -971,7 +1021,6 @@ doing = ["done"]
             id: "minimal".into(),
             name: "Minimal".into(),
             prefix: "MIN".into(),
-            match_mode: MatchMode::Frontmatter,
             include: vec![],
             exclude: vec![],
             workflow: Workflow {

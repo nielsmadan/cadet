@@ -416,9 +416,6 @@ id = "{id}"
 name = "{name}"
 prefix = "{prefix}"
 
-[tasks]
-match = "frontmatter"
-
 [workflow]
 states = ["todo", "doing", "blocked", "done"]
 initial = "todo"

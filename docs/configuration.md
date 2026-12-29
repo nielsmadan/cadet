@@ -425,7 +425,8 @@ name = "Work"
 prefix = "WORK"
 
 [tasks]
-match = "frontmatter"
+include = ["tasks/**/*.md"]
+exclude = ["tasks/archive/**"]
 
 [workflow]
 states = ["todo", "doing", "blocked", "done"]
@@ -455,7 +456,7 @@ required = false
   `cadet doctor` reports shared prefixes. Changing it later leaves existing tasks on the old
   prefix, which `validate_task` / `validate_task_edit` then rejects on write
   ([limitations.md](limitations.md#configuration-and-commands)).
-- **`[tasks]`** is parsed but not applied ([storage.md](storage.md#which-files-are-tasks)).
+- **`[tasks]`** *(optional, Markdown backend)*: `include` and `exclude` lists of `/`‑separated glob patterns relative to the project folder ([storage.md](storage.md#which-files-are-tasks)). Omitting `include` (or setting `include = []`) includes all `.md` files; exclusions always win over inclusions. Malformed patterns (empty, absolute, `..`, trailing `/`, backslashes, or invalid glob syntax) fail to load and name `project.toml`. The legacy `match` key is accepted and ignored for compatibility with existing configurations. Filtered files stay untouched on disk and disappear from task lists; removing the filter brings them back with their original `uid` and `key`. Creating a new task refuses if the top-level `<slug>.md` filename is filtered out by `[tasks]`.
 - **`[workflow]`**: `states` in display order (`cadet ls` groups by it); `initial` for new
   tasks; `terminal` states are hidden from `cadet ls` unless `--all` or `--state` is given.
   Without a `[workflow.transitions]` table any move is allowed; with one, a state missing

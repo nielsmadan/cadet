@@ -1,5 +1,6 @@
 use crate::canonical::Revision;
 use crate::model::{TaskKey, TaskUid};
+use crate::pathfilter::TaskPathFilter;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +24,7 @@ pub struct Snapshot {
     pub hidden_sub_task_uids: BTreeSet<TaskUid>,
     pub sub_tasks_incomplete: bool,
     pub sub_task_projects: Vec<String>,
+    pub path_filter: Option<TaskPathFilter>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +120,9 @@ pub enum Outcome {
     Delete {
         uid: TaskUid,
     },
+    Filtered {
+        uid: TaskUid,
+    },
     /// Rejects the whole scan: the caller must discard every other `Outcome`
     /// returned alongside this one (this is always the sole element of the
     /// vec), including unrelated `Update`s for tasks that did not change.
@@ -179,10 +184,22 @@ pub fn resolve_identity_accepting(
     clock: ScanClock,
     accepted_missing: &BTreeSet<TaskUid>,
 ) -> Vec<Outcome> {
+    let observed_uids: BTreeSet<&TaskUid> = snap
+        .observed
+        .iter()
+        .filter_map(|o| o.uid.as_ref())
+        .collect();
+    let is_filtered_absent = |e: &IndexEntry| {
+        !observed_uids.contains(&e.uid)
+            && snap
+                .path_filter
+                .as_ref()
+                .is_some_and(|filter| !filter.matches(&e.path))
+    };
     let known = idx
         .entries
         .iter()
-        .filter(|e| !accepted_missing.contains(&e.uid))
+        .filter(|e| !accepted_missing.contains(&e.uid) && !is_filtered_absent(e))
         .count();
     // Distinct known uids covered by the snapshot, not observed rows — a
     // duplicated path (an ordinary copy) must not be able to mask real
@@ -190,13 +207,8 @@ pub fn resolve_identity_accepting(
     let known_uids: BTreeSet<&TaskUid> = idx
         .entries
         .iter()
-        .filter(|e| !accepted_missing.contains(&e.uid))
+        .filter(|e| !accepted_missing.contains(&e.uid) && !is_filtered_absent(e))
         .map(|e| &e.uid)
-        .collect();
-    let observed_uids: BTreeSet<&TaskUid> = snap
-        .observed
-        .iter()
-        .filter_map(|o| o.uid.as_ref())
         .collect();
     let live_paths: BTreeSet<&str> = snap.observed.iter().map(|o| o.path.as_str()).collect();
     let live_uid_paths: BTreeSet<(&TaskUid, &str)> = snap
@@ -213,6 +225,9 @@ pub fn resolve_identity_accepting(
 
     let mut incomplete_known: BTreeSet<&TaskUid> = BTreeSet::new();
     for e in &idx.entries {
+        if is_filtered_absent(e) {
+            continue;
+        }
         if incomplete_paths.contains(e.path.as_str()) {
             // An unreadable or unmaterialised indexed path cannot be treated as unchanged
             // when another file claims its uid or when the same path also appears observed.
@@ -306,6 +321,10 @@ pub fn resolve_identity_accepting(
         // row in `snap.observed`, so this single check covers both claimed
         // and copied-but-unclaimed occurrences.
         if observed_uids.contains(&e.uid) {
+            continue;
+        }
+        if is_filtered_absent(e) {
+            out.push(Outcome::Filtered { uid: e.uid.clone() });
             continue;
         }
         if incomplete_known.contains(&e.uid) {
@@ -1586,6 +1605,129 @@ mod tests {
                     path: "z-orig.md".into(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn filtered_entries_drop_without_deletion_large_drop_or_incomplete_rejection() {
+        let filter = TaskPathFilter::compile(&[], &["archive/**".into()]).unwrap();
+        let idx = IndexView {
+            entries: (1..=10)
+                .map(|i| {
+                    let path = if i <= 8 {
+                        format!("archive/t{i}.md")
+                    } else {
+                        format!("tasks/t{i}.md")
+                    };
+                    seen(uid(i), &path)
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let snap = Snapshot {
+            complete: false,
+            observed: vec![
+                Observed {
+                    uid: Some(uid(9)),
+                    path: "tasks/t9.md".into(),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                },
+                Observed {
+                    uid: Some(uid(10)),
+                    path: "tasks/t10.md".into(),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                },
+            ],
+            unreadable: vec!["tasks/other-unreadable.md".into()],
+            path_filter: Some(filter),
+            ..Default::default()
+        };
+        let out = resolve_identity(&snap, &idx, clock(0));
+        assert_eq!(
+            out.iter()
+                .filter(|o| matches!(o, Outcome::Filtered { .. }))
+                .count(),
+            8
+        );
+        assert_eq!(
+            out.iter()
+                .filter(|o| matches!(o, Outcome::Update { .. }))
+                .count(),
+            2
+        );
+        assert!(!out.iter().any(|o| matches!(
+            o,
+            Outcome::PendingDeletion { .. } | Outcome::Delete { .. } | Outcome::ScanRejected { .. }
+        )));
+    }
+
+    #[test]
+    fn filtered_and_unreadable_known_paths_coexist_without_rejecting() {
+        let filter = TaskPathFilter::compile(&[], &["archive/**".into()]).unwrap();
+        let idx = IndexView {
+            entries: vec![
+                seen(uid(1), "tasks/a.md"),
+                seen(uid(2), "tasks/b.md"),
+                seen(uid(3), "archive/c.md"),
+            ],
+            ..Default::default()
+        };
+        let snap = Snapshot {
+            complete: false,
+            observed: vec![Observed {
+                uid: Some(uid(1)),
+                path: "tasks/a.md".into(),
+                revision: rev("r2"),
+                unsafe_dependency_target: false,
+                unidentified_dependencies: Vec::new(),
+            }],
+            unreadable: vec!["tasks/b.md".into()],
+            path_filter: Some(filter),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_identity(&snap, &idx, clock(120_000)),
+            vec![
+                Outcome::Update {
+                    uid: uid(1),
+                    path: "tasks/a.md".into(),
+                },
+                Outcome::Unchanged { uid: uid(2) },
+                Outcome::Filtered { uid: uid(3) },
+            ]
+        );
+    }
+
+    #[test]
+    fn task_moved_from_excluded_path_to_included_path_is_a_rename() {
+        let filter =
+            TaskPathFilter::compile(&["tasks/**/*.md".into()], &["archive/**".into()]).unwrap();
+        let idx = IndexView {
+            entries: vec![seen(uid(1), "archive/t1.md")],
+            ..Default::default()
+        };
+        let snap = Snapshot {
+            complete: true,
+            observed: vec![Observed {
+                uid: Some(uid(1)),
+                path: "tasks/t1.md".into(),
+                revision: rev("r1"),
+                unsafe_dependency_target: false,
+                unidentified_dependencies: Vec::new(),
+            }],
+            path_filter: Some(filter),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_identity(&snap, &idx, clock(0)),
+            vec![Outcome::Rename {
+                uid: uid(1),
+                to: "tasks/t1.md".into(),
+            }]
         );
     }
 }

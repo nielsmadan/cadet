@@ -58,8 +58,9 @@ order, so the result does not depend on directory walk order.
 | Known `uid` at its recorded path | `Update` |
 | Known `uid` at a new path, old path gone | `Rename` |
 | `uid` already claimed by another live path | `PendingCopy`, then `Copy`: the copy gets a fresh `uid` and key plus `possible_duplicate_of` naming the original. The path the index already records keeps the `uid`; failing that, the lexicographically smallest path does |
-| Known `uid` absent from the snapshot | `PendingDeletion`, then `Delete` once the grace period passes |
+| Known `uid` absent from the snapshot, path still matches `[tasks]` | `PendingDeletion`, then `Delete` once the grace period passes |
 | Known `uid` whose indexed path is unreadable or a cloud placeholder (and not claimed elsewhere) | `Unchanged`: kept in the index and display cache with warnings naming the file; rejected if another file also carries that `uid` |
+| Known `uid` absent from the snapshot, indexed path excluded by `[tasks]` | `Filtered`: dropped from the index and cache immediately without touching the file, triggering deletion/large-drop/incomplete-scan guards, or lowering `high_water` |
 
 While a copy is pending it stays out of the task list, and a warning names both files. `ls` and
 `show` read the file at the recorded path. No command changes the task in that time, because the

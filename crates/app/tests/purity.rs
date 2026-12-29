@@ -14,11 +14,19 @@ fn core_dir() -> PathBuf {
 }
 
 /// Every crate `core` is allowed to depend on, and why it is pure:
-/// `thiserror` is derive-only, `ulid`/`jiff`/`blake3` are computation, and
-/// `toml_edit` parses a string that a caller read. Anything else — a
-/// filesystem, HTTP, database or platform-dirs crate — has to be argued for
-/// here first, which is the point.
-const ALLOWED_DEPENDENCIES: &[&str] = &["thiserror", "ulid", "jiff", "blake3", "toml_edit"];
+/// `thiserror` is derive-only, `ulid`/`jiff`/`blake3` are computation,
+/// `globset` matches path strings against compiled globs without touching the
+/// filesystem, and `toml_edit` parses a string that a caller read. Anything
+/// else — a filesystem, HTTP, database or platform-dirs crate — has to be
+/// argued for here first, which is the point.
+const ALLOWED_DEPENDENCIES: &[&str] = &[
+    "thiserror",
+    "ulid",
+    "jiff",
+    "blake3",
+    "globset",
+    "toml_edit",
+];
 
 #[test]
 fn core_depends_on_nothing_that_can_perform_io() {

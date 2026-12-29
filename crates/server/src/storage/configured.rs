@@ -246,9 +246,9 @@ fn unavailable(project: &str, message: &str, detail: impl std::fmt::Display) -> 
 
 fn app_error(project: &str, uid: Option<&TaskUid>, err: AppError) -> StorageError {
     match err {
-        AppError::Refused(message) | AppError::Dependency(message) => {
-            StorageError::Conflict(message)
-        }
+        AppError::Refused(message)
+        | AppError::Dependency(message)
+        | AppError::Backend(BackendError::Refused(message)) => StorageError::Conflict(message),
         AppError::TransferCheckFailed {
             client_message,
             log_detail,

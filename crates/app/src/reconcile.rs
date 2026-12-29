@@ -32,6 +32,7 @@ pub struct ReconcileReport {
     pub copies: usize,
     pub pending_deletion: usize,
     pub deleted: usize,
+    pub filtered: usize,
     pub renumbered: usize,
     pub pending_renumber: usize,
     /// Rows this pass kept out of the task list: a duplicate group nothing
@@ -574,12 +575,17 @@ impl App {
         resolved: &DuplicateResolution,
         written: &[String],
         complete: bool,
+        filtered_uids: &std::collections::BTreeSet<TaskUid>,
     ) -> Result<(), AppError> {
         let before = self.index.shown_keys(&self.project)?;
         let mut after = if complete {
             std::collections::BTreeMap::new()
         } else {
-            before.clone()
+            before
+                .iter()
+                .filter(|(uid, _)| !filtered_uids.contains(*uid))
+                .map(|(uid, num)| (uid.clone(), *num))
+                .collect()
         };
         for change in &resolved.changes {
             if written.contains(&change.path) {
@@ -999,10 +1005,43 @@ impl App {
                 report.missing_tasks = missing;
                 report.damaged_tasks = damaged;
             }
+            if let Some(filter) = &snap.path_filter {
+                let observed_uids: std::collections::BTreeSet<&TaskUid> = snap
+                    .observed
+                    .iter()
+                    .filter_map(|o| o.uid.as_ref())
+                    .collect();
+                let mut forgot_any = false;
+                for e in &view.entries {
+                    if !observed_uids.contains(&e.uid) && !filter.matches(&e.path) {
+                        self.index.forget(&self.project, &e.uid)?;
+                        report.filtered += 1;
+                        forgot_any = true;
+                    }
+                }
+                for path in view.pending.keys() {
+                    if !filter.matches(path) {
+                        self.index.clear_pending(&self.project, path)?;
+                    }
+                }
+                for path in self.index.pending_renumbers(&self.project)?.keys() {
+                    if !filter.matches(path) {
+                        self.index.clear_pending_renumber(&self.project, path)?;
+                    }
+                }
+                if forgot_any {
+                    self.index.cache_project_config(&self.project, &cfg_toml)?;
+                    if self.index.cached_hierarchy(&self.project)?.is_some() {
+                        self.index.mark_hierarchy_incomplete(&self.project)?;
+                    }
+                }
+            }
             return Ok(report);
         }
 
         let mut entries: Vec<IndexEntry> = Vec::new();
+        let mut filtered_uids: std::collections::BTreeSet<TaskUid> =
+            std::collections::BTreeSet::new();
         let observed_by_path = |p: &str| snap.observed.iter().find(|o| o.path == p);
         let to_adopt: Vec<String> = outcomes
             .iter()
@@ -1194,7 +1233,27 @@ impl App {
                     // cache by nothing more than an unrelated later write.
                     self.index.clear_pending_deletion(&self.project, uid)?;
                 }
+                Outcome::Filtered { uid } => {
+                    report.filtered += 1;
+                    filtered_uids.insert(uid.clone());
+                    if view.pending_deletions.contains_key(uid) {
+                        self.index.clear_pending_deletion(&self.project, uid)?;
+                    }
+                }
                 Outcome::ScanRejected { .. } => unreachable!("handled above"),
+            }
+        }
+
+        if let Some(filter) = &snap.path_filter {
+            for path in view.pending.keys() {
+                if !filter.matches(path) {
+                    self.index.clear_pending(&self.project, path)?;
+                }
+            }
+            for path in self.index.pending_renumbers(&self.project)?.keys() {
+                if !filter.matches(path) {
+                    self.index.clear_pending_renumber(&self.project, path)?;
+                }
             }
         }
 
@@ -1203,7 +1262,7 @@ impl App {
         self.report_unsettled(&resolved);
         let renumbered =
             self.apply_renumbers(now_ms, &snap, &resolved, &parsed, &mut entries, &mut report)?;
-        self.keep_shown_keys(&resolved, &renumbered, snap.complete)?;
+        self.keep_shown_keys(&resolved, &renumbered, snap.complete, &filtered_uids)?;
         rewritten.extend(renumbered);
         self.record_rewritten(&rewritten);
         *self.held_writes.lock().unwrap_or_else(|e| e.into_inner()) = report.held_writes.clone();
@@ -1232,6 +1291,7 @@ impl App {
             snap.complete,
             parsed,
             &observed_uids,
+            &filtered_uids,
             cached_by_uid.values().map(|entry| &entry.task),
         )?;
         report.held_from_list += hidden.len();
@@ -1450,6 +1510,7 @@ impl App {
             .assemble_cache(
                 false,
                 parsed,
+                &std::collections::BTreeSet::new(),
                 &std::collections::BTreeSet::new(),
                 std::iter::empty(),
             )
@@ -1742,6 +1803,7 @@ impl App {
                 false,
                 parsed,
                 &std::collections::BTreeSet::new(),
+                &std::collections::BTreeSet::new(),
                 std::iter::empty(),
             )
             .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err))?;
@@ -2023,6 +2085,7 @@ impl App {
         complete: bool,
         parsed: std::collections::BTreeMap<String, Task>,
         observed_uids: &std::collections::BTreeSet<&str>,
+        excluded_uids: &std::collections::BTreeSet<TaskUid>,
         previously_cached: impl Iterator<Item = &'a Task>,
     ) -> Result<(Vec<Task>, Vec<String>), AppError> {
         let pending_deletions = self.index.view(&self.project)?.pending_deletions;
@@ -2030,6 +2093,7 @@ impl App {
             &pending_deletions,
             previously_cached,
             observed_uids,
+            excluded_uids,
             complete,
         );
         let mut candidates = Vec::with_capacity(parsed.len() + carried.len());
@@ -2148,24 +2212,23 @@ impl App {
             .iter()
             .map(|t| (t.uid.clone(), (t.key.clone(), t.title.clone())))
             .collect();
-        let mut all_known: std::collections::BTreeMap<TaskUid, (TaskKey, String, String)> = view
-            .entries
-            .iter()
-            .map(|e| {
-                let (key, title) = cached
-                    .get(&e.uid)
-                    .cloned()
-                    .unwrap_or_else(|| (TaskKey::new("?", 0), String::new()));
-                (e.uid.clone(), (key, title, e.path.clone()))
-            })
-            .collect();
+        let mut all_known: std::collections::BTreeMap<TaskUid, (TaskKey, String, Option<String>)> =
+            view.entries
+                .iter()
+                .map(|e| {
+                    let (key, title) = cached
+                        .get(&e.uid)
+                        .cloned()
+                        .unwrap_or_else(|| (TaskKey::new("?", 0), String::new()));
+                    (e.uid.clone(), (key, title, Some(e.path.clone())))
+                })
+                .collect();
         for t in cached_list {
             all_known
                 .entry(t.uid)
-                .or_insert_with(|| (t.key, t.title, "(not yet scanned)".into()));
+                .or_insert_with(|| (t.key, t.title, None));
         }
 
-        let total = all_known.len();
         let observed_uids: std::collections::BTreeSet<&TaskUid> = snap
             .observed
             .iter()
@@ -2177,10 +2240,19 @@ impl App {
             .chain(snap.unmaterialised.iter())
             .map(String::as_str)
             .collect();
+        if let Some(filter) = &snap.path_filter {
+            all_known.retain(|uid, (_, _, path)| {
+                observed_uids.contains(uid) || path.as_deref().is_none_or(|p| filter.matches(p))
+            });
+        }
+        let total = all_known.len();
         let observed_known = all_known
             .iter()
             .filter(|(u, (_, _, path))| {
-                observed_uids.contains(u) || incomplete_paths.contains(path.as_str())
+                observed_uids.contains(u)
+                    || path
+                        .as_deref()
+                        .is_some_and(|p| incomplete_paths.contains(p))
             })
             .count();
         let unreadable_uid_paths: std::collections::BTreeSet<&str> = snap
@@ -2195,18 +2267,23 @@ impl App {
         let mut missing = Vec::new();
         let mut damaged = Vec::new();
         for (uid, (key, title, path)) in all_known {
-            if observed_uids.contains(&uid) || incomplete_paths.contains(path.as_str()) {
+            if observed_uids.contains(&uid)
+                || path
+                    .as_deref()
+                    .is_some_and(|p| incomplete_paths.contains(p))
+            {
                 continue;
             }
+            let is_damaged = path
+                .as_deref()
+                .is_some_and(|p| unreadable_uid_paths.contains(p) || non_task_paths.contains(p));
             let item = MissingTask {
                 uid,
                 key,
                 title,
-                path,
+                path: path.unwrap_or_else(|| "(not yet scanned)".into()),
             };
-            if unreadable_uid_paths.contains(item.path.as_str())
-                || non_task_paths.contains(item.path.as_str())
-            {
+            if is_damaged {
                 damaged.push(item);
             } else {
                 missing.push(item);
@@ -2511,10 +2588,12 @@ pub(crate) fn carry_absent_tasks<'a>(
     pending_deletions: &std::collections::BTreeMap<TaskUid, i64>,
     cached: impl Iterator<Item = &'a Task>,
     observed: &std::collections::BTreeSet<&str>,
+    excluded_uids: &std::collections::BTreeSet<TaskUid>,
     complete: bool,
 ) -> Vec<Task> {
     cached
         .filter(|t| !observed.contains(t.uid.as_str()))
+        .filter(|t| !excluded_uids.contains(&t.uid))
         .filter(|t| !complete || pending_deletions.contains_key(&t.uid))
         .cloned()
         .collect()

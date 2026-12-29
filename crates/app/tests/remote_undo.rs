@@ -1448,3 +1448,66 @@ fn refuses_local_db_storage_and_preserves_existing_local_undo_behavior() {
     assert_eq!(undone.keys, vec![remote_task.key]);
     assert!(f.app.get_by_uid(&remote_task.uid).unwrap().is_none());
 }
+
+#[test]
+fn remote_undo_preview_and_verify_refuse_excluded_tasks_without_path_leak_and_recover_on_unfilter()
+{
+    let f = Fixture::new();
+    let _seed = f.seed_history();
+    let cmd_mine = TaskUid::generate();
+    let mine = f.remote_create(&cmd_mine, "mine", "", None);
+    let cmd_theirs = TaskUid::generate();
+    let theirs = f.remote_create(&cmd_theirs, "theirs", "", None);
+
+    let cmd_both = TaskUid::generate();
+    f.remote_edit(
+        &cmd_both,
+        &mine.uid,
+        |t| t.state = "doing".into(),
+        &["state"],
+    );
+    f.remote_edit(
+        &cmd_both,
+        &theirs.uid,
+        |t| t.state = "doing".into(),
+        &["state"],
+    );
+
+    let preview_before = f.app.preview_remote_undo(&cmd_both).unwrap();
+    let snap_before = f.vault_snapshot();
+
+    std::fs::write(
+        f.vault.join("project.toml"),
+        format!("{DEFAULT_CONFIG}\n[tasks]\nexclude = [\"theirs.md\"]\n"),
+    )
+    .unwrap();
+
+    for cmd in [&cmd_theirs, &cmd_both] {
+        let err = f.app.preview_remote_undo(cmd).unwrap_err();
+        assert!(
+            matches!(err, RemoteUndoRefusal::ExcludedByFilter(_)),
+            "{err:?}"
+        );
+        f.assert_no_path_leak(&err, &["theirs.md"]);
+    }
+
+    let verify_err = f
+        .app
+        .verify_remote_undo_preview(
+            &cmd_both,
+            &preview_before.op_id,
+            &preview_before.preview_token,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(verify_err, RemoteUndoRefusal::ExcludedByFilter(_)),
+        "{verify_err:?}"
+    );
+    f.assert_no_path_leak(&verify_err, &["theirs.md"]);
+
+    std::fs::write(f.vault.join("project.toml"), DEFAULT_CONFIG).unwrap();
+    assert_eq!(f.vault_snapshot(), snap_before);
+    let preview_after = f.app.preview_remote_undo(&cmd_both).unwrap();
+    assert_eq!(preview_after.op_id, preview_before.op_id);
+    assert_eq!(preview_after.preview_token, preview_before.preview_token);
+}
