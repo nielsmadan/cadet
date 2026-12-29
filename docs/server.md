@@ -341,6 +341,11 @@ no longer in the restored `high_water` counter and can be handed out again to ne
   non-loopback address without TLS, without preventing the server from starting.
 - **One token, all served projects**: anyone with the token can read and write every project the
   server serves. Use `projects` and `exclude` to limit them. Responses leave out server paths; the log has them.
+- **No per-author remote identity**: because every remote client shares one static bearer token,
+  every Git safety-net commit uses the static `cadet` author, and `X-Cadet-Command` is an
+  unauthenticated client-supplied grouping header, the server cannot prove which user or client
+  authored a remote change. Remote `undo` therefore stays refused rather than guessing from the
+  latest project commit ([limitations.md](limitations.md#backend-parity)).
 - **No secret logging**: HTTP request spans record only method and path, never `Authorization`
   headers or query strings; CLI and server `Debug` impls redact tokens.
 - **Pass tokens via environment or file, not `--token`**: a `--token` flag is visible to other
