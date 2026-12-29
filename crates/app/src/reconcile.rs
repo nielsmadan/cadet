@@ -988,6 +988,21 @@ impl App {
 
         let mut entries: Vec<IndexEntry> = Vec::new();
         let observed_by_path = |p: &str| snap.observed.iter().find(|o| o.path == p);
+        let to_adopt: Vec<String> = outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                Outcome::Adopt { path }
+                    if observed_by_path(path)
+                        .and_then(|o| o.uid.as_ref())
+                        .is_none() =>
+                {
+                    Some(path.clone())
+                }
+                Outcome::Copy { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        self.record_before_reconcile(&to_adopt);
 
         // Tasks the scan didn't touch (only a `PendingDeletion` outcome can
         // leave a known uid off disk this cycle) still have to survive the
@@ -1875,6 +1890,7 @@ impl App {
         if resolved.changes.is_empty() {
             return Ok(rewritten);
         }
+        let mut ready_changes = Vec::new();
         for change in &resolved.changes {
             let Some(task) = parsed.get(&change.path) else {
                 continue;
@@ -1899,6 +1915,14 @@ impl App {
                 )?;
                 continue;
             }
+            ready_changes.push((change, task));
+        }
+        let ready_paths: Vec<String> = ready_changes
+            .iter()
+            .map(|(change, _)| change.path.clone())
+            .collect();
+        self.record_before_reconcile(&ready_paths);
+        for (change, task) in ready_changes {
             let written = match self.backend.put(
                 task.clone(),
                 Some(change.on_disk.clone()),

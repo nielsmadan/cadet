@@ -1,4 +1,4 @@
-use crate::frontmatter::{find_fences, parse_frontmatter, split_lines};
+use crate::frontmatter::{has_top_level_key, split_lines};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -48,20 +48,14 @@ pub fn probe(path: &Path) -> io::Result<Probe> {
     if lines.is_empty() || lines[0].0 != "---" {
         return Ok(Probe::NotATask);
     }
-    if let Some((open_idx, close_idx)) = find_fences(&lines) {
-        let has_state = lines[open_idx + 1..close_idx].iter().any(|(content, _)| {
-            content
-                .split_once(':')
-                .is_some_and(|(k, _)| k.trim() == "state")
-        });
-        return Ok(if has_state {
-            Probe::Task
-        } else {
-            Probe::NotATask
-        });
-    }
-    let full = std::fs::read_to_string(path)?;
-    let has_state = parse_frontmatter(&full).is_some_and(|fm| fm.get("state").is_some());
+    let has_state = match has_top_level_key(&lines, "state") {
+        Some(found) => found,
+        None => {
+            let full = std::fs::read_to_string(path)?;
+            let full_lines = split_lines(&full);
+            has_top_level_key(&full_lines, "state").unwrap_or(false)
+        }
+    };
     Ok(if has_state {
         Probe::Task
     } else {
@@ -205,6 +199,80 @@ mod tests {
         let p = d.path().join("bad.md");
         std::fs::write(&p, [0xff, 0xfe, 0x00, 0xff]).unwrap();
         assert_eq!(probe(&p).unwrap(), Probe::NotATask);
+    }
+
+    #[test]
+    fn a_note_with_nested_state_is_not_a_task() {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(
+            &d,
+            "contact.md",
+            "---\ntitle: Contact\naddress:\n  city: Berlin\n  state: BE\n---\nbody\n",
+        );
+        assert_eq!(probe(&p).unwrap(), Probe::NotATask);
+    }
+
+    #[test]
+    fn a_long_note_with_nested_state_is_not_a_task() {
+        let d = tempfile::tempdir().unwrap();
+        let mut body = String::from("---\ntitle: Contact\naddress:\n  city: Berlin\n  state: BE\n");
+        for i in 0..300 {
+            body.push_str(&format!("field{i}: some padding value here\n"));
+        }
+        assert!(body.len() > PROBE_BYTES);
+        body.push_str("---\nbody\n");
+        let p = write(&d, "contact-long.md", &body);
+        assert_eq!(probe(&p).unwrap(), Probe::NotATask);
+    }
+
+    #[test]
+    fn a_top_level_state_with_block_value_is_a_task() {
+        let d = tempfile::tempdir().unwrap();
+        let cases = [
+            "---\nstate:\n  name: todo\n---\nbody\n",
+            "---\nstate:\n  - todo\n---\nbody\n",
+            "---\nstate: |\n  todo\n---\nbody\n",
+        ];
+        for (idx, content) in cases.iter().enumerate() {
+            let p = write(&d, &format!("block-{idx}.md"), content);
+            assert_eq!(probe(&p).unwrap(), Probe::Task, "case {idx}");
+        }
+    }
+
+    #[test]
+    fn a_long_top_level_state_with_block_value_is_a_task() {
+        let d = tempfile::tempdir().unwrap();
+        let cases = [
+            "---\nstate:\n  name: todo\n",
+            "---\nstate:\n  - todo\n",
+            "---\nstate: |\n  todo\n",
+        ];
+        for (idx, prefix) in cases.iter().enumerate() {
+            let mut body = String::from(*prefix);
+            for i in 0..300 {
+                body.push_str(&format!("field{i}: some padding value here\n"));
+            }
+            assert!(body.len() > PROBE_BYTES);
+            body.push_str("---\nbody\n");
+            let p = write(&d, &format!("block-long-{idx}.md"), &body);
+            assert_eq!(probe(&p).unwrap(), Probe::Task, "case {idx}");
+        }
+    }
+
+    #[test]
+    fn a_commented_state_line_is_not_a_task() {
+        let d = tempfile::tempdir().unwrap();
+        let short = write(&d, "comment.md", "---\ntitle: Note\n# state: todo\n---\n");
+        assert_eq!(probe(&short).unwrap(), Probe::NotATask);
+
+        let mut long_body = String::from("---\ntitle: Note\n# state: todo\n");
+        for i in 0..300 {
+            long_body.push_str(&format!("field{i}: some padding value here\n"));
+        }
+        assert!(long_body.len() > PROBE_BYTES);
+        long_body.push_str("---\n");
+        let long = write(&d, "comment-long.md", &long_body);
+        assert_eq!(probe(&long).unwrap(), Probe::NotATask);
     }
 
     #[test]

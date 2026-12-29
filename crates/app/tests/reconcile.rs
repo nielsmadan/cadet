@@ -5280,3 +5280,136 @@ fn unreachable_backend_error_during_adopt_still_fails() {
         "expected Unavailable error, got: {err:?}"
     );
 }
+
+fn git_stdout(repo_dir: &std::path::Path, args: &[&str]) -> Vec<u8> {
+    let out = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(repo_dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+#[test]
+fn adoption_preserves_exact_bytes_in_history_and_undo_skips_both_snapshots() {
+    let f = fixture();
+    let _first = f.app.add("First").unwrap();
+    let second = f.app.add("Second").unwrap();
+    f.app.reconcile(0).unwrap();
+
+    let original = b"---\r\ntitle: Loose\r\nstate: todo\r\ncustom:  keep  \r\n---\r\nby hand\r\n";
+    std::fs::write(f.vault_path.join("loose.md"), original).unwrap();
+
+    let report = f.app.adopt_pending(0).unwrap();
+    assert_eq!(report.adopted, 1);
+
+    let log = String::from_utf8(git_stdout(&f.repo_dir, &["log", "--format=%s"])).unwrap();
+    let subjects: Vec<&str> = log.lines().collect();
+    assert_eq!(subjects[0], "snapshot after reconcile");
+    assert_eq!(subjects[1], "snapshot before reconcile");
+
+    let recovered = git_stdout(&f.repo_dir, &["show", "HEAD~1:loose.md"]);
+    assert_eq!(recovered.as_slice(), original);
+
+    let after = std::fs::read(f.vault_path.join("loose.md")).unwrap();
+    assert_eq!(git_stdout(&f.repo_dir, &["show", "HEAD:loose.md"]), after);
+
+    let next = f.app.next_undo(false).unwrap();
+    assert_eq!(next.keys, vec![second.key.clone()]);
+    let undone = f.app.undo().unwrap();
+    assert_eq!(undone.id, next.id);
+    assert_eq!(std::fs::read(f.vault_path.join("loose.md")).unwrap(), after);
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_adoption_warns_that_pre_rewrite_target_bytes_were_not_recorded() {
+    let f = fixture();
+    let _first = f.app.add("First").unwrap();
+    let second = f.app.add("Second").unwrap();
+    f.app.reconcile(0).unwrap();
+
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("target.md");
+    std::fs::write(&target, "---\ntitle: Linked\nstate: todo\n---\nbody\n").unwrap();
+    std::os::unix::fs::symlink(&target, f.vault_path.join("linked.md")).unwrap();
+
+    let regular = b"---\ntitle: Regular\nstate: todo\n---\nregular body\n";
+    std::fs::write(f.vault_path.join("regular.md"), regular).unwrap();
+
+    let report = f.app.adopt_pending(0).unwrap();
+    assert_eq!(report.adopted, 2);
+
+    let warnings = f.app.drain_warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("before rewriting") && w.contains("linked.md")),
+        "expected warning for linked pre-rewrite snapshot, got: {warnings:?}"
+    );
+    assert!(
+        !warnings.iter().any(|w| w.contains("regular.md")),
+        "regular.md was recorded and should not be warned on: {warnings:?}"
+    );
+    assert_eq!(
+        git_stdout(&f.repo_dir, &["show", "HEAD~1:regular.md"]).as_slice(),
+        regular
+    );
+
+    let next = f.app.next_undo(false).unwrap();
+    assert_eq!(next.keys, vec![second.key.clone()]);
+}
+
+#[test]
+fn renumbering_preserves_exact_bytes_in_history_and_undo_skips_both_snapshots() {
+    let f = fixture();
+    let _first = f.app.add("First").unwrap();
+    let second = f.app.add("Second").unwrap();
+
+    let winner_uid = cadet_core::TaskUid::generate();
+    let loser_uid = cadet_core::TaskUid::generate();
+    plant_task_file(
+        &f,
+        "winner.md",
+        winner_uid.as_str(),
+        10,
+        "Winner",
+        "2026-01-01T00:00:00Z",
+    );
+    let original_loser = format!(
+        "---\r\nuid: {}\r\nkey: P-10\r\ntitle: Loser\r\nstate: todo\r\ncreated: 2026-01-02T00:00:00Z\r\nupdated: 2026-01-02T00:00:00Z\r\n---\r\nexact body\r\n",
+        loser_uid.as_str()
+    );
+    std::fs::write(f.vault_path.join("loser.md"), original_loser.as_bytes()).unwrap();
+
+    let first_pass = f.app.reconcile(0).unwrap();
+    assert_eq!(first_pass.pending_renumber, 1);
+    assert_eq!(first_pass.renumbered, 0);
+
+    let second_pass = f.app.reconcile(60_001).unwrap();
+    assert_eq!(second_pass.renumbered, 1);
+
+    let log = String::from_utf8(git_stdout(&f.repo_dir, &["log", "--format=%s"])).unwrap();
+    let subjects: Vec<&str> = log.lines().collect();
+    assert_eq!(subjects[0], "snapshot after reconcile");
+    assert_eq!(subjects[1], "snapshot before reconcile");
+
+    let recovered = git_stdout(&f.repo_dir, &["show", "HEAD~1:loser.md"]);
+    assert_eq!(recovered.as_slice(), original_loser.as_bytes());
+
+    let after = std::fs::read(f.vault_path.join("loser.md")).unwrap();
+    assert_eq!(git_stdout(&f.repo_dir, &["show", "HEAD:loser.md"]), after);
+    assert!(String::from_utf8_lossy(&after).contains("renumbered_from: P-10"));
+
+    let next = f.app.next_undo(false).unwrap();
+    assert_eq!(next.keys, vec![second.key.clone()]);
+    let undone = f.app.undo().unwrap();
+    assert_eq!(undone.id, next.id);
+    assert_eq!(std::fs::read(f.vault_path.join("loser.md")).unwrap(), after);
+}
