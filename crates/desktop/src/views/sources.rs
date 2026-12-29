@@ -4,8 +4,8 @@ use std::rc::Rc;
 use cadet_sources::StorageKind;
 use cadet_sources::credentials::insecure_url_warning;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
@@ -19,6 +19,7 @@ use crate::remote::{
 use crate::service::today_local;
 use crate::shortcuts::SettingsData;
 use crate::state::SourceState;
+use crate::views::a11y::{accessible_heading, accessible_label_node, live_alert, live_status};
 use crate::views::glyphs::remote_storage_label;
 
 const PLAIN_HTTP: &str = "This address uses plain HTTP, so anyone on the network in between can read the token. Use HTTPS if the server offers it.";
@@ -350,8 +351,25 @@ impl SourcesView {
         self.focus_list(cx);
     }
 
+    fn editor_initial_focus(editor: &SourceEditor, cx: &App) -> FocusHandle {
+        let first = if editor.editing.is_none() {
+            &editor.name
+        } else if editor.from_variable {
+            &editor.token_env
+        } else {
+            &editor.token
+        };
+        first.read(cx).focus_handle(cx)
+    }
+
     pub fn focus_list(&mut self, cx: &mut Context<Self>) {
-        self.focus_next = Some(self.add_focus.clone());
+        self.focus_next = if let Some(editor) = self.editor.as_ref() {
+            Some(Self::editor_initial_focus(editor, cx))
+        } else if self.data.read(cx).sources.is_some() {
+            Some(self.add_focus.clone())
+        } else {
+            None
+        };
         cx.notify();
     }
 
@@ -446,6 +464,7 @@ impl SourcesView {
 
     fn render_row(
         &self,
+        idx: usize,
         state: &SourceState,
         projects: usize,
         source_projects: &[SourceProjectInfo],
@@ -491,11 +510,14 @@ impl SourcesView {
         };
         let is_removing = self.removing.as_ref() == Some(&name);
         let is_confirming = self.confirming.as_ref() == Some(&name);
-        let line = |text: String, color| div().text_xs().text_color(color).child(text);
-        let button = |action: &str, label: &'static str| {
+        let label_line = |id: String, text: String, color| {
+            accessible_label_node(id, text).text_xs().text_color(color)
+        };
+        let button = |action: &str, label: &'static str, a11y_label: String| {
             Button::new(format!("source-{action}-{name}"))
                 .small()
                 .label(label)
+                .accessibility_label(a11y_label)
         };
 
         let actions = if is_confirming {
@@ -503,12 +525,16 @@ impl SourcesView {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(line(
-                    "Remove it from this app? Its server keeps everything.".into(),
-                    theme.muted_foreground,
-                ))
                 .child(
-                    button("keep", "Keep")
+                    live_status(
+                        format!("source-confirm-msg-{idx}-{name}"),
+                        "Remove it from this app? Its server keeps everything.",
+                    )
+                    .text_xs()
+                    .text_color(theme.muted_foreground),
+                )
+                .child(
+                    button("keep", "Keep", format!("Keep {name}"))
                         .track_focus(&self.keep_focus)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.confirming = None;
@@ -516,7 +542,7 @@ impl SourcesView {
                         })),
                 )
                 .child(
-                    button("confirm", "Remove")
+                    button("confirm", "Remove", format!("Confirm remove {name}"))
                         .danger()
                         .on_click(cx.listener(move |this, _, _, cx| this.remove(&to_remove, cx))),
                 )
@@ -526,15 +552,17 @@ impl SourcesView {
                 .gap_2()
                 .when(is_ok, |el| {
                     el.child(
-                        button("refresh", "Refresh")
+                        button("refresh", "Refresh", format!("Refresh {name}"))
                             .disabled(state.asking)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 (this.actions.refresh)(&to_refresh, cx);
                             })),
                     )
-                    .child(button("edit", "Edit…").on_click(cx.listener(
-                        move |this, _, window, cx| this.open_source(&to_edit, window, cx),
-                    )))
+                    .child(
+                        button("edit", "Edit…", format!("Edit {name}")).on_click(cx.listener(
+                            move |this, _, window, cx| this.open_source(&to_edit, window, cx),
+                        )),
+                    )
                 })
                 .child(
                     button(
@@ -543,6 +571,11 @@ impl SourcesView {
                             "Removing…"
                         } else {
                             "Remove…"
+                        },
+                        if is_removing {
+                            format!("Removing {name}")
+                        } else {
+                            format!("Remove {name}")
                         },
                     )
                     .disabled(is_removing)
@@ -555,6 +588,8 @@ impl SourcesView {
         };
 
         v_flex()
+            .id(format!("source-row-{idx}-{name}"))
+            .role(Role::ListItem)
             .w_full()
             .p_3()
             .gap_1()
@@ -572,25 +607,32 @@ impl SourcesView {
                         v_flex()
                             .min_w_0()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(name.clone()),
+                                accessible_heading(
+                                    format!("source-name-{idx}-{name}"),
+                                    3,
+                                    name.clone(),
+                                )
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD),
                             )
-                            .child(line(summary, theme.muted_foreground)),
+                            .child(label_line(
+                                format!("source-meta-{idx}-{name}"),
+                                summary,
+                                theme.muted_foreground,
+                            )),
                     )
                     .child(actions),
             )
             .when(!source_projects.is_empty(), |el| {
                 el.child(h_flex().w_full().flex_wrap().pt_1().gap_1p5().children(
-                    source_projects.iter().map(|project| {
+                    source_projects.iter().enumerate().map(|(p_idx, project)| {
                         let storage = remote_storage_label(project.storage);
                         let label = if project.listed {
                             format!("{} · {storage}", project.name)
                         } else {
                             format!("{} · {storage} · not listed", project.name)
                         };
-                        div()
+                        accessible_label_node(format!("source-project-{idx}-{p_idx}-{name}"), label)
                             .px_2()
                             .py(px(1.))
                             .rounded(px(4.))
@@ -599,21 +641,36 @@ impl SourcesView {
                             .bg(theme.secondary)
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(label)
                     }),
                 ))
             })
             .when_some(state.advice(), |el, advice| {
-                el.child(line(advice, problem_color))
+                let advice_el = if is_unreachable {
+                    live_status(format!("source-advice-{idx}-{name}"), advice)
+                        .text_xs()
+                        .text_color(problem_color)
+                        .into_any_element()
+                } else {
+                    live_alert(format!("source-advice-{idx}-{name}"), advice)
+                        .text_xs()
+                        .text_color(problem_color)
+                        .into_any_element()
+                };
+                el.child(advice_el)
             })
-            .children(
-                state
-                    .warnings
-                    .iter()
-                    .map(|warning| line(warning.clone(), theme.warning)),
-            )
+            .children(state.warnings.iter().enumerate().map(|(w_idx, warning)| {
+                label_line(
+                    format!("source-warning-{idx}-{w_idx}-{name}"),
+                    warning.clone(),
+                    theme.warning,
+                )
+            }))
             .when_some(hidden, |el, text| {
-                el.child(line(text, theme.muted_foreground))
+                el.child(label_line(
+                    format!("source-hidden-{idx}-{name}"),
+                    text,
+                    theme.muted_foreground,
+                ))
             })
             .into_any_element()
     }
@@ -638,8 +695,9 @@ impl SourcesView {
                 .child(label(text))
                 .child(div().flex_1().min_w_0().child(field))
         };
-        let field = |input: &Entity<InputState>| {
+        let field = |input: &Entity<InputState>, aria_label: &'static str| {
             Input::new(input)
+                .aria_label(aria_label)
                 .small()
                 .disabled(is_saving)
                 .into_any_element()
@@ -671,15 +729,14 @@ impl SourcesView {
                 }
             }))
             .child(
-                div()
+                accessible_heading("source-editor-heading", 2, title)
                     .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
+                    .font_weight(FontWeight::SEMIBOLD),
             )
             .when(editor.editing.is_none(), |el| {
-                el.child(row("Name", field(&editor.name)))
+                el.child(row("Name", field(&editor.name, "Source name")))
             })
-            .child(row("Address", field(&editor.url)))
+            .child(row("Address", field(&editor.url, "Server address")))
             .child(row(
                 if from_variable {
                     "Token variable"
@@ -702,41 +759,50 @@ impl SourcesView {
                                 this.use_variable(!from_variable, cx);
                             })),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(field(if editor.from_variable {
-                                &editor.token_env
-                            } else {
-                                &editor.token
-                            })),
-                    )
+                    .child(div().flex_1().min_w_0().child(if editor.from_variable {
+                        field(&editor.token_env, "Token environment variable")
+                    } else {
+                        field(&editor.token, "Server token")
+                    }))
                     .into_any_element(),
             ))
-            .child(row("Only projects", field(&editor.projects)))
-            .child(row("Exclude projects", field(&editor.exclude)))
+            .child(row(
+                "Only projects",
+                field(&editor.projects, "Only projects"),
+            ))
+            .child(row(
+                "Exclude projects",
+                field(&editor.exclude, "Exclude projects"),
+            ))
             .child(
                 h_flex()
                     .w_full()
                     .gap_3()
                     .child(div().w(px(110.)).flex_shrink_0())
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                "Use * as a wildcard (for example team-* or private-*). Exclusions win.",
-                            ),
+                        accessible_label_node(
+                            "source-wildcard-hint",
+                            "Use * as a wildcard (for example team-* or private-*). Exclusions win.",
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.muted_foreground),
                     ),
             )
             .when(is_insecure, |el| {
-                el.child(div().text_xs().text_color(theme.warning).child(PLAIN_HTTP))
+                el.child(
+                    live_alert("source-plain-http-warning", PLAIN_HTTP)
+                        .text_xs()
+                        .text_color(theme.warning),
+                )
             })
             .when_some(editor.error.clone(), |el, error| {
-                el.child(div().text_xs().text_color(theme.danger).child(error))
+                el.child(
+                    live_alert("source-editor-error", error)
+                        .text_xs()
+                        .text_color(theme.danger),
+                )
             })
             .child(
                 h_flex()
@@ -766,17 +832,28 @@ impl SourcesView {
 
 impl Render for SourcesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(focus) = self.focus_next.take() {
-            focus.focus(window, cx);
-        }
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
+        let has_sources = self.data.read(cx).sources.is_some();
+        if !has_sources {
+            self.focus_next = None;
+            return accessible_label_node(
+                "sources-unavailable",
+                "Open the Cadet window to see its sources.",
+            )
+            .text_xs()
+            .text_color(muted)
+            .into_any_element();
+        }
+        if let Some(focus) = self.focus_next.take() {
+            let target = match self.editor.as_ref() {
+                Some(editor) if focus == self.add_focus => Self::editor_initial_focus(editor, cx),
+                _ => focus,
+            };
+            target.focus(window, cx);
+        }
         let Some(list) = &self.data.read(cx).sources else {
-            return div()
-                .text_xs()
-                .text_color(muted)
-                .child("Open the Cadet window to see its sources.")
-                .into_any_element();
+            return div().into_any_element();
         };
         let error = self.error.clone().or_else(|| list.error.clone());
         let editor = self
@@ -787,7 +864,8 @@ impl Render for SourcesView {
         let rows: Vec<AnyElement> = list
             .states
             .iter()
-            .map(|state| {
+            .enumerate()
+            .map(|(idx, state)| {
                 let projects = list
                     .project_counts
                     .get(&state.source.name)
@@ -798,12 +876,14 @@ impl Render for SourcesView {
                     .get(&state.source.name)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                self.render_row(state, projects, items, cx)
+                self.render_row(idx, state, projects, items, cx)
             })
             .collect();
 
         v_flex()
             .id("sources-scroll")
+            .role(Role::Region)
+            .aria_label("Sources")
             .size_full()
             .overflow_y_scroll()
             .gap_3()
@@ -813,9 +893,14 @@ impl Render for SourcesView {
                     .gap_3()
                     .items_center()
                     .justify_between()
-                    .child(div().text_xs().text_color(muted).child(
-                        "Projects of other machines that run cadet-server, next to your own.",
-                    ))
+                    .child(
+                        accessible_label_node(
+                            "sources-intro",
+                            "Projects of other machines that run cadet-server, next to your own.",
+                        )
+                        .text_xs()
+                        .text_color(muted),
+                    )
                     .when(editor.is_none(), |el| {
                         el.child(
                             Button::new("source-add")
@@ -830,13 +915,30 @@ impl Render for SourcesView {
                     }),
             )
             .when_some(error, |el, error| {
-                el.child(div().text_xs().text_color(danger).child(error))
+                el.child(
+                    live_alert("sources-error", error)
+                        .text_xs()
+                        .text_color(danger),
+                )
             })
             .when_some(editor, |el, editor| el.child(editor))
             .when(is_empty, |el| {
-                el.child(div().text_xs().text_color(muted).child("No sources yet."))
+                el.child(
+                    accessible_label_node("sources-empty", "No sources yet.")
+                        .text_xs()
+                        .text_color(muted),
+                )
             })
-            .children(rows)
+            .when(!rows.is_empty(), |el| {
+                el.child(
+                    v_flex()
+                        .id("sources-list")
+                        .role(Role::List)
+                        .aria_label("Configured sources")
+                        .gap_3()
+                        .children(rows),
+                )
+            })
             .into_any_element()
     }
 }

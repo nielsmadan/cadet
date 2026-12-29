@@ -3,7 +3,7 @@ use std::rc::Rc;
 use cadet_app::{UndoEffect, UndoneChange, UndoneTask};
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::{h_flex, v_flex};
@@ -11,6 +11,7 @@ use gpui_shortcutkit::GpuiShortcutRegistry;
 
 use crate::service::{UndoOutcome, UndoQuestion};
 use crate::theme::CadetPalette;
+use crate::views::a11y::{accessible_heading, accessible_label_node, live_alert};
 use crate::views::leave::dialog_button;
 use crate::views::triage::{CloseDialogFn, DismissDialogFn, OwnedDialogSpec, open_owned_dialog};
 
@@ -190,8 +191,13 @@ impl Render for UndoDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let confirm = self.question.confirm_label();
+        let has_refusal = self.question.refusal.is_some();
+        let weak_confirm = cx.weak_entity();
+        let weak_cancel = cx.weak_entity();
         v_flex()
             .id("undo-dialog")
+            .role(Role::Group)
+            .aria_label(self.question.headline())
             .track_focus(&self.focus_handle)
             .w_full()
             .p(px(16.))
@@ -200,7 +206,14 @@ impl Render for UndoDialog {
                 let keystroke = &event.keystroke;
                 let take_back = match keystroke.key.as_str() {
                     "enter" if keystroke.modifiers.secondary(cx) => true,
-                    "enter" | "escape" if !keystroke.modifiers.modified() => false,
+                    "enter"
+                        if !keystroke.modifiers.modified()
+                            && this.focus_handle.is_focused(window)
+                            && !window.default_prevented() =>
+                    {
+                        false
+                    }
+                    "escape" if !keystroke.modifiers.modified() => false,
                     _ => return,
                 };
                 this.answer(take_back, window, cx);
@@ -210,34 +223,56 @@ impl Render for UndoDialog {
                 v_flex()
                     .gap(px(6.))
                     .child(
-                        div()
+                        accessible_heading("undo-dialog-headline", 2, self.question.headline())
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_primary)
-                            .child(self.question.headline()),
+                            .text_color(palette.text_primary),
                     )
-                    .children(self.question.details().into_iter().map(|line| {
-                        div()
-                            .text_size(px(12.))
-                            .text_color(palette.text_secondary)
-                            .child(line)
-                    })),
+                    .children(self.question.details().into_iter().enumerate().map(
+                        |(idx, line)| {
+                            if idx == 0 && has_refusal {
+                                live_alert("undo-dialog-refusal", line)
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_secondary)
+                                    .into_any_element()
+                            } else {
+                                accessible_label_node(format!("undo-dialog-detail-{idx}"), line)
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_secondary)
+                                    .into_any_element()
+                            }
+                        },
+                    )),
             )
             .child(
                 h_flex()
                     .w_full()
                     .justify_end()
                     .gap(px(8.))
-                    .child(
-                        dialog_button("undo-confirm-btn", confirm, "⌘↩", false, &palette).on_click(
-                            cx.listener(|this, _, window, cx| this.answer(true, window, cx)),
-                        ),
-                    )
-                    .child(
-                        dialog_button("undo-cancel-btn", "Cancel", "↩", true, &palette).on_click(
-                            cx.listener(|this, _, window, cx| this.answer(false, window, cx)),
-                        ),
-                    ),
+                    .child(dialog_button(
+                        "undo-confirm-btn",
+                        confirm,
+                        "⌘↩",
+                        false,
+                        &palette,
+                        move |window, cx| {
+                            let _ = weak_confirm.update(cx, |this, cx| {
+                                this.answer(true, window, cx);
+                            });
+                        },
+                    ))
+                    .child(dialog_button(
+                        "undo-cancel-btn",
+                        "Cancel",
+                        "↩",
+                        true,
+                        &palette,
+                        move |window, cx| {
+                            let _ = weak_cancel.update(cx, |this, cx| {
+                                this.answer(false, window, cx);
+                            });
+                        },
+                    )),
             )
     }
 }

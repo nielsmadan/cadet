@@ -983,7 +983,12 @@ fn render_task_row(
     let cfg = project.and_then(|p| p.config.as_ref());
     let category = task_status_category(row, cfg);
     let task_ref = AppModel::task_ref(row);
-    let key_str = crate::task_changes::task_number_label(&row.summary.key);
+    let key_aria = super::sync::task_key_accessible_name(&row.summary.key);
+    let status_subject = if row.summary.key.number == 0 {
+        row.summary.title.as_str()
+    } else {
+        key_aria.as_str()
+    };
     let waiting_status =
         super::sync::task_waiting_label(model, &row.project_id, &row.summary.uid, project);
     let waiting = super::sync::task_waiting(
@@ -1021,15 +1026,18 @@ fn render_task_row(
     let priority = &row.summary.priority;
 
     let status_aria_label = if is_terminal {
-        format!("Change state of {key_str}, currently {}", row.summary.state)
+        format!(
+            "Change state of {status_subject}, currently {}",
+            row.summary.state
+        )
     } else {
-        format!("Mark {key_str} done, currently {}", row.summary.state)
+        format!(
+            "Mark {status_subject} done, currently {}",
+            row.summary.state
+        )
     };
 
-    let mut row_aria_label = format!("{key_str}, {}, {}", row.summary.title, row.summary.state);
-    if row.summary.key.number == 0 {
-        row_aria_label.push_str(", waiting for a task number");
-    }
+    let mut row_aria_label = format!("{key_aria}, {}, {}", row.summary.title, row.summary.state);
     if let Some(status) = waiting_status {
         row_aria_label.push_str(", ");
         row_aria_label.push_str(status);

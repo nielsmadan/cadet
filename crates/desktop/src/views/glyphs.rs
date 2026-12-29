@@ -4,9 +4,8 @@ use cadet_core::{Priorities, Priority, ProjectConfig, canonical_due_date};
 use cadet_registry::BackendKind;
 use cadet_sources::StorageKind;
 use gpui::{
-    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px, rgb,
+    AnyElement, FontWeight, Hsla, IntoElement, ParentElement as _, SharedString, Styled as _, div,
+    px, rgb,
 };
 use gpui_component::{Icon, h_flex};
 
@@ -15,21 +14,6 @@ pub fn svg_icon(path: &'static str, size_px: f32, color: Hsla) -> Icon {
         .path(path)
         .size(px(size_px))
         .text_color(color)
-}
-
-pub fn clickable(
-    el: Stateful<Div>,
-    enabled: bool,
-    hover: Hsla,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    if enabled {
-        el.cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .on_click(move |_, window, cx| on_click(window, cx))
-    } else {
-        el.opacity(0.45)
-    }
 }
 
 use crate::service::TaskRow;

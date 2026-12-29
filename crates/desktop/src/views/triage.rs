@@ -18,6 +18,11 @@ use gpui_shortcutkit::{GpuiShortcutRegistry, WindowKeyboardOwnership};
 
 use crate::service::{ChooseTerminalQuestion, TagChange, TaskRow};
 use crate::theme::CadetPalette;
+use crate::views::a11y::{
+    CADET_CONTROL_CONTEXT, accessible_button, accessible_checkbox, accessible_heading,
+    accessible_label_node, accessible_primary_button, focus_ring, interactive_control, live_alert,
+    live_status,
+};
 use crate::views::glyphs::{
     StatusCategory, priority_icon, priority_label, state_status_category, status_glyph, svg_icon,
 };
@@ -160,10 +165,11 @@ pub fn open_state_picker(
     });
     let focus_view = view.clone();
     let render_view = view.clone();
-    let title = format!(
-        "Set State · {}",
-        crate::task_changes::task_number_label(&row.summary.key)
-    );
+    let title = if row.summary.key.number == 0 {
+        "Set State".into()
+    } else {
+        format!("Set State · {}", row.summary.key)
+    };
     let (dialog_id, close_fn) = open_owned_dialog(
         ctx.registry,
         OwnedDialogSpec {
@@ -245,11 +251,21 @@ impl Focusable for StatePickerView {
 }
 
 impl Render for StatePickerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let weak = cx.weak_entity();
+        let list_focused = self.focus_handle.is_focused(window);
+        let len = self.options.len();
+        let key_aria = if self.key_label == "◇" {
+            "this task"
+        } else {
+            self.key_label.as_str()
+        };
         v_flex()
             .id("triage-state-picker")
+            .role(Role::ListBox)
+            .aria_label(format!("States for {key_aria}"))
+            .aria_size_of_set(len)
             .track_focus(&self.focus_handle)
             .w_full()
             .p(px(12.))
@@ -263,18 +279,26 @@ impl Render for StatePickerView {
                     "j" | "down" => {
                         if !this.options.is_empty() {
                             this.selected = (this.selected + 1).min(this.options.len() - 1);
+                            if !this.focus_handle.is_focused(window) {
+                                this.focus_handle.focus(window, cx);
+                            }
                             cx.notify();
                         }
                         cx.stop_propagation();
                     }
                     "k" | "up" => {
                         this.selected = this.selected.saturating_sub(1);
+                        if !this.focus_handle.is_focused(window) {
+                            this.focus_handle.focus(window, cx);
+                        }
                         cx.notify();
                         cx.stop_propagation();
                     }
-                    "enter" => {
-                        this.confirm(this.selected, window, cx);
-                        cx.stop_propagation();
+                    "enter" | "space" => {
+                        if this.focus_handle.is_focused(window) && !window.default_prevented() {
+                            this.confirm(this.selected, window, cx);
+                            cx.stop_propagation();
+                        }
                     }
                     "escape" => {
                         this.cancel(window, cx);
@@ -285,18 +309,20 @@ impl Render for StatePickerView {
             })
             .when(self.options.is_empty(), |el| {
                 el.child(
-                    div()
-                        .p(px(12.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(palette.warning.alpha(0.4))
-                        .bg(palette.warning.alpha(0.08))
-                        .text_size(px(12.))
-                        .text_color(palette.text_primary)
-                        .child(format!(
+                    live_status(
+                        "state-picker-empty",
+                        format!(
                             "No transitions are allowed from `{}` for {} in project.toml.",
-                            self.current_state, self.key_label
-                        )),
+                            self.current_state, key_aria
+                        ),
+                    )
+                    .p(px(12.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(palette.warning.alpha(0.4))
+                    .bg(palette.warning.alpha(0.08))
+                    .text_size(px(12.))
+                    .text_color(palette.text_primary),
                 )
             })
             .children(self.options.iter().enumerate().map(|(idx, state)| {
@@ -304,51 +330,66 @@ impl Render for StatePickerView {
                 let is_current = state == &self.current_state;
                 let category = state_status_category(state, false, self.cfg.as_ref());
                 let weak_click = cx.weak_entity();
-                h_flex()
-                    .id(format!("state-opt-{state}"))
-                    .debug_selector({
-                        let state = state.clone();
-                        move || format!("state-opt-{state}")
-                    })
-                    .h(px(32.))
-                    .w_full()
-                    .px(px(10.))
-                    .gap(px(8.))
-                    .items_center()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .bg(if is_selected {
-                        palette.surface_selected
-                    } else {
-                        palette.surface_elevated
-                    })
-                    .hover(|s| s.bg(palette.surface_hover))
-                    .on_click(move |_, window, cx| {
+                let option_label = if is_current {
+                    format!("{state}, current")
+                } else {
+                    state.clone()
+                };
+                interactive_control(
+                    h_flex()
+                        .id(format!("state-opt-{idx}-{state}"))
+                        .debug_selector({
+                            let state = state.clone();
+                            move || format!("state-opt-{state}")
+                        }),
+                    Role::ListBoxOption,
+                    option_label,
+                    true,
+                    focus_ring(palette.accent),
+                    move |_, window, cx| {
                         let _ = weak_click.update(cx, |this, cx| {
                             this.confirm(idx, window, cx);
                         });
-                    })
-                    .child(status_glyph(category, &palette, 14.))
-                    .child(
+                    },
+                )
+                .aria_selected(is_selected)
+                .aria_position_in_set(idx)
+                .when(is_selected && list_focused, |el| {
+                    el.aria_active_descendant()
+                })
+                .h(px(32.))
+                .w_full()
+                .px(px(10.))
+                .gap(px(8.))
+                .items_center()
+                .rounded(px(6.))
+                .bg(if is_selected {
+                    palette.surface_selected
+                } else {
+                    palette.surface_elevated
+                })
+                .hover(|s| s.bg(palette.surface_hover))
+                .child(status_glyph(category, &palette, 14.))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(13.))
+                        .font_weight(if is_selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(palette.text_primary)
+                        .child(state.clone()),
+                )
+                .when(is_current, |el| {
+                    el.child(
                         div()
-                            .flex_1()
-                            .text_size(px(13.))
-                            .font_weight(if is_selected {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(palette.text_primary)
-                            .child(state.clone()),
+                            .text_size(px(11.))
+                            .text_color(palette.text_muted)
+                            .child("Current"),
                     )
-                    .when(is_current, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(palette.text_muted)
-                                .child("Current"),
-                        )
-                    })
+                })
             }))
     }
 }
@@ -533,15 +574,17 @@ impl Render for TerminalStatePickerView {
                 });
             })
             .child(
-                div()
-                    .debug_selector({
-                        let key_label = self.key_label.clone();
-                        move || format!("terminal-picker-prompt-{key_label}")
-                    })
-                    .text_size(px(12.))
-                    .text_color(palette.text_secondary)
-                    .pb(px(2.))
-                    .child(format!("Choose a terminal state for {}.", self.key_label)),
+                accessible_label_node(
+                    "terminal-picker-prompt",
+                    format!("Choose a terminal state for {}.", self.key_label),
+                )
+                .debug_selector({
+                    let key_label = self.key_label.clone();
+                    move || format!("terminal-picker-prompt-{key_label}")
+                })
+                .text_size(px(12.))
+                .text_color(palette.text_secondary)
+                .pb(px(2.)),
             )
             .children(self.options.iter().enumerate().map(|(idx, state)| {
                 let is_focused = focused_idx == Some(idx);
@@ -558,8 +601,10 @@ impl Render for TerminalStatePickerView {
                     })
                     .role(Role::Button)
                     .aria_label(aria)
+                    .key_context(CADET_CONTROL_CONTEXT)
                     .track_focus(&handle)
-                    .focus_visible(move |s| s.border_color(palette.accent))
+                    .focus_visible(move |s| s.shadow(focus_ring(palette.accent)))
+                    .on_any_mouse_down(|_, window, _| window.prevent_default())
                     .h(px(32.))
                     .w_full()
                     .px(px(10.))
@@ -625,8 +670,10 @@ impl Render for TerminalStatePickerView {
                     .debug_selector(|| "terminal-picker-cancel".into())
                     .role(Role::Button)
                     .aria_label("Cancel completion")
+                    .key_context(CADET_CONTROL_CONTEXT)
                     .track_focus(&self.cancel_handle)
-                    .focus_visible(move |s| s.border_color(palette.accent))
+                    .focus_visible(move |s| s.shadow(focus_ring(palette.accent)))
+                    .on_any_mouse_down(|_, window, _| window.prevent_default())
                     .rounded(px(4.))
                     .border_1()
                     .border_color(if cancel_focused {
@@ -684,10 +731,11 @@ pub fn open_priority_picker(
     });
     let focus_view = view.clone();
     let render_view = view.clone();
-    let title = format!(
-        "Set Priority · {}",
-        crate::task_changes::task_number_label(&row.summary.key)
-    );
+    let title = if row.summary.key.number == 0 {
+        "Set Priority".into()
+    } else {
+        format!("Set Priority · {}", row.summary.key)
+    };
     let (dialog_id, close_fn) = open_owned_dialog(
         ctx.registry,
         OwnedDialogSpec {
@@ -761,11 +809,16 @@ impl Focusable for PriorityPickerView {
 }
 
 impl Render for PriorityPickerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let weak = cx.weak_entity();
+        let list_focused = self.focus_handle.is_focused(window);
+        let len = self.priorities.values.len();
         v_flex()
             .id("triage-priority-picker")
+            .role(Role::ListBox)
+            .aria_label("Priorities")
+            .aria_size_of_set(len)
             .track_focus(&self.focus_handle)
             .w_full()
             .p(px(12.))
@@ -779,17 +832,25 @@ impl Render for PriorityPickerView {
                     "j" | "down" => {
                         this.selected =
                             (this.selected + 1).min(this.priorities.values.len().saturating_sub(1));
+                        if !this.focus_handle.is_focused(window) {
+                            this.focus_handle.focus(window, cx);
+                        }
                         cx.notify();
                         cx.stop_propagation();
                     }
                     "k" | "up" => {
                         this.selected = this.selected.saturating_sub(1);
+                        if !this.focus_handle.is_focused(window) {
+                            this.focus_handle.focus(window, cx);
+                        }
                         cx.notify();
                         cx.stop_propagation();
                     }
-                    "enter" => {
-                        this.confirm(this.selected, window, cx);
-                        cx.stop_propagation();
+                    "enter" | "space" => {
+                        if this.focus_handle.is_focused(window) && !window.default_prevented() {
+                            this.confirm(this.selected, window, cx);
+                            cx.stop_propagation();
+                        }
                     }
                     "escape" => {
                         this.cancel(window, cx);
@@ -808,48 +869,62 @@ impl Render for PriorityPickerView {
                         let is_selected = idx == self.selected;
                         let is_current = priority == self.current;
                         let label = priority_label(&priority);
+                        let option_label = if is_current {
+                            format!("{label}, current")
+                        } else {
+                            label.to_string()
+                        };
                         let weak_click = cx.weak_entity();
-                        h_flex()
-                            .id(format!("priority-opt-{label}"))
-                            .h(px(32.))
-                            .w_full()
-                            .px(px(10.))
-                            .gap(px(8.))
-                            .items_center()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .bg(if is_selected {
-                                palette.surface_selected
-                            } else {
-                                palette.surface_elevated
-                            })
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, window, cx| {
+                        interactive_control(
+                            h_flex().id(format!("priority-opt-{idx}-{label}")),
+                            Role::ListBoxOption,
+                            option_label,
+                            true,
+                            focus_ring(palette.accent),
+                            move |_, window, cx| {
                                 let _ = weak_click.update(cx, |this, cx| {
                                     this.confirm(idx, window, cx);
                                 });
-                            })
-                            .child(priority_icon(&priority, &self.priorities, &palette, 14.))
-                            .child(
+                            },
+                        )
+                        .aria_selected(is_selected)
+                        .aria_position_in_set(idx)
+                        .when(is_selected && list_focused, |el| {
+                            el.aria_active_descendant()
+                        })
+                        .h(px(32.))
+                        .w_full()
+                        .px(px(10.))
+                        .gap(px(8.))
+                        .items_center()
+                        .rounded(px(6.))
+                        .bg(if is_selected {
+                            palette.surface_selected
+                        } else {
+                            palette.surface_elevated
+                        })
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .child(priority_icon(&priority, &self.priorities, &palette, 14.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(13.))
+                                .font_weight(if is_selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(palette.text_primary)
+                                .child(label),
+                        )
+                        .when(is_current, |el| {
+                            el.child(
                                 div()
-                                    .flex_1()
-                                    .text_size(px(13.))
-                                    .font_weight(if is_selected {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(palette.text_primary)
-                                    .child(label),
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_muted)
+                                    .child("Current"),
                             )
-                            .when(is_current, |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(palette.text_muted)
-                                        .child("Current"),
-                                )
-                            })
+                        })
                     }),
             )
     }
@@ -879,10 +954,11 @@ pub fn open_due_picker(
     });
     let focus_input = view.read(cx).input.clone();
     let render_view = view.clone();
-    let title = format!(
-        "Set Due Date · {}",
-        crate::task_changes::task_number_label(&row.summary.key)
-    );
+    let title = if row.summary.key.number == 0 {
+        "Set Due Date".into()
+    } else {
+        format!("Set Due Date · {}", row.summary.key)
+    };
     let (dialog_id, close_fn) = open_owned_dialog(
         ctx.registry,
         OwnedDialogSpec {
@@ -1076,16 +1152,18 @@ impl Render for DuePickerView {
                     return;
                 }
                 let _ = weak_keys.update(cx, |this, cx| match key {
-                    "down" => {
+                    "down" if !this.input.read(cx).focus_handle(cx).is_focused(window) => {
                         this.selected_preset =
                             (this.selected_preset + 1).min(DUE_PRESETS.len() - 1);
                         this.preset_selected = true;
+                        this.input.update(cx, |input, cx| input.focus(window, cx));
                         cx.notify();
                         cx.stop_propagation();
                     }
-                    "up" => {
+                    "up" if !this.input.read(cx).focus_handle(cx).is_focused(window) => {
                         this.selected_preset = this.selected_preset.saturating_sub(1);
                         this.preset_selected = true;
+                        this.input.update(cx, |input, cx| input.focus(window, cx));
                         cx.notify();
                         cx.stop_propagation();
                     }
@@ -1096,63 +1174,78 @@ impl Render for DuePickerView {
                     _ => {}
                 });
             })
-            .child(Input::new(&self.input).cleanable(true))
             .child(
-                div()
-                    .id("due-picker-enter-hint")
-                    .when(!hint_is_error, |el| el.font_family(palette.mono_font))
-                    .text_size(px(11.))
-                    .text_color(if hint_is_error {
-                        palette.danger
-                    } else {
-                        palette.success
-                    })
-                    .child(hint_text),
+                Input::new(&self.input)
+                    .aria_label("Due date")
+                    .cleanable(true),
             )
+            .child(if hint_is_error {
+                live_alert("due-picker-enter-hint", hint_text)
+                    .text_size(px(11.))
+                    .text_color(palette.danger)
+                    .into_any_element()
+            } else {
+                live_status("due-picker-enter-hint", hint_text)
+                    .font_family(palette.mono_font)
+                    .text_size(px(11.))
+                    .text_color(palette.success)
+                    .into_any_element()
+            })
             .child(
                 v_flex()
+                    .id("due-presets-list")
+                    .role(Role::Group)
+                    .aria_label("Due date presets")
                     .gap(px(2.))
                     .children(DUE_PRESETS.iter().enumerate().map(|(idx, &(label, spec))| {
                         let is_selected = uses_preset && idx == self.selected_preset;
                         let hint = spec
                             .and_then(|s| resolve_due(s, self.today).ok())
                             .unwrap_or_default();
+                        let button_label = if hint.is_empty() {
+                            label.to_string()
+                        } else {
+                            format!("{label}, {hint}")
+                        };
                         let weak_click = cx.weak_entity();
-                        h_flex()
-                            .id(format!("due-preset-{idx}"))
-                            .h(px(30.))
-                            .w_full()
-                            .px(px(10.))
-                            .items_center()
-                            .justify_between()
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .bg(if is_selected {
-                                palette.surface_selected
-                            } else {
-                                palette.surface_elevated
-                            })
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, window, cx| {
+                        accessible_button(
+                            h_flex().id(format!("due-preset-{idx}")),
+                            button_label,
+                            true,
+                            &palette,
+                            move |window, cx| {
                                 let _ = weak_click.update(cx, |this, cx| {
                                     this.apply_preset(spec, window, cx);
                                 });
-                            })
-                            .child(
+                            },
+                        )
+                        .h(px(30.))
+                        .w_full()
+                        .px(px(10.))
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(5.))
+                        .bg(if is_selected {
+                            palette.surface_selected
+                        } else {
+                            palette.surface_elevated
+                        })
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.text_primary)
+                                .child(label),
+                        )
+                        .when(!hint.is_empty(), |el| {
+                            el.child(
                                 div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_primary)
-                                    .child(label),
+                                    .font_family(palette.mono_font)
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_muted)
+                                    .child(hint),
                             )
-                            .when(!hint.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .font_family(palette.mono_font)
-                                        .text_size(px(11.))
-                                        .text_color(palette.text_muted)
-                                        .child(hint),
-                                )
-                            })
+                        })
                     })),
             )
             .child(
@@ -1162,54 +1255,60 @@ impl Render for DuePickerView {
                     .gap(px(8.))
                     .pt(px(4.))
                     .child(
-                        div()
-                            .id("due-cancel-btn")
-                            .h(px(28.))
-                            .px(px(10.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface_elevated)
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .text_color(palette.text_secondary)
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, window, cx| {
+                        accessible_button(
+                            div().id("due-cancel-btn"),
+                            "Cancel",
+                            true,
+                            &palette,
+                            move |window, cx| {
                                 let _ = weak_cancel.update(cx, |this, cx| {
                                     this.cancel(window, cx);
                                 });
-                            })
-                            .child("Cancel"),
+                            },
+                        )
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface_elevated)
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .text_color(palette.text_secondary)
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .child("Cancel"),
                     )
                     .child(
-                        div()
-                            .id("due-save-btn")
-                            .h(px(28.))
-                            .px(px(12.))
-                            .rounded(px(5.))
-                            .bg(if can_save {
-                                palette.accent
-                            } else {
-                                palette.surface_selected
-                            })
-                            .flex()
-                            .items_center()
-                            .when(can_save, |el| el.cursor_pointer())
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if can_save {
-                                palette.accent_foreground
-                            } else {
-                                palette.text_muted
-                            })
-                            .on_click(move |_, window, cx| {
+                        accessible_primary_button(
+                            div().id("due-save-btn"),
+                            "Apply",
+                            can_save,
+                            &palette,
+                            move |window, cx| {
                                 let _ = weak_save.update(cx, |this, cx| {
                                     this.submit_input(window, cx);
                                 });
-                            })
-                            .child("Apply"),
+                            },
+                        )
+                        .h(px(28.))
+                        .px(px(12.))
+                        .rounded(px(5.))
+                        .bg(if can_save {
+                            palette.accent
+                        } else {
+                            palette.surface_selected
+                        })
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if can_save {
+                            palette.accent_foreground
+                        } else {
+                            palette.text_muted
+                        })
+                        .child("Apply"),
                     ),
             )
     }
@@ -1239,10 +1338,11 @@ pub fn open_tag_picker(
     });
     let focus_input = view.read(cx).input.clone();
     let render_view = view.clone();
-    let title = format!(
-        "Edit Tags · {}",
-        crate::task_changes::task_number_label(&row.summary.key)
-    );
+    let title = if row.summary.key.number == 0 {
+        "Edit Tags".into()
+    } else {
+        format!("Edit Tags · {}", row.summary.key)
+    };
     let (dialog_id, close_fn) = open_owned_dialog(
         ctx.registry,
         OwnedDialogSpec {
@@ -1403,86 +1503,97 @@ impl Render for TagPickerView {
                     cx.stop_propagation();
                 }
             })
-            .child(Input::new(&self.input).cleanable(true))
+            .child(
+                Input::new(&self.input)
+                    .aria_label("Add tag")
+                    .cleanable(true),
+            )
             .when_some(self.input_error.clone(), |el, err| {
                 el.child(
-                    div()
+                    live_alert("tag-picker-error", err)
                         .text_size(px(11.))
-                        .text_color(palette.danger)
-                        .child(err),
+                        .text_color(palette.danger),
                 )
             })
             .child(
                 v_flex()
                     .id("tag-picker-scroll")
+                    .role(Role::Group)
+                    .aria_label("Tags")
                     .max_h(px(220.))
                     .overflow_y_scroll()
                     .gap(px(2.))
                     .when(tags.is_empty(), |el| {
                         el.child(
-                            div()
-                                .py(px(8.))
-                                .text_size(px(12.))
-                                .text_color(palette.text_muted)
-                                .child("No tags yet. Type a name and press Enter."),
+                            accessible_label_node(
+                                "tag-picker-empty",
+                                "No tags yet. Type a name and press Enter.",
+                            )
+                            .py(px(8.))
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted),
                         )
                     })
-                    .children(tags.into_iter().map(|tag| {
+                    .children(tags.into_iter().enumerate().map(|(idx, tag)| {
                         let checked = self.selected_tags.contains(&tag);
                         let tag_click = tag.clone();
                         let weak_toggle = cx.weak_entity();
-                        h_flex()
-                            .id(format!("tag-opt-{tag}"))
-                            .h(px(28.))
-                            .w_full()
-                            .px(px(8.))
-                            .gap(px(8.))
-                            .items_center()
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .bg(if checked {
-                                palette.accent_muted
-                            } else {
-                                palette.surface_elevated
-                            })
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, _, cx| {
+                        accessible_checkbox(
+                            h_flex().id(format!("tag-opt-{idx}-{tag}")),
+                            tag.clone(),
+                            checked,
+                            true,
+                            &palette,
+                            move |_, cx| {
                                 let _ = weak_toggle.update(cx, |this, cx| {
                                     this.toggle_tag(&tag_click, cx);
                                 });
-                            })
-                            .child(
-                                div()
-                                    .size(px(14.))
-                                    .rounded(px(3.))
-                                    .border_1()
-                                    .border_color(if checked {
-                                        palette.accent
-                                    } else {
-                                        palette.border_strong
-                                    })
-                                    .bg(if checked {
-                                        palette.accent
-                                    } else {
-                                        palette.canvas
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(checked, |el| {
-                                        el.child(
-                                            Icon::new(IconName::Check)
-                                                .size(px(10.))
-                                                .text_color(palette.accent_foreground),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_primary)
-                                    .child(tag),
-                            )
+                            },
+                        )
+                        .h(px(28.))
+                        .w_full()
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .items_center()
+                        .rounded(px(5.))
+                        .bg(if checked {
+                            palette.accent_muted
+                        } else {
+                            palette.surface_elevated
+                        })
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .child(
+                            div()
+                                .size(px(14.))
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(if checked {
+                                    palette.accent
+                                } else {
+                                    palette.border_strong
+                                })
+                                .bg(if checked {
+                                    palette.accent
+                                } else {
+                                    palette.canvas
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(checked, |el| {
+                                    el.child(
+                                        Icon::new(IconName::Check)
+                                            .size(px(10.))
+                                            .text_color(palette.accent_foreground),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.text_primary)
+                                .child(tag),
+                        )
                     })),
             )
             .child(
@@ -1492,47 +1603,53 @@ impl Render for TagPickerView {
                     .gap(px(8.))
                     .pt(px(4.))
                     .child(
-                        div()
-                            .id("tag-cancel-btn")
-                            .h(px(28.))
-                            .px(px(10.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface_elevated)
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .text_color(palette.text_secondary)
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, window, cx| {
+                        accessible_button(
+                            div().id("tag-cancel-btn"),
+                            "Cancel",
+                            true,
+                            &palette,
+                            move |window, cx| {
                                 let _ = weak_cancel.update(cx, |this, cx| {
                                     this.cancel(window, cx);
                                 });
-                            })
-                            .child("Cancel"),
+                            },
+                        )
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface_elevated)
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .text_color(palette.text_secondary)
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .child("Cancel"),
                     )
                     .child(
-                        div()
-                            .id("tag-save-btn")
-                            .h(px(28.))
-                            .px(px(12.))
-                            .rounded(px(5.))
-                            .bg(palette.accent)
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.accent_foreground)
-                            .hover(|s| s.bg(palette.accent_hover))
-                            .on_click(move |_, window, cx| {
+                        accessible_primary_button(
+                            div().id("tag-save-btn"),
+                            "Save Tags",
+                            true,
+                            &palette,
+                            move |window, cx| {
                                 let _ = weak_save.update(cx, |this, cx| {
                                     this.save(window, cx);
                                 });
-                            })
-                            .child("Save Tags"),
+                            },
+                        )
+                        .h(px(28.))
+                        .px(px(12.))
+                        .rounded(px(5.))
+                        .bg(palette.accent)
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.accent_foreground)
+                        .hover(|s| s.bg(palette.accent_hover))
+                        .child("Save Tags"),
                     ),
             )
     }
@@ -1561,10 +1678,11 @@ pub fn open_delete_confirm(
     });
     let focus_view = view.clone();
     let render_view = view.clone();
-    let title = format!(
-        "Delete {}?",
-        crate::task_changes::task_number_label(&row.summary.key)
-    );
+    let title = if row.summary.key.number == 0 {
+        "Delete task?".into()
+    } else {
+        format!("Delete {}?", row.summary.key)
+    };
     let (dialog_id, close_fn) = open_owned_dialog(
         ctx.registry,
         OwnedDialogSpec {
@@ -1647,6 +1765,7 @@ impl DeleteConfirmView {
         }
         self.submitting = true;
         self.error = None;
+        self.focus_handle.focus(window, cx);
         cx.notify();
         (self.on_confirm)(cx.weak_entity(), window, cx);
     }
@@ -1678,8 +1797,20 @@ impl Render for DeleteConfirmView {
             BackendKind::Remote => "This task will be permanently deleted from the remote server.",
         };
 
+        let key_aria = if self.key_label == "◇" {
+            "this task"
+        } else {
+            self.key_label.as_str()
+        };
+        let key_value_aria = if self.key_label == "◇" {
+            "Waiting for a task number".to_string()
+        } else {
+            self.key_label.clone()
+        };
         v_flex()
             .id("triage-delete-confirm")
+            .role(Role::Group)
+            .aria_label(format!("Delete {key_aria}?"))
             .track_focus(&self.focus_handle)
             .w_full()
             .p(px(16.))
@@ -1691,8 +1822,10 @@ impl Render for DeleteConfirmView {
                 let key = event.keystroke.key.as_str();
                 let _ = weak_keys.update(cx, |this, cx| match key {
                     "enter" => {
-                        this.confirm(window, cx);
-                        cx.stop_propagation();
+                        if this.focus_handle.is_focused(window) && !window.default_prevented() {
+                            this.confirm(window, cx);
+                            cx.stop_propagation();
+                        }
                     }
                     "escape" => {
                         this.cancel(window, cx);
@@ -1706,24 +1839,25 @@ impl Render for DeleteConfirmView {
                     .gap(px(4.))
                     .child(
                         div()
+                            .id("delete-task-key")
+                            .role(Role::Label)
+                            .aria_value(key_value_aria)
                             .font_family(palette.mono_font)
                             .text_size(px(12.))
                             .text_color(palette.text_muted)
                             .child(self.key_label.clone()),
                     )
                     .child(
-                        div()
+                        accessible_heading("delete-task-title", 2, self.title.clone())
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_primary)
-                            .child(self.title.clone()),
+                            .text_color(palette.text_primary),
                     )
                     .child(
-                        div()
+                        accessible_label_node("delete-task-note", note)
                             .pt(px(4.))
                             .text_size(px(12.))
-                            .text_color(palette.text_secondary)
-                            .child(note),
+                            .text_color(palette.text_secondary),
                     ),
             )
             .when_some(self.error.clone(), |el, err| {
@@ -1745,12 +1879,11 @@ impl Render for DeleteConfirmView {
                             .alpha(if palette.is_dark { 0.12 } else { 0.08 }))
                         .child(svg_icon("icons/triangle-alert.svg", 13., palette.danger))
                         .child(
-                            div()
+                            live_alert("delete-error-message", err)
                                 .flex_1()
                                 .min_w_0()
                                 .text_size(px(12.))
-                                .text_color(palette.danger)
-                                .child(err),
+                                .text_color(palette.danger),
                         ),
                 )
             })
@@ -1760,59 +1893,75 @@ impl Render for DeleteConfirmView {
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        div()
-                            .id("delete-cancel-btn")
-                            .h(px(28.))
-                            .px(px(10.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface_elevated)
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .text_color(palette.text_secondary)
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, window, cx| {
+                        accessible_button(
+                            div().id("delete-cancel-btn"),
+                            "Cancel",
+                            true,
+                            &palette,
+                            move |window, cx| {
                                 let _ = weak_cancel.update(cx, |this, cx| {
                                     this.cancel(window, cx);
                                 });
-                            })
-                            .child("Cancel"),
+                            },
+                        )
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface_elevated)
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .text_color(palette.text_secondary)
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .child("Cancel"),
                     )
                     .child(
-                        div()
-                            .id("delete-confirm-btn")
-                            .debug_selector(|| "delete-confirm-btn".to_string())
-                            .h(px(28.))
-                            .px(px(12.))
-                            .rounded(px(5.))
-                            .bg(if self.submitting {
-                                palette.danger.alpha(0.65)
+                        interactive_control(
+                            div()
+                                .id("delete-confirm-btn")
+                                .debug_selector(|| "delete-confirm-btn".to_string()),
+                            Role::Button,
+                            if self.submitting {
+                                "Deleting…".to_string()
                             } else {
-                                palette.danger
-                            })
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if palette.is_dark {
+                                format!("Delete {key_aria}")
+                            },
+                            !self.submitting,
+                            focus_ring(if palette.is_dark {
                                 palette.canvas
                             } else {
                                 palette.accent_foreground
-                            })
-                            .on_click(move |_, window, cx| {
+                            }),
+                            move |_, window, cx| {
                                 let _ = weak_confirm.update(cx, |this, cx| {
                                     this.confirm(window, cx);
                                 });
-                            })
-                            .child(if self.submitting {
-                                "Deleting…"
-                            } else {
-                                "Delete Task"
-                            }),
+                            },
+                        )
+                        .h(px(28.))
+                        .px(px(12.))
+                        .rounded(px(5.))
+                        .bg(if self.submitting {
+                            palette.danger.alpha(0.65)
+                        } else {
+                            palette.danger
+                        })
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if palette.is_dark {
+                            palette.canvas
+                        } else {
+                            palette.accent_foreground
+                        })
+                        .child(if self.submitting {
+                            "Deleting…"
+                        } else {
+                            "Delete Task"
+                        }),
                     ),
             )
     }

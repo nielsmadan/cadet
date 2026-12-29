@@ -8,11 +8,12 @@ use cadet_core::{
 };
 use cadet_registry::BackendKind;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, accesskit::Toggled, div,
+    prelude::FluentBuilder as _, px,
 };
-use gpui_component::dialog::DialogId;
+use gpui_component::dialog::{Cancel as DialogCancel, DialogId};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::switch::Switch;
 use gpui_component::{Icon, IconName, h_flex, v_flex};
@@ -20,6 +21,12 @@ use gpui_shortcutkit::GpuiShortcutRegistry;
 
 use crate::service::CreateDraft;
 use crate::theme::CadetPalette;
+use crate::views::a11y::{
+    accessible_button, accessible_button_with_focus, accessible_checkbox,
+    accessible_disclosure_with_focus, accessible_heading, accessible_label_node,
+    accessible_primary_button, control_scope, focus_ring, init_tab_textarea_keybindings,
+    interactive_control, live_alert, live_status, wrap_tab_traversable_textarea,
+};
 use crate::views::detail::{field_placeholder, parse_field_input};
 use crate::views::glyphs::{
     format_due_label, kbd_hint, priority_icon, priority_label, project_monogram,
@@ -110,6 +117,7 @@ pub enum RequiredFieldEditor {
         value: Option<String>,
         expanded: bool,
         error: Option<String>,
+        focus_handle: FocusHandle,
     },
     List {
         def: FieldDef,
@@ -360,6 +368,14 @@ pub struct QuickCreateView {
     tag_error: Option<String>,
     required_fields: Vec<RequiredFieldEditor>,
     active_popover: Option<CreatePopover>,
+    project_pill_focus: FocusHandle,
+    state_pill_focus: FocusHandle,
+    priority_pill_focus: FocusHandle,
+    due_pill_focus: FocusHandle,
+    tags_pill_focus: FocusHandle,
+    modal_focus: FocusHandle,
+    cancel_btn_focus: FocusHandle,
+    refocus_title: bool,
     create_more: bool,
     is_submitting: bool,
     pending_more_draft: Option<SentCreateSnapshot>,
@@ -379,6 +395,7 @@ impl QuickCreateView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        init_tab_textarea_keybindings(cx);
         let selected_project_idx = ctx
             .projects
             .iter()
@@ -469,8 +486,7 @@ impl QuickCreateView {
                     this.submit(window, cx);
                 }
                 InputEvent::PressEnter { .. } => {
-                    this.active_popover = None;
-                    cx.notify();
+                    this.close_popover(true, window, cx);
                 }
                 InputEvent::Blur => {}
             },
@@ -536,6 +552,14 @@ impl QuickCreateView {
             tag_error: None,
             required_fields: Vec::new(),
             active_popover: None,
+            project_pill_focus: cx.focus_handle(),
+            state_pill_focus: cx.focus_handle(),
+            priority_pill_focus: cx.focus_handle(),
+            due_pill_focus: cx.focus_handle(),
+            tags_pill_focus: cx.focus_handle(),
+            modal_focus: cx.focus_handle(),
+            cancel_btn_focus: cx.focus_handle(),
+            refocus_title: false,
             create_more: false,
             is_submitting: false,
             parent: None,
@@ -704,6 +728,7 @@ impl QuickCreateView {
     pub fn dismiss_failed_draft(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.failed_more_drafts.len() {
             self.failed_more_drafts.remove(idx);
+            self.refocus_title = true;
             cx.notify();
         }
     }
@@ -928,6 +953,53 @@ impl QuickCreateView {
         }
     }
 
+    fn pick_required_enum(
+        &mut self,
+        name: &str,
+        val: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_required_enum(name, val, cx);
+        if let Some(RequiredFieldEditor::Enum { focus_handle, .. }) =
+            self.required_fields.iter().find(|f| f.def().name == name)
+        {
+            focus_handle.focus(window, cx);
+        }
+    }
+
+    fn collapse_expanded_required_enum(&mut self) -> Option<FocusHandle> {
+        for field in &mut self.required_fields {
+            if let RequiredFieldEditor::Enum {
+                expanded,
+                focus_handle,
+                ..
+            } = field
+                && *expanded
+            {
+                *expanded = false;
+                return Some(focus_handle.clone());
+            }
+        }
+        None
+    }
+
+    fn close_popover(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(popover) = self.active_popover.take() {
+            if restore_focus {
+                let handle = match popover {
+                    CreatePopover::Project => &self.project_pill_focus,
+                    CreatePopover::State => &self.state_pill_focus,
+                    CreatePopover::Priority => &self.priority_pill_focus,
+                    CreatePopover::Due => &self.due_pill_focus,
+                    CreatePopover::Tags => &self.tags_pill_focus,
+                };
+                handle.focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
     pub fn set_literal(&mut self, literal: bool, cx: &mut Context<Self>) {
         self.literal = literal;
         self.refresh_shorthand_preview(cx);
@@ -1028,6 +1100,12 @@ impl QuickCreateView {
                     }
                 }
             } else {
+                let draft_name = if sent.title.trim().is_empty() {
+                    "untitled draft".to_string()
+                } else {
+                    sent.title.clone()
+                };
+                self.form_error = Some(format!("Failed to create {draft_name}: {err}"));
                 self.failed_more_drafts.push(FailedCreateDraft {
                     snapshot: sent,
                     error: err,
@@ -1195,6 +1273,7 @@ impl QuickCreateView {
                     value: None,
                     expanded: false,
                     error: None,
+                    focus_handle: cx.focus_handle(),
                 },
                 FieldType::ListStr => {
                     let input = cx.new(|cx| {
@@ -1442,6 +1521,8 @@ impl QuickCreateView {
             self.pending_more_draft = Some(self.capture_snapshot(cx));
             let may_focus = self.question.is_none();
             self.clear_form_fields(may_focus, window, cx);
+        } else if self.modal_focus.contains_focused(window, cx) {
+            self.cancel_btn_focus.focus(window, cx);
         }
         self.is_submitting = true;
         cx.notify();
@@ -1509,44 +1590,49 @@ impl QuickCreateView {
         let proj = self.selected_project();
         let open = self.active_popover == Some(CreatePopover::Project);
         let weak = cx.weak_entity();
-        h_flex()
-            .id("create-project-pill")
-            .h(px(26.))
-            .px(px(8.))
-            .gap(px(6.))
-            .items_center()
-            .rounded(px(5.))
-            .border_1()
-            .border_color(if open { palette.accent } else { palette.border })
-            .bg(if open {
-                palette.surface_selected
-            } else {
-                palette.surface
-            })
-            .cursor_pointer()
-            .hover(|s| s.bg(palette.surface_hover))
-            .on_click(move |_, window, cx| {
+        accessible_disclosure_with_focus(
+            h_flex().id("create-project-pill"),
+            &self.project_pill_focus,
+            format!("Project: {}", proj.name),
+            open,
+            true,
+            palette,
+            move |window, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     this.toggle_popover(CreatePopover::Project, window, cx);
                 });
-            })
-            .child(project_monogram(
-                &proj.id,
-                &proj.prefix,
-                palette.is_dark,
-                14.,
-            ))
-            .child(
-                div()
-                    .max_w(px(180.))
-                    .truncate()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.text_primary)
-                    .child(proj.name.clone()),
-            )
-            .child(svg_icon("icons/chevron-down.svg", 11., palette.text_muted))
-            .into_any_element()
+            },
+        )
+        .h(px(26.))
+        .px(px(8.))
+        .gap(px(6.))
+        .items_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(if open { palette.accent } else { palette.border })
+        .bg(if open {
+            palette.surface_selected
+        } else {
+            palette.surface
+        })
+        .hover(|s| s.bg(palette.surface_hover))
+        .child(project_monogram(
+            &proj.id,
+            &proj.prefix,
+            palette.is_dark,
+            14.,
+        ))
+        .child(
+            div()
+                .max_w(px(180.))
+                .truncate()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .child(proj.name.clone()),
+        )
+        .child(svg_icon("icons/chevron-down.svg", 11., palette.text_muted))
+        .into_any_element()
     }
 
     fn render_shorthand_preview(&self, palette: &CadetPalette) -> Option<AnyElement> {
@@ -1560,35 +1646,38 @@ impl QuickCreateView {
                     .flex_wrap()
                     .gap(px(6.))
                     .items_center()
-                    .children(tags.iter().map(|tag| {
-                        div()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(palette.accent.alpha(0.35))
-                            .bg(palette.accent_muted)
-                            .text_size(px(11.))
-                            .text_color(palette.text_primary)
-                            .child(format!("#{tag}"))
+                    .children(tags.iter().enumerate().map(|(idx, tag)| {
+                        accessible_label_node(
+                            format!("create-shorthand-tag-{idx}-{tag}"),
+                            format!("#{tag}"),
+                        )
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(palette.accent.alpha(0.35))
+                        .bg(palette.accent_muted)
+                        .text_size(px(11.))
+                        .text_color(palette.text_primary)
                     }))
                     .when(!desc.is_empty(), |el| {
                         el.child(
-                            div()
-                                .max_w(px(360.))
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(palette.text_muted)
-                                .child(format!("Description: {desc}")),
+                            accessible_label_node(
+                                "create-shorthand-desc",
+                                format!("Description: {desc}"),
+                            )
+                            .max_w(px(360.))
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(palette.text_muted),
                         )
                     })
                     .into_any_element(),
             ),
             Err(err) if self.title_error.is_none() => Some(
-                div()
+                live_status("create-shorthand-warning", err.clone())
                     .text_size(px(11.))
                     .text_color(palette.warning)
-                    .child(err.clone())
                     .into_any_element(),
             ),
             _ => None,
@@ -1626,6 +1715,11 @@ impl QuickCreateView {
         } else {
             format!("Tags ({})", self.selected_tags.len())
         };
+        let tag_aria = if self.selected_tags.is_empty() {
+            "Tags: none".to_string()
+        } else {
+            format!("Tags: {} selected", self.selected_tags.len())
+        };
 
         h_flex()
             .w_full()
@@ -1634,6 +1728,8 @@ impl QuickCreateView {
             .items_center()
             .child(pill_button(
                 "create-state-pill",
+                &self.state_pill_focus,
+                format!("State: {}", self.state),
                 self.active_popover == Some(CreatePopover::State),
                 palette,
                 status_glyph(state_cat, palette, 12.),
@@ -1652,12 +1748,15 @@ impl QuickCreateView {
                     .as_ref()
                     .map(|c| &c.priorities)
                     .unwrap_or_else(|| cadet_core::Priorities::standard());
+                let prio_text = priority_label(&self.priority).to_string();
                 pill_button(
                     "create-priority-pill",
+                    &self.priority_pill_focus,
+                    format!("Priority: {prio_text}"),
                     self.active_popover == Some(CreatePopover::Priority),
                     palette,
                     priority_icon(&self.priority, priorities, palette, 12.),
-                    priority_label(&self.priority).to_string(),
+                    prio_text,
                     palette.text_primary,
                     move |window, cx| {
                         let _ = weak_prio.update(cx, |this, cx| {
@@ -1668,6 +1767,8 @@ impl QuickCreateView {
             })
             .child(pill_button(
                 "create-due-pill",
+                &self.due_pill_focus,
+                format!("Due: {due_label}"),
                 self.active_popover == Some(CreatePopover::Due),
                 palette,
                 svg_icon("icons/calendar.svg", 12., due_color).into_any_element(),
@@ -1681,6 +1782,8 @@ impl QuickCreateView {
             ))
             .child(pill_button(
                 "create-tags-pill",
+                &self.tags_pill_focus,
+                tag_aria,
                 self.active_popover == Some(CreatePopover::Tags),
                 palette,
                 svg_icon("icons/tag.svg", 12., palette.text_secondary).into_any_element(),
@@ -1707,50 +1810,66 @@ impl QuickCreateView {
         let popover = self.active_popover?;
         let inner: AnyElement = match popover {
             CreatePopover::Project => v_flex()
+                .id("create-project-options")
+                .role(Role::ListBox)
+                .aria_label("Projects")
+                .aria_size_of_set(self.projects.len())
                 .gap(px(2.))
                 .children(self.projects.iter().enumerate().map(|(idx, proj)| {
                     let is_selected = idx == self.selected_project_idx;
                     let weak = cx.weak_entity();
-                    h_flex()
-                        .id(format!("create-project-opt-{}", proj.id))
-                        .h(px(30.))
-                        .px(px(8.))
-                        .gap(px(8.))
-                        .items_center()
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .bg(if is_selected {
-                            palette.surface_selected
-                        } else {
-                            palette.surface
-                        })
-                        .hover(|s| s.bg(palette.surface_hover))
-                        .on_click(move |_, window, cx| {
+                    let opt_label = if is_selected {
+                        format!("{}, {}, current", proj.name, proj.prefix)
+                    } else {
+                        format!("{}, {}", proj.name, proj.prefix)
+                    };
+                    interactive_control(
+                        h_flex().id(format!("create-project-opt-{idx}-{}", proj.id)),
+                        Role::ListBoxOption,
+                        opt_label,
+                        true,
+                        focus_ring(palette.accent),
+                        move |_, window, cx| {
                             let _ = weak.update(cx, |this, cx| {
                                 this.select_project(idx, window, cx);
+                                this.project_pill_focus.focus(window, cx);
                             });
-                        })
-                        .child(project_monogram(
-                            &proj.id,
-                            &proj.prefix,
-                            palette.is_dark,
-                            14.,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(palette.text_primary)
-                                .child(proj.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .font_family(palette.mono_font)
-                                .text_size(px(11.))
-                                .text_color(palette.text_muted)
-                                .child(proj.prefix.clone()),
-                        )
+                        },
+                    )
+                    .aria_selected(is_selected)
+                    .aria_position_in_set(idx)
+                    .h(px(30.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .items_center()
+                    .rounded(px(5.))
+                    .bg(if is_selected {
+                        palette.surface_selected
+                    } else {
+                        palette.surface
+                    })
+                    .hover(|s| s.bg(palette.surface_hover))
+                    .child(project_monogram(
+                        &proj.id,
+                        &proj.prefix,
+                        palette.is_dark,
+                        14.,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(palette.text_primary)
+                            .child(proj.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family(palette.mono_font)
+                            .text_size(px(11.))
+                            .text_color(palette.text_muted)
+                            .child(proj.prefix.clone()),
+                    )
                 }))
                 .into_any_element(),
             CreatePopover::State => {
@@ -1759,41 +1878,55 @@ impl QuickCreateView {
                     .map(|c| c.workflow.states.clone())
                     .unwrap_or_else(|| vec![self.state.clone()]);
                 v_flex()
+                    .id("create-state-options")
+                    .role(Role::ListBox)
+                    .aria_label("States")
+                    .aria_size_of_set(states.len())
                     .gap(px(2.))
-                    .children(states.into_iter().map(|st| {
+                    .children(states.into_iter().enumerate().map(|(idx, st)| {
                         let is_selected = st == self.state;
                         let cat = state_status_category(&st, false, cfg);
                         let st_click = st.clone();
+                        let opt_label = if is_selected {
+                            format!("{st}, current")
+                        } else {
+                            st.clone()
+                        };
                         let weak = cx.weak_entity();
-                        h_flex()
-                            .id(format!("create-state-opt-{st}"))
-                            .h(px(28.))
-                            .px(px(8.))
-                            .gap(px(8.))
-                            .items_center()
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .bg(if is_selected {
-                                palette.surface_selected
-                            } else {
-                                palette.surface
-                            })
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, _, cx| {
+                        interactive_control(
+                            h_flex().id(format!("create-state-opt-{idx}-{st}")),
+                            Role::ListBoxOption,
+                            opt_label,
+                            true,
+                            focus_ring(palette.accent),
+                            move |_, window, cx| {
                                 let _ = weak.update(cx, |this, cx| {
                                     this.state = st_click.clone();
-                                    this.active_popover = None;
-                                    cx.notify();
+                                    this.close_popover(true, window, cx);
                                 });
-                            })
-                            .child(status_glyph(cat, palette, 13.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_primary)
-                                    .child(st),
-                            )
+                            },
+                        )
+                        .aria_selected(is_selected)
+                        .aria_position_in_set(idx)
+                        .h(px(28.))
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .items_center()
+                        .rounded(px(5.))
+                        .bg(if is_selected {
+                            palette.surface_selected
+                        } else {
+                            palette.surface
+                        })
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .child(status_glyph(cat, palette, 13.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.))
+                                .text_color(palette.text_primary)
+                                .child(st),
+                        )
                     }))
                     .into_any_element()
             }
@@ -1805,41 +1938,55 @@ impl QuickCreateView {
                     .map(|c| &c.priorities)
                     .unwrap_or_else(|| cadet_core::Priorities::standard());
                 v_flex()
+                    .id("create-priority-options")
+                    .role(Role::ListBox)
+                    .aria_label("Priorities")
+                    .aria_size_of_set(priorities.values.len())
                     .gap(px(2.))
-                    .children(priorities.values.iter().map(|value| {
+                    .children(priorities.values.iter().enumerate().map(|(idx, value)| {
                         let prio = Priority::from(value.clone());
                         let is_selected = prio == self.priority;
                         let label = priority_label(&prio);
+                        let opt_label = if is_selected {
+                            format!("{label}, current")
+                        } else {
+                            label.to_string()
+                        };
                         let prio_click = prio.clone();
                         let weak = cx.weak_entity();
-                        h_flex()
-                            .id(format!("create-priority-opt-{label}"))
-                            .h(px(28.))
-                            .px(px(8.))
-                            .gap(px(8.))
-                            .items_center()
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .bg(if is_selected {
-                                palette.surface_selected
-                            } else {
-                                palette.surface
-                            })
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, _, cx| {
+                        interactive_control(
+                            h_flex().id(format!("create-priority-opt-{idx}-{label}")),
+                            Role::ListBoxOption,
+                            opt_label,
+                            true,
+                            focus_ring(palette.accent),
+                            move |_, window, cx| {
                                 let _ = weak.update(cx, |this, cx| {
                                     this.priority = prio_click.clone();
-                                    this.active_popover = None;
-                                    cx.notify();
+                                    this.close_popover(true, window, cx);
                                 });
-                            })
-                            .child(priority_icon(&prio, priorities, palette, 13.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_primary)
-                                    .child(label),
-                            )
+                            },
+                        )
+                        .aria_selected(is_selected)
+                        .aria_position_in_set(idx)
+                        .h(px(28.))
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .items_center()
+                        .rounded(px(5.))
+                        .bg(if is_selected {
+                            palette.surface_selected
+                        } else {
+                            palette.surface
+                        })
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .child(priority_icon(&prio, priorities, palette, 13.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.text_primary)
+                                .child(label),
+                        )
                     }))
                     .into_any_element()
             }
@@ -1848,7 +1995,11 @@ impl QuickCreateView {
                 let weak_clear = cx.weak_entity();
                 v_flex()
                     .gap(px(8.))
-                    .child(Input::new(&self.due_input).cleanable(true))
+                    .child(
+                        Input::new(&self.due_input)
+                            .aria_label("Due date")
+                            .cleanable(true),
+                    )
                     .child(
                         h_flex()
                             .flex_wrap()
@@ -1856,19 +2007,12 @@ impl QuickCreateView {
                             .items_center()
                             .children(["today", "tomorrow", "+7d"].iter().map(|&spec| {
                                 let weak_preset = cx.weak_entity();
-                                div()
-                                    .id(format!("create-due-preset-{spec}"))
-                                    .px(px(7.))
-                                    .py(px(3.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .bg(palette.surface_elevated)
-                                    .cursor_pointer()
-                                    .text_size(px(11.))
-                                    .text_color(palette.text_secondary)
-                                    .hover(|s| s.bg(palette.surface_hover))
-                                    .on_click(move |_, window, cx| {
+                                accessible_button(
+                                    div().id(format!("create-due-preset-{spec}")),
+                                    format!("Set due date to {spec}"),
+                                    true,
+                                    palette,
+                                    move |window, cx| {
                                         let _ = weak_preset.update(cx, |this, cx| {
                                             this.no_due = false;
                                             this.due_input.update(cx, |s, cx| {
@@ -1877,28 +2021,41 @@ impl QuickCreateView {
                                             this.refresh_due_preview(cx);
                                             cx.notify();
                                         });
-                                    })
-                                    .child(spec)
+                                    },
+                                )
+                                .px(px(7.))
+                                .py(px(3.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.surface_elevated)
+                                .text_size(px(11.))
+                                .text_color(palette.text_secondary)
+                                .hover(|s| s.bg(palette.surface_hover))
+                                .child(spec)
                             }))
                             .child(
-                                div()
-                                    .id("create-due-clear-btn")
-                                    .px(px(7.))
-                                    .py(px(3.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .bg(palette.surface_elevated)
-                                    .cursor_pointer()
-                                    .text_size(px(11.))
-                                    .text_color(palette.text_muted)
-                                    .hover(|s| s.bg(palette.surface_hover))
-                                    .on_click(move |_, window, cx| {
+                                accessible_button(
+                                    div().id("create-due-clear-btn"),
+                                    "Use default due date",
+                                    true,
+                                    palette,
+                                    move |window, cx| {
                                         let _ = weak_clear.update(cx, |this, cx| {
                                             this.use_default_due(window, cx);
                                         });
-                                    })
-                                    .child("Use default"),
+                                    },
+                                )
+                                .px(px(7.))
+                                .py(px(3.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.surface_elevated)
+                                .text_size(px(11.))
+                                .text_color(palette.text_muted)
+                                .hover(|s| s.bg(palette.surface_hover))
+                                .child("Use default"),
                             ),
                     )
                     .child(
@@ -1910,8 +2067,9 @@ impl QuickCreateView {
                                 h_flex()
                                     .gap(px(8.))
                                     .items_center()
-                                    .child(
+                                    .child(control_scope(
                                         Switch::new("create-no-due-switch")
+                                            .accessibility_label("No due date, skip default")
                                             .checked(self.no_due)
                                             .on_change(move |checked, _, cx| {
                                                 let val = *checked;
@@ -1919,7 +2077,7 @@ impl QuickCreateView {
                                                     this.set_no_due(val, cx);
                                                 });
                                             }),
-                                    )
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(12.))
@@ -1928,25 +2086,25 @@ impl QuickCreateView {
                                     ),
                             )
                             .child(match &self.due_preview {
-                                Ok(Some((resolved, is_default))) => div()
-                                    .font_family(palette.mono_font)
-                                    .text_size(px(11.))
-                                    .text_color(palette.success)
-                                    .child(if *is_default {
+                                Ok(Some((resolved, is_default))) => live_status(
+                                    "create-due-preview",
+                                    if *is_default {
                                         format!("→ {resolved} (default)")
                                     } else {
                                         format!("→ {resolved}")
-                                    })
-                                    .into_any_element(),
-                                Ok(None) => div()
+                                    },
+                                )
+                                .font_family(palette.mono_font)
+                                .text_size(px(11.))
+                                .text_color(palette.success)
+                                .into_any_element(),
+                                Ok(None) => live_status("create-due-preview", "No due date")
                                     .text_size(px(11.))
                                     .text_color(palette.text_muted)
-                                    .child("No due date")
                                     .into_any_element(),
-                                Err(err) => div()
+                                Err(err) => live_alert("create-due-preview", err.clone())
                                     .text_size(px(11.))
                                     .text_color(palette.danger)
-                                    .child(err.clone())
                                     .into_any_element(),
                             }),
                     )
@@ -1964,23 +2122,42 @@ impl QuickCreateView {
                 }
                 v_flex()
                     .gap(px(6.))
-                    .child(Input::new(&self.tag_input).cleanable(true))
+                    .child(
+                        Input::new(&self.tag_input)
+                            .aria_label("Add tag")
+                            .cleanable(true),
+                    )
                     .when_some(self.tag_error.clone(), |el, err| {
                         el.child(
-                            div()
+                            live_alert("create-tag-error", err)
                                 .text_size(px(11.))
-                                .text_color(palette.danger)
-                                .child(err),
+                                .text_color(palette.danger),
                         )
                     })
                     .when(!all_tags.is_empty(), |el| {
-                        el.child(h_flex().flex_wrap().gap(px(4.)).children(
-                            all_tags.into_iter().map(|tag| {
-                                let checked = self.selected_tags.contains(&tag);
-                                let tag_click = tag.clone();
-                                let weak = cx.weak_entity();
-                                h_flex()
-                                    .id(format!("create-tag-opt-{tag}"))
+                        el.child(
+                            h_flex()
+                                .id("create-tags-options")
+                                .role(Role::Group)
+                                .aria_label("Tags")
+                                .flex_wrap()
+                                .gap(px(4.))
+                                .children(all_tags.into_iter().enumerate().map(|(idx, tag)| {
+                                    let checked = self.selected_tags.contains(&tag);
+                                    let tag_click = tag.clone();
+                                    let weak = cx.weak_entity();
+                                    accessible_checkbox(
+                                        h_flex().id(format!("create-tag-opt-{idx}-{tag}")),
+                                        format!("#{tag}"),
+                                        checked,
+                                        true,
+                                        palette,
+                                        move |_, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                this.toggle_tag(&tag_click, cx);
+                                            });
+                                        },
+                                    )
                                     .h(px(24.))
                                     .px(px(7.))
                                     .gap(px(5.))
@@ -1997,13 +2174,7 @@ impl QuickCreateView {
                                     } else {
                                         palette.surface_elevated
                                     })
-                                    .cursor_pointer()
                                     .hover(|s| s.bg(palette.surface_hover))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = weak.update(cx, |this, cx| {
-                                            this.toggle_tag(&tag_click, cx);
-                                        });
-                                    })
                                     .when(checked, |el| {
                                         el.child(
                                             Icon::new(IconName::Check)
@@ -2017,8 +2188,8 @@ impl QuickCreateView {
                                             .text_color(palette.text_primary)
                                             .child(format!("#{tag}")),
                                     )
-                            }),
-                        ))
+                                })),
+                        )
                     })
                     .into_any_element()
             }
@@ -2055,11 +2226,14 @@ impl QuickCreateView {
                 .border_color(palette.border_subtle)
                 .bg(palette.surface)
                 .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_muted)
-                        .child("Required Custom Fields"),
+                    accessible_heading(
+                        "create-required-fields-heading",
+                        2,
+                        "Required Custom Fields",
+                    )
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.text_muted),
                 )
                 .children(
                     self.required_fields
@@ -2072,8 +2246,11 @@ impl QuickCreateView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pill_button(
     id: &'static str,
+    focus: &FocusHandle,
+    aria_label: String,
     active: bool,
     palette: &CadetPalette,
     icon: AnyElement,
@@ -2081,30 +2258,35 @@ fn pill_button(
     text_color: gpui::Hsla,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    h_flex()
-        .id(id)
-        .h(px(26.))
-        .px(px(8.))
-        .gap(px(5.))
-        .items_center()
-        .rounded(px(5.))
-        .border_1()
-        .border_color(if active {
-            palette.accent
-        } else {
-            palette.border
-        })
-        .bg(if active {
-            palette.surface_selected
-        } else {
-            palette.surface
-        })
-        .cursor_pointer()
-        .hover(|s| s.bg(palette.surface_hover))
-        .on_click(move |_, window, cx| on_click(window, cx))
-        .child(icon)
-        .child(div().text_size(px(12.)).text_color(text_color).child(label))
-        .into_any_element()
+    accessible_disclosure_with_focus(
+        h_flex().id(id),
+        focus,
+        aria_label,
+        active,
+        true,
+        palette,
+        on_click,
+    )
+    .h(px(26.))
+    .px(px(8.))
+    .gap(px(5.))
+    .items_center()
+    .rounded(px(5.))
+    .border_1()
+    .border_color(if active {
+        palette.accent
+    } else {
+        palette.border
+    })
+    .bg(if active {
+        palette.surface_selected
+    } else {
+        palette.surface
+    })
+    .hover(|s| s.bg(palette.surface_hover))
+    .child(icon)
+    .child(div().text_size(px(12.)).text_color(text_color).child(label))
+    .into_any_element()
 }
 
 fn render_required_field(
@@ -2115,6 +2297,7 @@ fn render_required_field(
 ) -> AnyElement {
     let def = field.def();
     let name = def.name.clone();
+    let field_aria_label = format!("{name}, required");
     let type_label = match &def.ty {
         FieldType::Str => "str",
         FieldType::Text => "text",
@@ -2129,20 +2312,30 @@ fn render_required_field(
 
     let control: AnyElement = match field {
         RequiredFieldEditor::Input { input, .. } | RequiredFieldEditor::List { input, .. } => {
-            Input::new(input).into_any_element()
+            Input::new(input)
+                .aria_label(field_aria_label)
+                .into_any_element()
         }
-        RequiredFieldEditor::Text { textarea, .. } => {
-            Textarea::new(textarea).h(px(64.)).into_any_element()
-        }
+        RequiredFieldEditor::Text { textarea, .. } => wrap_tab_traversable_textarea(
+            format!("create-req-text-{idx}-{name}"),
+            Textarea::new(textarea)
+                .aria_label(field_aria_label)
+                .h(px(64.)),
+        )
+        .into_any_element(),
         RequiredFieldEditor::Bool { value, .. } => {
             let name_true = name.clone();
             let name_false = name.clone();
             let weak_true = cx.weak_entity();
             let weak_false = cx.weak_entity();
             h_flex()
+                .id(format!("create-req-bool-group-{idx}-{name}"))
+                .role(Role::RadioGroup)
+                .aria_label(field_aria_label)
                 .gap(px(6.))
                 .child(bool_choice_pill(
-                    format!("create-req-bool-{name}-true"),
+                    format!("create-req-bool-{idx}-{name}-true"),
+                    format!("{name}: True"),
                     "True",
                     *value == Some(true),
                     palette,
@@ -2153,7 +2346,8 @@ fn render_required_field(
                     },
                 ))
                 .child(bool_choice_pill(
-                    format!("create-req-bool-{name}-false"),
+                    format!("create-req-bool-{idx}-{name}-false"),
+                    format!("{name}: False"),
                     "False",
                     *value == Some(false),
                     palette,
@@ -2169,26 +2363,22 @@ fn render_required_field(
             options,
             value,
             expanded,
+            focus_handle,
             ..
         } => {
             let weak_toggle = cx.weak_entity();
+            let display = value.clone().unwrap_or_else(|| "Choose…".into());
             v_flex()
                 .gap(px(4.))
                 .child(
-                    h_flex()
-                        .id(format!("create-req-enum-{name}"))
-                        .h(px(28.))
-                        .w_full()
-                        .px(px(8.))
-                        .items_center()
-                        .justify_between()
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(palette.border)
-                        .bg(palette.surface_elevated)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(palette.surface_hover))
-                        .on_click(move |_, _, cx| {
+                    accessible_disclosure_with_focus(
+                        h_flex().id(format!("create-req-enum-{idx}-{name}")),
+                        focus_handle,
+                        format!("{field_aria_label}: {display}"),
+                        *expanded,
+                        true,
+                        palette,
+                        move |_, cx| {
                             let _ = weak_toggle.update(cx, |this, cx| {
                                 if let Some(RequiredFieldEditor::Enum { expanded, .. }) =
                                     this.required_fields.get_mut(idx)
@@ -2197,55 +2387,89 @@ fn render_required_field(
                                     cx.notify();
                                 }
                             });
-                        })
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(if value.is_some() {
-                                    palette.text_primary
-                                } else {
-                                    palette.text_muted
-                                })
-                                .child(value.clone().unwrap_or_else(|| "Choose…".into())),
-                        )
-                        .child(svg_icon("icons/chevron-down.svg", 12., palette.text_muted)),
+                        },
+                    )
+                    .h(px(28.))
+                    .w_full()
+                    .px(px(8.))
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface_elevated)
+                    .hover(|s| s.bg(palette.surface_hover))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(if value.is_some() {
+                                palette.text_primary
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(display),
+                    )
+                    .child(svg_icon(
+                        "icons/chevron-down.svg",
+                        12.,
+                        palette.text_muted,
+                    )),
                 )
                 .when(*expanded, |el| {
                     el.child(
                         h_flex()
+                            .id(format!("create-req-enum-opts-{idx}-{name}"))
+                            .role(Role::ListBox)
+                            .aria_label(format!("{name} options"))
+                            .aria_size_of_set(options.len())
                             .flex_wrap()
                             .gap(px(4.))
-                            .children(options.iter().map(|opt| {
+                            .children(options.iter().enumerate().map(|(opt_idx, opt)| {
                                 let selected = value.as_ref() == Some(opt);
                                 let name_opt = name.clone();
                                 let opt_val = opt.clone();
+                                let opt_label = if selected {
+                                    format!("{opt}, current")
+                                } else {
+                                    opt.clone()
+                                };
                                 let weak_opt = cx.weak_entity();
-                                div()
-                                    .id(format!("create-req-enum-{name}-opt-{opt}"))
-                                    .px(px(8.))
-                                    .py(px(3.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(if selected {
-                                        palette.accent
-                                    } else {
-                                        palette.border
-                                    })
-                                    .bg(if selected {
-                                        palette.accent_muted
-                                    } else {
-                                        palette.surface_elevated
-                                    })
-                                    .cursor_pointer()
-                                    .text_size(px(11.))
-                                    .text_color(palette.text_primary)
-                                    .hover(|s| s.bg(palette.surface_hover))
-                                    .on_click(move |_, _, cx| {
+                                interactive_control(
+                                    div().id(format!(
+                                        "create-req-enum-{idx}-{name}-opt-{opt_idx}-{opt}"
+                                    )),
+                                    Role::ListBoxOption,
+                                    opt_label,
+                                    true,
+                                    focus_ring(palette.accent),
+                                    move |_, window, cx| {
                                         let _ = weak_opt.update(cx, |this, cx| {
-                                            this.set_required_enum(&name_opt, &opt_val, cx);
+                                            this.pick_required_enum(
+                                                &name_opt, &opt_val, window, cx,
+                                            );
                                         });
-                                    })
-                                    .child(opt.clone())
+                                    },
+                                )
+                                .aria_selected(selected)
+                                .aria_position_in_set(opt_idx)
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(if selected {
+                                    palette.accent
+                                } else {
+                                    palette.border
+                                })
+                                .bg(if selected {
+                                    palette.accent_muted
+                                } else {
+                                    palette.surface_elevated
+                                })
+                                .text_size(px(11.))
+                                .text_color(palette.text_primary)
+                                .hover(|s| s.bg(palette.surface_hover))
+                                .child(opt.clone())
                             })),
                     )
                 })
@@ -2254,6 +2478,7 @@ fn render_required_field(
     };
 
     v_flex()
+        .id(format!("create-req-field-row-{idx}-{name}"))
         .w_full()
         .gap(px(4.))
         .child(
@@ -2270,7 +2495,7 @@ fn render_required_field(
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_secondary)
-                                .child(name),
+                                .child(name.clone()),
                         )
                         .child(
                             div()
@@ -2290,10 +2515,12 @@ fn render_required_field(
         .child(control)
         .when_some(field.error(), |el, err| {
             el.child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(palette.danger)
-                    .child(err.to_string()),
+                live_alert(
+                    format!("create-req-field-error-{idx}-{name}"),
+                    err.to_string(),
+                )
+                .text_size(px(11.))
+                .text_color(palette.danger),
             )
         })
         .into_any_element()
@@ -2301,49 +2528,63 @@ fn render_required_field(
 
 fn bool_choice_pill(
     id: String,
+    aria_label: String,
     label: &'static str,
     selected: bool,
     palette: &CadetPalette,
     on_click: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
-    div()
-        .id(id)
-        .h(px(26.))
-        .px(px(10.))
-        .rounded(px(5.))
-        .border_1()
-        .border_color(if selected {
-            palette.accent
-        } else {
-            palette.border
-        })
-        .bg(if selected {
-            palette.accent_muted
-        } else {
-            palette.surface_elevated
-        })
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .text_size(px(12.))
-        .font_weight(if selected {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        })
-        .text_color(if selected {
-            palette.text_primary
-        } else {
-            palette.text_secondary
-        })
-        .hover(|s| s.bg(palette.surface_hover))
-        .on_click(move |_, _, cx| on_click(cx))
-        .child(label)
-        .into_any_element()
+    interactive_control(
+        div().id(id),
+        Role::RadioButton,
+        aria_label,
+        true,
+        focus_ring(palette.accent),
+        move |_, _, cx| on_click(cx),
+    )
+    .aria_toggled(if selected {
+        Toggled::True
+    } else {
+        Toggled::False
+    })
+    .h(px(26.))
+    .px(px(10.))
+    .rounded(px(5.))
+    .border_1()
+    .border_color(if selected {
+        palette.accent
+    } else {
+        palette.border
+    })
+    .bg(if selected {
+        palette.accent_muted
+    } else {
+        palette.surface_elevated
+    })
+    .flex()
+    .items_center()
+    .text_size(px(12.))
+    .font_weight(if selected {
+        FontWeight::MEDIUM
+    } else {
+        FontWeight::NORMAL
+    })
+    .text_color(if selected {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    })
+    .hover(|s| s.bg(palette.surface_hover))
+    .child(label)
+    .into_any_element()
 }
 
 impl Render for QuickCreateView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.refocus_title {
+            self.refocus_title = false;
+            self.focus_title(window, cx);
+        }
         let palette = self.palette;
         let weak_keys = cx.weak_entity();
         let weak_literal = cx.weak_entity();
@@ -2354,16 +2595,41 @@ impl Render for QuickCreateView {
         let active_popover = self.render_active_popover(&palette, cx);
         let required_fields = self.render_required_fields(&palette, cx);
 
+        let weak_cancel_action = cx.weak_entity();
         v_flex()
             .id("quick-create-modal")
+            .role(Role::Group)
+            .aria_label("New Task")
+            .track_focus(&self.modal_focus)
             .w_full()
             .p(px(14.))
             .gap(px(12.))
+            .capture_action::<DialogCancel>(move |_, window, cx| {
+                let handled = weak_cancel_action
+                    .update(cx, |this, cx| {
+                        if this.active_popover.is_some() {
+                            this.close_popover(true, window, cx);
+                            true
+                        } else if let Some(focus) = this.collapse_expanded_required_enum() {
+                            focus.focus(window, cx);
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if handled {
+                    cx.stop_propagation();
+                }
+            })
             .on_key_down(move |event, window, cx| {
                 if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
                     let _ = weak_keys.update(cx, |this, cx| {
                         if this.active_popover.is_some() {
-                            this.active_popover = None;
+                            this.close_popover(true, window, cx);
+                        } else if let Some(focus) = this.collapse_expanded_required_enum() {
+                            focus.focus(window, cx);
                             cx.notify();
                         } else {
                             this.cancel(window, cx);
@@ -2403,8 +2669,9 @@ impl Render for QuickCreateView {
                                             .text_color(palette.text_muted)
                                             .child("Literal title"),
                                     )
-                                    .child(
+                                    .child(control_scope(
                                         Switch::new("create-literal-toggle")
+                                            .accessibility_label("Literal title")
                                             .checked(self.literal)
                                             .on_change(move |checked, _, cx| {
                                                 let val = *checked;
@@ -2412,25 +2679,41 @@ impl Render for QuickCreateView {
                                                     this.set_literal(val, cx);
                                                 });
                                             }),
-                                    ),
+                                    )),
                             ),
                     )
                     .when_some(self.parent.as_ref(), |el, parent| {
                         let weak = cx.weak_entity();
+                        let parent_key = crate::task_changes::task_number_label(&parent.key);
+                        let parent_aria_key = super::sync::task_key_accessible_name(&parent.key);
+                        let remove_parent_aria = if parent.key.number == 0 {
+                            format!("Remove parent {}", parent.title)
+                        } else {
+                            format!("Remove parent {}", parent.key)
+                        };
                         el.child(
                             h_flex()
                                 .gap(px(8.))
                                 .items_center()
                                 .text_size(px(12.))
                                 .child(div().text_color(palette.text_muted).child("Parent"))
-                                .child(div().flex_1().min_w_0().truncate().child(format!(
-                                    "{}  {}",
-                                    crate::task_changes::task_number_label(&parent.key),
-                                    parent.title
-                                )))
-                                .child(crate::views::subtasks::button(
+                                .child(
+                                    div()
+                                        .id("create-parent-label")
+                                        .role(Role::Label)
+                                        .aria_value(format!(
+                                            "Parent: {parent_aria_key}, {}",
+                                            parent.title
+                                        ))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(format!("{parent_key}  {}", parent.title)),
+                                )
+                                .child(crate::views::subtasks::button_with_aria(
                                     "create-remove-parent",
                                     "Remove",
+                                    remove_parent_aria,
                                     !self.is_submitting,
                                     &palette,
                                     move |window, cx| {
@@ -2446,18 +2729,26 @@ impl Render for QuickCreateView {
                     .child(
                         v_flex()
                             .gap(px(4.))
-                            .child(Input::new(&self.title_input).cleanable(true))
+                            .child(
+                                Input::new(&self.title_input)
+                                    .aria_label("Task title")
+                                    .cleanable(true),
+                            )
                             .when_some(self.title_error.clone(), |el, err| {
                                 el.child(
-                                    div()
+                                    live_alert("create-title-error", err)
                                         .text_size(px(11.))
-                                        .text_color(palette.danger)
-                                        .child(err),
+                                        .text_color(palette.danger),
                                 )
                             })
                             .when_some(shorthand_preview, |el, preview| el.child(preview)),
                     )
-                    .child(Textarea::new(&self.body_textarea).h(px(88.)))
+                    .child(wrap_tab_traversable_textarea(
+                        "create-body-textarea",
+                        Textarea::new(&self.body_textarea)
+                            .aria_label("Task description")
+                            .h(px(88.)),
+                    ))
                     .child(self.render_property_bar(&palette, cx))
                     .when_some(active_popover, |el, pop| el.child(pop))
                     .when_some(required_fields, |el, fields| el.child(fields))
@@ -2474,16 +2765,15 @@ impl Render for QuickCreateView {
                                 .bg(palette.success.alpha(0.12))
                                 .child(svg_icon("icons/circle-check.svg", 13., palette.success))
                                 .child(
-                                    div()
+                                    live_status("create-status-notice", msg)
                                         .text_size(px(12.))
-                                        .text_color(palette.text_primary)
-                                        .child(msg),
+                                        .text_color(palette.text_primary),
                                 ),
                         )
                     })
                     .when_some(self.form_error.clone(), |el, err| {
                         el.child(
-                            div()
+                            live_alert("create-form-error", err)
                                 .px(px(8.))
                                 .py(px(6.))
                                 .rounded(px(5.))
@@ -2491,8 +2781,7 @@ impl Render for QuickCreateView {
                                 .border_color(palette.danger.alpha(0.4))
                                 .bg(palette.danger.alpha(0.12))
                                 .text_size(px(12.))
-                                .text_color(palette.danger)
-                                .child(err),
+                                .text_color(palette.danger),
                         )
                     })
                     .children(
@@ -2502,6 +2791,11 @@ impl Render for QuickCreateView {
                             .map(|(idx, draft)| {
                                 let weak_restore = cx.weak_entity();
                                 let weak_dismiss = cx.weak_entity();
+                                let draft_name = if draft.snapshot.title.trim().is_empty() {
+                                    "untitled draft".to_string()
+                                } else {
+                                    draft.snapshot.title.clone()
+                                };
                                 let title_label = if draft.snapshot.title.trim().is_empty() {
                                     "Unsaved draft (untitled)".to_string()
                                 } else {
@@ -2525,19 +2819,23 @@ impl Render for QuickCreateView {
                                             .min_w_0()
                                             .gap(px(2.))
                                             .child(
-                                                div()
-                                                    .text_size(px(12.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(palette.text_primary)
-                                                    .truncate()
-                                                    .child(title_label),
+                                                accessible_label_node(
+                                                    format!("create-failed-draft-title-{idx}"),
+                                                    title_label,
+                                                )
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .truncate(),
                                             )
                                             .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(palette.text_muted)
-                                                    .truncate()
-                                                    .child(reason),
+                                                accessible_label_node(
+                                                    format!("create-failed-draft-reason-{idx}"),
+                                                    reason,
+                                                )
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_muted)
+                                                .truncate(),
                                             ),
                                     )
                                     .child(
@@ -2546,58 +2844,66 @@ impl Render for QuickCreateView {
                                             .gap(px(6.))
                                             .items_center()
                                             .child(
-                                                div()
-                                                    .id(format!("create-restore-draft-{idx}"))
-                                                    .debug_selector(move || {
-                                                        format!("create-restore-draft-{idx}")
-                                                    })
-                                                    .h(px(24.))
-                                                    .px(px(8.))
-                                                    .rounded(px(4.))
-                                                    .border_1()
-                                                    .border_color(palette.border)
-                                                    .bg(palette.surface_elevated)
-                                                    .flex()
-                                                    .items_center()
-                                                    .cursor_pointer()
-                                                    .text_size(px(11.))
-                                                    .text_color(palette.text_primary)
-                                                    .hover(|s| s.bg(palette.surface_hover))
-                                                    .on_click(move |_, window, cx| {
+                                                accessible_button(
+                                                    div()
+                                                        .id(format!("create-restore-draft-{idx}"))
+                                                        .debug_selector(move || {
+                                                            format!("create-restore-draft-{idx}")
+                                                        }),
+                                                    format!("Restore {draft_name}"),
+                                                    true,
+                                                    &palette,
+                                                    move |window, cx| {
                                                         let _ =
                                                             weak_restore.update(cx, |this, cx| {
                                                                 this.restore_failed_draft(
                                                                     idx, window, cx,
                                                                 );
                                                             });
-                                                    })
-                                                    .child("Restore"),
+                                                    },
+                                                )
+                                                .h(px(24.))
+                                                .px(px(8.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(palette.border)
+                                                .bg(palette.surface_elevated)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_primary)
+                                                .hover(|s| s.bg(palette.surface_hover))
+                                                .child("Restore"),
                                             )
                                             .child(
-                                                div()
-                                                    .id(format!("create-dismiss-draft-{idx}"))
-                                                    .debug_selector(move || {
-                                                        format!("create-dismiss-draft-{idx}")
-                                                    })
-                                                    .h(px(24.))
-                                                    .px(px(8.))
-                                                    .rounded(px(4.))
-                                                    .border_1()
-                                                    .border_color(palette.border)
-                                                    .bg(palette.surface_elevated)
-                                                    .flex()
-                                                    .items_center()
-                                                    .cursor_pointer()
-                                                    .text_size(px(11.))
-                                                    .text_color(palette.text_secondary)
-                                                    .hover(|s| s.bg(palette.surface_hover))
-                                                    .on_click(move |_, _, cx| {
+                                                accessible_button(
+                                                    div()
+                                                        .id(format!("create-dismiss-draft-{idx}"))
+                                                        .debug_selector(move || {
+                                                            format!("create-dismiss-draft-{idx}")
+                                                        }),
+                                                    format!("Dismiss {draft_name}"),
+                                                    true,
+                                                    &palette,
+                                                    move |_, cx| {
                                                         let _ =
                                                             weak_dismiss.update(cx, |this, cx| {
                                                                 this.dismiss_failed_draft(idx, cx);
                                                             });
-                                                    })
-                                                    .child("Dismiss"),
+                                                    },
+                                                )
+                                                .h(px(24.))
+                                                .px(px(8.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(palette.border)
+                                                .bg(palette.surface_elevated)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_secondary)
+                                                .hover(|s| s.bg(palette.surface_hover))
+                                                .child("Dismiss"),
                                             ),
                                     )
                             }),
@@ -2615,8 +2921,9 @@ impl Render for QuickCreateView {
                         h_flex()
                             .gap(px(7.))
                             .items_center()
-                            .child(
+                            .child(control_scope(
                                 Switch::new("create-more-switch")
+                                    .accessibility_label("Create more tasks")
                                     .checked(self.create_more)
                                     .on_change(move |checked, _, cx| {
                                         let val = *checked;
@@ -2624,7 +2931,7 @@ impl Render for QuickCreateView {
                                             this.set_create_more(val, cx);
                                         });
                                     }),
-                            )
+                            ))
                             .child(
                                 div()
                                     .text_size(px(12.))
@@ -2637,72 +2944,89 @@ impl Render for QuickCreateView {
                             .gap(px(8.))
                             .items_center()
                             .child(
-                                div()
-                                    .id("create-cancel-btn")
-                                    .h(px(30.))
-                                    .px(px(10.))
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .bg(palette.surface)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .cursor_pointer()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_secondary)
-                                    .hover(|s| s.bg(palette.surface_hover))
-                                    .on_click(move |_, window, cx| {
+                                accessible_button_with_focus(
+                                    div().id("create-cancel-btn"),
+                                    &self.cancel_btn_focus,
+                                    "Cancel",
+                                    true,
+                                    &palette,
+                                    move |window, cx| {
                                         let _ = weak_cancel.update(cx, |this, cx| {
                                             this.cancel(window, cx);
                                         });
-                                    })
-                                    .child("Cancel")
-                                    .child(kbd_hint("Esc", &palette)),
+                                    },
+                                )
+                                .aria_keyshortcuts("Escape")
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.surface)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(12.))
+                                .text_color(palette.text_secondary)
+                                .hover(|s| s.bg(palette.surface_hover))
+                                .child("Cancel")
+                                .child(kbd_hint("Esc", &palette)),
                             )
                             .child(
-                                div()
-                                    .id("create-submit-btn")
-                                    .h(px(30.))
-                                    .px(px(12.))
-                                    .rounded(px(5.))
-                                    .bg(if self.is_submitting {
-                                        palette.surface_selected
+                                accessible_primary_button(
+                                    div().id("create-submit-btn"),
+                                    if self.is_submitting {
+                                        "Creating…"
                                     } else {
-                                        palette.accent
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .cursor_pointer()
-                                    .hover(|s| {
-                                        if self.is_submitting {
-                                            s
-                                        } else {
-                                            s.bg(palette.accent_hover)
-                                        }
-                                    })
-                                    .on_click(move |_, window, cx| {
+                                        "Create Task"
+                                    },
+                                    !self.is_submitting,
+                                    &palette,
+                                    move |window, cx| {
                                         let _ = weak_submit.update(cx, |this, cx| {
                                             this.submit(window, cx);
                                         });
-                                    })
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(if self.is_submitting {
-                                                palette.text_muted
-                                            } else {
-                                                palette.accent_foreground
-                                            })
-                                            .child(if self.is_submitting {
-                                                "Creating…"
-                                            } else {
-                                                "Create Task"
-                                            }),
-                                    )
-                                    .child(kbd_hint("⌘↵", &palette)),
+                                    },
+                                )
+                                .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                                    "Meta+Enter"
+                                } else {
+                                    "Control+Enter"
+                                })
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded(px(5.))
+                                .bg(if self.is_submitting {
+                                    palette.surface_selected
+                                } else {
+                                    palette.accent
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .hover(|s| {
+                                    if self.is_submitting {
+                                        s
+                                    } else {
+                                        s.bg(palette.accent_hover)
+                                    }
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if self.is_submitting {
+                                            palette.text_muted
+                                        } else {
+                                            palette.accent_foreground
+                                        })
+                                        .child(if self.is_submitting {
+                                            "Creating…"
+                                        } else {
+                                            "Create Task"
+                                        }),
+                                )
+                                .child(kbd_hint("⌘↵", &palette)),
                             ),
                     ),
             )
