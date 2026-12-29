@@ -1,7 +1,8 @@
 use crate::frontmatter::{
-    Frontmatter, find_fences, has_ambiguous_keys, has_duplicate_uid, is_readable_list_entry,
-    is_readable_one_line_scalar, is_readable_typed_scalar, is_trivia_line, parse_entries,
-    parse_frontmatter, render_list, render_string, replace_body, splice, split_lines, unquote_key,
+    Frontmatter, find_fences, has_ambiguous_keys, has_duplicate_key, has_duplicate_uid,
+    is_readable_list_entry, is_readable_one_line_scalar, is_readable_typed_scalar, is_trivia_line,
+    parse_entries, parse_frontmatter, render_list, render_string, replace_body, splice,
+    split_lines, unquote_key,
 };
 use crate::merge::merge;
 use crate::probe::{Probe, probe};
@@ -918,6 +919,12 @@ impl Backend for MarkdownBackend {
             return Err(BackendError::Malformed {
                 path: full.display().to_string(),
                 reason: "file has more than one `uid:` line — keep one".into(),
+            });
+        }
+        if possible_duplicate_of.is_some() && has_duplicate_key(&raw, "possible_duplicate_of") {
+            return Err(BackendError::Malformed {
+                path: full.display().to_string(),
+                reason: "file has more than one `possible_duplicate_of:` line — keep one".into(),
             });
         }
         let mut edits = vec![

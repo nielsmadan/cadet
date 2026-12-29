@@ -199,6 +199,11 @@ pub fn resolve_identity_accepting(
         .filter_map(|o| o.uid.as_ref())
         .collect();
     let live_paths: BTreeSet<&str> = snap.observed.iter().map(|o| o.path.as_str()).collect();
+    let live_uid_paths: BTreeSet<(&TaskUid, &str)> = snap
+        .observed
+        .iter()
+        .filter_map(|o| o.uid.as_ref().map(|u| (u, o.path.as_str())))
+        .collect();
     let incomplete_paths: BTreeSet<&str> = snap
         .unreadable
         .iter()
@@ -281,7 +286,7 @@ pub fn resolve_identity_accepting(
                         path: o.path.clone(),
                     });
                 }
-                Some(entry) if live_paths.contains(entry.path.as_str()) => {
+                Some(entry) if live_uid_paths.contains(&(u, entry.path.as_str())) => {
                     out.push(copy(u, o, idx, clock));
                 }
                 Some(_) => {
@@ -1403,6 +1408,184 @@ mod tests {
             vec![Outcome::ScanRejected {
                 reason: RejectReason::Incomplete,
             }]
+        );
+    }
+
+    #[test]
+    fn moved_task_whose_old_path_is_reused_by_another_task_is_renamed_not_copied() {
+        let mut idx = IndexView::default();
+        idx.entries.push(seen(uid(1), "a.md"));
+        idx.entries.push(seen(uid(2), "b.md"));
+        idx.entries.push(seen(uid(3), "c.md"));
+
+        let complete_reused = Snapshot {
+            complete: true,
+            observed: vec![
+                Observed {
+                    uid: Some(uid(3)),
+                    path: "a.md".into(),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                },
+                Observed {
+                    uid: Some(uid(2)),
+                    path: "b.md".into(),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                },
+                Observed {
+                    uid: Some(uid(1)),
+                    path: "moved.md".into(),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_identity(&complete_reused, &idx, clock(120_000)),
+            vec![
+                Outcome::Rename {
+                    uid: uid(3),
+                    to: "a.md".into(),
+                },
+                Outcome::Update {
+                    uid: uid(2),
+                    path: "b.md".into(),
+                },
+                Outcome::Rename {
+                    uid: uid(1),
+                    to: "moved.md".into(),
+                },
+            ]
+        );
+
+        let incomplete_reused = Snapshot {
+            complete: false,
+            observed: vec![
+                Observed {
+                    uid: Some(uid(3)),
+                    path: "a.md".into(),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                },
+                Observed {
+                    uid: Some(uid(1)),
+                    path: "moved.md".into(),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                },
+            ],
+            unreadable: vec!["b.md".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_identity(&incomplete_reused, &idx, clock(120_000)),
+            vec![
+                Outcome::Rename {
+                    uid: uid(3),
+                    to: "a.md".into(),
+                },
+                Outcome::Rename {
+                    uid: uid(1),
+                    to: "moved.md".into(),
+                },
+                Outcome::Unchanged { uid: uid(2) },
+            ]
+        );
+
+        let reused_with_two_new_paths = Snapshot {
+            complete: true,
+            observed: vec![
+                Observed {
+                    uid: None,
+                    path: "a.md".into(),
+                    revision: rev("r9"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                },
+                Observed {
+                    uid: Some(uid(2)),
+                    path: "b.md".into(),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                },
+                Observed {
+                    uid: Some(uid(3)),
+                    path: "c.md".into(),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                },
+                Observed {
+                    uid: Some(uid(1)),
+                    path: "moved-z.md".into(),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                },
+                Observed {
+                    uid: Some(uid(1)),
+                    path: "moved-a.md".into(),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        let dup_out = resolve_identity(&reused_with_two_new_paths, &idx, clock(0));
+        assert!(dup_out.contains(&Outcome::Rename {
+            uid: uid(1),
+            to: "moved-a.md".into(),
+        }));
+        assert!(dup_out.contains(&Outcome::PendingCopy {
+            source: uid(1),
+            path: "moved-z.md".into(),
+        }));
+
+        let idx_z = IndexView {
+            entries: vec![seen(uid(1), "z-orig.md")],
+            ..Default::default()
+        };
+        let copy_sorts_before_orig = Snapshot {
+            complete: true,
+            observed: vec![
+                Observed {
+                    uid: Some(uid(1)),
+                    path: "a-copy.md".into(),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                },
+                Observed {
+                    uid: Some(uid(1)),
+                    path: "z-orig.md".into(),
+                    revision: rev("r1"),
+                    unsafe_dependency_target: false,
+                    unidentified_dependencies: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_identity(&copy_sorts_before_orig, &idx_z, clock(0)),
+            vec![
+                Outcome::PendingCopy {
+                    source: uid(1),
+                    path: "a-copy.md".into(),
+                },
+                Outcome::Update {
+                    uid: uid(1),
+                    path: "z-orig.md".into(),
+                },
+            ]
         );
     }
 }

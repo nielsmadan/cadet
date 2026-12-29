@@ -2272,35 +2272,44 @@ fn adopt_refuses_duplicate_possible_duplicate_of_lines_without_mutating_disk() {
     let (d, b) = setup();
     let source_uid = TaskUid::generate();
     let other_uid = TaskUid::generate();
-    let path = d.path().join("dup-hint.md");
-    let raw = format!(
-        "---\nuid: {}\nkey: P-1\ntitle: \"Copied\"\nstate: todo\npossible_duplicate_of: {}\npossible_duplicate_of: {}\n---\nbody\n",
-        source_uid.as_str(),
-        source_uid.as_str(),
-        other_uid.as_str(),
-    );
-    std::fs::write(&path, &raw).unwrap();
+    let cases = [
+        ("source-then-other.md", &source_uid, &other_uid),
+        ("other-then-source.md", &other_uid, &source_uid),
+        ("equal-values.md", &source_uid, &source_uid),
+    ];
 
-    let err = b
-        .adopt(
-            "dup-hint.md".into(),
-            TaskUid::generate(),
-            TaskKey::new("P", 9),
-            "2026-02-01T00:00:00Z".parse().unwrap(),
-            Some(source_uid),
-        )
-        .unwrap_err();
-    assert!(
-        matches!(err, BackendError::Malformed { .. }),
-        "expected Malformed, got {err:?}"
-    );
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    for (name, first, second) in cases {
+        let path = d.path().join(name);
+        let raw = format!(
+            "---\nuid: {}\nkey: P-1\ntitle: \"Copied\"\nstate: todo\npossible_duplicate_of: {}\npossible_duplicate_of: {}\n---\nbody\n",
+            source_uid.as_str(),
+            first.as_str(),
+            second.as_str(),
+        );
+        std::fs::write(&path, &raw).unwrap();
+
+        let err = b
+            .adopt(
+                name.into(),
+                TaskUid::generate(),
+                TaskKey::new("P", 9),
+                "2026-02-01T00:00:00Z".parse().unwrap(),
+                Some(source_uid.clone()),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, BackendError::Malformed { .. }),
+            "{name}: expected Malformed, got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw, "{name}");
+    }
 }
 
 #[test]
 fn adopt_without_duplicate_hint_keeps_existing_possible_duplicate_of_line() {
     let (d, b) = setup();
     let existing = TaskUid::generate();
+    let other = TaskUid::generate();
     let path = d.path().join("loose-with-hint.md");
     std::fs::write(
         &path,
@@ -2323,5 +2332,28 @@ fn adopt_without_duplicate_hint_keeps_existing_possible_duplicate_of_line() {
         .unwrap();
 
     assert_eq!(adopted.uid, new_uid);
-    assert_eq!(adopted.possible_duplicate_of, Some(existing));
+    assert_eq!(adopted.possible_duplicate_of, Some(existing.clone()));
+
+    let dup_loose = d.path().join("loose-with-two-hints.md");
+    std::fs::write(
+        &dup_loose,
+        format!(
+            "---\ntitle: \"Loose two\"\nstate: todo\npossible_duplicate_of: {}\npossible_duplicate_of: {}\n---\nbody\n",
+            other.as_str(),
+            existing.as_str(),
+        ),
+    )
+    .unwrap();
+    let loose_uid = TaskUid::generate();
+    let adopted_dup = b
+        .adopt(
+            "loose-with-two-hints.md".into(),
+            loose_uid.clone(),
+            TaskKey::new("P", 11),
+            "2026-02-01T00:00:00Z".parse().unwrap(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(adopted_dup.uid, loose_uid);
+    assert_eq!(adopted_dup.possible_duplicate_of, Some(existing));
 }

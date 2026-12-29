@@ -5951,3 +5951,154 @@ fn returning_unreadable_or_placeholder_path_restarts_pending_deletion_grace() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn moved_task_with_reused_old_path_keeps_identity_under_ordinary_and_forced_adoption() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for make_bravo_unreadable in [false, true] {
+        for use_adopt_pending in [false, true] {
+            let f = fixture();
+            let alpha = f.app.add("Alpha").unwrap();
+            let bravo = f.app.add("Bravo").unwrap();
+            let charlie = f.app.add("Charlie").unwrap();
+            f.app.reconcile(0).unwrap();
+
+            let alpha_path = f.vault_path.join("alpha.md");
+            let bravo_path = f.vault_path.join("bravo.md");
+            let charlie_path = f.vault_path.join("charlie.md");
+            let moved_path = f.vault_path.join("moved.md");
+            let alpha_bytes = std::fs::read(&alpha_path).unwrap();
+
+            std::fs::rename(&alpha_path, &moved_path).unwrap();
+            std::fs::rename(&charlie_path, &alpha_path).unwrap();
+            if make_bravo_unreadable {
+                std::fs::set_permissions(&bravo_path, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+            }
+
+            let report = if use_adopt_pending {
+                f.app.adopt_pending(1_000).unwrap()
+            } else {
+                f.app.reconcile(1_000).unwrap()
+            };
+            let warnings = f.app.drain_warnings();
+
+            if make_bravo_unreadable {
+                std::fs::set_permissions(&bravo_path, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+            }
+
+            assert_eq!(report.scan_rejected, None);
+            assert_eq!(report.incomplete_scan, make_bravo_unreadable);
+            assert_eq!(report.renamed, 2);
+            assert_eq!(report.copies, 0);
+            assert_eq!(report.pending_adoption, 0);
+            assert!(
+                !warnings.iter().any(|w| w.contains("is a copy of")),
+                "moved.md must not be warned as a copy: {warnings:?}"
+            );
+            assert_eq!(
+                std::fs::read(&moved_path).unwrap(),
+                alpha_bytes,
+                "original Alpha file must remain unchanged on disk"
+            );
+
+            let listed = f.app.list(true).unwrap();
+            assert_eq!(listed.len(), 3);
+            let alpha_row = listed
+                .iter()
+                .find(|t| t.uid == alpha.uid.as_str())
+                .expect("Alpha must stay indexed under its original UID");
+            assert_eq!(alpha_row.key, alpha.key);
+            assert_eq!(alpha_row.title, "Alpha");
+            assert!(listed.iter().any(|t| t.uid == bravo.uid.as_str()));
+            assert!(listed.iter().any(|t| t.uid == charlie.uid.as_str()));
+            let alpha_live = f.app.get_by_key(&alpha.key).unwrap();
+            assert_eq!(alpha_live.uid, alpha.uid);
+            assert_eq!(alpha_live.possible_duplicate_of, None);
+        }
+    }
+}
+
+#[test]
+fn copied_note_with_duplicate_possible_duplicate_of_lines_is_held_and_recovers_after_fix() {
+    let other_uid = cadet_core::TaskUid::generate();
+
+    for order in ["source-then-other", "other-then-source", "equal"] {
+        let f = fixture();
+        let orig = f.app.add("Original").unwrap();
+        f.app.reconcile(0).unwrap();
+
+        let (first, second) = match order {
+            "source-then-other" => (orig.uid.as_str(), other_uid.as_str()),
+            "other-then-source" => (other_uid.as_str(), orig.uid.as_str()),
+            _ => (orig.uid.as_str(), orig.uid.as_str()),
+        };
+        let orig_text = std::fs::read_to_string(f.vault_path.join("original.md")).unwrap();
+        let copy_path = f.vault_path.join("copy.md");
+        let bad_copy = orig_text.replacen(
+            "\n---\n",
+            &format!("\npossible_duplicate_of: {first}\npossible_duplicate_of: {second}\n---\n"),
+            1,
+        );
+        std::fs::write(&copy_path, &bad_copy).unwrap();
+
+        let r0 = f.app.reconcile(0).unwrap();
+        assert_eq!(r0.pending_adoption, 1, "{order}");
+        assert_eq!(f.app.earliest_pending_since_ms().unwrap(), Some(0));
+
+        let r1 = f.app.reconcile(60_001).unwrap();
+        let warnings = f.app.drain_warnings();
+        assert_eq!(r1.copies, 0, "{order}");
+        assert_eq!(r1.held_adoptions, 1, "{order}");
+        assert_eq!(r1.held_write_adoptions, 1, "{order}");
+        assert_eq!(r1.held_writes.len(), 1, "{order}");
+        assert_eq!(r1.held_writes[0].path, "copy.md", "{order}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("copy.md") && w.contains("possible_duplicate_of")),
+            "{order}: expected duplicate possible_duplicate_of warning: {warnings:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&copy_path).unwrap(),
+            bad_copy,
+            "{order}: held copy must remain byte-for-byte untouched"
+        );
+        assert_eq!(
+            f.app.earliest_pending_since_ms().unwrap(),
+            Some(0),
+            "{order}: pending row must stay"
+        );
+
+        std::fs::write(&copy_path, &orig_text).unwrap();
+        let r2 = f.app.reconcile(70_000).unwrap();
+        assert_eq!(
+            r2.copies, 1,
+            "{order}: preserved pending row retries immediately"
+        );
+        assert_eq!(r2.held_adoptions, 0, "{order}");
+        assert!(r2.held_writes.is_empty(), "{order}");
+        assert_eq!(f.app.earliest_pending_since_ms().unwrap(), None, "{order}");
+
+        let listed = f.app.list(true).unwrap();
+        assert_eq!(listed.len(), 2, "{order}");
+        let copy_row = listed
+            .iter()
+            .find(|t| t.uid != orig.uid.as_str())
+            .expect("repaired copy must adopt");
+        assert_eq!(
+            copy_row.key,
+            cadet_core::TaskKey::new("P", 2),
+            "{order}: failed attempt must not burn a key number"
+        );
+        let copy_task = f.app.get_by_key(&copy_row.key).unwrap();
+        assert_eq!(
+            copy_task.possible_duplicate_of,
+            Some(orig.uid.clone()),
+            "{order}"
+        );
+    }
+}
