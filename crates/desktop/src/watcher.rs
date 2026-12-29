@@ -8,6 +8,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(250);
+pub const DEFAULT_MAX_DEBOUNCE: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+struct PendingRefresh {
+    deadline: Instant,
+    max_deadline: Instant,
+}
 
 struct WatchedRoot {
     root: PathBuf,
@@ -83,9 +90,12 @@ impl ProjectWatcher {
         ))?;
 
         let worker_state = Arc::clone(&state);
+        let max_wait = debounce.max(DEFAULT_MAX_DEBOUNCE);
         let handle = std::thread::Builder::new()
             .name("cadet-watcher".into())
-            .spawn(move || run_debouncer(watcher, msg_rx, worker_state, events_tx, debounce))
+            .spawn(move || {
+                run_debouncer(watcher, msg_rx, worker_state, events_tx, debounce, max_wait)
+            })
             .expect("failed to spawn cadet-watcher thread");
 
         Ok(Self {
@@ -264,11 +274,12 @@ fn run_debouncer(
     state: Arc<Mutex<WatchState>>,
     tx: async_channel::Sender<String>,
     debounce: Duration,
+    max_wait: Duration,
 ) {
     let mut watched_paths: HashMap<String, PathBuf> = HashMap::new();
-    let mut pending: HashMap<String, Instant> = HashMap::new();
+    let mut pending: HashMap<String, PendingRefresh> = HashMap::new();
     loop {
-        let next_deadline = pending.values().copied().min();
+        let next_deadline = pending.values().map(|entry| entry.deadline).min();
         let msg = match next_deadline {
             Some(deadline) => {
                 let wait = deadline.saturating_duration_since(Instant::now());
@@ -295,8 +306,20 @@ fn run_debouncer(
                             st.runtime_errors.remove(project_id);
                         }
                     }
+                    let now = Instant::now();
                     for project_id in ids {
-                        pending.insert(project_id, Instant::now() + debounce);
+                        pending
+                            .entry(project_id)
+                            .and_modify(|entry| {
+                                entry.deadline = (now + debounce).min(entry.max_deadline);
+                            })
+                            .or_insert_with(|| {
+                                let max_deadline = now + max_wait;
+                                PendingRefresh {
+                                    deadline: (now + debounce).min(max_deadline),
+                                    max_deadline,
+                                }
+                            });
                     }
                 }
                 WatchMsg::FsError(err) => {
@@ -318,7 +341,7 @@ fn run_debouncer(
         let now = Instant::now();
         let ready: Vec<String> = pending
             .iter()
-            .filter(|(_, deadline)| **deadline <= now)
+            .filter(|(_, entry)| entry.deadline <= now)
             .map(|(id, _)| id.clone())
             .collect();
         for id in ready {
@@ -740,6 +763,7 @@ mod tests {
                 state_for_thread,
                 ev_tx,
                 Duration::from_millis(5),
+                Duration::from_millis(50),
             );
         });
         msg_tx
@@ -967,5 +991,81 @@ mod tests {
             assert_eq!(st.added.len(), 4);
         }
         assert!(watcher.errors().is_empty());
+    }
+
+    #[test]
+    fn debouncer_caps_wait_under_sustained_events_and_coalesces_short_bursts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let task = root.join("task.md");
+        std::fs::write(&task, "---\nstate: todo\ntitle: Active\n---\n").unwrap();
+
+        let state = Arc::new(Mutex::new(WatchState {
+            roots: HashMap::from([(
+                "proj".into(),
+                WatchedRoot {
+                    root: root.clone(),
+                    raw_root: dir.path().to_path_buf(),
+                    known_paths: HashSet::from([task.clone()]),
+                },
+            )]),
+            runtime_errors: HashMap::new(),
+            sync_errors: HashMap::new(),
+        }));
+
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = async_channel::bounded(32);
+        let state_for_thread = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            run_debouncer(
+                Box::new(notify::NullWatcher),
+                msg_rx,
+                state_for_thread,
+                ev_tx,
+                Duration::from_millis(120),
+                Duration::from_millis(240),
+            );
+        });
+
+        let send_task_event = || {
+            msg_tx
+                .send(WatchMsg::FsEvent(
+                    Event::new(EventKind::Any).add_path(task.clone()),
+                ))
+                .unwrap();
+        };
+
+        for _ in 0..3 {
+            send_task_event();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            recv_within(&ev_rx, Duration::from_secs(2)).as_deref(),
+            Some("proj")
+        );
+        assert_eq!(recv_within(&ev_rx, Duration::from_millis(180)), None);
+
+        let mut emitted_during_burst = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while emitted_during_burst < 2 && Instant::now() < deadline {
+            send_task_event();
+            std::thread::sleep(Duration::from_millis(30));
+            while ev_rx.try_recv().is_ok() {
+                emitted_during_burst += 1;
+            }
+        }
+        assert!(
+            emitted_during_burst >= 2,
+            "expected sustained edits faster than debounce to keep emitting, got {emitted_during_burst}"
+        );
+
+        send_task_event();
+        assert_eq!(
+            recv_within(&ev_rx, Duration::from_secs(2)).as_deref(),
+            Some("proj")
+        );
+
+        msg_tx.send(WatchMsg::Shutdown).unwrap();
+        handle.join().unwrap();
     }
 }
