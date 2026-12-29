@@ -201,6 +201,7 @@ fn run_loop(
             let now = Instant::now();
             let next_deadline = watched
                 .values()
+                .filter(|d| !d.merging)
                 .flat_map(|d| [d.stable_at, d.retry_at])
                 .flatten()
                 .min()
@@ -290,11 +291,7 @@ fn run_loop(
             }
         } else {
             for draft in watched.values_mut() {
-                let retry_due = draft.retry_at.is_some_and(|at| now >= at);
-                if retry_due {
-                    draft.retry_at = None;
-                }
-                check_draft(draft, now, retry_due, &event_tx, &in_flight_events);
+                check_draft(draft, now, false, &event_tx, &in_flight_events);
             }
         }
     }
@@ -310,7 +307,12 @@ fn check_draft(
     if draft.merging {
         return;
     }
+    if draft.retry_at.is_some_and(|at| now >= at) {
+        draft.retry_at = None;
+        draft.last_attempted_bytes = None;
+    }
     let Ok(bytes) = std::fs::read(&draft.draft_path) else {
+        draft.pending_bytes = None;
         draft.stable_at = None;
         return;
     };
@@ -361,5 +363,310 @@ fn check_draft(
     } else if draft.pending_bytes.as_ref() != Some(&bytes) {
         draft.pending_bytes = Some(bytes);
         draft.stable_at = Some(now + STABILITY_DEBOUNCE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_draft(path: &Path, base: &[u8]) -> WatchedDraft {
+        WatchedDraft {
+            draft_path: path.to_path_buf(),
+            project_id: "md".into(),
+            uid: "u1".into(),
+            dir: path.parent().unwrap().to_path_buf(),
+            last_merged_bytes: base.to_vec(),
+            last_attempted_bytes: None,
+            pending_bytes: None,
+            stable_at: None,
+            retry_at: None,
+            merging: false,
+        }
+    }
+
+    #[test]
+    fn check_draft_normal_save_waits_for_stability_debounce() {
+        let dir = tempfile::tempdir().unwrap();
+        let draft_path = dir.path().join("draft.md");
+        let base = b"---\nkey: T-1\n---\n\nbase\n";
+        let half = b"---\nkey: T-1\n";
+        let saved = b"---\nkey: T-1\n---\n\nsaved\n";
+        std::fs::write(&draft_path, base).unwrap();
+
+        let (tx, rx) = async_channel::unbounded();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let mut draft = test_draft(&draft_path, base);
+        let t0 = Instant::now();
+
+        std::fs::write(&draft_path, half).unwrap();
+        check_draft(&mut draft, t0, false, &tx, &in_flight);
+        assert_eq!(rx.try_recv().ok(), None);
+
+        check_draft(
+            &mut draft,
+            t0 + Duration::from_millis(60),
+            false,
+            &tx,
+            &in_flight,
+        );
+        assert_eq!(rx.try_recv().ok(), None);
+
+        std::fs::write(&draft_path, saved).unwrap();
+        let t_saved = t0 + Duration::from_millis(60);
+        check_draft(&mut draft, t_saved, false, &tx, &in_flight);
+        assert_eq!(rx.try_recv().ok(), None);
+
+        check_draft(
+            &mut draft,
+            t_saved + STABILITY_DEBOUNCE - Duration::from_millis(1),
+            false,
+            &tx,
+            &in_flight,
+        );
+        assert_eq!(rx.try_recv().ok(), None);
+
+        check_draft(
+            &mut draft,
+            t_saved + STABILITY_DEBOUNCE,
+            false,
+            &tx,
+            &in_flight,
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(DraftWatchEvent::ReadyToMerge {
+                draft_path: draft_path.clone(),
+                project_id: "md".into(),
+                uid: "u1".into(),
+                edited: String::from_utf8(saved.to_vec()).unwrap(),
+            })
+        );
+        assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn check_draft_retry_waits_for_quiet_file_for_changed_and_unchanged_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let draft_path = dir.path().join("draft.md");
+        let base = b"---\nkey: T-1\n---\n\nbase\n";
+        let first = b"---\nkey: T-1\n---\n\nfirst\n";
+        let half = b"---\nkey: T-1\n";
+        let second = b"---\nkey: T-1\n---\n\nsecond\n";
+        std::fs::write(&draft_path, first).unwrap();
+
+        let (tx, rx) = async_channel::unbounded();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let mut draft = test_draft(&draft_path, base);
+        let t0 = Instant::now();
+
+        draft.last_attempted_bytes = Some(first.to_vec());
+        draft.retry_at = Some(t0 + Duration::from_millis(50));
+
+        std::fs::write(&draft_path, half).unwrap();
+        let t_retry = t0 + Duration::from_millis(50);
+        check_draft(&mut draft, t_retry, false, &tx, &in_flight);
+        assert_eq!(rx.try_recv().ok(), None);
+        assert_eq!(draft.retry_at, None);
+        assert_eq!(draft.last_attempted_bytes, None);
+
+        std::fs::write(&draft_path, second).unwrap();
+        let t_second = t_retry + Duration::from_millis(40);
+        check_draft(&mut draft, t_second, false, &tx, &in_flight);
+        assert_eq!(rx.try_recv().ok(), None);
+
+        check_draft(
+            &mut draft,
+            t_second + STABILITY_DEBOUNCE,
+            false,
+            &tx,
+            &in_flight,
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(DraftWatchEvent::ReadyToMerge {
+                draft_path: draft_path.clone(),
+                project_id: "md".into(),
+                uid: "u1".into(),
+                edited: String::from_utf8(second.to_vec()).unwrap(),
+            })
+        );
+
+        draft.merging = false;
+        let t_retry2 = t_second + Duration::from_secs(1);
+        draft.retry_at = Some(t_retry2);
+        check_draft(&mut draft, t_retry2, false, &tx, &in_flight);
+        assert_eq!(rx.try_recv().ok(), None);
+
+        check_draft(
+            &mut draft,
+            t_retry2 + STABILITY_DEBOUNCE,
+            false,
+            &tx,
+            &in_flight,
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(DraftWatchEvent::ReadyToMerge {
+                draft_path: draft_path.clone(),
+                project_id: "md".into(),
+                uid: "u1".into(),
+                edited: String::from_utf8(second.to_vec()).unwrap(),
+            })
+        );
+
+        draft.merging = false;
+        let t_retry3 = t_retry2 + Duration::from_secs(1);
+        draft.retry_at = Some(t_retry3);
+        std::fs::remove_file(&draft_path).unwrap();
+        check_draft(&mut draft, t_retry3, false, &tx, &in_flight);
+        assert_eq!(rx.try_recv().ok(), None);
+
+        std::fs::write(&draft_path, second).unwrap();
+        let t_back = t_retry3 + Duration::from_millis(20);
+        check_draft(&mut draft, t_back, false, &tx, &in_flight);
+        assert_eq!(rx.try_recv().ok(), None);
+
+        check_draft(
+            &mut draft,
+            t_back + STABILITY_DEBOUNCE,
+            false,
+            &tx,
+            &in_flight,
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(DraftWatchEvent::ReadyToMerge {
+                draft_path: draft_path.clone(),
+                project_id: "md".into(),
+                uid: "u1".into(),
+                edited: String::from_utf8(second.to_vec()).unwrap(),
+            })
+        );
+
+        draft.merging = false;
+        let t_failed = t_back + Duration::from_secs(1);
+        check_draft(&mut draft, t_failed, false, &tx, &in_flight);
+        assert_eq!(rx.try_recv().ok(), None);
+
+        check_draft(&mut draft, t_failed, true, &tx, &in_flight);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(DraftWatchEvent::ReadyToMerge {
+                draft_path,
+                project_id: "md".into(),
+                uid: "u1".into(),
+                edited: String::from_utf8(second.to_vec()).unwrap(),
+            })
+        );
+    }
+
+    fn recv_event_within(
+        events: &Receiver<DraftWatchEvent>,
+        timeout: Duration,
+        context: &str,
+    ) -> DraftWatchEvent {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(ev) = events.try_recv() {
+                return ev;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {context}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn retry_waits_for_stability_when_half_written_bytes_arrive_at_retry_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let draft_path = dir.path().join("draft.md");
+        let base = b"---\nkey: T-1\n---\n\nbase\n";
+        let first = b"---\nkey: T-1\n---\n\nfirst\n";
+        let half = b"---\nkey: T-1\n";
+        let second = b"---\nkey: T-1\n---\n\nsecond\n";
+        std::fs::write(&draft_path, base).unwrap();
+
+        let mut watcher = DraftWatcher::new();
+        let events = watcher.events();
+        watcher.watch(
+            draft_path.clone(),
+            "md".into(),
+            "u1".into(),
+            dir.path().to_path_buf(),
+            base.to_vec(),
+        );
+
+        std::fs::write(&draft_path, first).unwrap();
+        let first_ev = recv_event_within(&events, Duration::from_secs(2), "initial ReadyToMerge");
+        assert_eq!(
+            first_ev,
+            DraftWatchEvent::ReadyToMerge {
+                draft_path: draft_path.clone(),
+                project_id: "md".into(),
+                uid: "u1".into(),
+                edited: String::from_utf8(first.to_vec()).unwrap(),
+            }
+        );
+        watcher.ack_event();
+
+        watcher.finish_merge(&draft_path, MergeOutcome::RetryPending);
+        watcher.schedule_retry(&draft_path, Duration::from_millis(20));
+
+        std::thread::sleep(Duration::from_millis(5));
+        std::fs::write(&draft_path, half).unwrap();
+
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(&draft_path, second).unwrap();
+
+        let second_ev = recv_event_within(&events, Duration::from_secs(2), "settled edit");
+        assert_eq!(
+            second_ev,
+            DraftWatchEvent::ReadyToMerge {
+                draft_path: draft_path.clone(),
+                project_id: "md".into(),
+                uid: "u1".into(),
+                edited: String::from_utf8(second.to_vec()).unwrap(),
+            }
+        );
+        watcher.ack_event();
+    }
+
+    #[test]
+    fn retry_re_emits_stable_failed_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let draft_path = dir.path().join("draft.md");
+        let base = b"---\nkey: T-1\n---\n\nbase\n";
+        let first = b"---\nkey: T-1\n---\n\nfirst\n";
+        std::fs::write(&draft_path, base).unwrap();
+
+        let mut watcher = DraftWatcher::new();
+        let events = watcher.events();
+        watcher.watch(
+            draft_path.clone(),
+            "md".into(),
+            "u1".into(),
+            dir.path().to_path_buf(),
+            base.to_vec(),
+        );
+
+        std::fs::write(&draft_path, first).unwrap();
+        let first_ev = recv_event_within(&events, Duration::from_secs(2), "initial ReadyToMerge");
+        assert!(matches!(first_ev, DraftWatchEvent::ReadyToMerge { .. }));
+        watcher.ack_event();
+
+        watcher.finish_merge(&draft_path, MergeOutcome::RetryPending);
+        watcher.schedule_retry(&draft_path, Duration::from_millis(40));
+
+        let retried = recv_event_within(&events, Duration::from_secs(2), "retry");
+        assert_eq!(
+            retried,
+            DraftWatchEvent::ReadyToMerge {
+                draft_path: draft_path.clone(),
+                project_id: "md".into(),
+                uid: "u1".into(),
+                edited: String::from_utf8(first.to_vec()).unwrap(),
+            }
+        );
+        watcher.ack_event();
     }
 }
