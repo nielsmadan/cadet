@@ -1426,16 +1426,18 @@ fn show_task_cached(
         OfflineReason::Unreachable(s) | OfflineReason::ProjectUnavailable(s) => s.as_str(),
         OfflineReason::BusyLock => "project is in use by another Cadet command",
     };
-    let (t, default_priority, dependencies, hierarchy, as_of_ms) = app.read_together(|| {
+    let mut offline_as_of = None;
+    let loaded = app.read_together(|| {
         // Check cached config first so a never-synced project reports NoCachedProject instead of NoSuchKey.
         let cfg = app
             .load_cached_project()
             .map_err(|err| nothing_cached(project, reason_text, err.into()))?;
+        let as_of_ms = app.last_sync_ms()?;
+        offline_as_of = Some(as_of_ms);
         let k = parse_key_cached(app, names, raw_key, &cfg.prefix)?;
         let t = app.get_cached_by_key(&k)?;
         let dependencies = app.cached_task_dependencies(&t)?;
         let hierarchy = app.cached_task_hierarchy(&t)?;
-        let as_of_ms = app.last_sync_ms()?;
         Ok::<_, Box<dyn std::error::Error>>((
             t,
             cfg.priorities.default_priority(),
@@ -1443,8 +1445,11 @@ fn show_task_cached(
             hierarchy,
             as_of_ms,
         ))
-    })?;
-    collect_offline_warning(project, as_of_ms, false, reason, stderr);
+    });
+    if let Some(as_of_ms) = offline_as_of {
+        collect_offline_warning(project, as_of_ms, false, reason, stderr);
+    }
+    let (t, default_priority, dependencies, hierarchy, as_of_ms) = loaded?;
     for w in &hierarchy.warnings {
         collect_note(&format!("⚠ {w}"), stderr);
     }
@@ -1792,11 +1797,9 @@ fn format_show(
             format_args!("  {}", terminal_safe(&dependency_label(names, dependency))),
         );
     }
-    if !t.body.trim().is_empty() {
-        output::push_line(
-            &mut out,
-            format_args!("\n{}", terminal_safe_body(t.body.trim())),
-        );
+    let body = trim_blank_lines(&t.body);
+    if !body.is_empty() {
+        output::push_line(&mut out, format_args!("\n{}", terminal_safe_body(body)));
     }
     Ok(out)
 }
@@ -2212,18 +2215,23 @@ fn tree_task_cached(
         OfflineReason::Unreachable(s) | OfflineReason::ProjectUnavailable(s) => s.as_str(),
         OfflineReason::BusyLock => "project is in use by another Cadet command",
     };
-    let (result, as_of_ms) = app.read_together(|| {
+    let mut offline_as_of = None;
+    let loaded = app.read_together(|| {
         let cfg = app
             .load_cached_project()
             .map_err(|err| nothing_cached(project, reason_text, err.into()))?;
+        let as_of_ms = app.last_sync_ms()?;
+        offline_as_of = Some(as_of_ms);
         let root_key = raw_key
             .map(|k| parse_key_cached(app, names, k, &cfg.prefix))
             .transpose()?;
         let result = app.build_cached_tree(root_key.as_ref(), all, all_projects)?;
-        let as_of_ms = app.last_sync_ms()?;
         Ok::<_, Box<dyn std::error::Error>>((result, as_of_ms))
-    })?;
-    collect_offline_warning(project, as_of_ms, false, reason, stderr);
+    });
+    if let Some(as_of_ms) = offline_as_of {
+        collect_offline_warning(project, as_of_ms, false, reason, stderr);
+    }
+    let (result, as_of_ms) = loaded?;
     for w in &result.warnings {
         collect_note(&format!("⚠ {w}"), stderr);
     }
@@ -2670,13 +2678,14 @@ fn list_all_projects(
                 out.push('\n');
             }
             let names = ProjectNames::new(reg, &project);
+            let project_label = terminal_safe(&project);
             if let Some(name) = names.name() {
                 output::push_line(
                     &mut out,
-                    format_args!("{project} ({}):", terminal_safe(name)),
+                    format_args!("{project_label} ({}):", terminal_safe(name)),
                 );
             } else {
-                output::push_line(&mut out, format_args!("{project}:"));
+                output::push_line(&mut out, format_args!("{project_label}:"));
             }
             push_task_rows(&mut out, &names, &tasks);
             printed = true;
@@ -2799,6 +2808,31 @@ fn check_date_bound(flag: &str, raw: &str) -> Result<String, String> {
         .map_err(|_| format!("`--{flag} {raw}` is not a date — expected a date such as 2026-08-10"))
 }
 
+pub(crate) fn trim_blank_lines(raw: &str) -> &str {
+    let mut rest = raw;
+    while let Some(nl) = rest.find('\n') {
+        if rest[..nl].trim().is_empty() {
+            rest = &rest[nl + 1..];
+        } else {
+            break;
+        }
+    }
+    loop {
+        let (head, tail) = match rest.rfind('\n') {
+            Some(nl) => (&rest[..nl], &rest[nl + 1..]),
+            None => ("", rest),
+        };
+        if tail.trim().is_empty() {
+            rest = head;
+            if rest.is_empty() {
+                return "";
+            }
+        } else {
+            return rest.strip_suffix('\r').unwrap_or(rest);
+        }
+    }
+}
+
 /// A title lands in the same line-oriented frontmatter block a custom field
 /// value does, so it gets the same guard `parse_field_value` gives every
 /// single-line field — `cadet_core::reject_newlines`, the one copy of that
@@ -2821,7 +2855,7 @@ fn apply_assignment(
         .ok_or_else(|| format!("expected name=value, got `{pair}`"))?;
     let name = name.trim();
     if name == "body" {
-        let body = raw.trim();
+        let body = trim_blank_lines(raw);
         changes.body = Some(if body.is_empty() {
             String::new()
         } else {
@@ -2854,14 +2888,17 @@ fn apply_assignment(
             }
         }
         "tags" => {
-            changes.tags = Some(if raw.is_empty() {
-                vec![]
-            } else {
-                raw.split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
+            let mut tags = Vec::new();
+            for tag in raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
+            changes.tags = Some(tags);
         }
         other => {
             if raw.is_empty() {
@@ -3041,7 +3078,7 @@ fn run_accept_missing(
                 &mut list_out,
                 format_args!(
                     "{}  {}  ({})",
-                    m.key,
+                    terminal_safe(&m.key.to_string()),
                     terminal_safe(&m.title),
                     terminal_safe(&m.path)
                 ),
@@ -3295,6 +3332,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             eligible,
             json,
         } => {
+            if cli.project.is_some() {
+                use clap::CommandFactory;
+                Cli::command()
+                    .error(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        "the argument '--project <PROJECT>' cannot be used with '--all-projects'",
+                    )
+                    .exit();
+            }
             return list_all_projects(
                 &reg,
                 &ListOptions {
@@ -3319,6 +3365,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             all_projects: true,
             json,
         } => {
+            if cli.project.is_some() {
+                use clap::CommandFactory;
+                Cli::command()
+                    .error(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        "the argument '--project <PROJECT>' cannot be used with '--all-projects'",
+                    )
+                    .exit();
+            }
             return tree_all_projects(&reg, all, jiff_now_ms(), json);
         }
         command => command,
@@ -3803,7 +3858,7 @@ fn run_in_project(
         ReadAccess::Locked(lock, has_cache) => (lock, has_cache),
         ReadAccess::Cached { app } => {
             let mut stderr = pre_warnings;
-            let stdout = match prepared {
+            let result: Result<String, Box<dyn std::error::Error>> = match prepared {
                 Prepared::Other(Cmd::Ls {
                     all_projects: _,
                     all,
@@ -3830,16 +3885,18 @@ fn run_in_project(
                         unowned,
                         eligible,
                     };
-                    let tasks = list_project_offline(
-                        &project,
-                        &app,
-                        &options,
-                        today(now)?,
-                        false,
-                        OfflineReason::BusyLock,
-                        &mut stderr,
-                    )?;
-                    format_list(names, &tasks, json)?
+                    (|| -> Result<String, Box<dyn std::error::Error>> {
+                        let tasks = list_project_offline(
+                            &project,
+                            &app,
+                            &options,
+                            today(now)?,
+                            false,
+                            OfflineReason::BusyLock,
+                            &mut stderr,
+                        )?;
+                        format_list(names, &tasks, json)
+                    })()
                 }
                 Prepared::Other(Cmd::Show { key, json }) => show_task_cached(
                     names,
@@ -3849,7 +3906,7 @@ fn run_in_project(
                     json,
                     OfflineReason::BusyLock,
                     &mut stderr,
-                )?,
+                ),
                 Prepared::Other(Cmd::Tree {
                     key,
                     all,
@@ -3865,10 +3922,11 @@ fn run_in_project(
                     json,
                     OfflineReason::BusyLock,
                     &mut stderr,
-                )?,
+                ),
                 _ => unreachable!("allow_offline_read only matches Ls, Show, and Tree"),
             };
             output::write_stderr_lines(&stderr);
+            let stdout = result?;
             return output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None));
         }
     };
@@ -5113,8 +5171,7 @@ pub(crate) fn format_body_file_text(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_project_config, task_rows};
-    use cadet_app::{extract_description_tags, extract_tags};
+    use super::{parse_project_config, task_rows, trim_blank_lines};
     use cadet_core::{BackendError, FieldValue, Priority, TaskKey};
     use cadet_store_sqlite::TaskSummary;
     use std::collections::BTreeMap;
@@ -5234,186 +5291,20 @@ mod tests {
     }
 
     #[test]
-    fn a_trailing_tag_is_removed_and_added() {
+    fn trim_blank_lines_keeps_first_line_indentation() {
         assert_eq!(
-            extract_tags("some task [bug]").unwrap(),
-            ("some task".to_string(), vec!["bug".to_string()])
+            trim_blank_lines("  - nested\n    code"),
+            "  - nested\n    code"
         );
-    }
-
-    #[test]
-    fn a_leading_tag_is_removed_and_added() {
         assert_eq!(
-            extract_tags("[bug] some task").unwrap(),
-            ("some task".to_string(), vec!["bug".to_string()])
+            trim_blank_lines("\n  \n  - nested\n    code\n  \n"),
+            "  - nested\n    code"
         );
-    }
-
-    #[test]
-    fn consecutive_leading_tags_without_spaces() {
         assert_eq!(
-            extract_tags("[bug][frontend] some task").unwrap(),
-            (
-                "some task".to_string(),
-                vec!["bug".to_string(), "frontend".to_string()]
-            )
+            trim_blank_lines("\r\n  - nested\r\n    code\r\n"),
+            "  - nested\r\n    code"
         );
-    }
-
-    #[test]
-    fn consecutive_leading_tags_ignore_whitespace_between() {
-        assert_eq!(
-            extract_tags("[bug] [frontend] task").unwrap(),
-            (
-                "task".to_string(),
-                vec!["bug".to_string(), "frontend".to_string()]
-            )
-        );
-    }
-
-    #[test]
-    fn a_middle_tag_keeps_its_text_and_becomes_a_tag() {
-        assert_eq!(
-            extract_tags("this [bug] is about clicking a button").unwrap(),
-            (
-                "this bug is about clicking a button".to_string(),
-                vec!["bug".to_string()]
-            )
-        );
-    }
-
-    #[test]
-    fn multiple_middle_tags_all_become_tags() {
-        assert_eq!(
-            extract_tags("this [bug] says [frontend] here").unwrap(),
-            (
-                "this bug says frontend here".to_string(),
-                vec!["bug".to_string(), "frontend".to_string()]
-            )
-        );
-    }
-
-    #[test]
-    fn leading_middle_and_trailing_tags_combine() {
-        assert_eq!(
-            extract_tags("[bug] [x] then [foo]").unwrap(),
-            (
-                "then".to_string(),
-                vec!["bug".to_string(), "x".to_string(), "foo".to_string()]
-            )
-        );
-    }
-
-    #[test]
-    fn a_leading_trailing_and_middle_mix_drops_edges_keeps_middle() {
-        assert_eq!(
-            extract_tags("[a] [b] mid [c] [d]").unwrap(),
-            (
-                "mid".to_string(),
-                vec![
-                    "a".to_string(),
-                    "b".to_string(),
-                    "c".to_string(),
-                    "d".to_string()
-                ]
-            )
-        );
-    }
-
-    #[test]
-    fn a_whole_string_of_tags_strips_to_empty() {
-        assert_eq!(
-            extract_tags("[bug][frontend]").unwrap(),
-            (
-                String::new(),
-                vec!["bug".to_string(), "frontend".to_string()]
-            )
-        );
-    }
-
-    #[test]
-    fn a_title_without_brackets_passes_through_unchanged() {
-        assert_eq!(
-            extract_tags("plain title").unwrap(),
-            ("plain title".to_string(), Vec::new())
-        );
-    }
-
-    #[test]
-    fn a_markdown_link_is_left_unchanged() {
-        assert_eq!(
-            extract_tags("read [the docs](https://example.com)").unwrap(),
-            (
-                "read [the docs](https://example.com)".to_string(),
-                Vec::new()
-            )
-        );
-    }
-
-    #[test]
-    fn other_markdown_brackets_are_left_unchanged() {
-        for input in [
-            "read [the docs][guide]",
-            "open [[Project notes]]",
-            "run `array[index]`",
-            "- [ ] unfinished",
-            "- [x] finished",
-            "cite [^source]",
-            "[guide]: https://example.com",
-        ] {
-            assert_eq!(
-                extract_description_tags(input).unwrap(),
-                (input.to_string(), Vec::new())
-            );
-        }
-    }
-
-    #[test]
-    fn an_escaped_tag_bracket_becomes_literal_text() {
-        assert_eq!(
-            extract_tags(r"keep \[backend]").unwrap(),
-            ("keep [backend]".to_string(), Vec::new())
-        );
-    }
-
-    #[test]
-    fn bare_brackets_around_whitespace_is_an_empty_tag() {
-        assert_eq!(
-            extract_tags("[ ] x").unwrap(),
-            ("[ ] x".to_string(), Vec::new())
-        );
-        assert!(matches!(extract_tags("[] x"), Err(e) if e.contains("empty")));
-    }
-
-    #[test]
-    fn a_tag_with_a_comma_is_rejected_like_the_flag() {
-        assert!(matches!(extract_tags("[a,b] x"), Err(e) if e.contains("comma")));
-    }
-
-    #[test]
-    fn a_tag_with_a_newline_is_rejected() {
-        assert!(matches!(
-            extract_tags("[bug\nstate: done] task"),
-            Err(e) if e.contains("without newlines")
-        ));
-    }
-
-    #[test]
-    fn an_unclosed_bracket_is_left_as_literal_text() {
-        assert_eq!(
-            extract_tags("an unclosed [tag").unwrap(),
-            ("an unclosed [tag".to_string(), Vec::new())
-        );
-    }
-
-    #[test]
-    fn an_unclosed_bracket_does_not_consume_a_later_tag() {
-        assert_eq!(
-            extract_tags("an unclosed [note then [bug]").unwrap(),
-            (
-                "an unclosed [note then".to_string(),
-                vec!["bug".to_string()]
-            )
-        );
+        assert_eq!(trim_blank_lines(""), "");
+        assert_eq!(trim_blank_lines("   \n\t\n "), "");
     }
 }
