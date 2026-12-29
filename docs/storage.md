@@ -436,9 +436,14 @@ do not conflict and stay untouched.
 - `--force` goes ahead in these cases. The message names the command to run, with the id. It does not
   replace the question or `--op`. Newer text in the files it restores is committed first and stays
   reachable in the repository's reflog.
-- A command sent to `cadet-server` writes one commit per task. Undo reverts neighbouring commits of
-  one command together. A write by anyone else in between, or a hand edit to a file that the command
-  writes twice, splits the command into separate undo steps.
+- A command sent to `cadet-server` writes one commit per task. Local undo reverts neighbouring commits of
+  one command together; a write by anyone else in between, or a hand edit to a file that the command
+  writes twice, splits the command into separate undo steps. Attributed writes from configured
+  identities also record `cadet-actor` and `cadet-actor-kind` commit headers (and `(actor, command)`
+  pending marks). Remote Markdown undo applies a forward compensating commit (`cadet-undoes`,
+  `cadet-undo-actor`, `cadet-undo-op`, `cadet-undo-preview`) preserving unrelated commits from other
+  actors; local `cadet undo` refuses compensating remote-undo commits even with `--force`, while
+  later local writes remain undoable normally.
 - Before changing anything, undo checks every file it will touch and the folders above them. It
   refuses if a file Cadet does not track, a folder or a link is in the way, or if a folder cannot
   be written to. It also reads back everything it will write. If a write still fails, it puts the

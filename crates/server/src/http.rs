@@ -1,5 +1,7 @@
-use crate::auth::{self, AuthRegistry, AuthenticatedActor};
-use crate::storage::{ProjectRecord, ScanResult, Storage, StorageError, WriteIntent, Written};
+use crate::auth::{self, ActorKind, AuthRegistry, AuthenticatedActor};
+use crate::storage::{
+    DeleteIntent, ProjectRecord, ScanResult, Storage, StorageError, WriteIntent, Written,
+};
 use axum::body::HttpBody;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Extension, FromRequest, Path, Query, Request, State};
@@ -8,13 +10,18 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
+use cadet_app::{
+    RemoteUndoRefusal, RemoteUndoStatus, UndoEffect, UndoneTask, WriteActor, WriteActorKind,
+};
 use cadet_core::{Revision, Task, TaskKey, TaskUid, WriteOperation, revision};
 use cadet_remote_protocol::{
     COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
     HealthResponse, IdentityResponse, NextKeyRequest, NextKeyResponse, ProjectConfigResponse,
-    ProjectSummaryDto, PutTaskRequest, PutTaskResponse, ScanResponse, TaskDto,
-    TransferLookupResponse, UNRECORDED_HEADER, UnownedResponse, UpdateProjectConfigRequest,
-    VERSION_HEADER,
+    ProjectSummaryDto, PutTaskRequest, PutTaskResponse, RemoteUndoEffectDto,
+    RemoteUndoExecuteRequest, RemoteUndoExecuteResponse, RemoteUndoPreviewResponse,
+    RemoteUndoStatusResponse, RemoteUndoTaskDto, ScanResponse, TaskDto, TransferLookupResponse,
+    UNRECORDED_HEADER, UnownedResponse, UpdateProjectConfigRequest, VERSION_HEADER,
+    validate_undo_token,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -233,6 +240,13 @@ struct DeleteTaskQuery {
     parent_aware: bool,
 }
 
+#[derive(Deserialize)]
+struct RemoteUndoStatusQuery {
+    command_id: String,
+    op_id: String,
+    preview_token: String,
+}
+
 pub fn build_router(state: AppState) -> Router {
     let v1 = Router::new()
         .route("/identity", get(get_identity))
@@ -252,6 +266,15 @@ pub fn build_router(state: AppState) -> Router {
             get(lookup_transfer),
         )
         .route("/projects/{project_id}/unowned", get(unowned_tasks))
+        .route(
+            "/projects/{project_id}/undo/preview",
+            post(preview_remote_undo),
+        )
+        .route("/projects/{project_id}/undo", post(execute_remote_undo))
+        .route(
+            "/projects/{project_id}/undo/status",
+            get(remote_undo_status),
+        )
         .fallback(|| async {
             ApiError::new(
                 StatusCode::NOT_FOUND,
@@ -351,10 +374,12 @@ async fn get_project_config(
     }
     let checks_operations = state.storage.checks_operations()
         && (actor == AuthenticatedActor::LegacyShared || query.identity_bound);
+    let supports_remote_undo = supports_remote_undo_for(&record, &actor);
     let etag = config_etag(
         record.config_version,
         state.storage.checks_operations(),
         checks_operations,
+        supports_remote_undo,
     );
     if !query.check_transfer && if_none_match_hits(&headers, &etag) {
         return Ok(etag_response(StatusCode::NOT_MODIFIED, &etag, None));
@@ -370,6 +395,7 @@ async fn get_project_config(
             supports_transfer: state.storage.supports_transfer(),
             supports_custom_priorities: state.storage.supports_custom_priorities(),
             supports_parent: state.storage.supports_parent(),
+            supports_remote_undo,
         }),
     ))
 }
@@ -394,10 +420,12 @@ async fn update_project_config(
         .await?;
     let checks_operations = state.storage.checks_operations()
         && (actor == AuthenticatedActor::LegacyShared || query.identity_bound);
+    let supports_remote_undo = supports_remote_undo_for(&record, &actor);
     let etag = config_etag(
         record.config_version,
         state.storage.checks_operations(),
         checks_operations,
+        supports_remote_undo,
     );
     Ok(etag_response(
         StatusCode::OK,
@@ -410,6 +438,7 @@ async fn update_project_config(
             supports_transfer: state.storage.supports_transfer(),
             supports_custom_priorities: state.storage.supports_custom_priorities(),
             supports_parent: state.storage.supports_parent(),
+            supports_remote_undo,
         }),
     ))
 }
@@ -506,6 +535,7 @@ async fn get_task(
 
 async fn put_task(
     State(state): State<AppState>,
+    Extension(actor): Extension<AuthenticatedActor>,
     Path((project_id, raw_uid)): Path<(String, String)>,
     headers: HeaderMap,
     JsonBody(body): JsonBody<PutTaskRequest>,
@@ -537,6 +567,7 @@ async fn put_task(
     let expected = body.expected_revision.map(Revision::from_raw);
     let intent = WriteIntent {
         command: command_of(&headers),
+        actor: write_actor_of(&actor)?,
         operation: body.operation.map(WriteOperation::from),
         normalize_due_spelling: body.normalize_due_spelling,
         set: body.set,
@@ -558,6 +589,7 @@ async fn put_task(
 
 async fn delete_task(
     State(state): State<AppState>,
+    Extension(actor): Extension<AuthenticatedActor>,
     Path((project_id, raw_uid)): Path<(String, String)>,
     headers: HeaderMap,
     query: Result<Query<DeleteTaskQuery>, QueryRejection>,
@@ -596,14 +628,17 @@ async fn delete_task(
     };
     let written = state
         .storage
-        .delete_task_with_key(
+        .delete_task_with_intent(
             &project_id,
             uid,
-            expected,
-            expected_key,
-            query.strict_revision,
-            query.parent_aware,
-            command_of(&headers),
+            DeleteIntent {
+                expected,
+                expected_key,
+                strict_revision: query.strict_revision,
+                parent_aware: query.parent_aware,
+                command: command_of(&headers),
+                actor: write_actor_of(&actor)?,
+            },
         )
         .await?;
     Ok((StatusCode::NO_CONTENT, headers_for(written)))
@@ -649,6 +684,223 @@ async fn lookup_transfer(
             )
         })?;
     Ok(Json(found))
+}
+
+async fn preview_remote_undo(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AuthenticatedActor>,
+    Path(project_id): Path<String>,
+) -> Response {
+    private_response(
+        async {
+            let actor_id = require_individual_for_undo(&state, &project_id, &actor).await?;
+            let preview = state
+                .storage
+                .preview_remote_undo(&project_id, actor_id)
+                .await?;
+            Ok(Json(RemoteUndoPreviewResponse {
+                actor_id: actor_id.to_owned(),
+                command_id: preview.command_id.as_str().to_string(),
+                op_id: preview.op_id,
+                preview_token: preview.preview_token,
+                at: preview.at.to_string(),
+                changes: preview.changes,
+                keys: preview.keys.into_iter().map(|k| k.to_string()).collect(),
+                tasks: preview.tasks.into_iter().map(undo_task_dto).collect(),
+            })
+            .into_response())
+        }
+        .await,
+    )
+}
+
+async fn execute_remote_undo(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AuthenticatedActor>,
+    Path(project_id): Path<String>,
+    body: Result<JsonBody<RemoteUndoExecuteRequest>, ApiError>,
+) -> Response {
+    private_response(
+        async {
+            let JsonBody(body) = body?;
+            let command_id = parse_uid(&body.command_id)?;
+            validate_undo_token("op_id", &body.op_id).map_err(|msg| {
+                ApiError::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, msg)
+            })?;
+            validate_undo_token("preview_token", &body.preview_token).map_err(|msg| {
+                ApiError::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, msg)
+            })?;
+            let actor_id = require_individual_for_undo(&state, &project_id, &actor).await?;
+            let outcome = state
+                .storage
+                .execute_remote_undo(
+                    &project_id,
+                    actor_id,
+                    command_id,
+                    body.op_id,
+                    body.preview_token,
+                )
+                .await?;
+            Ok(Json(RemoteUndoExecuteResponse {
+                actor_id: actor_id.to_owned(),
+                command_id: outcome.command_id.as_str().to_string(),
+                op_id: outcome.op_id,
+                undo_commit_id: outcome.undo_commit_id,
+                preview_token: outcome.preview_token,
+                at: outcome.at.to_string(),
+                changes: outcome.changes,
+                keys: outcome.keys.into_iter().map(|k| k.to_string()).collect(),
+                tasks: outcome.tasks.into_iter().map(undo_task_dto).collect(),
+            })
+            .into_response())
+        }
+        .await,
+    )
+}
+
+async fn remote_undo_status(
+    State(state): State<AppState>,
+    Extension(actor): Extension<AuthenticatedActor>,
+    Path(project_id): Path<String>,
+    query: Result<Query<RemoteUndoStatusQuery>, QueryRejection>,
+) -> Response {
+    private_response(
+        async {
+            let Query(query) = query.map_err(|e| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    ErrorCode::BadRequest,
+                    format!("invalid query parameters: {e}"),
+                )
+            })?;
+            let command_id = parse_uid(&query.command_id)?;
+            validate_undo_token("op_id", &query.op_id).map_err(|msg| {
+                ApiError::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, msg)
+            })?;
+            validate_undo_token("preview_token", &query.preview_token).map_err(|msg| {
+                ApiError::new(StatusCode::BAD_REQUEST, ErrorCode::BadRequest, msg)
+            })?;
+            let actor_id = require_individual_for_undo(&state, &project_id, &actor).await?;
+            let status = state
+                .storage
+                .remote_undo_status(
+                    &project_id,
+                    actor_id,
+                    command_id,
+                    query.op_id,
+                    query.preview_token,
+                )
+                .await?;
+            let body = match status {
+                RemoteUndoStatus::Applied { undo_commit_id } => {
+                    RemoteUndoStatusResponse::Applied { undo_commit_id }
+                }
+                RemoteUndoStatus::NotApplied => RemoteUndoStatusResponse::NotApplied,
+            };
+            Ok(Json(body).into_response())
+        }
+        .await,
+    )
+}
+
+async fn require_individual_for_undo<'a>(
+    state: &AppState,
+    project_id: &str,
+    actor: &'a AuthenticatedActor,
+) -> Result<&'a str, ApiError> {
+    if let AuthenticatedActor::Identified {
+        id,
+        kind: ActorKind::Individual,
+    } = actor
+    {
+        return Ok(id.as_str());
+    }
+    let record = state
+        .storage
+        .get_project(project_id)
+        .await?
+        .ok_or_else(|| ApiError::from_storage(StorageError::ProjectNotFound(project_id.into())))?;
+    if !record.supports_remote_undo {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::Conflict,
+            RemoteUndoRefusal::UnsupportedStorage.to_string(),
+        ));
+    }
+    match actor {
+        AuthenticatedActor::LegacyShared => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::Conflict,
+            "remote undo requires an individual server identity; shared logins cannot use remote undo",
+        )),
+        AuthenticatedActor::Identified {
+            kind: ActorKind::Automated,
+            ..
+        } => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::Conflict,
+            RemoteUndoRefusal::AutomatedNotEligible.to_string(),
+        )),
+        AuthenticatedActor::Identified {
+            id,
+            kind: ActorKind::Individual,
+        } => Ok(id.as_str()),
+    }
+}
+
+fn write_actor_of(actor: &AuthenticatedActor) -> Result<Option<WriteActor>, ApiError> {
+    match actor {
+        AuthenticatedActor::LegacyShared => Ok(None),
+        AuthenticatedActor::Identified { id, kind } => {
+            let write_kind = match kind {
+                ActorKind::Individual => WriteActorKind::Individual,
+                ActorKind::Automated => WriteActorKind::Automated,
+            };
+            WriteActor::new(id, write_kind).map(Some).map_err(|err| {
+                tracing::error!(error = %err, "authenticated actor failed validation");
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorCode::Internal,
+                    "internal server error",
+                )
+            })
+        }
+    }
+}
+
+fn supports_remote_undo_for(record: &ProjectRecord, actor: &AuthenticatedActor) -> bool {
+    record.supports_remote_undo
+        && matches!(
+            actor,
+            AuthenticatedActor::Identified {
+                kind: ActorKind::Individual,
+                ..
+            }
+        )
+}
+
+fn undo_task_dto(task: UndoneTask) -> RemoteUndoTaskDto {
+    RemoteUndoTaskDto {
+        key: task.key.to_string(),
+        title: task.title,
+        effect: match task.effect {
+            UndoEffect::Removed => RemoteUndoEffectDto::Removed,
+            UndoEffect::Restored => RemoteUndoEffectDto::Restored,
+            UndoEffect::Changed { values, body } => RemoteUndoEffectDto::Changed { values, body },
+        },
+    }
+}
+
+fn private_response(result: Result<Response, ApiError>) -> Response {
+    let mut resp = match result {
+        Ok(resp) => resp,
+        Err(err) => err.into_response(),
+    };
+    resp.headers_mut()
+        .insert(VARY, HeaderValue::from_static("Authorization"));
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 fn project_summary(p: ProjectRecord) -> ProjectSummaryDto {
@@ -711,11 +963,20 @@ fn if_none_match_hits(headers: &HeaderMap, etag: &str) -> bool {
         })
 }
 
-fn config_etag(version: i64, storage_checks_operations: bool, checks_operations: bool) -> String {
-    if checks_operations == storage_checks_operations {
+fn config_etag(
+    version: i64,
+    storage_checks_operations: bool,
+    checks_operations: bool,
+    supports_remote_undo: bool,
+) -> String {
+    if checks_operations == storage_checks_operations && !supports_remote_undo {
         format!("\"{version}\"")
     } else {
-        format!("\"{version}:{}\"", u8::from(checks_operations))
+        format!(
+            "\"{version}:{}:{}\"",
+            u8::from(checks_operations),
+            u8::from(supports_remote_undo)
+        )
     }
 }
 

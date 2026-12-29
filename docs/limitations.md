@@ -71,7 +71,7 @@ These items are current limitations, not implemented behavior.
 - When a file Cadet has never read is completely unreadable as bytes (e.g. `chmod 000` or a broken symlink), `cadet add` cannot see any key it holds and may mint the same key; once the file becomes readable again, `resolve_collisions` renumbers one of them.
 - After the index is rebuilt, Cadet cannot know which of two files with the same `uid` was the original.
 - `RemoteBackend` validates TLS certificates against `ureq`'s bundled WebPKI root certificates (`RootCerts::WebPki`) rather than the operating system's trust store, so private or custom OS-installed CA certificates are not trusted by default.
-- Remote `undo` is still refused: configured servers can authenticate optional individual and automated identities from `server.toml`, but Git safety-net commits do not yet record per-actor provenance and remote undo endpoints and client confirmation flows are not yet exposed. Legacy shared logins and automated identities remain ineligible for remote undo.
+- Remote `undo` CLI and desktop confirmation flows are not yet exposed: configured servers now record per-actor Git provenance (`cadet-actor`, `cadet-actor-kind`) and expose remote Markdown undo endpoints (`POST …/undo/preview`, `POST …/undo`, `GET …/undo/status`) for `individual` identities, while `cadet undo` and `cadet-desktop` remote undo flows follow separately. Legacy shared logins (`CADET_SERVER_TOKEN`), `automated` identities, configured `local-db` projects, standalone SQLite servers, older servers, and remote `--force` remain ineligible.
 
 ## Desktop accessibility
 

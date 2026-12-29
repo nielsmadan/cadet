@@ -1,9 +1,9 @@
 use crate::http::{ApiError, AppState};
 use axum::extract::{Request, State};
-use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, VARY};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use cadet_registry::validate_token_env;
 use cadet_remote_protocol::{ActorKindDto, ErrorCode, validate_actor_id};
 use std::collections::{BTreeMap, BTreeSet};
@@ -268,18 +268,24 @@ pub async fn require_bearer(
     State(state): State<AppState>,
     mut req: Request,
     next: Next,
-) -> Result<Response, ApiError> {
-    let actor = extract_bearer_token(req.headers())
-        .and_then(|provided| state.auth.authenticate(provided))
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                ErrorCode::Unauthorized,
-                "unauthorized",
-            )
-        })?;
+) -> Response {
+    let Some(actor) =
+        extract_bearer_token(req.headers()).and_then(|provided| state.auth.authenticate(provided))
+    else {
+        let mut resp = ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::Unauthorized,
+            "unauthorized",
+        )
+        .into_response();
+        resp.headers_mut()
+            .insert(VARY, HeaderValue::from_static("Authorization"));
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
+    };
     req.extensions_mut().insert(actor);
-    Ok(next.run(req).await)
+    next.run(req).await
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<&[u8]> {

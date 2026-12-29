@@ -3443,6 +3443,7 @@ fn refresh_renumber_lost_reply_and_earlier_landed_write_never_say_nothing_was_ch
                                     supports_transfer: true,
                                     supports_custom_priorities: true,
                                     supports_parent: true,
+                                    supports_remote_undo: false,
                                 },
                             )
                             .unwrap();

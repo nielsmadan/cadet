@@ -10,14 +10,16 @@ pub use cadet_remote_protocol::{
 use cadet_remote_protocol::{
     COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
     IdentityResponse, NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto,
-    PutTaskRequest, PutTaskResponse, ScanResponse, TaskDto, TransferLookupResponse,
-    UNRECORDED_HEADER, UnownedResponse, UpdateProjectConfigRequest, VERSION_HEADER,
-    WriteOperationDto, validate_actor_id, validate_project_id,
+    PutTaskRequest, PutTaskResponse, RemoteUndoEffectDto, RemoteUndoExecuteRequest,
+    RemoteUndoExecuteResponse, RemoteUndoPreviewResponse, RemoteUndoStatusResponse,
+    RemoteUndoTaskDto, ScanResponse, TaskDto, TransferLookupResponse, UNRECORDED_HEADER,
+    UnownedResponse, UpdateProjectConfigRequest, VERSION_HEADER, WriteOperationDto,
+    validate_actor_id, validate_project_id, validate_undo_token,
 };
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use ureq::http::{Request, Response, StatusCode, Uri};
@@ -47,6 +49,7 @@ pub struct ServerListing {
 }
 
 struct CachedConfig {
+    ticket: u64,
     version: i64,
     etag: String,
     toml: String,
@@ -55,6 +58,7 @@ struct CachedConfig {
     server_version: Option<String>,
     supports_custom_priorities: Option<bool>,
     supports_parent: Option<bool>,
+    supports_remote_undo: Option<bool>,
 }
 
 struct FetchedConfig {
@@ -64,6 +68,56 @@ struct FetchedConfig {
     supports_transfer: Option<bool>,
     supports_custom_priorities: Option<bool>,
     supports_parent: Option<bool>,
+    supports_remote_undo: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteUndoEffect {
+    Removed,
+    Restored,
+    Changed {
+        values: Vec<(String, String)>,
+        body: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteUndoTask {
+    pub key: TaskKey,
+    pub title: String,
+    pub effect: RemoteUndoEffect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteUndoPreview {
+    pub actor_id: String,
+    pub command_id: TaskUid,
+    pub op_id: String,
+    pub preview_token: String,
+    pub at: jiff::Timestamp,
+    pub changes: Vec<String>,
+    pub keys: Vec<TaskKey>,
+    pub tasks: Vec<RemoteUndoTask>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteUndoOutcome {
+    pub actor_id: String,
+    pub command_id: TaskUid,
+    pub op_id: String,
+    pub undo_commit_id: String,
+    pub preview_token: String,
+    pub at: jiff::Timestamp,
+    pub changes: Vec<String>,
+    pub keys: Vec<TaskKey>,
+    pub tasks: Vec<RemoteUndoTask>,
+    pub confirmed_after_lost_reply: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteUndoStatus {
+    Applied { undo_commit_id: String },
+    NotApplied,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +141,7 @@ pub struct RemoteBackend {
     server: RemoteServer,
     project_id: String,
     config_cache: Arc<RwLock<Option<CachedConfig>>>,
+    config_ticket: Arc<AtomicU64>,
     checks_operations: Arc<AtomicBool>,
     command: Option<TaskUid>,
     warnings: Arc<Mutex<Vec<String>>>,
@@ -190,6 +245,7 @@ impl RemoteServer {
             },
             project_id,
             config_cache: Arc::new(RwLock::new(None)),
+            config_ticket: Arc::new(AtomicU64::new(0)),
             checks_operations: Arc::new(AtomicBool::new(false)),
             command: None,
             warnings: Arc::default(),
@@ -524,6 +580,7 @@ impl RemoteBackend {
     }
 
     pub fn project_exists(&self) -> Result<bool, BackendError> {
+        let ticket = self.take_config_ticket();
         let url = self.config_endpoint();
         let mut resp = self
             .server
@@ -544,6 +601,7 @@ impl RemoteBackend {
                     .store(payload.checks_operations, Ordering::Relaxed);
                 let cfg = self.parse_config(&payload.config_toml)?;
                 self.store_cached_config(
+                    ticket,
                     payload.version,
                     etag.unwrap_or_else(|| format!("\"{}\"", payload.version)),
                     payload.config_toml,
@@ -552,6 +610,7 @@ impl RemoteBackend {
                     server_version,
                     Some(payload.supports_custom_priorities),
                     Some(payload.supports_parent),
+                    Some(payload.supports_remote_undo),
                 );
                 Ok(true)
             }
@@ -582,6 +641,7 @@ impl RemoteBackend {
         config_toml: &str,
         force: bool,
     ) -> Result<CreatedProject, BackendError> {
+        let ticket = self.take_config_ticket();
         let url = format!("{}/v1/projects", self.server.base_url);
         let body = CreateProjectRequest {
             id: self.project_id.clone(),
@@ -607,12 +667,14 @@ impl RemoteBackend {
         if summary.not_shared_reason.is_none() {
             let cfg = self.parse_config(&summary.config_toml)?;
             self.store_cached_config(
+                ticket,
                 summary.config_version,
                 format!("\"{}\"", summary.config_version),
                 summary.config_toml.clone(),
                 cfg,
                 summary.storage,
                 server_version,
+                None,
                 None,
                 None,
             );
@@ -638,6 +700,111 @@ impl RemoteBackend {
         Ok((fetched.config, supports_transfer))
     }
 
+    pub fn supports_remote_undo(&self) -> Result<bool, BackendError> {
+        if let Some(cached) = self
+            .config_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && let Some(supported) = cached.supports_remote_undo
+        {
+            return Ok(supported);
+        }
+        self.load_project_supports_remote_undo_fresh()
+    }
+
+    pub fn load_project_supports_remote_undo_fresh(&self) -> Result<bool, BackendError> {
+        let fetched = self.fetch_project_config_with(None, false, false)?;
+        Ok(fetched.supports_remote_undo.unwrap_or(false))
+    }
+
+    pub fn preview_remote_undo(&self) -> Result<RemoteUndoPreview, BackendError> {
+        let url = format!("{}/undo/preview", self.project_url());
+        let req = self
+            .server
+            .agent
+            .post(&url)
+            .header("Authorization", self.server.bearer_header());
+        let mut resp = match self.read_timeout {
+            Some(limit) => req
+                .config()
+                .timeout_global(Some(limit))
+                .build()
+                .send_empty(),
+            None => req.send_empty(),
+        }
+        .map_err(|err| self.server.map_transport_error(err))?;
+
+        let status = resp.status().as_u16();
+        if !(200..=299).contains(&status) {
+            let bytes = read_error_body(&mut resp);
+            return Err(self.classify_undo_error(status, &bytes));
+        }
+
+        let payload: RemoteUndoPreviewResponse = self.server.read_json(resp)?;
+        self.parse_remote_undo_preview(payload)
+    }
+
+    pub fn execute_remote_undo(
+        &self,
+        preview: &RemoteUndoPreview,
+    ) -> Result<RemoteUndoOutcome, BackendError> {
+        validate_undo_token("op_id", &preview.op_id).map_err(BackendError::Refused)?;
+        validate_undo_token("preview_token", &preview.preview_token)
+            .map_err(BackendError::Refused)?;
+        let url = format!("{}/undo", self.project_url());
+        let body = RemoteUndoExecuteRequest {
+            command_id: preview.command_id.as_str().to_string(),
+            op_id: preview.op_id.clone(),
+            preview_token: preview.preview_token.clone(),
+        };
+        let mut resp = match self
+            .server
+            .agent
+            .post(&url)
+            .header("Authorization", self.server.bearer_header())
+            .send_json(&body)
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let uncertain = undo_may_have_reached_server(&err);
+                let mapped = self.server.map_transport_error(err);
+                if !uncertain {
+                    return Err(mapped);
+                }
+                return self.reconcile_uncertain_undo(preview, mapped, false);
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if !(200..=299).contains(&status) {
+            let bytes = read_error_body(&mut resp);
+            let mapped = self.classify_undo_error(status, &bytes);
+            if is_uncertain_write_status(status) {
+                if is_definite_pre_lock_undo_503(status, &bytes) {
+                    return Err(mapped);
+                }
+                let fall_back_to_mapped = is_known_pre_apply_undo_503(status, &bytes);
+                return self.reconcile_uncertain_undo(preview, mapped, fall_back_to_mapped);
+            }
+            return Err(mapped);
+        }
+
+        match self.server.read_json::<RemoteUndoExecuteResponse>(resp) {
+            Ok(payload) => self.parse_remote_undo_outcome(payload, preview),
+            Err(mapped) => self.reconcile_uncertain_undo(preview, mapped, false),
+        }
+    }
+
+    pub fn remote_undo_status(
+        &self,
+        command_id: &TaskUid,
+        op_id: &str,
+        preview_token: &str,
+    ) -> Result<RemoteUndoStatus, BackendError> {
+        self.remote_undo_status_with_timeout(command_id, op_id, preview_token, self.read_timeout)
+    }
+
     pub fn save_project_toml(
         &self,
         config_toml: &str,
@@ -653,6 +820,7 @@ impl RemoteBackend {
                 ));
             }
         }
+        let ticket = self.take_config_ticket();
         let url = self.config_endpoint();
         let body = UpdateProjectConfigRequest {
             config_toml: config_toml.to_string(),
@@ -680,6 +848,7 @@ impl RemoteBackend {
             .store(payload.checks_operations, Ordering::Relaxed);
         let cfg = self.parse_config(&payload.config_toml)?;
         self.store_cached_config(
+            ticket,
             payload.version,
             etag.unwrap_or_else(|| format!("\"{}\"", payload.version)),
             payload.config_toml,
@@ -688,6 +857,7 @@ impl RemoteBackend {
             server_version,
             Some(payload.supports_custom_priorities),
             Some(payload.supports_parent),
+            Some(payload.supports_remote_undo),
         );
         Ok(payload.version)
     }
@@ -719,6 +889,7 @@ impl RemoteBackend {
         allow_retry: bool,
         check_transfer: bool,
     ) -> Result<FetchedConfig, BackendError> {
+        let ticket = self.take_config_ticket();
         let url = self.config_endpoint();
         let mut req = self
             .server
@@ -750,6 +921,7 @@ impl RemoteBackend {
                             supports_transfer: None,
                             supports_custom_priorities: cached.supports_custom_priorities,
                             supports_parent: cached.supports_parent,
+                            supports_remote_undo: cached.supports_remote_undo,
                         });
                     }
                 }
@@ -768,6 +940,7 @@ impl RemoteBackend {
                     .store(payload.checks_operations, Ordering::Relaxed);
                 let cfg = self.parse_config(&payload.config_toml)?;
                 self.store_cached_config(
+                    ticket,
                     payload.version,
                     etag.unwrap_or_else(|| format!("\"{}\"", payload.version)),
                     payload.config_toml.clone(),
@@ -776,6 +949,7 @@ impl RemoteBackend {
                     server_version,
                     Some(payload.supports_custom_priorities),
                     Some(payload.supports_parent),
+                    Some(payload.supports_remote_undo),
                 );
                 Ok(FetchedConfig {
                     toml: payload.config_toml,
@@ -784,6 +958,7 @@ impl RemoteBackend {
                     supports_transfer: Some(payload.supports_transfer),
                     supports_custom_priorities: Some(payload.supports_custom_priorities),
                     supports_parent: Some(payload.supports_parent),
+                    supports_remote_undo: Some(payload.supports_remote_undo),
                 })
             }
             _ => {
@@ -805,9 +980,14 @@ impl RemoteBackend {
         format!("{}/tasks/{}", self.project_url(), uid.as_str())
     }
 
+    fn take_config_ticket(&self) -> u64 {
+        self.config_ticket.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn store_cached_config(
         &self,
+        ticket: u64,
         version: i64,
         etag: String,
         toml: String,
@@ -816,15 +996,17 @@ impl RemoteBackend {
         server_version: Option<String>,
         supports_custom_priorities: Option<bool>,
         supports_parent: Option<bool>,
+        supports_remote_undo: Option<bool>,
     ) {
         let mut cache = self.config_cache.write().unwrap_or_else(|e| e.into_inner());
         if cache
             .as_ref()
-            .is_some_and(|existing| version < existing.version)
+            .is_some_and(|existing| ticket < existing.ticket)
         {
             return;
         }
         *cache = Some(CachedConfig {
+            ticket,
             version,
             etag,
             toml,
@@ -833,6 +1015,7 @@ impl RemoteBackend {
             server_version,
             supports_custom_priorities,
             supports_parent,
+            supports_remote_undo,
         });
     }
 
@@ -1586,6 +1769,240 @@ impl RemoteBackend {
         };
         Ok(mapped)
     }
+
+    fn remote_undo_status_with_timeout(
+        &self,
+        command_id: &TaskUid,
+        op_id: &str,
+        preview_token: &str,
+        timeout: Option<Duration>,
+    ) -> Result<RemoteUndoStatus, BackendError> {
+        validate_undo_token("op_id", op_id).map_err(BackendError::Refused)?;
+        validate_undo_token("preview_token", preview_token).map_err(BackendError::Refused)?;
+        let url = format!("{}/undo/status", self.project_url());
+        let req = self
+            .server
+            .agent
+            .get(&url)
+            .header("Authorization", self.server.bearer_header())
+            .query("command_id", command_id.as_str())
+            .query("op_id", op_id)
+            .query("preview_token", preview_token);
+        let mut resp = match timeout {
+            Some(limit) => req.config().timeout_global(Some(limit)).build().call(),
+            None => req.call(),
+        }
+        .map_err(|err| self.server.map_transport_error(err))?;
+
+        let status = resp.status().as_u16();
+        if !(200..=299).contains(&status) {
+            let bytes = read_error_body(&mut resp);
+            return Err(self.classify_undo_error(status, &bytes));
+        }
+
+        let payload: RemoteUndoStatusResponse = self.server.read_json(resp)?;
+        match payload {
+            RemoteUndoStatusResponse::Applied { undo_commit_id } => {
+                validate_undo_token("undo_commit_id", &undo_commit_id).map_err(|reason| {
+                    BackendError::Malformed {
+                        path: format!("{}/undo/status", self.project_url()),
+                        reason: self.server.redact(&reason),
+                    }
+                })?;
+                Ok(RemoteUndoStatus::Applied { undo_commit_id })
+            }
+            RemoteUndoStatusResponse::NotApplied => Ok(RemoteUndoStatus::NotApplied),
+        }
+    }
+
+    fn reconcile_uncertain_undo(
+        &self,
+        preview: &RemoteUndoPreview,
+        mapped: BackendError,
+        fall_back_to_mapped: bool,
+    ) -> Result<RemoteUndoOutcome, BackendError> {
+        match self.remote_undo_status_with_timeout(
+            &preview.command_id,
+            &preview.op_id,
+            &preview.preview_token,
+            Some(CONFIRM_TIMEOUT),
+        ) {
+            Ok(RemoteUndoStatus::Applied { undo_commit_id }) => Ok(RemoteUndoOutcome {
+                actor_id: preview.actor_id.clone(),
+                command_id: preview.command_id.clone(),
+                op_id: preview.op_id.clone(),
+                undo_commit_id,
+                preview_token: preview.preview_token.clone(),
+                at: preview.at,
+                changes: preview.changes.clone(),
+                keys: preview.keys.clone(),
+                tasks: preview.tasks.clone(),
+                confirmed_after_lost_reply: true,
+            }),
+            Ok(RemoteUndoStatus::NotApplied) => Err(mapped),
+            Err(status_err)
+                if fall_back_to_mapped && !matches!(status_err, BackendError::Refused(_)) =>
+            {
+                Err(mapped)
+            }
+            Err(_) => Err(uncertain_undo_error(mapped)),
+        }
+    }
+
+    fn classify_undo_error(&self, status: u16, body: &[u8]) -> BackendError {
+        if status == 404 {
+            let parsed = serde_json::from_slice::<ErrorResponse>(body).ok();
+            return match parsed {
+                Some(err) if err.code == ErrorCode::NotFound => BackendError::Unsupported {
+                    capability: "remote undo — update cadet-server".into(),
+                },
+                Some(err) if err.code == ErrorCode::ProjectNotFound => {
+                    self.clear_cached_config();
+                    BackendError::ProjectUnavailable(self.server.one_line(&err.message))
+                }
+                Some(err) => BackendError::Io(self.server.one_line(&err.message)),
+                None => BackendError::Io(self.server.format_fallback_message(404, body)),
+            };
+        }
+        self.classify_error_status(status, body, false)
+    }
+
+    fn parse_undo_keys(
+        &self,
+        path: &str,
+        raw_keys: Vec<String>,
+    ) -> Result<Vec<TaskKey>, BackendError> {
+        raw_keys
+            .into_iter()
+            .map(|raw| {
+                if !cadet_core::is_safe_transfer_key_raw(&raw) {
+                    return Err(BackendError::Malformed {
+                        path: path.into(),
+                        reason: self.server.redact(&format!("invalid task key `{raw}`")),
+                    });
+                }
+                TaskKey::parse(&raw).ok_or_else(|| BackendError::Malformed {
+                    path: path.into(),
+                    reason: self.server.redact(&format!("invalid task key `{raw}`")),
+                })
+            })
+            .collect()
+    }
+
+    fn parse_undo_tasks(
+        &self,
+        path: &str,
+        raw_tasks: Vec<RemoteUndoTaskDto>,
+    ) -> Result<Vec<RemoteUndoTask>, BackendError> {
+        raw_tasks
+            .into_iter()
+            .map(|dto| {
+                if !cadet_core::is_safe_transfer_key_raw(&dto.key) {
+                    return Err(BackendError::Malformed {
+                        path: path.into(),
+                        reason: self
+                            .server
+                            .redact(&format!("invalid task key `{}`", dto.key)),
+                    });
+                }
+                let key = TaskKey::parse(&dto.key).ok_or_else(|| BackendError::Malformed {
+                    path: path.into(),
+                    reason: self
+                        .server
+                        .redact(&format!("invalid task key `{}`", dto.key)),
+                })?;
+                let effect = match dto.effect {
+                    RemoteUndoEffectDto::Removed => RemoteUndoEffect::Removed,
+                    RemoteUndoEffectDto::Restored => RemoteUndoEffect::Restored,
+                    RemoteUndoEffectDto::Changed { values, body } => {
+                        RemoteUndoEffect::Changed { values, body }
+                    }
+                };
+                Ok(RemoteUndoTask {
+                    key,
+                    title: dto.title,
+                    effect,
+                })
+            })
+            .collect()
+    }
+
+    fn parse_remote_undo_preview(
+        &self,
+        payload: RemoteUndoPreviewResponse,
+    ) -> Result<RemoteUndoPreview, BackendError> {
+        let path = format!("{}/undo/preview", self.project_url());
+        let malformed = |reason: String| BackendError::Malformed {
+            path: path.clone(),
+            reason: self.server.redact(&reason),
+        };
+        validate_actor_id(&payload.actor_id).map_err(malformed)?;
+        let command_id = TaskUid::parse(&payload.command_id)
+            .ok_or_else(|| malformed(format!("invalid command_id `{}`", payload.command_id)))?;
+        validate_undo_token("op_id", &payload.op_id).map_err(malformed)?;
+        validate_undo_token("preview_token", &payload.preview_token).map_err(malformed)?;
+        let at = payload
+            .at
+            .parse::<jiff::Timestamp>()
+            .map_err(|err| malformed(format!("invalid timestamp `{}`: {err}", payload.at)))?;
+        let keys = self.parse_undo_keys(&path, payload.keys)?;
+        let tasks = self.parse_undo_tasks(&path, payload.tasks)?;
+        Ok(RemoteUndoPreview {
+            actor_id: payload.actor_id,
+            command_id,
+            op_id: payload.op_id,
+            preview_token: payload.preview_token,
+            at,
+            changes: payload.changes,
+            keys,
+            tasks,
+        })
+    }
+
+    fn parse_remote_undo_outcome(
+        &self,
+        payload: RemoteUndoExecuteResponse,
+        expected: &RemoteUndoPreview,
+    ) -> Result<RemoteUndoOutcome, BackendError> {
+        let path = format!("{}/undo", self.project_url());
+        let malformed = |reason: String| BackendError::Malformed {
+            path: path.clone(),
+            reason: self.server.redact(&reason),
+        };
+        validate_actor_id(&payload.actor_id).map_err(malformed)?;
+        let command_id = TaskUid::parse(&payload.command_id)
+            .ok_or_else(|| malformed(format!("invalid command_id `{}`", payload.command_id)))?;
+        validate_undo_token("op_id", &payload.op_id).map_err(malformed)?;
+        validate_undo_token("undo_commit_id", &payload.undo_commit_id).map_err(malformed)?;
+        validate_undo_token("preview_token", &payload.preview_token).map_err(malformed)?;
+        if payload.actor_id != expected.actor_id
+            || command_id != expected.command_id
+            || payload.op_id != expected.op_id
+            || payload.preview_token != expected.preview_token
+        {
+            return Err(malformed(
+                "undo response did not match the requested preview".into(),
+            ));
+        }
+        let at = payload
+            .at
+            .parse::<jiff::Timestamp>()
+            .map_err(|err| malformed(format!("invalid timestamp `{}`: {err}", payload.at)))?;
+        let keys = self.parse_undo_keys(&path, payload.keys)?;
+        let tasks = self.parse_undo_tasks(&path, payload.tasks)?;
+        Ok(RemoteUndoOutcome {
+            actor_id: payload.actor_id,
+            command_id,
+            op_id: payload.op_id,
+            undo_commit_id: payload.undo_commit_id,
+            preview_token: payload.preview_token,
+            at,
+            changes: payload.changes,
+            keys,
+            tasks,
+            confirmed_after_lost_reply: false,
+        })
+    }
 }
 
 fn encode_path_segment(raw: &str) -> String {
@@ -1671,8 +2088,62 @@ fn is_pre_send_rustls_error(err: &rustls::Error) -> bool {
     )
 }
 
+fn is_definite_pre_lock_undo_503(status: u16, body: &[u8]) -> bool {
+    status == 503
+        && serde_json::from_slice::<ErrorResponse>(body).is_ok_and(|err| {
+            matches!(
+                err.message.as_str(),
+                "the project is busy — try again"
+                    | "the client disconnected before the write started"
+                    | "the project cannot be locked"
+                    | "the server's project configuration cannot be read"
+                    | "the project's configuration cannot be read"
+            )
+        })
+}
+
+fn is_known_pre_apply_undo_503(status: u16, body: &[u8]) -> bool {
+    status == 503
+        && serde_json::from_slice::<ErrorResponse>(body).is_ok_and(|err| {
+            err.code == ErrorCode::Internal
+                && matches!(
+                    err.message.as_str(),
+                    "git is unavailable on the server"
+                        | "the project folder cannot be opened for undo inspection"
+                        | "the project's undo history cannot be read"
+                        | "the project's store is unavailable"
+                        | "transfer state could not be verified for undo"
+                        | "prefix migration state could not be verified for undo"
+                        | "the project configuration could not be read for undo inspection"
+                        | "the project could not be read for undo inspection"
+                        | "transfer records could not be read for undo inspection"
+                        | "the project index could not be read for undo inspection"
+                        | "project dependencies could not be verified for undo"
+                        | "project hierarchy could not be inspected for undo"
+                        | "project hierarchy lock could not be acquired for undo"
+                        | "project hierarchy could not be verified for undo"
+                        | "the project index could not be updated for undo"
+                )
+        })
+}
+
 fn is_uncertain_write_status(status: u16) -> bool {
     status == 500 || (502..=504).contains(&status) || (520..=524).contains(&status)
+}
+
+fn undo_may_have_reached_server(err: &ureq::Error) -> bool {
+    if let ureq::Error::Io(io_err) = err
+        && matches!(
+            io_err.kind(),
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::AddrNotAvailable
+        )
+    {
+        return false;
+    }
+    may_have_reached_server(err)
 }
 
 fn may_have_reached_server(err: &ureq::Error) -> bool {
@@ -1730,6 +2201,13 @@ fn uncertain_put_error(err: BackendError, key: &str) -> BackendError {
 fn uncertain_delete_error(err: BackendError) -> BackendError {
     BackendError::WriteUncertain(format!(
         "{}; the deletion may have been saved — check with `cadet ls`",
+        error_reason(err)
+    ))
+}
+
+fn uncertain_undo_error(err: BackendError) -> BackendError {
+    BackendError::WriteUncertain(format!(
+        "{}; the undo may have been applied — check with `cadet ls`",
         error_reason(err)
     ))
 }
@@ -1833,6 +2311,7 @@ mod tests {
 
         backend.store_cached_config(
             2,
+            2,
             "\"2\"".into(),
             toml_v2.into(),
             cfg_v2,
@@ -1840,8 +2319,32 @@ mod tests {
             Some("0.1.0+2222222".into()),
             Some(true),
             Some(true),
+            Some(true),
         );
         backend.store_cached_config(
+            1,
+            1,
+            "\"1\"".into(),
+            toml_v1.into(),
+            cfg_v1.clone(),
+            Some(StorageKind::Sqlite),
+            Some("0.1.0+1111111".into()),
+            Some(false),
+            Some(false),
+            Some(false),
+        );
+
+        {
+            let guard = backend.config_cache.read().unwrap();
+            let cached = guard.as_ref().unwrap();
+            assert_eq!(cached.version, 2);
+            assert_eq!(cached.toml, toml_v2);
+            assert_eq!(cached.config.name, "V2");
+            assert_eq!(cached.supports_remote_undo, Some(true));
+        }
+
+        backend.store_cached_config(
+            3,
             1,
             "\"1\"".into(),
             toml_v1.into(),
@@ -1850,13 +2353,14 @@ mod tests {
             Some("0.1.0+1111111".into()),
             Some(false),
             Some(false),
+            Some(false),
         );
-
         let guard = backend.config_cache.read().unwrap();
         let cached = guard.as_ref().unwrap();
-        assert_eq!(cached.version, 2);
-        assert_eq!(cached.toml, toml_v2);
-        assert_eq!(cached.config.name, "V2");
+        assert_eq!(cached.version, 1);
+        assert_eq!(cached.toml, toml_v1);
+        assert_eq!(cached.config.name, "V1");
+        assert_eq!(cached.supports_remote_undo, Some(false));
     }
 
     fn sample_task(updated_ms: i64, owner: &str, state: &str) -> Task {

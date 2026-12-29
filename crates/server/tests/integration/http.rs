@@ -1,9 +1,11 @@
 use cadet_core::{Priority, Revision, Task, TaskKey, TaskUid};
 use cadet_remote_protocol::{
-    ActorKindDto, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse, HealthResponse,
-    IdentityResponse, NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto,
-    PutTaskRequest, PutTaskResponse, ScanResponse, StorageKind, TaskDto, TransferLookupResponse,
-    UnownedResponse, UpdateProjectConfigRequest, VERSION_HEADER,
+    ActorKindDto, COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
+    HealthResponse, IdentityResponse, NextKeyRequest, NextKeyResponse, ProjectConfigResponse,
+    ProjectSummaryDto, PutTaskRequest, PutTaskResponse, RemoteUndoExecuteRequest,
+    RemoteUndoExecuteResponse, RemoteUndoPreviewResponse, RemoteUndoStatusResponse, ScanResponse,
+    StorageKind, TaskDto, TransferLookupResponse, UnownedResponse, UpdateProjectConfigRequest,
+    VERSION_HEADER,
 };
 use cadet_server::auth::{ActorKind, AuthRegistry, IdentitiesPolicy, IdentityRule};
 use cadet_server::config::{resolve_bind, resolve_token};
@@ -1285,6 +1287,13 @@ async fn assert_project_looks_absent(
     })
     .unwrap();
 
+    let dummy_undo = serde_json::to_string(&RemoteUndoExecuteRequest {
+        command_id: uid.as_str().to_string(),
+        op_id: "0123456789abcdef".into(),
+        preview_token: "fedcba9876543210".into(),
+    })
+    .unwrap();
+
     for (method, path, body) in [
         ("GET", format!("/v1/projects/{project}/config"), ""),
         (
@@ -1315,9 +1324,35 @@ async fn assert_project_looks_absent(
         ),
         ("GET", format!("/v1/projects/{project}/unowned"), ""),
         ("GET", format!("/v1/projects/{project}/transfers/PRV-1"), ""),
+        ("POST", format!("/v1/projects/{project}/undo/preview"), ""),
+        (
+            "POST",
+            format!("/v1/projects/{project}/undo"),
+            dummy_undo.as_str(),
+        ),
+        (
+            "GET",
+            format!(
+                "/v1/projects/{project}/undo/status?command_id={}&op_id=0123456789abcdef&preview_token=fedcba9876543210",
+                uid.as_str()
+            ),
+            "",
+        ),
     ] {
         let resp = send(addr, method, &path, auth, body).await;
         assert_eq!(resp.status, 404, "{method} {path}: {}", resp.body);
+        if path.contains("/undo") {
+            assert_eq!(
+                resp.header("vary"),
+                Some("Authorization"),
+                "{method} {path}"
+            );
+            assert_eq!(
+                resp.header("cache-control"),
+                Some("no-store"),
+                "{method} {path}"
+            );
+        }
         let err: ErrorResponse = resp.json();
         assert_eq!(
             err.code,
@@ -2736,4 +2771,939 @@ async fn identity_endpoint_and_legacy_client_outbox_gate_on_configured_server() 
     assert_eq!(bound_bot_cfg.status, 200);
     let parsed_bot: ProjectConfigResponse = bound_bot_cfg.json();
     assert!(parsed_bot.checks_operations);
+    assert!(!parsed_bot.supports_remote_undo);
+    assert!(parsed_bound_alice.supports_remote_undo);
+    assert!(!parsed_shared.supports_remote_undo);
+    assert_ne!(bound_bot_cfg.header("etag"), Some(alice_etag.as_str()));
+
+    let shared_bearer = format!("Bearer {TEST_TOKEN}");
+    for auth_header in ["Bearer bot-token-secret", shared_bearer.as_str()] {
+        let cross_token_cfg = send(
+            addr,
+            "GET",
+            "/v1/projects/work/config?identity_bound=true",
+            &[
+                ("Authorization", auth_header),
+                ("If-None-Match", &alice_etag),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(cross_token_cfg.status, 200, "{}", cross_token_cfg.body);
+        assert_eq!(cross_token_cfg.header("vary"), Some("Authorization"));
+        let parsed: ProjectConfigResponse = cross_token_cfg.json();
+        assert!(!parsed.supports_remote_undo);
+    }
+}
+
+#[tokio::test]
+async fn remote_undo_endpoints_enforce_identity_storage_headers_and_conflict_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let work_dir = dir.path().join("work");
+    let localdb_dir = dir.path().join("localdb");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::create_dir_all(&localdb_dir).unwrap();
+    std::fs::write(work_dir.join("project.toml"), project_config("work", false)).unwrap();
+    let localdb_cfg =
+        project_config("localdb", false).replace("prefix = \"WRK\"", "prefix = \"LDB\"");
+    std::fs::write(localdb_dir.join("localdb.toml"), &localdb_cfg).unwrap();
+    let localdb_path = localdb_dir.join("localdb.db");
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[projects.work]\nbackend = \"markdown\"\npath = \"{}\"\n\n\
+             [projects.localdb]\nbackend = \"local-db\"\npath = \"{}\"\n",
+            work_dir.display(),
+            localdb_path.display()
+        ),
+    )
+    .unwrap();
+    {
+        let reg = cadet_registry::Registry::load_existing(home.clone()).unwrap();
+        let proj = reg.find("localdb").unwrap();
+        cadet_backend_local_db::LocalDbBackend::initialize(&proj.place().unwrap()).unwrap();
+    }
+
+    let policy = IdentitiesPolicy {
+        retired: vec![],
+        identities: vec![
+            IdentityRule {
+                id: "alice".into(),
+                kind: ActorKind::Individual,
+                token_envs: vec!["TOK_ALICE_LAPTOP".into(), "TOK_ALICE_DESKTOP".into()],
+            },
+            IdentityRule {
+                id: "bob".into(),
+                kind: ActorKind::Individual,
+                token_envs: vec!["TOK_BOB".into()],
+            },
+            IdentityRule {
+                id: "sync-bot".into(),
+                kind: ActorKind::Automated,
+                token_envs: vec!["TOK_BOT".into()],
+            },
+        ],
+    };
+    let auth = AuthRegistry::from_policy(Some(TEST_TOKEN), &policy, |k| match k {
+        "TOK_ALICE_LAPTOP" => Some("alice-laptop-secret".into()),
+        "TOK_ALICE_DESKTOP" => Some("alice-desktop-secret".into()),
+        "TOK_BOB" => Some("bob-secret".into()),
+        "TOK_BOT" => Some("bot-secret".into()),
+        _ => None,
+    })
+    .unwrap();
+
+    let storage: Arc<dyn Storage> = Arc::new(ConfiguredStorage::open(home.clone(), None).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(AppState::with_auth(storage, auth, 2 * 1024 * 1024));
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let alice_laptop = [("Authorization", "Bearer alice-laptop-secret")];
+    let alice_desktop = [("Authorization", "Bearer alice-desktop-secret")];
+    let bob = [("Authorization", "Bearer bob-secret")];
+    let bot = [("Authorization", "Bearer bot-secret")];
+    let shared_hdr = format!("Bearer {TEST_TOKEN}");
+    let shared = [("Authorization", shared_hdr.as_str())];
+
+    let md_alice_cfg = send(
+        addr,
+        "GET",
+        "/v1/projects/work/config?identity_bound=true",
+        &alice_laptop,
+        "",
+    )
+    .await;
+    assert_eq!(md_alice_cfg.status, 200);
+    assert!(
+        md_alice_cfg
+            .json::<ProjectConfigResponse>()
+            .supports_remote_undo
+    );
+
+    let ldb_alice_cfg = send(
+        addr,
+        "GET",
+        "/v1/projects/localdb/config?identity_bound=true",
+        &alice_laptop,
+        "",
+    )
+    .await;
+    assert_eq!(ldb_alice_cfg.status, 200);
+    assert!(
+        !ldb_alice_cfg
+            .json::<ProjectConfigResponse>()
+            .supports_remote_undo
+    );
+
+    for (label, headers) in [
+        ("alice", alice_laptop.as_slice()),
+        ("bot", bot.as_slice()),
+        ("shared", shared.as_slice()),
+    ] {
+        let resp = send(
+            addr,
+            "POST",
+            "/v1/projects/localdb/undo/preview",
+            headers,
+            "",
+        )
+        .await;
+        assert_eq!(resp.status, 409, "{label}: {}", resp.body);
+        assert_eq!(resp.header("vary"), Some("Authorization"));
+        assert_eq!(resp.header("cache-control"), Some("no-store"));
+        let err: ErrorResponse = resp.json();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(
+            err.message.contains("Markdown-backed"),
+            "{label}: {}",
+            err.message
+        );
+    }
+
+    let dummy_exec_body = serde_json::to_string(&RemoteUndoExecuteRequest {
+        command_id: TaskUid::generate().as_str().to_string(),
+        op_id: "0123456789abcdef".into(),
+        preview_token: "fedcba9876543210".into(),
+    })
+    .unwrap();
+    let dummy_status_path = format!(
+        "/v1/projects/work/undo/status?command_id={}&op_id=0123456789abcdef&preview_token=fedcba9876543210",
+        TaskUid::generate().as_str()
+    );
+    let missing_status_path = format!(
+        "/v1/projects/never-existed/undo/status?command_id={}&op_id=0123456789abcdef&preview_token=fedcba9876543210",
+        TaskUid::generate().as_str()
+    );
+
+    for (label, headers) in [
+        ("alice", alice_laptop.as_slice()),
+        ("bot", bot.as_slice()),
+        ("shared", shared.as_slice()),
+    ] {
+        for (method, path, body) in [
+            ("POST", "/v1/projects/never-existed/undo/preview", ""),
+            (
+                "POST",
+                "/v1/projects/never-existed/undo",
+                dummy_exec_body.as_str(),
+            ),
+            ("GET", missing_status_path.as_str(), ""),
+        ] {
+            let resp = send(addr, method, path, headers, body).await;
+            assert_eq!(resp.status, 404, "{label} {method} {path}: {}", resp.body);
+            assert_eq!(resp.header("vary"), Some("Authorization"));
+            assert_eq!(resp.header("cache-control"), Some("no-store"));
+            assert_eq!(
+                resp.json::<ErrorResponse>().code,
+                ErrorCode::ProjectNotFound
+            );
+        }
+    }
+
+    for (label, headers, expected_substr) in [
+        ("shared", shared.as_slice(), "shared logins"),
+        ("bot", bot.as_slice(), "automated"),
+    ] {
+        for (method, path, body) in [
+            ("POST", "/v1/projects/work/undo/preview", ""),
+            ("POST", "/v1/projects/work/undo", dummy_exec_body.as_str()),
+            ("GET", dummy_status_path.as_str(), ""),
+        ] {
+            let resp = send(addr, method, path, headers, body).await;
+            assert_eq!(resp.status, 409, "{label} {method} {path}: {}", resp.body);
+            assert_eq!(resp.header("vary"), Some("Authorization"));
+            assert_eq!(resp.header("cache-control"), Some("no-store"));
+            assert!(
+                resp.json::<ErrorResponse>()
+                    .message
+                    .contains(expected_substr),
+                "{label} {method} {path}: {}",
+                resp.body
+            );
+        }
+    }
+
+    let force_body = serde_json::json!({
+        "command_id": TaskUid::generate().as_str(),
+        "op_id": "abc123",
+        "preview_token": "def456",
+        "force": true,
+    })
+    .to_string();
+    let force_resp = send(
+        addr,
+        "POST",
+        "/v1/projects/work/undo",
+        &alice_laptop,
+        &force_body,
+    )
+    .await;
+    assert_eq!(force_resp.status, 400, "{}", force_resp.body);
+    assert_eq!(force_resp.header("vary"), Some("Authorization"));
+    assert_eq!(force_resp.header("cache-control"), Some("no-store"));
+
+    let bad_status = send(
+        addr,
+        "GET",
+        "/v1/projects/work/undo/status?command_id=bad&op_id=abc&preview_token=def",
+        &alice_laptop,
+        "",
+    )
+    .await;
+    assert_eq!(bad_status.status, 400, "{}", bad_status.body);
+    assert_eq!(bad_status.header("vary"), Some("Authorization"));
+    assert_eq!(bad_status.header("cache-control"), Some("no-store"));
+
+    let put_task = |uid: &TaskUid, num: u32, title: &str, expected: Option<String>| {
+        serde_json::to_string(&PutTaskRequest {
+            task: TaskDto {
+                uid: uid.as_str().to_string(),
+                key: format!("WRK-{num}"),
+                title: title.into(),
+                state: "todo".into(),
+                created: "2026-01-01T00:00:00Z".into(),
+                updated: "2026-01-01T00:00:00Z".into(),
+                due: None,
+                priority: cadet_remote_protocol::PriorityDto::Normal,
+                priority_name: None,
+                tags: vec![],
+                renumbered_from: None,
+                possible_duplicate_of: None,
+                depends_on: vec![],
+                parent: None,
+                has_hidden_sub_tasks: false,
+                fields: BTreeMap::new(),
+                body: String::new(),
+            },
+            expected_revision: expected,
+            operation: Some(cadet_remote_protocol::WriteOperationDto::Edit),
+            normalize_due_spelling: false,
+            set: std::collections::BTreeSet::new(),
+            transfer_from: None,
+            parent_aware: false,
+            allow_open_sub_tasks: false,
+        })
+        .unwrap()
+    };
+
+    let u1 = TaskUid::generate();
+    let u2 = TaskUid::generate();
+    let n1: NextKeyResponse = send(
+        addr,
+        "POST",
+        "/v1/projects/work/next-key",
+        &alice_laptop,
+        &serde_json::to_string(&NextKeyRequest {
+            prefix: "WRK".into(),
+        })
+        .unwrap(),
+    )
+    .await
+    .json();
+    let seed = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{}", u1.as_str()),
+        &alice_laptop,
+        &put_task(&u1, n1.number, "Initial", None),
+    )
+    .await;
+    assert_eq!(seed.status, 200, "{}", seed.body);
+    let rev1 = seed.json::<PutTaskResponse>().revision;
+
+    let cmd_edit = TaskUid::generate();
+    let edit_headers = [
+        ("Authorization", "Bearer alice-laptop-secret"),
+        (COMMAND_HEADER, cmd_edit.as_str()),
+    ];
+    let edited = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{}", u1.as_str()),
+        &edit_headers,
+        &put_task(&u1, n1.number, "Alice edit", Some(rev1)),
+    )
+    .await;
+    assert_eq!(edited.status, 200, "{}", edited.body);
+    let rev2 = edited.json::<PutTaskResponse>().revision;
+
+    let bob_preview = send(addr, "POST", "/v1/projects/work/undo/preview", &bob, "").await;
+    assert_eq!(bob_preview.status, 409, "{}", bob_preview.body);
+    assert!(
+        bob_preview
+            .json::<ErrorResponse>()
+            .message
+            .contains("nothing to undo"),
+        "{}",
+        bob_preview.body
+    );
+
+    let preview_resp = send(
+        addr,
+        "POST",
+        "/v1/projects/work/undo/preview",
+        &alice_desktop,
+        "",
+    )
+    .await;
+    assert_eq!(preview_resp.status, 200, "{}", preview_resp.body);
+    assert_eq!(preview_resp.header("vary"), Some("Authorization"));
+    assert_eq!(preview_resp.header("cache-control"), Some("no-store"));
+    let preview: RemoteUndoPreviewResponse = preview_resp.json();
+    assert_eq!(preview.actor_id, "alice");
+    assert_eq!(preview.command_id, cmd_edit.as_str());
+    assert_eq!(preview.keys, vec!["WRK-1"]);
+
+    let status_before = send(
+        addr,
+        "GET",
+        &format!(
+            "/v1/projects/work/undo/status?command_id={}&op_id={}&preview_token={}",
+            preview.command_id, preview.op_id, preview.preview_token
+        ),
+        &alice_desktop,
+        "",
+    )
+    .await;
+    assert_eq!(status_before.status, 200, "{}", status_before.body);
+    assert_eq!(status_before.header("vary"), Some("Authorization"));
+    assert_eq!(status_before.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        status_before.json::<RemoteUndoStatusResponse>(),
+        RemoteUndoStatusResponse::NotApplied
+    );
+
+    let n2: NextKeyResponse = send(
+        addr,
+        "POST",
+        "/v1/projects/work/next-key",
+        &bob,
+        &serde_json::to_string(&NextKeyRequest {
+            prefix: "WRK".into(),
+        })
+        .unwrap(),
+    )
+    .await
+    .json();
+    let bob_unrelated = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{}", u2.as_str()),
+        &bob,
+        &put_task(&u2, n2.number, "Bob separate task", None),
+    )
+    .await;
+    assert_eq!(bob_unrelated.status, 200, "{}", bob_unrelated.body);
+
+    let bob_intervening = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{}", u1.as_str()),
+        &bob,
+        &put_task(&u1, n1.number, "Bob changed it", Some(rev2)),
+    )
+    .await;
+    assert_eq!(bob_intervening.status, 200, "{}", bob_intervening.body);
+    let rev3 = bob_intervening.json::<PutTaskResponse>().revision;
+
+    let exec_stale = send(
+        addr,
+        "POST",
+        "/v1/projects/work/undo",
+        &alice_desktop,
+        &serde_json::to_string(&RemoteUndoExecuteRequest {
+            command_id: preview.command_id.clone(),
+            op_id: preview.op_id.clone(),
+            preview_token: preview.preview_token.clone(),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(exec_stale.status, 409, "{}", exec_stale.body);
+    assert_eq!(exec_stale.header("vary"), Some("Authorization"));
+    assert_eq!(exec_stale.header("cache-control"), Some("no-store"));
+    let still_bob: GetTaskResponse = send(
+        addr,
+        "GET",
+        &format!("/v1/projects/work/tasks/{}", u1.as_str()),
+        &alice_desktop,
+        "",
+    )
+    .await
+    .json();
+    assert_eq!(still_bob.task.title, "Bob changed it");
+
+    let edit_again = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{}", u1.as_str()),
+        &alice_laptop,
+        &put_task(&u1, 1, "Alice second edit", Some(rev3)),
+    )
+    .await;
+    assert_eq!(edit_again.status, 200, "{}", edit_again.body);
+
+    let preview2: RemoteUndoPreviewResponse = send(
+        addr,
+        "POST",
+        "/v1/projects/work/undo/preview",
+        &alice_desktop,
+        "",
+    )
+    .await
+    .json();
+    let exec_body2 = serde_json::to_string(&RemoteUndoExecuteRequest {
+        command_id: preview2.command_id.clone(),
+        op_id: preview2.op_id.clone(),
+        preview_token: preview2.preview_token.clone(),
+    })
+    .unwrap();
+    let exec_ok = send(
+        addr,
+        "POST",
+        "/v1/projects/work/undo",
+        &alice_desktop,
+        &exec_body2,
+    )
+    .await;
+    assert_eq!(exec_ok.status, 200, "{}", exec_ok.body);
+    assert_eq!(exec_ok.header("vary"), Some("Authorization"));
+    assert_eq!(exec_ok.header("cache-control"), Some("no-store"));
+    let outcome: RemoteUndoExecuteResponse = exec_ok.json();
+    assert_eq!(outcome.actor_id, "alice");
+    assert_eq!(outcome.command_id, preview2.command_id);
+    assert!(!outcome.undo_commit_id.is_empty());
+
+    let reverted: GetTaskResponse = send(
+        addr,
+        "GET",
+        &format!("/v1/projects/work/tasks/{}", u1.as_str()),
+        &alice_desktop,
+        "",
+    )
+    .await
+    .json();
+    assert_eq!(reverted.task.title, "Bob changed it");
+
+    let status_after = send(
+        addr,
+        "GET",
+        &format!(
+            "/v1/projects/work/undo/status?command_id={}&op_id={}&preview_token={}",
+            preview2.command_id, preview2.op_id, preview2.preview_token
+        ),
+        &alice_desktop,
+        "",
+    )
+    .await;
+    assert_eq!(status_after.status, 200, "{}", status_after.body);
+    assert_eq!(
+        status_after.json::<RemoteUndoStatusResponse>(),
+        RemoteUndoStatusResponse::Applied {
+            undo_commit_id: outcome.undo_commit_id.clone(),
+        }
+    );
+
+    let repeat_exec = send(
+        addr,
+        "POST",
+        "/v1/projects/work/undo",
+        &alice_desktop,
+        &exec_body2,
+    )
+    .await;
+    assert_eq!(repeat_exec.status, 409, "{}", repeat_exec.body);
+    assert!(
+        repeat_exec
+            .json::<ErrorResponse>()
+            .message
+            .contains("already undone"),
+        "{}",
+        repeat_exec.body
+    );
+
+    let del_resp = send(
+        addr,
+        "DELETE",
+        &format!(
+            "/v1/projects/work/tasks/{}?expected_revision={}",
+            u1.as_str(),
+            reverted.revision
+        ),
+        &alice_laptop,
+        "",
+    )
+    .await;
+    assert_eq!(del_resp.status, 204, "{}", del_resp.body);
+
+    let u3 = TaskUid::generate();
+    let n3: NextKeyResponse = send(
+        addr,
+        "POST",
+        "/v1/projects/work/next-key",
+        &shared,
+        &serde_json::to_string(&NextKeyRequest {
+            prefix: "WRK".into(),
+        })
+        .unwrap(),
+    )
+    .await
+    .json();
+    let shared_put = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{}", u3.as_str()),
+        &shared,
+        &put_task(&u3, n3.number, "Shared write", None),
+    )
+    .await;
+    assert_eq!(shared_put.status, 200, "{}", shared_put.body);
+    let shared_rev = shared_put.json::<PutTaskResponse>().revision;
+    let bot_put = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{}", u3.as_str()),
+        &bot,
+        &put_task(&u3, n3.number, "Bot write", Some(shared_rev)),
+    )
+    .await;
+    assert_eq!(bot_put.status, 200, "{}", bot_put.body);
+    let alice_still_sees_own_delete: RemoteUndoPreviewResponse = send(
+        addr,
+        "POST",
+        "/v1/projects/work/undo/preview",
+        &alice_desktop,
+        "",
+    )
+    .await
+    .json();
+    assert_eq!(alice_still_sees_own_delete.keys, vec!["WRK-1"]);
+
+    let rotated_policy = IdentitiesPolicy {
+        retired: vec![],
+        identities: vec![IdentityRule {
+            id: "alice".into(),
+            kind: ActorKind::Individual,
+            token_envs: vec!["TOK_ALICE_ROTATED".into()],
+        }],
+    };
+    let rotated_auth = AuthRegistry::from_policy(None, &rotated_policy, |k| match k {
+        "TOK_ALICE_ROTATED" => Some("alice-rotated-secret".into()),
+        _ => None,
+    })
+    .unwrap();
+    let rotated_storage: Arc<dyn Storage> = Arc::new(ConfiguredStorage::open(home, None).unwrap());
+    let rotated_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rotated_addr = rotated_listener.local_addr().unwrap();
+    let rotated_router = build_router(AppState::with_auth(
+        rotated_storage,
+        rotated_auth,
+        2 * 1024 * 1024,
+    ));
+    tokio::spawn(async move {
+        axum::serve(rotated_listener, rotated_router).await.unwrap();
+    });
+
+    let revoked = send(
+        rotated_addr,
+        "POST",
+        "/v1/projects/work/undo/preview",
+        &alice_laptop,
+        "",
+    )
+    .await;
+    assert_eq!(revoked.status, 401);
+    assert_eq!(revoked.header("vary"), Some("Authorization"));
+    assert_eq!(revoked.header("cache-control"), Some("no-store"));
+
+    let alice_rotated = [("Authorization", "Bearer alice-rotated-secret")];
+    let del_preview: RemoteUndoPreviewResponse = send(
+        rotated_addr,
+        "POST",
+        "/v1/projects/work/undo/preview",
+        &alice_rotated,
+        "",
+    )
+    .await
+    .json();
+    assert_eq!(del_preview.actor_id, "alice");
+    assert_eq!(del_preview.keys, vec!["WRK-1"]);
+
+    let restore_resp = send(
+        rotated_addr,
+        "POST",
+        "/v1/projects/work/undo",
+        &alice_rotated,
+        &serde_json::to_string(&RemoteUndoExecuteRequest {
+            command_id: del_preview.command_id.clone(),
+            op_id: del_preview.op_id.clone(),
+            preview_token: del_preview.preview_token.clone(),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(restore_resp.status, 200, "{}", restore_resp.body);
+    let restored: GetTaskResponse = send(
+        rotated_addr,
+        "GET",
+        &format!("/v1/projects/work/tasks/{}", u1.as_str()),
+        &alice_rotated,
+        "",
+    )
+    .await
+    .json();
+    assert_eq!(restored.task.title, "Bob changed it");
+
+    let bob_still_there: GetTaskResponse = send(
+        rotated_addr,
+        "GET",
+        &format!("/v1/projects/work/tasks/{}", u2.as_str()),
+        &alice_rotated,
+        "",
+    )
+    .await
+    .json();
+    assert_eq!(bob_still_there.task.title, "Bob separate task");
+    let bot_still_there: GetTaskResponse = send(
+        rotated_addr,
+        "GET",
+        &format!("/v1/projects/work/tasks/{}", u3.as_str()),
+        &alice_rotated,
+        "",
+    )
+    .await
+    .json();
+    assert_eq!(bot_still_there.task.title, "Bot write");
+
+    let sqlite_storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_in_memory(60).unwrap());
+    let sqlite_addr = spawn_server(sqlite_storage, 2 * 1024 * 1024).await;
+    let create_sql = send(
+        sqlite_addr,
+        "POST",
+        "/v1/projects",
+        &shared,
+        &serde_json::to_string(&CreateProjectRequest {
+            id: "sqlproj".into(),
+            config_toml: project_config("sqlproj", false),
+            force: false,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(create_sql.status, 201, "{}", create_sql.body);
+    let sql_preview = send(
+        sqlite_addr,
+        "POST",
+        "/v1/projects/sqlproj/undo/preview",
+        &shared,
+        "",
+    )
+    .await;
+    assert_eq!(sql_preview.status, 409, "{}", sql_preview.body);
+    assert!(
+        sql_preview
+            .json::<ErrorResponse>()
+            .message
+            .contains("Markdown-backed"),
+        "{}",
+        sql_preview.body
+    );
+    let sql_missing = send(
+        sqlite_addr,
+        "POST",
+        "/v1/projects/missing/undo/preview",
+        &shared,
+        "",
+    )
+    .await;
+    assert_eq!(sql_missing.status, 404, "{}", sql_missing.body);
+    assert_eq!(
+        sql_missing.json::<ErrorResponse>().code,
+        ErrorCode::ProjectNotFound
+    );
+}
+
+#[tokio::test]
+async fn remote_undo_http_preview_and_confirm_respect_markdown_task_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let base_cfg = project_config("work", false);
+    std::fs::write(work_dir.join("project.toml"), &base_cfg).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[projects.work]\nbackend = \"markdown\"\npath = \"{}\"\n",
+            work_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let policy = IdentitiesPolicy {
+        retired: vec![],
+        identities: vec![IdentityRule {
+            id: "alice".into(),
+            kind: ActorKind::Individual,
+            token_envs: vec!["TOK_ALICE".into()],
+        }],
+    };
+    let auth = AuthRegistry::from_policy(None, &policy, |k| match k {
+        "TOK_ALICE" => Some("alice-filter-secret".into()),
+        _ => None,
+    })
+    .unwrap();
+
+    let storage: Arc<dyn Storage> = Arc::new(ConfiguredStorage::open(home, None).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(AppState::with_auth(storage, auth, 2 * 1024 * 1024));
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let alice = [("Authorization", "Bearer alice-filter-secret")];
+    let put_body = |uid: &TaskUid, num: u32, title: &str, state: &str, expected: Option<String>| {
+        serde_json::to_string(&PutTaskRequest {
+            task: TaskDto {
+                uid: uid.as_str().to_string(),
+                key: format!("WRK-{num}"),
+                title: title.into(),
+                state: state.into(),
+                created: "2026-01-01T00:00:00Z".into(),
+                updated: "2026-01-01T00:00:00Z".into(),
+                due: None,
+                priority: cadet_remote_protocol::PriorityDto::Normal,
+                priority_name: None,
+                tags: vec![],
+                renumbered_from: None,
+                possible_duplicate_of: None,
+                depends_on: vec![],
+                parent: None,
+                has_hidden_sub_tasks: false,
+                fields: BTreeMap::new(),
+                body: String::new(),
+            },
+            expected_revision: expected,
+            operation: Some(cadet_remote_protocol::WriteOperationDto::Edit),
+            normalize_due_spelling: false,
+            set: std::collections::BTreeSet::from(["state".to_string()]),
+            transfer_from: None,
+            parent_aware: false,
+            allow_open_sub_tasks: false,
+        })
+        .unwrap()
+    };
+
+    let u_vis = TaskUid::generate();
+    let u_hid = TaskUid::generate();
+    let n_vis: NextKeyResponse = send(
+        addr,
+        "POST",
+        "/v1/projects/work/next-key",
+        &alice,
+        &serde_json::to_string(&NextKeyRequest {
+            prefix: "WRK".into(),
+        })
+        .unwrap(),
+    )
+    .await
+    .json();
+    let rev_vis = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{}", u_vis.as_str()),
+        &alice,
+        &put_body(&u_vis, n_vis.number, "visible", "todo", None),
+    )
+    .await
+    .json::<PutTaskResponse>()
+    .revision;
+
+    let n_hid: NextKeyResponse = send(
+        addr,
+        "POST",
+        "/v1/projects/work/next-key",
+        &alice,
+        &serde_json::to_string(&NextKeyRequest {
+            prefix: "WRK".into(),
+        })
+        .unwrap(),
+    )
+    .await
+    .json();
+    let rev_hid = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{}", u_hid.as_str()),
+        &alice,
+        &put_body(&u_hid, n_hid.number, "hidden", "todo", None),
+    )
+    .await
+    .json::<PutTaskResponse>()
+    .revision;
+
+    let cmd = TaskUid::generate();
+    let alice_cmd = [
+        ("Authorization", "Bearer alice-filter-secret"),
+        ("X-Cadet-Command", cmd.as_str()),
+    ];
+    let edit_vis = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{}", u_vis.as_str()),
+        &alice_cmd,
+        &put_body(&u_vis, n_vis.number, "visible", "doing", Some(rev_vis)),
+    )
+    .await;
+    assert_eq!(edit_vis.status, 200, "{}", edit_vis.body);
+    let edit_hid = send(
+        addr,
+        "PUT",
+        &format!("/v1/projects/work/tasks/{}", u_hid.as_str()),
+        &alice_cmd,
+        &put_body(&u_hid, n_hid.number, "hidden", "doing", Some(rev_hid)),
+    )
+    .await;
+    assert_eq!(edit_hid.status, 200, "{}", edit_hid.body);
+
+    let preview_resp = send(addr, "POST", "/v1/projects/work/undo/preview", &alice, "").await;
+    assert_eq!(preview_resp.status, 200, "{}", preview_resp.body);
+    let preview: RemoteUndoPreviewResponse = preview_resp.json();
+    assert_eq!(preview.command_id, cmd.as_str());
+
+    let hidden_path = work_dir.join("hidden.md");
+    let hidden_bytes = std::fs::read(&hidden_path).unwrap();
+    let hidden_mtime = std::fs::metadata(&hidden_path).unwrap().modified().unwrap();
+    let exec_body = serde_json::to_string(&RemoteUndoExecuteRequest {
+        command_id: preview.command_id.clone(),
+        op_id: preview.op_id.clone(),
+        preview_token: preview.preview_token.clone(),
+    })
+    .unwrap();
+
+    for filter_line in ["exclude = [\"hidden.md\"]", "include = [\"visible.md\"]"] {
+        std::fs::write(
+            work_dir.join("project.toml"),
+            base_cfg.replace("[tasks]\n", &format!("[tasks]\n{filter_line}\n")),
+        )
+        .unwrap();
+
+        let p_err = send(addr, "POST", "/v1/projects/work/undo/preview", &alice, "").await;
+        assert_eq!(p_err.status, 409, "{filter_line}: {}", p_err.body);
+        assert_eq!(p_err.header("vary"), Some("Authorization"));
+        assert_eq!(p_err.header("cache-control"), Some("no-store"));
+        let p_msg = p_err.json::<ErrorResponse>().message;
+        assert!(
+            p_msg.contains("excluded by the project's task filters"),
+            "{p_msg}"
+        );
+        assert!(!p_msg.contains("hidden.md"), "{p_msg}");
+
+        let e_err = send(addr, "POST", "/v1/projects/work/undo", &alice, &exec_body).await;
+        assert_eq!(e_err.status, 409, "{filter_line}: {}", e_err.body);
+        assert_eq!(e_err.header("vary"), Some("Authorization"));
+        assert_eq!(e_err.header("cache-control"), Some("no-store"));
+        let e_msg = e_err.json::<ErrorResponse>().message;
+        assert!(
+            e_msg.contains("excluded by the project's task filters"),
+            "{e_msg}"
+        );
+        assert!(!e_msg.contains("hidden.md"), "{e_msg}");
+        assert_eq!(std::fs::read(&hidden_path).unwrap(), hidden_bytes);
+        assert_eq!(
+            std::fs::metadata(&hidden_path).unwrap().modified().unwrap(),
+            hidden_mtime
+        );
+    }
+
+    std::fs::write(work_dir.join("project.toml"), &base_cfg).unwrap();
+    let exec_ok = send(addr, "POST", "/v1/projects/work/undo", &alice, &exec_body).await;
+    assert_eq!(exec_ok.status, 200, "{}", exec_ok.body);
+    let vis_after: GetTaskResponse = send(
+        addr,
+        "GET",
+        &format!("/v1/projects/work/tasks/{}", u_vis.as_str()),
+        &alice,
+        "",
+    )
+    .await
+    .json();
+    let hid_after: GetTaskResponse = send(
+        addr,
+        "GET",
+        &format!("/v1/projects/work/tasks/{}", u_hid.as_str()),
+        &alice,
+        "",
+    )
+    .await
+    .json();
+    assert_eq!(vis_after.task.state, "todo");
+    assert_eq!(hid_after.task.state, "todo");
 }

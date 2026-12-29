@@ -1,5 +1,6 @@
 use cadet_backend_remote::{
-    ListedProject, RemoteBackend, RemoteServer, ServerListing, StorageKind,
+    ListedProject, RemoteBackend, RemoteServer, RemoteUndoPreview, RemoteUndoStatus, ServerListing,
+    StorageKind,
 };
 use cadet_core::conformance;
 use cadet_core::{
@@ -840,6 +841,7 @@ fn config_304_preserves_storage_and_updates_or_clears_server_version() {
         supports_transfer: false,
         supports_custom_priorities: false,
         supports_parent: false,
+        supports_remote_undo: false,
     })
     .unwrap();
     let (url, handle) = spawn_scripted_http(vec![
@@ -981,4 +983,552 @@ fn remote_server_identity_and_etag_handle_new_and_old_servers() {
         "{:?}",
         requests[1]
     );
+}
+
+#[test]
+fn remote_undo_client_flow_older_server_and_lost_reply_recovery() {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "cadet-remote-undo-{}",
+        TaskUid::generate().as_str()
+    )));
+    let home = dir.0.join("home");
+    let work_dir = dir.0.join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::write(
+        work_dir.join("project.toml"),
+        project_toml(
+            "work",
+            "WRK",
+            "\n[[fields]]\nname = \"owner\"\ntype = \"str\"\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[projects.work]\nbackend = \"markdown\"\npath = \"{}\"\n",
+            work_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server_home = home.clone();
+    let handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let policy = cadet_server::auth::IdentitiesPolicy {
+                retired: vec![],
+                identities: vec![
+                    cadet_server::auth::IdentityRule {
+                        id: "alice".into(),
+                        kind: cadet_server::auth::ActorKind::Individual,
+                        token_envs: vec!["TOK_A1".into(), "TOK_A2".into()],
+                    },
+                    cadet_server::auth::IdentityRule {
+                        id: "sync-bot".into(),
+                        kind: cadet_server::auth::ActorKind::Automated,
+                        token_envs: vec!["TOK_BOT".into()],
+                    },
+                ],
+            };
+            let auth = cadet_server::auth::AuthRegistry::from_policy(
+                Some(TEST_TOKEN),
+                &policy,
+                |k| match k {
+                    "TOK_A1" => Some("alice-dev-1".into()),
+                    "TOK_A2" => Some("alice-dev-2".into()),
+                    "TOK_BOT" => Some("bot-tok".into()),
+                    _ => None,
+                },
+            )
+            .unwrap();
+            let storage = Arc::new(
+                cadet_server::storage::configured::ConfiguredStorage::open(server_home, None)
+                    .unwrap(),
+            );
+            let router = build_router(AppState::with_auth(storage, auth, 2 * 1024 * 1024));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            ready_tx.send(addr).unwrap();
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+    });
+    let base_url = format!("http://{}", ready_rx.recv().unwrap());
+
+    let alice_1 = RemoteBackend::new(&base_url, "work", "alice-dev-1").unwrap();
+    let alice_2 = RemoteBackend::new(&base_url, "work", "alice-dev-2").unwrap();
+    let bot = RemoteBackend::new(&base_url, "work", "bot-tok").unwrap();
+    let shared = RemoteBackend::new(&base_url, "work", TEST_TOKEN).unwrap();
+
+    assert!(alice_1.load_project_supports_remote_undo_fresh().unwrap());
+    assert!(alice_1.supports_remote_undo().unwrap());
+    assert!(!bot.load_project_supports_remote_undo_fresh().unwrap());
+    assert!(!shared.load_project_supports_remote_undo_fresh().unwrap());
+
+    let num = alice_1.allocate_key_number("WRK".into()).unwrap().unwrap();
+    let mut task = make_task("WRK", num, "Initial");
+    let rev1 = alice_1
+        .put(task.clone(), None, PutOptions::default())
+        .unwrap();
+    task.title = "Edited on device 1".into();
+    let cmd = TaskUid::generate();
+    let _rev2 = alice_1
+        .clone()
+        .for_command(cmd.clone())
+        .put(task.clone(), Some(rev1), PutOptions::default())
+        .unwrap();
+
+    let preview = alice_2.preview_remote_undo().unwrap();
+    assert_eq!(preview.actor_id, "alice");
+    assert_eq!(preview.command_id, cmd);
+    assert_eq!(preview.keys, vec![TaskKey::new("WRK", 1)]);
+    assert_eq!(
+        alice_2
+            .remote_undo_status(&preview.command_id, &preview.op_id, &preview.preview_token)
+            .unwrap(),
+        RemoteUndoStatus::NotApplied
+    );
+
+    let outcome = alice_2.execute_remote_undo(&preview).unwrap();
+    assert!(!outcome.confirmed_after_lost_reply);
+    assert_eq!(outcome.command_id, cmd);
+    assert_eq!(
+        alice_2.get(task.uid.clone()).unwrap().unwrap().title,
+        "Initial"
+    );
+    assert_eq!(
+        alice_2
+            .remote_undo_status(&preview.command_id, &preview.op_id, &preview.preview_token)
+            .unwrap(),
+        RemoteUndoStatus::Applied {
+            undo_commit_id: outcome.undo_commit_id,
+        }
+    );
+
+    let _ = shutdown_tx.send(());
+    handle.join().unwrap();
+
+    let sqlite = LiveServer::start();
+    let sql_backend = setup_project(&sqlite, "sql", "");
+    assert!(!sql_backend.supports_remote_undo().unwrap());
+    let sql_err = sql_backend.preview_remote_undo().unwrap_err();
+    assert!(
+        matches!(&sql_err, BackendError::Refused(msg) if msg.contains("Markdown-backed")),
+        "{sql_err:?}"
+    );
+
+    let (old_url, old_handle) = spawn_one_shot_http(
+        "404 Not Found",
+        &[("Content-Type", "application/json")],
+        r#"{"code":"not_found","message":"route not found"}"#,
+    );
+    let old_err = RemoteBackend::new(old_url, "work", TEST_TOKEN)
+        .unwrap()
+        .preview_remote_undo()
+        .unwrap_err();
+    assert!(
+        matches!(&old_err, BackendError::Unsupported { capability } if capability.contains("update cadet-server")),
+        "{old_err:?}"
+    );
+    old_handle.join().unwrap();
+
+    let (proxy_url, proxy_handle) = spawn_one_shot_http(
+        "404 Not Found",
+        &[("Content-Type", "text/html")],
+        "<html>404 Not Found</html>",
+    );
+    let proxy_err = RemoteBackend::new(proxy_url, "work", TEST_TOKEN)
+        .unwrap()
+        .preview_remote_undo()
+        .unwrap_err();
+    assert!(matches!(&proxy_err, BackendError::Io(_)), "{proxy_err:?}");
+    proxy_handle.join().unwrap();
+
+    let sample_preview = RemoteUndoPreview {
+        actor_id: "alice".into(),
+        command_id: TaskUid::generate(),
+        op_id: "0123456789abcdef".into(),
+        preview_token: "fedcba9876543210".into(),
+        at: "2026-12-29T12:00:00Z".parse().unwrap(),
+        changes: vec!["update WRK-1".into()],
+        keys: vec![TaskKey::new("WRK", 1)],
+        tasks: Vec::new(),
+    };
+
+    let (applied_url, applied_handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "502 Bad Gateway".into(),
+            headers: vec![("Content-Type".into(), "text/html".into())],
+            body: "<html>502</html>".into(),
+        },
+        ScriptedResponse {
+            status: "200 OK".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"status":"applied","undo_commit_id":"deadbeef1234"}"#.into(),
+        },
+    ]);
+    let confirmed = RemoteBackend::new(applied_url, "work", TEST_TOKEN)
+        .unwrap()
+        .execute_remote_undo(&sample_preview)
+        .unwrap();
+    assert!(confirmed.confirmed_after_lost_reply);
+    assert_eq!(confirmed.undo_commit_id, "deadbeef1234");
+    let applied_reqs = applied_handle.join().unwrap();
+    assert_eq!(applied_reqs.len(), 2);
+    assert!(applied_reqs[0].starts_with("POST /v1/projects/work/undo "));
+    assert!(applied_reqs[1].starts_with("GET /v1/projects/work/undo/status?"));
+
+    let (not_applied_url, not_applied_handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "502 Bad Gateway".into(),
+            headers: vec![("Content-Type".into(), "text/html".into())],
+            body: "<html>502</html>".into(),
+        },
+        ScriptedResponse {
+            status: "200 OK".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"status":"not_applied"}"#.into(),
+        },
+    ]);
+    let not_applied_err = RemoteBackend::new(not_applied_url, "work", TEST_TOKEN)
+        .unwrap()
+        .execute_remote_undo(&sample_preview)
+        .unwrap_err();
+    assert!(
+        matches!(&not_applied_err, BackendError::Unavailable(_)),
+        "{not_applied_err:?}"
+    );
+    let not_applied_reqs = not_applied_handle.join().unwrap();
+    assert_eq!(not_applied_reqs.len(), 2);
+    assert!(not_applied_reqs[0].starts_with("POST /v1/projects/work/undo "));
+    assert!(not_applied_reqs[1].starts_with("GET /v1/projects/work/undo/status?"));
+
+    let (uncertain_url, uncertain_handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "500 Internal Server Error".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"code":"internal","message":"internal server error"}"#.into(),
+        },
+        ScriptedResponse {
+            status: "409 Conflict".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"code":"conflict","message":"an unrecorded change occurred"}"#.into(),
+        },
+    ]);
+    let uncertain_err = RemoteBackend::new(uncertain_url, "work", TEST_TOKEN)
+        .unwrap()
+        .execute_remote_undo(&sample_preview)
+        .unwrap_err();
+    assert!(
+        matches!(&uncertain_err, BackendError::WriteUncertain(msg) if msg.contains("undo may have been applied")),
+        "{uncertain_err:?}"
+    );
+    uncertain_handle.join().unwrap();
+
+    let dead_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let offline_err = RemoteBackend::new(format!("http://{dead_addr}"), "work", TEST_TOKEN)
+        .unwrap()
+        .execute_remote_undo(&sample_preview)
+        .unwrap_err();
+    assert!(
+        matches!(&offline_err, BackendError::Unavailable(_)),
+        "{offline_err:?}"
+    );
+
+    let mismatch_body = serde_json::json!({
+        "actor_id": "bob",
+        "command_id": sample_preview.command_id.as_str(),
+        "op_id": sample_preview.op_id,
+        "undo_commit_id": "abc123",
+        "preview_token": sample_preview.preview_token,
+        "at": "2026-12-29T12:00:00Z",
+        "changes": [],
+        "keys": [],
+        "tasks": [],
+    })
+    .to_string();
+    let (mismatch_url, mismatch_handle) = spawn_scripted_http(vec![ScriptedResponse {
+        status: "200 OK".into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: mismatch_body,
+    }]);
+    let mismatch_err = RemoteBackend::new(mismatch_url, "work", TEST_TOKEN)
+        .unwrap()
+        .execute_remote_undo(&sample_preview)
+        .unwrap_err();
+    assert!(
+        matches!(&mismatch_err, BackendError::Malformed { .. }),
+        "{mismatch_err:?}"
+    );
+    mismatch_handle.join().unwrap();
+
+    let toml = project_toml("p", "WRK", "");
+    let (flip_url, flip_handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "200 OK".into(),
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("ETag".into(), "\"999:1:1\"".into()),
+            ],
+            body: serde_json::json!({
+                "config_toml": toml,
+                "version": 999,
+                "supports_remote_undo": true,
+            })
+            .to_string(),
+        },
+        ScriptedResponse {
+            status: "200 OK".into(),
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("ETag".into(), "\"42\"".into()),
+            ],
+            body: serde_json::json!({
+                "config_toml": toml,
+                "version": 42,
+                "supports_remote_undo": false,
+            })
+            .to_string(),
+        },
+    ]);
+    let flip_backend = RemoteBackend::new(flip_url, "p", TEST_TOKEN).unwrap();
+    assert!(flip_backend.supports_remote_undo().unwrap());
+    assert!(
+        !flip_backend
+            .load_project_supports_remote_undo_fresh()
+            .unwrap()
+    );
+    assert!(!flip_backend.supports_remote_undo().unwrap());
+    let flip_reqs = flip_handle.join().unwrap();
+    assert_eq!(flip_reqs.len(), 2);
+    assert!(!flip_reqs[1].to_ascii_lowercase().contains("if-none-match:"));
+
+    let (trunc_url, trunc_handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "200 OK".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: "{\"actor_id\":\"ali".into(),
+        },
+        ScriptedResponse {
+            status: "200 OK".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"status":"applied","undo_commit_id":"cafebabe5678"}"#.into(),
+        },
+    ]);
+    let trunc_confirmed = RemoteBackend::new(trunc_url, "work", TEST_TOKEN)
+        .unwrap()
+        .execute_remote_undo(&sample_preview)
+        .unwrap();
+    assert!(trunc_confirmed.confirmed_after_lost_reply);
+    assert_eq!(trunc_confirmed.undo_commit_id, "cafebabe5678");
+    let trunc_reqs = trunc_handle.join().unwrap();
+    assert_eq!(trunc_reqs.len(), 2);
+    assert!(trunc_reqs[0].starts_with("POST /v1/projects/work/undo "));
+    assert!(trunc_reqs[1].starts_with("GET /v1/projects/work/undo/status?"));
+
+    let (busy_url, busy_handle) = spawn_scripted_http(vec![ScriptedResponse {
+        status: "503 Service Unavailable".into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: r#"{"code":"internal","message":"the project is busy — try again"}"#.into(),
+    }]);
+    let busy_err = RemoteBackend::new(busy_url, "work", TEST_TOKEN)
+        .unwrap()
+        .execute_remote_undo(&sample_preview)
+        .unwrap_err();
+    assert!(
+        matches!(&busy_err, BackendError::ProjectUnavailable(msg) if msg.contains("busy")),
+        "{busy_err:?}"
+    );
+    let busy_reqs = busy_handle.join().unwrap();
+    assert_eq!(busy_reqs.len(), 1);
+
+    let (nogit_url, nogit_handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "503 Service Unavailable".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"code":"internal","message":"git is unavailable on the server"}"#.into(),
+        },
+        ScriptedResponse {
+            status: "503 Service Unavailable".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"code":"internal","message":"git is unavailable on the server"}"#.into(),
+        },
+    ]);
+    let nogit_err = RemoteBackend::new(nogit_url, "work", TEST_TOKEN)
+        .unwrap()
+        .execute_remote_undo(&sample_preview)
+        .unwrap_err();
+    assert!(
+        matches!(&nogit_err, BackendError::ProjectUnavailable(msg) if msg.contains("git is unavailable")),
+        "{nogit_err:?}"
+    );
+    assert_eq!(nogit_handle.join().unwrap().len(), 2);
+
+    let (store_503_url, store_503_handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "503 Service Unavailable".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"code":"internal","message":"the project's store is unavailable"}"#.into(),
+        },
+        ScriptedResponse {
+            status: "503 Service Unavailable".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"code":"internal","message":"the project's store is unavailable"}"#.into(),
+        },
+    ]);
+    let store_503_err = RemoteBackend::new(store_503_url, "work", TEST_TOKEN)
+        .unwrap()
+        .execute_remote_undo(&sample_preview)
+        .unwrap_err();
+    assert!(
+        matches!(&store_503_err, BackendError::ProjectUnavailable(msg) if msg.contains("store is unavailable")),
+        "{store_503_err:?}"
+    );
+    assert_eq!(store_503_handle.join().unwrap().len(), 2);
+
+    let (status_409_url, status_409_handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "503 Service Unavailable".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"code":"internal","message":"the project's undo history cannot be read"}"#
+                .into(),
+        },
+        ScriptedResponse {
+            status: "409 Conflict".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"code":"conflict","message":"an unrecorded change occurred since that change, so undoing it is not safe"}"#
+                .into(),
+        },
+    ]);
+    let status_409_err = RemoteBackend::new(status_409_url, "work", TEST_TOKEN)
+        .unwrap()
+        .execute_remote_undo(&sample_preview)
+        .unwrap_err();
+    assert!(
+        matches!(&status_409_err, BackendError::WriteUncertain(msg) if msg.contains("undo may have been applied")),
+        "{status_409_err:?}"
+    );
+    assert_eq!(status_409_handle.join().unwrap().len(), 2);
+
+    let (apply_503_url, apply_503_handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "503 Service Unavailable".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"code":"internal","message":"remote undo could not be applied — check the server log"}"#
+                .into(),
+        },
+        ScriptedResponse {
+            status: "503 Service Unavailable".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"code":"internal","message":"the project's store is unavailable"}"#.into(),
+        },
+    ]);
+    let apply_503_err = RemoteBackend::new(apply_503_url, "work", TEST_TOKEN)
+        .unwrap()
+        .execute_remote_undo(&sample_preview)
+        .unwrap_err();
+    assert!(
+        matches!(&apply_503_err, BackendError::WriteUncertain(msg) if msg.contains("undo may have been applied")),
+        "{apply_503_err:?}"
+    );
+    let apply_503_reqs = apply_503_handle.join().unwrap();
+    assert_eq!(apply_503_reqs.len(), 2);
+    assert!(apply_503_reqs[0].starts_with("POST /v1/projects/work/undo "));
+    assert!(apply_503_reqs[1].starts_with("GET /v1/projects/work/undo/status?"));
+
+    let (failed_restore_url, failed_restore_handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "503 Service Unavailable".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"code":"internal","message":"remote undo failed and the project folder could not be restored automatically — check the server log"}"#
+                .into(),
+        },
+        ScriptedResponse {
+            status: "503 Service Unavailable".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"code":"internal","message":"the project's store is unavailable"}"#.into(),
+        },
+    ]);
+    let failed_restore_err = RemoteBackend::new(failed_restore_url, "work", TEST_TOKEN)
+        .unwrap()
+        .execute_remote_undo(&sample_preview)
+        .unwrap_err();
+    assert!(
+        matches!(&failed_restore_err, BackendError::WriteUncertain(msg) if msg.contains("undo may have been applied")),
+        "{failed_restore_err:?}"
+    );
+    let failed_restore_reqs = failed_restore_handle.join().unwrap();
+    assert_eq!(failed_restore_reqs.len(), 2);
+    assert!(failed_restore_reqs[0].starts_with("POST /v1/projects/work/undo "));
+    assert!(failed_restore_reqs[1].starts_with("GET /v1/projects/work/undo/status?"));
+
+    let (unknown_503_url, unknown_503_handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "503 Service Unavailable".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"code":"internal","message":"could not confirm result"}"#.into(),
+        },
+        ScriptedResponse {
+            status: "503 Service Unavailable".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"code":"internal","message":"the project's store is unavailable"}"#.into(),
+        },
+    ]);
+    let unknown_503_err = RemoteBackend::new(unknown_503_url, "work", TEST_TOKEN)
+        .unwrap()
+        .execute_remote_undo(&sample_preview)
+        .unwrap_err();
+    assert!(
+        matches!(&unknown_503_err, BackendError::WriteUncertain(msg) if msg.contains("undo may have been applied")),
+        "{unknown_503_err:?}"
+    );
+    let unknown_503_reqs = unknown_503_handle.join().unwrap();
+    assert_eq!(unknown_503_reqs.len(), 2);
+    assert!(unknown_503_reqs[0].starts_with("POST /v1/projects/work/undo "));
+    assert!(unknown_503_reqs[1].starts_with("GET /v1/projects/work/undo/status?"));
+
+    let secret = "undo-secret-redaction-token";
+    let bad_preview_body = serde_json::json!({
+        "actor_id": "alice",
+        "command_id": format!("bad-{secret}"),
+        "op_id": "abc",
+        "preview_token": "def",
+        "at": "2026-12-29T12:00:00Z",
+        "changes": [],
+        "keys": [],
+        "tasks": [],
+    })
+    .to_string();
+    let (redact_url, redact_handle) = spawn_scripted_http(vec![ScriptedResponse {
+        status: "200 OK".into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: bad_preview_body,
+    }]);
+    let redact_err = RemoteBackend::new(redact_url, "work", secret)
+        .unwrap()
+        .preview_remote_undo()
+        .unwrap_err()
+        .to_string();
+    assert!(!redact_err.contains(secret), "{redact_err}");
+    assert!(redact_err.contains("[REDACTED]"), "{redact_err}");
+    redact_handle.join().unwrap();
 }
