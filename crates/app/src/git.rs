@@ -1,6 +1,7 @@
 use crate::folder::{Content, Folder, Found, Kind};
 use crate::pending::{Mark, Pending, PendingFile};
 use cadet_core::{TaskPathFilter, TaskUid};
+use cadet_remote_protocol::validate_actor_id;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::Write;
@@ -78,6 +79,53 @@ pub enum GitError {
         if .0.len() == 1 { "is" } else { "are" }
     )]
     ExcludedByFilter(Vec<String>),
+    #[error("the last change was a remote undo and cannot be undone locally — nothing was changed")]
+    RemoteUndoCannotUndo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteActorKind {
+    Individual,
+    Automated,
+}
+
+impl WriteActorKind {
+    pub fn as_header_value(self) -> &'static str {
+        match self {
+            Self::Individual => "individual",
+            Self::Automated => "automated",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "individual" => Some(Self::Individual),
+            "automated" => Some(Self::Automated),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteActor {
+    id: String,
+    kind: WriteActorKind,
+}
+
+impl WriteActor {
+    pub fn new(id: impl Into<String>, kind: WriteActorKind) -> Result<Self, String> {
+        let id = id.into();
+        validate_actor_id(&id)?;
+        Ok(Self { id, kind })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn kind(&self) -> WriteActorKind {
+        self.kind
+    }
 }
 
 fn were(paths: &[String]) -> String {
@@ -128,7 +176,12 @@ const SNAPSHOT_HEADER: &str = "cadet-snapshot";
 const COMMAND_HEADER: &str = "cadet-command";
 const WRITE_HEADER: &str = "cadet-write";
 const TRANSFER_HEADER: &str = "cadet-transfer";
+const ACTOR_HEADER: &str = "cadet-actor";
+const ACTOR_KIND_HEADER: &str = "cadet-actor-kind";
 pub(crate) const UNDOES_HEADER: &str = "cadet-undoes";
+const UNDO_ACTOR_HEADER: &str = "cadet-undo-actor";
+const UNDO_OP_HEADER: &str = "cadet-undo-op";
+const UNDO_PREVIEW_HEADER: &str = "cadet-undo-preview";
 const PENDING_FILE: &str = "cadet-pending";
 // What `git rev-parse --local-env-vars` lists, and the pathspec switches: a Git hook that runs
 // cadet sets some of them for its own repository.
@@ -164,6 +217,7 @@ enum Entry<'a> {
         command: Option<&'a TaskUid>,
         write: Option<&'a str>,
         transfer: Option<&'a str>,
+        actor: Option<&'a WriteActor>,
     },
 }
 
@@ -173,7 +227,13 @@ pub(crate) struct Commit {
     pub(crate) command: Option<String>,
     pub(crate) write: Option<String>,
     pub(crate) transfer: Option<String>,
+    pub(crate) actor: Option<String>,
+    pub(crate) actor_kind: Option<String>,
     pub(crate) undoes: Option<String>,
+    pub(crate) undo_actor: Option<String>,
+    pub(crate) undo_op: Option<String>,
+    pub(crate) undo_preview: Option<String>,
+    pub(crate) malformed_headers: bool,
     pub(crate) at: i64,
     pub(crate) message: String,
 }
@@ -204,8 +264,24 @@ struct Operation {
     parent: Option<String>,
     command: Option<String>,
     transfer: Option<String>,
+    actor: Option<String>,
+    actor_kind: Option<String>,
+    undoes: Option<String>,
     before: Files,
     after: Files,
+}
+
+pub(crate) struct RemoteUndoApply<'a> {
+    pub(crate) head: &'a str,
+    pub(crate) folder: &'a Folder,
+    pub(crate) restore: &'a Contents,
+    pub(crate) restore_files: &'a Files,
+    pub(crate) current: &'a Contents,
+    pub(crate) command_id: &'a TaskUid,
+    pub(crate) actor_id: &'a str,
+    pub(crate) op_id: &'a str,
+    pub(crate) preview_token: &'a str,
+    pub(crate) message: &'a str,
 }
 
 // The first operation at or below some commit, and the unrecorded changes made after it.
@@ -590,6 +666,17 @@ impl GitNet {
         paths: Result<Vec<String>, GitError>,
         creates: bool,
     ) -> StartedWrite {
+        self.begin_with_origin(what, paths, creates, None, None)
+    }
+
+    pub fn begin_with_origin(
+        &self,
+        what: &str,
+        paths: Result<Vec<String>, GitError>,
+        creates: bool,
+        actor: Option<&str>,
+        command: Option<&TaskUid>,
+    ) -> StartedWrite {
         let started = self.ensure_init().and_then(|()| self.head());
         let (paths, no_paths) = match paths {
             Ok(paths) => (paths, None),
@@ -617,7 +704,14 @@ impl GitNet {
         if let Some(place) = &place {
             pending.place(place);
         }
-        let mark = Mark::new(what, place, &paths, creates || no_paths.is_some());
+        let mark = Mark::new_attributed(
+            what,
+            place,
+            &paths,
+            creates || no_paths.is_some(),
+            actor.map(str::to_owned),
+            command.map(|id| id.as_str().to_owned()),
+        );
         let marked = Pending {
             writing: Some(mark.clone()),
             ..pending.clone()
@@ -645,7 +739,18 @@ impl GitNet {
         paths: Result<Vec<String>, GitError>,
         command: Option<&TaskUid>,
     ) -> Result<Option<String>, GitError> {
-        self.finish_with(write, message, paths, command, None)
+        self.finish_with(write, message, paths, command, None, None)
+    }
+
+    pub fn finish_with_actor(
+        &self,
+        write: StartedWrite,
+        message: &str,
+        paths: Result<Vec<String>, GitError>,
+        command: Option<&TaskUid>,
+        actor: Option<&WriteActor>,
+    ) -> Result<Option<String>, GitError> {
+        self.finish_with(write, message, paths, command, None, actor)
     }
 
     pub fn finish_transfer(
@@ -656,7 +761,19 @@ impl GitNet {
         command: Option<&TaskUid>,
         transfer_notice: &str,
     ) -> Result<Option<String>, GitError> {
-        self.finish_with(write, message, paths, command, Some(transfer_notice))
+        self.finish_with(write, message, paths, command, Some(transfer_notice), None)
+    }
+
+    pub fn finish_transfer_with_actor(
+        &self,
+        write: StartedWrite,
+        message: &str,
+        paths: Result<Vec<String>, GitError>,
+        command: Option<&TaskUid>,
+        transfer_notice: &str,
+        actor: Option<&WriteActor>,
+    ) -> Result<Option<String>, GitError> {
+        self.finish_with(write, message, paths, command, Some(transfer_notice), actor)
     }
 
     fn finish_with(
@@ -666,6 +783,7 @@ impl GitNet {
         paths: Result<Vec<String>, GitError>,
         command: Option<&TaskUid>,
         transfer: Option<&str>,
+        actor: Option<&WriteActor>,
     ) -> Result<Option<String>, GitError> {
         // A copy with the same uid can appear while a command runs and be written in place of the
         // file whose earlier state was recorded.
@@ -691,6 +809,7 @@ impl GitNet {
                     command,
                     write: write.mark.as_ref().map(|mark| mark.id.as_str()),
                     transfer,
+                    actor,
                 };
                 self.record(entry, message, &paths?)
             });
@@ -863,17 +982,16 @@ impl GitNet {
                 command,
                 write,
                 transfer,
+                actor,
             } => {
-                let line = |header: &str, id: Option<&str>| {
-                    id.map(|id| {
-                        let clean = id.replace(['\r', '\n', '\0'], " ");
-                        format!("{header} {clean}\n")
-                    })
-                    .unwrap_or_default()
-                };
-                line(COMMAND_HEADER, command.map(TaskUid::as_str))
-                    + &line(WRITE_HEADER, write)
-                    + &line(TRANSFER_HEADER, transfer)
+                commit_header_line(COMMAND_HEADER, command.map(TaskUid::as_str))
+                    + &commit_header_line(WRITE_HEADER, write)
+                    + &commit_header_line(TRANSFER_HEADER, transfer)
+                    + &commit_header_line(ACTOR_HEADER, actor.map(WriteActor::id))
+                    + &commit_header_line(
+                        ACTOR_KIND_HEADER,
+                        actor.map(|a| a.kind().as_header_value()),
+                    )
             }
         };
         let commit = format!(
@@ -1146,6 +1264,9 @@ impl GitNet {
                     parent: commit.parent,
                     command: commit.command,
                     transfer: commit.transfer,
+                    actor: commit.actor,
+                    actor_kind: commit.actor_kind,
+                    undoes: commit.undoes,
                     before,
                     after,
                 };
@@ -1277,9 +1398,9 @@ impl GitNet {
             return false;
         };
         self.latest(&head, &[]).is_ok_and(|latest| {
-            latest
-                .operation
-                .is_some_and(|last| last.parent.is_some() && last.transfer.is_none())
+            latest.operation.is_some_and(|last| {
+                last.parent.is_some() && last.transfer.is_none() && last.undoes.is_none()
+            })
         })
     }
 
@@ -1324,6 +1445,9 @@ impl GitNet {
         if let Some(detail) = last.transfer {
             return Err(GitError::TransferCannotUndo { detail });
         }
+        if last.undoes.is_some() {
+            return Err(GitError::RemoteUndoCannotUndo);
+        }
         let Some(mut to) = last.parent else {
             return Err(self.nothing_to_undo());
         };
@@ -1336,6 +1460,10 @@ impl GitNet {
             && older.unrecorded.is_empty()
             && let Some(older) = older.operation
             && older.command == last.command
+            && older.actor == last.actor
+            && older.actor_kind == last.actor_kind
+            && older.transfer.is_none()
+            && older.undoes.is_none()
             // Otherwise something else changed a file between the two writes.
             && older.after.iter().all(|(path, left)| before.get(path).is_none_or(|b| b == left))
         {
@@ -1434,6 +1562,146 @@ impl GitNet {
         Ok(())
     }
 
+    pub(crate) fn apply_remote_undo(&self, req: RemoteUndoApply<'_>) -> Result<String, GitError> {
+        self.check_folder()?;
+        let Some(live_head) = self.head()? else {
+            return Err(self.nothing_to_undo());
+        };
+        if live_head != req.head {
+            return Err(GitError::NotLast {
+                given: req.head.to_owned(),
+                last: live_head,
+            });
+        }
+        let wanted: Files = req
+            .restore
+            .keys()
+            .map(|path| (path.clone(), None))
+            .collect();
+        let recorded_at_head = self.files_at(&live_head, &wanted)?;
+        let recorded = self.read_back(&recorded_at_head)?;
+        if recorded != *req.current {
+            let changed = recorded
+                .into_iter()
+                .filter(|(path, content)| req.current.get(path) != Some(content))
+                .map(|(path, _)| path)
+                .collect();
+            return Err(GitError::ChangedSince(changed));
+        }
+
+        let mut entries = String::new();
+        for (path, before) in req.restore_files {
+            match before {
+                Some(blob) => {
+                    if blob.mode == "120000" {
+                        return Err(GitError::Linked(path.clone()));
+                    }
+                    entries += &format!("{} {}\t{path}\0", blob.mode, blob.id);
+                }
+                None => match recorded_at_head.get(path).and_then(Option::as_ref) {
+                    Some(old) => entries += &format!("0 {}\t{path}\0", old.id),
+                    None => return Err(GitError::NoFile(path.clone())),
+                },
+            }
+        }
+
+        let paths: Vec<String> = req
+            .restore
+            .keys()
+            .map(|path| self.work_tree.join(path).display().to_string())
+            .collect();
+        let mut pending = self.left_behind();
+        pending.place(&live_head);
+        let mark = Mark::new_attributed(
+            req.message,
+            Some(live_head.clone()),
+            &paths,
+            false,
+            Some(req.actor_id.to_owned()),
+            Some(req.command_id.as_str().to_owned()),
+        );
+        let marked = Pending {
+            writing: Some(mark.clone()),
+            ..pending.clone()
+        };
+        self.pending
+            .save(&marked)
+            .map_err(|e| failed_with(&["pending"], e.to_string().as_bytes()))?;
+
+        let mut done = Contents::new();
+        let applied = put(req.folder, req.restore, req.current, &mut done).and_then(|()| {
+            let index = self.private_index();
+            self.run_with(Some(&index), "", &["read-tree", &live_head])?;
+            self.run_with(
+                Some(&index),
+                &entries,
+                &["update-index", "--add", "--replace", "-z", "--index-info"],
+            )?;
+            let tree = self.run_with(Some(&index), "", &["write-tree"])?;
+            if self.run(&["rev-parse", &format!("{live_head}^{{tree}}")])? == tree {
+                return Err(failed_with(
+                    &["remote-undo"],
+                    b"compensating commit produced no tree change",
+                ));
+            }
+            let who = format!(
+                "cadet <cadet@localhost> {} +0000",
+                jiff::Timestamp::now().as_second()
+            );
+            let header = commit_header_line(UNDOES_HEADER, Some(req.command_id.as_str()))
+                + &commit_header_line(UNDO_ACTOR_HEADER, Some(req.actor_id))
+                + &commit_header_line(UNDO_OP_HEADER, Some(req.op_id))
+                + &commit_header_line(UNDO_PREVIEW_HEADER, Some(req.preview_token))
+                + &commit_header_line(WRITE_HEADER, Some(mark.id.as_str()));
+            let commit_body = format!(
+                "tree {}\nparent {live_head}\nauthor {who}\ncommitter {who}\n{header}\n{}\n",
+                tree.trim(),
+                req.message.replace('\0', " "),
+            );
+            let commit = self.run_with(
+                None,
+                &commit_body,
+                &["hash-object", "-t", "commit", "-w", "--stdin"],
+            )?;
+            let commit_id = commit.trim().to_owned();
+            self.check_folder()?;
+            self.move_head(&commit_id, &live_head, "commit")?;
+            let _ = self.refresh_index(Some(&live_head), &commit_id);
+            Ok(commit_id)
+        });
+        match applied {
+            Ok(commit_id) => {
+                let _ = self.pending.save(&pending);
+                Ok(commit_id)
+            }
+            Err(cause) => {
+                if done.is_empty() {
+                    let _ = self.pending.save(&pending);
+                    return Err(cause);
+                }
+                let recovery: Contents = done
+                    .keys()
+                    .filter_map(|path| Some((path.clone(), req.current.get(path)?.clone())))
+                    .collect();
+                match put_all_possible(req.folder, &recovery, &done) {
+                    Ok(()) => {
+                        let _ = self.pending.save(&pending);
+                        Err(cause)
+                    }
+                    Err(recovery_err) => {
+                        let _ = self.keep(pending, mark);
+                        Err(GitError::NotRecovered {
+                            cause: Box::new(cause),
+                            recovery: Box::new(recovery_err),
+                            commit: live_head,
+                            repo: self.repo_dir.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn read_back(&self, files: &Files) -> Result<Contents, GitError> {
         let args = ["cat-file", "--batch"];
         let wanted: String = files
@@ -1466,6 +1734,15 @@ impl GitNet {
     }
 }
 
+fn commit_header_line(header: &str, value: Option<&str>) -> String {
+    value
+        .map(|val| {
+            let clean = val.replace(['\r', '\n', '\0'], " ");
+            format!("{header} {clean}\n")
+        })
+        .unwrap_or_default()
+}
+
 fn parse_commit(raw: &str) -> Commit {
     let (headers, message) = raw.split_once("\n\n").unwrap_or((raw, ""));
     let header = |name: &str| {
@@ -1474,14 +1751,55 @@ fn parse_commit(raw: &str) -> Commit {
             .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
             .map(str::to_owned)
     };
+    let mut malformed_headers = false;
+    let mut unique_header = |name: &str| {
+        let mut matches = headers
+            .lines()
+            .filter_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
+        let first = matches.next().map(str::to_owned);
+        if matches.next().is_some() {
+            malformed_headers = true;
+        }
+        first
+    };
+    let snapshot = unique_header(SNAPSHOT_HEADER).is_some();
+    let command = unique_header(COMMAND_HEADER);
+    let write = unique_header(WRITE_HEADER);
+    let transfer = unique_header(TRANSFER_HEADER);
+    let actor = unique_header(ACTOR_HEADER);
+    let actor_kind = unique_header(ACTOR_KIND_HEADER);
+    let undoes = unique_header(UNDOES_HEADER);
+    let undo_actor = unique_header(UNDO_ACTOR_HEADER);
+    let undo_op = unique_header(UNDO_OP_HEADER);
+    let undo_preview = unique_header(UNDO_PREVIEW_HEADER);
+    let has_undo =
+        undoes.is_some() || undo_actor.is_some() || undo_op.is_some() || undo_preview.is_some();
+    if snapshot && (actor.is_some() || actor_kind.is_some() || has_undo) {
+        malformed_headers = true;
+    }
+    if has_undo
+        && (undoes.is_none()
+            || actor.is_some()
+            || actor_kind.is_some()
+            || command.is_some()
+            || transfer.is_some())
+    {
+        malformed_headers = true;
+    }
     let at = header("committer").and_then(|who| who.rsplit(' ').nth(1)?.parse().ok());
     Commit {
         parent: header("parent"),
-        snapshot: header(SNAPSHOT_HEADER).is_some(),
-        command: header(COMMAND_HEADER),
-        write: header(WRITE_HEADER),
-        transfer: header(TRANSFER_HEADER),
-        undoes: header(UNDOES_HEADER),
+        snapshot,
+        command,
+        write,
+        transfer,
+        actor,
+        actor_kind,
+        undoes,
+        undo_actor,
+        undo_op,
+        undo_preview,
+        malformed_headers,
         at: at.unwrap_or_default(),
         message: message.trim_end().to_owned(),
     }
@@ -1732,6 +2050,7 @@ mod tests {
                     command,
                     write,
                     transfer,
+                    actor: None,
                 },
                 message,
                 paths,

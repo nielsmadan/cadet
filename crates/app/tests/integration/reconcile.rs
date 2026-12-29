@@ -7487,6 +7487,7 @@ fn partial_refresh_preserves_cached_tasks_and_checkpoint_and_gates_readonly_writ
             expected: None,
             operation: Some(cadet_core::WriteOperation::Edit),
             command: None,
+            actor: None,
             normalize_due_spelling: false,
             set: Default::default(),
             transfer_from: None,
@@ -7498,7 +7499,15 @@ fn partial_refresh_preserves_cached_tasks_and_checkpoint_and_gates_readonly_writ
         cadet_core::Capability::Create,
     );
     assert_unsupported(
-        app.delete_for_client(&t1.uid, None, None, false, true, None),
+        app.delete_for_client(cadet_app::ClientDelete {
+            uid: &t1.uid,
+            expected: None,
+            expected_key: None,
+            strict_revision: false,
+            parent_aware: true,
+            command: None,
+            actor: None,
+        }),
         cadet_core::Capability::Delete,
     );
     assert_eq!(write_calls.load(Ordering::SeqCst), 0);
@@ -8062,6 +8071,7 @@ fn state_only_backend_refuses_title_edits() {
             expected: Some(revision(&f.task)),
             operation: Some(WriteOperation::Edit),
             command: None,
+            actor: None,
             normalize_due_spelling: false,
             set: Default::default(),
             transfer_from: None,
@@ -8121,6 +8131,7 @@ fn transfer_in_only_client_write_persists_transferred_task() {
             expected: Some(revision(&f.task)),
             operation: Some(WriteOperation::Edit),
             command: None,
+            actor: None,
             normalize_due_spelling: false,
             set: Default::default(),
             transfer_from: Some("src/SRC-1".into()),
@@ -8174,6 +8185,7 @@ fn client_write_for(
         expected: Some(cadet_core::revision(base)),
         operation: Some(operation),
         command: None,
+        actor: None,
         normalize_due_spelling: false,
         set: set.iter().map(|s| (*s).to_string()).collect(),
         transfer_from: None,

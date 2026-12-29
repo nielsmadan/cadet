@@ -1,6 +1,6 @@
 use crate::git::Undo;
 use crate::{App, AppError, ForeignProjectInfo};
-use cadet_backend_markdown::parse_frontmatter;
+use cadet_backend_markdown::{Frontmatter, parse_frontmatter};
 use cadet_core::*;
 use cadet_store_sqlite::TaskSummary;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -1550,6 +1550,12 @@ impl App {
                         }
                         Err(err) => {
                             if has_known_link {
+                                if on_server
+                                    && !self.backend.is_remote()
+                                    && crate::dependency::is_transient_peer_busy(&err)
+                                {
+                                    return Err(AppError::Busy);
+                                }
                                 let key = self.display_key(&closing[0].key);
                                 let hint = force_hint(&closing[0].key);
                                 if on_server && !is_served {
@@ -1775,6 +1781,9 @@ impl App {
                 let snap = match reader.read_project_fresh(&info.id) {
                     Ok(snap) => snap,
                     Err(err) => {
+                        if on_server && crate::dependency::is_transient_peer_busy(&err) {
+                            return Err(AppError::Busy);
+                        }
                         let key = self.display_key(&tasks[0].key);
                         if unserved {
                             return Err(AppError::Refused(format!(
@@ -1907,40 +1916,114 @@ impl App {
     }
 
     pub(crate) fn undo_touches_hierarchy(&self, undo: &Undo) -> Result<bool, AppError> {
+        self.undo_touches_hierarchy_files(undo.files())
+    }
+
+    pub(crate) fn undo_touches_hierarchy_files<'a>(
+        &self,
+        files: impl Iterator<Item = (Option<&'a [u8]>, Option<&'a [u8]>)>,
+    ) -> Result<bool, AppError> {
         let cfg = self.backend.load_project()?;
-        for (next_bytes, now_bytes) in undo.files() {
-            let now_fm = now_bytes
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .and_then(parse_frontmatter);
-            let next_fm = next_bytes
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .and_then(parse_frontmatter);
-            match (&next_fm, &now_fm) {
-                (None, Some(now)) if now.get("uid").and_then(TaskUid::parse).is_some() => {
-                    return Ok(true);
-                }
-                (Some(next), cur) => {
-                    let next_parent = next.parent_uid();
-                    let now_parent = cur.as_ref().and_then(|fm| fm.parent_uid());
-                    if next_parent.is_some() && next_parent != now_parent {
-                        return Ok(true);
-                    }
-                    let now_state = cur.as_ref().and_then(|fm| fm.get("state"));
-                    let next_state = next.get("state");
-                    if let (Some(now_s), Some(next_s)) = (now_state, next_state)
-                        && now_s != next_s
-                        && !cfg.workflow.terminal.iter().any(|s| s == now_s)
-                        && cfg.workflow.terminal.iter().any(|s| s == next_s)
-                    {
-                        return Ok(true);
-                    }
-                }
-                _ => {}
+        let (now_by_uid, next_by_uid) = collect_undo_frontmatter(files);
+        if now_by_uid.keys().any(|uid| !next_by_uid.contains_key(uid)) {
+            return Ok(true);
+        }
+        for (uid, next_fm) in &next_by_uid {
+            let now_fm = now_by_uid.get(uid);
+            let now_parent = now_fm.and_then(Frontmatter::parent_uid);
+            if next_fm.parent_uid() != now_parent {
+                return Ok(true);
+            }
+            if let Some(now_s) = now_fm.and_then(|fm| fm.get("state"))
+                && let Some(next_s) = next_fm.get("state")
+                && now_s != next_s
+                && !cfg.workflow.terminal.iter().any(|s| s == now_s)
+                && cfg.workflow.terminal.iter().any(|s| s == next_s)
+            {
+                return Ok(true);
             }
         }
         Ok(false)
     }
 
+    pub(crate) fn pre_write_undo_parent_links<'a>(
+        &self,
+        files: impl Iterator<Item = (Option<&'a [u8]>, Option<&'a [u8]>)>,
+    ) -> Result<UndoParentLinks, cadet_store_sqlite::IndexError> {
+        let (now_by_uid, next_by_uid) = collect_undo_frontmatter(files);
+        let mut links = UndoParentLinks::default();
+        for uid in now_by_uid.keys() {
+            if !next_by_uid.contains_key(uid) {
+                links.post_clear.push(uid.clone());
+            }
+        }
+        for (uid, next_fm) in &next_by_uid {
+            let next_parent = next_fm.parent_uid();
+            let prev_parent = now_by_uid.get(uid).and_then(Frontmatter::parent_uid);
+            if let Some(p) = &next_parent {
+                if let Err(err) = self.index.upsert_parent_link(&self.project, uid, Some(p)) {
+                    self.rollback_undo_parent_links(links);
+                    return Err(err);
+                }
+                links.pre_written.push((uid.clone(), prev_parent));
+            } else if prev_parent.is_some() {
+                links.post_clear.push(uid.clone());
+            }
+        }
+        Ok(links)
+    }
+
+    pub(crate) fn rollback_undo_parent_links(&self, links: UndoParentLinks) {
+        for (uid, prev) in links.pre_written {
+            let _ = self
+                .index
+                .upsert_parent_link(&self.project, &uid, prev.as_ref());
+        }
+    }
+
+    pub(crate) fn clear_undo_parent_links(&self, links: UndoParentLinks) {
+        for uid in links.post_clear {
+            if let Err(err) = self.index.upsert_parent_link(&self.project, &uid, None) {
+                self.warn(format!("parent index could not be updated: {err}"));
+            }
+        }
+    }
+}
+
+fn collect_undo_frontmatter<'a>(
+    files: impl Iterator<Item = (Option<&'a [u8]>, Option<&'a [u8]>)>,
+) -> (
+    BTreeMap<TaskUid, Frontmatter>,
+    BTreeMap<TaskUid, Frontmatter>,
+) {
+    let mut now_by_uid = BTreeMap::new();
+    let mut next_by_uid = BTreeMap::new();
+    for (next_bytes, now_bytes) in files {
+        if let Some(now_fm) = now_bytes
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(parse_frontmatter)
+            && let Some(uid) = now_fm.get("uid").and_then(TaskUid::parse)
+        {
+            now_by_uid.insert(uid, now_fm);
+        }
+        if let Some(next_fm) = next_bytes
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(parse_frontmatter)
+            && let Some(uid) = next_fm.get("uid").and_then(TaskUid::parse)
+        {
+            next_by_uid.insert(uid, next_fm);
+        }
+    }
+    (now_by_uid, next_by_uid)
+}
+
+#[derive(Default)]
+pub(crate) struct UndoParentLinks {
+    pre_written: Vec<(TaskUid, Option<TaskUid>)>,
+    post_clear: Vec<TaskUid>,
+}
+
+impl App {
     pub(crate) fn check_undo_hierarchy(&self, undo: &Undo) -> Result<(), AppError> {
         self.check_undo_hierarchy_files(undo.files(), false, None, None)
     }
@@ -1953,6 +2036,7 @@ impl App {
         pre_scanned: Option<(&Snapshot, &BTreeMap<String, Task>)>,
     ) -> Result<(), AppError> {
         let cfg = self.backend.load_project()?;
+        let (now_by_uid, next_by_uid) = collect_undo_frontmatter(files);
         let mut restored: BTreeMap<TaskUid, Option<TaskUid>> = BTreeMap::new();
         let mut restored_states: BTreeMap<TaskUid, String> = BTreeMap::new();
         let mut restored_from_absent: Vec<Task> = Vec::new();
@@ -1961,35 +2045,15 @@ impl App {
         let mut deleted_uids: HashSet<TaskUid> = HashSet::new();
         let mut closing_tasks: Vec<(Task, String)> = Vec::new();
 
-        for (next_bytes, now_bytes) in files {
-            let now_fm = now_bytes
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .and_then(parse_frontmatter);
-            let next_fm = next_bytes
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .and_then(parse_frontmatter);
-            let now_uid = now_fm
-                .as_ref()
-                .and_then(|now| now.get("uid").and_then(TaskUid::parse));
-            let next_uid = next_fm
-                .as_ref()
-                .and_then(|next| next.get("uid").and_then(TaskUid::parse));
-            let removes_now = if on_server {
-                now_uid.is_some() && next_uid != now_uid
-            } else {
-                next_fm.is_none() && now_uid.is_some()
-            };
-            if removes_now
-                && let Some(now) = &now_fm
-                && let Some(uid) = now_uid
-            {
+        for (uid, now) in &now_by_uid {
+            if !next_by_uid.contains_key(uid) {
                 let key = now
                     .get("key")
                     .and_then(TaskKey::parse)
                     .unwrap_or_else(|| TaskKey::new(cfg.prefix.clone(), 0));
                 deleted_uids.insert(uid.clone());
                 deleted_tasks.push(Task {
-                    uid,
+                    uid: uid.clone(),
                     key,
                     title: now.get("title").unwrap_or_default().to_string(),
                     state: now
@@ -2008,18 +2072,13 @@ impl App {
                     fields: BTreeMap::new(),
                     body: String::new(),
                 });
-                if next_fm.is_none() {
-                    continue;
-                }
             }
-            let Some(fm) = next_fm else {
-                continue;
-            };
-            let Some(uid) = next_uid else {
-                continue;
-            };
+        }
+
+        for (uid, fm) in &next_by_uid {
+            let now_fm = now_by_uid.get(uid);
             let next_parent = fm.parent_uid();
-            let now_parent = now_fm.as_ref().and_then(|cur| cur.parent_uid());
+            let now_parent = now_fm.and_then(Frontmatter::parent_uid);
             if let Some(p) = &next_parent
                 && next_parent != now_parent
             {
@@ -2031,7 +2090,7 @@ impl App {
             }
             if let Some(next_s) = fm.get("state") {
                 restored_states.insert(uid.clone(), next_s.to_string());
-                if let Some(now) = &now_fm
+                if let Some(now) = now_fm
                     && let Some(now_s) = now.get("state")
                     && now_s != next_s
                     && !cfg.workflow.terminal.iter().any(|s| s == now_s)
@@ -2087,7 +2146,7 @@ impl App {
                     body: String::new(),
                 });
             }
-            restored.insert(uid, next_parent);
+            restored.insert(uid.clone(), next_parent);
         }
 
         if !deleted_tasks.is_empty() {
@@ -2220,7 +2279,12 @@ impl App {
                         continue;
                     }
                     let snap = reader.read_project_fresh(&info.id).map_err(|e| {
-                        if on_server && !info.is_served {
+                        if on_server
+                            && !self.backend.is_remote()
+                            && crate::dependency::is_transient_peer_busy(&e)
+                        {
+                            AppError::Busy
+                        } else if on_server && !info.is_served {
                             AppError::Refused(
                                 "cannot undo: another project on this server cannot be read — cannot verify parent links"
                                     .into(),

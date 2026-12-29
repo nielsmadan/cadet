@@ -1,4 +1,4 @@
-use crate::git::{GitError, StartedWrite, Undo};
+use crate::git::{GitError, StartedWrite, Undo, WriteActor};
 use crate::reconcile::{App, AppError};
 use cadet_backend_markdown::{Frontmatter, parse_frontmatter};
 use cadet_core::*;
@@ -212,6 +212,7 @@ pub(crate) struct OpenWrite<'a> {
     write: Option<StartedWrite>,
     paths_known: bool,
     creates: Option<TaskUid>,
+    actor: Option<WriteActor>,
 }
 
 impl OpenWrite<'_> {
@@ -228,7 +229,7 @@ impl OpenWrite<'_> {
             self.app.note_write(LastWrite::NoHistory);
             return;
         };
-        match git.finish(write, message, paths, command) {
+        match git.finish_with_actor(write, message, paths, command, self.actor.as_ref()) {
             Ok(Some(id)) => self.app.note_write(LastWrite::Recorded(id)),
             Ok(None) => {}
             Err(e) => self.app.warn_unrecorded("change saved", &e.to_string()),
@@ -246,7 +247,14 @@ impl OpenWrite<'_> {
             self.app.note_write(LastWrite::NoHistory);
             return;
         };
-        match git.finish_transfer(write, message, paths, command, transfer_notice) {
+        match git.finish_transfer_with_actor(
+            write,
+            message,
+            paths,
+            command,
+            transfer_notice,
+            self.actor.as_ref(),
+        ) {
             Ok(Some(id)) => self.app.note_write(LastWrite::Recorded(id)),
             Ok(None) => {}
             Err(e) => self.app.warn_unrecorded("change saved", &e.to_string()),
@@ -653,22 +661,60 @@ impl App {
         what: &str,
         paths: Result<Vec<String>, GitError>,
     ) -> OpenWrite<'_> {
+        self.begin_write_with_origin(what, paths, None, None)
+    }
+
+    pub(crate) fn begin_write_with_origin(
+        &self,
+        what: &str,
+        paths: Result<Vec<String>, GitError>,
+        actor: Option<WriteActor>,
+        command: Option<&TaskUid>,
+    ) -> OpenWrite<'_> {
         let git = self.git.as_ref();
         OpenWrite {
             app: self,
             paths_known: paths.is_ok(),
-            write: git.map(|git| git.begin(what, paths, false)),
+            write: git.map(|git| {
+                git.begin_with_origin(
+                    what,
+                    paths,
+                    false,
+                    actor.as_ref().map(WriteActor::id),
+                    command,
+                )
+            }),
             creates: None,
+            actor,
         }
     }
 
     pub(crate) fn begin_create(&self, what: &str, uid: &TaskUid) -> OpenWrite<'_> {
+        self.begin_create_with_origin(what, uid, None, None)
+    }
+
+    pub(crate) fn begin_create_with_origin(
+        &self,
+        what: &str,
+        uid: &TaskUid,
+        actor: Option<WriteActor>,
+        command: Option<&TaskUid>,
+    ) -> OpenWrite<'_> {
         let git = self.git.as_ref();
         OpenWrite {
             app: self,
             paths_known: true,
-            write: git.map(|git| git.begin(what, Ok(vec![]), true)),
+            write: git.map(|git| {
+                git.begin_with_origin(
+                    what,
+                    Ok(vec![]),
+                    true,
+                    actor.as_ref().map(WriteActor::id),
+                    command,
+                )
+            }),
             creates: Some(uid.clone()),
+            actor,
         }
     }
 
@@ -683,6 +729,7 @@ impl App {
             paths_known: false,
             write: git.map(|git| git.begin(what, snapshot_paths, true)),
             creates: None,
+            actor: None,
         }
     }
 
@@ -1795,13 +1842,14 @@ impl App {
         tasks: &[Task],
         command: Option<&TaskUid>,
     ) -> Result<DeletionReport, AppError> {
-        self.delete_tasks_with_origin(tasks, command, false)
+        self.delete_tasks_with_origin(tasks, command, None, false)
     }
 
     pub(crate) fn delete_tasks_with_origin(
         &self,
         tasks: &[Task],
         command: Option<&TaskUid>,
+        actor: Option<WriteActor>,
         on_server: bool,
     ) -> Result<DeletionReport, AppError> {
         self.require_capability(Capability::Delete)?;
@@ -1819,9 +1867,11 @@ impl App {
         let paths = tasks.iter().map(|task| self.location(&task.uid));
         let paths: Result<Vec<Vec<String>>, GitError> = paths.collect();
         let named = paths.as_ref().map(|paths| paths.concat());
-        let write = self.begin_write(
+        let write = self.begin_write_with_origin(
             &format!("remove {}", joined(&listed)),
             named.map_err(|e| GitError::NoFile(e.to_string())),
+            actor,
+            command,
         );
         let local_cfg = if self.backend.has_authoritative_snapshots() {
             None
@@ -2198,62 +2248,16 @@ impl App {
             self.check_undo_hierarchy(&undo)?;
         }
         let change = described(&undo, &self.waiting_keys()?);
-        let mut pre_written: Vec<(TaskUid, Option<TaskUid>)> = Vec::new();
-        let mut post_clear: Vec<TaskUid> = Vec::new();
-        if needs_lock {
-            for (next_bytes, now_bytes) in undo.files() {
-                let next_fm = next_bytes
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .and_then(parse_frontmatter);
-                let now_fm = now_bytes
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .and_then(parse_frontmatter);
-                match (&next_fm, &now_fm) {
-                    (Some(next), cur) => {
-                        if let Some(uid) = next.get("uid").and_then(TaskUid::parse) {
-                            let next_parent = next.parent_uid();
-                            let now_parent = cur.as_ref().and_then(|fm| fm.parent_uid());
-                            if let Some(p) = &next_parent {
-                                if let Err(err) =
-                                    self.index.upsert_parent_link(&self.project, &uid, Some(p))
-                                {
-                                    for (prev_uid, prev_parent) in pre_written {
-                                        let _ = self.index.upsert_parent_link(
-                                            &self.project,
-                                            &prev_uid,
-                                            prev_parent.as_ref(),
-                                        );
-                                    }
-                                    return Err(err.into());
-                                }
-                                pre_written.push((uid, now_parent));
-                            } else if now_parent.is_some() {
-                                post_clear.push(uid);
-                            }
-                        }
-                    }
-                    (None, Some(now)) => {
-                        if let Some(uid) = now.get("uid").and_then(TaskUid::parse) {
-                            post_clear.push(uid);
-                        }
-                    }
-                    (None, None) => {}
-                }
-            }
-        }
+        let parent_links = if needs_lock {
+            self.pre_write_undo_parent_links(undo.files())?
+        } else {
+            crate::parent::UndoParentLinks::default()
+        };
         if let Err(err) = git.carry_out(&undo) {
-            for (uid, prev) in pre_written {
-                let _ = self
-                    .index
-                    .upsert_parent_link(&self.project, &uid, prev.as_ref());
-            }
+            self.rollback_undo_parent_links(parent_links);
             return Err(err.into());
         }
-        for uid in post_clear {
-            if let Err(err) = self.index.upsert_parent_link(&self.project, &uid, None) {
-                self.warn(format!("parent index could not be updated: {err}"));
-            }
-        }
+        self.clear_undo_parent_links(parent_links);
         drop(_parent_lock);
         if undo.restored_file("project.toml").is_some() {
             self.pop_completed_prefix_rename_for_git_commit(&change.id);

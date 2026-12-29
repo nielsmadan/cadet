@@ -2388,7 +2388,7 @@ impl App {
     }
 }
 
-fn is_transient_peer_busy(err: &AppError) -> bool {
+pub(crate) fn is_transient_peer_busy(err: &AppError) -> bool {
     matches!(
         err,
         AppError::Busy
@@ -3293,14 +3293,15 @@ mod source_tests {
         }
 
         fn delete_client(&self) -> Result<(), AppError> {
-            self.app.delete_for_client(
-                &self.task.uid,
-                Some(cadet_core::revision(&self.task)),
-                Some(self.task.key.clone()),
-                true,
-                true,
-                None,
-            )
+            self.app.delete_for_client(crate::ClientDelete {
+                uid: &self.task.uid,
+                expected: Some(cadet_core::revision(&self.task)),
+                expected_key: Some(self.task.key.clone()),
+                strict_revision: true,
+                parent_aware: true,
+                command: None,
+                actor: None,
+            })
         }
 
         fn delete_local_err(&self) -> AppError {

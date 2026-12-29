@@ -3,7 +3,7 @@ use super::{
     Written,
 };
 use crate::config::ProjectCreation;
-use cadet_app::{App, AppError, ClientWrite, TransferDestination};
+use cadet_app::{App, AppError, ClientDelete, ClientWrite, TransferDestination};
 use cadet_core::{BackendError, Priorities, ProjectConfig, Revision, Task, TaskKey, TaskUid};
 use cadet_registry::{BackendKind, FilterDecision, Project, ProjectFilter, Registry};
 use cadet_remote_protocol::{
@@ -1457,6 +1457,7 @@ impl Storage for ConfiguredStorage {
                     expected,
                     operation: intent.operation,
                     command: intent.command,
+                    actor: None,
                     normalize_due_spelling: intent.normalize_due_spelling,
                     set: intent.set,
                     transfer_from: intent.transfer_from,
@@ -1491,14 +1492,15 @@ impl Storage for ConfiguredStorage {
     ) -> BoxFuture<'_, Result<Written, StorageError>> {
         self.on_project_write(project_id, move |served| {
             served.with_reconciled(Some(&uid), |app| {
-                app.delete_for_client(
-                    &uid,
+                app.delete_for_client(ClientDelete {
+                    uid: &uid,
                     expected,
                     expected_key,
                     strict_revision,
                     parent_aware,
                     command,
-                )?;
+                    actor: None,
+                })?;
                 Ok(served.written(app))
             })
         })
