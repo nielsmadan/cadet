@@ -294,7 +294,7 @@ async fn create_project(
 ) -> Result<(StatusCode, Json<ProjectSummaryDto>), ApiError> {
     let created = state
         .storage
-        .create_project(body.id, body.config_toml)
+        .create_project_with_options(body.id, body.config_toml, body.force)
         .await?;
     Ok((StatusCode::CREATED, Json(project_summary(created))))
 }
@@ -605,6 +605,7 @@ fn project_summary(p: ProjectRecord) -> ProjectSummaryDto {
         config_toml: p.config_toml,
         config_version: p.config_version,
         change_seq: p.change_seq,
+        not_shared_reason: p.not_shared_reason,
     }
 }
 

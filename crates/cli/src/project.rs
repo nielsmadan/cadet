@@ -6,8 +6,8 @@ use cadet_backend_remote::{RemoteBackend, is_same_address, normalize_base_url};
 use cadet_core::{
     BackendError, Priorities, Priority, ProjectConfig, TaskFilter, TaskKey, Workflow,
 };
-use cadet_registry::{BackendKind, Place, Project, Registry};
-use cadet_remote_protocol::validate_project_id;
+use cadet_registry::{BackendKind, CadetSource, FilterDecision, Place, Project, Registry};
+use cadet_remote_protocol::{validate_new_project_id, validate_project_id};
 use cadet_sources::credentials::{self, Token, TokenError};
 use cadet_store_sqlite::SqliteIndex;
 use clap::Subcommand;
@@ -40,10 +40,10 @@ impl From<BackendArg> for BackendKind {
 #[derive(Subcommand)]
 pub enum ProjectCmd {
     /// Register a project and create its store: a folder of notes for
-    /// `markdown`, a single database file for `local-db`, or a remote server
-    /// for `remote`
+    /// `markdown`, a single database file for `local-db`, a remote server
+    /// for `remote`, or `<source>/<id>` to create a project on a configured source
     Add {
-        /// Project id
+        /// Project id, or `<source>/<id>` to create a project on a configured source
         id: String,
         /// Where this project's tasks live: `markdown` (a folder of files),
         /// `local-db` (a single SQLite file), or `remote` (a cadet-server).
@@ -71,15 +71,17 @@ pub enum ProjectCmd {
         /// Environment variable that holds the token
         #[arg(long = "token-env", value_name = "VAR")]
         token_env: Option<String>,
-        /// Key prefix for tasks (defaults to the first 4 alphanumeric chars of `<id>`, uppercased)
+        /// Key prefix for tasks (defaults to the first 4 alphanumeric chars of the project id, uppercased)
         #[arg(long)]
         prefix: Option<String>,
-        /// Human-readable project name (defaults to `<id>` capitalized)
+        /// Human-readable project name (defaults to the project id capitalized)
         #[arg(long)]
         name: Option<String>,
         /// Use a path that already has a project.toml, point an id that is in
-        /// use at another place, or change a remote project's name or prefix.
-        /// Only id, name and prefix change in an existing configuration.
+        /// use at another place, change a standalone remote project's name or
+        /// prefix, or create a remote project that does not match client or
+        /// server filters. Only id, name and prefix change in an existing
+        /// configuration.
         #[arg(long)]
         force: bool,
         /// Use the path even when it already holds many notes
@@ -2124,6 +2126,30 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
         yes,
         dirs,
     } = new;
+    if let Some((source_name, remote_id)) = reg.split_source_id(&id) {
+        let local_requested = matches!(backend, Some(BackendArg::Markdown | BackendArg::LocalDb));
+        if !local_requested {
+            return add_on_source(
+                reg,
+                SourceProjectArgs {
+                    source: source_name.to_string(),
+                    remote_id: remote_id.to_string(),
+                    path,
+                    url,
+                    remote_project,
+                    token,
+                    token_stdin,
+                    token_env,
+                    prefix,
+                    name,
+                    force,
+                    yes,
+                    dirs,
+                    interactive: prompt::is_interactive(),
+                },
+            );
+        }
+    }
     reg.check_new_id(&id)?;
     // Stored absolute and tilde-expanded, exactly like `path` — one
     // expansion rule, applied once at write time rather than on every match.
@@ -2645,8 +2671,20 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
         );
         ProjectConfig::parse(&body)
             .map_err(|e| format!("generated project config would not parse: {e}"))?;
-        remote.create_project(&body).map_err(|e| e.to_string())?;
-        attached_config_toml = body;
+        let created = remote
+            .create_project_with_force(&body, force)
+            .map_err(|e| e.to_string())?;
+        if let Some(reason) = created.not_shared_reason {
+            crate::print_note(&format!(
+                "project `{remote_id}` exists on the server, but no client sees it yet because it is hidden by {} — update that setting on the server; a client cannot change the server's filter",
+                crate::terminal_safe(&reason)
+            ));
+            return crate::output::write_stdout_line(&format!(
+                "created remote project `{remote_id}` at {url} (not shared by the server)"
+            ))
+            .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string());
+        }
+        attached_config_toml = created.config_toml;
     }
 
     let lock = lock_registration(reg, &id, registered.as_ref())?;
@@ -2706,6 +2744,305 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
     };
     crate::output::write_stdout_line(&line)
         .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
+}
+
+struct SourceProjectArgs {
+    source: String,
+    remote_id: String,
+    path: Option<String>,
+    url: Option<String>,
+    remote_project: Option<String>,
+    token: Option<String>,
+    token_stdin: bool,
+    token_env: Option<String>,
+    prefix: Option<String>,
+    name: Option<String>,
+    force: bool,
+    yes: bool,
+    dirs: Vec<String>,
+    interactive: bool,
+}
+
+enum AddToFilterOutcome {
+    Added,
+    AlreadyIncluded,
+    NowExcluded(String),
+}
+
+fn add_to_filter_command(source_name: &str, config: &CadetSource, project_id: &str) -> String {
+    let mut parts = vec![
+        "cadet".to_string(),
+        "source".to_string(),
+        "add".to_string(),
+        shell_arg(source_name),
+        "--url".to_string(),
+        shell_arg(&config.url),
+    ];
+    if let Some(projects) = &config.projects {
+        for pattern in projects {
+            parts.push("--only".to_string());
+            parts.push(shell_arg(pattern));
+        }
+    }
+    if !config
+        .projects
+        .as_ref()
+        .is_some_and(|list| list.iter().any(|p| p == project_id))
+    {
+        parts.push("--only".to_string());
+        parts.push(shell_arg(project_id));
+    }
+    for pattern in &config.exclude {
+        parts.push("--exclude".to_string());
+        parts.push(shell_arg(pattern));
+    }
+    if let Some(var) = &config.token_env {
+        parts.push("--token-env".to_string());
+        parts.push(shell_arg(var));
+    }
+    parts.push("--force".to_string());
+    parts.join(" ")
+}
+
+fn cache_source_project(reg: &Registry, source_name: &str, full_id: &str, config_toml: &str) {
+    if let Err(err) =
+        cadet_sources::refresh_source(reg, source_name, crate::jiff_now_ms(), &crate::print_note)
+    {
+        crate::print_note(&format!(
+            "project `{full_id}` was created, but refreshing source `{source_name}` failed: {err}"
+        ));
+    }
+    match SqliteIndex::open(&reg.index_path()) {
+        Ok(index) => {
+            if let Err(err) = index.cache_project_config(full_id, config_toml) {
+                crate::print_note(&format!(
+                    "project `{full_id}` was created, but caching its config failed: {err}"
+                ));
+            }
+        }
+        Err(err) => crate::print_note(&format!(
+            "project `{full_id}` was created, but opening the local index failed: {err}"
+        )),
+    }
+    match cadet_sources::prefix_warnings(reg) {
+        Ok(warnings) => crate::print_notes(&warnings),
+        Err(err) => crate::print_note(&format!("could not check prefixes: {err}")),
+    }
+}
+
+fn add_on_source(reg: &mut Registry, args: SourceProjectArgs) -> Result<(), String> {
+    let SourceProjectArgs {
+        source,
+        remote_id,
+        path,
+        url,
+        remote_project,
+        token,
+        token_stdin,
+        token_env,
+        prefix,
+        name,
+        force,
+        yes,
+        dirs,
+        interactive,
+    } = args;
+
+    for (flag, present) in [
+        ("--path", path.is_some()),
+        ("--url", url.is_some()),
+        ("--remote-project", remote_project.is_some()),
+        ("--token", token.is_some()),
+        ("--token-stdin", token_stdin),
+        ("--token-env", token_env.is_some()),
+        ("--yes", yes),
+        ("--dir", !dirs.is_empty()),
+    ] {
+        if present {
+            return Err(format!(
+                "{flag} does not apply when creating a project on source `{source}`"
+            ));
+        }
+    }
+
+    let source_config = reg.source(&source)?.clone();
+    validate_new_project_id(&remote_id)?;
+    let filter = source_config.filter()?;
+    let client_decision = filter.decision(&remote_id);
+    let matched_projects = filter
+        .projects
+        .as_ref()
+        .is_none_or(|list| list.iter().any(|p| p.matches(&remote_id)));
+
+    if !force {
+        match &client_decision {
+            FilterDecision::Included => {}
+            FilterDecision::Excluded { pattern } => {
+                return Err(format!(
+                    "project `{remote_id}` is hidden by this client's `exclude` filter (`{pattern}`) for source `{source}` in config.toml — pass --force to create it anyway"
+                ));
+            }
+            FilterDecision::NotIncluded => {
+                return Err(format!(
+                    "project `{remote_id}` does not match this client's `projects` filter for source `{source}` in config.toml — pass --force to create it anyway"
+                ));
+            }
+        }
+    }
+
+    let (resolved_name, resolved_prefix) =
+        resolve_remote_metadata(&remote_id, None, name, prefix, interactive)?;
+    let trimmed_prefix = resolved_prefix.trim();
+    let body = render_project_toml(
+        None,
+        &remote_id,
+        &resolved_name,
+        trimmed_prefix,
+        reg.workflow.as_ref(),
+    );
+    ProjectConfig::parse(&body)
+        .map_err(|e| format!("generated project config would not parse: {e}"))?;
+
+    let created = cadet_sources::create_source_project(
+        reg,
+        &source,
+        &remote_id,
+        &body,
+        force,
+        &crate::print_note,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let full_id = format!("{source}/{remote_id}");
+    let server_shared = created.not_shared_reason.is_none();
+
+    if server_shared && client_decision == FilterDecision::Included {
+        cache_source_project(reg, &source, &full_id, &created.config_toml);
+        return crate::output::write_stdout_line(&format!(
+            "created project `{full_id}` on source `{source}` at {}",
+            source_config.url
+        ))
+        .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string());
+    }
+
+    crate::output::write_stdout_line(&format!(
+        "created project `{remote_id}` on source `{source}` at {}",
+        source_config.url
+    ))
+    .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())?;
+
+    if let Some(reason) = &created.not_shared_reason {
+        crate::print_note(&format!(
+            "project `{remote_id}` exists on the server, but no client sees it yet because it is hidden by {} — update that setting on the server; a client cannot change the server's filter",
+            crate::terminal_safe(reason)
+        ));
+    }
+
+    match client_decision {
+        FilterDecision::Included => {}
+        FilterDecision::Excluded { pattern } => {
+            let note = if matched_projects {
+                format!(
+                    "project `{remote_id}` is hidden on this client by `exclude` (`{pattern}`) in [sources.{source}] in config.toml — adding it to `projects` would not show it; update `exclude` in config.toml to see it"
+                )
+            } else {
+                format!(
+                    "project `{remote_id}` is hidden on this client by `exclude` (`{pattern}`) and does not match `projects` in [sources.{source}] in config.toml — adding it to `projects` alone would not show it; update both in config.toml to see it"
+                )
+            };
+            crate::print_note(&note);
+        }
+        FilterDecision::NotIncluded => {
+            let cmd = add_to_filter_command(&source, &source_config, &remote_id);
+            if interactive {
+                let question = format!(
+                    "project `{remote_id}` does not match source `{source}`'s `projects` filter in config.toml. Add `{remote_id}` to it?"
+                );
+                let accepted = match prompt::confirm(&question) {
+                    Ok(answer) => answer,
+                    Err(err) => {
+                        crate::print_note(&format!(
+                            "could not read prompt answer ({err}); left source `{source}`'s filter unchanged — to show `{full_id}`, run: {cmd}"
+                        ));
+                        return Ok(());
+                    }
+                };
+                if accepted {
+                    let mut noop: Option<AddToFilterOutcome> = None;
+                    let outcome = match reg.update(|current| {
+                        let mut cfg = current.source(&source)?.clone();
+                        let current_filter = cfg.filter()?;
+                        match current_filter.decision(&remote_id) {
+                            FilterDecision::Included => {
+                                noop = Some(AddToFilterOutcome::AlreadyIncluded);
+                                Err(String::new())
+                            }
+                            FilterDecision::Excluded { pattern } => {
+                                noop = Some(AddToFilterOutcome::NowExcluded(pattern.to_string()));
+                                Err(String::new())
+                            }
+                            FilterDecision::NotIncluded => {
+                                if let Some(list) = &mut cfg.projects
+                                    && !list.iter().any(|p| p == &remote_id)
+                                {
+                                    list.push(remote_id.clone());
+                                }
+                                current.put_source(&source, &cfg, true)?;
+                                Ok(AddToFilterOutcome::Added)
+                            }
+                        }
+                    }) {
+                        Ok(outcome) => Ok(outcome),
+                        Err(err) => match noop {
+                            Some(outcome) => Ok(outcome),
+                            None => Err(err),
+                        },
+                    };
+                    match outcome {
+                        Ok(AddToFilterOutcome::Added | AddToFilterOutcome::AlreadyIncluded) => {
+                            if server_shared {
+                                cache_source_project(reg, &source, &full_id, &created.config_toml);
+                                crate::output::write_stdout_line(&format!(
+                                    "added `{remote_id}` to source `{source}`'s filter — use it as `{full_id}`"
+                                ))
+                                .map_err(|e| {
+                                    crate::output::stdout_write_error(e, crate::output::SAVED)
+                                        .to_string()
+                                })?;
+                            } else {
+                                crate::output::write_stdout_line(&format!(
+                                    "added `{remote_id}` to source `{source}`'s filter — it will appear as `{full_id}` once the server shares it"
+                                ))
+                                .map_err(|e| {
+                                    crate::output::stdout_write_error(e, crate::output::SAVED)
+                                        .to_string()
+                                })?;
+                            }
+                        }
+                        Ok(AddToFilterOutcome::NowExcluded(pattern)) => {
+                            crate::print_note(&format!(
+                                "source `{source}` now hides `{remote_id}` via `exclude` (`{pattern}`) in config.toml — left config.toml unchanged"
+                            ));
+                        }
+                        Err(err) => {
+                            crate::print_note(&format!(
+                                "could not update source `{source}` in config.toml: {err} — to show `{full_id}`, run: {cmd}"
+                            ));
+                        }
+                    }
+                } else {
+                    crate::print_note(&format!(
+                        "left source `{source}`'s filter unchanged — to show `{full_id}` later, run: {cmd}"
+                    ));
+                }
+            } else {
+                crate::print_note(&format!(
+                    "project `{remote_id}` does not match source `{source}`'s `projects` filter in config.toml — to show it on this client, run: {cmd}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve_remote_metadata(

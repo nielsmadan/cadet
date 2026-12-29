@@ -754,3 +754,77 @@ fn server_warns_at_startup_on_short_token() {
         "{short_log}"
     );
 }
+
+#[test]
+fn project_creation_settings_in_server_toml_are_validated_at_startup() {
+    let machine = Machine::with_project();
+    let config = machine.path("server.toml");
+    let config_str = config.to_str().unwrap();
+    let created_root = machine.path("created");
+    std::fs::create_dir(&created_root).unwrap();
+    let not_a_dir = machine.path("not-a-dir");
+    std::fs::write(&not_a_dir, "file").unwrap();
+
+    for (contents, expected) in [
+        (
+            "allow_project_creation = \"yes\"\n",
+            "`allow_project_creation` must be a boolean",
+        ),
+        ("projects_dir = 42\n", "`projects_dir` must be a string"),
+        (
+            "projects_dir = \"   \"\n",
+            "`projects_dir` must not be empty",
+        ),
+        (
+            "allow_project_creation = true\n",
+            "`allow_project_creation = true` requires `projects_dir`",
+        ),
+        (
+            "allow_project_creation = true\nprojects_dir = \"missing-dir\"\n",
+            "cannot be opened",
+        ),
+        (
+            "allow_project_creation = true\nprojects_dir = \"not-a-dir\"\n",
+            "is not a directory",
+        ),
+    ] {
+        std::fs::write(&config, contents).unwrap();
+        let err = machine.rejected(&["--config", config_str]);
+        assert!(err.contains("server.toml"), "{contents}: {err}");
+        assert!(err.contains(expected), "{contents}: {err}");
+    }
+
+    std::fs::write(
+        &config,
+        "cadet_config = \"home\"\nallow_project_creation = false\nprojects_dir = \"created\"\n",
+    )
+    .unwrap();
+    let log = machine.started(&["--config", config_str], &[]);
+    assert!(
+        log.contains("`projects_dir` is set in server.toml while `allow_project_creation` is off"),
+        "{log}"
+    );
+    assert!(!log.contains("remote project creation enabled"), "{log}");
+
+    std::fs::write(
+        &config,
+        "cadet_config = \"home\"\nallow_project_creation = true\nprojects_dir = \"created\"\n",
+    )
+    .unwrap();
+    let selection = Selection::load(Some(&config), machine.path("home")).unwrap();
+    assert_eq!(
+        selection.project_creation.as_ref().unwrap().root,
+        std::fs::canonicalize(&created_root).unwrap()
+    );
+    assert!(selection.allows_empty_start());
+    let log = machine.started(&["--config", config_str], &[]);
+    assert!(log.contains("remote project creation enabled"), "{log}");
+
+    std::fs::write(machine.path("home/config.toml"), "").unwrap();
+    let empty_log = machine.started(&["--config", config_str], &[]);
+    assert!(empty_log.contains("none matched yet"), "{empty_log}");
+    assert!(
+        empty_log.contains("remote project creation enabled"),
+        "{empty_log}"
+    );
+}

@@ -80,9 +80,15 @@ fn open_storage(cfg: &ServerConfig) -> Result<Arc<dyn Storage>, String> {
         Source::Configured { server_config } => server_config,
     };
     let selection = Selection::load(server_config.as_deref(), Registry::home())?;
-    let storage = ConfiguredStorage::open_with_filter(
+    if selection.unused_projects_dir {
+        tracing::warn!(
+            "`projects_dir` is set in server.toml while `allow_project_creation` is off"
+        );
+    }
+    let storage = ConfiguredStorage::open_with_options(
         selection.home.clone(),
         selection.filter.clone(),
+        selection.project_creation.clone(),
     )
     .map_err(|err| {
         format!(
@@ -90,6 +96,12 @@ fn open_storage(cfg: &ServerConfig) -> Result<Arc<dyn Storage>, String> {
                  with `cadet project add`, or pass --db <file> to serve a standalone database"
         )
     })?;
+    if let Some(creation) = &selection.project_creation {
+        tracing::info!(
+            projects_dir = %creation.root.display(),
+            "remote project creation enabled"
+        );
+    }
     let projects: Vec<String> = storage.served().collect();
     if projects.is_empty() {
         if selection.allows_empty_start() {

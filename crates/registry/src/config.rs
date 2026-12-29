@@ -724,11 +724,28 @@ impl Registry {
         &mut self,
         change: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.update_with_rollback(change, || {})
+    }
+
+    pub fn update_with_rollback<T>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<T, String>,
+        on_err: impl FnOnce(),
+    ) -> Result<T, String> {
         let (_lock, mut current) = self.lock_current()?;
-        let result = change(&mut current)?;
-        current.save().map_err(|e| e.to_string())?;
-        *self = current;
-        Ok(result)
+        match change(&mut current).and_then(|result| {
+            current.save().map_err(|e| e.to_string())?;
+            Ok(result)
+        }) {
+            Ok(result) => {
+                *self = current;
+                Ok(result)
+            }
+            Err(err) => {
+                on_err();
+                Err(err)
+            }
+        }
     }
 
     // For a change to credentials.toml that depends on config.toml and leaves it as it is.

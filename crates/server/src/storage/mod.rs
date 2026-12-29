@@ -16,6 +16,7 @@ pub struct ProjectRecord {
     pub config_toml: String,
     pub config_version: i64,
     pub change_seq: i64,
+    pub not_shared_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -120,6 +121,14 @@ pub trait Storage: Send + Sync + 'static {
         id: String,
         config_toml: String,
     ) -> BoxFuture<'_, Result<ProjectRecord, StorageError>>;
+    fn create_project_with_options(
+        &self,
+        id: String,
+        config_toml: String,
+        _force: bool,
+    ) -> BoxFuture<'_, Result<ProjectRecord, StorageError>> {
+        self.create_project(id, config_toml)
+    }
     fn get_project(
         &self,
         project_id: &str,

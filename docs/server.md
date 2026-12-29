@@ -54,6 +54,8 @@ exclude = ["private-*"]
 | `cadet_config` | The [Cadet home](configuration.md) of the server process | A Cadet `config.toml`, or the directory holding it. A relative path starts at the server config file |
 | `projects` | Every local project | Project ids or `*` patterns to serve. Any other project answers as if it did not exist |
 | `exclude` | None | Project ids or `*` patterns to leave out. Exclusions always win over `projects` |
+| `allow_project_creation` | `false` | Allow clients to create new Markdown projects on this server without a restart. Requires `projects_dir` |
+| `projects_dir` | None | Existing directory where client-created Markdown projects are placed at `<projects_dir>/<id>`. A relative path starts at the server config file |
 
 In both `projects` and `exclude`, `*` matches any run of characters and everything else is literal
 and case-sensitive, using the same characters as project ids (`ASCII letters, digits, -, _, .`, up
@@ -63,6 +65,31 @@ or belongs to a remote project also stops the server at startup. A wildcard in `
 matches nothing, an exact name in `projects` that is excluded by `exclude`, or an `exclude` entry
 that matches no configured project warns only. Without `projects`, remote projects are skipped with
 a warning. Projects of a source are never served.
+
+Remote project creation is off by default. To opt in, set both `allow_project_creation = true` and
+`projects_dir` in `server.toml` (setting `allow_project_creation = true` without an existing
+directory in `projects_dir` stops the server at startup; setting `projects_dir` while
+`allow_project_creation` is off logs a warning and keeps creation disabled). When enabled:
+
+- Clients send only a project id and its initial `project.toml`, never a filesystem path. The
+  server rejects ids containing `..`, slashes, or a leading `.` so every new project stays directly
+  inside `projects_dir`.
+- New projects are created as Markdown folders at `<projects_dir>/<id>` with `project.toml`,
+  registered in the server's `config.toml`, and served immediately without a restart when they
+  match `projects` and `exclude`.
+- If the id does not match the server's `projects` or `exclude` filter, creation is refused before
+  anything is created unless the client sends `force = true` (`--force`). With `--force`, the
+  project is created and registered on the server, `server.toml` is never modified, and the answer
+  carries `not_shared_reason` so the client can explain that no client sees it until `server.toml`
+  is updated on the server.
+- An existing project id, a prefix already used (case-insensitively) by any local project on
+  the server (without naming unshared projects), or an existing file, folder, link, or overlapping
+  Markdown store at `<projects_dir>/<id>` is always refused — even with `--force` — without
+  touching existing data or leaving anything behind. If any local project's configuration on the
+  server (shared or unshared) cannot be read to verify prefix uniqueness, creation is refused
+  (`503`) with a generic message while logging the unreadable project on the server; unrelated
+  client-only `remote` entries in the server's `config.toml` do not block creation.
+- Deleting projects and changing existing project settings from a client remain refused.
 
 The running server notices projects added to or removed from its Cadet home and applies `projects`
 and `exclude` to them without a restart. A removal takes effect from the moment the server can read
@@ -146,8 +173,10 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
   deletion references are checked again under the lock.
 - A new task needs a key number obtained from `next-key`. Numbers that are never used are
   skipped.
-- Adding, removing and configuring projects, workflow and priority changes and `doctor repair-state` run
-  only on the machine that stores the project; remotely they are refused.
+- Creating projects remotely on a configured server requires opting in with
+  `allow_project_creation` and `projects_dir` in `server.toml`. Removing projects, configuring
+  existing projects, workflow and priority changes, and `doctor repair-state` run only on the
+  machine that stores the project; remotely they are refused.
 
 ### Client versions
 
@@ -162,6 +191,8 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 | Current | Before configurable priorities (`supports_custom_priorities = false`) | Works as before for `high`, `normal` and `low`. Writing a custom priority value or a custom `[priorities]` config refuses cleanly before allocating a key or changing anything, asking to update `cadet-server` on the server |
 | Before sub-tasks | Current | Works. An older client that edits, moves, or deletes a sub-task preserves its parent (the server accepts the revision computed without `parent`). Closing a parent with open sub-tasks or deleting a task with sub-tasks is refused with HTTP 409 naming the blocking sub-tasks (without naming unserved projects) |
 | Current | Before sub-tasks (`supports_parent = false`) | Works as before for tasks without a parent. Setting a parent or transferring a task with a parent refuses cleanly before allocating a key or changing anything, asking to update `cadet-server` on the server |
+| Before configured project creation | Current (opted in) | Works. `POST /v1/projects` defaults `force` to `false`: names matching the server's filter are created and served immediately without a restart; names outside the filter or colliding with an existing project receive a `409` error |
+| Current | Before configured project creation | Works. Attempting to create a project on an older configured server returns a `409` refusal without creating anything; standalone servers continue to accept `POST /v1/projects` |
 
 ## Architecture
 
@@ -367,7 +398,7 @@ no longer in the restored `high_water` counter and can be handed out again to ne
 |---|---|---|
 | `GET /healthz` | No | Standalone: checks storage is open read-write and acquirable (`is_readonly` + `BEGIN IMMEDIATE; ROLLBACK`). Configured: checks the registry can be read, not each project. Returns `200` `HealthResponse` or `503` |
 | `GET /v1/projects` | Bearer | Lists projects (`200` `Vec<ProjectSummaryDto>`) |
-| `POST /v1/projects` | Bearer | Creates a project (`201` `ProjectSummaryDto`, `400`, `409`) |
+| `POST /v1/projects` | Bearer | Creates a project (`201` `ProjectSummaryDto`, `400`, `409`). Optional `force` allows creating outside a configured server's filter (returning `not_shared_reason`) |
 | `GET /v1/projects/{project_id}/config` | Bearer | Returns `ProjectConfigResponse` with `ETag: "<version>"`; supports `If-None-Match` -> `304`, and `?check_transfer=true` to verify server-wide duplicate-check readiness before transferring (`409` on unreadable projects) |
 | `PUT /v1/projects/{project_id}/config` | Bearer | Updates `project.toml` with optional `expected_version` CAS (`200`, `400`, `404`, `409`) |
 | `POST /v1/projects/{project_id}/next-key` | Bearer | Allocates next key number for project prefix (`200`, `400`, `404`, `409`) |
@@ -378,8 +409,9 @@ no longer in the restored `high_water` counter and can be handed out again to ne
 | `GET /v1/projects/{project_id}/unowned` | Bearer | Lists task UIDs missing optional string `owner` field (`200`, `404`, `422`) |
 | `GET /v1/projects/{project_id}/transfers/{key}` | Bearer | Resolves an old key recorded by a transfer (`200` `TransferLookupResponse`, `400`, `404`; unserved destinations return `hidden`) |
 
-With configured projects, any project route can answer `503`, `POST /v1/projects` and
-`PUT …/config` answer `409`, and `GET /v1/projects` leaves out a project that is unavailable.
+With configured projects, any project route can answer `503`, `PUT …/config` answers `409`,
+`POST /v1/projects` answers `409` unless `allow_project_creation` and `projects_dir` are enabled
+in `server.toml`, and `GET /v1/projects` leaves out a project that is unavailable.
 `ProjectConfigResponse.checks_operations` tells a client that the server checks the `operation`
 sent with a task `PUT`, and `ProjectConfigResponse.supports_transfer` tells a client that the
 server handles `PutTaskRequest.transfer_from` (idempotent create ignoring key number, key

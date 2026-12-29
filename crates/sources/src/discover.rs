@@ -224,7 +224,7 @@ pub(crate) fn ask(name: &str, server: &RemoteServer) -> Result<Vec<String>, Sour
         .map_err(|err| SourceError::from_backend(name, &err))
 }
 
-fn connect_configured(
+pub(crate) fn connect_configured(
     reg: &Registry,
     name: &str,
     warn: &dyn Fn(&str),

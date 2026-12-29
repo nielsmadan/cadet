@@ -157,10 +157,32 @@ has a bad configuration. If that source has a `rename` table, name the project e
 | `cadet source ls` | Asks every source for its projects; shows errors, when it last answered, and when each project's tasks were last read |
 | `cadet source token <name>` | Replaces the stored token after checking it |
 | `cadet source add <name> --force …` | Replaces the source's settings |
+| `cadet project add <source>/<id> …` | Creates a new project on the source's server (when the server allows remote project creation) |
 | `cadet source rename <source>/<project> …` | Sets or clears a project's prefix and display name on this client |
 | `cadet source rm <name>` | Forgets the source, its token, its project list and its cached tasks. Changes nothing on the server |
 
+To create a project on a source from a client, run `cadet project add <source>/<id>` (with optional
+`--prefix` and `--name`). Configured servers refuse creation until `allow_project_creation = true`
+and `projects_dir` are set in `server.toml`; standalone servers allow it by default. If `<id>` does
+not match this client's source filter or the server's sharing filter, the command refuses before
+creating anything and says which filter blocked it. Pass `--force` to create it anyway:
+
+- When created outside this client's `projects` filter in a terminal, Cadet offers to add `<id>` to
+  `[sources.<source>].projects` in `config.toml`; accepting makes `<source>/<id>` appear straight
+  away, while declining leaves `config.toml` unchanged. Without a terminal, Cadet prints the
+  `cadet source add … --force` command instead.
+- When an `exclude` pattern on this client hides `<id>`, Cadet names that exclusion rather than
+  offering to add `<id>` to `projects`, because exclusions always win over `projects`.
+- When created outside the server's sharing filter with `--force`, the project exists on the server
+  but no client sees it; Cadet notes this and names the `server.toml` setting to update on the
+  server. A client can never change the server's filter, delete projects, or edit an existing
+  project's server settings.
+- Names with `..`, slashes, or a leading `.`, as well as ids or prefixes already in use on the
+  server (or when another local project's config on the server cannot be read to verify prefix
+  uniqueness), are refused even with `--force`.
+
 The CLI asks a source for its projects only in `source add`, `source ls`, `source token`,
+`project add <source>/<id>` (when the created project is visible on this client),
 `ls --all-projects`, and when a command names a project the source has not listed before
 (the desktop app also refreshes sources on start, focus, and every 60 seconds; see
 [Sources in the desktop app](#sources-in-the-desktop-app)). Commands
@@ -274,10 +296,15 @@ cadet project add work --backend remote --url https://cadet.example.com --token-
 cadet project add work --backend remote --url https://cadet.example.com --token-env CADET_WORK_TOKEN
 ```
 
-If the remote project does not exist on the server yet, `project add` creates it; otherwise it
-attaches to the existing remote project (pass `--force` with `--name`/`--prefix` to update an
-existing remote project's metadata). Pass `--remote-project <remote-id>` when the local alias
-differs from the server's project id.
+If the remote project does not exist on the server yet, `project add` creates it on a standalone
+server, or on a configured server that has opted in with `allow_project_creation = true` and
+`projects_dir` in `server.toml` (otherwise a configured server refuses; with `--force` outside a
+configured server's sharing filter, the project is created on the server without registering a
+broken local entry because no client sees it until `server.toml` is updated). If the project
+already exists and is served, `project add` attaches to it (pass `--force` with `--name`/`--prefix`
+to update an existing project's metadata on a standalone server; configured servers refuse remote
+config edits). Pass `--remote-project <remote-id>` when the local alias differs from the server's
+project id.
 
 Without either option Cadet uses a token it already has for this address, or asks for one without
 showing it. `--token <token>` works too, but anyone on the machine can read it with `ps` while the

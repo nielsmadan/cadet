@@ -48,6 +48,14 @@ struct FetchedConfig {
     supports_parent: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedProject {
+    pub id: String,
+    pub config_toml: String,
+    pub config_version: i64,
+    pub not_shared_reason: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct RemoteServer {
     agent: Agent,
@@ -191,6 +199,41 @@ impl RemoteServer {
                     })
             })
             .collect()
+    }
+
+    pub fn create_project(
+        &self,
+        project_id: &str,
+        config_toml: &str,
+        force: bool,
+    ) -> Result<CreatedProject, BackendError> {
+        validate_project_id(project_id).map_err(BackendError::Io)?;
+        let url = format!("{}/v1/projects", self.base_url);
+        let body = CreateProjectRequest {
+            id: project_id.to_string(),
+            config_toml: config_toml.to_string(),
+            force,
+        };
+        let mut resp = self
+            .agent
+            .post(&url)
+            .header("Authorization", self.bearer_header())
+            .send_json(&body)
+            .map_err(|err| self.map_transport_error(err))?;
+
+        let status = resp.status().as_u16();
+        if !(200..=299).contains(&status) {
+            let bytes = read_error_body(&mut resp);
+            return Err(self.error_for_status(status, &bytes));
+        }
+
+        let summary: ProjectSummaryDto = self.read_json(resp)?;
+        Ok(CreatedProject {
+            id: summary.id,
+            config_toml: summary.config_toml,
+            config_version: summary.config_version,
+            not_shared_reason: summary.not_shared_reason,
+        })
     }
 
     fn bearer_header(&self) -> String {
@@ -433,10 +476,20 @@ impl RemoteBackend {
     }
 
     pub fn create_project(&self, config_toml: &str) -> Result<(), BackendError> {
+        self.create_project_with_force(config_toml, false)
+            .map(|_| ())
+    }
+
+    pub fn create_project_with_force(
+        &self,
+        config_toml: &str,
+        force: bool,
+    ) -> Result<CreatedProject, BackendError> {
         let url = format!("{}/v1/projects", self.server.base_url);
         let body = CreateProjectRequest {
             id: self.project_id.clone(),
             config_toml: config_toml.to_string(),
+            force,
         };
         let mut resp = self
             .server
@@ -453,9 +506,22 @@ impl RemoteBackend {
         }
 
         let summary: ProjectSummaryDto = self.server.read_json(resp)?;
-        let cfg = self.parse_config(&summary.config_toml)?;
-        self.store_cached_config(summary.config_version, summary.config_toml, cfg, None, None);
-        Ok(())
+        if summary.not_shared_reason.is_none() {
+            let cfg = self.parse_config(&summary.config_toml)?;
+            self.store_cached_config(
+                summary.config_version,
+                summary.config_toml.clone(),
+                cfg,
+                None,
+                None,
+            );
+        }
+        Ok(CreatedProject {
+            id: summary.id,
+            config_toml: summary.config_toml,
+            config_version: summary.config_version,
+            not_shared_reason: summary.not_shared_reason,
+        })
     }
 
     pub fn load_project_toml(&self) -> Result<(String, i64), BackendError> {

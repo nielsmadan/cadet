@@ -1,6 +1,7 @@
 use crate::credentials::{self, Token};
-use crate::discover::{ask, connect, save_answer};
+use crate::discover::{ask, connect, connect_configured, save_answer};
 use crate::{SourceError, known_sources};
+use cadet_backend_remote::CreatedProject;
 use cadet_registry::{CadetSource, Registry};
 use cadet_store_sqlite::SqliteIndex;
 use std::fs::File;
@@ -172,6 +173,20 @@ pub fn remove_source(
         credentials::remove_source_token(&reg.root, name)
     })
     .map_err(SourceError::Config)
+}
+
+pub fn create_source_project(
+    reg: &Registry,
+    source: &str,
+    project_id: &str,
+    config_toml: &str,
+    force: bool,
+    warn: &dyn Fn(&str),
+) -> Result<CreatedProject, SourceError> {
+    let server = connect_configured(reg, source, warn)?;
+    server
+        .create_project(project_id, config_toml, force)
+        .map_err(|err| SourceError::from_backend(source, &err))
 }
 
 pub fn forget_project(
