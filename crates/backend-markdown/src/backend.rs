@@ -11,19 +11,28 @@ use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldDef, FieldType, FieldValue, Observed,
     ProjectConfig, PutOptions, Revision, Snapshot, StoredTask, Task, TaskKey, TaskPathFilter,
     TaskText, TaskUid, TextMerge, TransferExtra, TransferRecord, TransferRecords,
-    canonical_due_date, coerce_scalar_field, revision,
+    canonical_due_date, coerce_scalar_field, parse_high_water_toml, render_high_water_toml,
+    revision,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+pub const HIGH_WATER_FILE: &str = "high-water.toml";
+const HIGH_WATER_LOCK_WAIT_LIMIT: Duration = Duration::from_secs(5);
+const HIGH_WATER_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[cfg(test)]
 type ReplaceHook = Box<dyn FnMut(&Path, &Path) + Send>;
+type HighWaterLockWaitHook = Box<dyn FnMut() + Send>;
 
 pub struct MarkdownBackend {
     root: PathBuf,
     path_cache: Mutex<HashMap<TaskUid, PathBuf>>,
+    high_water_lock_timeout: Duration,
+    on_high_water_lock_wait: Mutex<Option<HighWaterLockWaitHook>>,
     #[cfg(test)]
     before_replace: Mutex<Option<ReplaceHook>>,
 }
@@ -329,8 +338,35 @@ impl MarkdownBackend {
         Self {
             root,
             path_cache: Mutex::new(HashMap::new()),
+            high_water_lock_timeout: HIGH_WATER_LOCK_WAIT_LIMIT,
+            on_high_water_lock_wait: Mutex::new(None),
             #[cfg(test)]
             before_replace: Mutex::new(None),
+        }
+    }
+
+    pub fn with_high_water_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.high_water_lock_timeout = timeout;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_high_water_lock_wait_hook(self, hook: impl FnMut() + Send + 'static) -> Self {
+        *self
+            .on_high_water_lock_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+        self
+    }
+
+    fn notify_high_water_lock_wait(&self) {
+        if let Some(hook) = self
+            .on_high_water_lock_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            hook();
         }
     }
 
@@ -340,6 +376,184 @@ impl MarkdownBackend {
         parse_frontmatter(&lossy)?
             .get("key")
             .and_then(TaskKey::parse)
+    }
+
+    fn high_water_path(&self) -> PathBuf {
+        self.root.join(HIGH_WATER_FILE)
+    }
+
+    fn read_high_water_file(&self) -> Result<Option<u32>, BackendError> {
+        let path = self.high_water_path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Self::io_path(&path, e)),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(BackendError::Io(format!(
+                "`{}` must be a regular file, not a link or directory",
+                path.display()
+            )));
+        }
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Self::io_path(&path, e)),
+        };
+        let value =
+            parse_high_water_toml(&raw).map_err(|reason| BackendError::MalformedHighWater {
+                path: path.display().to_string(),
+                reason,
+            })?;
+        Ok(Some(value))
+    }
+
+    #[cfg(unix)]
+    fn lock_high_water_dir(&self) -> Result<std::fs::File, BackendError> {
+        let dir = std::fs::File::open(&self.root).map_err(|e| Self::io_path(&self.root, e))?;
+        let deadline = Instant::now() + self.high_water_lock_timeout;
+        let mut notified_wait = false;
+        loop {
+            match dir.try_lock() {
+                Ok(()) => return Ok(dir),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if !notified_wait {
+                        notified_wait = true;
+                        self.notify_high_water_lock_wait();
+                    }
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(Self::io_write_path(&self.high_water_path(), e));
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(BackendError::ProjectBusy);
+            }
+            std::thread::sleep(remaining.min(HIGH_WATER_LOCK_POLL_INTERVAL));
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn lock_high_water_dir(&self) -> Result<std::sync::MutexGuard<'static, ()>, BackendError> {
+        static HIGH_WATER_LOCK: Mutex<()> = Mutex::new(());
+        let deadline = Instant::now() + self.high_water_lock_timeout;
+        let mut notified_wait = false;
+        loop {
+            match HIGH_WATER_LOCK.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if !notified_wait {
+                        notified_wait = true;
+                        self.notify_high_water_lock_wait();
+                    }
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(BackendError::ProjectBusy);
+            }
+            std::thread::sleep(remaining.min(HIGH_WATER_LOCK_POLL_INTERVAL));
+        }
+    }
+
+    fn write_high_water_file_locked(&self, value: u32) -> Result<(), BackendError> {
+        let path = self.high_water_path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                return Err(BackendError::Io(format!(
+                    "`{}` must be a regular file, not a link or directory",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Self::io_path(&path, e)),
+        }
+        let tmp = self.root.join(format!(
+            ".{HIGH_WATER_FILE}.{}.{}.tmp",
+            std::process::id(),
+            TaskUid::generate().as_str()
+        ));
+        let content = render_high_water_toml(value);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| Self::io_write_path(&path, e))?;
+        if let Err(e) = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Self::io_write_path(&path, e));
+        }
+        drop(file);
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            Self::io_write_path(&path, e)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_with_existing(
+        &self,
+        full: &Path,
+        target: &Path,
+        raw: &str,
+        cfg: &ProjectConfig,
+        uid: TaskUid,
+        key: TaskKey,
+        now: jiff::Timestamp,
+        possible_duplicate_of: Option<TaskUid>,
+    ) -> Result<Task, BackendError> {
+        if possible_duplicate_of.is_some() && has_duplicate_key(raw, "possible_duplicate_of") {
+            return Err(BackendError::Malformed {
+                path: full.display().to_string(),
+                reason: "file has more than one `possible_duplicate_of:` line — keep one".into(),
+            });
+        }
+        let mut edits = vec![
+            ("uid", Some(uid.as_str().to_string())),
+            ("key", Some(key.to_string())),
+        ];
+        if !parse_frontmatter(raw).is_some_and(|fm| fm.keys().any(|k| k == "created")) {
+            edits.push(("created", Some(now.to_string())));
+        }
+        edits.push(("updated", Some(now.to_string())));
+        if let Some(source) = &possible_duplicate_of {
+            edits.push(("possible_duplicate_of", Some(source.as_str().to_string())));
+        }
+        let spliced = splice(raw, &edits);
+        let task = match self.parse_task_with_config(full, &spliced, cfg)? {
+            Some((task, _)) if task.uid == uid => {
+                if let Some(source) = &possible_duplicate_of
+                    && task.possible_duplicate_of.as_ref() != Some(source)
+                {
+                    return Err(BackendError::Malformed {
+                        path: full.display().to_string(),
+                        reason: "file has more than one `possible_duplicate_of:` line — keep one"
+                            .into(),
+                    });
+                }
+                task
+            }
+            Some(_) => {
+                return Err(BackendError::Malformed {
+                    path: full.display().to_string(),
+                    reason: "duplicate `uid` key".into(),
+                });
+            }
+            None => return Err(BackendError::NotFound),
+        };
+        self.write_atomic_checked(full, target, raw.as_bytes(), &spliced)?;
+        self.path_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task.uid.clone(), full.to_path_buf());
+        Ok(task)
     }
 
     fn io<E: std::fmt::Display>(e: E) -> BackendError {
@@ -1122,51 +1336,176 @@ impl Backend for MarkdownBackend {
                 reason: "file has more than one `uid:` line — keep one".into(),
             });
         }
+        self.adopt_with_existing(
+            &full,
+            &target,
+            &raw,
+            &cfg,
+            uid,
+            key,
+            now,
+            possible_duplicate_of,
+        )
+    }
+
+    fn adopt_reserving_key(
+        &self,
+        path: String,
+        uid: TaskUid,
+        prefix: String,
+        floor: u32,
+        now: jiff::Timestamp,
+        possible_duplicate_of: Option<TaskUid>,
+    ) -> Result<Option<Task>, BackendError> {
+        let (cfg, filter) = self.load_project_with_filter()?;
+        let full = self.root.join(&path);
+        if !self.matches_filter(&full, &filter) {
+            return Err(BackendError::Refused(format!(
+                "`{path}` is excluded by `[tasks]` filters in `project.toml`"
+            )));
+        }
+        if cfg.prefix != prefix {
+            return Err(BackendError::Refused(format!(
+                "project prefix changed from `{prefix}` to `{}` in `project.toml`",
+                cfg.prefix
+            )));
+        }
+        let _lock = self.lock_high_water_dir()?;
+        let (cfg, filter) = self.load_project_with_filter()?;
+        if !self.matches_filter(&full, &filter) {
+            return Err(BackendError::Refused(format!(
+                "`{path}` is excluded by `[tasks]` filters in `project.toml`"
+            )));
+        }
+        if cfg.prefix != prefix {
+            return Err(BackendError::Refused(format!(
+                "project prefix changed from `{prefix}` to `{}` in `project.toml`",
+                cfg.prefix
+            )));
+        }
+        match probe(&full) {
+            Ok(Probe::Task) => {}
+            Ok(Probe::NotMaterialised) => {
+                return Err(BackendError::Refused(format!(
+                    "`{path}` is not downloaded yet"
+                )));
+            }
+            Ok(Probe::NotATask) => return Err(BackendError::RevisionMismatch),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return match std::fs::symlink_metadata(&full) {
+                    Ok(_) => Err(Self::io_path(&full, e)),
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                        Err(BackendError::RevisionMismatch)
+                    }
+                    Err(meta_err) => Err(Self::io_path(&full, meta_err)),
+                };
+            }
+            Err(e) => return Err(Self::io_path(&full, e)),
+        }
+        let (target, raw) = Self::read_existing(&full)?;
+        if has_duplicate_uid(&raw) {
+            return Err(BackendError::Malformed {
+                path: full.display().to_string(),
+                reason: "file has more than one `uid:` line — keep one".into(),
+            });
+        }
+        let Some(fm) = parse_frontmatter(&raw) else {
+            return Err(BackendError::RevisionMismatch);
+        };
+        if !fm.contains_key("state") {
+            return Err(BackendError::RevisionMismatch);
+        }
+        let existing_uid = fm.get("uid").and_then(TaskUid::parse);
+        let already_adopted = match (&possible_duplicate_of, &existing_uid) {
+            (None, Some(_)) => true,
+            (Some(source), Some(found)) if found != source => true,
+            (Some(_), None) => return Err(BackendError::RevisionMismatch),
+            _ => false,
+        };
+        if already_adopted {
+            let Some((existing, _)) = self.parse_task_with_config(&full, &raw, &cfg)? else {
+                return Err(BackendError::RevisionMismatch);
+            };
+            let current = self.read_high_water_file()?.unwrap_or(0);
+            if existing.key.prefix == prefix
+                && existing.key.number > current
+                && self
+                    .write_high_water_file_locked(existing.key.number)
+                    .is_ok()
+            {
+                #[cfg(unix)]
+                let _ = _lock.sync_all();
+            }
+            self.path_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(existing.uid.clone(), full);
+            return Ok(Some(existing));
+        }
         if possible_duplicate_of.is_some() && has_duplicate_key(&raw, "possible_duplicate_of") {
             return Err(BackendError::Malformed {
                 path: full.display().to_string(),
                 reason: "file has more than one `possible_duplicate_of:` line — keep one".into(),
             });
         }
-        let mut edits = vec![
-            ("uid", Some(uid.as_str().to_string())),
-            ("key", Some(key.to_string())),
-        ];
-        if !parse_frontmatter(&raw).is_some_and(|fm| fm.keys().any(|k| k == "created")) {
-            edits.push(("created", Some(now.to_string())));
+        let current = self.read_high_water_file()?.unwrap_or(0);
+        let next = current
+            .max(floor)
+            .checked_add(1)
+            .ok_or(BackendError::KeySpaceExhausted)?;
+        let key = TaskKey::new(prefix, next);
+        let task = self.adopt_with_existing(
+            &full,
+            &target,
+            &raw,
+            &cfg,
+            uid,
+            key,
+            now,
+            possible_duplicate_of,
+        )?;
+        if self.write_high_water_file_locked(next).is_ok() {
+            #[cfg(unix)]
+            let _ = _lock.sync_all();
         }
-        edits.push(("updated", Some(now.to_string())));
-        if let Some(source) = &possible_duplicate_of {
-            edits.push(("possible_duplicate_of", Some(source.as_str().to_string())));
+        Ok(Some(task))
+    }
+
+    fn persisted_high_water(&self) -> Result<Option<u32>, BackendError> {
+        self.read_high_water_file()
+    }
+
+    fn persist_high_water(&self, min_value: u32) -> Result<(), BackendError> {
+        if min_value == 0 {
+            let _ = self.read_high_water_file()?;
+            return Ok(());
         }
-        let spliced = splice(&raw, &edits);
-        let task = match self.parse_task_with_config(&full, &spliced, &cfg)? {
-            Some((task, _)) if task.uid == uid => {
-                if let Some(source) = &possible_duplicate_of
-                    && task.possible_duplicate_of.as_ref() != Some(source)
-                {
-                    return Err(BackendError::Malformed {
-                        path: full.display().to_string(),
-                        reason: "file has more than one `possible_duplicate_of:` line — keep one"
-                            .into(),
-                    });
-                }
-                task
-            }
-            Some(_) => {
-                return Err(BackendError::Malformed {
-                    path: full.display().to_string(),
-                    reason: "duplicate `uid` key".into(),
-                });
-            }
-            None => return Err(BackendError::NotFound),
-        };
-        self.write_atomic_checked(&full, &target, raw.as_bytes(), &spliced)?;
-        self.path_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(task.uid.clone(), full);
-        Ok(task)
+        if self
+            .read_high_water_file()?
+            .is_some_and(|current| current >= min_value)
+        {
+            return Ok(());
+        }
+        let _lock = self.lock_high_water_dir()?;
+        let current = self.read_high_water_file()?.unwrap_or(0);
+        if current >= min_value {
+            return Ok(());
+        }
+        self.write_high_water_file_locked(min_value)?;
+        #[cfg(unix)]
+        let _ = _lock.sync_all();
+        Ok(())
+    }
+
+    fn reserve_next_key_number(&self, floor: u32) -> Result<Option<u32>, BackendError> {
+        let _lock = self.lock_high_water_dir()?;
+        let current = self.read_high_water_file()?.unwrap_or(0);
+        let base = current.max(floor);
+        let next = base.checked_add(1).ok_or(BackendError::KeySpaceExhausted)?;
+        self.write_high_water_file_locked(next)?;
+        #[cfg(unix)]
+        let _ = _lock.sync_all();
+        Ok(Some(next))
     }
 
     fn location_of(&self, uid: TaskUid) -> Result<Option<String>, BackendError> {

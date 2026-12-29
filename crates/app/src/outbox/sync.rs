@@ -421,6 +421,7 @@ fn project_failure(error: &BackendError) -> bool {
             | BackendError::Io(_)
             | BackendError::Malformed { .. }
             | BackendError::MalformedProjectConfig { .. }
+            | BackendError::MalformedHighWater { .. }
     )
 }
 

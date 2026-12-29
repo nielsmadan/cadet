@@ -3219,9 +3219,7 @@ impl App {
         let next = if self.backend.is_remote() {
             self.mint_next(&cfg.prefix, 0)?
         } else {
-            let next = self.mint_next(&cfg.prefix, self.last_key_number()?)?;
-            self.index.bump_high_water(&self.project, next)?;
-            next
+            self.reserve_next_key(&cfg.prefix, self.last_key_number_with_cfg(cfg)?)?
         };
         Ok(TaskKey::new(cfg.prefix.clone(), next))
     }
@@ -3369,8 +3367,7 @@ impl App {
                     )));
                 }
                 let existing_text_hash = self.read_task_text(&existing.uid)?.map(|t| text_hash(&t));
-                self.index
-                    .bump_high_water(&self.project, existing.key.number)?;
+                self.record_high_water(existing.key.number)?;
                 self.commit_target_if_untracked(
                     &existing,
                     &format!("transfer in {}: {}", existing.key, existing.title),
@@ -3391,7 +3388,7 @@ impl App {
         validate_due(&task.due)?;
         validate_task(task, &cfg)?;
         validate_blocked_entry(&cfg, None, &task.state, &task.fields)?;
-        self.index.bump_high_water(&self.project, task.key.number)?;
+        self.record_high_water(task.key.number)?;
         let message = format!("transfer in {}: {}", task.key, task.title);
         let write = self.begin_create(&message, &task.uid);
         if self.backend.supports_raw_markdown()
@@ -3487,8 +3484,7 @@ impl App {
             )));
         };
         self.ensure_target_key_fits(&existing, &cfg, source_path, "resume transfer")?;
-        self.index
-            .bump_high_water(&self.project, existing.key.number)?;
+        self.record_high_water(existing.key.number)?;
         self.commit_target_if_untracked(
             &existing,
             &format!("transfer in {} from {from_project}", existing.key),
@@ -3574,9 +3570,11 @@ impl App {
         source_path: Option<&str>,
         transfer_notice: &str,
     ) -> Result<(), AppError> {
+        let cfg = self.backend.load_project()?;
         self.backend.record_transfer(record.clone())?;
-        self.index
-            .bump_high_water(&self.project, record.from_key.number)?;
+        if record.from_key.prefix == cfg.prefix {
+            self.record_high_water(record.from_key.number)?;
+        }
         let _ = self.index.forget(&self.project, &record.uid);
         if let (Some(git), Some(path)) = (&self.git, source_path) {
             match git.tracked_in_head(&[path.to_string()]) {
@@ -3662,10 +3660,12 @@ impl App {
             "transfer {} -> {}/{}",
             record.from_key, record.to_project, record.to_key
         );
+        let cfg = self.backend.load_project()?;
         let write = self.begin_write(&message, begin_paths);
         self.backend.record_transfer(record.clone())?;
-        self.index
-            .bump_high_water(&self.project, record.from_key.number)?;
+        if record.from_key.prefix == cfg.prefix {
+            self.record_high_water(record.from_key.number)?;
+        }
         if stop_after_forwarding {
             drop(write);
             return Err(AppError::Refused(
@@ -3709,7 +3709,7 @@ impl App {
     ) -> Result<TargetBatchResult, AppError> {
         let cfg = self.backend.load_project()?;
         let cfg_toml = cfg.render_toml();
-        let mut last_num = self.last_key_number()?;
+        let mut last_num = self.last_key_number_with_cfg(&cfg)?;
 
         let mut completed_intents: Vec<OpenTransfer> = Vec::with_capacity(chunk.len());
         let mut written_paths: Vec<String> = Vec::new();
@@ -3918,9 +3918,8 @@ impl App {
 
             let step_res = (|| -> Result<bool, AppError> {
                 if intent.stage == TransferStage::Started {
-                    let next = self.mint_next(&cfg.prefix, last_num)?;
+                    let next = self.reserve_next_key(&cfg.prefix, last_num)?;
                     last_num = next;
-                    self.index.bump_high_water(&self.project, next)?;
                     let target_key = TaskKey::new(cfg.prefix.clone(), next);
                     let target_task = build_target_task(
                         &item.source_task,
@@ -3965,8 +3964,7 @@ impl App {
                                     intent.cancel_command()
                                 )));
                             }
-                            self.index
-                                .bump_high_water(&self.project, existing.key.number)?;
+                            self.record_high_water(existing.key.number)?;
                             match self.untracked_target_paths(&existing.uid) {
                                 Ok(untracked) if !untracked.is_empty() => {
                                     let _ = write.get_or_insert_with(|| {
@@ -4105,8 +4103,7 @@ impl App {
                         intent.source_path.as_deref(),
                         "resume transfer",
                     )?;
-                    self.index
-                        .bump_high_water(&self.project, existing.key.number)?;
+                    self.record_high_water(existing.key.number)?;
                     match self.untracked_target_paths(&existing.uid) {
                         Ok(untracked) if !untracked.is_empty() => {
                             let _ = write.get_or_insert_with(|| {
@@ -4215,6 +4212,7 @@ impl App {
         options: &TransferOptions,
         now: jiff::Timestamp,
     ) -> Result<SourceBatchResult, AppError> {
+        let cfg = self.backend.load_project()?;
         let mut outcomes: Vec<Option<SourceRemovalOutcome>> = vec![None; chunk.len()];
         struct ReadyRemoval {
             idx: usize,
@@ -4243,8 +4241,9 @@ impl App {
             };
             if intent.stage == TransferStage::SourceRemoved {
                 self.backend.record_transfer(record.clone())?;
-                self.index
-                    .bump_high_water(&self.project, record.from_key.number)?;
+                if record.from_key.prefix == cfg.prefix {
+                    self.record_high_water(record.from_key.number)?;
+                }
                 let _ = self.index.forget(&self.project, &record.uid);
                 if let Some(p) = &intent.source_path {
                     already_deleted_candidates.push((record.from_key, target_key, p.clone()));
@@ -4282,8 +4281,9 @@ impl App {
                         break;
                     }
                     self.backend.record_transfer(record.clone())?;
-                    self.index
-                        .bump_high_water(&self.project, record.from_key.number)?;
+                    if record.from_key.prefix == cfg.prefix {
+                        self.record_high_water(record.from_key.number)?;
+                    }
                     let _ = self.index.forget(&self.project, &record.uid);
                     if let Some(p) = &intent.source_path {
                         already_deleted_candidates.push((record.from_key, target_key, p.clone()));
@@ -4355,11 +4355,19 @@ impl App {
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map(|lists| lists.concat());
+            let max_from_num = ready
+                .iter()
+                .filter(|r| r.record.from_key.prefix == cfg.prefix)
+                .map(|r| r.record.from_key.number)
+                .max()
+                .unwrap_or(0);
+            if max_from_num > 0 {
+                self.record_high_water(max_from_num)?;
+            }
             let write = self.begin_transfer_write("transfer out chunk", snapshot_paths);
             let mut removed_paths: Vec<String> = Vec::new();
             let mut commit_source_keys: Vec<TaskKey> = Vec::new();
             let mut commit_target_keys: Vec<TaskKey> = Vec::new();
-            let mut max_from_num: u32 = 0;
             let mut deleted_count: usize = 0;
 
             for (from_key, to_key, path) in already_deleted_candidates {
@@ -4385,7 +4393,6 @@ impl App {
                 }
                 let step = (|| -> Result<(), AppError> {
                     self.backend.record_transfer(record.clone())?;
-                    max_from_num = max_from_num.max(record.from_key.number);
                     let delete = || -> Result<(), AppError> {
                         Ok(self
                             .backend
@@ -4433,9 +4440,6 @@ impl App {
                         break;
                     }
                 }
-            }
-            if max_from_num > 0 {
-                self.index.bump_high_water(&self.project, max_from_num)?;
             }
             if !removed_paths.is_empty() {
                 let message = format!(

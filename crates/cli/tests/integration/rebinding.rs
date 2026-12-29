@@ -152,6 +152,13 @@ fn files(folder: &Path) -> Vec<(String, String)> {
     files
 }
 
+fn undoable_files(folder: &Path) -> Vec<(String, String)> {
+    files(folder)
+        .into_iter()
+        .filter(|(name, _)| name != cadet_backend_markdown::HIGH_WATER_FILE)
+        .collect()
+}
+
 #[cfg(target_os = "macos")]
 fn files_under(folder: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(folder)
@@ -554,7 +561,7 @@ fn an_undo_whose_link_moves_late_still_lists_the_folder_it_changed() {
     ] {
         for returns_at_once in [true, false] {
             let m = linked();
-            let (notes, tasks) = (files(&m.path("old")), listed(&m));
+            let (notes, tasks) = (undoable_files(&m.path("old")), listed(&m));
             let recorded = histories(&m);
             let theirs = files(&m.path("new"));
             m.ok(args);
@@ -570,7 +577,7 @@ fn an_undo_whose_link_moves_late_still_lists_the_folder_it_changed() {
             let log = String::from_utf8(undo.stderr).unwrap();
             assert!(undo.status.success(), "{args:?}: {log}");
             assert_eq!(undo.stdout, b"reverted\n");
-            assert_eq!(files(&m.path("old")), notes, "{args:?}");
+            assert_eq!(undoable_files(&m.path("old")), notes, "{args:?}");
             assert_eq!(files(&m.path("new")), theirs, "{args:?}");
             assert_eq!(histories(&m), recorded, "{args:?}");
 
@@ -580,7 +587,7 @@ fn an_undo_whose_link_moves_late_still_lists_the_folder_it_changed() {
             }
             point_at(&m, "old");
             assert_eq!(listed(&m), tasks, "{args:?}");
-            assert_eq!(files(&m.path("old")), notes, "{args:?}");
+            assert_eq!(undoable_files(&m.path("old")), notes, "{args:?}");
         }
     }
 }
@@ -588,7 +595,7 @@ fn an_undo_whose_link_moves_late_still_lists_the_folder_it_changed() {
 #[test]
 fn an_undo_whose_folder_is_replaced_late_caches_neither_folder() {
     let m = linked();
-    let (notes, tasks) = (files(&m.path("old")), listed(&m));
+    let (notes, tasks) = (undoable_files(&m.path("old")), listed(&m));
     let theirs = files(&m.path("new"));
     m.ok(&["add", "third"]);
     let swap = |from: &str, to: &str| format!("mv '{}' '{}'", m.folder(from), m.folder(to));
@@ -601,7 +608,7 @@ fn an_undo_whose_folder_is_replaced_late_caches_neither_folder() {
     let log = String::from_utf8(undo.stderr).unwrap();
     assert!(undo.status.success(), "{log}");
     assert!(log.contains("so its cached tasks were cleared"), "{log}");
-    assert_eq!(files(&m.path("aside")), notes);
+    assert_eq!(undoable_files(&m.path("aside")), notes);
     assert_eq!(files(&m.path("old")), theirs);
 
     std::fs::rename(m.path("old"), m.path("new")).unwrap();
@@ -635,7 +642,7 @@ fn a_failed_undo_puts_files_back_only_in_its_own_folder() {
 fn an_undo_that_cannot_refresh_the_list_still_succeeds() {
     for replaced in [false, true] {
         let m = linked();
-        let (notes, tasks, recorded) = (files(&m.path("old")), listed(&m), histories(&m));
+        let (notes, tasks, recorded) = (undoable_files(&m.path("old")), listed(&m), histories(&m));
         m.ok(&["add", "third"]);
         let index = rusqlite::Connection::open(m.path("home/index.db")).unwrap();
         let [ready, go] = ["ready", "go"].map(|name| m.path(name));
@@ -680,7 +687,7 @@ fn an_undo_that_cannot_refresh_the_list_still_succeeds() {
             std::fs::remove_dir(m.path("old")).unwrap();
             std::fs::rename(m.path("aside"), m.path("old")).unwrap();
         }
-        assert_eq!(files(&m.path("old")), notes);
+        assert_eq!(undoable_files(&m.path("old")), notes);
         assert_eq!(histories(&m), recorded);
 
         index.execute_batch("DROP TRIGGER stuck").unwrap();
@@ -846,14 +853,14 @@ fn notes_already_in_a_newly_chosen_folder_survive_undo() {
         );
         std::fs::write(m.path("new").join(format!("{name}.md")), note).unwrap();
     }
-    let before = files(&m.path("new"));
+    let before = undoable_files(&m.path("new"));
     m.ok(&["set", "10", "body=changed"]);
-    let once = files(&m.path("new"));
+    let once = undoable_files(&m.path("new"));
     m.ok(&["set", "11", "body=changed"]);
     m.undo();
-    assert_eq!(files(&m.path("new")), once);
+    assert_eq!(undoable_files(&m.path("new")), once);
     m.undo();
-    assert_eq!(files(&m.path("new")), before);
+    assert_eq!(undoable_files(&m.path("new")), before);
 }
 
 #[test]

@@ -322,3 +322,196 @@ fn random_writes_backups_and_restores_keep_the_list_and_key_history() {
     }
     assert!(saw_equal_history && saw_ahead_history);
 }
+
+impl Project {
+    fn remove_index(&self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let path = self.dir.path().join(format!("index.db{suffix}"));
+            if path.exists() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+
+    fn meta_high_water(&self) -> Option<String> {
+        let conn = Connection::open(&self.place.store).unwrap();
+        conn.query_row("SELECT v FROM meta WHERE k = 'high_water'", [], |row| {
+            row.get(0)
+        })
+        .ok()
+    }
+}
+
+#[test]
+fn deleting_highest_key_and_rebuilding_index_mints_fresh_key() {
+    let project = Project::new();
+    for title in ["one", "two", "three"] {
+        project.open().add(title).unwrap();
+    }
+    project.open().delete(&TaskKey::new("W", 3)).unwrap();
+    assert_eq!(project.meta_high_water().as_deref(), Some("3"));
+
+    project.remove_index();
+    let app = project.open();
+    app.reconcile(0).unwrap();
+    let keys: Vec<_> = app
+        .list(true)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.key.to_string())
+        .collect();
+    assert_eq!(keys, ["W-1", "W-2"]);
+
+    let next = app.add("four").unwrap();
+    assert_eq!(next.key, TaskKey::new("W", 4));
+    assert_eq!(project.meta_high_water().as_deref(), Some("4"));
+}
+
+#[test]
+fn pre_fix_local_db_delete_and_high_index_mark_survive_rebuild() {
+    let project = Project::new();
+    for title in ["one", "two", "three"] {
+        project.open().add(title).unwrap();
+    }
+    {
+        let conn = Connection::open(&project.place.store).unwrap();
+        conn.execute("DELETE FROM meta WHERE k = 'high_water'", [])
+            .unwrap();
+    }
+    assert_eq!(project.meta_high_water(), None);
+
+    project.open().delete(&TaskKey::new("W", 3)).unwrap();
+    assert_eq!(project.meta_high_water().as_deref(), Some("3"));
+    project.remove_index();
+    assert_eq!(
+        project.open().add("four").unwrap().key,
+        TaskKey::new("W", 4)
+    );
+
+    project.open().reconcile(0).unwrap();
+    {
+        let conn = Connection::open(&project.place.store).unwrap();
+        conn.execute("DELETE FROM meta WHERE k = 'high_water'", [])
+            .unwrap();
+    }
+    SqliteIndex::open(&project.index_path())
+        .unwrap()
+        .bump_high_water("work", 42)
+        .unwrap();
+    project.open().reconcile(0).unwrap();
+    assert_eq!(project.meta_high_water().as_deref(), Some("42"));
+
+    project.remove_index();
+    assert_eq!(
+        project.open().add("after mark").unwrap().key,
+        TaskKey::new("W", 43)
+    );
+}
+
+#[test]
+fn empty_local_db_and_steady_state_reads_do_not_write_high_water() {
+    let project = Project::new();
+    let observer = Connection::open(&project.place.store).unwrap();
+    let v0: i64 = observer
+        .query_row("PRAGMA data_version", [], |row| row.get(0))
+        .unwrap();
+    project.open().reconcile(0).unwrap();
+    assert_eq!(project.meta_high_water(), None);
+    let v1: i64 = observer
+        .query_row("PRAGMA data_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(v1, v0);
+
+    project.open().add("first").unwrap();
+    project.open().reconcile(0).unwrap();
+    let v2: i64 = observer
+        .query_row("PRAGMA data_version", [], |row| row.get(0))
+        .unwrap();
+    let seq_before = project.stored().0;
+
+    project.open().reconcile(0).unwrap();
+    let v3: i64 = observer
+        .query_row("PRAGMA data_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(v3, v2);
+    assert_eq!(project.stored().0, seq_before);
+}
+
+#[test]
+fn backup_restore_carries_index_high_water_into_restored_db_across_rebuild() {
+    let project = Project::new();
+    for title in ["one", "two", "three"] {
+        project.open().add(title).unwrap();
+    }
+    let backup = project.backup(0);
+    for title in ["four", "five"] {
+        project.open().add(title).unwrap();
+    }
+
+    project.restore(&backup);
+    assert_eq!(project.meta_high_water().as_deref(), Some("3"));
+    project.open().reconcile(0).unwrap();
+    assert_eq!(project.meta_high_water().as_deref(), Some("5"));
+
+    project.remove_index();
+    assert_eq!(project.open().add("six").unwrap().key, TaskKey::new("W", 6));
+}
+
+#[test]
+fn renumbering_in_local_db_respects_persisted_high_water_after_rebuild() {
+    let project = Project::new();
+    let first = project.open().add("one").unwrap();
+    project.open().add("two").unwrap();
+    project.open().add("three").unwrap();
+    project.open().delete(&TaskKey::new("W", 3)).unwrap();
+
+    let mut collider = first.clone();
+    collider.uid = TaskUid::generate();
+    collider.title = "collider".into();
+    collider.created = jiff::Timestamp::from_second(first.created.as_second() + 10).unwrap();
+    LocalDbBackend::open_existing(&project.place)
+        .unwrap()
+        .put(collider.clone(), None, PutOptions::default())
+        .unwrap();
+
+    project.remove_index();
+    let app = project.open();
+    let report = app.reconcile(0).unwrap();
+    assert_eq!(report.renumbered, 1);
+    let reassigned = app.get_by_key(&TaskKey::new("W", 4)).unwrap();
+    assert_eq!(reassigned.uid, collider.uid);
+    assert_eq!(project.meta_high_water().as_deref(), Some("4"));
+}
+
+#[test]
+fn concurrent_local_db_apps_with_separate_indexes_allocate_distinct_keys() {
+    let project = Project::new();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let workers: Vec<_> = (0..4)
+        .map(|worker| {
+            let backend = LocalDbBackend::open_existing(&project.place).unwrap();
+            let index =
+                SqliteIndex::open(&project.dir.path().join(format!("index-{worker}.db"))).unwrap();
+            (worker, backend, index)
+        })
+        .collect();
+    let mut handles = Vec::new();
+    for (worker, backend, index) in workers {
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let app = App::new(Box::new(backend), index, None, "work".into());
+            (0..5)
+                .map(|i| app.add(&format!("w{worker}-{i}")).unwrap().key.number)
+                .collect::<Vec<_>>()
+        }));
+    }
+
+    let mut numbers: Vec<u32> = handles
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect();
+    numbers.sort();
+    assert_eq!(numbers, (1..=20).collect::<Vec<_>>());
+    assert_eq!(project.meta_high_water().as_deref(), Some("20"));
+}

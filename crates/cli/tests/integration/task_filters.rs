@@ -509,3 +509,86 @@ fn cli_undo_rejected_scan_and_symlink_respect_exclude_filters() {
     assert_eq!(listed.len(), 6, "{listed:?}");
     assert!(!listed.iter().any(|title| title == "theirs"), "{listed:?}");
 }
+
+#[test]
+fn cli_hidden_highest_key_survives_deleted_index_rebuild_and_unhide() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(proj.join("archive")).unwrap();
+
+    let init = run(
+        &home,
+        &[
+            "project",
+            "add",
+            "flt",
+            "--backend",
+            "markdown",
+            "--path",
+            proj.to_str().unwrap(),
+            "--prefix",
+            "FLT",
+            "--name",
+            "Filtered",
+        ],
+    );
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let orig_cfg = std::fs::read_to_string(proj.join("project.toml")).unwrap();
+
+    assert!(
+        run(&home, &["--project", "flt", "add", "First"])
+            .status
+            .success()
+    );
+    assert!(
+        run(&home, &["--project", "flt", "add", "Second"])
+            .status
+            .success()
+    );
+    assert!(
+        run(&home, &["--project", "flt", "add", "Third"])
+            .status
+            .success()
+    );
+    let third_src = proj.join("third.md");
+    let third_archived = proj.join("archive/third.md");
+    std::fs::rename(&third_src, &third_archived).unwrap();
+    let third_bytes = std::fs::read(&third_archived).unwrap();
+
+    std::fs::write(
+        proj.join("project.toml"),
+        format!("{orig_cfg}\n[tasks]\nexclude = [\"archive/**\"]\n"),
+    )
+    .unwrap();
+    assert_eq!(ls_keys(&home, "flt"), vec!["FLT-1", "FLT-2"]);
+    assert_eq!(std::fs::read(&third_archived).unwrap(), third_bytes);
+
+    for suffix in ["", "-wal", "-shm"] {
+        let p = home.join(format!("index.db{suffix}"));
+        if p.exists() {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+
+    assert_eq!(ls_keys(&home, "flt"), vec!["FLT-1", "FLT-2"]);
+    let fourth = run(&home, &["--project", "flt", "add", "Fourth"]);
+    assert!(
+        fourth.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fourth.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&fourth.stdout), "FLT-4  Fourth\n");
+
+    std::fs::write(proj.join("project.toml"), &orig_cfg).unwrap();
+    assert_eq!(
+        ls_keys(&home, "flt"),
+        vec!["FLT-1", "FLT-2", "FLT-3", "FLT-4"]
+    );
+    assert_eq!(std::fs::read(&third_archived).unwrap(), third_bytes);
+}

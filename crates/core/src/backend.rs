@@ -73,6 +73,8 @@ pub enum BackendError {
     Malformed { path: String, reason: String },
     #[error("malformed project config at {path}: {reason}")]
     MalformedProjectConfig { path: String, reason: String },
+    #[error("malformed high-water file at {path}: {reason}")]
+    MalformedHighWater { path: String, reason: String },
     #[error("this backend does not support {capability}")]
     Unsupported { capability: String },
     #[error("{0}")]
@@ -194,6 +196,18 @@ pub trait Backend {
         possible_duplicate_of: Option<TaskUid>,
     ) -> Result<Task, BackendError>;
 
+    fn adopt_reserving_key(
+        &self,
+        _path: String,
+        _uid: TaskUid,
+        _prefix: String,
+        _floor: u32,
+        _now: jiff::Timestamp,
+        _possible_duplicate_of: Option<TaskUid>,
+    ) -> Result<Option<Task>, BackendError> {
+        Ok(None)
+    }
+
     fn scan(&self, since: Option<Cursor>) -> Result<ChangeSet, BackendError>;
 
     // None means the previous reconcile's cursor still describes this project.
@@ -228,6 +242,18 @@ pub trait Backend {
     }
 
     fn allocate_key_number(&self, _prefix: String) -> Result<Option<u32>, BackendError> {
+        Ok(None)
+    }
+
+    fn persisted_high_water(&self) -> Result<Option<u32>, BackendError> {
+        Ok(None)
+    }
+
+    fn persist_high_water(&self, _min_value: u32) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    fn reserve_next_key_number(&self, _floor: u32) -> Result<Option<u32>, BackendError> {
         Ok(None)
     }
 

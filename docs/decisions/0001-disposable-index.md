@@ -1,7 +1,7 @@
 # 0001: The backend is canonical; the local index is disposable
 
 **Status:** accepted
-**Date:** 2026-08-01 (`5778220`); amended 2026-12-29
+**Date:** 2026-08-01 (`5778220`); amended 2026-12-30
 
 ## Context
 
@@ -25,7 +25,10 @@ edit and sync. Cadet still needs fast listing, filtering and key lookup across t
 - Every task command reconciles the index with the backend before it runs
   ([reconcile.md](../reconcile.md)).
 - `crates/app/tests/integration/properties.rs` checks that a rebuild returns the same tasks and keys.
-- The key high-water mark lives in the index and is recovered from the highest live key on
-  rebuild, so a deleted task's number above every live key can be reused after a rebuild.
+- The key high-water mark is cached in the index and also persisted alongside each backend's tasks
+  (`high-water.toml` for Markdown, `meta.high_water` for `local-db`, and `projects.high_water` on
+  standalone servers), so deleting `index.db` preserves it across deletions and rebuilds. Restoring
+  an older backup after also deleting `index.db` only knows the mark recorded in that backup
+  ([reconcile.md](../reconcile.md#gotchas)).
 - The registry is saved atomically and refuses to load when malformed, instead of degrading to
   an empty registry.

@@ -277,11 +277,98 @@ impl LocalDbBackend {
         self.commit(tx)
     }
 
+    fn db_path_label(&self) -> String {
+        self.file
+            .as_ref()
+            .map_or_else(|| ":memory:".into(), |file| file.path.display().to_string())
+    }
+
     fn db_error(&self, error: impl std::fmt::Display) -> BackendError {
         match &self.file {
             Some(file) => file.error(error),
             None => BackendError::Io(error.to_string()),
         }
+    }
+
+    fn read_high_water_in(&self, conn: &Connection) -> Result<Option<u32>, BackendError> {
+        let raw: Option<rusqlite::types::Value> = conn
+            .query_row("SELECT v FROM meta WHERE k = 'high_water'", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|error| self.db_error(error))?;
+        match raw {
+            None => Ok(None),
+            Some(rusqlite::types::Value::Text(value)) => {
+                value
+                    .parse::<u32>()
+                    .map(Some)
+                    .map_err(|_| BackendError::MalformedHighWater {
+                        path: self.db_path_label(),
+                        reason: format!("invalid `high_water` value in meta table: `{value}`"),
+                    })
+            }
+            Some(other) => Err(BackendError::MalformedHighWater {
+                path: self.db_path_label(),
+                reason: format!("invalid `high_water` value type in meta table: {other:?}"),
+            }),
+        }
+    }
+
+    fn raise_high_water_in(&self, conn: &Connection, min_value: u32) -> Result<u32, BackendError> {
+        let current = self.read_high_water_in(conn)?;
+        if min_value == 0 || current.is_some_and(|existing| existing >= min_value) {
+            return Ok(current.unwrap_or(0));
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES ('high_water', ?1)",
+            params![min_value.to_string()],
+        )
+        .map_err(|error| self.db_error(error))?;
+        Ok(min_value)
+    }
+
+    fn max_stored_key_number_in(
+        &self,
+        conn: &Connection,
+        prefix: &str,
+    ) -> Result<u32, BackendError> {
+        let max_live: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(key_num) FROM tasks WHERE key_prefix = ?1",
+                params![prefix],
+                |row| row.get(0),
+            )
+            .map_err(|error| self.db_error(error))?;
+        let max_live = match max_live {
+            None => 0,
+            Some(n) => u32::try_from(n).map_err(|_| BackendError::Malformed {
+                path: self.db_path_label(),
+                reason: format!("invalid `key_num` in tasks table: {n}"),
+            })?,
+        };
+        let has_transfers = self.has_transfers
+            || conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transfers')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| self.db_error(error))?;
+        let max_transfer = if has_transfers {
+            let raw: Option<i64> = conn
+                .query_row(
+                    "SELECT MAX(key_num) FROM transfers
+                     WHERE key_prefix = ?1 AND key_num BETWEEN 0 AND ?2",
+                    params![prefix, i64::from(u32::MAX)],
+                    |row| row.get(0),
+                )
+                .map_err(|error| self.db_error(error))?;
+            raw.and_then(|n| u32::try_from(n).ok()).unwrap_or(0)
+        } else {
+            0
+        };
+        Ok(max_live.max(max_transfer))
     }
 
     fn malformed_task(&self, uid: &str, reason: impl std::fmt::Display) -> BackendError {
@@ -803,6 +890,52 @@ impl Backend for LocalDbBackend {
             .query_row("SELECT v FROM meta WHERE k = 'store_id'", [], |r| r.get(0))
             .optional()
             .map_err(|error| self.db_error(error))
+    }
+
+    fn persisted_high_water(&self) -> Result<Option<u32>, BackendError> {
+        self.check_place()?;
+        self.read_high_water_in(&self.conn)
+    }
+
+    fn persist_high_water(&self, min_value: u32) -> Result<(), BackendError> {
+        self.check_place()?;
+        let current = self.read_high_water_in(&self.conn)?;
+        if min_value == 0 || current.is_some_and(|existing| existing >= min_value) {
+            return Ok(());
+        }
+        if self
+            .conn
+            .is_readonly(rusqlite::MAIN_DB)
+            .map_err(|error| self.db_error(error))?
+        {
+            return Err(self.db_error("attempt to write a readonly database"));
+        }
+        let tx = self.begin()?;
+        self.raise_high_water_in(&tx, min_value)?;
+        self.commit(tx)
+    }
+
+    fn reserve_next_key_number(&self, floor: u32) -> Result<Option<u32>, BackendError> {
+        self.check_place()?;
+        if self
+            .conn
+            .is_readonly(rusqlite::MAIN_DB)
+            .map_err(|error| self.db_error(error))?
+        {
+            return Err(self.db_error("attempt to write a readonly database"));
+        }
+        let prefix = self.config()?.prefix.clone();
+        let tx = self.begin()?;
+        let persisted = self.read_high_water_in(&tx)?.unwrap_or(0);
+        let stored = self.max_stored_key_number_in(&tx, &prefix)?;
+        let next = persisted
+            .max(floor)
+            .max(stored)
+            .checked_add(1)
+            .ok_or(BackendError::KeySpaceExhausted)?;
+        self.raise_high_water_in(&tx, next)?;
+        self.commit(tx)?;
+        Ok(Some(next))
     }
 
     fn unowned_task_uids(&self) -> Result<Vec<TaskUid>, BackendError> {

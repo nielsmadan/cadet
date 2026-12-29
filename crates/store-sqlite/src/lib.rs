@@ -739,7 +739,11 @@ impl SqliteIndex {
     }
 
     pub fn high_water(&self, project: &str) -> Result<u32, IndexError> {
-        match self.conn.query_row(
+        Self::high_water_in(&self.conn, project)
+    }
+
+    fn high_water_in(conn: &Connection, project: &str) -> Result<u32, IndexError> {
+        match conn.query_row(
             "SELECT value FROM high_water WHERE project = ?1",
             params![project],
             |r| r.get::<_, i64>(0),
@@ -753,6 +757,35 @@ impl SqliteIndex {
     /// Monotonic: keys are never reused, so this only ever increases (§5).
     pub fn bump_high_water(&self, project: &str, value: u32) -> Result<(), IndexError> {
         Self::bump_high_water_in(&self.conn, project, value)
+    }
+
+    pub fn bump_high_water_with<E: From<IndexError>>(
+        &self,
+        project: &str,
+        value: u32,
+        persist: impl FnOnce(u32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let tx = begin_immediate(&self.conn).map_err(IndexError::from)?;
+        let effective = Self::high_water_in(&tx, project)?.max(value);
+        if effective > 0 {
+            Self::bump_high_water_in(&tx, project, effective)?;
+        }
+        persist(effective)?;
+        tx.commit().map_err(IndexError::from)?;
+        Ok(())
+    }
+
+    pub fn reserve_high_water_with<E: From<IndexError>>(
+        &self,
+        project: &str,
+        reserve: impl FnOnce(u32) -> Result<u32, E>,
+    ) -> Result<u32, E> {
+        let tx = begin_immediate(&self.conn).map_err(IndexError::from)?;
+        let current = Self::high_water_in(&tx, project)?;
+        let next = reserve(current)?;
+        Self::bump_high_water_in(&tx, project, next)?;
+        tx.commit().map_err(IndexError::from)?;
+        Ok(next)
     }
 
     fn bump_high_water_in(conn: &Connection, project: &str, value: u32) -> Result<(), IndexError> {
@@ -980,6 +1013,24 @@ impl SqliteIndex {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn reserve_key_with<E: From<IndexError>>(
+        &self,
+        project: &str,
+        reserve: impl FnOnce(u32) -> Result<u32, E>,
+    ) -> Result<u32, E> {
+        let tx = begin_immediate(&self.conn).map_err(IndexError::from)?;
+        let current = Self::high_water_in(&tx, project)?;
+        let number = reserve(current)?;
+        Self::bump_high_water_in(&tx, project, number)?;
+        tx.execute(
+            "INSERT INTO key_reservations (project, key_num) VALUES (?1, ?2)",
+            params![project, number as i64],
+        )
+        .map_err(IndexError::from)?;
+        tx.commit().map_err(IndexError::from)?;
+        Ok(number)
     }
 
     pub fn is_key_reserved(&self, project: &str, number: u32) -> Result<bool, IndexError> {
@@ -1967,7 +2018,20 @@ impl SqliteIndex {
         uid: &TaskUid,
         delete: impl FnOnce() -> Result<(), E>,
     ) -> Result<Result<(), IndexError>, E> {
+        self.forget_with_high_water(project, uid, None, delete)
+    }
+
+    pub fn forget_with_high_water<E: From<IndexError>>(
+        &self,
+        project: &str,
+        uid: &TaskUid,
+        high_water: Option<u32>,
+        delete: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Result<(), IndexError>, E> {
         let tx = begin_immediate(&self.conn).map_err(IndexError::from)?;
+        if let Some(hw) = high_water {
+            Self::bump_high_water_in(&tx, project, hw)?;
+        }
         Self::forget_in(&tx, project, uid)?;
         delete()?;
         Ok(tx.commit().map_err(IndexError::from))
