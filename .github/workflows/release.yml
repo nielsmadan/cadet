@@ -24,6 +24,19 @@ jobs:
           just-version: "1.58.0"
       - run: just check-cli
 
+  check-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: extractions/setup-just@v4.0.0
+        with:
+          just-version: "1.58.0"
+      - run: just check
+
   build:
     strategy:
       fail-fast: true
@@ -66,7 +79,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [check, build]
+    needs: [check, check-macos, build]
     runs-on: macos-latest
     permissions:
       contents: write
