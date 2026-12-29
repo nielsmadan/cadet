@@ -21,6 +21,7 @@ async fn main() {
     let cfg = exit_on_error(cli.into_config(port_env.as_deref(), || {
         std::fs::exists(LEGACY_DB).map_err(|err| format!("could not check for {LEGACY_DB}: {err}"))
     }));
+    let limits = cadet_server::serve::ServerLimits::for_process();
     let storage = exit_on_error(open_storage(&cfg));
 
     let state = AppState::new(storage, cfg.token, cfg.max_body_bytes);
@@ -42,8 +43,10 @@ async fn main() {
     };
 
     let shutdown = prepare_shutdown_signal();
-    tracing::info!(bind = %bound, "cadet-server listening");
-    if let Err(err) = cadet_server::serve::serve(listener, router, shutdown).await {
+    tracing::info!(bind = %bound, max_connections = limits.max_connections, "cadet-server listening");
+    if let Err(err) =
+        cadet_server::serve::serve_with_limits(listener, router, shutdown, limits).await
+    {
         tracing::error!(error = %err, "server failed");
         std::process::exit(1);
     }

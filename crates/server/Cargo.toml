@@ -16,6 +16,8 @@ cadet-registry = { path = "../registry" }
 cadet-remote-protocol = { path = "../remote-protocol" }
 clap.workspace = true
 constant_time_eq.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 jiff.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -24,9 +26,13 @@ thiserror.workspace = true
 tokio.workspace = true
 toml_edit.workspace = true
 tower-http.workspace = true
+tower-service.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ulid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 cadet-backend-local-db = { path = "../backend-local-db" }
