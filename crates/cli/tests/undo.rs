@@ -572,11 +572,41 @@ fn undo_steps_over_an_adoption() {
     m.ok(&["adopt"]);
     let adopted = m.note("loose.md");
     assert!(adopted.contains("uid: "), "{adopted}");
-    assert_eq!(m.history()[0], "snapshot after reconcile");
+    let history = m.history();
+    assert_eq!(history[0], "snapshot after reconcile");
+    assert_eq!(history[1], "snapshot before reconcile");
+
+    let before_bytes = Command::new("git")
+        .arg("--git-dir")
+        .arg(m.path("home/repos/work.git"))
+        .args(["show", "HEAD~1:loose.md"])
+        .output()
+        .unwrap();
+    assert!(before_bytes.status.success());
+    assert_eq!(before_bytes.stdout, loose.as_bytes());
 
     let told = m.undo(&[]);
     assert!(told.contains("add T-2"), "{told}");
     assert_eq!(m.note("loose.md"), adopted);
+}
+
+#[test]
+fn nested_state_note_is_neither_listed_nor_offered_for_adoption() {
+    let m = Machine::new();
+    let contact = "---\ntitle: Contact\naddress:\n  city: Berlin\n  state: BE\n---\nJust a note.\n";
+    std::fs::write(m.path("tasks/contact.md"), contact).unwrap();
+
+    let ls = m.run(&["ls"]);
+    assert!(ls.status.success(), "{}", log(&ls));
+    let stderr = log(&ls);
+    let stdout = String::from_utf8(ls.stdout).unwrap();
+    assert!(stdout.contains("T-1") && stdout.contains("T-2"), "{stdout}");
+    assert!(!stdout.contains("Contact"), "{stdout}");
+    assert!(!stderr.contains("ready to adopt"), "{stderr}");
+
+    let adopt = m.ok(&["adopt"]);
+    assert_eq!(adopt, "adopted 0 note(s)\n");
+    assert_eq!(m.note("contact.md"), contact);
 }
 
 #[test]

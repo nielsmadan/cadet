@@ -757,13 +757,41 @@ impl GitNet {
 
     // Keeps files that something other than an operation rewrote, so that their text can be found
     // in the history and stays out of the next operation.
-    pub(crate) fn record_rewritten(&self, names: &[String]) -> Result<(), GitError> {
-        let paths: Vec<String> = names
-            .iter()
-            .map(|name| self.work_tree.join(name).display().to_string())
-            .collect();
-        self.record(Entry::Snapshot, "snapshot after reconcile", &paths)?;
-        Ok(())
+    pub(crate) fn record_before_reconcile(&self, names: &[String]) -> Vec<(Vec<String>, GitError)> {
+        self.record_reconcile_snapshot("snapshot before reconcile", names)
+    }
+
+    pub(crate) fn record_rewritten(&self, names: &[String]) -> Vec<(Vec<String>, GitError)> {
+        self.record_reconcile_snapshot("snapshot after reconcile", names)
+    }
+
+    fn record_reconcile_snapshot(
+        &self,
+        message: &str,
+        names: &[String],
+    ) -> Vec<(Vec<String>, GitError)> {
+        let mut regular_names = Vec::new();
+        let mut regular_paths = Vec::new();
+        let mut errors = Vec::new();
+        for name in names {
+            let full = self.spelled_as_work_tree(absolute(self.work_tree.join(name)));
+            match stored(&self.work_tree, &full, name) {
+                Ok(Stored::Link(_)) | Err(GitError::Linked(_)) => {
+                    errors.push((Vec::new(), GitError::Linked(name.clone())));
+                }
+                Ok(_) => {
+                    regular_names.push(name.clone());
+                    regular_paths.push(full.display().to_string());
+                }
+                Err(err) => errors.push((Vec::new(), err)),
+            }
+        }
+        if !regular_paths.is_empty()
+            && let Err(err) = self.record(Entry::Snapshot, message, &regular_paths)
+        {
+            errors.push((regular_names, err));
+        }
+        errors
     }
 
     fn record(
@@ -2082,5 +2110,36 @@ mod tests {
 
         g.undo().unwrap();
         assert!(!g.can_undo());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_snapshot_preserves_stored_errors_and_records_regular_files_in_mixed_batch() {
+        let (_repo, tree, g) = setup();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target.md");
+        std::fs::write(&target, "---\nstate: todo\n---\n").unwrap();
+
+        let regular = b"---\nstate: todo\n---\nregular bytes\n";
+        std::fs::write(tree.path().join("regular.md"), regular).unwrap();
+        std::os::unix::fs::symlink(&target, tree.path().join("link1.md")).unwrap();
+        std::os::unix::fs::symlink(&target, tree.path().join("link2.md")).unwrap();
+        std::fs::create_dir(tree.path().join("folder.md")).unwrap();
+
+        let errors = g.record_before_reconcile(&[
+            "regular.md".into(),
+            "link1.md".into(),
+            "link2.md".into(),
+            "folder.md".into(),
+        ]);
+
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(matches!(&errors[0].1, GitError::Linked(p) if p == "link1.md"));
+        assert!(matches!(&errors[1].1, GitError::Linked(p) if p == "link2.md"));
+        assert!(matches!(&errors[2].1, GitError::NoFile(msg) if msg.contains("folder.md")));
+        assert!(errors.iter().all(|(names, _)| names.is_empty()));
+
+        let saved = g.run(&["show", "HEAD:regular.md"]).unwrap();
+        assert_eq!(saved.as_bytes(), regular);
     }
 }

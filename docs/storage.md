@@ -21,9 +21,10 @@ per task with YAML frontmatter. The folder may also hold ordinary notes.
 
 The scan walks the folder recursively, skips any entry whose name starts with `.`, and looks
 only at `.md` files. A file is a task when its first line is `---` and its frontmatter has a
-`state` key (`probe`, `crates/backend-markdown/src/probe.rs:38`). Every other file is an
-ordinary note and is ignored. A task-shaped file without a valid `uid` is an adoption candidate
-([reconcile.md](reconcile.md#identity-resolution)).
+top-level `state` key (`probe`, `crates/backend-markdown/src/probe.rs:38`), including a `state`
+with a block value. A nested `state:` under another key does not make a note a task. Every other
+file is an ordinary note and is ignored. A task-shaped file without a valid `uid` is an adoption
+candidate ([reconcile.md](reconcile.md#identity-resolution)).
 
 `project.toml` accepts `[tasks] match`, `include` and `exclude`, but the scan does not consult
 them: every `.md` file with `state` in its frontmatter counts
@@ -328,9 +329,18 @@ do not conflict and stay untouched.
   write`, unless the repository already holds that content. So the first change to a note Cadet
   has never recorded can be undone. If that snapshot fails, the write is left out of the history,
   with a warning.
-- Adopting a note and renumbering a key can happen in any command, `cadet ls` included. Cadet
-  commits the rewritten files as `snapshot after reconcile`, or warns if it cannot. Undo steps over
-  it, and `git show <commit>:<file>` brings the text back.
+- Adopting a note and renumbering a key can happen in any command, `cadet ls` included. Before
+  rewriting those files, Cadet commits their exact bytes as `snapshot before reconcile` (unless the
+  repository already holds them), and after rewriting commits the result as `snapshot after
+  reconcile`, warning if either snapshot fails. `cadet undo` steps over both snapshots. This covers
+  regular task files in the project folder; a task file that is a symbolic link (or inside a linked
+  folder) cannot have its target's bytes recorded in the safety repository, so Cadet warns that the
+  pre-rewrite text could not be recorded and leaves `cadet undo` pointing at the earlier change. To
+  recover the exact original bytes of a regular file from the project's safety repository under
+  `<cadet home>/repos/` (typically `<cadet home>/repos/<project>.git`, or under `by-source/` when a
+  folder was replaced): find the `snapshot before reconcile` commit (or the parent of `snapshot
+  after reconcile`) with `git --git-dir=<repo> log --oneline -- <file>`, then extract it with
+  `git --git-dir=<repo> show <commit>:<file>`.
 - A task is recorded wherever it lies in the project folder: also in a Git repository nested in it,
   and when a `.gitignore` or an exclude list covers it. Its text is then in the safety net although
   the project's own repository leaves it out. Cadet never reads or changes that repository or its

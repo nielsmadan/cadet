@@ -497,15 +497,45 @@ impl App {
     // Adoptions and renumberings follow from what is in the folder and may come from any command,
     // `ls` included, so undo steps over them. If this fails, the next change to such a file
     // records it first.
+    pub(crate) fn record_before_reconcile(&self, names: &[String]) {
+        if let Some(git) = &self.git
+            && !names.is_empty()
+        {
+            self.warn_reconcile_snapshots(
+                "the text before rewriting",
+                "the text before rewriting ",
+                git.record_before_reconcile(names),
+            );
+        }
+    }
+
     pub(crate) fn record_rewritten(&self, names: &[String]) {
         if let Some(git) = &self.git
             && !names.is_empty()
-            && let Err(e) = git.record_rewritten(names)
         {
-            self.warn(format!(
-                "the safety net could not record what was written to {}: {e}",
-                names.join(", ")
-            ));
+            self.warn_reconcile_snapshots(
+                "what was written",
+                "what was written to ",
+                git.record_rewritten(names),
+            );
+        }
+    }
+
+    fn warn_reconcile_snapshots(
+        &self,
+        what: &str,
+        what_named: &str,
+        errors: Vec<(Vec<String>, GitError)>,
+    ) {
+        for (names, err) in errors {
+            if names.is_empty() {
+                self.warn(format!("the safety net could not record {what}: {err}"));
+            } else {
+                self.warn(format!(
+                    "the safety net could not record {what_named}{}: {err}",
+                    names.join(", ")
+                ));
+            }
         }
     }
 

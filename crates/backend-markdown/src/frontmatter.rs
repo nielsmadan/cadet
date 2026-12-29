@@ -330,6 +330,12 @@ pub(crate) fn find_fences(lines: &[(&str, &str)]) -> Option<(usize, usize)> {
         .map(|i| (0, i))
 }
 
+pub(crate) fn has_top_level_key(lines: &[(&str, &str)], key: &str) -> Option<bool> {
+    let (open_idx, close_idx) = find_fences(lines)?;
+    let block = &lines[open_idx + 1..close_idx];
+    Some(parse_entries(block).iter().any(|entry| entry.key == key))
+}
+
 fn split_line(line: &str) -> Option<(&str, &str)> {
     if line.trim_start().starts_with('#') || line.trim().is_empty() {
         return None;
