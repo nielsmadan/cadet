@@ -125,6 +125,7 @@ pub struct SqliteIndex {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedListing {
     pub synced_ms: i64,
+    pub server_version: Option<String>,
     pub projects: Vec<SavedProject>,
 }
 
@@ -132,6 +133,7 @@ pub struct SavedListing {
 pub struct SavedProject {
     pub id: String,
     pub listed: bool,
+    pub storage: Option<String>,
 }
 
 fn priorities_from_toml(toml: &str) -> Priorities {
@@ -175,8 +177,8 @@ fn begin_immediate(conn: &Connection) -> Result<Transaction<'_>, rusqlite::Error
     Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
 }
 
-fn task_columns(conn: &Connection) -> rusqlite::Result<BTreeSet<String>> {
-    let mut statement = conn.prepare("PRAGMA table_info(tasks)")?;
+fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<BTreeSet<String>> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
     rows.collect()
 }
@@ -235,10 +237,14 @@ fn schema_is_current(conn: &Connection) -> rusqlite::Result<bool> {
     {
         return Ok(false);
     }
-    let columns = task_columns(conn)?;
+    let columns = table_columns(conn, "tasks")?;
+    let listing_columns = table_columns(conn, "source_listings")?;
+    let source_project_columns = table_columns(conn, "source_projects")?;
     Ok(TASK_COLUMN_MIGRATIONS
         .iter()
-        .all(|(name, _)| columns.contains(*name)))
+        .all(|(name, _)| columns.contains(*name))
+        && listing_columns.contains("server_version")
+        && source_project_columns.contains("storage"))
 }
 
 fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
@@ -330,11 +336,32 @@ impl SqliteIndex {
             [],
             |row| row.get(0),
         )?;
-        let existing_task_cols = task_columns(&tx)?;
+        let had_source_listings_table: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_listings')",
+            [],
+            |row| row.get(0),
+        )?;
+        let had_source_projects_table: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'source_projects')",
+            [],
+            |row| row.get(0),
+        )?;
+        let existing_task_cols = table_columns(&tx, "tasks")?;
+        let existing_listing_cols = table_columns(&tx, "source_listings")?;
+        let existing_source_project_cols = table_columns(&tx, "source_projects")?;
         tx.execute_batch(schema::DDL)?;
         create_digest_invalidation_triggers(&tx)?;
         if !had_dependency_table || !had_priorities_table || !had_parents_table {
             tx.execute("DELETE FROM cursors", [])?;
+        }
+        if had_source_listings_table && !existing_listing_cols.contains("server_version") {
+            tx.execute(
+                "ALTER TABLE source_listings ADD COLUMN server_version TEXT",
+                [],
+            )?;
+        }
+        if had_source_projects_table && !existing_source_project_cols.contains("storage") {
+            tx.execute("ALTER TABLE source_projects ADD COLUMN storage TEXT", [])?;
         }
         if had_tasks_table {
             let mut migrated = false;
@@ -851,6 +878,19 @@ impl SqliteIndex {
         projects: &[String],
         now_ms: i64,
     ) -> Result<(), IndexError> {
+        let items: Vec<(&str, Option<&str>)> =
+            projects.iter().map(|id| (id.as_str(), None)).collect();
+        self.record_source_listing(source, url, None, &items, now_ms)
+    }
+
+    pub fn record_source_listing(
+        &self,
+        source: &str,
+        url: &str,
+        server_version: Option<&str>,
+        projects: &[(&str, Option<&str>)],
+        now_ms: i64,
+    ) -> Result<(), IndexError> {
         let tx = begin_immediate(&self.conn)?;
         let same_server: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM source_listings WHERE source = ?1 AND url = ?2)",
@@ -871,47 +911,99 @@ impl SqliteIndex {
                 params![format!("{source}/")],
             )?;
         }
-        for project in projects {
+        for (project, storage) in projects {
             tx.execute(
-                "INSERT OR REPLACE INTO source_projects (source, project, listed) VALUES (?1, ?2, 1)",
-                params![source, project],
+                "INSERT OR REPLACE INTO source_projects (source, project, listed, storage) VALUES (?1, ?2, 1, ?3)",
+                params![source, project, storage],
             )?;
         }
         tx.execute(
-            "INSERT OR REPLACE INTO source_listings (source, url, synced_ms) VALUES (?1, ?2, ?3)",
-            params![source, url, now_ms],
+            "INSERT OR REPLACE INTO source_listings (source, url, synced_ms, server_version) VALUES (?1, ?2, ?3, ?4)",
+            params![source, url, now_ms, server_version],
         )?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn listing(&self, source: &str, url: &str) -> Result<Option<SavedListing>, IndexError> {
-        let Some(synced_ms) = self
+        let Some((synced_ms, server_version)) = self
             .conn
             .query_row(
-                "SELECT synced_ms FROM source_listings WHERE source = ?1 AND url = ?2",
+                "SELECT synced_ms, server_version FROM source_listings WHERE source = ?1 AND url = ?2",
                 params![source, url],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
         else {
             return Ok(None);
         };
         let mut st = self.conn.prepare(
-            "SELECT project, listed FROM source_projects WHERE source = ?1 ORDER BY project",
+            "SELECT project, listed, storage FROM source_projects WHERE source = ?1 ORDER BY project",
         )?;
         let projects = st
             .query_map(params![source], |r| {
                 Ok(SavedProject {
                     id: r.get(0)?,
                     listed: r.get(1)?,
+                    storage: r.get(2)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
         Ok(Some(SavedListing {
             synced_ms,
+            server_version,
             projects,
         }))
+    }
+
+    pub fn source_project_storage(
+        &self,
+        source: &str,
+        url: &str,
+        project: &str,
+    ) -> Result<Option<String>, IndexError> {
+        let Some(storage): Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT sp.storage
+                 FROM source_projects sp
+                 JOIN source_listings sl ON sl.source = sp.source
+                 WHERE sp.source = ?1 AND sl.url = ?2 AND sp.project = ?3",
+                params![source, url, project],
+                |r| r.get(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        Ok(storage)
+    }
+
+    pub fn record_remote_storage(
+        &self,
+        project: &str,
+        storage: Option<&str>,
+    ) -> Result<(), IndexError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO remote_project_meta (project, storage) VALUES (?1, ?2)",
+            params![project, storage],
+        )?;
+        Ok(())
+    }
+
+    pub fn remote_storage(&self, project: &str) -> Result<Option<String>, IndexError> {
+        let Some(storage): Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT storage FROM remote_project_meta WHERE project = ?1",
+                params![project],
+                |r| r.get(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        Ok(storage)
     }
 
     // Every id with rows here under `<source>/`, also those from an address it had before.
@@ -2038,6 +2130,7 @@ impl SqliteIndex {
             "cursors",
             "project_configs",
             "cached_hierarchy",
+            "remote_project_meta",
             "syncs",
             "key_reservations",
         ] {
@@ -2068,6 +2161,7 @@ impl SqliteIndex {
             "project_configs",
             "cached_hierarchy",
             "sources",
+            "remote_project_meta",
             "syncs",
             "snapshots",
             "key_reservations",
@@ -3445,6 +3539,7 @@ mod tests {
         let saved = |id: &str, listed| SavedProject {
             id: id.into(),
             listed,
+            storage: None,
         };
         assert_eq!(index.listing("studio", "http://a").unwrap(), None);
 
@@ -3461,6 +3556,7 @@ mod tests {
             index.listing("studio", "http://a").unwrap(),
             Some(SavedListing {
                 synced_ms: 2,
+                server_version: None,
                 projects: vec![saved("fleet", true), saved("notes", false)],
             })
         );
@@ -3485,6 +3581,146 @@ mod tests {
         index.forget_listing("studio").unwrap();
         assert_eq!(index.listing("studio", "http://c").unwrap(), None);
         assert_eq!(index.source_project_ids("other").unwrap(), ["other/fleet"]);
+    }
+
+    #[test]
+    fn migrates_pre_metadata_source_tables_without_losing_cached_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-index.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE source_listings (
+                     source TEXT PRIMARY KEY,
+                     url TEXT NOT NULL,
+                     synced_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE source_projects (
+                     source TEXT NOT NULL,
+                     project TEXT NOT NULL,
+                     listed INTEGER NOT NULL,
+                     PRIMARY KEY (source, project)
+                 );
+                 INSERT INTO source_listings (source, url, synced_ms) VALUES ('studio', 'http://a', 10);
+                 INSERT INTO source_projects (source, project, listed) VALUES ('studio', 'work', 1);",
+            )
+            .unwrap();
+        }
+
+        let index = SqliteIndex::open(&path).unwrap();
+        assert_eq!(
+            index.listing("studio", "http://a").unwrap(),
+            Some(SavedListing {
+                synced_ms: 10,
+                server_version: None,
+                projects: vec![SavedProject {
+                    id: "work".into(),
+                    listed: true,
+                    storage: None,
+                }],
+            })
+        );
+
+        index
+            .record_source_listing(
+                "studio",
+                "http://a",
+                Some("0.1.0+abc1234"),
+                &[("work", Some("markdown")), ("base", Some("sqlite"))],
+                20,
+            )
+            .unwrap();
+        index
+            .record_source_listing(
+                "studio",
+                "http://a",
+                Some("0.1.0+abc1234"),
+                &[("base", Some("sqlite"))],
+                30,
+            )
+            .unwrap();
+        assert_eq!(
+            index.listing("studio", "http://a").unwrap(),
+            Some(SavedListing {
+                synced_ms: 30,
+                server_version: Some("0.1.0+abc1234".into()),
+                projects: vec![
+                    SavedProject {
+                        id: "base".into(),
+                        listed: true,
+                        storage: Some("sqlite".into()),
+                    },
+                    SavedProject {
+                        id: "work".into(),
+                        listed: false,
+                        storage: Some("markdown".into()),
+                    },
+                ],
+            })
+        );
+
+        index
+            .record_source_listing("studio", "http://b", None, &[("solo", None)], 40)
+            .unwrap();
+        assert_eq!(
+            index.listing("studio", "http://b").unwrap(),
+            Some(SavedListing {
+                synced_ms: 40,
+                server_version: None,
+                projects: vec![SavedProject {
+                    id: "solo".into(),
+                    listed: true,
+                    storage: None,
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn remote_storage_round_trips_and_clears_on_rebind_and_purge() {
+        let index = SqliteIndex::open_in_memory().unwrap();
+        index.bind_source("p", "remote:http://a", None).unwrap();
+        index.record_remote_storage("p", Some("markdown")).unwrap();
+        assert_eq!(
+            index.remote_storage("p").unwrap().as_deref(),
+            Some("markdown")
+        );
+
+        index.bind_source("p", "remote:http://b", None).unwrap();
+        assert_eq!(index.remote_storage("p").unwrap(), None);
+
+        index.record_remote_storage("p", Some("sqlite")).unwrap();
+        index.purge_project("p").unwrap();
+        assert_eq!(index.remote_storage("p").unwrap(), None);
+
+        index
+            .record_source_listing(
+                "studio",
+                "http://a",
+                Some("0.1.0+abc"),
+                &[("work", Some("markdown")), ("old", None)],
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            index
+                .source_project_storage("studio", "http://a", "work")
+                .unwrap()
+                .as_deref(),
+            Some("markdown")
+        );
+        assert_eq!(
+            index
+                .source_project_storage("studio", "http://a", "old")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            index
+                .source_project_storage("studio", "http://b", "work")
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

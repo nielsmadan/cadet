@@ -154,7 +154,7 @@ has a bad configuration. If that source has a `rename` table, name the project e
 
 | Command | Effect |
 |---|---|
-| `cadet source ls` | Asks every source for its projects; shows errors, when it last answered, and when each project's tasks were last read |
+| `cadet source ls` | Asks every source for its projects; shows its server version, each project's storage type (`markdown`, `sqlite`, or `unknown`), errors, when it last answered, and when each project's tasks were last read |
 | `cadet source token <name>` | Replaces the stored token after checking it |
 | `cadet source add <name> --force …` | Replaces the source's settings |
 | `cadet project add <source>/<id> …` | Creates a new project on the source's server (when the server allows remote project creation) |
@@ -263,8 +263,10 @@ Older versions of Cadet ignore the rename table and keep it when saving the sour
 ### Sources in the desktop app
 
 Preferences (`Cmd+,`) > Sources adds, edits and removes the same `[sources.<name>]` entries and
-tokens as `cadet source`, including both `Only projects` and `Exclude projects` with `*` wildcards.
-The app looks at both files every two seconds, so a change made by the
+tokens as `cadet source`, including both `Only projects` and `Exclude projects` with `*` wildcards,
+and shows each source's server version and listed projects' storage types (`Markdown`, `SQLite`, or
+`unknown`). The project list and task detail headers show each remote project's storage type
+(`Remote · Markdown`, `Remote · SQLite`, or `Remote · unknown`). The app looks at both files every two seconds, so a change made by the
 CLI or by hand appears without a restart. A name cannot be changed in the form.
 Use `cadet source rename` to change a project's display name or prefix. The app uses those names
 in the sidebar, task list, detail, search, prerequisite picker and copied keys.

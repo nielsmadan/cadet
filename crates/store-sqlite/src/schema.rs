@@ -141,15 +141,21 @@ CREATE TABLE IF NOT EXISTS snapshots (
 -- What each configured source served when it last answered. A project it has
 -- stopped listing keeps its row with `listed` 0.
 CREATE TABLE IF NOT EXISTS source_listings (
-    source    TEXT PRIMARY KEY,
-    url       TEXT NOT NULL,
-    synced_ms INTEGER NOT NULL
+    source         TEXT PRIMARY KEY,
+    url            TEXT NOT NULL,
+    synced_ms      INTEGER NOT NULL,
+    server_version TEXT
 );
 CREATE TABLE IF NOT EXISTS source_projects (
     source  TEXT NOT NULL,
     project TEXT NOT NULL,
     listed  INTEGER NOT NULL,
+    storage TEXT,
     PRIMARY KEY (source, project)
+);
+CREATE TABLE IF NOT EXISTS remote_project_meta (
+    project TEXT PRIMARY KEY,
+    storage TEXT
 );
 -- When a remote project's rows last matched its server.
 CREATE TABLE IF NOT EXISTS syncs (

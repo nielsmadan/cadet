@@ -8,9 +8,10 @@ use cadet_core::{
 };
 use cadet_registry::{BackendKind, CadetSource, Project, Registry, load_project_config};
 use cadet_sources::{
-    ProjectNames, SourceError, credentials, known_sources, open_cached, open_project,
+    ProjectNames, RemoteBackend, SourceError, StorageKind, credentials, known_sources, open_cached,
+    open_project,
 };
-use cadet_store_sqlite::TaskSummary;
+use cadet_store_sqlite::{SqliteIndex, TaskSummary};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -689,6 +690,7 @@ enum Step {
 
 struct Opened {
     app: Option<App>,
+    remote: Option<RemoteBackend>,
     names: ProjectNames,
     project: Project,
     reg: Registry,
@@ -879,6 +881,25 @@ impl Opened {
             Ok(list) => cached_rows(self.app(), &self.project, &self.names, list, today),
             Err(err) => error_snapshot(&self.project, Some(config), err.to_string()),
         };
+        let storage = self
+            .remote
+            .as_ref()
+            .and_then(RemoteBackend::server_storage)
+            .or_else(|| {
+                self.project
+                    .source
+                    .is_some()
+                    .then(|| cached_project_storage(&self.reg, &self.project))
+                    .flatten()
+            });
+        if self.project.source.is_none()
+            && let Ok(index) = SqliteIndex::open(&self.reg.index_path())
+        {
+            let _ = index.record_remote_storage(&self.project.id, storage.map(StorageKind::as_str));
+        }
+        if let Some(remote) = snapshot.remote.as_mut() {
+            remote.storage = storage;
+        }
         self.warnings.extend(snapshot.warnings);
         snapshot.warnings = dedup_warnings(std::mem::take(&mut self.warnings));
         snapshot.reconciled_clean = is_clean(report);
@@ -1022,7 +1043,7 @@ impl CadetService {
         for (idx, project) in reg.projects.iter().enumerate() {
             match project.backend {
                 BackendKind::Remote => {
-                    projects.push(cached_snapshot(&reg, project, true, today));
+                    projects.push(cached_snapshot(&reg, project, true, None, today));
                 }
                 _ => {
                     local_slots.push((idx, project.clone()));
@@ -1173,7 +1194,13 @@ impl CadetService {
             })
         });
         refreshed.unwrap_or_else(|err| {
-            let mut snapshot = cached_snapshot(reg, project, true, today);
+            let mut snapshot = cached_snapshot(
+                reg,
+                project,
+                true,
+                cached_project_storage(reg, project),
+                today,
+            );
             match (err, snapshot.remote.as_mut()) {
                 (ServiceError::Remote { problem, .. }, Some(remote)) => {
                     remote.problem = Some(problem);
@@ -2032,6 +2059,7 @@ impl CadetService {
             )?;
         Ok(Opened {
             app: Some(opened.app),
+            remote: opened.remote,
             names: ProjectNames::new(reg, &project.id),
             project: project.clone(),
             reg: reg.clone(),
@@ -2432,7 +2460,7 @@ fn source_load(
     let projects = known
         .projects
         .iter()
-        .map(|known| cached_snapshot(reg, &known.project, known.listed, today))
+        .map(|known| cached_snapshot(reg, &known.project, known.listed, known.storage, today))
         .collect();
     let warnings = known
         .config
@@ -2444,6 +2472,7 @@ fn source_load(
             name: known.name,
             config: known.config,
             synced_ms: known.synced_ms,
+            server_version: known.server_version,
             hidden: known.hidden,
             warnings,
         },
@@ -2451,12 +2480,46 @@ fn source_load(
     }
 }
 
+fn cached_project_storage(reg: &Registry, project: &Project) -> Option<StorageKind> {
+    let path = reg.index_path();
+    if !path.exists() {
+        return None;
+    }
+    let index = SqliteIndex::open(&path).ok()?;
+    if let Some(source_name) = project.source.as_deref() {
+        let config = reg
+            .sources
+            .iter()
+            .find(|source| source.name == source_name)?
+            .config
+            .as_ref()
+            .ok()?;
+        return index
+            .source_project_storage(source_name, &config.url, project.remote_id())
+            .ok()?
+            .map(|raw| StorageKind::parse(&raw));
+    }
+    if !index.is_bound_to(&project.id, &project.location()).ok()? {
+        return None;
+    }
+    index
+        .remote_storage(&project.id)
+        .ok()?
+        .map(|raw| StorageKind::parse(&raw))
+}
+
 fn cached_snapshot(
     reg: &Registry,
     project: &Project,
     listed: bool,
+    storage: Option<StorageKind>,
     today: jiff::civil::Date,
 ) -> ProjectSnapshot {
+    let storage = storage.or_else(|| {
+        (project.source.is_none())
+            .then(|| cached_project_storage(reg, project))
+            .flatten()
+    });
     let names = ProjectNames::new(reg, &project.id);
     let cached = open_cached(reg, project)
         .map_err(|err| err.to_string())
@@ -2480,6 +2543,7 @@ fn cached_snapshot(
     };
     if let Some(remote) = snapshot.remote.as_mut() {
         remote.listed = listed;
+        remote.storage = storage;
         remote.names = names;
     }
     if project.source.is_none() {
@@ -2535,6 +2599,7 @@ fn cached_rows(
             names: names.clone(),
             synced_ms,
             listed: true,
+            storage: None,
             problem: None,
         }),
         ..error_snapshot(project, Some(config), String::new())
@@ -2756,6 +2821,7 @@ pub(crate) fn error_snapshot(
             names: ProjectNames::default(),
             synced_ms: None,
             listed: true,
+            storage: None,
             problem: None,
         }),
     }
@@ -3212,9 +3278,15 @@ pub(crate) fn execute_command_with_wait(
             execute_command_with_wait(&service, *command, warn, on_lock_wait)
         }
         WorkerCommand::ReadQueuedProject { project_id, today } => WorkerEvent::QueuedProjectRead {
-            result: service
-                .find_project(&project_id)
-                .map(|(reg, project)| cached_snapshot(&reg, &project, true, today)),
+            result: service.find_project(&project_id).map(|(reg, project)| {
+                cached_snapshot(
+                    &reg,
+                    &project,
+                    true,
+                    cached_project_storage(&reg, &project),
+                    today,
+                )
+            }),
             project_id,
         },
         WorkerCommand::RefreshSource { name, today } => WorkerEvent::SourceRefreshed {
@@ -4687,7 +4759,7 @@ mod tests {
             .unwrap();
 
         let project = reg.find("rem").unwrap();
-        let snap = cached_snapshot(&reg, project, false, today());
+        let snap = cached_snapshot(&reg, project, false, None, today());
         assert_eq!(snap.error, None);
         assert!(snap.tasks.is_empty());
         assert!(snap.config.is_none());

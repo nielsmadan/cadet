@@ -8,7 +8,7 @@ use cadet_core::{
     is_valid_transfer_from, matches_client_revision, priority_from_legacy_i64,
     priority_to_legacy_i64, raw_stored_priority, resolve_stored_priority, revision, validate_task,
 };
-use cadet_remote_protocol::{TransferLookupResponse, validate_project_id};
+use cadet_remote_protocol::{StorageKind, TransferLookupResponse, validate_project_id};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -309,6 +309,7 @@ impl Storage for SqliteStorage {
                             config_version: r.get(2)?,
                             change_seq: r.get(3)?,
                             not_shared_reason: None,
+                            storage: Some(StorageKind::Sqlite),
                         })
                     })
                     .map_err(internal_err)?;
@@ -365,6 +366,7 @@ impl Storage for SqliteStorage {
                     config_version: 1,
                     change_seq: 0,
                     not_shared_reason: None,
+                    storage: Some(StorageKind::Sqlite),
                 })
             })
             .await
@@ -390,6 +392,7 @@ impl Storage for SqliteStorage {
                             config_version: r.get(2)?,
                             change_seq: r.get(3)?,
                             not_shared_reason: None,
+                            storage: Some(StorageKind::Sqlite),
                         })
                     },
                 )
@@ -565,6 +568,7 @@ impl Storage for SqliteStorage {
                     config_version: new_version,
                     change_seq: new_seq,
                     not_shared_reason: None,
+                    storage: Some(StorageKind::Sqlite),
                 })
             })
             .await

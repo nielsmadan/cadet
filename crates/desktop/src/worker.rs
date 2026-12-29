@@ -2298,6 +2298,7 @@ mod tests {
             name: name.into(),
             config: Err(String::new()),
             synced_ms: None,
+            server_version: None,
             hidden: vec![],
             warnings: vec![],
         };
@@ -3147,6 +3148,7 @@ mod tests {
                 names: Default::default(),
                 synced_ms: None,
                 listed: true,
+                storage: None,
                 problem: None,
             }),
         }]);

@@ -6,7 +6,9 @@ mod names;
 mod open;
 pub mod outbox;
 
-pub use cadet_backend_remote::{CreatedProject, RemoteBackend};
+pub use cadet_backend_remote::{
+    CreatedProject, ListedProject, RemoteBackend, ServerListing, StorageKind,
+};
 pub use discover::{
     KnownProject, KnownSource, SourcePrefixes, find_project, known_source_projects_with_index,
     known_sources, prefix_warnings, refresh_source, refresh_sources, source_prefixes,

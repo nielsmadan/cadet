@@ -19,6 +19,7 @@ pub struct OpenedRemote {
 
 pub struct OpenedProject {
     pub app: App,
+    pub remote: Option<RemoteBackend>,
     pub warnings: Vec<String>,
 }
 
@@ -105,6 +106,7 @@ pub fn open_project(
             .with_foreign_reader(Arc::new(ClientLocalForeignReader::new(reg, true)));
         return Ok(OpenedProject {
             app,
+            remote: None,
             warnings: Vec::new(),
         });
     }
@@ -117,6 +119,7 @@ pub fn open_project(
     };
     let server = backend.server().clone();
     let backend = backend.for_command(TaskUid::generate());
+    let remote_handle = backend.clone();
     let app = reg.open_app(project, lock, Box::new(backend), None)?;
     let app = match project.source.as_deref() {
         Some(src) => app.with_foreign_reader(Arc::new(SourceForeignReader::new(
@@ -127,7 +130,11 @@ pub fn open_project(
         ))),
         None => app,
     };
-    Ok(OpenedProject { app, warnings })
+    Ok(OpenedProject {
+        app,
+        remote: Some(remote_handle),
+        warnings,
+    })
 }
 
 struct SourceForeignReader {

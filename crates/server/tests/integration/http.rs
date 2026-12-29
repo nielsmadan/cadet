@@ -2,8 +2,8 @@ use cadet_core::{Priority, Revision, Task, TaskKey, TaskUid};
 use cadet_remote_protocol::{
     CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse, HealthResponse,
     NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest,
-    PutTaskResponse, ScanResponse, TaskDto, TransferLookupResponse, UnownedResponse,
-    UpdateProjectConfigRequest,
+    PutTaskResponse, ScanResponse, StorageKind, TaskDto, TransferLookupResponse, UnownedResponse,
+    UpdateProjectConfigRequest, VERSION_HEADER,
 };
 use cadet_server::config::{resolve_bind, resolve_token};
 use cadet_server::http::{AppState, build_router};
@@ -2257,4 +2257,317 @@ async fn keep_alive_connection_serves_multiple_requests() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn configured_and_standalone_servers_report_storage_and_version_without_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("server-home");
+    let notes_dir = root.join("secret-notes-folder");
+    let tracker_db = root.join("secret-tracker-dir").join("tracker.db");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    std::fs::create_dir_all(tracker_db.parent().unwrap()).unwrap();
+    std::fs::write(
+        notes_dir.join("project.toml"),
+        project_config("notes", false).replace("prefix = \"WRK\"", "prefix = \"NOTE\""),
+    )
+    .unwrap();
+    let tracker_toml = tracker_db.with_extension("toml");
+    cadet_backend_local_db::LocalDbBackend::initialize(&cadet_backend_local_db::Place::new(
+        tracker_db.clone(),
+        tracker_toml.clone(),
+    ))
+    .unwrap();
+    std::fs::write(
+        &tracker_toml,
+        project_config("tracker", false).replace("prefix = \"WRK\"", "prefix = \"TRK\""),
+    )
+    .unwrap();
+
+    let mut reg = cadet_registry::Registry::load_from(home.clone()).unwrap();
+    reg.upsert_project(cadet_registry::Project {
+        id: "notes".into(),
+        path: Some(notes_dir.clone()),
+        place: None,
+        backend: cadet_registry::BackendKind::Markdown,
+        url: None,
+        remote_project: None,
+        token_env: None,
+        source: None,
+        dirs: Vec::new(),
+    });
+    reg.upsert_project(cadet_registry::Project {
+        id: "tracker".into(),
+        path: Some(tracker_db.clone()),
+        place: None,
+        backend: cadet_registry::BackendKind::LocalDb,
+        url: None,
+        remote_project: None,
+        token_env: None,
+        source: None,
+        dirs: Vec::new(),
+    });
+    reg.save().unwrap();
+
+    let projects_dir = root.join("secret-created-projects");
+    std::fs::create_dir_all(&projects_dir).unwrap();
+    let exclude = vec!["private-*".to_string()];
+    let configured_addr = spawn_server(
+        Arc::new(
+            ConfiguredStorage::open_with_options(
+                home.clone(),
+                cadet_registry::ProjectFilter::parse(None, Some(&exclude)).unwrap(),
+                Some(cadet_server::config::ProjectCreation {
+                    root: projects_dir.clone(),
+                }),
+            )
+            .unwrap(),
+        ),
+        2 * 1024 * 1024,
+    )
+    .await;
+    let auth = format!("Bearer {TEST_TOKEN}");
+    let auth_ref = [("Authorization", auth.as_str())];
+
+    let health = send(configured_addr, "GET", "/healthz", &[], "").await;
+    assert_eq!(health.status, 200);
+    let health_body: HealthResponse = health.json();
+    assert_eq!(health_body.version, env!("CADET_VERSION"));
+
+    let unauth = send(configured_addr, "GET", "/v1/projects", &[], "").await;
+    assert_eq!(unauth.status, 401);
+    assert_eq!(unauth.header(VERSION_HEADER), None);
+
+    let list_resp = send(configured_addr, "GET", "/v1/projects", &auth_ref, "").await;
+    assert_eq!(list_resp.status, 200);
+    assert_eq!(
+        list_resp.header(VERSION_HEADER),
+        Some(health_body.version.as_str())
+    );
+    let summaries: Vec<ProjectSummaryDto> = list_resp.json();
+    let by_id: BTreeMap<String, Option<StorageKind>> = summaries
+        .iter()
+        .map(|p| (p.id.clone(), p.storage))
+        .collect();
+    assert_eq!(by_id.get("notes"), Some(&Some(StorageKind::Markdown)));
+    assert_eq!(by_id.get("tracker"), Some(&Some(StorageKind::Sqlite)));
+
+    let notes_cfg_resp = send(
+        configured_addr,
+        "GET",
+        "/v1/projects/notes/config",
+        &auth_ref,
+        "",
+    )
+    .await;
+    assert_eq!(notes_cfg_resp.status, 200);
+    assert_eq!(
+        notes_cfg_resp.header(VERSION_HEADER),
+        Some(health_body.version.as_str())
+    );
+    let notes_cfg: ProjectConfigResponse = notes_cfg_resp.json();
+    assert_eq!(notes_cfg.storage, Some(StorageKind::Markdown));
+
+    let etag = notes_cfg_resp.header("etag").unwrap().to_string();
+    let cond_headers = [
+        ("Authorization", auth.as_str()),
+        ("If-None-Match", etag.as_str()),
+    ];
+    let not_mod = send(
+        configured_addr,
+        "GET",
+        "/v1/projects/notes/config",
+        &cond_headers,
+        "",
+    )
+    .await;
+    assert_eq!(not_mod.status, 304);
+    assert_eq!(
+        not_mod.header(VERSION_HEADER),
+        Some(health_body.version.as_str())
+    );
+
+    let tracker_cfg_resp = send(
+        configured_addr,
+        "GET",
+        "/v1/projects/tracker/config",
+        &auth_ref,
+        "",
+    )
+    .await;
+    assert_eq!(tracker_cfg_resp.status, 200);
+    assert_eq!(
+        tracker_cfg_resp.json::<ProjectConfigResponse>().storage,
+        Some(StorageKind::Sqlite)
+    );
+
+    let created_configured_body = serde_json::to_string(&CreateProjectRequest {
+        id: "created-md".into(),
+        config_toml: project_config("created-md", false)
+            .replace("prefix = \"WRK\"", "prefix = \"CRMD\""),
+        force: false,
+    })
+    .unwrap();
+    let created_configured = send(
+        configured_addr,
+        "POST",
+        "/v1/projects",
+        &auth_ref,
+        &created_configured_body,
+    )
+    .await;
+    assert_eq!(
+        created_configured.status, 201,
+        "{}",
+        created_configured.body
+    );
+    assert_eq!(
+        created_configured.header(VERSION_HEADER),
+        Some(health_body.version.as_str())
+    );
+    let created_summary: ProjectSummaryDto = created_configured.json();
+    assert_eq!(created_summary.id, "created-md");
+    assert_eq!(created_summary.storage, Some(StorageKind::Markdown));
+    assert_eq!(created_summary.not_shared_reason, None);
+
+    let unshared_refused_body = serde_json::to_string(&CreateProjectRequest {
+        id: "private-forced".into(),
+        config_toml: project_config("private-forced", false)
+            .replace("prefix = \"WRK\"", "prefix = \"PRIV\""),
+        force: false,
+    })
+    .unwrap();
+    let unshared_refused = send(
+        configured_addr,
+        "POST",
+        "/v1/projects",
+        &auth_ref,
+        &unshared_refused_body,
+    )
+    .await;
+    assert_eq!(unshared_refused.status, 409, "{}", unshared_refused.body);
+    assert_eq!(
+        unshared_refused.header(VERSION_HEADER),
+        Some(health_body.version.as_str())
+    );
+
+    let unshared_forced_body = serde_json::to_string(&CreateProjectRequest {
+        id: "private-forced".into(),
+        config_toml: project_config("private-forced", false)
+            .replace("prefix = \"WRK\"", "prefix = \"PRIV\""),
+        force: true,
+    })
+    .unwrap();
+    let unshared_forced = send(
+        configured_addr,
+        "POST",
+        "/v1/projects",
+        &auth_ref,
+        &unshared_forced_body,
+    )
+    .await;
+    assert_eq!(unshared_forced.status, 201, "{}", unshared_forced.body);
+    assert_eq!(
+        unshared_forced.header(VERSION_HEADER),
+        Some(health_body.version.as_str())
+    );
+    let unshared_summary: ProjectSummaryDto = unshared_forced.json();
+    assert_eq!(unshared_summary.id, "private-forced");
+    assert_eq!(unshared_summary.storage, Some(StorageKind::Markdown));
+    assert!(
+        unshared_summary.not_shared_reason.is_some(),
+        "{unshared_summary:?}"
+    );
+
+    let list_after_create = send(configured_addr, "GET", "/v1/projects", &auth_ref, "").await;
+    assert_eq!(list_after_create.status, 200);
+    let after_by_id: BTreeMap<String, Option<StorageKind>> = list_after_create
+        .json::<Vec<ProjectSummaryDto>>()
+        .into_iter()
+        .map(|p| (p.id, p.storage))
+        .collect();
+    assert_eq!(
+        after_by_id.get("created-md"),
+        Some(&Some(StorageKind::Markdown))
+    );
+    assert_eq!(after_by_id.get("private-forced"), None);
+
+    for secret_path in [
+        home.to_string_lossy(),
+        notes_dir.to_string_lossy(),
+        tracker_db.to_string_lossy(),
+        projects_dir.to_string_lossy(),
+    ] {
+        for resp in [
+            &list_resp,
+            &notes_cfg_resp,
+            &tracker_cfg_resp,
+            &created_configured,
+            &unshared_refused,
+            &unshared_forced,
+            &list_after_create,
+        ] {
+            assert!(!resp.body.contains(secret_path.as_ref()), "{}", resp.body);
+            for (k, v) in &resp.headers {
+                assert!(
+                    !v.contains(secret_path.as_ref()),
+                    "header {k} leaked path: {v}"
+                );
+            }
+        }
+    }
+
+    let standalone_addr = spawn_server(
+        Arc::new(SqliteStorage::open_in_memory(60).unwrap()),
+        2 * 1024 * 1024,
+    )
+    .await;
+    let create_body = serde_json::to_string(&CreateProjectRequest {
+        id: "solo".into(),
+        config_toml: project_config("solo", false),
+        force: false,
+    })
+    .unwrap();
+    let created_resp = send(
+        standalone_addr,
+        "POST",
+        "/v1/projects",
+        &auth_ref,
+        &create_body,
+    )
+    .await;
+    assert_eq!(created_resp.status, 201);
+    assert_eq!(
+        created_resp.header(VERSION_HEADER),
+        Some(env!("CADET_VERSION"))
+    );
+    assert_eq!(
+        created_resp.json::<ProjectSummaryDto>().storage,
+        Some(StorageKind::Sqlite)
+    );
+
+    let solo_list = send(standalone_addr, "GET", "/v1/projects", &auth_ref, "").await;
+    assert_eq!(solo_list.status, 200);
+    assert_eq!(
+        solo_list.header(VERSION_HEADER),
+        Some(env!("CADET_VERSION"))
+    );
+    assert_eq!(
+        solo_list.json::<Vec<ProjectSummaryDto>>()[0].storage,
+        Some(StorageKind::Sqlite)
+    );
+    let solo_cfg = send(
+        standalone_addr,
+        "GET",
+        "/v1/projects/solo/config",
+        &auth_ref,
+        "",
+    )
+    .await;
+    assert_eq!(solo_cfg.status, 200);
+    assert_eq!(
+        solo_cfg.json::<ProjectConfigResponse>().storage,
+        Some(StorageKind::Sqlite)
+    );
 }

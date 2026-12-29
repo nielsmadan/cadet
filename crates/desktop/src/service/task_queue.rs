@@ -52,7 +52,13 @@ pub(super) fn store(service: &CadetService, mutation: QueuedMutation) -> WorkerE
             .enqueue(&target, mutation.change.clone())
             .map_err(queue_error)?;
         super::mark_write_started();
-        Ok(cached_snapshot(&reg, &project, true, mutation.today))
+        Ok(cached_snapshot(
+            &reg,
+            &project,
+            true,
+            super::cached_project_storage(&reg, &project),
+            mutation.today,
+        ))
     })();
     match saved {
         Err(error) => reply

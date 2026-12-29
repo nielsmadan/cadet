@@ -5192,7 +5192,7 @@ fn project_excluded_after_restart_stays_hidden_from_cached_client_prereq_and_tra
     let ls_after = ok(&m.mac(), &["source", "ls"]);
     assert!(ls_after.contains("studio/work"), "{ls_after}");
     assert!(
-        ls_after.contains("studio/secret  not listed now"),
+        ls_after.contains("studio/secret  markdown  not listed now"),
         "{ls_after}"
     );
 
@@ -5270,7 +5270,7 @@ fn removed_source_project_names_source_ls_and_reports_default_change() {
     );
 
     let ls = ok(&m.mac(), &["source", "ls"]);
-    assert!(ls.contains("studio/base  not listed now"), "{ls}");
+    assert!(ls.contains("studio/base  sqlite  not listed now"), "{ls}");
 
     let forgotten = ok(&m.mac(), &["project", "rm", "studio/base"]);
     assert_eq!(
@@ -5314,7 +5314,11 @@ fn source_add_reports_unserved_only_and_unmatched_exclude() {
             .write_stdin(format!("{TOKEN}\n")),
     );
     assert!(partial.ok, "{}", partial.err);
-    assert!(partial.out.contains("  studio/work\n"), "{}", partial.out);
+    assert!(
+        partial.out.contains("  studio/work  markdown\n"),
+        "{}",
+        partial.out
+    );
     assert!(
         partial.out.contains("  studio/typo  not served\n"),
         "{}",
@@ -6237,4 +6241,237 @@ fn local_server_prerequisite_follows_moves_keeps_deleted_broken_with_reused_key_
             "doing",
         ],
     );
+}
+
+fn spawn_mock_source(
+    version_header: Option<&'static str>,
+    body: &'static str,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let mut resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            if let Some(version) = version_header {
+                resp.push_str(&format!("X-Cadet-Version: {version}\r\n"));
+            }
+            resp.push_str("\r\n");
+            resp.push_str(body);
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    (url, handle)
+}
+
+#[test]
+fn source_ls_shows_storage_and_version_for_mixed_standalone_legacy_unknown_and_offline() {
+    let mut m = Machines::new();
+    let expected_version = ok(&m.mac(), &["--version"])
+        .trim()
+        .strip_prefix("cadet ")
+        .unwrap()
+        .to_string();
+
+    let ls = ok(&m.mac(), &["source", "ls"]);
+    assert!(
+        ls.contains(&format!("version {expected_version}")),
+        "expected version {expected_version} in:\n{ls}"
+    );
+    assert!(ls.contains("  studio/work  markdown"), "{ls}");
+    assert!(ls.contains("  studio/base  sqlite"), "{ls}");
+    assert!(
+        !ls.contains(&m.path("work").to_string_lossy().to_string())
+            && !ls.contains(&m.path("base").to_string_lossy().to_string()),
+        "source ls leaked server paths:\n{ls}"
+    );
+
+    let standalone_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let standalone_url = format!("http://{}", standalone_listener.local_addr().unwrap());
+    let standalone_storage =
+        Arc::new(cadet_server::storage::sqlite::SqliteStorage::open_in_memory(60).unwrap());
+    let _standalone = Server::start_with(standalone_storage, standalone_listener);
+    let created = finish(
+        cadet(&m.mac())
+            .args([
+                "project",
+                "add",
+                "solo-tmp",
+                "--backend",
+                "remote",
+                "--url",
+                &standalone_url,
+                "--remote-project",
+                "cloud",
+                "--prefix",
+                "CLD",
+                "--token-stdin",
+            ])
+            .write_stdin(format!("{TOKEN}\n")),
+    );
+    assert!(created.ok, "{}", created.err);
+    ok(&m.mac(), &["project", "rm", "solo-tmp"]);
+    let added_solo = finish(
+        cadet(&m.mac())
+            .args([
+                "source",
+                "add",
+                "solo",
+                "--url",
+                &standalone_url,
+                "--token-stdin",
+            ])
+            .write_stdin(format!("{TOKEN}\n")),
+    );
+    assert!(added_solo.ok, "{}", added_solo.err);
+    assert!(
+        added_solo
+            .out
+            .contains(&format!("version {expected_version}"))
+            && added_solo.out.contains("  solo/cloud  sqlite"),
+        "{}",
+        added_solo.out
+    );
+
+    let ls_both = ok(&m.mac(), &["source", "ls"]);
+    assert!(ls_both.contains("  solo/cloud  sqlite"), "{ls_both}");
+
+    let opted_dir = tempfile::tempdir().unwrap();
+    let opted_root = opted_dir.path().canonicalize().unwrap();
+    let opted_home = opted_root.join("srv-home");
+    let opted_projects = opted_root.join("secret-opted-projects");
+    std::fs::create_dir_all(&opted_home).unwrap();
+    std::fs::write(opted_home.join("config.toml"), "").unwrap();
+    std::fs::create_dir_all(&opted_projects).unwrap();
+    let opted_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let opted_url = format!("http://{}", opted_listener.local_addr().unwrap());
+    let opted_storage = Arc::new(
+        ConfiguredStorage::open_with_options(
+            opted_home,
+            cadet_registry::ProjectFilter::parse(None, None).unwrap(),
+            Some(cadet_server::config::ProjectCreation {
+                root: opted_projects.clone(),
+            }),
+        )
+        .unwrap(),
+    );
+    let _opted = Server::start_with(opted_storage, opted_listener);
+    let added_opted = finish(
+        cadet(&m.mac())
+            .args([
+                "source",
+                "add",
+                "opted",
+                "--url",
+                &opted_url,
+                "--token-stdin",
+            ])
+            .write_stdin(format!("{TOKEN}\n")),
+    );
+    assert!(added_opted.ok, "{}", added_opted.err);
+    let created_on_opted = ok(
+        &m.mac(),
+        &[
+            "project",
+            "add",
+            "opted/fresh",
+            "--prefix",
+            "FRSH",
+            "--name",
+            "Fresh",
+        ],
+    );
+    assert!(
+        created_on_opted.contains("created project `opted/fresh`"),
+        "{created_on_opted}"
+    );
+    let ls_opted = ok(&m.mac(), &["source", "ls"]);
+    assert!(
+        ls_opted.contains(&format!("{opted_url}  version {expected_version}")),
+        "{ls_opted}"
+    );
+    assert!(ls_opted.contains("  opted/fresh  markdown"), "{ls_opted}");
+    assert!(
+        !ls_opted.contains(&opted_projects.to_string_lossy().to_string()),
+        "source ls leaked projects_dir:\n{ls_opted}"
+    );
+
+    m.stop();
+    let ls_offline = ok(&m.mac(), &["source", "ls"]);
+    assert!(
+        ls_offline.contains(&format!("version {expected_version}")),
+        "{ls_offline}"
+    );
+    assert!(ls_offline.contains("  last answered 2"), "{ls_offline}");
+    assert!(
+        ls_offline.contains("  studio/work  markdown"),
+        "{ls_offline}"
+    );
+    assert!(ls_offline.contains("  studio/base  sqlite"), "{ls_offline}");
+
+    let (legacy_url, legacy_handle) = spawn_mock_source(
+        None,
+        r#"[{"id":"old","config_toml":"","config_version":1,"change_seq":0}]"#,
+    );
+    let added_legacy = finish(
+        cadet(&m.mac())
+            .args([
+                "source",
+                "add",
+                "legacy",
+                "--url",
+                &legacy_url,
+                "--token-stdin",
+            ])
+            .write_stdin(format!("{TOKEN}\n")),
+    );
+    assert!(added_legacy.ok, "{}", added_legacy.err);
+    assert!(
+        added_legacy.out.contains("version unknown")
+            && added_legacy.out.contains("  legacy/old  unknown"),
+        "{}",
+        added_legacy.out
+    );
+
+    let (future_url, future_handle) = spawn_mock_source(
+        Some("9.8.7+abcdef0"),
+        r#"[{"id":"next","config_toml":"","config_version":1,"change_seq":0,"storage":"postgres"}]"#,
+    );
+    let added_future = finish(
+        cadet(&m.mac())
+            .args([
+                "source",
+                "add",
+                "future",
+                "--url",
+                &future_url,
+                "--token-stdin",
+            ])
+            .write_stdin(format!("{TOKEN}\n")),
+    );
+    assert!(added_future.ok, "{}", added_future.err);
+
+    let ls_all = ok(&m.mac(), &["source", "ls"]);
+    assert!(
+        ls_all.contains(&format!("{legacy_url}  version unknown")),
+        "{ls_all}"
+    );
+    assert!(ls_all.contains("  legacy/old  unknown"), "{ls_all}");
+    assert!(
+        ls_all.contains(&format!("{future_url}  version 9.8.7+abcdef0")),
+        "{ls_all}"
+    );
+    assert!(ls_all.contains("  future/next  unknown"), "{ls_all}");
+
+    legacy_handle.join().unwrap();
+    future_handle.join().unwrap();
 }

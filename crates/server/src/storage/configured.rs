@@ -7,7 +7,8 @@ use cadet_app::{App, AppError, ClientWrite, TransferDestination};
 use cadet_core::{BackendError, Priorities, ProjectConfig, Revision, Task, TaskKey, TaskUid};
 use cadet_registry::{BackendKind, FilterDecision, Project, ProjectFilter, Registry};
 use cadet_remote_protocol::{
-    TaskDto, TransferHopDto, TransferLookupResponse, validate_new_project_id, validate_project_id,
+    StorageKind, TaskDto, TransferHopDto, TransferLookupResponse, validate_new_project_id,
+    validate_project_id,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,6 +69,14 @@ pub struct ConfiguredStorage {
     project_creation: Option<Arc<Path>>,
     state: Arc<Mutex<ServedState>>,
     logged_incomplete: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
+}
+
+fn storage_kind(backend: BackendKind) -> Option<StorageKind> {
+    match backend {
+        BackendKind::Markdown => Some(StorageKind::Markdown),
+        BackendKind::LocalDb => Some(StorageKind::Sqlite),
+        BackendKind::Remote => None,
+    }
 }
 
 fn unservable_reason(project: &Project) -> Option<String> {
@@ -465,6 +474,7 @@ impl Served<'_> {
             config_version,
             change_seq,
             not_shared_reason: None,
+            storage: storage_kind(self.project.backend),
         })
     }
 }
@@ -901,6 +911,7 @@ impl ConfiguredStorage {
             config_version: version,
             change_seq: 0,
             not_shared_reason,
+            storage: Some(StorageKind::Markdown),
         })
     }
 
@@ -1362,6 +1373,7 @@ impl Storage for ConfiguredStorage {
                 config_version,
                 change_seq: 0,
                 not_shared_reason: None,
+                storage: storage_kind(served.project.backend),
             }))
         })
     }
