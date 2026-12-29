@@ -370,7 +370,9 @@ CADET_SERVER_TOKEN=dev just serve   # run cadet-server locally
 ```
 
 Every task command and desktop refresh reconciles first and can write to project files, so set
-`CADET_HOME` to a scratch directory before `just run` or `just run-app`.
+`CADET_HOME` to a scratch directory before `just run` or `just run-app`. `just setup` installs
+`lefthook` Git hooks; `pre-push` wraps `just check` in `curtains run --`, so `lefthook` and
+`curtains` must be on `PATH` when pushing.
 
 ## Release tooling
 

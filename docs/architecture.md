@@ -71,7 +71,7 @@ otherwise stays a thin caller of `App`. The server applies client writes through
   through UniFFI stays possible: UniFFI consumers cannot implement foreign trait methods that
   borrow Rust values.
 - **`app` never prints.** Non-fatal problems queue in `App::warn`; the CLI drains them with
-  `drain_warnings` after each command (`print_warnings`, `crates/cli/src/main.rs:553`) and the
+  `drain_warnings` after each command (`collect_warnings` in `crates/cli/src/main.rs`) and the
   desktop worker drains them into snapshot notices. The CLI prints each warning once per project
   per invocation, and escapes control and bidirectional override characters in it, as it does in
   the titles, states, fields and bodies of its plain-text output and in errors, so a hand-written
