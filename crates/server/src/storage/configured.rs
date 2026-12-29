@@ -2,17 +2,26 @@ use super::{
     BoxFuture, ProjectRecord, ScanResult, Storage, StorageError, TaskWithPriorities, WriteIntent,
     Written,
 };
+use crate::config::ProjectCreation;
 use cadet_app::{App, AppError, ClientWrite, TransferDestination};
 use cadet_core::{BackendError, Priorities, ProjectConfig, Revision, Task, TaskKey, TaskUid};
-use cadet_registry::{BackendKind, Project, ProjectFilter, Registry};
-use cadet_remote_protocol::{TaskDto, TransferHopDto, TransferLookupResponse, validate_project_id};
+use cadet_registry::{BackendKind, FilterDecision, Project, ProjectFilter, Registry};
+use cadet_remote_protocol::{
+    TaskDto, TransferHopDto, TransferLookupResponse, validate_new_project_id, validate_project_id,
+};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const LOCAL_ONLY: &str = "this server serves projects configured on its own machine — create \
-                          projects and change their configuration there";
+const LOCAL_ONLY: &str = "this server serves projects configured on its own machine — change \
+                          their configuration there";
+const CREATION_DISABLED: &str = "no such project is served here, and creating projects from a \
+                                 client is disabled on this server — enable \
+                                 `allow_project_creation` with `projects_dir` in server.toml, \
+                                 or create the project on the server's machine";
 
 // JavaScript and JSON tooling represents integers exactly only up to 53 bits.
 const VERSION_MASK: u64 = (1 << 53) - 1;
@@ -56,6 +65,7 @@ struct LoadedSnapshot {
 pub struct ConfiguredStorage {
     home: Arc<Path>,
     filter: Arc<ProjectFilter>,
+    project_creation: Option<Arc<Path>>,
     state: Arc<Mutex<ServedState>>,
     logged_incomplete: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
 }
@@ -454,6 +464,7 @@ impl Served<'_> {
             config_toml,
             config_version,
             change_seq,
+            not_shared_reason: None,
         })
     }
 }
@@ -466,18 +477,86 @@ impl Drop for CancelOnDrop {
     }
 }
 
+struct CreatedDirCleanup {
+    config_file: Option<PathBuf>,
+    dir: Option<PathBuf>,
+}
+
+impl CreatedDirCleanup {
+    fn new() -> Self {
+        Self {
+            config_file: None,
+            dir: None,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.config_file = None;
+        self.dir = None;
+    }
+
+    fn cleanup_now(&mut self) {
+        if let Some(file) = self.config_file.take()
+            && let Err(err) = std::fs::remove_file(&file)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %file.display(),
+                error = %err,
+                "failed to clean up project.toml after refused creation"
+            );
+        }
+        if let Some(dir) = self.dir.take()
+            && let Err(err) = std::fs::remove_dir(&dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %dir.display(),
+                error = %err,
+                "failed to clean up project directory after refused creation"
+            );
+        }
+    }
+}
+
+impl Drop for CreatedDirCleanup {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
+fn validate_confined_project_id(id: &str) -> Result<(), StorageError> {
+    validate_new_project_id(id).map_err(StorageError::BadRequest)?;
+    let mut components = Path::new(id).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(StorageError::BadRequest(format!(
+            "invalid project id `{id}`"
+        ))),
+    }
+}
+
 impl ConfiguredStorage {
     pub fn open(home: PathBuf, allowed: Option<&[String]>) -> Result<Self, String> {
         let filter = ProjectFilter::parse(allowed, None)?;
-        Self::open_with_filter(home, filter)
+        Self::open_with_options(home, filter, None)
     }
 
     pub fn open_with_filter(home: PathBuf, filter: ProjectFilter) -> Result<Self, String> {
+        Self::open_with_options(home, filter, None)
+    }
+
+    pub fn open_with_options(
+        home: PathBuf,
+        filter: ProjectFilter,
+        project_creation: Option<ProjectCreation>,
+    ) -> Result<Self, String> {
         let registry = Registry::load_existing(home.clone()).map_err(|err| err.to_string())?;
         let startup = select_projects_at_startup(&registry, &filter)?;
         Ok(Self {
             home: Arc::from(home),
             filter: Arc::new(filter),
+            project_creation: project_creation.map(|c| Arc::from(c.root)),
             state: Arc::new(Mutex::new(ServedState {
                 next_ticket: 0,
                 stored_ticket: 0,
@@ -490,6 +569,338 @@ impl ConfiguredStorage {
                 last_reload_error: None,
             })),
             logged_incomplete: Arc::default(),
+        })
+    }
+
+    fn create_configured_project(
+        &self,
+        id: String,
+        config_toml: String,
+        force: bool,
+    ) -> Result<ProjectRecord, StorageError> {
+        let Some(projects_root) = &self.project_creation else {
+            return Err(StorageError::Conflict(CREATION_DISABLED.into()));
+        };
+        validate_confined_project_id(&id)?;
+        let cfg = ProjectConfig::parse(&config_toml)
+            .map_err(|e| StorageError::BadRequest(e.to_string()))?;
+        if cfg.id != id {
+            return Err(StorageError::BadRequest(format!(
+                "config project id `{}` does not match `{id}`",
+                cfg.id
+            )));
+        }
+        let prefix = cfg.prefix.trim();
+
+        let not_shared_reason = match self.filter.decision(&id) {
+            FilterDecision::Included => None,
+            FilterDecision::Excluded { .. } if !force => {
+                return Err(StorageError::Conflict(format!(
+                    "project `{id}` is excluded by the server's `exclude` setting in server.toml — pass --force to create it anyway"
+                )));
+            }
+            FilterDecision::NotIncluded if !force => {
+                return Err(StorageError::Conflict(format!(
+                    "project `{id}` does not match the server's `projects` setting in server.toml — pass --force to create it anyway"
+                )));
+            }
+            FilterDecision::Excluded { .. } => {
+                Some("the server's `exclude` setting in server.toml".into())
+            }
+            FilterDecision::NotIncluded => {
+                Some("the server's `projects` setting in server.toml".into())
+            }
+        };
+
+        let canonical_root = std::fs::canonicalize(projects_root).map_err(|err| {
+            tracing::warn!(
+                projects_dir = %projects_root.display(),
+                error = %err,
+                "configured projects_dir cannot be resolved"
+            );
+            StorageError::Unavailable("the server's folder for new projects is unavailable".into())
+        })?;
+        if !canonical_root.is_dir() {
+            tracing::warn!(
+                projects_dir = %canonical_root.display(),
+                "configured projects_dir is not a directory"
+            );
+            return Err(StorageError::Unavailable(
+                "the server's folder for new projects is unavailable".into(),
+            ));
+        }
+        let target_dir = canonical_root.join(&id);
+        if target_dir.parent() != Some(canonical_root.as_path())
+            || target_dir.file_name().and_then(|n| n.to_str()) != Some(id.as_str())
+        {
+            return Err(StorageError::BadRequest(format!(
+                "invalid project id `{id}`"
+            )));
+        }
+
+        let project_lock =
+            cadet_registry::lock_project(&self.home, &id, |_| {}).map_err(|err| {
+                match err.kind() {
+                    std::io::ErrorKind::TimedOut => {
+                        unavailable(&id, "the project is busy — try again", err)
+                    }
+                    _ => unavailable(&id, "the project cannot be locked", err),
+                }
+            })?;
+
+        let mut reg = Registry::load_existing(self.home.to_path_buf()).map_err(|err| {
+            tracing::warn!(
+                home = %self.home.display(),
+                error = %err,
+                "could not read server's Cadet home config before creating project"
+            );
+            StorageError::Unavailable("the server's project configuration cannot be read".into())
+        })?;
+
+        let cleanup = RefCell::new(CreatedDirCleanup::new());
+        let storage_err: RefCell<Option<StorageError>> = RefCell::new(None);
+        let update_result = reg.update_with_rollback(
+            |current| {
+                if let Err(err) = self.home.join("config.toml").symlink_metadata() {
+                    tracing::warn!(
+                        home = %self.home.display(),
+                        error = %err,
+                        "server's Cadet home config is missing"
+                    );
+                    *storage_err.borrow_mut() = Some(StorageError::Unavailable(
+                        "the server's project configuration cannot be read".into(),
+                    ));
+                    return Err(String::new());
+                }
+                if current.find(&id).is_some() {
+                    *storage_err.borrow_mut() = Some(StorageError::Conflict(format!(
+                        "project `{id}` already exists on this server"
+                    )));
+                    return Err(String::new());
+                }
+                if current.projects.iter().any(|p| {
+                    p.place().is_some_and(|pl| {
+                        pl.store == target_dir
+                            || (p.backend == BackendKind::Markdown
+                                && (target_dir.starts_with(&pl.store)
+                                    || pl.store.starts_with(&target_dir)))
+                    })
+                }) {
+                    *storage_err.borrow_mut() = Some(StorageError::Conflict(format!(
+                        "a folder for project `{id}` overlaps an existing project on this server"
+                    )));
+                    return Err(String::new());
+                }
+                match std::fs::symlink_metadata(&target_dir) {
+                    Ok(_) => {
+                        *storage_err.borrow_mut() = Some(StorageError::Conflict(format!(
+                            "a folder for project `{id}` already exists on this server"
+                        )));
+                        return Err(String::new());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %target_dir.display(),
+                            error = %err,
+                            "could not inspect target project folder"
+                        );
+                        *storage_err.borrow_mut() = Some(StorageError::Unavailable(
+                            "the server's folder for new projects is unavailable".into(),
+                        ));
+                        return Err(String::new());
+                    }
+                }
+                // Client-only remote entries are not server stores; fail closed if any local store is unreadable.
+                let mut known_owner: Option<String> = None;
+                let mut unreadable_local: Vec<(String, String)> = Vec::new();
+                for project in current
+                    .projects
+                    .iter()
+                    .filter(|p| p.source.is_none() && p.backend != BackendKind::Remote)
+                {
+                    match cadet_registry::load_project_config(project) {
+                        Ok((other_cfg, _)) => {
+                            if other_cfg.prefix.trim().eq_ignore_ascii_case(prefix) {
+                                known_owner = Some(project.id.clone());
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            unreadable_local.push((project.id.clone(), err.to_string()));
+                        }
+                    }
+                }
+                if let Some(other) = known_owner {
+                    let other_is_served = self.filter.matches(&other)
+                        && current
+                            .find(&other)
+                            .is_some_and(|p| unservable_reason(p).is_none());
+                    let msg = if other_is_served {
+                        format!(
+                            "prefix `{prefix}` is already used by project `{other}` on this server — pass --prefix to choose another"
+                        )
+                    } else {
+                        format!(
+                            "prefix `{prefix}` is already in use on this server — pass --prefix to choose another"
+                        )
+                    };
+                    *storage_err.borrow_mut() = Some(StorageError::Conflict(msg));
+                    return Err(String::new());
+                }
+                if !unreadable_local.is_empty() {
+                    for (other_id, reason) in &unreadable_local {
+                        tracing::warn!(
+                            project = %id,
+                            unreadable_project = %other_id,
+                            error = %reason,
+                            "refusing remote project creation because a local project's config cannot be read to verify prefix uniqueness"
+                        );
+                    }
+                    *storage_err.borrow_mut() = Some(StorageError::Unavailable(
+                        "cannot verify prefix uniqueness while another project on this server is unreadable — check the server log and try again"
+                            .into(),
+                    ));
+                    return Err(String::new());
+                }
+                if let Err(err) = std::fs::create_dir(&target_dir) {
+                    if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        *storage_err.borrow_mut() = Some(StorageError::Conflict(format!(
+                            "a folder for project `{id}` already exists on this server"
+                        )));
+                    } else {
+                        tracing::warn!(
+                            path = %target_dir.display(),
+                            error = %err,
+                            "could not create project folder"
+                        );
+                        *storage_err.borrow_mut() = Some(StorageError::Unavailable(
+                            "could not create the project folder on the server".into(),
+                        ));
+                    }
+                    return Err(String::new());
+                }
+                cleanup.borrow_mut().dir = Some(target_dir.clone());
+
+                let canonical_target = match std::fs::canonicalize(&target_dir) {
+                    Ok(path) if path.parent() == Some(canonical_root.as_path()) => path,
+                    Ok(path) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            root = %canonical_root.display(),
+                            "created project folder resolved outside projects_dir"
+                        );
+                        *storage_err.borrow_mut() = Some(StorageError::BadRequest(format!(
+                            "invalid project id `{id}`"
+                        )));
+                        return Err(String::new());
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %target_dir.display(),
+                            error = %err,
+                            "could not resolve created project folder"
+                        );
+                        *storage_err.borrow_mut() = Some(StorageError::Unavailable(
+                            "could not verify the project folder on the server".into(),
+                        ));
+                        return Err(String::new());
+                    }
+                };
+
+                let config_path = canonical_target.join("project.toml");
+                let mut file = match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&config_path)
+                {
+                    Ok(file) => file,
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %config_path.display(),
+                            error = %err,
+                            "could not create project.toml"
+                        );
+                        *storage_err.borrow_mut() = Some(StorageError::Unavailable(
+                            "could not write the project configuration on the server".into(),
+                        ));
+                        return Err(String::new());
+                    }
+                };
+                cleanup.borrow_mut().config_file = Some(config_path.clone());
+                if let Err(err) = file
+                    .write_all(config_toml.as_bytes())
+                    .and_then(|()| file.sync_all())
+                {
+                    tracing::warn!(
+                        path = %config_path.display(),
+                        error = %err,
+                        "could not write project.toml"
+                    );
+                    *storage_err.borrow_mut() = Some(StorageError::Unavailable(
+                        "could not write the project configuration on the server".into(),
+                    ));
+                    return Err(String::new());
+                }
+                drop(file);
+
+                if current.default.is_none() {
+                    current.default = Some(id.clone());
+                }
+                current.upsert_project(Project {
+                    id: id.clone(),
+                    path: Some(canonical_target.clone()),
+                    place: None,
+                    backend: BackendKind::Markdown,
+                    url: None,
+                    remote_project: None,
+                    token_env: None,
+                    source: None,
+                    dirs: Vec::new(),
+                });
+                Ok(canonical_target)
+            },
+            || {
+                cleanup.borrow_mut().cleanup_now();
+            },
+        );
+
+        let canonical_target = match update_result {
+            Ok(target) => {
+                cleanup.borrow_mut().disarm();
+                target
+            }
+            Err(raw_err) => {
+                drop(cleanup);
+                drop(project_lock);
+                return Err(storage_err.into_inner().unwrap_or_else(|| {
+                    tracing::warn!(
+                        project = %id,
+                        error = %raw_err,
+                        "could not save server's Cadet registry after creating project"
+                    );
+                    StorageError::Unavailable(
+                        "could not save the server's project configuration".into(),
+                    )
+                }));
+            }
+        };
+        drop(project_lock);
+
+        let _ = self.current_state();
+        tracing::info!(
+            project = %id,
+            shared = not_shared_reason.is_none(),
+            "created configured project from client"
+        );
+        let location = format!("markdown:{}", canonical_target.to_string_lossy());
+        let version = config_version(&location, &config_toml);
+        Ok(ProjectRecord {
+            id,
+            config_toml,
+            config_version: version,
+            change_seq: 0,
+            not_shared_reason,
         })
     }
 
@@ -924,14 +1335,19 @@ impl Storage for ConfiguredStorage {
 
     fn create_project(
         &self,
-        _id: String,
-        _config_toml: String,
+        id: String,
+        config_toml: String,
     ) -> BoxFuture<'_, Result<ProjectRecord, StorageError>> {
-        Box::pin(async {
-            Err(StorageError::Conflict(format!(
-                "no such project is served here, and {LOCAL_ONLY}"
-            )))
-        })
+        self.create_project_with_options(id, config_toml, false)
+    }
+
+    fn create_project_with_options(
+        &self,
+        id: String,
+        config_toml: String,
+        force: bool,
+    ) -> BoxFuture<'_, Result<ProjectRecord, StorageError>> {
+        self.run(move |storage| storage.create_configured_project(id, config_toml, force))
     }
 
     fn get_project(
@@ -945,6 +1361,7 @@ impl Storage for ConfiguredStorage {
                 config_toml,
                 config_version,
                 change_seq: 0,
+                not_shared_reason: None,
             }))
         })
     }

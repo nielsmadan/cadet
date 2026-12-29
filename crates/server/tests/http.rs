@@ -367,6 +367,7 @@ async fn full_http_lifecycle_and_error_contracts() {
     let create_body = serde_json::to_string(&CreateProjectRequest {
         id: "work".into(),
         config_toml: project_config("work", false),
+        force: false,
     })
     .unwrap();
     let resp = send(addr, "POST", "/v1/projects", &auth, &create_body).await;
@@ -386,6 +387,7 @@ async fn full_http_lifecycle_and_error_contracts() {
     let bad_toml = serde_json::to_string(&CreateProjectRequest {
         id: "broken".into(),
         config_toml: "not toml {{{".into(),
+        force: false,
     })
     .unwrap();
     let resp = send(addr, "POST", "/v1/projects", &auth, &bad_toml).await;
@@ -858,6 +860,7 @@ async fn http_transfer_config_flag_put_idempotency_and_lookup_route() {
     let create_body = serde_json::to_string(&CreateProjectRequest {
         id: "work".into(),
         config_toml: project_config("work", true),
+        force: false,
     })
     .unwrap();
     let resp = send(addr, "POST", "/v1/projects", &auth_ref, &create_body).await;
@@ -1171,6 +1174,7 @@ async fn standalone_rejects_bad_due_default_in_project_create_and_config_update(
         &serde_json::to_string(&CreateProjectRequest {
             id: "p".into(),
             config_toml: bad_toml.clone(),
+            force: false,
         })
         .unwrap(),
     )
@@ -1186,6 +1190,7 @@ async fn standalone_rejects_bad_due_default_in_project_create_and_config_update(
         &serde_json::to_string(&CreateProjectRequest {
             id: "p".into(),
             config_toml: good_toml.into(),
+            force: false,
         })
         .unwrap(),
     )
@@ -2181,6 +2186,7 @@ async fn saturated_connection_cap_recovers_after_header_timeout() {
     let create_body = serde_json::to_string(&CreateProjectRequest {
         id: "work".into(),
         config_toml: project_config("work", false),
+        force: false,
     })
     .unwrap();
     let created = tokio::time::timeout(

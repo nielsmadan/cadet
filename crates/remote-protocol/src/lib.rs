@@ -46,12 +46,16 @@ pub struct ProjectSummaryDto {
     pub config_toml: String,
     pub config_version: i64,
     pub change_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_shared_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateProjectRequest {
     pub id: String,
     pub config_toml: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,6 +473,19 @@ pub fn validate_project_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_new_project_id(id: &str) -> Result<(), String> {
+    validate_project_id(id)?;
+    if id.starts_with('.') {
+        return Err(format!(
+            "invalid project id `{id}`: must not start with `.`"
+        ));
+    }
+    if id.contains("..") {
+        return Err(format!("invalid project id `{id}`: must not contain `..`"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,6 +684,70 @@ mod tests {
         assert!(validate_project_id("a\\b").is_err());
         assert!(validate_project_id("a b").is_err());
         assert!(validate_project_id("café").is_err());
+    }
+
+    #[test]
+    fn validate_new_project_id_rejects_leading_dot_and_double_dot() {
+        assert!(validate_new_project_id("work").is_ok());
+        assert!(validate_new_project_id("my-proj_1.2").is_ok());
+        for bad in [
+            "", ".", "..", ".hidden", "..hidden", "a..b", "a/b", "a\\b", "a b",
+        ] {
+            assert!(validate_new_project_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn create_project_and_summary_keep_backward_compatible_json() {
+        let req_default = CreateProjectRequest {
+            id: "work".into(),
+            config_toml: "[project]".into(),
+            force: false,
+        };
+        let req_json = serde_json::to_string(&req_default).unwrap();
+        assert!(!req_json.contains("force"), "{req_json}");
+        let old_decoded: CreateProjectRequest =
+            serde_json::from_str(r#"{"id":"work","config_toml":"[project]"}"#).unwrap();
+        assert_eq!(old_decoded, req_default);
+
+        let req_forced = CreateProjectRequest {
+            id: "work".into(),
+            config_toml: "[project]".into(),
+            force: true,
+        };
+        let forced_json = serde_json::to_string(&req_forced).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CreateProjectRequest>(&forced_json).unwrap(),
+            req_forced
+        );
+
+        let summary_shared = ProjectSummaryDto {
+            id: "work".into(),
+            config_toml: "[project]".into(),
+            config_version: 1,
+            change_seq: 0,
+            not_shared_reason: None,
+        };
+        let summary_json = serde_json::to_string(&summary_shared).unwrap();
+        assert!(
+            !summary_json.contains("not_shared_reason"),
+            "{summary_json}"
+        );
+        let old_summary: ProjectSummaryDto = serde_json::from_str(
+            r#"{"id":"work","config_toml":"[project]","config_version":1,"change_seq":0}"#,
+        )
+        .unwrap();
+        assert_eq!(old_summary, summary_shared);
+
+        let summary_unshared = ProjectSummaryDto {
+            not_shared_reason: Some("the server's `projects` setting in server.toml".into()),
+            ..summary_shared
+        };
+        let unshared_json = serde_json::to_string(&summary_unshared).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ProjectSummaryDto>(&unshared_json).unwrap(),
+            summary_unshared
+        );
     }
 
     #[test]

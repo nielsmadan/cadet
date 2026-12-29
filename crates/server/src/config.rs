@@ -87,9 +87,16 @@ pub fn select_source(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectCreation {
+    pub root: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
     pub home: PathBuf,
     pub filter: ProjectFilter,
+    pub project_creation: Option<ProjectCreation>,
+    pub unused_projects_dir: bool,
 }
 
 impl Selection {
@@ -103,6 +110,8 @@ impl Selection {
                 Ok(Self {
                     home: default_home,
                     filter: ProjectFilter::default(),
+                    project_creation: None,
+                    unused_projects_dir: false,
                 })
             }
             Err(err) => Err(format!("could not read {}: {err}", path.display())),
@@ -110,7 +119,8 @@ impl Selection {
     }
 
     pub fn allows_empty_start(&self) -> bool {
-        !self.filter.exclude.is_empty()
+        self.project_creation.is_some()
+            || !self.filter.exclude.is_empty()
             || self
                 .filter
                 .projects
@@ -120,12 +130,14 @@ impl Selection {
 
     fn parse(src: &str, path: &Path, default_home: PathBuf) -> Result<Self, String> {
         let doc: toml_edit::DocumentMut = src.parse().map_err(|err| format!("{err}"))?;
-        if let Some((key, _)) = doc
-            .iter()
-            .find(|(key, _)| !matches!(*key, "cadet_config" | "projects" | "exclude"))
-        {
+        if let Some((key, _)) = doc.iter().find(|(key, _)| {
+            !matches!(
+                *key,
+                "cadet_config" | "projects" | "exclude" | "allow_project_creation" | "projects_dir"
+            )
+        }) {
             return Err(format!(
-                "unknown key `{key}` — expected `cadet_config`, `projects`, or `exclude`"
+                "unknown key `{key}` — expected `cadet_config`, `projects`, `exclude`, `allow_project_creation`, or `projects_dir`"
             ));
         }
         let home = match doc.get("cadet_config") {
@@ -136,7 +148,53 @@ impl Selection {
             }
         };
         let filter = ProjectFilter::parse_toml(doc.get("projects"), doc.get("exclude"))?;
-        Ok(Self { home, filter })
+        let allow_project_creation = match doc.get("allow_project_creation") {
+            None => false,
+            Some(item) => item
+                .as_bool()
+                .ok_or("`allow_project_creation` must be a boolean")?,
+        };
+        let projects_dir = match doc.get("projects_dir") {
+            None => None,
+            Some(item) => {
+                let raw = item.as_str().ok_or("`projects_dir` must be a string")?;
+                if raw.trim().is_empty() {
+                    return Err("`projects_dir` must not be empty".into());
+                }
+                let joined = path.parent().unwrap_or(Path::new("")).join(raw);
+                let abs = std::path::absolute(&joined)
+                    .map_err(|err| format!("could not resolve `projects_dir` `{raw}`: {err}"))?;
+                Some(abs)
+            }
+        };
+        let (project_creation, unused_projects_dir) = if allow_project_creation {
+            let dir =
+                projects_dir.ok_or("`allow_project_creation = true` requires `projects_dir`")?;
+            let meta = std::fs::metadata(&dir).map_err(|err| {
+                format!("`projects_dir` `{}` cannot be opened: {err}", dir.display())
+            })?;
+            if !meta.is_dir() {
+                return Err(format!(
+                    "`projects_dir` `{}` is not a directory",
+                    dir.display()
+                ));
+            }
+            let canonical = std::fs::canonicalize(&dir).map_err(|err| {
+                format!(
+                    "`projects_dir` `{}` cannot be resolved: {err}",
+                    dir.display()
+                )
+            })?;
+            (Some(ProjectCreation { root: canonical }), false)
+        } else {
+            (None, projects_dir.is_some())
+        };
+        Ok(Self {
+            home,
+            filter,
+            project_creation,
+            unused_projects_dir,
+        })
     }
 }
 

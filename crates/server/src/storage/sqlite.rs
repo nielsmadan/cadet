@@ -308,6 +308,7 @@ impl Storage for SqliteStorage {
                             config_toml: r.get(1)?,
                             config_version: r.get(2)?,
                             change_seq: r.get(3)?,
+                            not_shared_reason: None,
                         })
                     })
                     .map_err(internal_err)?;
@@ -363,6 +364,7 @@ impl Storage for SqliteStorage {
                     config_toml,
                     config_version: 1,
                     change_seq: 0,
+                    not_shared_reason: None,
                 })
             })
             .await
@@ -387,6 +389,7 @@ impl Storage for SqliteStorage {
                             config_toml: r.get(1)?,
                             config_version: r.get(2)?,
                             change_seq: r.get(3)?,
+                            not_shared_reason: None,
                         })
                     },
                 )
@@ -561,6 +564,7 @@ impl Storage for SqliteStorage {
                     config_toml,
                     config_version: new_version,
                     change_seq: new_seq,
+                    not_shared_reason: None,
                 })
             })
             .await
