@@ -1,6 +1,7 @@
 #[allow(dead_code)]
 mod support;
 
+mod accessibility;
 mod completion;
 mod conflict_comparison;
 mod e2e;

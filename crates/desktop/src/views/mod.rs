@@ -1,3 +1,4 @@
+pub mod a11y;
 pub(crate) mod conflict;
 pub mod create;
 pub mod detail;

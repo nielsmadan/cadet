@@ -14,13 +14,14 @@ use cadet_registry::BackendKind;
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncWindowContext, Bounds, Context,
     CursorStyle, Entity, EntityId, FocusHandle, Focusable, FontWeight, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, Render,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div,
-    prelude::FluentBuilder as _, px, size,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _,
+    Render, Role, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TitlebarOptions, WeakEntity, WeakFocusHandle, Window, WindowBounds, WindowOptions, accesskit,
+    div, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{Root, TitleBar, WindowExt as _, h_flex, v_flex};
+use gpui_shortcutkit::action::ShortcutAction as _;
 use gpui_shortcutkit::{ActiveContextGuard, ShortcutHintOverlay, ShortcutHost};
 
 use crate::DesktopConfig;
@@ -47,6 +48,10 @@ use crate::shortcuts::{
 use crate::state::{AppModel, NavTarget, Route, SmartView, allowed_transitions};
 use crate::task_sync::{RetryTargets, TaskSync};
 use crate::theme::{CadetPalette, apply_theme};
+use crate::views::a11y::{
+    CADET_CONTROL_CONTEXT, accessible_button, accessible_disclosure, is_cadet_control_context,
+    live_alert, live_status,
+};
 use crate::views::create::{
     CreateContext, CreateProjectOption, QuickCreateView, open_quick_create_modal,
 };
@@ -79,6 +84,7 @@ const SOURCE_FOCUS_AGE: Duration = Duration::from_secs(10);
 const LOCK_BUSY_NOTIFY_AFTER: Duration = Duration::from_secs(10);
 const MAX_LOCK_RETRY_DELAY: Duration = Duration::from_secs(5);
 const PROJECT_LOCK_RETRY_BASE: Duration = Duration::from_secs(1);
+const SIDEBAR_RESIZE_STEP: f32 = 16.0;
 const PROJECT_LOCK_RETRY_MAX: Duration = Duration::from_secs(30);
 const DB_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 pub const MARKDOWN_FALLBACK_INTERVAL: Duration = Duration::from_secs(15);
@@ -779,7 +785,7 @@ pub struct CadetWindow {
     settings_controller: SettingsWindowController,
     focus_handle: FocusHandle,
     dialog_was_open: bool,
-    focus_before_dialog: Option<FocusHandle>,
+    focus_before_dialog: Option<(Route, bool, WeakFocusHandle)>,
     search_input: Entity<InputState>,
     list_scroll_handle: ScrollHandle,
     _app_context_guard: Option<ActiveContextGuard>,
@@ -1100,6 +1106,19 @@ impl CadetWindow {
                 .unwrap_or(true)
         });
 
+        let focus_lost_sub = cx.on_focus_lost(window, |this, window, cx| {
+            if window.window_handle() != this.window_handle || window.has_active_dialog(cx) {
+                return;
+            }
+            let target = window
+                .focus_lost_restore_target(cx)
+                .filter(|h| this.focus_handle.contains(h, window))
+                .unwrap_or_else(|| this.focus_handle.clone());
+            target.focus(window, cx);
+            this.remember_page_focus(&target);
+            window.defer(cx, |window, _| window.refresh());
+        });
+
         focus_handle.focus(window, cx);
 
         let mut this = Self {
@@ -1181,6 +1200,7 @@ impl CadetWindow {
                 on_quit,
                 settings_sub,
                 settings_release,
+                focus_lost_sub,
             ],
         };
         this.load_workspace(cx);
@@ -1188,28 +1208,63 @@ impl CadetWindow {
         this
     }
 
-    fn is_valid_page_focus(&self, handle: &FocusHandle, cx: &App) -> bool {
+    fn remember_page_focus(&mut self, handle: &FocusHandle) {
+        self.focus_before_dialog = Some((
+            self.model.route.clone(),
+            self.sync_page_open,
+            handle.downgrade(),
+        ));
+    }
+
+    pub(super) fn remember_root_focus(&mut self) {
+        self.focus_before_dialog = Some((
+            self.model.route.clone(),
+            self.sync_page_open,
+            self.focus_handle.downgrade(),
+        ));
+    }
+
+    pub(super) fn snapshot_page_focus(&mut self, window: &mut Window, cx: &mut App) {
+        if window.window_handle() == self.window_handle
+            && !window.has_active_dialog(cx)
+            && !self.dialog_was_open
+            && let Some(focused) = window.focused(cx)
+        {
+            self.focus_before_dialog = Some((
+                self.model.route.clone(),
+                self.sync_page_open,
+                focused.downgrade(),
+            ));
+        }
+    }
+
+    fn is_valid_page_focus(
+        &self,
+        route: &Route,
+        sync_page_open: bool,
+        handle: &FocusHandle,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        if route != &self.model.route || sync_page_open != self.sync_page_open {
+            return false;
+        }
         if handle == &self.focus_handle {
             return true;
         }
-        match self.model.route {
-            Route::List => handle == &self.search_input.read(cx).focus_handle(cx),
-            Route::Detail(_) => self.detail_editor.as_ref().is_some_and(|editor| {
-                handle == &editor.title_input.read(cx).focus_handle(cx)
-                    || (editor.body_editing()
-                        && handle == &editor.body_textarea.read(cx).focus_handle(cx))
-                    || editor.custom_fields.values().any(|field| match field {
-                        CustomFieldEditor::Input { input, .. }
-                        | CustomFieldEditor::List { input, .. } => {
-                            handle == &input.read(cx).focus_handle(cx)
-                        }
-                        CustomFieldEditor::Text { textarea, .. } => {
-                            handle == &textarea.read(cx).focus_handle(cx)
-                        }
-                        CustomFieldEditor::Bool { .. } | CustomFieldEditor::Enum { .. } => false,
-                    })
-            }),
+        if !self.sync_page_open
+            && self.model.route == Route::List
+            && handle == &self.search_input.read(cx).focus_handle(cx)
+        {
+            return true;
         }
+        if !self.sync_page_open
+            && let Some(editor) = self.detail_editor.as_ref()
+            && handle == &editor.body_textarea.read(cx).focus_handle(cx)
+        {
+            return editor.body_editing();
+        }
+        self.focus_handle.contains(handle, window) && handle.is_rendered(window)
     }
 
     fn restore_keyboard_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1217,9 +1272,14 @@ impl CadetWindow {
             return;
         }
         let saved = self.focus_before_dialog.take();
-        let target = if let Some(handle) = saved.filter(|h| self.is_valid_page_focus(h, cx)) {
+        let target = if let Some(handle) = saved.and_then(|(route, sync_open, weak)| {
+            let handle = weak.upgrade()?;
+            self.is_valid_page_focus(&route, sync_open, &handle, window, cx)
+                .then_some(handle)
+        }) {
             handle
-        } else if let Some(editor) = self.detail_editor.as_ref()
+        } else if !self.sync_page_open
+            && let Some(editor) = self.detail_editor.as_ref()
             && editor.body_editing()
         {
             editor.body_textarea.read(cx).focus_handle(cx)
@@ -1233,7 +1293,7 @@ impl CadetWindow {
                 .update(cx, |reg, _| reg.interrupt(window_id));
         }
         target.focus(window, cx);
-        self.focus_before_dialog = Some(target);
+        self.remember_page_focus(&target);
     }
 
     pub fn active_requests(&self) -> usize {
@@ -1346,6 +1406,7 @@ impl CadetWindow {
         self.prefs.last_nav = Some(format_nav_target(&nav));
         self.save_prefs(cx);
         self.focus_handle.focus(window, cx);
+        self.remember_root_focus();
         cx.notify();
     }
 
@@ -1478,16 +1539,22 @@ impl CadetWindow {
             if editor.body_editing() {
                 editor.exit_body_edit();
                 self.focus_handle.focus(window, cx);
-                self.focus_before_dialog = Some(self.focus_handle.clone());
+                self.remember_root_focus();
                 cx.notify();
                 return;
             }
             if editor.has_focused_input(window, cx) {
                 self.focus_handle.focus(window, cx);
-                self.focus_before_dialog = Some(self.focus_handle.clone());
+                self.remember_root_focus();
                 cx.notify();
                 return;
             }
+        }
+        if is_cadet_control_context(window) {
+            self.focus_handle.focus(window, cx);
+            self.remember_root_focus();
+            cx.notify();
+            return;
         }
         self.pop_detail(window, cx);
     }
@@ -1508,11 +1575,12 @@ impl CadetWindow {
         };
         if editing {
             editor.enter_body_edit(window, cx, &registry);
-            self.focus_before_dialog = Some(editor.body_textarea.read(cx).focus_handle(cx));
+            let handle = editor.body_textarea.read(cx).focus_handle(cx);
+            self.remember_page_focus(&handle);
         } else {
             editor.exit_body_edit();
             self.focus_handle.focus(window, cx);
-            self.focus_before_dialog = Some(self.focus_handle.clone());
+            self.remember_root_focus();
         }
         cx.notify();
     }
@@ -1829,6 +1897,7 @@ impl CadetWindow {
         if self.refuse_detail_change(cx) {
             return;
         }
+        self.snapshot_page_focus(window, cx);
         let Some(editor) = self.detail_editor.as_ref() else {
             return;
         };
@@ -1978,6 +2047,7 @@ impl CadetWindow {
         if self.refuse_detail_change(cx) {
             return;
         }
+        self.snapshot_page_focus(window, cx);
         let Some(editor) = self.detail_editor.as_ref() else {
             return;
         };
@@ -2547,13 +2617,8 @@ impl CadetWindow {
         let Some((start_x, start_w)) = self.sidebar_drag else {
             return;
         };
-        let max_w = if viewport_width.is_finite() && viewport_width > 0.0 {
-            (viewport_width - 360.0)
-                .clamp(f32::from(MIN_SIDEBAR_WIDTH), f32::from(MAX_SIDEBAR_WIDTH))
-        } else {
-            f32::from(MAX_SIDEBAR_WIDTH)
-        };
-        let target = (start_w + (current_x - start_x)).min(max_w);
+        let target =
+            (start_w + (current_x - start_x)).min(Self::max_sidebar_width_for(viewport_width));
         let next = clamp_sidebar_width(target);
         if next != self.prefs.sidebar_width {
             self.prefs.sidebar_width = next;
@@ -2566,6 +2631,29 @@ impl CadetWindow {
             self.save_prefs(cx);
             cx.notify();
         }
+    }
+
+    fn max_sidebar_width_for(viewport_width: f32) -> f32 {
+        if viewport_width.is_finite() && viewport_width > 0.0 {
+            (viewport_width - 360.0)
+                .clamp(f32::from(MIN_SIDEBAR_WIDTH), f32::from(MAX_SIDEBAR_WIDTH))
+        } else {
+            f32::from(MAX_SIDEBAR_WIDTH)
+        }
+    }
+
+    fn set_sidebar_width(&mut self, target: f32, viewport_width: f32, cx: &mut Context<Self>) {
+        let next = clamp_sidebar_width(target.min(Self::max_sidebar_width_for(viewport_width)));
+        if next != self.prefs.sidebar_width {
+            self.prefs.sidebar_width = next;
+            self.save_prefs(cx);
+            cx.notify();
+        }
+    }
+
+    fn adjust_sidebar_width(&mut self, delta: f32, viewport_width: f32, cx: &mut Context<Self>) {
+        let target = f32::from(self.prefs.sidebar_width) + delta;
+        self.set_sidebar_width(target, viewport_width, cx);
     }
 
     fn reset_sidebar_width(&mut self, cx: &mut Context<Self>) {
@@ -2652,6 +2740,7 @@ impl CadetWindow {
     }
 
     pub fn open_legend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.snapshot_page_focus(window, cx);
         self.shortcuts.open_legend_sheet(window, cx);
     }
 
@@ -2836,6 +2925,7 @@ impl CadetWindow {
             );
             return;
         }
+        self.snapshot_page_focus(window, cx);
 
         let default_project_id = if let Some(parent) = &parent {
             parent.project_id.clone()
@@ -3469,6 +3559,7 @@ impl CadetWindow {
     ) {
         cx.activate(true);
         window.activate_window();
+        self.snapshot_page_focus(window, cx);
         let (weak_answer, weak_dismiss) = (cx.weak_entity(), cx.weak_entity());
         let shown: Rc<Cell<Option<EntityId>>> = Rc::default();
         let dismissed = Rc::clone(&shown);
@@ -3837,6 +3928,7 @@ impl CadetWindow {
         if self.leaving.is_some() || self.undo_question.is_some() {
             return;
         }
+        self.snapshot_page_focus(window, cx);
         let agreed = Box::new(question.clone());
         let (weak_answer, weak_dismiss) = (cx.weak_entity(), cx.weak_entity());
         let dialog = open_undo_dialog(
@@ -3932,6 +4024,7 @@ impl CadetWindow {
             .unwrap_or_default();
         let task_ref = AppModel::task_ref(&row);
         let weak = cx.weak_entity();
+        self.snapshot_page_focus(window, cx);
         open_state_picker(
             TriageContext {
                 registry: self.shortcuts.registry.clone(),
@@ -3960,6 +4053,7 @@ impl CadetWindow {
         let task_ref = AppModel::task_ref(&row);
         let priorities = self.model.project_priorities(&row.project_id);
         let weak = cx.weak_entity();
+        self.snapshot_page_focus(window, cx);
         open_priority_picker(
             TriageContext {
                 registry: self.shortcuts.registry.clone(),
@@ -3994,6 +4088,7 @@ impl CadetWindow {
         let task_ref = AppModel::task_ref(&row);
         let today = self.today();
         let weak = cx.weak_entity();
+        self.snapshot_page_focus(window, cx);
         open_due_picker(
             TriageContext {
                 registry: self.shortcuts.registry.clone(),
@@ -4028,6 +4123,7 @@ impl CadetWindow {
         let tags = self.model.project_tags(&row.project_id);
         let task_ref = AppModel::task_ref(&row);
         let weak = cx.weak_entity();
+        self.snapshot_page_focus(window, cx);
         open_tag_picker(
             TriageContext {
                 registry: self.shortcuts.registry.clone(),
@@ -4063,6 +4159,7 @@ impl CadetWindow {
         }
         let target = AppModel::task_ref(&row);
         let weak = cx.weak_entity();
+        self.snapshot_page_focus(window, cx);
         open_delete_confirm(
             TriageContext {
                 registry: self.shortcuts.registry.clone(),
@@ -4183,9 +4280,7 @@ impl CadetWindow {
         match action {
             AppAction::CommandPalette => {
                 if let Some(w) = window {
-                    if w.window_handle() == self.window_handle && !w.has_active_dialog(cx) {
-                        self.focus_before_dialog = w.focused(cx);
-                    }
+                    self.snapshot_page_focus(w, cx);
                     let shortcuts = Rc::clone(&self.shortcuts);
                     let palette = self.palette;
                     let weak_dismiss = cx.weak_entity();
@@ -4226,7 +4321,8 @@ impl CadetWindow {
                     let window_id = w.window_handle().window_id();
                     self.shortcuts.interrupt_pending_chords(window_id, cx);
                     self.search_input.update(cx, |input, cx| input.focus(w, cx));
-                    self.focus_before_dialog = Some(self.search_input.read(cx).focus_handle(cx));
+                    let search_focus = self.search_input.read(cx).focus_handle(cx);
+                    self.remember_page_focus(&search_focus);
                     cx.notify();
                 }
             }
@@ -4881,8 +4977,8 @@ impl CadetWindow {
                                 view.update(cx, |v, cx| {
                                     v.handle_create_success_close(window, cx);
                                 });
-                                self.focus_handle.focus(window, cx);
-                                self.focus_before_dialog = Some(self.focus_handle.clone());
+                                self.dialog_was_open = false;
+                                self.restore_keyboard_focus(window, cx);
                             }
                         } else if let Some(active) = self.active_quick_create.as_mut()
                             && active.in_flight == Some((generation, true))
@@ -5090,6 +5186,7 @@ impl CadetWindow {
                     self.close_leave_dialog(window, cx);
                     self.leaving = None;
                     self.request_refresh_project(&project_id, cx);
+                    self.snapshot_page_focus(window, cx);
                     crate::views::subtasks::confirm_close(
                         TriageContext {
                             registry: self.shortcuts.registry.clone(),
@@ -5107,6 +5204,7 @@ impl CadetWindow {
                     if !self.queue_enabled(&project_id) {
                         self.request_refresh_project(&project_id, cx);
                     }
+                    self.snapshot_page_focus(window, cx);
                     let task = question.task.clone();
                     let weak = cx.weak_entity();
                     open_terminal_state_picker(
@@ -5162,6 +5260,7 @@ impl CadetWindow {
                         self.scroll_selection_into_view();
                         if !window.has_active_dialog(cx) {
                             self.focus_handle.focus(window, cx);
+                            self.remember_root_focus();
                         }
                     }
                 }
@@ -5490,9 +5589,11 @@ impl CadetWindow {
             self.scroll_selection_into_view();
             if !window.has_active_dialog(cx) {
                 self.focus_handle.focus(window, cx);
+                self.remember_root_focus();
             }
         } else if !window.has_active_dialog(cx) && window.focused(cx).is_none() {
             self.focus_handle.focus(window, cx);
+            self.remember_root_focus();
         }
         self.forget_settled_departure();
         let is_same = match (self.model.selected_task(), &selected) {
@@ -6590,39 +6691,80 @@ impl CadetWindow {
             .iter()
             .map(|alert| {
                 let alert_id = alert.id;
+                let message = alert.display_message();
                 let weak_dismiss = cx.weak_entity();
-                let dismiss_btn = div()
-                    .id(format!("persistent-alert-dismiss-{alert_id}"))
-                    .flex_shrink_0()
-                    .h(px(22.))
-                    .px(px(8.))
-                    .gap(px(4.))
-                    .rounded(px(4.))
-                    .bg(palette.danger.alpha(0.18))
-                    .border_1()
-                    .border_color(palette.danger.alpha(0.5))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.text_primary)
-                    .hover(|s| s.bg(palette.danger.alpha(0.28)))
-                    .on_click(move |_, _, cx| {
+                let dismiss_btn = accessible_button(
+                    div().id(format!("persistent-alert-dismiss-{alert_id}")),
+                    format!("Dismiss alert: {message}"),
+                    true,
+                    &palette,
+                    move |window, cx| {
+                        let was_control = is_cadet_control_context(window);
                         let _ = weak_dismiss.update(cx, |this, cx| {
                             this.persistent_alerts.retain(|a| a.id != alert_id);
+                            if was_control && !window.has_active_dialog(cx) {
+                                this.focus_handle.focus(window, cx);
+                                this.remember_root_focus();
+                            }
                             cx.notify();
                         });
-                    })
-                    .child(svg_icon("icons/x.svg", 10., palette.text_primary))
-                    .child("Dismiss")
-                    .into_any_element();
-                banner_box(alert.display_message(), true, Some(dismiss_btn), &palette)
+                    },
+                )
+                .flex_shrink_0()
+                .h(px(22.))
+                .px(px(8.))
+                .gap(px(4.))
+                .rounded(px(4.))
+                .bg(palette.danger.alpha(0.18))
+                .border_1()
+                .border_color(palette.danger.alpha(0.5))
+                .flex()
+                .items_center()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .hover(|s| s.bg(palette.danger.alpha(0.28)))
+                .child(svg_icon("icons/x.svg", 10., palette.text_primary))
+                .child("Dismiss");
+                h_flex()
+                    .id(format!("persistent-alert-{alert_id}"))
+                    .role(Role::Alert)
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(palette.danger.alpha(0.45))
+                    .bg(palette
+                        .danger
+                        .alpha(if palette.is_dark { 0.1 } else { 0.08 }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(svg_icon("icons/triangle-alert.svg", 13., palette.danger))
+                            .child(
+                                live_alert(format!("persistent-alert-msg-{alert_id}"), message)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_primary),
+                            ),
+                    )
+                    .child(dismiss_btn)
+                    .into_any_element()
             })
             .collect();
         Some(
             v_flex()
                 .id("persistent-alerts-bar")
+                .role(Role::Region)
+                .aria_label("Alerts")
                 .flex_shrink_0()
                 .w_full()
                 .max_h(px(180.))
@@ -6877,8 +7019,20 @@ impl CadetWindow {
             palette.accent
         };
         let weak_close = cx.weak_entity();
+        let message = if toast.is_error {
+            live_alert("toast-message", toast.message.clone())
+        } else {
+            live_status("toast-message", toast.message.clone())
+        }
+        .flex_1()
+        .min_w_0()
+        .text_size(px(12.))
+        .text_color(palette.text_primary);
         Some(
             div()
+                .id("cadet-toast")
+                .role(Role::Region)
+                .aria_label("Notification")
                 .absolute()
                 .right(px(16.))
                 .bottom(px(16.))
@@ -6895,34 +7049,39 @@ impl CadetWindow {
                         .gap(px(8.))
                         .items_center()
                         .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(accent))
+                        .child(message)
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.))
-                                .text_color(palette.text_primary)
-                                .child(toast.message.clone()),
-                        )
-                        .child(
-                            div()
-                                .id("toast-dismiss-btn")
-                                .size(px(18.))
-                                .flex_shrink_0()
-                                .rounded(px(4.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(palette.surface_hover))
-                                .on_click(move |_, _, cx| {
+                            accessible_button(
+                                div().id("toast-dismiss-btn"),
+                                "Dismiss notification",
+                                true,
+                                &palette,
+                                move |window, cx| {
+                                    let was_control = is_cadet_control_context(window);
                                     let _ = weak_close.update(cx, |this, cx| {
                                         this.toast = None;
                                         this.toast_task = None;
                                         this.model.transient_toast = None;
+                                        if was_control && !window.has_active_dialog(cx) {
+                                            this.focus_handle.focus(window, cx);
+                                            this.remember_root_focus();
+                                        }
                                         cx.notify();
                                     });
-                                })
-                                .child(svg_icon("icons/x.svg", 11., palette.text_muted)),
+                                },
+                            )
+                            .size(px(18.))
+                            .flex_shrink_0()
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(palette.surface_hover))
+                            .child(svg_icon(
+                                "icons/x.svg",
+                                11.,
+                                palette.text_muted,
+                            )),
                         ),
                 )
                 .into_any_element(),
@@ -6953,9 +7112,9 @@ impl Render for CadetWindow {
                 self.restore_keyboard_focus(window, cx);
             } else if window.focused(cx).is_none() {
                 self.focus_handle.focus(window, cx);
-                self.focus_before_dialog = Some(self.focus_handle.clone());
+                self.remember_root_focus();
             } else {
-                self.focus_before_dialog = window.focused(cx);
+                self.snapshot_page_focus(window, cx);
             }
         }
         let palette = self.palette;
@@ -7000,6 +7159,17 @@ impl Render for CadetWindow {
         } else {
             "icons/panel-left-close.svg"
         };
+        let sidebar_toggle_label = if self.model.sidebar_collapsed {
+            "Show sidebar"
+        } else {
+            "Hide sidebar"
+        };
+        let sidebar_toggle_shortcut =
+            self.shortcuts
+                .primary_shortcut_label(CTX_APP, AppAction::ToggleSidebar.id(), cx);
+        let palette_shortcut =
+            self.shortcuts
+                .primary_shortcut_label(CTX_APP, AppAction::CommandPalette.id(), cx);
         let title_bar = TitleBar::new()
             .on_close_window(cx.listener(|this, _, window, cx| {
                 this.leave(Leave::CloseWindow, window, cx);
@@ -7018,25 +7188,36 @@ impl Render for CadetWindow {
                             .gap(px(8.))
                             .items_center()
                             .child(
-                                div()
-                                    .id("titlebar-sidebar-toggle-btn")
-                                    .size(px(24.))
-                                    .rounded(px(5.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(palette.surface_hover))
-                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                        window.prevent_default();
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(move |_, _, cx| {
+                                accessible_disclosure(
+                                    div().id("titlebar-sidebar-toggle-btn"),
+                                    sidebar_toggle_label,
+                                    !self.model.sidebar_collapsed,
+                                    true,
+                                    &palette,
+                                    move |_, cx| {
                                         let _ = weak_sidebar_toggle.update(cx, |this, cx| {
                                             this.toggle_sidebar(cx);
                                         });
-                                    })
-                                    .child(svg_icon(sidebar_icon, 14., palette.text_secondary)),
+                                    },
+                                )
+                                .debug_selector(|| "titlebar-sidebar-toggle-btn".to_string())
+                                .when_some(sidebar_toggle_shortcut, |el, shortcut| {
+                                    el.aria_keyshortcuts(shortcut)
+                                })
+                                .size(px(24.))
+                                .rounded(px(5.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(palette.surface_hover))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(svg_icon(
+                                    sidebar_icon,
+                                    14.,
+                                    palette.text_secondary,
+                                )),
                             )
                             .child(
                                 h_flex()
@@ -7058,20 +7239,12 @@ impl Render for CadetWindow {
                             .items_center()
                             .when_some(sync_status, |bar, status| bar.child(status))
                             .child(
-                                h_flex()
-                                    .id("titlebar-palette-btn")
-                                    .h(px(22.))
-                                    .px(px(6.))
-                                    .gap(px(6.))
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(palette.surface_hover))
-                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                        window.prevent_default();
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(move |_, window, cx| {
+                                accessible_button(
+                                    h_flex().id("titlebar-palette-btn"),
+                                    "Command palette",
+                                    true,
+                                    &palette,
+                                    move |window, cx| {
                                         let _ = weak_palette.update(cx, |this, cx| {
                                             this.handle_app_action(
                                                 AppAction::CommandPalette,
@@ -7079,22 +7252,54 @@ impl Render for CadetWindow {
                                                 cx,
                                             );
                                         });
-                                    })
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(palette.text_muted)
-                                            .child("Commands"),
-                                    )
-                                    .child(kbd_hint("⌘K", &palette)),
+                                    },
+                                )
+                                .debug_selector(|| "titlebar-palette-btn".to_string())
+                                .when_some(palette_shortcut, |el, shortcut| {
+                                    el.aria_keyshortcuts(shortcut)
+                                })
+                                .h(px(22.))
+                                .px(px(6.))
+                                .gap(px(6.))
+                                .items_center()
+                                .rounded(px(5.))
+                                .hover(|s| s.bg(palette.surface_hover))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_muted)
+                                        .child("Commands"),
+                                )
+                                .child(kbd_hint("⌘K", &palette)),
                             ),
                     ),
             );
 
         let is_resizing_sidebar = self.sidebar_drag.is_some();
         let sidebar_width = f32::from(self.prefs.sidebar_width);
+        let max_sidebar_width =
+            Self::max_sidebar_width_for(f32::from(window.viewport_size().width)).max(sidebar_width);
+        let accent = palette.accent;
+        let weak_inc = weak.clone();
+        let weak_dec = weak.clone();
+        let weak_set = weak.clone();
         let resize_handle = div()
             .id("sidebar-resize-handle")
+            .debug_selector(|| "sidebar-resize-handle".to_string())
+            .role(Role::Splitter)
+            .aria_label("Resize sidebar")
+            .aria_orientation(accesskit::Orientation::Vertical)
+            .aria_min_numeric_value(f64::from(MIN_SIDEBAR_WIDTH))
+            .aria_max_numeric_value(f64::from(max_sidebar_width))
+            .aria_numeric_value(f64::from(self.prefs.sidebar_width))
+            .aria_numeric_value_step(f64::from(SIDEBAR_RESIZE_STEP))
+            .key_context(CADET_CONTROL_CONTEXT)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.bg(accent))
             .w(px(5.))
             .ml(px(-3.))
             .mr(px(-2.))
@@ -7115,6 +7320,57 @@ impl Render for CadetWindow {
                     }
                 }),
             )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let viewport_w = f32::from(window.viewport_size().width);
+                match event.keystroke.key.as_str() {
+                    "left" => {
+                        this.adjust_sidebar_width(-SIDEBAR_RESIZE_STEP, viewport_w, cx);
+                        cx.stop_propagation();
+                    }
+                    "right" => {
+                        this.adjust_sidebar_width(SIDEBAR_RESIZE_STEP, viewport_w, cx);
+                        cx.stop_propagation();
+                    }
+                    "home" => {
+                        this.set_sidebar_width(f32::from(MIN_SIDEBAR_WIDTH), viewport_w, cx);
+                        cx.stop_propagation();
+                    }
+                    "end" => {
+                        this.set_sidebar_width(f32::from(MAX_SIDEBAR_WIDTH), viewport_w, cx);
+                        cx.stop_propagation();
+                    }
+                    "enter" | "0" => {
+                        this.reset_sidebar_width(cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .on_a11y_action(accesskit::Action::Increment, move |_, window, cx| {
+                let viewport_w = f32::from(window.viewport_size().width);
+                let _ = weak_inc.update(cx, |this, cx| {
+                    this.adjust_sidebar_width(SIDEBAR_RESIZE_STEP, viewport_w, cx);
+                });
+            })
+            .on_a11y_action(accesskit::Action::Decrement, move |_, window, cx| {
+                let viewport_w = f32::from(window.viewport_size().width);
+                let _ = weak_dec.update(cx, |this, cx| {
+                    this.adjust_sidebar_width(-SIDEBAR_RESIZE_STEP, viewport_w, cx);
+                });
+            })
+            .on_a11y_action(accesskit::Action::SetValue, move |data, window, cx| {
+                let Some(accesskit::ActionData::NumericValue(value)) = data else {
+                    return;
+                };
+                let viewport_w = f32::from(window.viewport_size().width);
+                let _ = weak_set.update(cx, |this, cx| {
+                    this.set_sidebar_width(*value as f32, viewport_w, cx);
+                });
+            })
             .child(
                 div()
                     .w(px(2.))
@@ -7155,12 +7411,45 @@ impl Render for CadetWindow {
 
         let content = v_flex()
             .id("cadet-window-root")
+            .role(Role::Main)
+            .aria_label("Cadet workspace")
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
             .min_h_0()
             .bg(palette.canvas)
             .text_color(palette.text_primary)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let keystroke = &event.keystroke;
+                if !is_cadet_control_context(window) {
+                    if this.sync_page_open
+                        && this.focus_handle.is_focused(window)
+                        && keystroke.key == "escape"
+                        && !keystroke.modifiers.modified()
+                    {
+                        this.set_sync_page(false, window, cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if !event.is_held
+                    && this.shortcuts.matches_text_editing_binding(
+                        CTX_APP,
+                        AppAction::Undo.id(),
+                        keystroke,
+                        cx,
+                    )
+                {
+                    this.handle_app_action(AppAction::Undo, Some(window), cx);
+                    cx.stop_propagation();
+                } else if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+                    this.focus_list(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .when(is_resizing_sidebar, |el| {
                 el.cursor(CursorStyle::ResizeLeftRight)
             })
@@ -7240,7 +7529,6 @@ mod tests {
     use cadet_registry::{Project, Registry};
     use gpui::{AnyWindowHandle, Keystroke, TestAppContext, VisualTestContext};
     use gpui_component::Root;
-    use gpui_shortcutkit::action::ShortcutAction as _;
     use std::path::{Path, PathBuf};
 
     fn test_today() -> jiff::civil::Date {
@@ -15727,5 +16015,133 @@ type = "list<string>"
                 .focus_handle(cx)
                 .is_focused(window)
         }));
+    }
+
+    #[gpui::test]
+    fn persistent_alerts_expose_a11y_and_dismiss_via_keyboard(cx: &mut TestAppContext) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        vcx.simulate_accessibility_activation();
+        wait_until(&mut vcx, Duration::from_secs(5), |cx| {
+            view.read_with(cx, |w, _| {
+                w.model.workspace_loaded && w.active_requests == 0
+            })
+        });
+
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| {
+                w.push_persistent_alert("Sync failed for alpha", cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+
+        let raw = vcx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a11y tree active");
+        let tree: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let nodes = tree["nodes"].as_object().unwrap();
+        fn elem_name(n: &serde_json::Value) -> Option<&str> {
+            let s = n.get("element_id")?.as_str()?;
+            Some(
+                s.strip_prefix("Name(\"")
+                    .and_then(|r| r.strip_suffix("\")"))
+                    .unwrap_or(s),
+            )
+        }
+
+        let region = nodes
+            .values()
+            .find(|n| elem_name(n) == Some("persistent-alerts-bar"))
+            .expect("alerts region node");
+        assert_eq!(region["aria"]["role"], "Region");
+        assert_eq!(region["aria"]["label"], "Alerts");
+
+        let msg = nodes
+            .values()
+            .find(|n| elem_name(n).is_some_and(|id| id.starts_with("persistent-alert-msg-")))
+            .expect("alert message live node");
+        assert_eq!(msg["aria"]["role"], "Status");
+        assert_eq!(msg["aria"]["label"], "Sync failed for alpha");
+        assert_eq!(msg["aria"]["value"], "Sync failed for alpha");
+
+        let mut reached = false;
+        for _ in 0..40 {
+            let key = gpui::Keystroke::parse("tab").unwrap();
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: key.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            vcx.simulate_event(gpui::KeyUpEvent { keystroke: key });
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+            let json = vcx
+                .update(|window, _| window.debug_a11y_tree_json())
+                .unwrap();
+            let t: serde_json::Value = serde_json::from_str(&json).unwrap();
+            if let Some(fk) = t["gpui_focus"].as_str()
+                && let Some(node) = t["nodes"].get(fk)
+                && elem_name(node).is_some_and(|id| id.starts_with("persistent-alert-dismiss-"))
+            {
+                assert_eq!(node["aria"]["role"], "Button");
+                assert_eq!(
+                    node["aria"]["label"],
+                    "Dismiss alert: Sync failed for alpha"
+                );
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab must reach persistent alert dismiss button");
+
+        let enter = gpui::Keystroke::parse("enter").unwrap();
+        vcx.simulate_event(KeyDownEvent {
+            keystroke: enter.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        vcx.simulate_event(gpui::KeyUpEvent { keystroke: enter });
+        vcx.run_until_parked();
+
+        assert!(
+            view.read_with(&vcx, |w, _| w.persistent_alerts().is_empty()),
+            "Enter on focused alert dismiss button must dismiss the alert"
+        );
+
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let tab = gpui::Keystroke::parse("tab").unwrap();
+        vcx.simulate_event(KeyDownEvent {
+            keystroke: tab.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        vcx.simulate_event(gpui::KeyUpEvent { keystroke: tab });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        let after_tab_json = vcx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap();
+        let after_tab: serde_json::Value = serde_json::from_str(&after_tab_json).unwrap();
+        let after_fk = after_tab["gpui_focus"]
+            .as_str()
+            .expect("focus active after alert dismiss");
+        assert_eq!(
+            elem_name(&after_tab["nodes"][after_fk]),
+            Some("titlebar-sidebar-toggle-btn"),
+            "Tab navigation must keep working after dismissing a focused persistent alert"
+        );
     }
 }
