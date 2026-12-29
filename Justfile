@@ -22,7 +22,8 @@ doctor:
     }
     need cargo "https://rustup.rs"
     need lefthook "brew install lefthook"
-    if [ -f "$(git rev-parse --git-path hooks/pre-commit)" ]; then
+    need curtains "https://github.com/nielsmadan/curtaincall"
+    if [ -x "$(git rev-parse --git-path hooks/pre-commit)" ] && [ -x "$(git rev-parse --git-path hooks/pre-push)" ]; then
         printf '  ok       git hooks\n'
     else
         printf '  MISSING  %-12s run: just setup\n' 'git hooks'; fail=1
