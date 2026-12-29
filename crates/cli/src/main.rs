@@ -550,6 +550,7 @@ fn explain(
         (
             Some(
                 cause @ (BackendError::Unavailable(_)
+                | BackendError::WriteUncertain(_)
                 | BackendError::ProjectUnavailable(_)
                 | BackendError::TokenRejected),
             ),

@@ -3888,6 +3888,7 @@ struct MockState {
     allocate_calls: usize,
     authoritative: bool,
     put_calls: Vec<cadet_core::Task>,
+    put_results: std::collections::VecDeque<Result<(), cadet_core::BackendError>>,
     get_tasks: std::collections::BTreeMap<cadet_core::TaskUid, cadet_core::Task>,
 }
 
@@ -3906,6 +3907,7 @@ impl MockBackend {
             allocate_calls: 0,
             authoritative,
             put_calls: Vec::new(),
+            put_results: std::collections::VecDeque::new(),
             get_tasks: std::collections::BTreeMap::new(),
         })))
     }
@@ -3943,7 +3945,11 @@ impl cadet_core::Backend for MockBackend {
         _options: cadet_core::PutOptions,
     ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
         let rev = cadet_core::revision(&task);
-        self.0.lock().unwrap().put_calls.push(task);
+        let mut state = self.0.lock().unwrap();
+        state.put_calls.push(task);
+        if let Some(outcome) = state.put_results.pop_front() {
+            outcome?;
+        }
         Ok(rev)
     }
 
@@ -4380,6 +4386,113 @@ fn intra_batch_duplicate_renumbering_uses_allocate_key_number() {
         d.uid
     );
     assert_eq!(mock.0.lock().unwrap().allocate_calls, 2);
+}
+
+#[test]
+fn snapshot_renumber_lost_reply_is_not_unavailable_and_earlier_landed_write_is_reported() {
+    let mock1 = MockBackend::new(REMOTE_TEST_CFG, true);
+    let a1 = arriving_task(&cadet_core::TaskKey::new("P", 5), "winner", 1);
+    let b1 = arriving_task(&cadet_core::TaskKey::new("P", 5), "loser", 2);
+    {
+        let mut s = mock1.0.lock().unwrap();
+        s.next_keys.push_back(11);
+        s.scan_results
+            .push_back(Ok(snapshot_of(&[a1, b1], None, Some("e:2"))));
+        s.put_results
+            .push_back(Err(cadet_core::BackendError::WriteUncertain(
+                "connection reset; the change may have been saved — check with `cadet show P-11`"
+                    .into(),
+            )));
+    }
+    let app1 = App::new(
+        Box::new(mock1),
+        cadet_store_sqlite::SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+    let err1 = app1.reconcile(1_000).unwrap_err();
+    assert!(!err1.is_unavailable(), "{err1:?}");
+    assert!(
+        matches!(
+            err1,
+            AppError::Backend(cadet_core::BackendError::WriteUncertain(_))
+        ),
+        "{err1:?}"
+    );
+    let msg1 = err1.to_string();
+    assert!(msg1.contains("the change may have been saved"), "{msg1}");
+    assert!(msg1.contains("cadet show P-11"), "{msg1}");
+
+    let mock2 = MockBackend::new(REMOTE_TEST_CFG, true);
+    let a2 = arriving_task(&cadet_core::TaskKey::new("P", 5), "winner-1", 1);
+    let b2 = arriving_task(&cadet_core::TaskKey::new("P", 5), "loser-1", 2);
+    let c2 = arriving_task(&cadet_core::TaskKey::new("P", 6), "winner-2", 3);
+    let d2 = arriving_task(&cadet_core::TaskKey::new("P", 6), "loser-2", 4);
+    {
+        let mut s = mock2.0.lock().unwrap();
+        s.next_keys.push_back(11);
+        s.next_keys.push_back(12);
+        s.scan_results
+            .push_back(Ok(snapshot_of(&[a2, b2, c2, d2], None, Some("e:4"))));
+        s.put_results.push_back(Ok(()));
+        s.put_results
+            .push_back(Err(cadet_core::BackendError::Unavailable(
+                "connection failed".into(),
+            )));
+    }
+    let app2 = App::new(
+        Box::new(mock2),
+        cadet_store_sqlite::SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+    let err2 = app2.reconcile(1_000).unwrap_err();
+    assert!(!err2.is_unavailable(), "{err2:?}");
+    let msg2 = err2.to_string();
+    assert!(
+        msg2.contains("duplicate-key renumbering already saved P-11 during refresh"),
+        "{msg2}"
+    );
+    assert!(msg2.contains("cadet ls"), "{msg2}");
+}
+
+#[test]
+fn delta_renumber_earlier_landed_write_is_reported_on_later_failure() {
+    let mock = MockBackend::new(REMOTE_TEST_CFG, true);
+    let a = arriving_task(&cadet_core::TaskKey::new("P", 5), "winner-1", 1);
+    let b = arriving_task(&cadet_core::TaskKey::new("P", 5), "loser-1", 2);
+    let c = arriving_task(&cadet_core::TaskKey::new("P", 6), "winner-2", 3);
+    let d = arriving_task(&cadet_core::TaskKey::new("P", 6), "loser-2", 4);
+    {
+        let mut s = mock.0.lock().unwrap();
+        s.next_keys.push_back(20);
+        s.next_keys.push_back(21);
+        s.scan_results.push_back(Ok(cadet_core::ChangeSet::Delta {
+            upserts: vec![a, b, c, d],
+            deletes: vec![],
+            cursor: cadet_core::Cursor(b"e:4".to_vec()),
+        }));
+        s.put_results.push_back(Ok(()));
+        s.put_results
+            .push_back(Err(cadet_core::BackendError::WriteUncertain(
+                "timeout; the change may have been saved — check with `cadet show P-21`".into(),
+            )));
+    }
+    let app = App::new(
+        Box::new(mock),
+        cadet_store_sqlite::SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+    let err = app.reconcile(1_000).unwrap_err();
+    assert!(!err.is_unavailable(), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("the change may have been saved"), "{msg}");
+    assert!(
+        msg.contains("duplicate-key renumbering already saved P-20 during refresh"),
+        "{msg}"
+    );
+    assert!(msg.contains("cadet ls"), "{msg}");
 }
 
 #[test]

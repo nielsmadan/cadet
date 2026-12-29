@@ -51,6 +51,8 @@ pub enum BackendError {
     Unavailable(String),
     #[error("backend unavailable before sending the write: {0}")]
     WriteUnsent(String),
+    #[error("backend unavailable: {0}")]
+    WriteUncertain(String),
     #[error("{0}")]
     ProjectUnavailable(String),
     #[error("the project is busy — try again")]
