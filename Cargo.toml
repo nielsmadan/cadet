@@ -24,7 +24,7 @@ serde_json = "1"
 # before that macro was introduced; API used here (Connection, execute,
 # execute_batch, prepare, query_map, query_row, params!) is identical.
 rusqlite = { version = "0.44", features = ["bundled"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "net", "signal", "time"] }
 axum = "0.8"
 tower-http = { version = "0.7", features = ["trace"] }
 tracing = "0.1"

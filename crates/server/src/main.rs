@@ -41,11 +41,9 @@ async fn main() {
         }
     };
 
+    let shutdown = prepare_shutdown_signal();
     tracing::info!(bind = %bound, "cadet-server listening");
-    if let Err(err) = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
+    if let Err(err) = cadet_server::serve::serve(listener, router, shutdown).await {
         tracing::error!(error = %err, "server failed");
         std::process::exit(1);
     }
@@ -118,30 +116,40 @@ fn open_standalone(
     Ok(Arc::new(storage))
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
+fn prepare_shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
-                sig.recv().await;
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "failed to install SIGTERM handler");
-                std::future::pending::<()>().await;
-            }
+    let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(sig) => Some(sig),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to install SIGTERM handler");
+            None
         }
     };
 
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    async move {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
 
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
+        #[cfg(unix)]
+        let terminate = async move {
+            match sigterm {
+                Some(mut sig) => {
+                    sig.recv().await;
+                }
+                None => {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            () = ctrl_c => {},
+            () = terminate => {},
+        }
+        tracing::info!("shutdown signal received");
     }
-    tracing::info!("shutdown signal received");
 }

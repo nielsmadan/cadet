@@ -419,3 +419,153 @@ fn wildcards_and_exclusions_in_server_config_control_startup() {
         assert!(err.contains(entry), "{err}");
     }
 }
+
+#[cfg(unix)]
+struct ChildGuard(Child);
+
+#[cfg(unix)]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn send_sigterm(pid: u32) {
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "kill -TERM {pid} failed: {status}");
+}
+
+#[cfg(unix)]
+fn wait_for_exit(child: &mut Child, limit: std::time::Duration) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("cadet-server did not exit within {limit:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+fn get_healthz(addr: std::net::SocketAddr) -> String {
+    use std::io::Write;
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        stream,
+        "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_within_grace_with_a_half_sent_request_open() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let machine = Machine::new();
+    let db = machine.path("shutdown.db");
+    let mut child = ChildGuard(
+        machine
+            .command()
+            .args(["--db", db.to_str().unwrap(), "--bind", "127.0.0.1:0"])
+            .spawn()
+            .unwrap(),
+    );
+
+    let mut lines = BufReader::new(child.0.stdout.take().unwrap());
+    let mut log = String::new();
+    let mut listening = false;
+    while lines.read_line(&mut log).unwrap() > 0 {
+        if log.contains("cadet-server listening") {
+            listening = true;
+            break;
+        }
+    }
+    if !listening {
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut log)
+            .unwrap();
+        panic!("the server stopped before listening: {log}");
+    }
+    let addr = listening_address(&log);
+    let collector = std::thread::spawn(move || {
+        let mut rest = String::new();
+        let _ = lines.read_to_string(&mut rest);
+        rest
+    });
+
+    let health = get_healthz(addr);
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+
+    let mut stalled = std::net::TcpStream::connect(addr).unwrap();
+    stalled.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+
+    let started = Instant::now();
+    send_sigterm(child.0.id());
+    let status = wait_for_exit(&mut child.0, Duration::from_secs(10));
+    let elapsed = started.elapsed();
+    drop(stalled);
+
+    let tail = collector.join().unwrap();
+    let full_log = format!("{log}{tail}");
+    assert!(status.success(), "exit={status}, log:\n{full_log}");
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(9),
+        "expected shutdown around the 5s grace period, took {elapsed:?}\n{full_log}"
+    );
+    assert!(
+        full_log.contains("shutdown grace period elapsed"),
+        "expected grace-period warning in log:\n{full_log}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_exits_promptly_after_normal_request_completes() {
+    use std::time::{Duration, Instant};
+
+    let machine = Machine::new();
+    let db = machine.path("graceful.db");
+    let mut child = ChildGuard(
+        machine
+            .command()
+            .args(["--db", db.to_str().unwrap(), "--bind", "127.0.0.1:0"])
+            .spawn()
+            .unwrap(),
+    );
+    let addr = listening_address(&log_until_listening(&mut child.0));
+
+    let response = get_healthz(addr);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let started = Instant::now();
+    send_sigterm(child.0.id());
+    let status = wait_for_exit(&mut child.0, Duration::from_secs(4));
+    let elapsed = started.elapsed();
+    assert!(status.success(), "exit={status}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "idle shutdown took too long: {elapsed:?}"
+    );
+}

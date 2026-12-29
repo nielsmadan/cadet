@@ -1672,3 +1672,273 @@ async fn server_reloads_home_projects_without_restart_and_survives_broken_home_c
     assert_eq!(ids(list3), vec!["alpha"]);
     assert_project_looks_absent(addr, &auth_ref, "beta", &TaskUid::generate()).await;
 }
+
+struct DelayedPutStorage {
+    inner: Arc<SqliteStorage>,
+    entered: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+impl Storage for DelayedPutStorage {
+    fn health_check(&self) -> BoxFuture<'_, Result<(), StorageError>> {
+        self.inner.health_check()
+    }
+    fn list_projects(&self) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StorageError>> {
+        self.inner.list_projects()
+    }
+    fn create_project(
+        &self,
+        id: String,
+        config_toml: String,
+    ) -> BoxFuture<'_, Result<ProjectRecord, StorageError>> {
+        self.inner.create_project(id, config_toml)
+    }
+    fn get_project(
+        &self,
+        project_id: &str,
+    ) -> BoxFuture<'_, Result<Option<ProjectRecord>, StorageError>> {
+        self.inner.get_project(project_id)
+    }
+    fn save_project_config(
+        &self,
+        project_id: &str,
+        config_toml: String,
+        expected_version: Option<i64>,
+    ) -> BoxFuture<'_, Result<ProjectRecord, StorageError>> {
+        self.inner
+            .save_project_config(project_id, config_toml, expected_version)
+    }
+    fn allocate_key_number(
+        &self,
+        project_id: &str,
+        prefix: &str,
+    ) -> BoxFuture<'_, Result<u32, StorageError>> {
+        self.inner.allocate_key_number(project_id, prefix)
+    }
+    fn get_task(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+    ) -> BoxFuture<'_, Result<Option<Task>, StorageError>> {
+        self.inner.get_task(project_id, uid)
+    }
+    fn put_task(
+        &self,
+        project_id: &str,
+        task: Task,
+        expected: Option<Revision>,
+        intent: cadet_server::storage::WriteIntent,
+    ) -> BoxFuture<'_, Result<(Revision, cadet_server::storage::Written), StorageError>> {
+        let project_id = project_id.to_string();
+        Box::pin(async move {
+            if let Some(tx) = self.entered.lock().await.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().await.take() {
+                let _ = rx.await;
+            }
+            self.inner
+                .put_task(&project_id, task, expected, intent)
+                .await
+        })
+    }
+    fn delete_task(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+        expected: Option<Revision>,
+        command: Option<TaskUid>,
+    ) -> BoxFuture<'_, Result<cadet_server::storage::Written, StorageError>> {
+        self.inner.delete_task(project_id, uid, expected, command)
+    }
+    fn scan(
+        &self,
+        project_id: &str,
+        since: Option<&str>,
+    ) -> BoxFuture<'_, Result<ScanResult, StorageError>> {
+        self.inner.scan(project_id, since)
+    }
+    fn unowned_task_uids(
+        &self,
+        project_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<TaskUid>, StorageError>> {
+        self.inner.unowned_task_uids(project_id)
+    }
+}
+
+#[tokio::test]
+async fn shutdown_drains_in_flight_write_before_exiting() {
+    use std::time::{Duration, Instant};
+
+    let inner = Arc::new(SqliteStorage::open_in_memory(60).unwrap());
+    inner
+        .create_project("work".into(), project_config("work", false))
+        .await
+        .unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let storage: Arc<dyn Storage> = Arc::new(DelayedPutStorage {
+        inner: Arc::clone(&inner),
+        entered: tokio::sync::Mutex::new(Some(entered_tx)),
+        release: tokio::sync::Mutex::new(Some(release_rx)),
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(AppState::new(storage, TEST_TOKEN.into(), 2 * 1024 * 1024));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        cadet_server::serve::serve_with_shutdown_grace(
+            listener,
+            router,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_secs(2),
+        )
+        .await
+    });
+
+    let task = sample_task(1, "in flight during shutdown");
+    let uid = task.uid.clone();
+    let body = serde_json::to_string(&PutTaskRequest {
+        task: TaskDto::from_task_legacy(&task).unwrap(),
+        expected_revision: None,
+        operation: None,
+        normalize_due_spelling: true,
+        set: Default::default(),
+        transfer_from: None,
+        parent_aware: true,
+        allow_open_sub_tasks: false,
+    })
+    .unwrap();
+    let auth_header = format!("Bearer {TEST_TOKEN}");
+    let put_path = format!("/v1/projects/work/tasks/{}", uid.as_str());
+    let req_task = tokio::spawn(async move {
+        send(
+            addr,
+            "PUT",
+            &put_path,
+            &[("Authorization", auth_header.as_str())],
+            &body,
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let started = Instant::now();
+    let _ = shutdown_tx.send(());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !server.is_finished(),
+        "server must wait for in-flight write"
+    );
+    let _ = release_tx.send(());
+
+    let resp = tokio::time::timeout(Duration::from_secs(2), req_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let server_res = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    server_res.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "drain should complete right after write finishes"
+    );
+    let saved = inner.get_task("work", uid).await.unwrap().unwrap();
+    assert_eq!(saved.title, "in flight during shutdown");
+}
+
+#[tokio::test]
+async fn shutdown_stops_within_grace_with_half_sent_header() {
+    use std::time::{Duration, Instant};
+
+    let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_in_memory(60).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(AppState::new(storage, TEST_TOKEN.into(), 2 * 1024 * 1024));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let grace = Duration::from_millis(200);
+    let server = tokio::spawn(async move {
+        cadet_server::serve::serve_with_shutdown_grace(
+            listener,
+            router,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            grace,
+        )
+        .await
+    });
+
+    let mut stalled = std::net::TcpStream::connect(addr).unwrap();
+    stalled.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let started = Instant::now();
+    let _ = shutdown_tx.send(());
+    let server_res = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    server_res.unwrap();
+    let elapsed = started.elapsed();
+    drop(stalled);
+    assert!(
+        elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(1),
+        "expected shutdown near {grace:?}, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_stops_within_grace_with_half_sent_body() {
+    use std::time::{Duration, Instant};
+
+    let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_in_memory(60).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(AppState::new(storage, TEST_TOKEN.into(), 2 * 1024 * 1024));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let grace = Duration::from_millis(200);
+    let server = tokio::spawn(async move {
+        cadet_server::serve::serve_with_shutdown_grace(
+            listener,
+            router,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            grace,
+        )
+        .await
+    });
+
+    let mut stalled = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        stalled,
+        "POST /v1/projects HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\
+         Content-Type: application/json\r\nContent-Length: 200\r\n\r\n{{\"id\":\"w"
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let started = Instant::now();
+    let _ = shutdown_tx.send(());
+    let server_res = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    server_res.unwrap();
+    let elapsed = started.elapsed();
+    drop(stalled);
+    assert!(
+        elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(1),
+        "expected shutdown near {grace:?}, took {elapsed:?}"
+    );
+}
