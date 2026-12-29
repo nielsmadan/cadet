@@ -92,7 +92,7 @@ impl SqliteStorage {
             std::fs::create_dir_all(parent).map_err(internal_err)?;
         }
 
-        let writer = Connection::open(path).map_err(internal_err)?;
+        let mut writer = Connection::open(path).map_err(internal_err)?;
         writer
             .execute_batch(
                 "PRAGMA busy_timeout = 5000;
@@ -105,6 +105,7 @@ impl SqliteStorage {
         writer
             .execute_batch(sqlite_schema::DDL)
             .map_err(internal_err)?;
+        rotate_project_epochs(&mut writer)?;
 
         let mut reader_conns = Vec::with_capacity(DEFAULT_READ_POOL_SIZE);
         for _ in 0..DEFAULT_READ_POOL_SIZE {
@@ -2063,6 +2064,41 @@ fn sqlite_sub_task_projects(
         }
     }
     Ok(out.into_iter().collect())
+}
+
+fn rotate_project_epochs(conn: &mut Connection) -> Result<(), StorageError> {
+    let has_projects: Option<i64> = conn
+        .query_row("SELECT 1 FROM projects LIMIT 1", [], |r| r.get(0))
+        .optional()
+        .map_err(internal_err)?;
+    if has_projects.is_none() {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(internal_err)?;
+    let projects: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT id, epoch FROM projects ORDER BY id")
+            .map_err(internal_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(internal_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(internal_err)?
+    };
+    for (id, old_epoch) in projects {
+        let mut epoch = ulid::Ulid::generate().to_string();
+        while epoch == old_epoch {
+            epoch = ulid::Ulid::generate().to_string();
+        }
+        tx.execute(
+            "UPDATE projects SET epoch = ?1 WHERE id = ?2",
+            params![epoch, id],
+        )
+        .map_err(internal_err)?;
+    }
+    tx.commit().map_err(internal_err)?;
+    Ok(())
 }
 
 fn internal_err<E: std::fmt::Display>(err: E) -> StorageError {

@@ -166,7 +166,10 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
   request body read timeout (`408`), descriptor-bounded concurrent connections (raising the Unix
   soft open-file limit up to 4096 when the hard limit allows, while reserving headroom for storage
   and Git), and bounded graceful `SIGINT`/`SIGTERM` shutdown (5-second HTTP drain deadline;
-  already-running blocking storage work can outlive it during runtime shutdown).
+  already-running blocking storage work can outlive it during runtime shutdown). The 10-second
+  header timeout also applies while a keep-alive connection is idle between requests. A client that
+  reuses a closed connection can see a connection reset. Open a new connection after an idle
+  timeout.
 - **`Storage` trait** (`crates/server/src/storage/mod.rs`): async persistence boundary held as
   `Arc<dyn Storage>`. HTTP handlers and auth do not depend on SQLite directly.
 - **`ConfiguredStorage`** (`crates/server/src/storage/configured.rs`): opens the machine's own
@@ -183,10 +186,12 @@ For configured projects, `scan` always returns a complete snapshot, the cursor i
 snapshot, and `config_version` is a hash of the project's location and config text. Versions are
 compared for equality only and do not increase.
 
-Each project in a standalone database carries an immutable ULID `epoch`, a monotonic `change_seq`, a
+Each project in a standalone database carries a ULID `epoch`, a monotonic `change_seq`, a
 `prune_floor`, a `config_version`, and a `high_water` key counter:
 
 - Cursors encode as `<epoch>:<seq>`.
+- Every project gets a fresh `epoch` whenever the standalone database is opened, so each client
+  takes one complete authoritative snapshot after a server restart or restore.
 - Tombstones are never pruned during `scan`, so multiple clients can track independent cursors.
   Expired tombstones are pruned on `delete_task` according to `CADET_TOMBSTONE_RETENTION_SECS`,
   raising `prune_floor`; clients with stale or mismatched-epoch cursors transparently receive a
@@ -317,7 +322,10 @@ sqlite3 /data/cadet.db "VACUUM INTO '/backups/cadet-snapshot.db';"
 ```
 
 To restore, stop `cadet-server`, remove any stale `cadet.db-wal` and `cadet.db-shm` files,
-replace `cadet.db` with the backup, and start `cadet-server` again.
+replace `cadet.db` with the backup, and start `cadet-server` again. Opening the database gives every
+project a fresh `epoch`, so clients that synced after the backup automatically take a full snapshot
+on their next sync and converge to the restored state. Key numbers allocated after the backup are
+no longer in the restored `high_water` counter and can be handed out again to new tasks.
 
 ## Security
 

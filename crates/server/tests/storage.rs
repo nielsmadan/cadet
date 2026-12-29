@@ -716,15 +716,159 @@ async fn health_check_does_not_grow_wal_file() {
     drop(conn);
 
     let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
-    let before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
-
     let storage = SqliteStorage::open(&db_path, 60).unwrap();
+    let before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
     for _ in 0..5 {
         storage.health_check().await.unwrap();
     }
 
     let after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
     assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn reopening_database_rotates_every_project_epoch_and_forces_snapshot_after_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("cadet.db");
+    let backup_path = dir.path().join("backup.db");
+
+    let storage = SqliteStorage::open(&db_path, 60).unwrap();
+    storage
+        .create_project("alpha".into(), base_config("alpha"))
+        .await
+        .unwrap();
+    storage
+        .create_project("beta".into(), base_config("beta"))
+        .await
+        .unwrap();
+    let t1 = sample_task(1, "before backup");
+    storage
+        .put_task("alpha", t1.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
+    let b1 = sample_task(1, "beta task");
+    storage
+        .put_task("beta", b1.clone(), None, WriteIntent::default())
+        .await
+        .unwrap();
+
+    let ScanResult::Snapshot {
+        cursor: alpha_cursor_before,
+        ..
+    } = storage.scan("alpha", None).await.unwrap()
+    else {
+        panic!("expected initial snapshot for alpha");
+    };
+    let ScanResult::Snapshot {
+        cursor: beta_cursor_before,
+        ..
+    } = storage.scan("beta", None).await.unwrap()
+    else {
+        panic!("expected initial snapshot for beta");
+    };
+    let (alpha_epoch_before, _) = alpha_cursor_before.split_once(':').unwrap();
+    let (beta_epoch_before, _) = beta_cursor_before.split_once(':').unwrap();
+
+    let backup_conn = rusqlite::Connection::open(&db_path).unwrap();
+    backup_conn
+        .execute("VACUUM INTO ?1", [backup_path.to_str().unwrap()])
+        .unwrap();
+    drop(backup_conn);
+
+    let mut edited = t1.clone();
+    edited.state = "doing".into();
+    storage
+        .put_task("alpha", edited, None, WriteIntent::default())
+        .await
+        .unwrap();
+    let t2 = sample_task(2, "only after backup");
+    storage
+        .put_task("alpha", t2, None, WriteIntent::default())
+        .await
+        .unwrap();
+    let ScanResult::Delta {
+        cursor: client_b_cursor,
+        ..
+    } = storage
+        .scan("alpha", Some(&alpha_cursor_before))
+        .await
+        .unwrap()
+    else {
+        panic!("expected delta before restore");
+    };
+    assert_eq!(client_b_cursor, format!("{alpha_epoch_before}:3"));
+    drop(storage);
+
+    for suffix in ["", "-wal", "-shm"] {
+        let p = std::path::PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if p.exists() {
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+    std::fs::copy(&backup_path, &db_path).unwrap();
+
+    let restored = SqliteStorage::open(&db_path, 60).unwrap();
+    for n in 2..=4 {
+        let task = sample_task(n, &format!("after restore {n}"));
+        restored
+            .put_task("alpha", task, None, WriteIntent::default())
+            .await
+            .unwrap();
+    }
+
+    let ScanResult::Snapshot {
+        tasks: alpha_tasks,
+        cursor: alpha_cursor_after,
+        ..
+    } = restored
+        .scan("alpha", Some(&client_b_cursor))
+        .await
+        .unwrap()
+    else {
+        panic!("stale epoch after restore must return a full snapshot");
+    };
+    let ScanResult::Snapshot {
+        cursor: beta_cursor_after,
+        ..
+    } = restored
+        .scan("beta", Some(&beta_cursor_before))
+        .await
+        .unwrap()
+    else {
+        panic!("beta must also rotate epoch on reopen");
+    };
+
+    let (alpha_epoch_after, alpha_seq_after) = alpha_cursor_after.split_once(':').unwrap();
+    let (beta_epoch_after, _) = beta_cursor_after.split_once(':').unwrap();
+    assert_ne!(alpha_epoch_after, alpha_epoch_before);
+    assert_ne!(beta_epoch_after, beta_epoch_before);
+    assert_ne!(alpha_epoch_after, beta_epoch_after);
+    assert_eq!(alpha_seq_after, "4");
+
+    let titles: BTreeMap<u32, (String, String)> = alpha_tasks
+        .into_iter()
+        .map(|t| (t.key.number, (t.title, t.state)))
+        .collect();
+    assert_eq!(
+        titles,
+        BTreeMap::from([
+            (1, ("before backup".into(), "todo".into())),
+            (2, ("after restore 2".into(), "todo".into())),
+            (3, ("after restore 3".into(), "todo".into())),
+            (4, ("after restore 4".into(), "todo".into())),
+        ])
+    );
+
+    let ScanResult::Delta {
+        upserts, deletes, ..
+    } = restored
+        .scan("alpha", Some(&alpha_cursor_after))
+        .await
+        .unwrap()
+    else {
+        panic!("scanning with the post-restore cursor should return a delta");
+    };
+    assert!(upserts.is_empty() && deletes.is_empty());
 }
 
 #[tokio::test]
