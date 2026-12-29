@@ -862,7 +862,7 @@ fn giving_up_at_the_token_prompt_turns_echo_on_again() {
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
     use rustix::termios::{LocalModes, tcgetattr};
     use std::io::{Read, Write};
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::ExitStatus;
     use std::time::{Duration, Instant};
 
@@ -880,13 +880,22 @@ fn giving_up_at_the_token_prompt_turns_echo_on_again() {
     let usual = LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG;
     assert!(modes().contains(usual));
 
-    let mut child = shared::cadet(&m.mac())
+    let mut command = shared::cadet(&m.mac());
+    command
         .args(["source", "add", "again", "--url", &m.url()])
         .stdin(terminal.try_clone().unwrap())
         .stderr(terminal.try_clone().unwrap())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+        .stdout(std::process::Stdio::null());
+    // Reset SIGINT so an inherited SIG_IGN does not mask Ctrl-C in the child.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
     let mut main = std::fs::File::from(main);
     let mut output = main.try_clone().unwrap();
     let (shown_tx, shown_rx) = mpsc::channel();

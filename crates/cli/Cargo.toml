@@ -18,7 +18,6 @@ cadet-sources = { path = "../sources" }
 cadet-remote-protocol = { path = "../remote-protocol" }
 cadet-store-sqlite = { path = "../store-sqlite" }
 clap.workspace = true
-miette.workspace = true
 toml_edit.workspace = true
 jiff.workspace = true
 rustix = { workspace = true, features = ["process", "termios"] }
@@ -35,3 +34,6 @@ rusqlite.workspace = true
 rustix = { workspace = true, features = ["pty", "termios"] }
 tokio.workspace = true
 ureq.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
