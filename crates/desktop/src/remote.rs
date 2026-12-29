@@ -171,7 +171,7 @@ pub fn format_synced(
     let Ok(at) = jiff::Timestamp::from_millisecond(synced_ms) else {
         return "an unknown time".into();
     };
-    let at = at.to_zoned(zone.clone());
+    let at = at.to_zoned_datetime(zone.clone());
     if at.date() == today {
         at.strftime("%H:%M").to_string()
     } else {

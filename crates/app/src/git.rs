@@ -79,7 +79,7 @@ fn were(paths: &[String]) -> String {
 }
 
 pub(crate) fn shown_time(at: &jiff::Timestamp) -> String {
-    at.to_zoned(jiff::tz::TimeZone::system())
+    at.to_zoned_datetime(jiff::tz::TimeZone::system())
         .strftime("%Y-%m-%d %H:%M:%S")
         .to_string()
 }

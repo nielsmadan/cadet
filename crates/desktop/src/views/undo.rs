@@ -59,7 +59,7 @@ fn effects(change: &UndoneChange) -> Vec<String> {
 }
 
 fn recorded(change: &UndoneChange) -> String {
-    let at = change.at.to_zoned(jiff::tz::TimeZone::system());
+    let at = change.at.to_zoned_datetime(jiff::tz::TimeZone::system());
     format!(
         "“{}”, {}",
         change.changes.join("; "),

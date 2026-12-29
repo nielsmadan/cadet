@@ -4891,7 +4891,7 @@ fn ls_groups_tasks_by_the_declared_state_order() {
 
 fn day(offset: i64) -> String {
     jiff::Timestamp::now()
-        .to_zoned(jiff::tz::TimeZone::system())
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
         .date()
         .checked_add(jiff::Span::new().days(offset))
         .unwrap()
