@@ -280,6 +280,7 @@ fn a_project_the_source_stops_listing_is_kept_until_forgotten() {
     add(&mut reg, "studio", &server.url(), 1);
     let refused = forget_project(&mut reg, "studio/notes", |_, _| {}).unwrap_err();
     assert!(refused.to_string().contains("serves `notes`"), "{refused}");
+    assert!(refused.to_string().contains("cadet source ls"), "{refused}");
 
     *served.lock().unwrap() = vec!["fleet"];
     refresh_source(&reg, "studio", 2, QUIET).unwrap();
