@@ -48,8 +48,12 @@ run *ARGS:
 serve *ARGS:
     @cargo run -q -p cadet-server -- {{ARGS}}
 
-# Run the desktop app without installing.
+# Run the desktop app without installing, from an optimised build.
 run-app *ARGS:
+    @cargo run -q --release -p cadet-desktop -- {{ARGS}}
+
+# Run the desktop app from the unoptimised debug build, for debugging.
+run-app-debug *ARGS:
     @cargo run -q -p cadet-desktop -- {{ARGS}}
 
 # Open the registry in $EDITOR.

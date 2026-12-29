@@ -83,10 +83,11 @@ Run `cadet --help` or `cadet <command> --help` for every command and flag.
 project backends as the CLI:
 
 ```bash
-just run-app      # cargo run -q -p cadet-desktop
+just run-app        # cargo run -q --release -p cadet-desktop
+just run-app-debug  # cargo run -q -p cadet-desktop, the unoptimised build for debugging
 ```
 
-Set `CADET_HOME` to a scratch directory before `just run-app` to try a dev build without
+Set `CADET_HOME` to a scratch directory before `just run-app` to try a build from source without
 touching real projects. "Open in External Editor" (`Cmd+Shift+E`, overridden with
 `CADET_GUI_EDITOR`) opens a copy under `<cadet home>/edits/` and merges each save back into the
 task; because the copy lies outside the project folder, an editor that only opens files inside its
@@ -365,7 +366,8 @@ just check        # tests, clippy with -D warnings, cargo fmt --check
 just check-cli    # CLI-only checks (used on Linux CI)
 just test         # tests only
 just run ls       # run the CLI dev build without installing it
-just run-app      # run the desktop dev build without installing it
+just run-app      # run the desktop app, optimised, without installing it
+just run-app-debug # run the desktop debug build without installing it, for debugging
 CADET_SERVER_TOKEN=dev just serve   # run cadet-server locally
 ```
 
