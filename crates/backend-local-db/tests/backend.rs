@@ -89,6 +89,7 @@ fn adopt_is_unsupported_because_there_are_no_loose_rows() {
             TaskUid::generate(),
             TaskKey::new("T", 9),
             "2026-08-02T00:00:00Z".parse().unwrap(),
+            None,
         )
         .unwrap_err();
     assert!(

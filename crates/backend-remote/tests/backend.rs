@@ -326,6 +326,7 @@ type = "str"
             TaskUid::generate(),
             TaskKey::new("WRK", 9),
             "2026-01-02T03:04:05Z".parse().unwrap(),
+            None,
         ),
         Err(BackendError::Unsupported { .. })
     ));

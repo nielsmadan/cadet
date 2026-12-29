@@ -972,6 +972,7 @@ fn adoption_keeps_a_created_value_cadet_cannot_read() {
             uid.clone(),
             TaskKey::new("P", 1),
             "2026-12-25T00:00:00Z".parse().unwrap(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1118,6 +1119,7 @@ fn adopt_stamps_uid_and_key_into_an_existing_file() {
             uid.clone(),
             key.clone(),
             jiff::Timestamp::UNIX_EPOCH,
+            None,
         )
         .unwrap();
 
@@ -2226,4 +2228,100 @@ fn scan_records_unidentified_parents_and_legacy_parent_field_config_is_refused()
         err.contains("parent") && err.contains("reserved"),
         "expected reserved parent field message: {err}"
     );
+}
+
+#[test]
+fn adopt_with_possible_duplicate_of_writes_identity_and_hint_together() {
+    let (d, b) = setup();
+    let source_uid = TaskUid::generate();
+    let path = d.path().join("copy.md");
+    std::fs::write(
+        &path,
+        format!(
+            "---\nuid: {}\nkey: P-1\ntitle: \"Copied\"\nstate: todo\ncreated: 2026-01-01T00:00:00Z\ncustom_note: keep me\n---\nbody\n",
+            source_uid.as_str()
+        ),
+    )
+    .unwrap();
+
+    let new_uid = TaskUid::generate();
+    let new_key = TaskKey::new("P", 8);
+    let adopted = b
+        .adopt(
+            "copy.md".into(),
+            new_uid.clone(),
+            new_key.clone(),
+            "2026-02-01T00:00:00Z".parse().unwrap(),
+            Some(source_uid.clone()),
+        )
+        .unwrap();
+
+    assert_eq!(adopted.uid, new_uid);
+    assert_eq!(adopted.key, new_key);
+    assert_eq!(adopted.possible_duplicate_of, Some(source_uid.clone()));
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains(&format!("uid: {}", new_uid.as_str())));
+    assert!(raw.contains("key: P-8"));
+    assert!(raw.contains(&format!("possible_duplicate_of: {}", source_uid.as_str())));
+    assert!(raw.contains("created: 2026-01-01T00:00:00Z"));
+    assert!(raw.contains("custom_note: keep me"));
+}
+
+#[test]
+fn adopt_refuses_duplicate_possible_duplicate_of_lines_without_mutating_disk() {
+    let (d, b) = setup();
+    let source_uid = TaskUid::generate();
+    let other_uid = TaskUid::generate();
+    let path = d.path().join("dup-hint.md");
+    let raw = format!(
+        "---\nuid: {}\nkey: P-1\ntitle: \"Copied\"\nstate: todo\npossible_duplicate_of: {}\npossible_duplicate_of: {}\n---\nbody\n",
+        source_uid.as_str(),
+        source_uid.as_str(),
+        other_uid.as_str(),
+    );
+    std::fs::write(&path, &raw).unwrap();
+
+    let err = b
+        .adopt(
+            "dup-hint.md".into(),
+            TaskUid::generate(),
+            TaskKey::new("P", 9),
+            "2026-02-01T00:00:00Z".parse().unwrap(),
+            Some(source_uid),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, BackendError::Malformed { .. }),
+        "expected Malformed, got {err:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+}
+
+#[test]
+fn adopt_without_duplicate_hint_keeps_existing_possible_duplicate_of_line() {
+    let (d, b) = setup();
+    let existing = TaskUid::generate();
+    let path = d.path().join("loose-with-hint.md");
+    std::fs::write(
+        &path,
+        format!(
+            "---\ntitle: \"Loose\"\nstate: todo\npossible_duplicate_of: {}\n---\nbody\n",
+            existing.as_str()
+        ),
+    )
+    .unwrap();
+
+    let new_uid = TaskUid::generate();
+    let adopted = b
+        .adopt(
+            "loose-with-hint.md".into(),
+            new_uid.clone(),
+            TaskKey::new("P", 10),
+            "2026-02-01T00:00:00Z".parse().unwrap(),
+            None,
+        )
+        .unwrap();
+
+    assert_eq!(adopted.uid, new_uid);
+    assert_eq!(adopted.possible_duplicate_of, Some(existing));
 }

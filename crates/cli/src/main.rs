@@ -3143,7 +3143,7 @@ fn run_undo_op(
     let mut post_stderr = Vec::new();
     post_stderr.push(format!("took back {}", undo_line(&undone)));
     match refreshed {
-        Ok(report) if report.scan_rejected.is_some() => {
+        Ok(report) if report.scan_rejected.is_some() || report.incomplete_scan => {
             collect_reconcile_warnings(&report, &mut post_stderr);
         }
         Ok(_) => {}
@@ -4531,9 +4531,14 @@ fn run_in_project(
                     }
                     // A rejected scan reports no holds at all, so the count above
                     // cannot speak for a listing this pass never assembled.
-                    if report.scan_rejected.is_some() {
+                    if report.scan_rejected.is_some() || report.incomplete_scan {
+                        let status = if report.scan_rejected.is_some() {
+                            "was rejected"
+                        } else {
+                            "is incomplete"
+                        };
                         return Err(format!(
-                            "the scan was rejected, so the tasks in `{from}` cannot be enumerated — \
+                            "the scan {status}, so the tasks in `{from}` cannot be enumerated — \
                              fix the unreadable file(s) named above and run this again"
                         )
                         .into());

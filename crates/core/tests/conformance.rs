@@ -80,6 +80,7 @@ impl Backend for BrokenBackend {
         _: TaskUid,
         _: TaskKey,
         _: jiff::Timestamp,
+        _: Option<TaskUid>,
     ) -> Result<Task, BackendError> {
         Err(BackendError::NotFound)
     }

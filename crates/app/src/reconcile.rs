@@ -891,7 +891,7 @@ impl App {
         if let Some(max) = max_key {
             self.index.bump_high_water(&self.project, max)?;
         }
-        if !snap.unreadable.is_empty() || !snap.unmaterialised.is_empty() {
+        if !snap.complete || !snap.unreadable.is_empty() || !snap.unmaterialised.is_empty() {
             self.scan_incomplete
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             *self
@@ -1004,10 +1004,10 @@ impl App {
             .collect();
         self.record_before_reconcile(&to_adopt);
 
-        // Tasks the scan didn't touch (only a `PendingDeletion` outcome can
-        // leave a known uid off disk this cycle) still have to survive the
-        // `cache_tasks` replace below, or a task in its grace period would
-        // vanish from `list()` a full deletion cycle early.
+        // Tasks the scan didn't observe (`PendingDeletion`, or an unreadable or
+        // unmaterialised `Unchanged` task) still have to survive the
+        // `cache_tasks` replace below, or a task in its grace period or
+        // temporarily unreadable would vanish from `list()`.
         for outcome in &outcomes {
             match outcome {
                 Outcome::PendingAdoption { path } => {
@@ -1138,6 +1138,7 @@ impl App {
                     )?;
                     rewritten.extend(adopted.then(|| path.clone()));
                     if !adopted {
+                        parsed.remove(path);
                         adoption_held = true;
                         report.held_adoptions += 1;
                     }
@@ -1155,6 +1156,14 @@ impl App {
                     report.pending_deletion += 1;
                     self.index
                         .mark_pending_deletion(&self.project, uid, now_ms)?;
+                    if let Some(e) = view.entries.iter().find(|e| &e.uid == uid) {
+                        entries.push(e.clone());
+                    }
+                }
+                Outcome::Unchanged { uid } => {
+                    if view.pending_deletions.contains_key(uid) {
+                        self.index.clear_pending_deletion(&self.project, uid)?;
+                    }
                     if let Some(e) = view.entries.iter().find(|e| &e.uid == uid) {
                         entries.push(e.clone());
                     }
@@ -1971,13 +1980,21 @@ impl App {
         previously_cached: impl Iterator<Item = &'a Task>,
     ) -> Result<(Vec<Task>, Vec<String>), AppError> {
         let pending_deletions = self.index.view(&self.project)?.pending_deletions;
-        let mut candidates: Vec<Task> = parsed.into_values().collect();
-        candidates.extend(carry_absent_tasks(
+        let carried = carry_absent_tasks(
             &pending_deletions,
             previously_cached,
             observed_uids,
             complete,
-        ));
+        );
+        let mut candidates = Vec::with_capacity(parsed.len() + carried.len());
+        if complete {
+            candidates.extend(parsed.into_values());
+            candidates.extend(carried);
+        } else {
+            // Keep carried unreadable tasks ahead of colliding readable rows so cached data is not evicted.
+            candidates.extend(carried);
+            candidates.extend(parsed.into_values());
+        }
 
         let mut uid_claims: std::collections::BTreeMap<TaskUid, usize> =
             std::collections::BTreeMap::new();
@@ -2044,7 +2061,13 @@ impl App {
         let key = TaskKey::new(cfg.prefix.clone(), next);
         let now = jiff::Timestamp::from_millisecond(now_ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
 
-        let mut task = match self.backend.adopt(path.to_string(), uid.clone(), key, now) {
+        let task = match self.backend.adopt(
+            path.to_string(),
+            uid.clone(),
+            key,
+            now,
+            duplicate_of.cloned(),
+        ) {
             Ok(task) => task,
             Err(e) if is_held_write_error(&e) => {
                 let reason = held_write_reason(&e);
@@ -2058,26 +2081,6 @@ impl App {
             Err(e) => return Err(e.into()),
         };
         self.index.bump_high_water(&self.project, next)?;
-        // `Backend::adopt` stamps uid, key and timestamps and nothing else,
-        // so the breadcrumb needs its own write. Second `put` rather than a
-        // wider `adopt` signature: `adopt` is a foreign-language trait
-        // method (§3) and this is the only caller that has anything to
-        // record.
-        if let Some(source) = duplicate_of {
-            task.possible_duplicate_of = Some(source.clone());
-            if let Err(e) = self.backend.put(task.clone(), None, PutOptions::default()) {
-                if is_held_write_error(&e) {
-                    let reason = held_write_reason(&e);
-                    report.held_write_adoptions += 1;
-                    report.held_writes.push(HeldWrite {
-                        path: path.to_string(),
-                        reason,
-                    });
-                    return Ok(false);
-                }
-                return Err(e.into());
-            }
-        }
 
         entries.push(IndexEntry {
             uid,
@@ -2122,9 +2125,17 @@ impl App {
             .iter()
             .filter_map(|o| o.uid.as_ref())
             .collect();
+        let incomplete_paths: std::collections::BTreeSet<&str> = snap
+            .unreadable
+            .iter()
+            .chain(snap.unmaterialised.iter())
+            .map(String::as_str)
+            .collect();
         let observed_known = all_known
-            .keys()
-            .filter(|u| observed_uids.contains(u))
+            .iter()
+            .filter(|(u, (_, _, path))| {
+                observed_uids.contains(u) || incomplete_paths.contains(path.as_str())
+            })
             .count();
         let unreadable_uid_paths: std::collections::BTreeSet<&str> = snap
             .observed
@@ -2138,7 +2149,7 @@ impl App {
         let mut missing = Vec::new();
         let mut damaged = Vec::new();
         for (uid, (key, title, path)) in all_known {
-            if observed_uids.contains(&uid) {
+            if observed_uids.contains(&uid) || incomplete_paths.contains(path.as_str()) {
                 continue;
             }
             let item = MissingTask {

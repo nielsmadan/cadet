@@ -59,6 +59,7 @@ order, so the result does not depend on directory walk order.
 | Known `uid` at a new path, old path gone | `Rename` |
 | `uid` already claimed by another live path | `PendingCopy`, then `Copy`: the copy gets a fresh `uid` and key plus `possible_duplicate_of` naming the original. The path the index already records keeps the `uid`; failing that, the lexicographically smallest path does |
 | Known `uid` absent from the snapshot | `PendingDeletion`, then `Delete` once the grace period passes |
+| Known `uid` whose indexed path is unreadable or a cloud placeholder (and not claimed elsewhere) | `Unchanged`: kept in the index and display cache with warnings naming the file; rejected if another file also carries that `uid` |
 
 While a copy is pending it stays out of the task list, and a warning names both files. `ls` and
 `show` read the file at the recorded path. No command changes the task in that time, because the
@@ -79,11 +80,17 @@ a transient directory failure from becoming mass deletion.
    (macOS only: the `SF_DATALESS` flag or a `.<name>.icloud` sidecar,
    `crates/backend-markdown/src/probe.rs`, `unmaterialised`), and records those relative paths
    on `Snapshot`. For a non-UTF-8 file that can still be read as bytes, it also extracts any
-   frontmatter `key:` into `unreadable_keys` so `add` counts above it. The scan is also rejected
-   as incomplete when the indexed path of a known task is unreadable or a cloud placeholder, even
-   if the same `uid` appears in another file (such as a copy). A file whose `uid` is missing or
-   invalid does not make the snapshot incomplete: it is an adoption candidate, so the uid it used
-   to carry counts as absent.
+   frontmatter `key:` into `unreadable_keys` so `add` counts above it. When a known task's own
+   indexed path is in `unreadable` or `unmaterialised` and no other file claims its `uid`,
+   reconcile counts that task as present and unchanged (`Outcome::Unchanged`), keeping its index
+   entry and cached content while still applying direct edits to other readable files and printing
+   warnings naming the incomplete paths; commands that enumerate or check references (`rm`,
+   `depends`, `parent`, `doctor repair-state`, `project state`/`priority` rewrites) and direct
+   reads or writes on the unreadable task still refuse. If the same `uid` also appears at another
+   path (such as a copy), or if any other known `uid` is missing without its indexed path being
+   listed as unreadable or unmaterialised, the whole scan is rejected as incomplete. A file whose
+   `uid` is missing or invalid does not make the snapshot incomplete: it is an adoption candidate,
+   so the uid it used to carry counts as absent.
 2. **A large drop is not evidence.** If more than 5 known uids **and** more than 10 % of them
    are missing, the whole scan is rejected (`DROP_ABSOLUTE`, `DROP_FRACTION` in
    `identity.rs`). When none of the known task files is there, whatever else lies in the folder, the
@@ -114,12 +121,14 @@ from the existing index, and the CLI prints why. A task waiting out its deletion
 stays in the list until the deletion is confirmed.
 
 `cadet adopt` turns every pending adoption and pending copy into an immediate one. It does not
-shorten deletion grace periods. When an adoption, copy, or renumber cannot write its file
-(read-only folder, locked file, or multiple `uid:` lines), reconcile holds that file back with a
-warning naming its path and reason, keeps its pending row without bumping `high_water` on a failed
-adoption, and continues with the other tasks; `cadet doctor` lists those unwritable files. `cadet
-doctor` also reports pending adoptions, pending deletions, recorded and pending renumbers, and
-tasks stranded in states the workflow no longer declares.
+shorten deletion grace periods. Adopting a copy stamps `uid`, `key`, `created`, `updated`, and
+`possible_duplicate_of` in a single atomic write so a failed write cannot leave a half-adopted
+file without its duplicate hint. When an adoption, copy, or renumber cannot write its file
+(read-only folder, locked file, or multiple `uid:` or `possible_duplicate_of:` lines), reconcile
+holds that file back with a warning naming its path and reason, keeps its pending row without
+bumping `high_water` on a failed adoption, and continues with the other tasks; `cadet doctor`
+lists those unwritable files. `cadet doctor` also reports pending adoptions, pending deletions,
+recorded and pending renumbers, and tasks stranded in states the workflow no longer declares.
 
 ## Key collisions and renumbering
 
@@ -174,7 +183,7 @@ ceiling; Cadet holds back what it cannot number and says so:
   ceiling it reported does not become permanent.
 - `ReconcileReport::held_from_list` counts the rows a pass kept out of the list.
   `cadet doctor repair-state`, `cadet project state rm` and `cadet project state rename` refuse
-  while it is non-zero or the scan was rejected.
+  while it is non-zero or the scan is incomplete or rejected.
 
 The remaining gaps around the ceiling are in [limitations.md](limitations.md#highest-priority).
 

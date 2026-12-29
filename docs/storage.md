@@ -94,7 +94,7 @@ The body is everything after the closing fence, kept verbatim.
   appeared a moment before.
 - A file is never renamed after it is created, even when its title changes, so links to it keep
   working. Moving or renaming a file by hand is fine: the `uid` identifies the task.
-- Adoption adds only `uid`, `key`, `created` (an existing value is kept) and `updated`.
+- Adoption adds only `uid`, `key`, `created` (an existing value is kept), `updated`, and (for a copy) `possible_duplicate_of` in one atomic write.
 
 ### Transferred keys
 

@@ -189,6 +189,7 @@ pub trait Backend {
         uid: TaskUid,
         key: TaskKey,
         now: jiff::Timestamp,
+        possible_duplicate_of: Option<TaskUid>,
     ) -> Result<Task, BackendError>;
 
     fn scan(&self, since: Option<Cursor>) -> Result<ChangeSet, BackendError>;
