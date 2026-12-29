@@ -1672,3 +1672,583 @@ async fn server_reloads_home_projects_without_restart_and_survives_broken_home_c
     assert_eq!(ids(list3), vec!["alpha"]);
     assert_project_looks_absent(addr, &auth_ref, "beta", &TaskUid::generate()).await;
 }
+
+struct DelayedPutStorage {
+    inner: Arc<SqliteStorage>,
+    entered: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+impl Storage for DelayedPutStorage {
+    fn health_check(&self) -> BoxFuture<'_, Result<(), StorageError>> {
+        self.inner.health_check()
+    }
+    fn list_projects(&self) -> BoxFuture<'_, Result<Vec<ProjectRecord>, StorageError>> {
+        self.inner.list_projects()
+    }
+    fn create_project(
+        &self,
+        id: String,
+        config_toml: String,
+    ) -> BoxFuture<'_, Result<ProjectRecord, StorageError>> {
+        self.inner.create_project(id, config_toml)
+    }
+    fn get_project(
+        &self,
+        project_id: &str,
+    ) -> BoxFuture<'_, Result<Option<ProjectRecord>, StorageError>> {
+        self.inner.get_project(project_id)
+    }
+    fn save_project_config(
+        &self,
+        project_id: &str,
+        config_toml: String,
+        expected_version: Option<i64>,
+    ) -> BoxFuture<'_, Result<ProjectRecord, StorageError>> {
+        self.inner
+            .save_project_config(project_id, config_toml, expected_version)
+    }
+    fn allocate_key_number(
+        &self,
+        project_id: &str,
+        prefix: &str,
+    ) -> BoxFuture<'_, Result<u32, StorageError>> {
+        self.inner.allocate_key_number(project_id, prefix)
+    }
+    fn get_task(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+    ) -> BoxFuture<'_, Result<Option<Task>, StorageError>> {
+        self.inner.get_task(project_id, uid)
+    }
+    fn put_task(
+        &self,
+        project_id: &str,
+        task: Task,
+        expected: Option<Revision>,
+        intent: cadet_server::storage::WriteIntent,
+    ) -> BoxFuture<'_, Result<(Revision, cadet_server::storage::Written), StorageError>> {
+        let project_id = project_id.to_string();
+        Box::pin(async move {
+            if let Some(tx) = self.entered.lock().await.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().await.take() {
+                let _ = rx.await;
+            }
+            self.inner
+                .put_task(&project_id, task, expected, intent)
+                .await
+        })
+    }
+    fn delete_task(
+        &self,
+        project_id: &str,
+        uid: TaskUid,
+        expected: Option<Revision>,
+        command: Option<TaskUid>,
+    ) -> BoxFuture<'_, Result<cadet_server::storage::Written, StorageError>> {
+        self.inner.delete_task(project_id, uid, expected, command)
+    }
+    fn scan(
+        &self,
+        project_id: &str,
+        since: Option<&str>,
+    ) -> BoxFuture<'_, Result<ScanResult, StorageError>> {
+        self.inner.scan(project_id, since)
+    }
+    fn unowned_task_uids(
+        &self,
+        project_id: &str,
+    ) -> BoxFuture<'_, Result<Vec<TaskUid>, StorageError>> {
+        self.inner.unowned_task_uids(project_id)
+    }
+}
+
+#[tokio::test]
+async fn shutdown_drains_in_flight_write_before_exiting() {
+    use std::time::{Duration, Instant};
+
+    let inner = Arc::new(SqliteStorage::open_in_memory(60).unwrap());
+    inner
+        .create_project("work".into(), project_config("work", false))
+        .await
+        .unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let storage: Arc<dyn Storage> = Arc::new(DelayedPutStorage {
+        inner: Arc::clone(&inner),
+        entered: tokio::sync::Mutex::new(Some(entered_tx)),
+        release: tokio::sync::Mutex::new(Some(release_rx)),
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(AppState::new(storage, TEST_TOKEN.into(), 2 * 1024 * 1024));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        cadet_server::serve::serve_with_shutdown_grace(
+            listener,
+            router,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_secs(2),
+        )
+        .await
+    });
+
+    let task = sample_task(1, "in flight during shutdown");
+    let uid = task.uid.clone();
+    let body = serde_json::to_string(&PutTaskRequest {
+        task: TaskDto::from_task_legacy(&task).unwrap(),
+        expected_revision: None,
+        operation: None,
+        normalize_due_spelling: true,
+        set: Default::default(),
+        transfer_from: None,
+        parent_aware: true,
+        allow_open_sub_tasks: false,
+    })
+    .unwrap();
+    let auth_header = format!("Bearer {TEST_TOKEN}");
+    let put_path = format!("/v1/projects/work/tasks/{}", uid.as_str());
+    let req_task = tokio::spawn(async move {
+        send(
+            addr,
+            "PUT",
+            &put_path,
+            &[("Authorization", auth_header.as_str())],
+            &body,
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let started = Instant::now();
+    let _ = shutdown_tx.send(());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !server.is_finished(),
+        "server must wait for in-flight write"
+    );
+    let _ = release_tx.send(());
+
+    let resp = tokio::time::timeout(Duration::from_secs(2), req_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let server_res = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    server_res.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "drain should complete right after write finishes"
+    );
+    let saved = inner.get_task("work", uid).await.unwrap().unwrap();
+    assert_eq!(saved.title, "in flight during shutdown");
+}
+
+#[tokio::test]
+async fn shutdown_stops_within_grace_with_half_sent_header() {
+    use std::time::{Duration, Instant};
+
+    let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_in_memory(60).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(AppState::new(storage, TEST_TOKEN.into(), 2 * 1024 * 1024));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let grace = Duration::from_millis(200);
+    let server = tokio::spawn(async move {
+        cadet_server::serve::serve_with_shutdown_grace(
+            listener,
+            router,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            grace,
+        )
+        .await
+    });
+
+    let mut stalled = std::net::TcpStream::connect(addr).unwrap();
+    stalled.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+    assert_eq!(send(addr, "GET", "/healthz", &[], "").await.status, 200);
+
+    let started = Instant::now();
+    let _ = shutdown_tx.send(());
+    let server_res = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    server_res.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(1),
+        "expected shutdown near {grace:?}, took {elapsed:?}"
+    );
+    stalled
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut probe = [0u8; 16];
+    match stalled.read(&mut probe) {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!("expected stalled socket to be closed after grace expiry, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn shutdown_stops_within_grace_with_half_sent_body() {
+    use std::time::{Duration, Instant};
+
+    let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_in_memory(60).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(AppState::new(storage, TEST_TOKEN.into(), 2 * 1024 * 1024));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let grace = Duration::from_millis(200);
+    let server = tokio::spawn(async move {
+        cadet_server::serve::serve_with_shutdown_grace(
+            listener,
+            router,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            grace,
+        )
+        .await
+    });
+
+    let mut stalled = tokio::task::spawn_blocking(move || {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /v1/projects HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\
+             Content-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 200\r\n\r\n"
+        )
+        .unwrap();
+        let mut interim = Vec::new();
+        let mut chunk = [0u8; 64];
+        while !interim.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).unwrap();
+            assert!(n > 0, "connection closed before 100 Continue");
+            interim.extend_from_slice(&chunk[..n]);
+        }
+        let text = String::from_utf8(interim).unwrap();
+        assert!(text.starts_with("HTTP/1.1 100 Continue"), "{text:?}");
+        stream.write_all(br#"{"id":"w"#).unwrap();
+        stream
+    })
+    .await
+    .unwrap();
+
+    let started = Instant::now();
+    let _ = shutdown_tx.send(());
+    let server_res = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    server_res.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(1),
+        "expected shutdown near {grace:?}, took {elapsed:?}"
+    );
+    stalled
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut probe = [0u8; 16];
+    match stalled.read(&mut probe) {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!("expected stalled socket to be closed after grace expiry, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn header_read_timeout_closes_idle_and_half_sent_connections() {
+    use cadet_server::serve::{ServerLimits, serve_with_limits};
+    use std::time::Duration;
+
+    let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_in_memory(60).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(AppState::new(storage, TEST_TOKEN.into(), 2 * 1024 * 1024));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        serve_with_limits(
+            listener,
+            router,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            ServerLimits {
+                shutdown_grace: Duration::from_secs(1),
+                header_read_timeout: Duration::from_millis(200),
+                max_connections: 32,
+            },
+        )
+        .await
+    });
+
+    assert_eq!(send(addr, "GET", "/healthz", &[], "").await.status, 200);
+
+    let wait_closed = tokio::task::spawn_blocking(move || {
+        let mut zero_bytes = std::net::TcpStream::connect(addr).unwrap();
+        let mut partial = std::net::TcpStream::connect(addr).unwrap();
+        partial.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+        let mut idle_keep_alive = std::net::TcpStream::connect(addr).unwrap();
+        idle_keep_alive
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            idle_keep_alive,
+            "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: keep-alive\r\n\r\n"
+        )
+        .unwrap();
+        let mut first_resp = [0u8; 512];
+        let n = idle_keep_alive.read(&mut first_resp).unwrap();
+        assert!(
+            std::str::from_utf8(&first_resp[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 200")
+        );
+
+        for (label, stream) in [
+            ("zero-byte", &mut zero_bytes),
+            ("partial", &mut partial),
+            ("idle-keep-alive", &mut idle_keep_alive),
+        ] {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = Vec::new();
+            let res = stream.read_to_end(&mut buf);
+            match res {
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+                Err(err) => panic!("{label} connection did not close on timeout: {err}"),
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), wait_closed)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(send(addr, "GET", "/healthz", &[], "").await.status, 200);
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn body_read_timeout_returns_408_json_for_fixed_and_chunked_bodies() {
+    use cadet_server::serve::{ServerLimits, serve_with_limits};
+    use std::time::Duration;
+
+    let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_in_memory(60).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(storage, TEST_TOKEN.into(), 2 * 1024 * 1024)
+        .with_body_read_timeout(Duration::from_millis(200));
+    let router = build_router(state);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        serve_with_limits(
+            listener,
+            router,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            ServerLimits {
+                shutdown_grace: Duration::from_secs(1),
+                header_read_timeout: Duration::from_secs(2),
+                max_connections: 32,
+            },
+        )
+        .await
+    });
+
+    for raw in [
+        format!(
+            "POST /v1/projects HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\
+             Content-Type: application/json\r\nContent-Length: 200\r\n\r\n{{\"id\":\"w"
+        ),
+        format!(
+            "POST /v1/projects HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\
+             Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{{\"id"
+        ),
+    ] {
+        let resp = tokio::time::timeout(Duration::from_secs(2), send_raw(addr, raw))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 408, "{}", resp.body);
+        let err: ErrorResponse = resp.json();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(err.message.contains("timed out"), "{}", err.message);
+    }
+
+    assert_eq!(send(addr, "GET", "/healthz", &[], "").await.status, 200);
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn saturated_connection_cap_recovers_after_header_timeout() {
+    use cadet_server::serve::{ServerLimits, serve_with_limits};
+    use std::time::Duration;
+
+    let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_in_memory(60).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(AppState::new(storage, TEST_TOKEN.into(), 2 * 1024 * 1024));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        serve_with_limits(
+            listener,
+            router,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            ServerLimits {
+                shutdown_grace: Duration::from_secs(1),
+                header_read_timeout: Duration::from_millis(200),
+                max_connections: 8,
+            },
+        )
+        .await
+    });
+
+    assert_eq!(send(addr, "GET", "/healthz", &[], "").await.status, 200);
+
+    let stalled: Vec<std::net::TcpStream> = tokio::task::spawn_blocking(move || {
+        (0..16)
+            .map(|_| {
+                let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                stream.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+                stream
+            })
+            .collect()
+    })
+    .await
+    .unwrap();
+
+    let health = tokio::time::timeout(
+        Duration::from_secs(3),
+        send(addr, "GET", "/healthz", &[], ""),
+    )
+    .await
+    .unwrap();
+    assert_eq!(health.status, 200, "{}", health.body);
+
+    let auth = [("Authorization", format!("Bearer {TEST_TOKEN}"))];
+    let auth_ref: Vec<(&str, &str)> = auth.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let create_body = serde_json::to_string(&CreateProjectRequest {
+        id: "work".into(),
+        config_toml: project_config("work", false),
+    })
+    .unwrap();
+    let created = tokio::time::timeout(
+        Duration::from_secs(3),
+        send(addr, "POST", "/v1/projects", &auth_ref, &create_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.status, 201, "{}", created.body);
+
+    drop(stalled);
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn keep_alive_connection_serves_multiple_requests() {
+    use cadet_server::serve::{ServerLimits, serve_with_limits};
+    use std::time::Duration;
+
+    let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open_in_memory(60).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(AppState::new(storage, TEST_TOKEN.into(), 2 * 1024 * 1024));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        serve_with_limits(
+            listener,
+            router,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            ServerLimits::default(),
+        )
+        .await
+    });
+
+    let responses = tokio::task::spawn_blocking(move || {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: keep-alive\r\n\r\n\
+             GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        raw
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        responses.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "{responses}"
+    );
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

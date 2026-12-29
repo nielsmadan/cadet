@@ -293,7 +293,7 @@ impl RemoteServer {
             400 if code == Some(ErrorCode::BadRequest) => BackendError::Refused(message),
             409 if code == Some(ErrorCode::Conflict) => BackendError::Refused(message),
             503 if code.is_some() => BackendError::ProjectUnavailable(message),
-            502..=504 => BackendError::Unavailable(message),
+            502..=504 | 520..=524 => BackendError::Unavailable(message),
             _ => BackendError::Io(message),
         }
     }
@@ -755,7 +755,7 @@ impl RemoteBackend {
         )
     }
 
-    fn classify_delete_404(&self, body: &[u8]) -> BackendError {
+    fn classify_404(&self, body: &[u8]) -> BackendError {
         if self.queued_errors {
             return self.classify_error_status(404, body, false);
         }
@@ -946,7 +946,7 @@ impl Backend for RemoteBackend {
         if !(200..=299).contains(&status) {
             let bytes = read_error_body(&mut resp);
             let mapped = self.classify_error_status(status, &bytes, false);
-            if !self.queued_errors && (status == 500 || (502..=504).contains(&status)) {
+            if !self.queued_errors && is_uncertain_write_status(status) {
                 if let Some(rev) = self.confirm_put(&task, is_transfer) {
                     return Ok(rev);
                 }
@@ -1002,6 +1002,7 @@ impl Backend for RemoteBackend {
         _uid: TaskUid,
         _key: TaskKey,
         _now: jiff::Timestamp,
+        _possible_duplicate_of: Option<TaskUid>,
     ) -> Result<Task, BackendError> {
         Err(BackendError::Unsupported {
             capability: "adopting task files".into(),
@@ -1204,12 +1205,13 @@ impl Backend for RemoteBackend {
         let status = resp.status().as_u16();
         if status == 404 {
             let bytes = read_error_body(&mut resp);
-            if let Ok(err) = serde_json::from_slice::<ErrorResponse>(&bytes)
-                && err.code == ErrorCode::ProjectNotFound
+            // Only Cadet's own `not_found` says the key never moved; a proxy's 404 page is not an answer.
+            if serde_json::from_slice::<ErrorResponse>(&bytes)
+                .is_ok_and(|err| err.code == ErrorCode::NotFound)
             {
-                return Err(self.classify_error_status(status, &bytes, false));
+                return Ok(None);
             }
-            return Ok(None);
+            return Err(self.classify_404(&bytes));
         }
         if !(200..=299).contains(&status) {
             let bytes = read_error_body(&mut resp);
@@ -1268,10 +1270,10 @@ impl RemoteBackend {
         if !(200..=299).contains(&status) {
             let bytes = read_error_body(&mut resp);
             if status == 404 {
-                return Err(self.classify_delete_404(&bytes));
+                return Err(self.classify_404(&bytes));
             }
             let mapped = self.classify_error_status(status, &bytes, false);
-            if !self.queued_errors && (status == 500 || (502..=504).contains(&status)) {
+            if !self.queued_errors && is_uncertain_write_status(status) {
                 if self.confirm_delete(&uid) {
                     return Ok(());
                 }
@@ -1418,9 +1420,36 @@ fn read_error_body(resp: &mut Response<Body>) -> Vec<u8> {
     buf
 }
 
-fn is_rustls_io_error(err: &std::io::Error) -> bool {
+fn rustls_io_error(err: &std::io::Error) -> Option<&rustls::Error> {
     err.get_ref()
-        .is_some_and(|inner| inner.is::<rustls::Error>())
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+}
+
+fn is_rustls_io_error(err: &std::io::Error) -> bool {
+    rustls_io_error(err).is_some()
+}
+
+fn is_pre_send_rustls_error(err: &rustls::Error) -> bool {
+    matches!(
+        err,
+        rustls::Error::InvalidCertificate(_)
+            | rustls::Error::InvalidCertRevocationList(_)
+            | rustls::Error::NoCertificatesPresented
+            | rustls::Error::UnsupportedNameType
+            | rustls::Error::NoApplicationProtocol
+            | rustls::Error::HandshakeNotComplete
+            | rustls::Error::InappropriateHandshakeMessage { .. }
+            | rustls::Error::FailedToGetCurrentTime
+            | rustls::Error::FailedToGetRandomBytes
+            | rustls::Error::PeerIncompatible(_)
+            | rustls::Error::InvalidEncryptedClientHello(_)
+            | rustls::Error::BadMaxFragmentSize
+            | rustls::Error::InconsistentKeys(_)
+    )
+}
+
+fn is_uncertain_write_status(status: u16) -> bool {
+    status == 500 || (502..=504).contains(&status) || (520..=524).contains(&status)
 }
 
 fn may_have_reached_server(err: &ureq::Error) -> bool {
@@ -1429,13 +1458,15 @@ fn may_have_reached_server(err: &ureq::Error) -> bool {
         | ureq::Error::ConnectionFailed
         | ureq::Error::ConnectProxyFailed(_)
         | ureq::Error::Http(_)
-        | ureq::Error::Rustls(_)
         | ureq::Error::Tls(_)
         | ureq::Error::Pem(_)
         | ureq::Error::TlsRequired => false,
+        ureq::Error::Rustls(rustls_err) => !is_pre_send_rustls_error(rustls_err),
         ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve) => false,
-        ureq::Error::Io(io_err) if is_rustls_io_error(io_err) => false,
-        ureq::Error::Timeout(_) | ureq::Error::Io(_) => true,
+        ureq::Error::Io(io_err) => {
+            rustls_io_error(io_err).is_none_or(|rustls_err| !is_pre_send_rustls_error(rustls_err))
+        }
+        ureq::Error::Timeout(_) => true,
         _ => true,
     }
 }
@@ -1461,20 +1492,20 @@ fn tasks_match_ignoring_key(sent: &Task, got: &Task) -> bool {
 
 fn error_reason(err: BackendError) -> String {
     match err {
-        BackendError::Unavailable(msg) => msg,
+        BackendError::Unavailable(msg) | BackendError::WriteUncertain(msg) => msg,
         other => other.to_string(),
     }
 }
 
 fn uncertain_put_error(err: BackendError, key: &str) -> BackendError {
-    BackendError::Unavailable(format!(
+    BackendError::WriteUncertain(format!(
         "{}; the change may have been saved — check with `cadet show {key}`",
         error_reason(err)
     ))
 }
 
 fn uncertain_delete_error(err: BackendError) -> BackendError {
-    BackendError::Unavailable(format!(
+    BackendError::WriteUncertain(format!(
         "{}; the deletion may have been saved — check with `cadet ls`",
         error_reason(err)
     ))
@@ -1629,12 +1660,14 @@ mod tests {
     fn uncertain_errors_do_not_double_prefix_unavailable() {
         let put_err =
             uncertain_put_error(BackendError::Unavailable("timeout: global".into()), "WRK-1");
+        assert!(matches!(put_err, BackendError::WriteUncertain(_)));
         assert_eq!(
             put_err.to_string(),
             "backend unavailable: timeout: global; the change may have been saved — check with `cadet show WRK-1`"
         );
 
         let del_err = uncertain_delete_error(BackendError::Unavailable("timeout: global".into()));
+        assert!(matches!(del_err, BackendError::WriteUncertain(_)));
         assert_eq!(
             del_err.to_string(),
             "backend unavailable: timeout: global; the deletion may have been saved — check with `cadet ls`"
@@ -1660,6 +1693,66 @@ mod tests {
         assert!(may_have_reached_server(&ureq::Error::Io(
             std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")
         )));
+
+        let pre_send_cert =
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        assert!(!may_have_reached_server(&ureq::Error::Rustls(
+            pre_send_cert.clone()
+        )));
+        assert!(!may_have_reached_server(&ureq::Error::Io(
+            std::io::Error::new(std::io::ErrorKind::InvalidData, pre_send_cert)
+        )));
+        assert!(!may_have_reached_server(&ureq::Error::Io(
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::NoApplicationProtocol
+            )
+        )));
+
+        for post_handshake in [
+            rustls::Error::DecryptError,
+            rustls::Error::PeerSentOversizedRecord,
+            rustls::Error::AlertReceived(rustls::AlertDescription::InternalError),
+            rustls::Error::InappropriateMessage {
+                expect_types: Vec::new(),
+                got_type: rustls::ContentType::Alert,
+            },
+        ] {
+            assert!(
+                may_have_reached_server(&ureq::Error::Rustls(post_handshake.clone())),
+                "expected post-handshake rustls error to be uncertain: {post_handshake:?}"
+            );
+            let wrapped = std::io::Error::new(std::io::ErrorKind::InvalidData, post_handshake);
+            assert!(
+                may_have_reached_server(&ureq::Error::Io(wrapped)),
+                "expected wrapped post-handshake rustls io error to be uncertain"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_520_to_524_are_classified_as_unavailable_and_uncertain_writes() {
+        let server = RemoteServer::new("http://127.0.0.1:8080", "secret").unwrap();
+        for status in 520..=524 {
+            assert!(
+                is_uncertain_write_status(status),
+                "expected HTTP {status} to be uncertain on write"
+            );
+            let body = format!("<html><body>{status} Proxy Error</body></html>");
+            assert!(
+                matches!(
+                    server.error_for_status(status, body.as_bytes()),
+                    BackendError::Unavailable(_)
+                ),
+                "expected HTTP {status} to map to Unavailable"
+            );
+        }
+        for status in [400, 401, 403, 404, 409, 422, 501, 505] {
+            assert!(
+                !is_uncertain_write_status(status),
+                "expected HTTP {status} not to be treated as uncertain write"
+            );
+        }
     }
 
     #[test]
@@ -1680,19 +1773,19 @@ mod tests {
         let backend = RemoteBackend::new("http://127.0.0.1:1", "work", "secret-token").unwrap();
         let task_404 = br#"{"code":"not_found","message":"task missing"}"#;
         assert!(matches!(
-            backend.classify_delete_404(task_404),
+            backend.classify_404(task_404),
             BackendError::NotFound
         ));
 
         let proj_404 = br#"{"code":"project_not_found","message":"project work not found"}"#;
         assert!(matches!(
-            backend.classify_delete_404(proj_404),
+            backend.classify_404(proj_404),
             BackendError::ProjectUnavailable(msg) if msg.contains("project work not found")
         ));
 
         let proxy_404 = b"<html>404 Not Found</html>";
         assert!(matches!(
-            backend.classify_delete_404(proxy_404),
+            backend.classify_404(proxy_404),
             BackendError::ProjectUnavailable(_)
         ));
     }

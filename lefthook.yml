@@ -48,6 +48,7 @@ pre-commit:
       run: cargo fmt --check
 
 pre-push:
+  piped: true
   commands:
     check:
-      run: just check
+      run: curtains run -- just check

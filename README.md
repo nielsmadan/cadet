@@ -25,12 +25,14 @@ backends.
 
 ## Install
 
-Cadet needs a Rust toolchain. `git` is optional; Markdown projects use it to record every
-change Cadet makes, which is what `cadet undo` reverts.
+Cadet needs a Rust toolchain. `git` is optional; Markdown projects use it to record task
+changes so `cadet undo` can revert them.
 
 ```bash
 just install      # cargo install --path crates/cli --locked --force
 cadet --version
+# For cadet-server:
+cargo install --path crates/server --locked --force
 ```
 
 Development builds include the short source commit in their version. Checkouts add `.dirty`
@@ -83,10 +85,11 @@ Run `cadet --help` or `cadet <command> --help` for every command and flag.
 project backends as the CLI:
 
 ```bash
-just run-app      # cargo run -q -p cadet-desktop
+just run-app        # cargo run -q --release -p cadet-desktop
+just run-app-debug  # cargo run -q -p cadet-desktop, the unoptimised build for debugging
 ```
 
-Set `CADET_HOME` to a scratch directory before `just run-app` to try a dev build without
+Set `CADET_HOME` to a scratch directory before `just run-app` to try a build from source without
 touching real projects. "Open in External Editor" (`Cmd+Shift+E`, overridden with
 `CADET_GUI_EDITOR`) opens a copy under `<cadet home>/edits/` and merges each save back into the
 task; because the copy lies outside the project folder, an editor that only opens files inside its
@@ -122,8 +125,13 @@ sub-task leaves its parent open.
 | `/` | Filter tasks |
 | `j` / `k`, `Enter` / `o`, `Esc` | Navigate list, open detail, return to list |
 | `s` / `p` / `d` / `t` / `x` | Set state, priority, due date, tags, or mark done. If the selected task left the list without your doing, select one first |
+| `Cmd+Shift+Backspace` | Delete selected task |
 | `e`, `Cmd+Shift+E` | Toggle Markdown body editor, open task file in external editor |
 | `Cmd+Z` | Undo your last change in a Markdown project, one for each press; asks before it undoes any other change |
+| `Cmd+R` | Refresh projects |
+| `Cmd+\` | Toggle sidebar |
+| `g` then `a` / `e` / `o` / `l` | Go to Active / Eligible / Overdue / All Tasks |
+| `g` then `1`–`9` | Go to project 1–9 |
 | `Cmd+Shift+L` | Cycle theme (`System` / `Dark` / `Light`) |
 | `?` (`Shift+/`) | Keyboard shortcuts legend |
 | `Cmd+W` / `Cmd+Q` | Close the window, quit. Text that has yet to be saved still prompts |
@@ -249,7 +257,7 @@ required = false
 
 Use `cadet ls --state ready --unowned --eligible --json` to list candidates, then re-read the task
 and use its key and UID with the project's own state names. For a workflow with `ready`
-and `doing`:
+and `doing` (add `ready` first with `cadet project state add ready --before doing` if your project uses the default states):
 
 ```bash
 cadet claim DEMO-1 --uid "$uid" --owner alice --from ready --to doing --json
@@ -288,7 +296,8 @@ homes do not share that lock.
 ## Remote server
 
 `cadet-server` serves the Markdown and local-db projects configured on its machine, so local and
-remote commands edit the same tasks:
+remote commands edit the same tasks (install it with `cargo install --path crates/server --locked --force`,
+or run `CADET_SERVER_TOKEN=dev-secret just serve` from a checkout):
 
 ```bash
 CADET_SERVER_TOKEN=dev-secret cadet-server
@@ -337,7 +346,8 @@ when `./cadet.db` exists, it serves a standalone database instead, which is what
 over plain HTTP, with only the token to protect it: put TLS in front, or pass `--bind`.
 
 When the server is unreachable, `cadet ls` and `cadet show` warn on stderr and serve from the
-local `index.db` cache; writes, `--unowned`, and `--eligible` fail fast. If many task files are
+local `index.db` cache; writes, `--unowned`, and `--eligible` fail rather than falling back to
+cache (waiting up to 30 seconds if the server hangs). If many task files are
 moved or deleted outside Cadet at once, Cadet holds the scan and names the missing tasks; run
 `cadet doctor accept-missing` on the machine that holds the files to confirm their removal (`--count
 <n>` without a terminal; `cadet undo` cannot take it back). See
@@ -373,12 +383,15 @@ just check        # tests, clippy with -D warnings, cargo fmt --check
 just check-cli    # CLI-only checks (used on Linux CI)
 just test         # tests only
 just run ls       # run the CLI dev build without installing it
-just run-app      # run the desktop dev build without installing it
+just run-app      # run the desktop app, optimised, without installing it
+just run-app-debug # run the desktop debug build without installing it, for debugging
 CADET_SERVER_TOKEN=dev just serve   # run cadet-server locally
 ```
 
 Every task command and desktop refresh reconciles first and can write to project files, so set
-`CADET_HOME` to a scratch directory before `just run` or `just run-app`.
+`CADET_HOME` to a scratch directory before `just run` or `just run-app`. `just setup` installs
+`lefthook` Git hooks; `pre-push` wraps `just check` in `curtains run --`, so `lefthook` and
+`curtains` must be on `PATH` when pushing.
 
 ## Release tooling
 

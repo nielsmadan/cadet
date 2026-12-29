@@ -9,6 +9,7 @@ use std::io::Read;
 pub enum SourceCmd {
     /// Add another machine's cadet-server. Asks for its token without showing it.
     Add {
+        /// Local name for this source (projects appear as `<name>/<project>`)
         name: String,
         /// Base URL of its cadet-server
         #[arg(long)]
@@ -44,13 +45,17 @@ pub enum SourceCmd {
     },
     /// Replace the stored token of a source
     Token {
+        /// Source name
         name: String,
         /// Read the token from standard input
         #[arg(long)]
         token_stdin: bool,
     },
     /// Forget a source, its token and its cached tasks. Changes nothing on the server.
-    Rm { name: String },
+    Rm {
+        /// Source name
+        name: String,
+    },
 }
 
 #[derive(Args)]
@@ -258,9 +263,10 @@ fn add(
     } else {
         match credentials::resolve_source_token(&reg.root, name, &config.url, None) {
             Ok(_) => None,
-            Err(_) => Some(read_token(false, name)?.ok_or(
+            Err(credentials::TokenError::Missing(_)) => Some(read_token(false, name)?.ok_or(
                 "a token is required — run this in a terminal, or pass --token-stdin or --token-env <VAR>",
             )?),
+            Err(err) => return Err(err.to_string()),
         }
     };
     let existed = reg.has_source(name);
@@ -299,6 +305,27 @@ fn add(
     }
     for id in ids {
         crate::output::push_line(&mut out, format_args!("  {id}"));
+    }
+    for pat in filter
+        .exclude
+        .iter()
+        .filter(|pat| !checked.projects.iter().any(|id| pat.matches(id)))
+    {
+        crate::output::push_line(
+            &mut out,
+            format_args!("  exclude `{}` matched no project", pat.as_str()),
+        );
+    }
+    if let Some(patterns) = &filter.projects {
+        for pattern in patterns
+            .iter()
+            .filter(|pattern| !pattern.is_wildcard() && filter.matches(pattern.as_str()))
+        {
+            let project = pattern.as_str();
+            if !checked.projects.iter().any(|id| id == project) {
+                crate::output::push_line(&mut out, format_args!("  {name}/{project}  not served"));
+            }
+        }
     }
     crate::output::write_stdout(&out)
         .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())?;

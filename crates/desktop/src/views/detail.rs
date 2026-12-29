@@ -1449,7 +1449,9 @@ pub fn merge_list_items(existing: &[String], raw: &str) -> Vec<String> {
 }
 
 fn format_timestamp(ts: jiff::Timestamp) -> String {
-    let dt = ts.to_zoned(jiff::tz::TimeZone::system()).datetime();
+    let dt = ts
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .datetime();
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}",
         dt.year(),

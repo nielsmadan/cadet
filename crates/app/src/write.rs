@@ -287,7 +287,7 @@ pub struct UndoneChange {
     pub newer_version: u64,
 }
 
-fn undone_task(
+pub(crate) fn undone_task(
     (next, now): (Option<&[u8]>, Option<&[u8]>),
     waiting: &BTreeMap<TaskUid, TaskKey>,
 ) -> Option<UndoneTask> {
@@ -326,7 +326,7 @@ fn front_value(text: Option<&[u8]>, name: &str) -> Option<String> {
     front.get(name).map(str::to_owned)
 }
 
-fn key_in(front: &Frontmatter, waiting: &BTreeMap<TaskUid, TaskKey>) -> Option<TaskKey> {
+pub(crate) fn key_in(front: &Frontmatter, waiting: &BTreeMap<TaskUid, TaskKey>) -> Option<TaskKey> {
     let listed = front.get("uid").and_then(TaskUid::parse);
     let listed = listed.and_then(|uid| waiting.get(&uid).cloned());
     listed.or_else(|| TaskKey::parse(front.get("key")?))
@@ -555,15 +555,45 @@ impl App {
     // Adoptions and renumberings follow from what is in the folder and may come from any command,
     // `ls` included, so undo steps over them. If this fails, the next change to such a file
     // records it first.
+    pub(crate) fn record_before_reconcile(&self, names: &[String]) {
+        if let Some(git) = &self.git
+            && !names.is_empty()
+        {
+            self.warn_reconcile_snapshots(
+                "the text before rewriting",
+                "the text before rewriting ",
+                git.record_before_reconcile(names),
+            );
+        }
+    }
+
     pub(crate) fn record_rewritten(&self, names: &[String]) {
         if let Some(git) = &self.git
             && !names.is_empty()
-            && let Err(e) = git.record_rewritten(names)
         {
-            self.warn(format!(
-                "the safety net could not record what was written to {}: {e}",
-                names.join(", ")
-            ));
+            self.warn_reconcile_snapshots(
+                "what was written",
+                "what was written to ",
+                git.record_rewritten(names),
+            );
+        }
+    }
+
+    fn warn_reconcile_snapshots(
+        &self,
+        what: &str,
+        what_named: &str,
+        errors: Vec<(Vec<String>, GitError)>,
+    ) {
+        for (names, err) in errors {
+            if names.is_empty() {
+                self.warn(format!("the safety net could not record {what}: {err}"));
+            } else {
+                self.warn(format!(
+                    "the safety net could not record {what_named}{}: {err}",
+                    names.join(", ")
+                ));
+            }
         }
     }
 
@@ -1840,7 +1870,14 @@ impl App {
 
 // `project state rename` and `rm` change the workflow, which is not in the history.
 fn check_restored_states(undo: &Undo, declared: &[String]) -> Result<(), AppError> {
-    let mut stranded = undo.files().filter_map(|(next, _)| {
+    check_restored_states_files(undo.files(), declared)
+}
+
+pub(crate) fn check_restored_states_files<'a>(
+    files: impl Iterator<Item = (Option<&'a [u8]>, Option<&'a [u8]>)>,
+    declared: &[String],
+) -> Result<(), AppError> {
+    let mut stranded = files.filter_map(|(next, _)| {
         let state = front_value(next, "state")?;
         let key = TaskKey::parse(&front_value(next, "key")?)?;
         (!declared.contains(&state)).then_some((key, state))
@@ -1862,7 +1899,14 @@ fn check_restored_priorities(
     undo: &Undo,
     priorities: &cadet_core::Priorities,
 ) -> Result<(), AppError> {
-    let mut stranded = undo.files().filter_map(|(next, now)| {
+    check_restored_priorities_files(undo.files(), priorities)
+}
+
+pub(crate) fn check_restored_priorities_files<'a>(
+    files: impl Iterator<Item = (Option<&'a [u8]>, Option<&'a [u8]>)>,
+    priorities: &cadet_core::Priorities,
+) -> Result<(), AppError> {
+    let mut stranded = files.filter_map(|(next, now)| {
         let priority = front_value(next, "priority").filter(|p| !p.trim().is_empty())?;
         if priorities.resolve(&priority).is_some() {
             return None;

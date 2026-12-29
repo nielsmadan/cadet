@@ -1579,15 +1579,44 @@ impl App {
         &self,
         tasks: &[Task],
     ) -> Result<Option<Vec<(ForeignProjectInfo, ForeignProjectSnapshot)>>, AppError> {
-        let snapshot = self.dependency_snapshot()?;
+        self.check_deletion_dependencies_inner(tasks, false, false, None)
+    }
+
+    pub(crate) fn check_deletion_dependencies_for_undo(
+        &self,
+        tasks: &[Task],
+        on_server: bool,
+        pre_scanned: Option<(&Snapshot, &BTreeMap<String, Task>)>,
+    ) -> Result<Option<Vec<(ForeignProjectInfo, ForeignProjectSnapshot)>>, AppError> {
+        self.check_deletion_dependencies_inner(tasks, on_server, true, pre_scanned)
+    }
+
+    fn check_deletion_dependencies_inner(
+        &self,
+        tasks: &[Task],
+        on_server: bool,
+        ignore_self_batch: bool,
+        pre_scanned: Option<(&Snapshot, &BTreeMap<String, Task>)>,
+    ) -> Result<Option<Vec<(ForeignProjectInfo, ForeignProjectSnapshot)>>, AppError> {
+        let snapshot = match pre_scanned {
+            Some((snap, tasks_map)) => {
+                self.dependency_snapshot_from(snap.clone(), tasks_map.clone())?
+            }
+            None => self.dependency_snapshot()?,
+        };
         if !snapshot.complete {
-            return Err(AppError::Dependency(format!(
-                "cannot check references from an incomplete project snapshot{}",
+            let suffix = if on_server {
+                String::new()
+            } else {
                 snapshot.incomplete_suffix()
+            };
+            return Err(AppError::Dependency(format!(
+                "cannot check references from an incomplete project snapshot{suffix}"
             )));
         }
         let keys = self.listed_keys(tasks)?;
         let deleting: BTreeMap<_, _> = tasks.iter().map(|task| &task.uid).zip(&keys).collect();
+        let deleting_strs: BTreeSet<&str> = tasks.iter().map(|task| task.uid.as_str()).collect();
         let live_uids: BTreeSet<_> = snapshot
             .tasks
             .iter()
@@ -1596,20 +1625,26 @@ impl App {
         let references = snapshot
             .tasks
             .iter()
+            .filter(|task| !ignore_self_batch || !deleting_strs.contains(task.uid.as_str()))
             .map(|task| (self.display_key(&task.key).to_string(), &task.depends_on))
             .chain(
                 snapshot
                     .cached
                     .iter()
-                    .filter(|task| !live_uids.contains(task.uid.as_str()))
+                    .filter(|task| {
+                        !live_uids.contains(task.uid.as_str())
+                            && (!ignore_self_batch || !deleting_strs.contains(task.uid.as_str()))
+                    })
                     .map(|task| (self.display_key(&task.key).to_string(), &task.depends_on)),
             )
-            .chain(
-                snapshot
-                    .unidentified
-                    .iter()
-                    .map(|(path, links)| (path.clone(), links)),
-            );
+            .chain(snapshot.unidentified.iter().map(|(path, links)| {
+                let label = if on_server {
+                    "an unadopted task".to_string()
+                } else {
+                    path.clone()
+                };
+                (label, links)
+            }));
         for (dependent, links) in references {
             for target in links {
                 if let Some(key) = TaskUid::parse(target).and_then(|uid| deleting.get(&uid)) {
@@ -1632,6 +1667,12 @@ impl App {
                 let snap = match reader.read_project_fresh(&info.id) {
                     Ok(snap) => snap,
                     Err(e) => {
+                        if info.is_served && on_server {
+                            return Err(AppError::Dependency(format!(
+                                "cannot check references from project `{}`",
+                                info.id
+                            )));
+                        }
                         if info.is_served {
                             return Err(AppError::Dependency(format!(
                                 "cannot check references from project `{}`: {e}",
@@ -1645,10 +1686,14 @@ impl App {
                 };
                 if !snap.complete {
                     if info.is_served {
-                        return Err(AppError::Dependency(format!(
-                            "cannot check references from project `{}`{}",
-                            info.id,
+                        let suffix = if on_server {
+                            String::new()
+                        } else {
                             snap.incomplete_suffix()
+                        };
+                        return Err(AppError::Dependency(format!(
+                            "cannot check references from project `{}`{suffix}",
+                            info.id
                         )));
                     }
                     return Err(AppError::Dependency(
@@ -1678,11 +1723,14 @@ impl App {
                                 )
                             }),
                     )
-                    .chain(
-                        snap.unidentified
-                            .iter()
-                            .map(|(path, links)| (path.clone(), links)),
-                    );
+                    .chain(snap.unidentified.iter().map(|(path, links)| {
+                        let label = if on_server {
+                            "an unadopted task".to_string()
+                        } else {
+                            path.clone()
+                        };
+                        (label, links)
+                    }));
                 for (dependent, links) in foreign_refs {
                     for target in links {
                         if let Some(key) = TaskUid::parse(target).and_then(|uid| deleting.get(&uid))
@@ -1957,8 +2005,9 @@ mod source_tests {
             uid: TaskUid,
             key: TaskKey,
             now: jiff::Timestamp,
+            possible_duplicate_of: Option<TaskUid>,
         ) -> Result<Task, BackendError> {
-            self.0.adopt(path, uid, key, now)
+            self.0.adopt(path, uid, key, now, possible_duplicate_of)
         }
         fn scan(
             &self,

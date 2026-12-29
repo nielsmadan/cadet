@@ -326,6 +326,7 @@ type = "str"
             TaskUid::generate(),
             TaskKey::new("WRK", 9),
             "2026-01-02T03:04:05Z".parse().unwrap(),
+            None,
         ),
         Err(BackendError::Unsupported { .. })
     ));
@@ -490,6 +491,46 @@ fn failure_classification_covers_offline_auth_proxy_redirects_and_bad_delta() {
         Err(BackendError::MalformedProjectConfig { .. })
     ));
     h_bad_create.join().unwrap();
+}
+
+#[test]
+fn transfer_lookup_takes_only_cadets_not_found_as_never_moved() {
+    let key = TaskKey::new("WRK", 1);
+
+    let (url, h) = spawn_one_shot_http(
+        "404 Not Found",
+        &[("Content-Type", "application/json")],
+        r#"{"code":"not_found","message":"no transfer record for WRK-1"}"#,
+    );
+    let backend = RemoteBackend::new(url, "p", TEST_TOKEN).unwrap();
+    assert!(backend.lookup_remote_transfer(&key).unwrap().is_none());
+    h.join().unwrap();
+
+    let (url, h) = spawn_one_shot_http(
+        "404 Not Found",
+        &[("Content-Type", "text/html")],
+        "<html><body>404 Not Found</body></html>",
+    );
+    let backend = RemoteBackend::new(url, "p", TEST_TOKEN).unwrap();
+    let err = backend.lookup_remote_transfer(&key).unwrap_err();
+    assert!(
+        matches!(err, BackendError::ProjectUnavailable(_)),
+        "a proxy page must not read as never moved: {err:?}"
+    );
+    h.join().unwrap();
+
+    let (url, h) = spawn_one_shot_http(
+        "404 Not Found",
+        &[("Content-Type", "application/json")],
+        r#"{"code":"project_not_found","message":"project p not found"}"#,
+    );
+    let backend = RemoteBackend::new(url, "p", TEST_TOKEN).unwrap();
+    let err = backend.lookup_remote_transfer(&key).unwrap_err();
+    assert!(
+        matches!(&err, BackendError::ProjectUnavailable(msg) if msg.contains("project p not found")),
+        "{err:?}"
+    );
+    h.join().unwrap();
 }
 
 #[test]

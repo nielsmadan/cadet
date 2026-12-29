@@ -414,6 +414,7 @@ fn project_failure(error: &BackendError) -> bool {
         error,
         BackendError::Unavailable(_)
             | BackendError::WriteUnsent(_)
+            | BackendError::WriteUncertain(_)
             | BackendError::ProjectBusy
             | BackendError::ProjectUnavailable(_)
             | BackendError::TokenRejected

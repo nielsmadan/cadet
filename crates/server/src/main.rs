@@ -21,8 +21,10 @@ async fn main() {
     let cfg = exit_on_error(cli.into_config(port_env.as_deref(), || {
         std::fs::exists(LEGACY_DB).map_err(|err| format!("could not check for {LEGACY_DB}: {err}"))
     }));
+    let limits = cadet_server::serve::ServerLimits::for_process();
     let storage = exit_on_error(open_storage(&cfg));
 
+    let warnings = cadet_server::config::startup_warnings(cfg.bind, &cfg.token);
     let state = AppState::new(storage, cfg.token, cfg.max_body_bytes);
     let router = build_router(state);
 
@@ -33,11 +35,21 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let bound = match listener.local_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("error: failed to read bound address: {err}");
+            std::process::exit(1);
+        }
+    };
 
-    tracing::info!(bind = %cfg.bind, "cadet-server listening");
-    if let Err(err) = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
+    for warning in warnings {
+        tracing::warn!("{warning}");
+    }
+    let shutdown = prepare_shutdown_signal();
+    tracing::info!(bind = %bound, max_connections = limits.max_connections, "cadet-server listening");
+    if let Err(err) =
+        cadet_server::serve::serve_with_limits(listener, router, shutdown, limits).await
     {
         tracing::error!(error = %err, "server failed");
         std::process::exit(1);
@@ -111,30 +123,40 @@ fn open_standalone(
     Ok(Arc::new(storage))
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
+fn prepare_shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
-                sig.recv().await;
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "failed to install SIGTERM handler");
-                std::future::pending::<()>().await;
-            }
+    let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(sig) => Some(sig),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to install SIGTERM handler");
+            None
         }
     };
 
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    async move {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
 
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
+        #[cfg(unix)]
+        let terminate = async move {
+            match sigterm {
+                Some(mut sig) => {
+                    sig.recv().await;
+                }
+                None => {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            () = ctrl_c => {},
+            () = terminate => {},
+        }
+        tracing::info!("shutdown signal received");
     }
-    tracing::info!("shutdown signal received");
 }

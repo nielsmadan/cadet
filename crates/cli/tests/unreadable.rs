@@ -1,5 +1,8 @@
+mod shared;
+
 #[cfg(unix)]
 mod unix_tests {
+    use crate::shared;
     use assert_cmd::Command;
     use cadet_server::http::{AppState, build_router};
     use cadet_server::storage::Storage;
@@ -55,19 +58,15 @@ mod unix_tests {
     }
 
     fn cadet(home: &Path) -> Command {
-        let mut cmd = Command::cargo_bin("cadet").unwrap();
-        cmd.env("CADET_HOME", home)
-            .env("HOME", home)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        let mut cmd = Command::from_std(shared::cadet(home));
+        cmd.env("HOME", home)
             .env("CADET_REMOTE_TOKEN", TOKEN)
             .env_remove("HTTP_PROXY")
             .env_remove("HTTPS_PROXY")
             .env_remove("ALL_PROXY")
             .env_remove("http_proxy")
             .env_remove("https_proxy")
-            .env_remove("all_proxy")
-            .env_remove("CADET_PROJECT");
+            .env_remove("all_proxy");
         cmd
     }
 
@@ -747,5 +746,169 @@ mod unix_tests {
         let add = run(&client_home, &["add", "from client"]);
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(add.status.success(), "remote add must succeed");
+    }
+
+    #[test]
+    fn direct_edit_is_shown_while_another_known_file_is_unreadable_and_recovers() {
+        for kind in [BadKind::NotUtf8, BadKind::NoPermission, BadKind::BrokenLink] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let folder = dir.path().join("proj");
+            init_local_project(&home, &folder);
+            assert!(run(&home, &["ls"]).status.success());
+
+            let original_bad = std::fs::read(folder.join("target-task.md")).unwrap();
+            let (bad_path, name) = make_bad_existing(&folder, kind);
+
+            let healthy_path = folder.join("healthy-one.md");
+            let edited = std::fs::read_to_string(&healthy_path)
+                .unwrap()
+                .replace("healthy one", "healthy one edited directly");
+            std::fs::write(&healthy_path, edited).unwrap();
+
+            let ls = run(&home, &["ls"]);
+            assert!(ls.status.success(), "ls failed: {:?}", ls);
+            let stdout = String::from_utf8_lossy(&ls.stdout);
+            let stderr = String::from_utf8_lossy(&ls.stderr);
+            assert!(
+                stdout.contains("healthy one edited directly"),
+                "direct edit must appear in ls: {stdout}"
+            );
+            assert!(
+                stdout.contains("target task"),
+                "cached unreadable task must stay in ls: {stdout}"
+            );
+            assert!(
+                stderr.contains(name),
+                "ls stderr must warn about `{name}`: {stderr}"
+            );
+
+            for guarded in [
+                vec!["rm", "P-1"],
+                vec!["depends", "add", "P-1", "P-2"],
+                vec!["parent", "set", "P-1", "P-2"],
+                vec!["doctor", "repair-state", "todo", "doing"],
+                vec!["project", "state", "rm", "doing"],
+            ] {
+                let out = run(&home, &guarded);
+                assert!(
+                    !out.status.success(),
+                    "{guarded:?} must refuse while scan is incomplete"
+                );
+            }
+
+            let restored_bytes = String::from_utf8(original_bad.clone())
+                .unwrap()
+                .replace("target task", "target task restored")
+                .into_bytes();
+            restore_bad_existing(&bad_path, kind, &restored_bytes);
+
+            let after = run(&home, &["ls"]);
+            assert!(after.status.success());
+            let after_out = String::from_utf8_lossy(&after.stdout);
+            let after_err = String::from_utf8_lossy(&after.stderr);
+            assert!(after_out.contains("healthy one edited directly"));
+            assert!(after_out.contains("target task restored"));
+            assert!(
+                !after_err.contains(name),
+                "warning must clear after recovery: {after_err}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn direct_edit_is_shown_while_another_known_file_is_not_downloaded_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let folder = dir.path().join("proj");
+        init_local_project(&home, &folder);
+        assert!(run(&home, &["ls"]).status.success());
+
+        let sidecar = folder.join(".target-task.md.icloud");
+        std::fs::write(&sidecar, "").unwrap();
+
+        let healthy_path = folder.join("healthy-one.md");
+        let edited = std::fs::read_to_string(&healthy_path)
+            .unwrap()
+            .replace("healthy one", "edited while icloud placeholder");
+        std::fs::write(&healthy_path, edited).unwrap();
+
+        let ls = run(&home, &["ls"]);
+        assert!(ls.status.success());
+        let stdout = String::from_utf8_lossy(&ls.stdout);
+        let stderr = String::from_utf8_lossy(&ls.stderr);
+        assert!(stdout.contains("edited while icloud placeholder"));
+        assert!(stdout.contains("target task"));
+        assert!(
+            stderr.contains("not downloaded yet") && stderr.contains("target-task.md"),
+            "unexpected stderr: {stderr}"
+        );
+
+        let show_unmat = run(&home, &["show", "P-2"]);
+        assert!(!show_unmat.status.success());
+        assert!(
+            String::from_utf8_lossy(&show_unmat.stderr)
+                .contains("P-2: `target-task.md` is not downloaded yet")
+        );
+
+        std::fs::remove_file(&sidecar).unwrap();
+        let after = run(&home, &["ls"]);
+        assert!(after.status.success());
+        assert!(!String::from_utf8_lossy(&after.stderr).contains("target-task.md"));
+    }
+
+    #[test]
+    fn served_direct_edit_is_shown_while_another_known_file_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_home = dir.path().join("server-home");
+        let client_home = dir.path().join("client-home");
+        let folder = dir.path().join("proj");
+        init_local_project(&server_home, &folder);
+
+        let storage = Arc::new(ConfiguredStorage::open(server_home.clone(), None).unwrap());
+        let server = Server::start(storage);
+        std::fs::create_dir_all(&client_home).unwrap();
+        assert!(
+            run(
+                &client_home,
+                &[
+                    "project",
+                    "add",
+                    "p",
+                    "--backend",
+                    "remote",
+                    "--url",
+                    &server.url,
+                    "--token",
+                    TOKEN,
+                ],
+            )
+            .status
+            .success()
+        );
+        assert!(run(&client_home, &["ls"]).status.success());
+
+        let bad_path = folder.join("target-task.md");
+        std::fs::set_permissions(&bad_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let healthy_path = folder.join("healthy-one.md");
+        let edited = std::fs::read_to_string(&healthy_path)
+            .unwrap()
+            .replace("healthy one", "served direct edit");
+        std::fs::write(&healthy_path, edited).unwrap();
+
+        let ls = run(&client_home, &["ls"]);
+        std::fs::set_permissions(&bad_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(ls.status.success());
+        let stdout = String::from_utf8_lossy(&ls.stdout);
+        assert!(
+            stdout.contains("served direct edit"),
+            "remote ls must show direct edit to readable file: {stdout}"
+        );
+        assert!(
+            stdout.contains("target task"),
+            "remote ls must retain unreadable task: {stdout}"
+        );
     }
 }

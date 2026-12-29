@@ -21,9 +21,10 @@ per task with YAML frontmatter. The folder may also hold ordinary notes.
 
 The scan walks the folder recursively, skips any entry whose name starts with `.`, and looks
 only at `.md` files. A file is a task when its first line is `---` and its frontmatter has a
-`state` key (`probe`, `crates/backend-markdown/src/probe.rs:38`). Every other file is an
-ordinary note and is ignored. A task-shaped file without a valid `uid` is an adoption candidate
-([reconcile.md](reconcile.md#identity-resolution)).
+top-level `state` key (`probe`, `crates/backend-markdown/src/probe.rs`), including a `state`
+with a block value. A nested `state:` under another key does not make a note a task. Every other
+file is an ordinary note and is ignored. A task-shaped file without a valid `uid` is an adoption
+candidate ([reconcile.md](reconcile.md#identity-resolution)).
 
 `project.toml` accepts `[tasks] match`, `include` and `exclude`, but the scan does not consult
 them: every `.md` file with `state` in its frontmatter counts
@@ -79,8 +80,12 @@ The body is everything after the closing fence, kept verbatim.
   `crates/backend-markdown/src/frontmatter.rs`). It appends a missing key at the end of the block
   and removes one whose value is now empty. A changed key loses its whole old value, including
   list items that stand unindented under it.
-- A change to an existing file goes to a sibling `<name>.md.tmp`, with the same file mode, and is
-  renamed into place.
+- A change to an existing file resolves symbolic links to the target file, writes to a unique hidden
+  sibling temporary file (`.cadet-<pid>-<id>.tmp`) in the target's directory, flushes it, restores
+  the target's file mode, checks once more right before the rename that the path still leads to the
+  same target with the bytes read earlier (refusing with a revision mismatch on a difference), and
+  renames it into place. Symbolic links stay intact; a narrow residual race remains between that
+  final read and the rename.
 - A new task is written at the top of the project folder as `<slug>.md`: the title lowercased,
   ASCII letters and digits only, words joined by `-`, at most 40 characters, `untitled` if
   nothing is left. If that name is taken, the file is `<slug>-<KEY>.md`, then
@@ -89,7 +94,7 @@ The body is everything after the closing fence, kept verbatim.
   appeared a moment before.
 - A file is never renamed after it is created, even when its title changes, so links to it keep
   working. Moving or renaming a file by hand is fine: the `uid` identifies the task.
-- Adoption adds only `uid`, `key`, `created` (an existing value is kept) and `updated`.
+- Adoption adds only `uid`, `key`, `created` (an existing value is kept), `updated`, and (for a copy) `possible_duplicate_of` in one atomic write.
 
 ### Transferred keys
 
@@ -145,7 +150,7 @@ machine can end up split from its parent.
 
 - Reading a Markdown task never changes the file's bytes.
 - Cadet reads a `due` scalar that names a calendar date as that date's canonical spelling in
-  the task model (`canonical_due_date`, `crates/core/src/due.rs:48`). That covers the extended,
+  the task model (`canonical_due_date`, `crates/core/src/due.rs`). That covers the extended,
   basic, and expanded-year ISO 8601 calendar-date spellings (`2026-08-10`, `20260810`,
   `+002026-08-10`), unpadded forms such as `2026-8-10`, and the time-bearing and zoned
   spellings `jiff::civil::Date` parses: `2026-08-10T14:30`, `2026-08-10 14:30`,
@@ -168,7 +173,7 @@ machine can end up split from its parent.
 
 - A later write that does not itself set `due` keeps the author's original value text,
   including quotes, while that text still names the task's date (`PutOptions` in
-  `crates/core/src/backend.rs:94`).
+  `crates/core/src/backend.rs`).
 - A write that explicitly sets `due` writes the canonical form, even when the calendar date it
   names is the one already in the file.
 - A write changes only the fields it is about, and `updated`. Every other key keeps its exact
@@ -228,9 +233,10 @@ do not conflict and stay untouched.
 
 `crates/app/src/git.rs`. Markdown projects only; local-db projects have none.
 
-- For a Markdown project in a shared Cadet home, task commands take a per-project file
-  lock under `<cadet home>/locks/` before reconciliation and hold it through the write and
-  Git commit. When another command holds the lock (or waiters are already queued), Cadet
+- For every project in a shared Cadet home (Markdown, `local-db`, and `remote`), task commands
+  take a per-project file lock under `<cadet home>/locks/` before reconciliation and hold it
+  through the write (and Git commit for Markdown). When another command holds the lock (or waiters
+  are already queued), Cadet
   reports the wait on stderr, enters a per-lock FIFO queue under `<cadet home>/locks/<name>.queue/`
   where each waiter holds an OS lock on its own ticket file, and gives up after ten seconds.
   A dead waiter's lock is released by the OS and its ticket is removed by the next waiter; a
@@ -248,8 +254,10 @@ do not conflict and stay untouched.
   when `cadet-desktop` sees a saved, non-empty change in the copy, Cadet takes the lock and merges
   the copy into the file as it is by then: per frontmatter key, and per changed stretch of the
   body. A change made by another command or program meanwhile is kept, whether to a field or to the
-  text. If both changed the same key or the same lines, the merged text is no longer the same task,
-  or the task is gone, nothing is written, the error names the copy, and the copy stays.
+  text. If both changed the same key or the same lines, the merged text is no longer the same task
+  (including removing `state` or setting a newly undeclared, empty, non-scalar, or ambiguous
+  `state`; a task already in an undeclared state can still be edited), the file changed externally
+  before the rename, or the task is gone, nothing is written, the error names the copy, and the copy stays.
 - In `cadet-desktop`, each successful merge updates `.original` after the task is saved so the next
   save merges against what was last taken from the copy, while keeping the copy on disk for further
   edits and watching it for as long as the app runs (including after closing the window without
@@ -278,7 +286,11 @@ do not conflict and stay untouched.
   because an editor may return while its window is open. Text saved to it later does not reach the
   task, but the next edit of the task names the copy. A later `cadet edit` removes copies that are
   unchanged for a week.
-- If the task's file is a symbolic link, `cadet edit` writes to the file it leads to.
+- If the task's file is a symbolic link, Markdown writes resolve the link and replace the file it
+  leads to while keeping the link intact. Because the Git safety net never follows links out of the
+  project folder, explicit writes warn and block plain `cadet undo` at that point unless forced,
+  while adoptions and renumberings warn that the target edit was not recorded and stay outside the
+  undo sequence.
 - `cadet project add` and `cadet project rm` take the same lock. After getting it, every command
   checks that the project still points at the same place, and stops without writing if another
   command moved or removed it. Text typed in `cadet edit` then stays in its copy.
@@ -328,9 +340,19 @@ do not conflict and stay untouched.
   write`, unless the repository already holds that content. So the first change to a note Cadet
   has never recorded can be undone. If that snapshot fails, the write is left out of the history,
   with a warning.
-- Adopting a note and renumbering a key can happen in any command, `cadet ls` included. Cadet
-  commits the rewritten files as `snapshot after reconcile`, or warns if it cannot. Undo steps over
-  it, and `git show <commit>:<file>` brings the text back.
+- Adopting a note and renumbering a key can happen in any command, `cadet ls` included. Before
+  rewriting those files, Cadet commits their exact bytes as `snapshot before reconcile` (unless the
+  repository already holds them), and after rewriting commits the result as `snapshot after
+  reconcile`, warning if either snapshot fails. `cadet undo` steps over both snapshots. This covers
+  regular task files in the project folder; a task file that is a symbolic link (or inside a linked
+  folder) cannot have its target's bytes recorded in the safety repository, so Cadet warns that
+  neither the pre-rewrite text nor what was written could be recorded and leaves `cadet undo`
+  pointing at the earlier change. To
+  recover the exact original bytes of a regular file from the project's safety repository under
+  `<cadet home>/repos/` (typically `<cadet home>/repos/<project>.git`, or under `by-source/` when a
+  folder was replaced): find the `snapshot before reconcile` commit (or the parent of `snapshot
+  after reconcile`) with `git --git-dir=<repo> log --oneline -- <file>`, then extract it with
+  `git --git-dir=<repo> show <commit>:<file>`.
 - A task is recorded wherever it lies in the project folder: also in a Git repository nested in it,
   and when a `.gitignore` or an exclude list covers it. Its text is then in the safety net although
   the project's own repository leaves it out. Cadet never reads or changes that repository or its
@@ -480,7 +502,7 @@ path to `<cadet home>/projects/<id>.db`.
   number. Both update `prune_floor` so numeric consumers with an older cursor get a complete snapshot.
 - Applying every delta after a cursor must reconstruct the same state as a fresh complete
   snapshot. That equivalence is the backend's central conformance property
-  (`assert_deltas_reconstruct_the_snapshot`, `crates/core/src/conformance.rs:235`).
+  (`assert_deltas_reconstruct_the_snapshot`, `crates/core/src/conformance.rs`).
 - `put` ignores `PutOptions`: rows hold no author-written text to preserve.
 - Only declared fields are reported; stored values of a field the config no longer declares are
   kept, not deleted.
@@ -503,8 +525,9 @@ for server configuration, deployment, HTTP API, and backup/restore.
 - `allocate_key_number` calls `POST /v1/projects/{id}/next-key` so concurrent clients receive
   distinct monotonic key numbers.
 - `load_project` caches the last `(version, toml, ProjectConfig)` and sends `If-None-Match`
-  so unchanged configs return `304 Not Modified`; `save_project` and `save_project_toml` write
-  through `PUT /v1/projects/{id}/config` with compare-and-swap.
+  so unchanged configs return `304 Not Modified`; `save_project_toml` writes through
+  `PUT /v1/projects/{id}/config` with optional compare-and-swap (`expected_version`), while
+  `Backend::save_project` calls it without an expected version.
 - In a standalone database, delete tombstones are retained for `CADET_TOMBSTONE_RETENTION_SECS`
   (default 30 days) rather than pruned on `scan`. Cursors are `<epoch>:<seq>`; a stale cursor or changed
   epoch triggers a complete snapshot resync.
@@ -548,10 +571,11 @@ normal grace periods, and an index from before `sources` existed is kept. For `l
 or empty database file is refused immediately and a restored database replaces the index
 immediately.
 
-`SqliteIndex::clear` (behind `App::clear_index`) wipes every table for a project except
-`high_water`; `SqliteIndex::purge_project` removes every table including `high_water` and
-`project_configs` when `cadet project rm` forgets a project. Deleting `index.db` is the
-user-facing rebuild.
+`SqliteIndex::clear` (behind `App::clear_index`) wipes a project's task, cache, and reconcile
+tables while keeping `high_water`, `sources`, and `snapshots` (as well as the source-level
+`source_listings` and `source_projects` tables); `SqliteIndex::purge_project` removes every
+per-project table including `high_water`, `sources`, `snapshots`, and `project_configs` when
+`cadet project rm` forgets a project. Deleting `index.db` is the user-facing rebuild.
 
 `ls` sorts by due date (empty last, compared as text), then priority rank (distance from the
 project's default priority, computed from the live `project_configs` entry so priority list changes

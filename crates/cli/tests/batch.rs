@@ -6,7 +6,7 @@ use shared::last_change;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 
 // Four tasks, of which `Stuck` lies in a folder that cannot be written to.
 struct Machine {
@@ -43,11 +43,7 @@ impl Machine {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_cadet"))
-            .env("CADET_HOME", self.path("home"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("CADET_PROJECT")
+        shared::cadet(&self.path("home"))
             .args(args)
             .output()
             .unwrap()

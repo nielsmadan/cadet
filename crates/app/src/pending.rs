@@ -42,7 +42,7 @@ impl Pending {
     }
 }
 
-// Read through links, because `cadet edit` writes through them.
+// Read through links, because Markdown writes follow them.
 fn fingerprint(path: &str) -> String {
     match std::fs::read(path) {
         Ok(bytes) => blake3::hash(&bytes).to_hex().to_string(),

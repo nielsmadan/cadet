@@ -6,8 +6,18 @@ use cadet_core::{
     fieldcodec::{decode_field, encode_field},
     priority_from_legacy_i64, priority_to_legacy_i64, resolve_stored_priority,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const WAL_BUSY_SLICE: Duration = Duration::from_millis(250);
+const WAL_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(2);
+const WAL_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(25);
 
 const TASK_COLUMN_MIGRATIONS: &[(&str, &str)] = &[
     ("body", "TEXT NOT NULL DEFAULT ''"),
@@ -231,6 +241,57 @@ fn schema_is_current(conn: &Connection) -> rusqlite::Result<bool> {
         .all(|(name, _)| columns.contains(*name)))
 }
 
+fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+}
+
+fn wal_retry_jitter(attempt: u32) -> Duration {
+    let mut hasher = DefaultHasher::new();
+    std::process::id().hash(&mut hasher);
+    std::thread::current().id().hash(&mut hasher);
+    attempt.hash(&mut hasher);
+    Duration::from_millis(hasher.finish() % 11)
+}
+
+// Concurrent WAL switches on a new file can return SQLITE_BUSY without waiting on busy_timeout.
+fn enable_wal(conn: &Connection, timeout: Duration) -> rusqlite::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut backoff = WAL_RETRY_INITIAL_BACKOFF;
+    let mut attempt = 0u32;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        conn.busy_timeout(remaining.min(WAL_BUSY_SLICE))?;
+        match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(_) => return conn.busy_timeout(timeout),
+            Err(error) if is_sqlite_busy(&error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining < Duration::from_millis(1) {
+                    let _ = conn.busy_timeout(timeout);
+                    return Err(error);
+                }
+                let sleep_for = (backoff + wal_retry_jitter(attempt)).min(remaining);
+                std::thread::sleep(sleep_for);
+                backoff = (backoff * 2).min(WAL_RETRY_MAX_BACKOFF);
+                attempt = attempt.saturating_add(1);
+            }
+            Err(error) => {
+                let _ = conn.busy_timeout(timeout);
+                return Err(error);
+            }
+        }
+    }
+}
+
+// The batch drops the old non-unique index before creating the unique one,
+// so a failed attempt rolls back and leaves the old index in place.
+fn create_unique_key_index(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(schema::UNIQUE_KEY_INDEX)?;
+    tx.commit()
+}
+
 impl SqliteIndex {
     pub fn open(path: &std::path::Path) -> Result<Self, IndexError> {
         Self::from_connection(Connection::open(path)?, true)
@@ -241,9 +302,9 @@ impl SqliteIndex {
     }
 
     fn from_connection(mut conn: Connection, file_backed: bool) -> Result<Self, IndexError> {
-        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         if file_backed {
-            let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
+            enable_wal(&conn, BUSY_TIMEOUT)?;
             if schema_is_current(&conn)? {
                 return Ok(Self { conn });
             }
@@ -295,13 +356,16 @@ impl SqliteIndex {
         }
         tx.execute(MISSING_UPDATED_INDEX, [])?;
         tx.commit()?;
-        if conn.execute_batch(schema::UNIQUE_KEY_INDEX).is_err() {
+        if let Err(error) = create_unique_key_index(&mut conn) {
             // A cache built before the constraint existed may already hold
             // the duplicate keys the constraint exists to prevent. `tasks` is
             // disposable display data, refilled by the next reconcile — empty
             // it and retry rather than refusing to open the index at all.
+            if error.sqlite_error_code() != Some(ErrorCode::ConstraintViolation) {
+                return Err(error.into());
+            }
             conn.execute_batch("DELETE FROM tasks; DELETE FROM task_priorities;")?;
-            conn.execute_batch(schema::UNIQUE_KEY_INDEX)?;
+            create_unique_key_index(&mut conn)?;
         }
         Ok(Self { conn })
     }
@@ -3287,6 +3351,94 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_opens_on_missing_index_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..50 {
+            let path = dir.path().join(format!("index-{round}.db"));
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    let (path, start) = (&path, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        let ix = SqliteIndex::open(path).unwrap();
+                        let mode: String = ix
+                            .conn
+                            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+                            .unwrap();
+                        let timeout: i64 = ix
+                            .conn
+                            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+                            .unwrap();
+                        assert_eq!(mode.to_ascii_lowercase(), "wal");
+                        assert_eq!(timeout, 5_000);
+                    });
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn open_on_held_exclusive_lock_fails_within_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.db");
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let started = Instant::now();
+        let err = match SqliteIndex::open(&path) {
+            Ok(_) => panic!("expected open to fail while exclusive lock is held"),
+            Err(err) => err,
+        };
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(
+                err,
+                IndexError::Sqlite(ref sqlite_err)
+                    if sqlite_err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+            ),
+            "expected SQLITE_BUSY, got {err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(4_500) && elapsed < Duration::from_millis(8_000),
+            "expected wait near 5s busy_timeout, waited {elapsed:?}"
+        );
+
+        holder.execute_batch("COMMIT;").unwrap();
+    }
+
+    #[test]
+    fn open_on_held_immediate_lock_fails_within_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked-immediate.db");
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let started = Instant::now();
+        let err = match SqliteIndex::open(&path) {
+            Ok(_) => panic!("expected open to fail while immediate lock is held"),
+            Err(err) => err,
+        };
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(
+                err,
+                IndexError::Sqlite(ref sqlite_err)
+                    if sqlite_err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+            ),
+            "expected SQLITE_BUSY, got {err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(4_500) && elapsed < Duration::from_millis(8_000),
+            "expected wait near 5s busy_timeout, waited {elapsed:?}"
+        );
+
+        holder.execute_batch("COMMIT;").unwrap();
+    }
+
+    #[test]
     fn a_listing_remembers_projects_the_source_stopped_listing() {
         let index = SqliteIndex::open_in_memory().unwrap();
         let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
@@ -3554,6 +3706,130 @@ default = "p1"
         assert_eq!(
             index.list_cached_entries("p").unwrap()[0].task.priority,
             Priority::from("p1")
+        );
+    }
+
+    #[test]
+    fn a_cache_with_duplicate_keys_still_opens_and_is_emptied() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::DDL).unwrap();
+        conn.execute_batch(
+            "CREATE INDEX tasks_by_key ON tasks (project, key_num);
+             INSERT INTO tasks (project, uid, key_num, key_prefix, title, state, priority) VALUES
+                 ('p', 'u1', 7, 'P', 'first', 'todo', 2),
+                 ('p', 'u2', 7, 'P', 'second', 'todo', 2);
+             INSERT INTO task_priorities (project, uid, priority_name, legacy_priority) VALUES
+                 ('p', 'u1', 'normal', 2),
+                 ('p', 'u2', 'normal', 2);",
+        )
+        .unwrap();
+
+        let index = SqliteIndex::from_connection(conn, false).unwrap();
+
+        assert!(index.list_cached_tasks("p").unwrap().is_empty());
+        assert_eq!(
+            index
+                .conn
+                .query_row("SELECT COUNT(*) FROM task_priorities", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            index
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'tasks_unique_key'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1,
+            "recovery must still install the unique index"
+        );
+        assert_eq!(
+            index
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'tasks_by_key'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0,
+            "recovery must leave the schema current so the next open short-circuits"
+        );
+    }
+
+    #[test]
+    fn an_index_failure_that_is_not_a_duplicate_key_is_returned_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let conn = Connection::open(&path).unwrap();
+        // An index file whose `tasks` lacks a column the unique index needs:
+        // the CREATE fails with SQLITE_ERROR, not a constraint violation.
+        conn.execute_batch(
+            "CREATE TABLE tasks (
+                 project TEXT NOT NULL,
+                 uid TEXT NOT NULL,
+                 key_num INTEGER NOT NULL,
+                 title TEXT NOT NULL,
+                 state TEXT NOT NULL,
+                 due TEXT,
+                 priority INTEGER NOT NULL,
+                 body TEXT NOT NULL DEFAULT '',
+                 created TEXT NOT NULL DEFAULT '',
+                 updated TEXT,
+                 renumbered_from TEXT,
+                 possible_duplicate_of TEXT,
+                 PRIMARY KEY (project, uid));
+             CREATE INDEX tasks_by_key ON tasks (project, key_num);
+             INSERT INTO tasks (project, uid, key_num, title, state, priority) VALUES ('p', 'u1', 7, 'kept', 'todo', 2);
+             CREATE TABLE task_priorities (
+                 project TEXT NOT NULL,
+                 uid TEXT NOT NULL,
+                 priority_name TEXT NOT NULL,
+                 legacy_priority INTEGER NOT NULL,
+                 PRIMARY KEY (project, uid));
+             INSERT INTO task_priorities VALUES ('p', 'u1', 'normal', 2);",
+        )
+        .unwrap();
+
+        let error = match SqliteIndex::from_connection(conn, false) {
+            Err(error) => error,
+            Ok(_) => panic!("a non-constraint index failure must not open the index"),
+        };
+        assert!(
+            error.to_string().contains("no such column"),
+            "the original error must be returned unchanged, got: {error}"
+        );
+
+        let check = Connection::open(&path).unwrap();
+        assert_eq!(
+            check
+                .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1,
+            "a failure unrelated to duplicate keys must not clear cached rows"
+        );
+        assert_eq!(
+            check
+                .query_row("SELECT COUNT(*) FROM task_priorities", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1,
+            "a failure unrelated to duplicate keys must not clear cached priorities"
+        );
+        assert_eq!(
+            check
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'tasks_by_key'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1,
+            "the failed attempt must not drop the index that was there before"
         );
     }
 }

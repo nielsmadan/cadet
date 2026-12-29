@@ -18,7 +18,7 @@ declares.
 
 ## Cadet home
 
-Resolved by `Registry::home` (`crates/registry/src/config.rs:292`), first match wins:
+Resolved by `Registry::home` (`crates/registry/src/config.rs`), first match wins:
 
 1. `$CADET_HOME`
 2. `$XDG_CONFIG_HOME/cadet`
@@ -37,6 +37,7 @@ command-line tools such as `git` and `gh` keep files a user edits by hand.
 | `credentials.toml` | Remote bearer tokens (Unix mode `0600`) | No, if you store remote tokens here instead of env vars |
 | `server.toml` | Which projects `cadet-server` serves ([server.md](server.md#serving-configured-projects)) | No, if you use it |
 | `index.db` | The index and offline read cache for all projects ([storage.md](storage.md#index)) | Yes, but the key high-water mark goes with it for local backends ([reconcile.md](reconcile.md#gotchas)) |
+| `locks/` | Per-project and `parent-links` lock files and wait queues ([storage.md](storage.md#git-safety-net)) | No while Cadet is running: deleting it lets a second command in |
 | `unrecorded/` | Notes about changes the git safety net could not record, while its repository cannot be written to ([storage.md](storage.md#changes-that-were-not-recorded)) | Yes, but `undo` may then take back an older change |
 | `repos/<id>.git`, `repos/by-source/` | Git safety net per Markdown project folder ([storage.md](storage.md#git-safety-net)) | Yes, but `undo` history goes with it |
 | `projects/<id>.db`, `projects/<id>.toml` | Default location of a local-db project | No: this is the project's data |
@@ -159,12 +160,15 @@ has a bad configuration. If that source has a `rename` table, name the project e
 | `cadet source rename <source>/<project> …` | Sets or clears a project's prefix and display name on this client |
 | `cadet source rm <name>` | Forgets the source, its token, its project list and its cached tasks. Changes nothing on the server |
 
-Cadet asks a source for its projects only in `source add`, `source ls`, `source token`,
-`ls --all-projects`, and when a command names a project the source has not listed before. Commands
+The CLI asks a source for its projects only in `source add`, `source ls`, `source token`,
+`ls --all-projects`, and when a command names a project the source has not listed before
+(the desktop app also refreshes sources on start, focus, and every 60 seconds; see
+[Sources in the desktop app](#sources-in-the-desktop-app)). Commands
 on local projects never contact a source, and neither does `project ls`: it shows the projects each
 source listed last and when that was. `ls --all-projects` asks all sources at the same time,
 shows cached tasks for one that is unreachable, names each one it leaves out, and still succeeds.
-A source that accepts the connection but does not answer counts as unreachable after 15 seconds.
+A source that accepts the connection but does not answer its project list counts as unreachable
+after 15 seconds; each project read or write after that can take up to 30 seconds.
 With `--unowned` or `--eligible` an unreachable source is left out. With `--all-projects`,
 a broken or missing project is named on stderr and in JSON `warnings`, the remaining projects
 are listed, and the command exits 1 so callers know the list is not complete.
@@ -362,7 +366,8 @@ project which` prints its answer and the reason.
 1. `--project <id>` (pins the command to that project alone)
 2. `CADET_PROJECT` (empty counts as unset; sets the current project)
 3. A `dirs` pattern matching the working directory
-4. The registry `default`
+4. The registry `default` (only when the working directory exists and can be read; from a removed
+   or unreadable directory, Cadet refuses rather than falling back to the default)
 
 Patterns: `*` matches within one path component and `**` across components. A pattern that
 does not end in `**` also covers everything below it. Symlinks are resolved on both sides where
@@ -395,7 +400,8 @@ Additional project-lookup rules:
 
 - With `--project <id>`, a command runs directly in `<id>` without refusing beforehand; if a bare full key is missing there and its prefix belongs to another known project, the error names that project and a working command.
 - Without `--project`, `CADET_PROJECT`, directory matching, and the default all act as the current project. If the current project's config or transfer records cannot be read, Cadet refuses rather than guessing another project; pass `<project>/<key>` or `--project <id>` to name the target explicitly.
-- When the current project is remote and a bare key matches another project's prefix, Cadet checks the current project's server (config, transfer record, and live tasks) before leaving it; if the server is unreachable, writes are refused naming `<project>/<key>`, while `show` may proceed from cache with the usual unreachable warning.
+- When the current project is remote and a bare key matches another project's prefix, Cadet checks the current project's server (config, transfer record, and live tasks) before leaving it; if the server is unreachable, writes are refused naming `<project>/<key>`, while `show` may proceed from cache with the usual unreachable warning (which names the unreachable project, since the shown task may come from another one).
+- A bare key is checked on the server only for the current project and the one the command then uses. A third project that took the key's prefix, or moved the key away, since your last sync is not noticed.
 - Remote and source projects are discovered from `index.db` without extra network calls. A listed source project with a client prefix can match a bare key before its first sync. Otherwise a project with no cached config counts as unchecked. After syncing a remote target chosen by bare key alone, Cadet checks the prefix again and refuses the write if the prefix moved, naming `<project>/<key>` and `cadet ls --all-projects`.
 - If multiple projects share a prefix (including an unreadable project whose prefix is known from `index.db`), Cadet refuses bare keys and lists `<project>/<key>` for each. The current project wins when it owns the prefix and none of the matches uses a client prefix override. Cadet also refuses and lists every match when the current project holds a live task with that exact key (freshly checked) or when another known project holds that exact key in `index.db` (using what Cadet last saw).
 - If a write by bare key alone leaves the current project while another project could not be read or had no cached config, the write proceeds and warns on stderr which project(s) could not be checked for that prefix (reads print no warning; missing-key errors still name unreadable projects).
@@ -464,7 +470,16 @@ required = false
   by distance from each project's own default (`high` one step above default ties across projects,
   and a value two steps above default sorts above both). An invalid `[priorities]` table fails to
   load and names the config file.
-- **`[rules] require_hold_reason = true`** requires a nonblank `hold_reason` when a task is created in or moves into the state named `blocked`. Declare `hold_reason` as an optional `string` or `text` custom field, and set it with `--set hold_reason=...` on creation or `cadet set` before moving. The rule is off by default. Existing blocked tasks remain editable and can leave that state without a reason. Administrative batch moves check all affected tasks before writing.
+- **`[rules] require_hold_reason = true`** *(off by default)* requires a nonblank `hold_reason`
+  whenever a task is created in, transferred into, or moves into the state named `blocked`.
+
+  Declare `hold_reason` as a `string` or `text` custom field (typically `required = false`).
+  Provide the reason with `--set hold_reason=...` when creating a blocked task, or run
+  `cadet set <key> hold_reason=...` before moving an existing task into `blocked`.
+
+  Tasks already in `blocked` can still be edited and moved out of `blocked` without a reason.
+  Administrative batch moves (`state rm --move-to`, `state rename`, `doctor repair-state`) check
+  all affected tasks before writing.
 
   ```toml
   [rules]
@@ -477,7 +492,9 @@ required = false
   ```
 
 - **`[[fields]]`**: `type` is one of `string` (or `str`), `text`, `int`, `float`, `bool`,
-  `date`, `datetime`, `enum` and `list<string>`; it defaults to `string`. An `enum` lists its
+  `date`, `datetime`, `enum` and `list<string>`; it defaults to `string`. `datetime` values
+  require an RFC 3339 timestamp with a UTC offset (such as `2026-08-10T14:30:00Z` or
+  `2026-08-10T14:30:00+02:00`). An `enum` lists its
   options under `values` (or `choices`). A field name may not repeat or reuse a built-in name:
   `uid`, `key`, `title`, `state`, `created`, `updated`, `due`, `priority`, `tags`, `body`,
   `renumbered_from`, `possible_duplicate_of`, `depends_on`, `parent`. Existing projects that declared
@@ -494,7 +511,7 @@ does not declare one; `cadet mv <key> <state>` works with any workflow
 ([limitations.md](limitations.md#configuration-and-commands)).
 
 A new project starts from the registry `[workflow]` if one is set, otherwise from the built-in
-template (`TEMPLATE` in `crates/cli/src/main.rs:254`: `todo`, `doing`, `blocked`, `done`).
+template (`TEMPLATE` in `crates/cli/src/main.rs`: `todo`, `doing`, `blocked`, `done`).
 `cadet project add --force` on an existing config rewrites only `id`, `name` and `prefix` and
 keeps everything else in the file, comments included (`render_project_toml` in
 `crates/cli/src/project.rs`). Cadet replaces `project.toml` in one step and keeps its mode, so a

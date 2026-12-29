@@ -12,7 +12,8 @@ only Cadet writes.
 | `just setup` | Prepare dependencies and hooks, then run doctor. |
 | `just doctor` | Verify required tools and Git hooks. |
 | `just run <args>` | Run the `cadet` CLI without installing it. |
-| `just run-app` | Run the `cadet-desktop` GPUI app without installing it. |
+| `just run-app` | Run the `cadet-desktop` GPUI app without installing it, from an optimised build. |
+| `just run-app-debug` | Run `cadet-desktop` from the unoptimised debug build, for debugging. |
 | `just check` | Run the full workspace test, clippy, and formatting checks (macOS / GUI). |
 | `just check-cli` | Run CLI/core checks excluding `cadet-desktop` (Linux CI). |
 
@@ -23,7 +24,7 @@ it before calling any change done. `just test`, `just lint`, and `just format` r
 ## Gotchas
 
 - Cadet resolves its registry home in order: `$CADET_HOME`, `$XDG_CONFIG_HOME/cadet`, then `~/.config/cadet`.
-- Every task command, `cadet ls` and launching `cadet-desktop` included, reconciles first and can write to a project's files. Set `CADET_HOME` to a scratch directory before `just run` or `just run-app`, or the dev build works on the real registry.
+- Every task command, `cadet ls` and launching `cadet-desktop` included, reconciles first and can write to a project's files. Set `CADET_HOME` to a scratch directory before `just run`, `just run-app` or `just run-app-debug`, or the dev build works on the real registry.
 - `crates/desktop` registers `CadetAssets`, which serves the logo and falls back to `gpui_kit_assets::AllAssets` (not `Assets`) so all Lucide SVG icons resolve, binds `?` as `"shift+/"` (because `gpui-shortcutkit` unshifts `?` on US keyboards) and Delete as `"shift+cmd+backspace"` (leaving `cmd+backspace` free for text inputs), and uses `ProjectWatcher::new_polling` in automated tests while production uses `notify::recommended_watcher`.
 
 ## Comments

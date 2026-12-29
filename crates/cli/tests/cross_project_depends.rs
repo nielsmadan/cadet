@@ -1,6 +1,9 @@
+mod shared;
+
 use serde_json::Value;
+use shared::cadet;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::{Arc, Barrier};
 
 struct Home {
@@ -17,12 +20,9 @@ impl Home {
     }
 
     fn run(&self, project: Option<&str>, args: &[&str]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cadet"));
-        cmd.env("CADET_HOME", self.dir.path())
-            .env("HOME", self.root.path())
-            .env("XDG_CONFIG_HOME", self.root.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1");
+        let mut cmd = cadet(self.dir.path());
+        cmd.env("HOME", self.root.path())
+            .env("XDG_CONFIG_HOME", self.root.path());
         if let Some(p) = project {
             cmd.args(["--project", p]);
         }
@@ -397,12 +397,9 @@ fn opposite_claims_in_two_projects_finish_concurrently_without_waiting_for_secon
         let root = root.clone();
         std::thread::spawn(move || {
             barrier.wait();
-            Command::new(env!("CARGO_BIN_EXE_cadet"))
-                .env("CADET_HOME", &home)
-                .env("HOME", &root)
+            let mut cmd = cadet(&home);
+            cmd.env("HOME", &root)
                 .env("XDG_CONFIG_HOME", &root)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args([
                     "--project",
                     proj,

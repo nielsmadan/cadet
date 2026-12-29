@@ -1,18 +1,15 @@
 #![cfg(unix)]
 
+mod shared;
+
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 fn cadet(home: &Path) -> Command {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("cadet"));
-    cmd.env("CADET_HOME", home)
-        .env("HOME", home)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("CADET_PROJECT")
-        .stdin(Stdio::null());
+    let mut cmd = shared::cadet(home);
+    cmd.env("HOME", home).stdin(Stdio::null());
     cmd
 }
 

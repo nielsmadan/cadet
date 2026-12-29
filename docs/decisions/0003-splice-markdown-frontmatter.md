@@ -1,7 +1,7 @@
 # 0003: Splice Markdown frontmatter instead of re-serialising it
 
 **Status:** accepted
-**Date:** 2026-08-01 (`435d8bc`)
+**Date:** 2026-08-01 (`435d8bc`); amended 2026-12-29
 
 ## Context
 
@@ -21,7 +21,8 @@ value and writing it back would reorder, reformat or drop all of that.
 ## Consequences
 
 - Hand edits, comments and unknown keys survive every write.
-- The lines Cadet owns take Cadet's formatting on each write; a hand-written `title` comes back
-  double-quoted.
+- Only keys a write actually changes take Cadet's formatting (for example, a changed `title` is
+  written double-quoted); unchanged keys keep their author-written text, even when Cadet cannot
+  read them.
 - Cadet reads a subset of YAML: scalars, inline and block lists. Nested maps are preserved but
   never interpreted, and scalars are trimmed.

@@ -22,7 +22,8 @@ doctor:
     }
     need cargo "https://rustup.rs"
     need lefthook "brew install lefthook"
-    if [ -f "$(git rev-parse --git-path hooks/pre-commit)" ]; then
+    need curtains "https://github.com/nielsmadan/curtaincall"
+    if [ -x "$(git rev-parse --git-path hooks/pre-commit)" ] && [ -x "$(git rev-parse --git-path hooks/pre-push)" ]; then
         printf '  ok       git hooks\n'
     else
         printf '  MISSING  %-12s run: just setup\n' 'git hooks'; fail=1
@@ -47,8 +48,12 @@ run *ARGS:
 serve *ARGS:
     @cargo run -q -p cadet-server -- {{ARGS}}
 
-# Run the desktop app without installing.
+# Run the desktop app without installing, from an optimised build.
 run-app *ARGS:
+    @cargo run -q --release -p cadet-desktop -- {{ARGS}}
+
+# Run the desktop app from the unoptimised debug build, for debugging.
+run-app-debug *ARGS:
     @cargo run -q -p cadet-desktop -- {{ARGS}}
 
 # Open the registry in $EDITOR.

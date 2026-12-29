@@ -49,7 +49,7 @@ impl From<IndexError> for SourceError {
 impl SourceError {
     pub fn from_backend(source: &str, err: &BackendError) -> Self {
         match err {
-            BackendError::Unavailable(reason) => {
+            BackendError::Unavailable(reason) | BackendError::WriteUncertain(reason) => {
                 Self::Unreachable(format!("source `{source}` is unreachable: {reason}"))
             }
             BackendError::ProjectUnavailable(reason) => {
@@ -70,7 +70,7 @@ impl SourceError {
         let source = project.source.as_deref()?;
         Some(match err {
             BackendError::NotFound => Self::NotServed(format!(
-                "source `{source}` does not serve `{}` — cached tasks are kept until `cadet project rm {}`",
+                "source `{source}` does not serve `{}` — cached tasks are kept until you run `cadet source ls` and then `cadet project rm {}`",
                 project.remote_id(),
                 project.id
             )),

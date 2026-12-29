@@ -43,13 +43,14 @@ pub enum ProjectCmd {
     /// `markdown`, a single database file for `local-db`, or a remote server
     /// for `remote`
     Add {
+        /// Project id
         id: String,
         /// Where this project's tasks live: `markdown` (a folder of files),
         /// `local-db` (a single SQLite file), or `remote` (a cadet-server).
         /// Defaults to what `<id>` is registered with, else `markdown`.
         #[arg(long, value_enum, ignore_case = true)]
         backend: Option<BackendArg>,
-        /// Defaults to where `<id>` is registered
+        /// Folder path (`markdown`) or SQLite file path (`local-db`). Defaults to where `<id>` is registered
         #[arg(long)]
         path: Option<String>,
         /// Base URL of the remote server (with `--backend remote`). Defaults
@@ -70,8 +71,10 @@ pub enum ProjectCmd {
         /// Environment variable that holds the token
         #[arg(long = "token-env", value_name = "VAR")]
         token_env: Option<String>,
+        /// Key prefix for tasks (defaults to the first 4 alphanumeric chars of `<id>`, uppercased)
         #[arg(long)]
         prefix: Option<String>,
+        /// Human-readable project name (defaults to `<id>` capitalized)
         #[arg(long)]
         name: Option<String>,
         /// Use a path that already has a project.toml, point an id that is in
@@ -90,6 +93,7 @@ pub enum ProjectCmd {
     },
     /// Show or change the directories that select a project
     Dirs {
+        /// Project id
         id: String,
         /// Add a directory pattern. Repeatable.
         #[arg(long = "add")]
@@ -103,11 +107,20 @@ pub enum ProjectCmd {
     /// List configured projects
     Ls,
     /// Set the default project
-    Use { id: String },
+    Use {
+        /// Project id (or `<source>/<project>`)
+        id: String,
+    },
     /// Forget a project. Never deletes its files.
-    Rm { id: String },
+    Rm {
+        /// Project id (or `<source>/<project>`)
+        id: String,
+    },
     /// Show or set the folder new projects are offered under
-    Root { path: Option<String> },
+    Root {
+        /// Root folder path to set (omitting prints the current value)
+        path: Option<String>,
+    },
     /// Show or change the states a task can be in
     State {
         #[command(subcommand)]
@@ -128,10 +141,15 @@ pub enum ProjectCmd {
 #[derive(Subcommand)]
 pub enum StateCmd {
     /// List the states, in order
-    Ls { id: Option<String> },
+    Ls {
+        /// Project id (defaults to the current project)
+        id: Option<String>,
+    },
     /// Add a state
     Add {
+        /// State name to add
         state: String,
+        /// Project id (defaults to the current project)
         id: Option<String>,
         /// Place it after this state. Defaults to last.
         #[arg(long, conflicts_with = "before")]
@@ -145,7 +163,9 @@ pub enum StateCmd {
     },
     /// Remove a state
     Rm {
+        /// State name to remove
         state: String,
+        /// Project id (defaults to the current project)
         id: Option<String>,
         /// Move tasks still in this state here first
         #[arg(long = "move-to")]
@@ -153,21 +173,32 @@ pub enum StateCmd {
     },
     /// Rename a state, moving every task that holds it
     Rename {
+        /// Existing state name
         from: String,
+        /// New state name
         to: String,
+        /// Project id (defaults to the current project)
         id: Option<String>,
     },
     /// Use this project's workflow for every project created from now on
-    SetDefault { id: Option<String> },
+    SetDefault {
+        /// Project id (defaults to the current project)
+        id: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
 pub enum PriorityCmd {
     /// List the priority values, highest first
-    Ls { id: Option<String> },
+    Ls {
+        /// Project id (defaults to the current project)
+        id: Option<String>,
+    },
     /// Add a priority value
     Add {
+        /// Priority value to add
         priority: String,
+        /// Project id (defaults to the current project)
         id: Option<String>,
         /// Place it after this priority (lower). Defaults to last.
         #[arg(long, conflicts_with = "before")]
@@ -178,7 +209,9 @@ pub enum PriorityCmd {
     },
     /// Remove a priority value
     Rm {
+        /// Priority value to remove
         priority: String,
+        /// Project id (defaults to the current project)
         id: Option<String>,
         /// Move tasks with this priority here first
         #[arg(long = "move-to")]
@@ -186,12 +219,20 @@ pub enum PriorityCmd {
     },
     /// Rename a priority value, moving every task that holds it
     Rename {
+        /// Existing priority value
         from: String,
+        /// New priority value
         to: String,
+        /// Project id (defaults to the current project)
         id: Option<String>,
     },
     /// Set this project's default priority for new tasks (unlike `state set-default`, this affects only this project)
-    SetDefault { value: String, id: Option<String> },
+    SetDefault {
+        /// Declared priority value to make the default
+        value: String,
+        /// Project id (defaults to the current project)
+        id: Option<String>,
+    },
 }
 
 pub fn derive_prefix(id: &str) -> String {
@@ -546,7 +587,11 @@ fn known_priorities(priorities: &Priorities) -> String {
 }
 
 fn known_states(wf: &Workflow) -> String {
-    wf.states.join(", ")
+    wf.states
+        .iter()
+        .map(|s| crate::terminal_safe(s))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn open_workflow_app(
@@ -584,9 +629,14 @@ fn tasks_in(
     }
     // A rejected scan reports no holds at all, so the count above cannot
     // speak for a listing this pass never assembled.
-    if report.scan_rejected.is_some() {
+    if report.scan_rejected.is_some() || report.incomplete_scan {
+        let status = if report.scan_rejected.is_some() {
+            "was rejected"
+        } else {
+            "is incomplete"
+        };
         return Err(format!(
-            "the scan was rejected, so the tasks in `{state}` cannot be enumerated — fix the \
+            "the scan {status}, so the tasks in `{state}` cannot be enumerated — fix the \
              unreadable file(s) named above and run this again"
         ));
     }
@@ -613,7 +663,10 @@ fn move_them(
     let app = open_workflow_app(reg, f, stderr)?;
     let _warnings = crate::CollectWarnings(&app, stderr);
     let moved = app.move_tasks(keys, to).map_err(|e| e.to_string())?;
-    crate::output::push_line(stdout, format_args!("moved {moved} task(s) to `{to}`"));
+    crate::output::push_line(
+        stdout,
+        format_args!("moved {moved} task(s) to `{}`", crate::terminal_safe(to)),
+    );
     Ok(())
 }
 
@@ -630,6 +683,7 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             };
             let mut out = String::new();
             for s in &f.workflow.states {
+                let safe = crate::terminal_safe(s);
                 let mut notes = vec![];
                 if *s == f.workflow.initial {
                     notes.push("initial");
@@ -638,10 +692,10 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
                     notes.push("terminal");
                 }
                 match notes.is_empty() {
-                    true => crate::output::push_line(&mut out, format_args!("{s}")),
+                    true => crate::output::push_line(&mut out, format_args!("{safe}")),
                     false => crate::output::push_line(
                         &mut out,
-                        format_args!("{s}  ({})", notes.join(", ")),
+                        format_args!("{safe}  ({})", notes.join(", ")),
                     ),
                 }
             }
@@ -668,7 +722,8 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
                 Ok(())
             })?;
             crate::output::write_stdout_line(&format!(
-                "new projects will use `{project_id}`'s workflow: {}",
+                "new projects will use `{}`'s workflow: {}",
+                crate::terminal_safe(&project_id),
                 known_states(&workflow)
             ))
             .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
@@ -724,7 +779,8 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             drop(f);
             crate::output::write_stderr_lines(&stderr);
             crate::output::write_stdout_line(&format!(
-                "added `{state}` — states are now: {}",
+                "added `{}` — states are now: {}",
+                crate::terminal_safe(&state),
                 known_states(&wf)
             ))
             .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
@@ -818,7 +874,11 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             crate::output::write_stderr_lines(&stderr);
             crate::output::push_line(
                 &mut stdout,
-                format_args!("removed `{state}` — states are now: {}", known_states(&wf)),
+                format_args!(
+                    "removed `{}` — states are now: {}",
+                    crate::terminal_safe(&state),
+                    known_states(&wf)
+                ),
             );
             crate::output::write_stdout(&stdout).map_err(|e| {
                 crate::output::stdout_write_error(e, crate::output::SAVED).to_string()
@@ -942,7 +1002,14 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             }
             drop(f);
             crate::output::write_stderr_lines(&stderr);
-            crate::output::push_line(&mut stdout, format_args!("renamed `{from}` to `{to}`"));
+            crate::output::push_line(
+                &mut stdout,
+                format_args!(
+                    "renamed `{}` to `{}`",
+                    crate::terminal_safe(&from),
+                    crate::terminal_safe(&to)
+                ),
+            );
             crate::output::write_stdout(&stdout)
                 .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
         }
@@ -969,8 +1036,13 @@ fn resolve_destination(
         Some(d) => d,
         None if prompt::is_interactive() => {
             crate::output::write_stdout_line(&format!(
-                "{count} task(s) are in `{removing}`. Move them to which state? ({})",
-                candidates.join(", ")
+                "{count} task(s) are in `{}`. Move them to which state? ({})",
+                crate::terminal_safe(removing),
+                candidates
+                    .iter()
+                    .map(|c| crate::terminal_safe(c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))
             .map_err(|e| crate::output::stdout_write_error(e, None).to_string())?;
             prompt::ask("state", candidates.first().copied()).map_err(|e| e.to_string())?
@@ -1009,9 +1081,14 @@ fn tasks_with_priority(
             report.held_from_list
         ));
     }
-    if report.scan_rejected.is_some() {
+    if report.scan_rejected.is_some() || report.incomplete_scan {
+        let status = if report.scan_rejected.is_some() {
+            "was rejected"
+        } else {
+            "is incomplete"
+        };
         return Err(format!(
-            "the scan was rejected, so the tasks with priority `{priority}` cannot be \
+            "the scan {status}, so the tasks with priority `{priority}` cannot be \
              enumerated — fix the unreadable file(s) named above and run this again"
         ));
     }
@@ -1556,10 +1633,16 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
         }
         ProjectCmd::Rm { id } if reg.split_source_id(&id).is_some() => {
             check_no_open_transfers_for_project_rm(&reg.root, &id)?;
+            let default = reg.default.clone();
             cadet_sources::forget_project(&mut reg, &id, crate::announce_wait)
                 .map_err(|e| e.to_string())?;
+            let moved = match &reg.default {
+                _ if reg.default == default => String::new(),
+                Some(new_default) => format!("; default project is now `{new_default}`"),
+                None => "; no default project is set".to_string(),
+            };
             crate::output::write_stdout_line(&format!(
-                "forgot project `{id}` — its remote data was not touched"
+                "forgot project `{id}` — its remote data was not touched{moved}"
             ))
             .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
         }

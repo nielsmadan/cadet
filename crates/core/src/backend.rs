@@ -51,6 +51,8 @@ pub enum BackendError {
     Unavailable(String),
     #[error("backend unavailable before sending the write: {0}")]
     WriteUnsent(String),
+    #[error("backend unavailable: {0}")]
+    WriteUncertain(String),
     #[error("{0}")]
     ProjectUnavailable(String),
     #[error("the project is busy — try again")]
@@ -180,15 +182,16 @@ pub trait Backend {
     ) -> Result<Revision, BackendError>;
     fn delete(&self, uid: TaskUid, expected: Option<Revision>) -> Result<(), BackendError>;
 
-    /// Stamps `uid`, `key` and timestamps into a task-shaped file that has none.
-    /// Lives on the trait so all file I/O stays inside the backend — `app` must
-    /// never touch the work tree directly.
+    /// Stamps `uid`, `key`, timestamps, and (for a copy) `possible_duplicate_of`
+    /// into a task-shaped file in a single write. Lives on the trait so all file
+    /// I/O stays inside the backend — `app` must never touch the work tree directly.
     fn adopt(
         &self,
         path: String,
         uid: TaskUid,
         key: TaskKey,
         now: jiff::Timestamp,
+        possible_duplicate_of: Option<TaskUid>,
     ) -> Result<Task, BackendError>;
 
     fn scan(&self, since: Option<Cursor>) -> Result<ChangeSet, BackendError>;

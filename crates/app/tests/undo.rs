@@ -44,6 +44,8 @@ impl Net {
 
     fn raw(&self, args: &[&str]) -> String {
         let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .arg("--git-dir")
             .arg(&self.repo)
             .arg("--work-tree")

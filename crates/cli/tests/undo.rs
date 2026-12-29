@@ -34,13 +34,8 @@ impl Machine {
     }
 
     fn cadet(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cadet"));
-        cmd.env("CADET_HOME", self.path("home"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("CADET_PROJECT")
-            .current_dir(self.dir.path())
-            .args(args);
+        let mut cmd = shared::cadet(&self.path("home"));
+        cmd.current_dir(self.dir.path()).args(args);
         cmd
     }
 
@@ -378,14 +373,12 @@ fn an_ignored_task_is_recorded_and_the_projects_own_repository_stays_as_it_is() 
 fn from_a_removed_directory(m: &Machine, args: &[&str]) -> Output {
     let gone = m.path("gone");
     std::fs::create_dir(&gone).unwrap();
-    Command::new("/bin/sh")
-        .args(["-c", "rmdir \"$PWD\" && exec \"$@\"", "sh"])
+    let mut sh = Command::new("/bin/sh");
+    shared::isolate(&mut sh);
+    sh.args(["-c", "rmdir \"$PWD\" && exec \"$@\"", "sh"])
         .arg(env!("CARGO_BIN_EXE_cadet"))
         .args(args)
         .env("CADET_HOME", m.path("home"))
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("CADET_PROJECT")
         .current_dir(&gone)
         .output()
         .unwrap()
@@ -579,11 +572,41 @@ fn undo_steps_over_an_adoption() {
     m.ok(&["adopt"]);
     let adopted = m.note("loose.md");
     assert!(adopted.contains("uid: "), "{adopted}");
-    assert_eq!(m.history()[0], "snapshot after reconcile");
+    let history = m.history();
+    assert_eq!(history[0], "snapshot after reconcile");
+    assert_eq!(history[1], "snapshot before reconcile");
+
+    let before_bytes = Command::new("git")
+        .arg("--git-dir")
+        .arg(m.path("home/repos/work.git"))
+        .args(["show", "HEAD~1:loose.md"])
+        .output()
+        .unwrap();
+    assert!(before_bytes.status.success());
+    assert_eq!(before_bytes.stdout, loose.as_bytes());
 
     let told = m.undo(&[]);
     assert!(told.contains("add T-2"), "{told}");
     assert_eq!(m.note("loose.md"), adopted);
+}
+
+#[test]
+fn nested_state_note_is_neither_listed_nor_offered_for_adoption() {
+    let m = Machine::new();
+    let contact = "---\ntitle: Contact\naddress:\n  city: Berlin\n  state: BE\n---\nJust a note.\n";
+    std::fs::write(m.path("tasks/contact.md"), contact).unwrap();
+
+    let ls = m.run(&["ls"]);
+    assert!(ls.status.success(), "{}", log(&ls));
+    let stderr = log(&ls);
+    let stdout = String::from_utf8(ls.stdout).unwrap();
+    assert!(stdout.contains("T-1") && stdout.contains("T-2"), "{stdout}");
+    assert!(!stdout.contains("Contact"), "{stdout}");
+    assert!(!stderr.contains("ready to adopt"), "{stderr}");
+
+    let adopt = m.ok(&["adopt"]);
+    assert_eq!(adopt, "adopted 0 note(s)\n");
+    assert_eq!(m.note("contact.md"), contact);
 }
 
 #[test]
@@ -604,13 +627,12 @@ fn undo_asks_at_a_terminal() {
             ),
         )
         .unwrap();
-        Command::new("/usr/bin/expect")
+        let mut expect = Command::new("/usr/bin/expect");
+        shared::isolate(&mut expect);
+        expect
             .arg(&script)
             .env("CADET_BIN", env!("CARGO_BIN_EXE_cadet"))
             .env("CADET_HOME", m.path("home"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("CADET_PROJECT")
             .output()
             .unwrap()
     };
@@ -644,13 +666,12 @@ fn undo_asks_at_a_terminal() {
          exit $code\n",
     )
     .unwrap();
-    let out = Command::new("/usr/bin/expect")
+    let mut expect = Command::new("/usr/bin/expect");
+    shared::isolate(&mut expect);
+    let out = expect
         .arg(&script)
         .env("CADET_BIN", env!("CARGO_BIN_EXE_cadet"))
         .env("CADET_HOME", raced.path("home"))
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("CADET_PROJECT")
         .output()
         .unwrap();
     let shown = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -672,4 +693,146 @@ fn an_adoption_that_cannot_be_recorded_says_so() {
     assert!(m.note("loose.md").contains("uid: "));
     let told = "could not record what was written to loose.md";
     assert!(log(&out).contains(told), "{}", log(&out));
+}
+
+#[test]
+fn a_linked_task_write_warns_and_stops_undo_without_reverting_earlier_work() {
+    let m = Machine::new();
+    std::fs::rename(m.path("tasks/mine.md"), m.path("elsewhere.md")).unwrap();
+    std::os::unix::fs::symlink(m.path("elsewhere.md"), m.path("tasks/mine.md")).unwrap();
+    m.ok(&["set", "T-2", "body=before"]);
+    let before = m.note("theirs.md");
+
+    let out = m.run(&["mv", "T-1", "doing"]);
+    assert!(out.status.success(), "{}", log(&out));
+    assert!(log(&out).contains("could not record it"), "{}", log(&out));
+    assert!(
+        m.path("tasks/mine.md")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(
+        std::fs::read_to_string(m.path("elsewhere.md"))
+            .unwrap()
+            .contains("\nstate: doing\n")
+    );
+    m.refused(&["undo"], "T-1 -> doing");
+    assert_eq!(m.note("theirs.md"), before);
+
+    m.ok(&["set", "T-2", "body=after"]);
+    m.undo(&[]);
+    assert_eq!(m.note("theirs.md"), before);
+    m.refused(&["undo"], "was not recorded");
+    m.undo(&["--force"]);
+    assert!(!m.note("theirs.md").contains("before"));
+    assert!(
+        m.path("tasks/mine.md")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(
+        std::fs::read_to_string(m.path("elsewhere.md"))
+            .unwrap()
+            .contains("\nstate: doing\n")
+    );
+}
+
+#[test]
+fn linked_adoption_warns_only_for_links_keeps_regular_snapshot_and_steps_over_undo() {
+    let m = Machine::new();
+    m.ok(&["set", "T-2", "body=before"]);
+    let regular = "---\ntitle: Regular\nstate: todo\n---\nregular body\n";
+    let linked_note = "---\ntitle: Linked note\nstate: todo\n---\nlinked body\n";
+    let sub_note = "---\ntitle: Subdir note\nstate: todo\n---\nsubdir body\n";
+    std::fs::write(m.path("tasks/regular.md"), regular).unwrap();
+    let outside = m.path("outside-note.md");
+    std::fs::write(&outside, linked_note).unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::os::unix::fs::symlink(&outside, m.path("tasks/linked.md")).unwrap();
+
+    let outside_sub = m.path("outside-sub");
+    std::fs::create_dir(&outside_sub).unwrap();
+    let sub_target = outside_sub.join("in-sub.md");
+    std::fs::write(&sub_target, sub_note).unwrap();
+    std::os::unix::fs::symlink(&outside_sub, m.path("tasks/sub")).unwrap();
+
+    let out = m.run(&["adopt"]);
+    assert!(out.status.success(), "{}", log(&out));
+    let warned = log(&out);
+    for expected in [
+        "the safety net could not record the text before rewriting: linked.md is a link or inside a linked folder",
+        "the safety net could not record what was written: linked.md is a link or inside a linked folder",
+        "the safety net could not record the text before rewriting: sub/in-sub.md is a link or inside a linked folder",
+        "the safety net could not record what was written: sub/in-sub.md is a link or inside a linked folder",
+    ] {
+        assert_eq!(
+            warned.matches(expected).count(),
+            1,
+            "expected exactly one `{expected}` warning:\n{warned}"
+        );
+    }
+    assert!(
+        !warned.contains("regular.md"),
+        "regular file was recorded and must not be named in linked warning: {warned}"
+    );
+
+    assert!(
+        m.path("tasks/linked.md")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(m.path("tasks/sub").symlink_metadata().unwrap().is_symlink());
+    let target_text = std::fs::read_to_string(&outside).unwrap();
+    assert!(target_text.contains("uid: "), "{target_text}");
+    assert!(target_text.contains("linked body"), "{target_text}");
+    assert_eq!(
+        std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let sub_text = std::fs::read_to_string(&sub_target).unwrap();
+    assert!(sub_text.contains("uid: "), "{sub_text}");
+    assert!(sub_text.contains("subdir body"), "{sub_text}");
+
+    let history = m.history();
+    assert_eq!(history[0], "snapshot after reconcile");
+    assert_eq!(history[1], "snapshot before reconcile");
+    let before_snap = git(
+        &m.path("home/repos/work.git"),
+        &["show", "HEAD~1:regular.md"],
+    );
+    assert_eq!(before_snap, regular);
+    let after_snap = git(&m.path("home/repos/work.git"), &["show", "HEAD:regular.md"]);
+    assert!(after_snap.contains("uid: "), "{after_snap}");
+    assert!(after_snap.contains("regular body"), "{after_snap}");
+
+    let told = m.undo(&[]);
+    assert!(told.contains("update T-2"), "{told}");
+    assert!(!m.note("theirs.md").contains("before"));
+    assert!(
+        m.path("tasks/linked.md")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), target_text);
+    assert_eq!(std::fs::read_to_string(&sub_target).unwrap(), sub_text);
+
+    let linked_key = target_text
+        .lines()
+        .find_map(|line| line.strip_prefix("key: "))
+        .unwrap()
+        .trim()
+        .to_string();
+    let mv_out = m.run(&["mv", &linked_key, "doing"]);
+    assert!(mv_out.status.success(), "{}", log(&mv_out));
+    assert!(
+        log(&mv_out).contains("could not record it"),
+        "{}",
+        log(&mv_out)
+    );
+    m.refused(&["undo"], &format!("{linked_key} -> doing"));
+    assert!(m.path("tasks/theirs.md").exists());
 }

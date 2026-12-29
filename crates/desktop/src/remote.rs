@@ -72,25 +72,30 @@ impl RemoteProblem {
         about_project: bool,
     ) -> Option<Self> {
         let kind = match err {
-            BackendError::Unavailable(_) => ProblemKind::Unreachable,
+            BackendError::Unavailable(_) | BackendError::WriteUncertain(_) => {
+                ProblemKind::Unreachable
+            }
             BackendError::ProjectUnavailable(_) => ProblemKind::ProjectUnavailable,
             BackendError::TokenRejected => ProblemKind::TokenRejected,
             BackendError::NotFound if about_project => ProblemKind::NotServed,
             _ if about_project => ProblemKind::Failed,
             _ => return None,
         };
-        Some(Self::new(
-            kind,
-            match err {
-                BackendError::Unavailable(reason) | BackendError::ProjectUnavailable(reason) => {
-                    reason.clone()
-                }
-                BackendError::NotFound => {
-                    format!("the server has no project `{}`", project.remote_id())
-                }
-                err => err.to_string(),
-            },
-        ))
+        Some(
+            Self::new(
+                kind,
+                match err {
+                    BackendError::Unavailable(reason)
+                    | BackendError::WriteUncertain(reason)
+                    | BackendError::ProjectUnavailable(reason) => reason.clone(),
+                    BackendError::NotFound => {
+                        format!("the server has no project `{}`", project.remote_id())
+                    }
+                    err => err.to_string(),
+                },
+            )
+            .with_may_be_saved(matches!(err, BackendError::WriteUncertain(_))),
+        )
     }
 
     pub fn from_open(project: &Project, err: &OpenError) -> Option<Self> {
@@ -171,7 +176,7 @@ pub fn format_synced(
     let Ok(at) = jiff::Timestamp::from_millisecond(synced_ms) else {
         return "an unknown time".into();
     };
-    let at = at.to_zoned(zone.clone());
+    let at = at.to_zoned_datetime(zone.clone());
     if at.date() == today {
         at.strftime("%H:%M").to_string()
     } else {

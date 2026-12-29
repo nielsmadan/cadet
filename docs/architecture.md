@@ -64,17 +64,17 @@ otherwise stays a thin caller of `App`. The server applies client writes through
   `core` dependencies and a scan of its source for `std` I/O.
 - **All task-file I/O goes through the backend.** `App` never touches a project folder.
   `Backend::adopt` and `Backend::location_of` exist so reconciliation and the git safety net
-  can name files without opening them (`crates/core/src/backend.rs:171`). `crates/registry`
+  can name files without opening them (`crates/core/src/backend.rs`). `crates/registry`
   instantiates concrete local backends in `Registry::open_local_app`
   (`crates/registry/src/open.rs`) and reads `project.toml` in `load_project_config`.
 - **The `Backend` trait takes every parameter by value**, so a future Swift implementation
   through UniFFI stays possible: UniFFI consumers cannot implement foreign trait methods that
   borrow Rust values.
 - **`app` never prints.** Non-fatal problems queue in `App::warn`; the CLI drains them with
-  `drain_warnings` after each command (`print_warnings`, `crates/cli/src/main.rs:553`) and the
+  `drain_warnings` after each command (`collect_warnings` in `crates/cli/src/main.rs`) and the
   desktop worker drains them into snapshot notices. The CLI prints each warning once per project
   per invocation, and escapes control and bidirectional override characters in it, as it does in
-  the titles, states, fields and bodies of its plain-text output and in errors, so a hand-written
+  the keys, titles, states, fields and bodies of its plain-text output and in errors, so a hand-written
   value or a server's reply cannot rewrite the terminal.
 - **`sources` never prints.** A function that sends a token first passes any warning about the
   connection to the caller's `warn` callback, and `SourceError` tells a bad config, a
@@ -221,8 +221,9 @@ reported as soon as the queue can see them.
      - **What it says:** text and JSON exit 0; stderr warns with the reason and the cache age when
        known; JSON adds `cached: true`, `as_of` (RFC 3339, omitted if unknown), and `warnings`
        for incomplete scans or partial `--all-projects` lists (omitted when fresh and complete).
-     - **What never uses it:** writes, `--unowned`, and `--eligible` fail fast, and
-       auth/config/TLS errors never fall back to cache.
+     - **What never uses it:** writes, `--unowned`, and `--eligible` fail rather than falling back
+       to cache (waiting up to 30 s if the server hangs), and auth/config/TLS errors never fall
+       back to cache.
      Prerequisite display and eligibility use a fresh project snapshot when needed (reusing
      the reconciled `index.db` full-task cache on authoritative cursor backends). For links
      pointing outside the current project, Cadet uses `index.db` as a hint and reads only the

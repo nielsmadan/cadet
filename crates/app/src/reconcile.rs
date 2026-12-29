@@ -294,8 +294,24 @@ pub enum AppError {
         left: Vec<TaskKey>,
         cause: Box<AppError>,
     },
+    #[error("{cause}; duplicate-key renumbering already saved {} during refresh — check with `cadet ls`", keys(.renumbered))]
+    RefreshWriteFailed {
+        renumbered: Vec<TaskKey>,
+        cause: Box<AppError>,
+    },
     #[error("{key} was changed while you were editing it, and your edit also changed {}", .both.join(", "))]
     EditConflict { key: TaskKey, both: Vec<String> },
+}
+
+fn wrap_refresh_error(renumbered: Vec<TaskKey>, err: AppError) -> AppError {
+    if renumbered.is_empty() {
+        err
+    } else {
+        AppError::RefreshWriteFailed {
+            renumbered,
+            cause: Box::new(err),
+        }
+    }
 }
 
 fn keys(keys: &[TaskKey]) -> String {
@@ -742,7 +758,7 @@ impl App {
     /// Reconciles as `reconcile` does, except a uid observed absent for the
     /// FIRST time in this pass is deleted at once instead of entering the
     /// normal deletion grace period. Meant to be called exactly once,
-    /// immediately after `undo`: a `git reset --hard` makes an absence
+    /// immediately after `undo`: restoring the previous commit's files makes an absence
     /// intentional, not a possible sync artefact, so there is nothing to
     /// wait out. A uid that already had a `pending_deletions` record before
     /// this pass — mid grace period for a reason unrelated to the undo —
@@ -891,7 +907,7 @@ impl App {
         if let Some(max) = max_key {
             self.index.bump_high_water(&self.project, max)?;
         }
-        if !snap.unreadable.is_empty() || !snap.unmaterialised.is_empty() {
+        if !snap.complete || !snap.unreadable.is_empty() || !snap.unmaterialised.is_empty() {
             self.scan_incomplete
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             *self
@@ -988,11 +1004,26 @@ impl App {
 
         let mut entries: Vec<IndexEntry> = Vec::new();
         let observed_by_path = |p: &str| snap.observed.iter().find(|o| o.path == p);
+        let to_adopt: Vec<String> = outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                Outcome::Adopt { path }
+                    if observed_by_path(path)
+                        .and_then(|o| o.uid.as_ref())
+                        .is_none() =>
+                {
+                    Some(path.clone())
+                }
+                Outcome::Copy { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        self.record_before_reconcile(&to_adopt);
 
-        // Tasks the scan didn't touch (only a `PendingDeletion` outcome can
-        // leave a known uid off disk this cycle) still have to survive the
-        // `cache_tasks` replace below, or a task in its grace period would
-        // vanish from `list()` a full deletion cycle early.
+        // Tasks the scan didn't observe (`PendingDeletion`, or an unreadable or
+        // unmaterialised `Unchanged` task) still have to survive the
+        // `cache_tasks` replace below, or a task in its grace period or
+        // temporarily unreadable would vanish from `list()`.
         for outcome in &outcomes {
             match outcome {
                 Outcome::PendingAdoption { path } => {
@@ -1123,6 +1154,7 @@ impl App {
                     )?;
                     rewritten.extend(adopted.then(|| path.clone()));
                     if !adopted {
+                        parsed.remove(path);
                         adoption_held = true;
                         report.held_adoptions += 1;
                     }
@@ -1140,6 +1172,14 @@ impl App {
                     report.pending_deletion += 1;
                     self.index
                         .mark_pending_deletion(&self.project, uid, now_ms)?;
+                    if let Some(e) = view.entries.iter().find(|e| &e.uid == uid) {
+                        entries.push(e.clone());
+                    }
+                }
+                Outcome::Unchanged { uid } => {
+                    if view.pending_deletions.contains_key(uid) {
+                        self.index.clear_pending_deletion(&self.project, uid)?;
+                    }
                     if let Some(e) = view.entries.iter().find(|e| &e.uid == uid) {
                         entries.push(e.clone());
                     }
@@ -1353,6 +1393,7 @@ impl App {
         }
         let mut updated_revs: std::collections::BTreeMap<TaskUid, Revision> =
             std::collections::BTreeMap::new();
+        let mut renumbered_keys: Vec<TaskKey> = Vec::new();
         for (i, change) in resolved.changes.iter().enumerate() {
             let Some(task) = parsed.get_mut(&change.path) else {
                 continue;
@@ -1375,14 +1416,20 @@ impl App {
                     );
                     break;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(wrap_refresh_error(renumbered_keys, err.into())),
             }
-            let rev = self.backend.put(
-                task.clone(),
-                Some(change.on_disk.clone()),
-                PutOptions::default(),
-            )?;
-            self.index.bump_high_water(&self.project, task.key.number)?;
+            let rev = self
+                .backend
+                .put(
+                    task.clone(),
+                    Some(change.on_disk.clone()),
+                    PutOptions::default(),
+                )
+                .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
+            renumbered_keys.push(task.key.clone());
+            self.index
+                .bump_high_water(&self.project, task.key.number)
+                .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
             updated_revs.insert(task.uid.clone(), rev);
             report.renumbered += 1;
         }
@@ -1399,12 +1446,14 @@ impl App {
                 first_seen_ms: known.get(&task.uid).copied().unwrap_or(now_ms),
             })
             .collect();
-        let (cached, hidden) = self.assemble_cache(
-            false,
-            parsed,
-            &std::collections::BTreeSet::new(),
-            std::iter::empty(),
-        )?;
+        let (cached, hidden) = self
+            .assemble_cache(
+                false,
+                parsed,
+                &std::collections::BTreeSet::new(),
+                std::iter::empty(),
+            )
+            .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err))?;
         report.held_from_list += hidden.len();
         for notice in hidden {
             self.warn(notice);
@@ -1423,20 +1472,25 @@ impl App {
         } else {
             None
         };
-        self.index.commit_snapshot(
-            &self.project,
-            SnapshotCommit {
-                clear_pending: true,
-                high_water,
-                entries: Some(&entries),
-                tasks: Some(&cached),
-                observed_tasks: None,
-                reap_live_paths: None,
-                config_toml: cfg_toml,
-                cursor,
-                hierarchy: self.hierarchy_for_cache(snap.complete && report.held_from_list == 0)?,
-            },
-        )?;
+        let hierarchy = self
+            .hierarchy_for_cache(snap.complete && report.held_from_list == 0)
+            .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err))?;
+        self.index
+            .commit_snapshot(
+                &self.project,
+                SnapshotCommit {
+                    clear_pending: true,
+                    high_water,
+                    entries: Some(&entries),
+                    tasks: Some(&cached),
+                    observed_tasks: None,
+                    reap_live_paths: None,
+                    config_toml: cfg_toml,
+                    cursor,
+                    hierarchy,
+                },
+            )
+            .map_err(|err| wrap_refresh_error(renumbered_keys, err.into()))?;
         self.cache_complete.store(
             !resolved.refused() && report.held_from_list == 0,
             std::sync::atomic::Ordering::Relaxed,
@@ -1528,6 +1582,7 @@ impl App {
         let needed = colliding.len() as u64;
         let held_back = needed > u64::from(u32::MAX - floor);
 
+        let mut renumbered_keys: Vec<TaskKey> = Vec::new();
         if held_back {
             // A held row has to leave `parsed`, not merely keep its key: this
             // arm hands `assemble_cache` an empty `previously_cached`, so the
@@ -1572,14 +1627,19 @@ impl App {
                         remote_exhausted = true;
                         break;
                     }
-                    Err(err) => return Err(err.into()),
+                    Err(err) => return Err(wrap_refresh_error(renumbered_keys, err.into())),
                 }
-                self.backend.put(
-                    task.clone(),
-                    Some(change.on_disk.clone()),
-                    PutOptions::default(),
-                )?;
-                self.index.bump_high_water(&self.project, task.key.number)?;
+                self.backend
+                    .put(
+                        task.clone(),
+                        Some(change.on_disk.clone()),
+                        PutOptions::default(),
+                    )
+                    .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
+                renumbered_keys.push(task.key.clone());
+                self.index
+                    .bump_high_water(&self.project, task.key.number)
+                    .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
                 next = next.max(task.key.number);
                 report.renumbered += 1;
             }
@@ -1609,13 +1669,17 @@ impl App {
                             );
                             break;
                         }
-                        Err(err) => return Err(err),
+                        Err(err) => return Err(wrap_refresh_error(renumbered_keys, err)),
                     };
                     task.renumbered_from = Some(task.key.clone());
                     task.key = TaskKey::new(prefix.to_string(), next);
                     self.backend
-                        .put(task.clone(), Some(on_disk), PutOptions::default())?;
-                    self.index.bump_high_water(&self.project, next)?;
+                        .put(task.clone(), Some(on_disk), PutOptions::default())
+                        .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
+                    renumbered_keys.push(task.key.clone());
+                    self.index
+                        .bump_high_water(&self.project, next)
+                        .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
                     report.renumbered += 1;
                 }
             }
@@ -1639,7 +1703,8 @@ impl App {
         // Read before commit_delta mutates entries, or every upsert would already look known.
         let known: std::collections::BTreeSet<TaskUid> = self
             .index
-            .view(&self.project)?
+            .view(&self.project)
+            .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?
             .entries
             .into_iter()
             .map(|e| e.uid)
@@ -1672,12 +1737,14 @@ impl App {
         // says what changed and the rest of the cache is left standing — so
         // the `complete` flag and the observed-uid set have nothing to gate
         // and are passed at their most conservative.
-        let (swept, hidden) = self.assemble_cache(
-            false,
-            parsed,
-            &std::collections::BTreeSet::new(),
-            std::iter::empty(),
-        )?;
+        let (swept, hidden) = self
+            .assemble_cache(
+                false,
+                parsed,
+                &std::collections::BTreeSet::new(),
+                std::iter::empty(),
+            )
+            .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err))?;
         report.held_from_list += hidden.len();
         for notice in hidden {
             self.warn(notice);
@@ -1698,23 +1765,26 @@ impl App {
         } else {
             None
         };
-        self.index.commit_delta(
-            &self.project,
-            DeltaCommit {
-                deletes: &deletes,
-                settled_renumbers: &resolved.settled,
-                high_water,
-                clear_pending_deletions: &clear_pending_deletions,
-                entries: &entries,
-                forget_tasks: &forget,
-                upsert_tasks: &swept,
-                config_toml: &cfg_toml,
-                cursor: next_cursor,
-                hierarchy: self.hierarchy_for_cache(
-                    !held_back && !resolved.refused() && report.held_from_list == 0,
-                )?,
-            },
-        )?;
+        let hierarchy = self
+            .hierarchy_for_cache(!held_back && !resolved.refused() && report.held_from_list == 0)
+            .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err))?;
+        self.index
+            .commit_delta(
+                &self.project,
+                DeltaCommit {
+                    deletes: &deletes,
+                    settled_renumbers: &resolved.settled,
+                    high_water,
+                    clear_pending_deletions: &clear_pending_deletions,
+                    entries: &entries,
+                    forget_tasks: &forget,
+                    upsert_tasks: &swept,
+                    config_toml: &cfg_toml,
+                    cursor: next_cursor,
+                    hierarchy,
+                },
+            )
+            .map_err(|err| wrap_refresh_error(renumbered_keys, err.into()))?;
         self.cache_complete.store(
             self.backend.has_authoritative_snapshots()
                 && !held_back
@@ -1875,6 +1945,7 @@ impl App {
         if resolved.changes.is_empty() {
             return Ok(rewritten);
         }
+        let mut ready_changes = Vec::new();
         for change in &resolved.changes {
             let Some(task) = parsed.get(&change.path) else {
                 continue;
@@ -1899,6 +1970,14 @@ impl App {
                 )?;
                 continue;
             }
+            ready_changes.push((change, task));
+        }
+        let ready_paths: Vec<String> = ready_changes
+            .iter()
+            .map(|(change, _)| change.path.clone())
+            .collect();
+        self.record_before_reconcile(&ready_paths);
+        for (change, task) in ready_changes {
             let written = match self.backend.put(
                 task.clone(),
                 Some(change.on_disk.clone()),
@@ -1947,13 +2026,21 @@ impl App {
         previously_cached: impl Iterator<Item = &'a Task>,
     ) -> Result<(Vec<Task>, Vec<String>), AppError> {
         let pending_deletions = self.index.view(&self.project)?.pending_deletions;
-        let mut candidates: Vec<Task> = parsed.into_values().collect();
-        candidates.extend(carry_absent_tasks(
+        let carried = carry_absent_tasks(
             &pending_deletions,
             previously_cached,
             observed_uids,
             complete,
-        ));
+        );
+        let mut candidates = Vec::with_capacity(parsed.len() + carried.len());
+        if complete {
+            candidates.extend(parsed.into_values());
+            candidates.extend(carried);
+        } else {
+            // Keep carried unreadable tasks ahead of colliding readable rows so cached data is not evicted.
+            candidates.extend(carried);
+            candidates.extend(parsed.into_values());
+        }
 
         let mut uid_claims: std::collections::BTreeMap<TaskUid, usize> =
             std::collections::BTreeMap::new();
@@ -2020,7 +2107,13 @@ impl App {
         let key = TaskKey::new(cfg.prefix.clone(), next);
         let now = jiff::Timestamp::from_millisecond(now_ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
 
-        let mut task = match self.backend.adopt(path.to_string(), uid.clone(), key, now) {
+        let task = match self.backend.adopt(
+            path.to_string(),
+            uid.clone(),
+            key,
+            now,
+            duplicate_of.cloned(),
+        ) {
             Ok(task) => task,
             Err(e) if is_held_write_error(&e) => {
                 let reason = held_write_reason(&e);
@@ -2034,26 +2127,6 @@ impl App {
             Err(e) => return Err(e.into()),
         };
         self.index.bump_high_water(&self.project, next)?;
-        // `Backend::adopt` stamps uid, key and timestamps and nothing else,
-        // so the breadcrumb needs its own write. Second `put` rather than a
-        // wider `adopt` signature: `adopt` is a foreign-language trait
-        // method (§3) and this is the only caller that has anything to
-        // record.
-        if let Some(source) = duplicate_of {
-            task.possible_duplicate_of = Some(source.clone());
-            if let Err(e) = self.backend.put(task.clone(), None, PutOptions::default()) {
-                if is_held_write_error(&e) {
-                    let reason = held_write_reason(&e);
-                    report.held_write_adoptions += 1;
-                    report.held_writes.push(HeldWrite {
-                        path: path.to_string(),
-                        reason,
-                    });
-                    return Ok(false);
-                }
-                return Err(e.into());
-            }
-        }
 
         entries.push(IndexEntry {
             uid,
@@ -2098,9 +2171,17 @@ impl App {
             .iter()
             .filter_map(|o| o.uid.as_ref())
             .collect();
+        let incomplete_paths: std::collections::BTreeSet<&str> = snap
+            .unreadable
+            .iter()
+            .chain(snap.unmaterialised.iter())
+            .map(String::as_str)
+            .collect();
         let observed_known = all_known
-            .keys()
-            .filter(|u| observed_uids.contains(u))
+            .iter()
+            .filter(|(u, (_, _, path))| {
+                observed_uids.contains(u) || incomplete_paths.contains(path.as_str())
+            })
             .count();
         let unreadable_uid_paths: std::collections::BTreeSet<&str> = snap
             .observed
@@ -2114,7 +2195,7 @@ impl App {
         let mut missing = Vec::new();
         let mut damaged = Vec::new();
         for (uid, (key, title, path)) in all_known {
-            if observed_uids.contains(&uid) {
+            if observed_uids.contains(&uid) || incomplete_paths.contains(path.as_str()) {
                 continue;
             }
             let item = MissingTask {

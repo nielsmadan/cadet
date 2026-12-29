@@ -1,4 +1,4 @@
-use cadet_server::config::{Selection, Source, resolve_bind, select_source};
+use cadet_server::config::{Selection, Source, resolve_bind, select_source, startup_warnings};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -92,6 +92,21 @@ fn log_until_listening(child: &mut Child) -> String {
         .read_to_string(&mut log)
         .unwrap();
     panic!("the server stopped before listening: {log}");
+}
+
+fn listening_address(log: &str) -> std::net::SocketAddr {
+    let addr = log
+        .lines()
+        .find(|line| line.contains("cadet-server listening"))
+        .and_then(|line| {
+            line.split_whitespace()
+                .find_map(|token| token.strip_prefix("bind="))
+        })
+        .unwrap_or_else(|| panic!("missing bind address in log: {log}"))
+        .parse::<std::net::SocketAddr>()
+        .unwrap_or_else(|err| panic!("invalid bind address in log ({err}): {log}"));
+    assert_ne!(addr.port(), 0, "expected bound port in log: {log}");
+    addr
 }
 
 #[test]
@@ -291,17 +306,12 @@ fn projects_of_a_source_are_not_served_onward() {
 fn a_server_whose_launch_directory_was_removed_still_records_writes() {
     use std::io::Write;
     let machine = Machine::with_project();
-    let address = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
     let mut child = machine
         .command()
-        .env("PORT", address.port().to_string())
         .env("PATH", std::env::var_os("PATH").unwrap())
         .spawn()
         .unwrap();
-    log_until_listening(&mut child);
+    let address = listening_address(&log_until_listening(&mut child));
     std::fs::remove_dir(machine.path("cwd")).unwrap();
     let send = |method: &str, path: &str, body: &str| {
         let mut stream = std::net::TcpStream::connect(address).unwrap();
@@ -408,4 +418,339 @@ fn wildcards_and_exclusions_in_server_config_control_startup() {
         assert!(err.contains("server.toml"), "{err}");
         assert!(err.contains(entry), "{err}");
     }
+}
+
+#[cfg(unix)]
+struct ChildGuard(Child);
+
+#[cfg(unix)]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn send_sigterm(pid: u32) {
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "kill -TERM {pid} failed: {status}");
+}
+
+#[cfg(unix)]
+fn wait_for_exit(child: &mut Child, limit: std::time::Duration) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("cadet-server did not exit within {limit:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+fn get_healthz(addr: std::net::SocketAddr) -> String {
+    use std::io::Write;
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        stream,
+        "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_within_grace_with_a_half_sent_request_open() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let machine = Machine::new();
+    let db = machine.path("shutdown.db");
+    let mut child = ChildGuard(
+        machine
+            .command()
+            .args(["--db", db.to_str().unwrap(), "--bind", "127.0.0.1:0"])
+            .spawn()
+            .unwrap(),
+    );
+
+    let mut lines = BufReader::new(child.0.stdout.take().unwrap());
+    let mut log = String::new();
+    let mut listening = false;
+    while lines.read_line(&mut log).unwrap() > 0 {
+        if log.contains("cadet-server listening") {
+            listening = true;
+            break;
+        }
+    }
+    if !listening {
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut log)
+            .unwrap();
+        panic!("the server stopped before listening: {log}");
+    }
+    let addr = listening_address(&log);
+    let collector = std::thread::spawn(move || {
+        let mut rest = String::new();
+        let _ = lines.read_to_string(&mut rest);
+        rest
+    });
+
+    let mut stalled = std::net::TcpStream::connect(addr).unwrap();
+    stalled.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+    let health = get_healthz(addr);
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+
+    let started = Instant::now();
+    send_sigterm(child.0.id());
+    let status = wait_for_exit(&mut child.0, Duration::from_secs(10));
+    let elapsed = started.elapsed();
+    drop(stalled);
+
+    let tail = collector.join().unwrap();
+    let full_log = format!("{log}{tail}");
+    assert!(status.success(), "exit={status}, log:\n{full_log}");
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(9),
+        "expected shutdown around the 5s grace period, took {elapsed:?}\n{full_log}"
+    );
+    assert!(
+        full_log.contains("shutdown grace period elapsed"),
+        "expected grace-period warning in log:\n{full_log}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_exits_promptly_after_normal_request_completes() {
+    use std::time::{Duration, Instant};
+
+    let machine = Machine::new();
+    let db = machine.path("graceful.db");
+    let mut child = ChildGuard(
+        machine
+            .command()
+            .args(["--db", db.to_str().unwrap(), "--bind", "127.0.0.1:0"])
+            .spawn()
+            .unwrap(),
+    );
+    let addr = listening_address(&log_until_listening(&mut child.0));
+
+    let response = get_healthz(addr);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let started = Instant::now();
+    send_sigterm(child.0.id());
+    let status = wait_for_exit(&mut child.0, Duration::from_secs(4));
+    let elapsed = started.elapsed();
+    assert!(status.success(), "exit={status}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "idle shutdown took too long: {elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn three_hundred_half_open_connections_do_not_block_healthz() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    use std::io::Write;
+    use std::time::Duration;
+
+    let current = getrlimit(Resource::Nofile);
+    if current.maximum.is_some_and(|max| max < 512) {
+        return;
+    }
+    if current.current.is_some_and(|soft| soft < 512) {
+        let desired = current.maximum.map_or(1024, |max| 1024u64.min(max));
+        if setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(desired),
+                maximum: current.maximum,
+            },
+        )
+        .is_err()
+        {
+            return;
+        }
+    }
+
+    let machine = Machine::new();
+    let db = machine.path("half-open.db");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.env_clear()
+        .env("CADET_HOME", machine.path("home"))
+        .env("CADET_SERVER_TOKEN", "startup-test-token")
+        .env("NO_COLOR", "1")
+        .current_dir(machine.path("cwd"))
+        .args([
+            "-c",
+            "ulimit -Sn 256 && exec \"$@\"",
+            "_",
+            env!("CARGO_BIN_EXE_cadet-server"),
+            "--db",
+            db.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = ChildGuard(cmd.spawn().unwrap());
+    let log = log_until_listening(&mut child.0);
+    assert!(
+        log.contains("raised open-file soft limit"),
+        "expected server to raise soft limit from 256:\n{log}"
+    );
+    let addr = listening_address(&log);
+    let initial = get_healthz(addr);
+    assert!(initial.starts_with("HTTP/1.1 200"), "{initial}");
+
+    let mut half_open = Vec::with_capacity(300);
+    for _ in 0..300 {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+        half_open.push(stream);
+    }
+
+    let mut health = std::net::TcpStream::connect(addr).unwrap();
+    health
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        health,
+        "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut health_resp = String::new();
+    health.read_to_string(&mut health_resp).unwrap();
+    assert!(
+        health_resp.starts_with("HTTP/1.1 200"),
+        "healthz failed under 300 half-open connections: {health_resp}"
+    );
+
+    let body = r#"{"id":"qa","config_toml":"[project]\nid = \"qa\"\nname = \"QA\"\nprefix = \"QA\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"}"#;
+    let mut create = std::net::TcpStream::connect(addr).unwrap();
+    create
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        create,
+        "POST /v1/projects HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer startup-test-token\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut create_resp = String::new();
+    create.read_to_string(&mut create_resp).unwrap();
+    assert!(
+        create_resp.starts_with("HTTP/1.1 201"),
+        "write failed under 300 half-open connections: {create_resp}"
+    );
+
+    drop(half_open);
+    send_sigterm(child.0.id());
+    let status = wait_for_exit(&mut child.0, Duration::from_secs(4));
+    assert!(status.success(), "exit={status}");
+}
+
+#[test]
+fn startup_warnings_flag_short_tokens_and_non_loopback_binds() {
+    let loopback: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let loopback_v6: std::net::SocketAddr = "[::1]:8080".parse().unwrap();
+    let all_v4: std::net::SocketAddr = "0.0.0.0:8080".parse().unwrap();
+    let all_v6: std::net::SocketAddr = "[::]:8080".parse().unwrap();
+    let lan: std::net::SocketAddr = "192.0.2.10:8080".parse().unwrap();
+
+    assert!(startup_warnings(loopback, "0123456789abcdef").is_empty());
+    assert!(startup_warnings(loopback_v6, "0123456789abcdef").is_empty());
+
+    let short = startup_warnings(loopback, "x");
+    assert_eq!(short.len(), 1);
+    assert!(short[0].contains("shorter than 16 characters"), "{short:?}");
+
+    let fifteen = startup_warnings(loopback, "0123456789abcde");
+    assert_eq!(fifteen.len(), 1);
+    assert!(
+        fifteen[0].contains("shorter than 16 characters"),
+        "{fifteen:?}"
+    );
+
+    let multibyte = startup_warnings(loopback, "éééééééé");
+    assert_eq!(multibyte.len(), 1);
+    assert!(
+        multibyte[0].contains("shorter than 16 characters"),
+        "{multibyte:?}"
+    );
+
+    for addr in [all_v4, all_v6, lan] {
+        let exposed = startup_warnings(addr, "0123456789abcdef");
+        assert_eq!(exposed.len(), 1, "{addr}: {exposed:?}");
+        assert!(
+            exposed[0].contains("non-loopback address without TLS"),
+            "{addr}: {exposed:?}"
+        );
+    }
+
+    let both = startup_warnings(all_v4, "x");
+    assert_eq!(both.len(), 2);
+    assert!(
+        both.iter()
+            .any(|w| w.contains("shorter than 16 characters")),
+        "{both:?}"
+    );
+    assert!(
+        both.iter()
+            .any(|w| w.contains("non-loopback address without TLS")),
+        "{both:?}"
+    );
+}
+
+#[test]
+fn server_warns_at_startup_on_short_token() {
+    let machine = Machine::with_project();
+
+    let clean = machine.started(&[], &[]);
+    assert!(clean.contains("cadet-server listening"), "{clean}");
+    assert!(!clean.contains("shorter than 16 characters"), "{clean}");
+    assert!(
+        !clean.contains("non-loopback address without TLS"),
+        "{clean}"
+    );
+
+    let mut child = machine
+        .command()
+        .env("CADET_SERVER_TOKEN", "x")
+        .spawn()
+        .unwrap();
+    let short_log = log_until_listening(&mut child);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(
+        short_log.contains("shorter than 16 characters"),
+        "{short_log}"
+    );
+    assert!(
+        !short_log.contains("non-loopback address without TLS"),
+        "{short_log}"
+    );
 }

@@ -208,6 +208,49 @@ struct Change<'a> {
     new: &'a [Line<'a>],
 }
 
+#[derive(Clone, Copy)]
+struct RawHunk {
+    a_start: usize,
+    a_end: usize,
+    b_start: usize,
+    b_end: usize,
+}
+
+fn slide_hunks(base: &[Line<'_>], side: &[Line<'_>], hunks: Vec<RawHunk>) -> Vec<RawHunk> {
+    let mut out: Vec<RawHunk> = Vec::with_capacity(hunks.len());
+    for mut h in hunks.into_iter().rev() {
+        loop {
+            let limit = out.last().map_or(base.len(), |next| next.a_start);
+            if h.b_start == h.b_end {
+                while h.a_end < limit && base[h.a_start] == base[h.a_end] {
+                    h.a_start += 1;
+                    h.a_end += 1;
+                    h.b_start += 1;
+                    h.b_end += 1;
+                }
+            } else if h.a_start == h.a_end {
+                while h.a_end < limit && side[h.b_start] == base[h.a_end] {
+                    h.a_start += 1;
+                    h.a_end += 1;
+                    h.b_start += 1;
+                    h.b_end += 1;
+                }
+            }
+            if let Some(next) = out.pop_if(|next| h.a_end == next.a_start) {
+                h.a_end = next.a_end;
+                h.b_end = next.b_end;
+                if h.b_start == h.b_end || h.a_start == h.a_end {
+                    continue;
+                }
+            }
+            break;
+        }
+        out.push(h);
+    }
+    out.reverse();
+    out
+}
+
 fn diff_hunks<'a>(base: &[Line<'_>], side: &'a [Line<'a>]) -> Vec<Change<'a>> {
     let prefix = base.iter().zip(side).take_while(|(a, b)| a == b).count();
     let kept = base[prefix..]
@@ -225,102 +268,116 @@ fn diff_hunks<'a>(base: &[Line<'_>], side: &'a [Line<'a>]) -> Vec<Change<'a>> {
     if n == 0 && m == 0 {
         return Vec::new();
     }
-    if n == 0 || m == 0 {
-        return vec![Change {
-            start: prefix,
-            end: a_end,
-            new: b,
-        }];
-    }
+    let raw = if n == 0 || m == 0 {
+        vec![RawHunk {
+            a_start: prefix,
+            a_end,
+            b_start: prefix,
+            b_end,
+        }]
+    } else {
+        let max_d = MAX_DIFF_DISTANCE.min(n + m);
+        let offset = max_d as isize;
+        let mut v = vec![0isize; 2 * max_d + 1];
+        let mut trace: Vec<Vec<isize>> = Vec::new();
+        let mut found_d = None;
 
-    let max_d = MAX_DIFF_DISTANCE.min(n + m);
-    let offset = max_d as isize;
-    let mut v = vec![0isize; 2 * max_d + 1];
-    let mut trace: Vec<Vec<isize>> = Vec::new();
-    let mut found_d = None;
-
-    for d in 0..=max_d {
-        let di = d as isize;
-        for k in (-di..=di).step_by(2) {
-            let down = k == -di
-                || (k != di && v[(k - 1 + offset) as usize] < v[(k + 1 + offset) as usize]);
-            let mut x = if down {
-                v[(k + 1 + offset) as usize]
-            } else {
-                v[(k - 1 + offset) as usize] + 1
-            };
-            let mut y = x - k;
-            while x < n as isize && y < m as isize && a[x as usize] == b[y as usize] {
-                x += 1;
-                y += 1;
+        for d in 0..=max_d {
+            let di = d as isize;
+            for k in (-di..=di).step_by(2) {
+                let down = k == -di
+                    || (k != di && v[(k - 1 + offset) as usize] < v[(k + 1 + offset) as usize]);
+                let mut x = if down {
+                    v[(k + 1 + offset) as usize]
+                } else {
+                    v[(k - 1 + offset) as usize] + 1
+                };
+                let mut y = x - k;
+                while x < n as isize && y < m as isize && a[x as usize] == b[y as usize] {
+                    x += 1;
+                    y += 1;
+                }
+                v[(k + offset) as usize] = x;
+                if x >= n as isize && y >= m as isize {
+                    found_d = Some(d);
+                    break;
+                }
             }
-            v[(k + offset) as usize] = x;
-            if x >= n as isize && y >= m as isize {
-                found_d = Some(d);
+            if found_d.is_some() {
                 break;
             }
+            trace.push(v[(max_d - d)..=(max_d + d)].to_vec());
         }
-        if found_d.is_some() {
-            break;
-        }
-        trace.push(v[(max_d - d)..=(max_d + d)].to_vec());
-    }
 
-    let Some(final_d) = found_d else {
-        return vec![Change {
-            start: prefix,
-            end: a_end,
-            new: b,
-        }];
+        if let Some(final_d) = found_d {
+            let mut eq_blocks: Vec<(usize, usize, usize, usize)> = Vec::new();
+            let mut x = n as isize;
+            let mut y = m as isize;
+            for d in (1..=final_d).rev() {
+                let di = d as isize;
+                let prev = &trace[d - 1];
+                let prev_off = (d - 1) as isize;
+                let k = x - y;
+                let down = k == -di
+                    || (k != di
+                        && prev[(k - 1 + prev_off) as usize] < prev[(k + 1 + prev_off) as usize]);
+                let prev_k = if down { k + 1 } else { k - 1 };
+                let prev_x = prev[(prev_k + prev_off) as usize];
+                let x_mid = if down { prev_x } else { prev_x + 1 };
+                let y_mid = x_mid - k;
+                if x > x_mid {
+                    eq_blocks.push((x_mid as usize, x as usize, y_mid as usize, y as usize));
+                }
+                x = prev_x;
+                y = prev_x - prev_k;
+            }
+            if x > 0 {
+                eq_blocks.push((0, x as usize, 0, y as usize));
+            }
+            eq_blocks.reverse();
+
+            let mut hunks = Vec::new();
+            let mut cur_a = 0;
+            let mut cur_b = 0;
+            for (ea_start, ea_end, eb_start, eb_end) in eq_blocks {
+                if cur_a < ea_start || cur_b < eb_start {
+                    hunks.push(RawHunk {
+                        a_start: prefix + cur_a,
+                        a_end: prefix + ea_start,
+                        b_start: prefix + cur_b,
+                        b_end: prefix + eb_start,
+                    });
+                }
+                cur_a = ea_end;
+                cur_b = eb_end;
+            }
+            if cur_a < n || cur_b < m {
+                hunks.push(RawHunk {
+                    a_start: prefix + cur_a,
+                    a_end: prefix + n,
+                    b_start: prefix + cur_b,
+                    b_end: prefix + m,
+                });
+            }
+            hunks
+        } else {
+            vec![RawHunk {
+                a_start: prefix,
+                a_end,
+                b_start: prefix,
+                b_end,
+            }]
+        }
     };
 
-    let mut eq_blocks: Vec<(usize, usize, usize, usize)> = Vec::new();
-    let mut x = n as isize;
-    let mut y = m as isize;
-    for d in (1..=final_d).rev() {
-        let di = d as isize;
-        let prev = &trace[d - 1];
-        let prev_off = (d - 1) as isize;
-        let k = x - y;
-        let down = k == -di
-            || (k != di && prev[(k - 1 + prev_off) as usize] < prev[(k + 1 + prev_off) as usize]);
-        let prev_k = if down { k + 1 } else { k - 1 };
-        let prev_x = prev[(prev_k + prev_off) as usize];
-        let x_mid = if down { prev_x } else { prev_x + 1 };
-        let y_mid = x_mid - k;
-        if x > x_mid {
-            eq_blocks.push((x_mid as usize, x as usize, y_mid as usize, y as usize));
-        }
-        x = prev_x;
-        y = prev_x - prev_k;
-    }
-    if x > 0 {
-        eq_blocks.push((0, x as usize, 0, y as usize));
-    }
-    eq_blocks.reverse();
-
-    let mut hunks = Vec::new();
-    let mut cur_a = 0;
-    let mut cur_b = 0;
-    for (ea_start, ea_end, eb_start, eb_end) in eq_blocks {
-        if cur_a < ea_start || cur_b < eb_start {
-            hunks.push(Change {
-                start: prefix + cur_a,
-                end: prefix + ea_start,
-                new: &b[cur_b..eb_start],
-            });
-        }
-        cur_a = ea_end;
-        cur_b = eb_end;
-    }
-    if cur_a < n || cur_b < m {
-        hunks.push(Change {
-            start: prefix + cur_a,
-            end: prefix + n,
-            new: &b[cur_b..m],
-        });
-    }
-    hunks
+    slide_hunks(base, side, raw)
+        .into_iter()
+        .map(|h| Change {
+            start: h.a_start,
+            end: h.a_end,
+            new: &side[h.b_start..h.b_end],
+        })
+        .collect()
 }
 
 fn merge_text(base: &str, current: &str, edited: &str, eol: &str) -> Option<String> {
@@ -983,6 +1040,99 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn simultaneous_deletion_of_repeated_text_line_keeps_two_of_three() {
+        let base = "a\nsep1\nx\nx\nx\nsep2\nb\n";
+        let theirs = "A\nsep1\nx\nx\nsep2\nb\n";
+        let mine = "a\nsep1\nx\nx\nsep2\nB\n";
+        let expected = "A\nsep1\nx\nx\nsep2\nB\n";
+        assert_eq!(
+            merge_text(base, theirs, mine, "\n").as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            merge_text(base, mine, theirs, "\n").as_deref(),
+            Some(expected)
+        );
+
+        let base_edges = "a\nx\nx\nx\nb\n";
+        let theirs_edges = "TOP\na\nx\nx\nb\n";
+        let mine_edges = "a\nx\nx\nb\nBOT\n";
+        let expected_edges = "TOP\na\nx\nx\nb\nBOT\n";
+        assert_eq!(
+            merge_text(base_edges, theirs_edges, mine_edges, "\n").as_deref(),
+            Some(expected_edges)
+        );
+        assert_eq!(
+            merge_text(base_edges, mine_edges, theirs_edges, "\n").as_deref(),
+            Some(expected_edges)
+        );
+
+        let base_adj = "a\nsep\nx\nx\nx\nb\n";
+        let theirs_adj = "A\nsep\nx\nx\nb\n";
+        let mine_adj = "a\nsep\nx\nx\nB\n";
+        assert_eq!(merge_text(base_adj, theirs_adj, mine_adj, "\n"), None);
+        assert_eq!(merge_text(base_adj, mine_adj, theirs_adj, "\n"), None);
+    }
+
+    #[test]
+    fn simultaneous_deletion_of_repeated_blank_line_keeps_two_of_three() {
+        let base = "a\nsep1\n\n\n\nsep2\nb\n";
+        let theirs = "A\nsep1\n\n\nsep2\nb\n";
+        let mine = "a\nsep1\n\n\nsep2\nB\n";
+        let expected = "A\nsep1\n\n\nsep2\nB\n";
+        assert_eq!(
+            merge_text(base, theirs, mine, "\n").as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            merge_text(base, mine, theirs, "\n").as_deref(),
+            Some(expected)
+        );
+
+        let base_edges = "a\n\n\n\nb\n";
+        let theirs_edges = "TOP\na\n\n\nb\n";
+        let mine_edges = "a\n\n\nb\nBOT\n";
+        let expected_edges = "TOP\na\n\n\nb\nBOT\n";
+        assert_eq!(
+            merge_text(base_edges, theirs_edges, mine_edges, "\n").as_deref(),
+            Some(expected_edges)
+        );
+        assert_eq!(
+            merge_text(base_edges, mine_edges, theirs_edges, "\n").as_deref(),
+            Some(expected_edges)
+        );
+    }
+
+    #[test]
+    fn simultaneous_insertion_of_repeated_line_keeps_one_added_line() {
+        let base = "a\nsep1\nx\nx\nsep2\nb\n";
+        let theirs = "A\nsep1\nx\nx\nx\nsep2\nb\n";
+        let mine = "a\nsep1\nx\nx\nx\nsep2\nB\n";
+        let expected = "A\nsep1\nx\nx\nx\nsep2\nB\n";
+        assert_eq!(
+            merge_text(base, theirs, mine, "\n").as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            merge_text(base, mine, theirs, "\n").as_deref(),
+            Some(expected)
+        );
+
+        let base_blank = "a\nsep1\n\n\nsep2\nb\n";
+        let theirs_blank = "A\nsep1\n\n\n\nsep2\nb\n";
+        let mine_blank = "a\nsep1\n\n\n\nsep2\nB\n";
+        let expected_blank = "A\nsep1\n\n\n\nsep2\nB\n";
+        assert_eq!(
+            merge_text(base_blank, theirs_blank, mine_blank, "\n").as_deref(),
+            Some(expected_blank)
+        );
+        assert_eq!(
+            merge_text(base_blank, mine_blank, theirs_blank, "\n").as_deref(),
+            Some(expected_blank)
         );
     }
 }

@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_TOMBSTONE_RETENTION_SECS: u64 = 2_592_000;
 pub const LEGACY_DB: &str = "cadet.db";
+pub const MIN_RECOMMENDED_TOKEN_LEN: usize = 16;
 const DEFAULT_PORT: &str = "8080";
 
 #[derive(Parser)]
 #[command(name = "cadet-server", version = env!("CADET_VERSION"))]
 pub struct Cli {
+    /// Socket address to listen on (defaults to 127.0.0.1 for configured projects, or 0.0.0.0 for standalone --db, on $PORT or 8080)
     #[arg(long, env = "CADET_SERVER_BIND")]
     pub bind: Option<String>,
     /// Serve a standalone database instead of this machine's projects
@@ -24,12 +26,14 @@ pub struct Cli {
     /// machine can read an option with `ps`
     #[arg(long, env = "CADET_SERVER_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
+    /// Seconds a standalone database keeps delete tombstones before pruning (0 retains forever)
     #[arg(
         long,
         env = "CADET_TOMBSTONE_RETENTION_SECS",
         default_value_t = DEFAULT_TOMBSTONE_RETENTION_SECS
     )]
     pub tombstone_retention_secs: u64,
+    /// Maximum request body size in bytes (must be > 0)
     #[arg(
         long,
         env = "CADET_MAX_BODY_BYTES",
@@ -222,4 +226,21 @@ pub fn resolve_bind(
     };
     raw.parse::<SocketAddr>()
         .map_err(|e| format!("invalid bind address `{raw}`: {e}"))
+}
+
+pub fn startup_warnings(bind: SocketAddr, token: &str) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    if token.chars().count() < MIN_RECOMMENDED_TOKEN_LEN {
+        warnings.push(
+            "CADET_SERVER_TOKEN (or --token) is shorter than 16 characters — use a longer random \
+             token",
+        );
+    }
+    if !bind.ip().is_loopback() {
+        warnings.push(
+            "bound to a non-loopback address without TLS — terminate TLS at a reverse proxy or \
+             restrict network access",
+        );
+    }
+    warnings
 }

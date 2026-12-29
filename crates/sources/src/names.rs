@@ -200,6 +200,10 @@ impl ProjectNames {
                 left: keys(left),
                 cause: Box::new(self.display_error(*cause)),
             },
+            AppError::RefreshWriteFailed { renumbered, cause } => AppError::RefreshWriteFailed {
+                renumbered: keys(renumbered),
+                cause: Box::new(self.display_error(*cause)),
+            },
             other => other,
         }
     }

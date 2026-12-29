@@ -1,8 +1,7 @@
 use cadet_registry::{Project, Registry};
 use std::path::{Component, Path, PathBuf};
 
-/// Why a project was selected. The CLI prints a note only for `Dir`, so
-/// everyone not using directory patterns sees exactly what they saw before.
+/// Why a project was selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     Flag,

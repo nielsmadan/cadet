@@ -79,12 +79,12 @@ fn were(paths: &[String]) -> String {
 }
 
 pub(crate) fn shown_time(at: &jiff::Timestamp) -> String {
-    at.to_zoned(jiff::tz::TimeZone::system())
+    at.to_zoned_datetime(jiff::tz::TimeZone::system())
         .strftime("%Y-%m-%d %H:%M:%S")
         .to_string()
 }
 
-fn timestamp(seconds: i64) -> jiff::Timestamp {
+pub(crate) fn timestamp(seconds: i64) -> jiff::Timestamp {
     jiff::Timestamp::from_second(seconds).unwrap_or_default()
 }
 
@@ -121,6 +121,7 @@ const SNAPSHOT_HEADER: &str = "cadet-snapshot";
 const COMMAND_HEADER: &str = "cadet-command";
 const WRITE_HEADER: &str = "cadet-write";
 const TRANSFER_HEADER: &str = "cadet-transfer";
+pub(crate) const UNDOES_HEADER: &str = "cadet-undoes";
 const PENDING_FILE: &str = "cadet-pending";
 // What `git rev-parse --local-env-vars` lists, and the pathspec switches: a Git hook that runs
 // cadet sets some of them for its own repository.
@@ -159,14 +160,15 @@ enum Entry<'a> {
     },
 }
 
-struct Commit {
-    parent: Option<String>,
-    snapshot: bool,
-    command: Option<String>,
-    write: Option<String>,
-    transfer: Option<String>,
-    at: i64,
-    message: String,
+pub(crate) struct Commit {
+    pub(crate) parent: Option<String>,
+    pub(crate) snapshot: bool,
+    pub(crate) command: Option<String>,
+    pub(crate) write: Option<String>,
+    pub(crate) transfer: Option<String>,
+    pub(crate) undoes: Option<String>,
+    pub(crate) at: i64,
+    pub(crate) message: String,
 }
 
 impl Commit {
@@ -180,13 +182,13 @@ impl Commit {
 }
 
 #[derive(Clone, PartialEq)]
-struct Blob {
-    mode: String,
-    id: String,
+pub(crate) struct Blob {
+    pub(crate) mode: String,
+    pub(crate) id: String,
 }
 
 // What each file held at one point in the history; `None` is a file that did not exist.
-type Files = BTreeMap<String, Option<Blob>>;
+pub(crate) type Files = BTreeMap<String, Option<Blob>>;
 
 struct Operation {
     id: String,
@@ -216,7 +218,7 @@ impl Drop for PrivateIndex {
 }
 
 // Files read back in full, ready to be put in the project folder; `None` is a file to remove.
-type Contents = BTreeMap<String, Option<Content>>;
+pub(crate) type Contents = BTreeMap<String, Option<Content>>;
 
 /// One recorded change, checked and ready to be undone.
 pub struct Undo {
@@ -257,7 +259,7 @@ impl Undo {
     }
 }
 
-fn bytes_of(content: Option<&Option<Content>>) -> Option<&[u8]> {
+pub(crate) fn bytes_of(content: Option<&Option<Content>>) -> Option<&[u8]> {
     Some(content?.as_ref()?.bytes.as_slice())
 }
 
@@ -466,7 +468,7 @@ impl GitNet {
 
     // `None` is a history without commits. Git answers the same for one it cannot read, so that
     // is told apart here.
-    fn head(&self) -> Result<Option<String>, GitError> {
+    pub(crate) fn head(&self) -> Result<Option<String>, GitError> {
         let args = ["rev-parse", "--verify", "-q", "HEAD"];
         let out = self.call(None, "", &args)?;
         if out.status.success() {
@@ -485,7 +487,7 @@ impl GitNet {
 
     // The project path must still lead to the work tree, and the work tree must still be the
     // folder the history was chosen for.
-    fn check_folder(&self) -> Result<(), GitError> {
+    pub(crate) fn check_folder(&self) -> Result<(), GitError> {
         let Some(Binding { configured, source }) = &self.binding else {
             return Ok(());
         };
@@ -501,7 +503,7 @@ impl GitNet {
         Ok(())
     }
 
-    fn open_folder(&self) -> Result<Folder, GitError> {
+    pub(crate) fn open_folder(&self) -> Result<Folder, GitError> {
         let unopened = |e: std::io::Error| GitError::Unopened {
             folder: self.work_tree.clone(),
             reason: e.to_string(),
@@ -723,7 +725,7 @@ impl GitNet {
     }
 
     // What earlier commands left, with a change that was cut off counted as unrecorded.
-    fn left_behind(&self) -> Pending {
+    pub(crate) fn left_behind(&self) -> Pending {
         let mut pending = self.pending.load();
         if let Some(mark) = pending.writing.take()
             && mark.may_have_happened()
@@ -757,13 +759,41 @@ impl GitNet {
 
     // Keeps files that something other than an operation rewrote, so that their text can be found
     // in the history and stays out of the next operation.
-    pub(crate) fn record_rewritten(&self, names: &[String]) -> Result<(), GitError> {
-        let paths: Vec<String> = names
-            .iter()
-            .map(|name| self.work_tree.join(name).display().to_string())
-            .collect();
-        self.record(Entry::Snapshot, "snapshot after reconcile", &paths)?;
-        Ok(())
+    pub(crate) fn record_before_reconcile(&self, names: &[String]) -> Vec<(Vec<String>, GitError)> {
+        self.record_reconcile_snapshot("snapshot before reconcile", names)
+    }
+
+    pub(crate) fn record_rewritten(&self, names: &[String]) -> Vec<(Vec<String>, GitError)> {
+        self.record_reconcile_snapshot("snapshot after reconcile", names)
+    }
+
+    fn record_reconcile_snapshot(
+        &self,
+        message: &str,
+        names: &[String],
+    ) -> Vec<(Vec<String>, GitError)> {
+        let mut regular_names = Vec::new();
+        let mut regular_paths = Vec::new();
+        let mut errors = Vec::new();
+        for name in names {
+            let full = self.spelled_as_work_tree(absolute(self.work_tree.join(name)));
+            match stored(&self.work_tree, &full, name) {
+                Ok(Stored::Link(_)) | Err(GitError::Linked(_)) => {
+                    errors.push((Vec::new(), GitError::Linked(name.clone())));
+                }
+                Ok(_) => {
+                    regular_names.push(name.clone());
+                    regular_paths.push(full.display().to_string());
+                }
+                Err(err) => errors.push((Vec::new(), err)),
+            }
+        }
+        if !regular_paths.is_empty()
+            && let Err(err) = self.record(Entry::Snapshot, message, &regular_paths)
+        {
+            errors.push((regular_names, err));
+        }
+        errors
     }
 
     fn record(
@@ -965,25 +995,114 @@ impl GitNet {
         Ok(())
     }
 
-    fn read_commit(&self, id: &str) -> Result<Commit, GitError> {
+    pub(crate) fn read_commit(&self, id: &str) -> Result<Commit, GitError> {
         let raw = self.run(&["cat-file", "commit", id])?;
-        let (headers, message) = raw.split_once("\n\n").unwrap_or((&raw, ""));
-        let header = |name: &str| {
-            headers
-                .lines()
-                .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
-                .map(str::to_owned)
-        };
-        let at = header("committer").and_then(|who| who.rsplit(' ').nth(1)?.parse().ok());
-        Ok(Commit {
-            parent: header("parent"),
-            snapshot: header(SNAPSHOT_HEADER).is_some(),
-            command: header(COMMAND_HEADER),
-            write: header(WRITE_HEADER),
-            transfer: header(TRANSFER_HEADER),
-            at: at.unwrap_or_default(),
-            message: message.trim_end().to_owned(),
-        })
+        Ok(parse_commit(&raw))
+    }
+
+    pub(crate) fn read_commit_chain(&self, head: &str) -> Result<Vec<(String, Commit)>, GitError> {
+        let listed = self.run(&["rev-list", "--first-parent", "--reverse", head])?;
+        let ids: Vec<String> = listed
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let args = ["cat-file", "--batch"];
+        let wanted: String = ids.iter().map(|id| format!("{id}\n")).collect();
+        let found = self.run_for_bytes(None, &wanted, &args)?;
+        let mut rest = found.as_slice();
+        ids.into_iter()
+            .map(|id| {
+                let bytes =
+                    next_object(&mut rest, &id, "commit").ok_or_else(|| GitError::Failed {
+                        args: args.map(str::to_owned).to_vec(),
+                        stderr: format!("commit {id} cannot be read"),
+                    })?;
+                let raw = String::from_utf8_lossy(bytes);
+                Ok((id, parse_commit(&raw)))
+            })
+            .collect()
+    }
+
+    pub(crate) fn diffs_range(
+        &self,
+        parent_of_first: &str,
+        head: &str,
+    ) -> Result<BTreeMap<String, (Files, Files)>, GitError> {
+        let range = format!("{parent_of_first}..{head}");
+        let raw = self.run(&[
+            "log",
+            "--first-parent",
+            "-m",
+            "--reverse",
+            "--raw",
+            "-z",
+            "--no-abbrev",
+            "--no-renames",
+            "--format=%x1e%H",
+            &range,
+        ])?;
+        let tokens: Vec<&str> = raw.split_terminator('\0').collect();
+        let mut diffs: BTreeMap<String, (Files, Files)> = BTreeMap::new();
+        let mut current: Option<String> = None;
+        let mut i = 0;
+        while i < tokens.len() {
+            let trimmed = tokens[i].trim_start_matches('\n');
+            if let Some(id) = trimmed.strip_prefix('\x1e') {
+                current = Some(id.to_owned());
+                diffs.entry(id.to_owned()).or_default();
+                i += 1;
+                continue;
+            }
+            let Some(commit_id) = current.as_deref() else {
+                i += 1;
+                continue;
+            };
+            let Some(rest) = trimmed.strip_prefix(':') else {
+                i += 1;
+                continue;
+            };
+            let Some(path) = tokens.get(i + 1) else {
+                break;
+            };
+            let words: Vec<&str> = rest.split(' ').collect();
+            if let [old_mode, new_mode, old, new, ..] = words[..] {
+                let entry = diffs.entry(commit_id.to_owned()).or_default();
+                entry
+                    .0
+                    .insert((*path).to_owned(), parse_blob(old_mode, old));
+                entry
+                    .1
+                    .insert((*path).to_owned(), parse_blob(new_mode, new));
+            }
+            i += 2;
+        }
+        Ok(diffs)
+    }
+
+    pub(crate) fn read_blobs(
+        &self,
+        ids: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, Vec<u8>>, GitError> {
+        if ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let args = ["cat-file", "--batch"];
+        let wanted: String = ids.iter().map(|id| format!("{id}\n")).collect();
+        let found = self.run_for_bytes(None, &wanted, &args)?;
+        let mut rest = found.as_slice();
+        ids.iter()
+            .map(|id| {
+                let bytes = next_blob(&mut rest, id).ok_or_else(|| GitError::Failed {
+                    args: args.map(str::to_owned).to_vec(),
+                    stderr: format!("blob {id} cannot be read"),
+                })?;
+                Ok((id.clone(), bytes.to_vec()))
+            })
+            .collect()
     }
 
     fn latest(&self, from: &str, marks: &[Mark]) -> Result<Latest, GitError> {
@@ -1029,7 +1148,7 @@ impl GitNet {
     }
 
     // Leaves a mark without a place if its commit is no longer part of the history.
-    fn placed(&self, marks: &[Mark], head: &str) -> Result<Vec<Mark>, GitError> {
+    pub(crate) fn placed(&self, marks: &[Mark], head: &str) -> Result<Vec<Mark>, GitError> {
         marks
             .iter()
             .map(|mark| {
@@ -1045,7 +1164,11 @@ impl GitNet {
             .collect()
     }
 
-    fn files_changed(&self, before: &str, after: &str) -> Result<(Files, Files), GitError> {
+    pub(crate) fn files_changed(
+        &self,
+        before: &str,
+        after: &str,
+    ) -> Result<(Files, Files), GitError> {
         let changes = self.run(&[
             "diff-tree",
             "-r",
@@ -1057,13 +1180,6 @@ impl GitNet {
             after,
         ])?;
         let changes: Vec<&str> = changes.split_terminator('\0').collect();
-        let blob = |mode: &str, id: &str| {
-            let exists = mode.bytes().any(|digit| digit != b'0');
-            exists.then(|| Blob {
-                mode: mode.to_owned(),
-                id: id.to_owned(),
-            })
-        };
         Ok(changes
             .as_chunks::<2>()
             .0
@@ -1075,14 +1191,14 @@ impl GitNet {
                 };
                 let path = path.to_string();
                 Some((
-                    (path.clone(), blob(old_mode, old)),
-                    (path, blob(new_mode, new)),
+                    (path.clone(), parse_blob(old_mode, old)),
+                    (path, parse_blob(new_mode, new)),
                 ))
             })
             .unzip())
     }
 
-    fn files_at(&self, commit: &str, wanted: &Files) -> Result<Files, GitError> {
+    pub(crate) fn files_at(&self, commit: &str, wanted: &Files) -> Result<Files, GitError> {
         let mut args = vec!["ls-tree", "-r", "-z", "--full-tree", commit, "--"];
         args.extend(wanted.keys().map(String::as_str));
         let listed = self.run(&args)?;
@@ -1100,6 +1216,10 @@ impl GitNet {
             .keys()
             .map(|path| (path.clone(), listed.remove(path.as_str())))
             .collect())
+    }
+
+    pub(crate) fn repo_dir(&self) -> &Path {
+        &self.repo_dir
     }
 
     pub(crate) fn work_tree(&self) -> &Path {
@@ -1281,7 +1401,7 @@ impl GitNet {
         Ok(())
     }
 
-    fn read_back(&self, files: &Files) -> Result<Contents, GitError> {
+    pub(crate) fn read_back(&self, files: &Files) -> Result<Contents, GitError> {
         let args = ["cat-file", "--batch"];
         let wanted: String = files
             .values()
@@ -1313,19 +1433,54 @@ impl GitNet {
     }
 }
 
+fn parse_commit(raw: &str) -> Commit {
+    let (headers, message) = raw.split_once("\n\n").unwrap_or((raw, ""));
+    let header = |name: &str| {
+        headers
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+            .map(str::to_owned)
+    };
+    let at = header("committer").and_then(|who| who.rsplit(' ').nth(1)?.parse().ok());
+    Commit {
+        parent: header("parent"),
+        snapshot: header(SNAPSHOT_HEADER).is_some(),
+        command: header(COMMAND_HEADER),
+        write: header(WRITE_HEADER),
+        transfer: header(TRANSFER_HEADER),
+        undoes: header(UNDOES_HEADER),
+        at: at.unwrap_or_default(),
+        message: message.trim_end().to_owned(),
+    }
+}
+
+fn parse_blob(mode: &str, id: &str) -> Option<Blob> {
+    let exists = mode.bytes().any(|digit| digit != b'0');
+    exists.then(|| Blob {
+        mode: mode.to_owned(),
+        id: id.to_owned(),
+    })
+}
+
 // One answer of `git cat-file --batch`: a line with the ID, type and size, then the contents.
-fn next_blob<'a>(rest: &mut &'a [u8], id: &str) -> Option<&'a [u8]> {
+fn next_object<'a>(rest: &mut &'a [u8], id: &str, kind: &str) -> Option<&'a [u8]> {
     let end = rest.iter().position(|byte| *byte == b'\n')?;
     let about = std::str::from_utf8(&rest[..end]).ok()?;
     let size: usize = about
         .strip_prefix(id)?
-        .strip_prefix(" blob ")?
+        .strip_prefix(' ')?
+        .strip_prefix(kind)?
+        .strip_prefix(' ')?
         .parse()
         .ok()?;
     let start = end + 1;
     let bytes = rest.get(start..start.checked_add(size)?)?;
     *rest = rest.get(start + size + 1..)?;
     Some(bytes)
+}
+
+fn next_blob<'a>(rest: &mut &'a [u8], id: &str) -> Option<&'a [u8]> {
+    next_object(rest, id, "blob")
 }
 
 fn put_one(folder: &Folder, path: &str, content: Option<&Content>) -> Result<(), GitError> {
@@ -1336,7 +1491,7 @@ fn put_one(folder: &Folder, path: &str, content: Option<&Content>) -> Result<(),
     done.map_err(|e| failed_with(&[what, path], e.to_string().as_bytes()))
 }
 
-fn read_current<'a>(
+pub(crate) fn read_current<'a>(
     folder: &Folder,
     paths: impl Iterator<Item = &'a String>,
 ) -> Result<Contents, GitError> {
@@ -1477,8 +1632,11 @@ fn quoted(path: &Path) -> String {
     line + "\"\n"
 }
 
-// Everything that can be known to fail is found here, before the first file changes.
-fn check_undo(folder: &Folder, files: &Files, recorded: &Files) -> Result<(), GitError> {
+pub(crate) fn check_undo_paths(
+    folder: &Folder,
+    files: &Files,
+    recorded: &Files,
+) -> Result<(), GitError> {
     let blocked = |path: &str, reason: String| GitError::Blocked {
         path: path.to_owned(),
         reason,
@@ -1493,6 +1651,16 @@ fn check_undo(folder: &Folder, files: &Files, recorded: &Files) -> Result<(), Gi
             Err(e) => return Err(blocked(path, e.to_string())),
         }
     }
+    Ok(())
+}
+
+// Everything that can be known to fail is found here, before the first file changes.
+fn check_undo(folder: &Folder, files: &Files, recorded: &Files) -> Result<(), GitError> {
+    check_undo_paths(folder, files, recorded)?;
+    let blocked = |path: &str, reason: String| GitError::Blocked {
+        path: path.to_owned(),
+        reason,
+    };
     let mut tried = BTreeSet::new();
     files
         .keys()
@@ -2082,5 +2250,36 @@ mod tests {
 
         g.undo().unwrap();
         assert!(!g.can_undo());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_snapshot_preserves_stored_errors_and_records_regular_files_in_mixed_batch() {
+        let (_repo, tree, g) = setup();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target.md");
+        std::fs::write(&target, "---\nstate: todo\n---\n").unwrap();
+
+        let regular = b"---\nstate: todo\n---\nregular bytes\n";
+        std::fs::write(tree.path().join("regular.md"), regular).unwrap();
+        std::os::unix::fs::symlink(&target, tree.path().join("link1.md")).unwrap();
+        std::os::unix::fs::symlink(&target, tree.path().join("link2.md")).unwrap();
+        std::fs::create_dir(tree.path().join("folder.md")).unwrap();
+
+        let errors = g.record_before_reconcile(&[
+            "regular.md".into(),
+            "link1.md".into(),
+            "link2.md".into(),
+            "folder.md".into(),
+        ]);
+
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(matches!(&errors[0].1, GitError::Linked(p) if p == "link1.md"));
+        assert!(matches!(&errors[1].1, GitError::Linked(p) if p == "link2.md"));
+        assert!(matches!(&errors[2].1, GitError::NoFile(msg) if msg.contains("folder.md")));
+        assert!(errors.iter().all(|(names, _)| names.is_empty()));
+
+        let saved = g.run(&["show", "HEAD:regular.md"]).unwrap();
+        assert_eq!(saved.as_bytes(), regular);
     }
 }

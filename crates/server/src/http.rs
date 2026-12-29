@@ -19,15 +19,18 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tower_http::trace::TraceLayer;
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct AppState {
     pub storage: Arc<dyn Storage>,
     pub token: Arc<str>,
     pub max_body_bytes: usize,
+    pub body_read_timeout: Duration,
 }
 
 impl AppState {
@@ -36,7 +39,13 @@ impl AppState {
             storage,
             token: Arc::from(token),
             max_body_bytes,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
         }
+    }
+
+    pub fn with_body_read_timeout(mut self, timeout: Duration) -> Self {
+        self.body_read_timeout = timeout;
+        self
     }
 }
 
@@ -141,21 +150,35 @@ where
 
         let mut body = req.into_body();
         let mut buf = Vec::new();
-        while let Some(frame) =
-            std::future::poll_fn(|cx| HttpBody::poll_frame(Pin::new(&mut body), cx)).await
-        {
-            let frame = frame.map_err(|_| {
-                ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    ErrorCode::BadRequest,
-                    "failed to read request body",
-                )
-            })?;
-            if let Ok(chunk) = frame.into_data() {
-                if buf.len().saturating_add(chunk.len()) > limit {
-                    return Err(payload_too_large(limit));
+        let read_all = async {
+            while let Some(frame) =
+                std::future::poll_fn(|cx| HttpBody::poll_frame(Pin::new(&mut body), cx)).await
+            {
+                let frame = frame.map_err(|_| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        ErrorCode::BadRequest,
+                        "failed to read request body",
+                    )
+                })?;
+                if let Ok(chunk) = frame.into_data() {
+                    if buf.len().saturating_add(chunk.len()) > limit {
+                        return Err(payload_too_large(limit));
+                    }
+                    buf.extend_from_slice(&chunk);
                 }
-                buf.extend_from_slice(&chunk);
+            }
+            Ok(())
+        };
+        match tokio::time::timeout(state.body_read_timeout, read_all).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(ApiError::new(
+                    StatusCode::REQUEST_TIMEOUT,
+                    ErrorCode::BadRequest,
+                    "request body timed out",
+                ));
             }
         }
 

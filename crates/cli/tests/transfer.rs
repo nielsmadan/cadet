@@ -1,4 +1,7 @@
+mod shared;
+
 use serde_json::Value;
+use shared::isolate;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Barrier};
@@ -18,11 +21,10 @@ impl Home {
 
     fn run_bin(&self, bin: &Path, project: Option<&str>, args: &[&str]) -> Output {
         let mut cmd = Command::new(bin);
+        isolate(&mut cmd);
         cmd.env("CADET_HOME", self.dir.path())
             .env("HOME", self.root.path())
-            .env("XDG_CONFIG_HOME", self.root.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1");
+            .env("XDG_CONFIG_HOME", self.root.path());
         if let Some(p) = project {
             cmd.args(["--project", p]);
         }
