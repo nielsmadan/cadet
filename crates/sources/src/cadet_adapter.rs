@@ -3,7 +3,9 @@ use crate::adapter::{
     ProjectAccess, SourceAdapter, SourceBackend, SourceConnection, SourceDiscovery,
 };
 use crate::{SourceError, credentials};
-use cadet_backend_remote::{RemoteBackend, RemoteServer, StorageKind};
+use cadet_backend_remote::{
+    RemoteBackend, RemoteIdentity, RemoteServer, RemoteUndoOutcome, RemoteUndoPreview, StorageKind,
+};
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, ProjectConfig, PutOptions, RemoteTransferLookup,
     Revision, ScanSubTaskMeta, SourceCapabilities, StoredTask, Task, TaskKey, TaskText, TaskUid,
@@ -185,6 +187,25 @@ impl SourceBackend for CadetSourceBackend {
 
     fn server_identity(&self) -> Result<Option<String>, BackendError> {
         Ok(self.backend.server().identity()?.and_then(|resp| resp.id))
+    }
+
+    fn remote_identity(&self) -> Result<Option<RemoteIdentity>, BackendError> {
+        self.backend.server().identity()
+    }
+
+    fn cached_supports_remote_undo(&self) -> Option<bool> {
+        self.backend.cached_supports_remote_undo()
+    }
+
+    fn preview_remote_undo(&self) -> Result<RemoteUndoPreview, BackendError> {
+        self.backend.preview_remote_undo()
+    }
+
+    fn execute_remote_undo(
+        &self,
+        preview: &RemoteUndoPreview,
+    ) -> Result<RemoteUndoOutcome, BackendError> {
+        self.backend.execute_remote_undo(preview)
     }
 
     fn load_project_toml(&self) -> Result<(String, i64), BackendError> {

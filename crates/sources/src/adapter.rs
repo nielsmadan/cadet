@@ -2,7 +2,7 @@ use crate::cadet_adapter::CadetAdapter;
 use crate::todoist::TodoistAdapter;
 use crate::{SourceError, credentials};
 use cadet_app::outbox::{OutboxError, OutboxProject};
-use cadet_backend_remote::StorageKind;
+use cadet_backend_remote::{RemoteIdentity, RemoteUndoOutcome, RemoteUndoPreview, StorageKind};
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, ProjectConfig, PutOptions, RemoteTransferLookup,
     Revision, ScanSubTaskMeta, SourceCapabilities, StoredTask, Task, TaskKey, TaskText, TaskUid,
@@ -272,6 +272,29 @@ pub trait SourceBackend: Backend + Send + Sync {
 
     fn server_identity(&self) -> Result<Option<String>, BackendError> {
         Ok(None)
+    }
+
+    fn remote_identity(&self) -> Result<Option<RemoteIdentity>, BackendError> {
+        Ok(None)
+    }
+
+    fn cached_supports_remote_undo(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    fn preview_remote_undo(&self) -> Result<RemoteUndoPreview, BackendError> {
+        Err(BackendError::Unsupported {
+            capability: "remote undo".into(),
+        })
+    }
+
+    fn execute_remote_undo(
+        &self,
+        _preview: &RemoteUndoPreview,
+    ) -> Result<RemoteUndoOutcome, BackendError> {
+        Err(BackendError::Unsupported {
+            capability: "remote undo".into(),
+        })
     }
 
     fn load_project_toml(&self) -> Result<(String, i64), BackendError> {

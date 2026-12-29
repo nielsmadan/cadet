@@ -2750,3 +2750,117 @@ fn source_and_explicit_remote_edits_clear_active_targets() {
         Some((other_alice, true))
     );
 }
+
+#[test]
+fn pending_for_identity_and_remote_undo_outbox_check_scope_targets_and_distinguish_errors() {
+    let remote_project = |id: &str, remote_id: &str| Project {
+        id: id.into(),
+        backend: BackendKind::Remote,
+        url: Some("https://example.test".into()),
+        remote_project: Some(remote_id.into()),
+        path: None,
+        place: None,
+        token_env: None,
+        source: Some("team".into()),
+        dirs: Vec::new(),
+    };
+    let work = remote_project("team/work", "work");
+    let other = remote_project("team/other", "other");
+
+    let missing_home = tempfile::tempdir().unwrap();
+    assert_eq!(
+        outbox::pending_for_identity(missing_home.path(), &work, Some("alice")).unwrap(),
+        cadet_app::outbox::PendingProjectChanges::default()
+    );
+    outbox::check_remote_undo_outbox(missing_home.path(), &work, "alice").unwrap();
+    assert!(!missing_home.path().join("outbox").exists());
+
+    let file_home = tempfile::tempdir().unwrap();
+    fs::write(file_home.path().join("outbox"), b"not a directory").unwrap();
+    assert!(matches!(
+        outbox::pending_for_identity(file_home.path(), &work, Some("alice")),
+        Err(cadet_app::outbox::OutboxError::Io(_))
+    ));
+    assert!(outbox::check_remote_undo_outbox(file_home.path(), &work, "alice").is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreMode(std::path::PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let denied_home = tempfile::tempdir().unwrap();
+        let outbox_dir = denied_home.path().join("outbox");
+        fs::create_dir(&outbox_dir).unwrap();
+        fs::set_permissions(&outbox_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let _guard = RestoreMode(outbox_dir);
+        assert!(matches!(
+            outbox::pending_for_identity(denied_home.path(), &work, Some("alice")),
+            Err(cadet_app::outbox::OutboxError::Io(_))
+        ));
+        assert!(outbox::check_remote_undo_outbox(denied_home.path(), &work, "alice").is_err());
+    }
+
+    let corrupt_home = tempfile::tempdir().unwrap();
+    let corrupt_queue = Outbox::open(corrupt_home.path()).unwrap();
+    drop(corrupt_queue);
+    fs::write(
+        corrupt_home.path().join("outbox/changes.sqlite3"),
+        b"corrupt outbox bytes",
+    )
+    .unwrap();
+    assert!(matches!(
+        outbox::pending_for_identity(corrupt_home.path(), &work, Some("alice")),
+        Err(cadet_app::outbox::OutboxError::Located { .. })
+    ));
+    assert!(outbox::check_remote_undo_outbox(corrupt_home.path(), &work, "alice").is_err());
+
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("config.toml"), "").unwrap();
+    let queue = Outbox::open(home.path()).unwrap();
+    let alice_work = outbox::target_for_identity(&work, Some("alice")).unwrap();
+    let alice_other = outbox::target_for_identity(&other, Some("alice")).unwrap();
+    let bob_work = outbox::target_for_identity(&work, Some("bob")).unwrap();
+
+    queue
+        .enqueue(&alice_other, TaskChange::create(draft("other project")))
+        .unwrap();
+    queue
+        .enqueue(&bob_work, TaskChange::create(draft("bob edit")))
+        .unwrap();
+    outbox::check_remote_undo_outbox(home.path(), &work, "alice").unwrap();
+
+    let wait_id = queue
+        .enqueue(&alice_work, TaskChange::create(draft("alice queued")))
+        .unwrap();
+    assert_eq!(
+        outbox::check_remote_undo_outbox(home.path(), &work, "alice").unwrap_err(),
+        outbox::WAITING_UNDO_REFUSAL
+    );
+    outbox::check_remote_undo_outbox(home.path(), &other, "bob").unwrap();
+    outbox::check_remote_undo_outbox(home.path(), &work, "charlie").unwrap();
+
+    assert_eq!(
+        outbox::sync_project(&queue, &alice_work, later(10), &|_| {}).unwrap(),
+        SyncStep::Progress
+    );
+    assert_eq!(
+        outbox::pending_for_identity(home.path(), &work, Some("alice")).unwrap(),
+        cadet_app::outbox::PendingProjectChanges {
+            waiting: false,
+            problems: true,
+        }
+    );
+    assert_eq!(
+        outbox::check_remote_undo_outbox(home.path(), &work, "alice").unwrap_err(),
+        outbox::PROBLEMS_UNDO_REFUSAL
+    );
+    outbox::check_remote_undo_outbox(home.path(), &work, "charlie").unwrap();
+
+    queue.resolve(&wait_id, ProblemResolution::Drop).unwrap();
+    outbox::check_remote_undo_outbox(home.path(), &work, "alice").unwrap();
+    assert_eq!(queue.waiting_changes().unwrap().len(), 2);
+}

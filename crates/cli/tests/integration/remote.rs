@@ -800,6 +800,7 @@ fn offline_reads_fall_back_and_writes_fail_fast() {
         vec!["--project", "remote", "set", "REM-1", "priority=high"],
         vec!["--project", "remote", "done", "REM-1"],
         vec!["--project", "remote", "rm", "REM-1"],
+        vec!["--project", "remote", "undo"],
     ] {
         cadet(home.path())
             .args(&fail_args)
@@ -811,7 +812,6 @@ fn offline_reads_fall_back_and_writes_fail_fast() {
     for (cmd_args, msg) in [
         (vec!["--project", "remote", "adopt"], "adopt"),
         (vec!["--project", "remote", "edit", "REM-1"], "--body-file"),
-        (vec!["--project", "remote", "undo"], "undo"),
     ] {
         cadet(home.path())
             .args(&cmd_args)

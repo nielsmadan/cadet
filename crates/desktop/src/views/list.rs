@@ -188,8 +188,14 @@ fn render_header(
                 .last_mutated_project
                 .as_deref()
                 .and_then(|id| model.project_snapshot(id))
-                .filter(|p| p.can_undo)
-                .map(|p| (p.project.id.clone(), p.display_name()));
+                .filter(|p| p.can_undo && model.undo_block(&p.project.id).is_none())
+                .map(|p| {
+                    (
+                        p.project.id.clone(),
+                        p.display_name(),
+                        p.project.backend == BackendKind::Remote,
+                    )
+                });
             (
                 svg_icon(icon_path, 15., palette.text_secondary).into_any_element(),
                 view.label().to_string(),
@@ -211,8 +217,14 @@ fn render_header(
                 )
             });
             let undo_proj = proj
-                .filter(|p| p.can_undo)
-                .map(|p| (p.project.id.clone(), p.display_name()));
+                .filter(|p| p.can_undo && model.undo_block(&p.project.id).is_none())
+                .map(|p| {
+                    (
+                        p.project.id.clone(),
+                        p.display_name(),
+                        p.project.backend == BackendKind::Remote,
+                    )
+                });
             (
                 project_monogram(id, prefix, palette.is_dark, 18.),
                 name,
@@ -310,11 +322,15 @@ fn render_header(
                             .text_color(palette.text_muted),
                     )
                 })
-                .when_some(undo_project, |el, (proj_id, proj_name)| {
+                .when_some(undo_project, |el, (proj_id, proj_name, is_remote)| {
                     el.child(
                         accessible_button(
                             h_flex().id("list-undo-btn"),
-                            format!("Undo last change in {proj_name}"),
+                            if is_remote {
+                                format!("Undo your last remote change in {proj_name}")
+                            } else {
+                                format!("Undo last change in {proj_name}")
+                            },
                             true,
                             palette,
                             move |_, cx| {

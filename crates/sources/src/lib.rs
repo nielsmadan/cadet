@@ -19,7 +19,9 @@ pub use adapter::{
 };
 pub use cadet_adapter::{CadetAdapter, CadetSourceBackend};
 pub use cadet_backend_remote::{
-    CreatedProject, ListedProject, RemoteBackend, ServerListing, StorageKind,
+    ActorKindDto, CreatedProject, ListedProject, RemoteBackend, RemoteIdentity, RemoteUndoEffect,
+    RemoteUndoOutcome, RemoteUndoPreview, RemoteUndoStatus, RemoteUndoTask, ServerListing,
+    StorageKind,
 };
 pub use discover::{
     KnownProject, KnownSource, SourcePrefixes, find_project, find_project_with_adapters,
@@ -37,10 +39,12 @@ pub use error::{OpenError, SourceError};
 pub use identity::{ProviderTaskId, ProviderTaskRecord, derive_task_uid, map_provider_tasks};
 pub use names::{ProjectNames, ServerKeys};
 pub use open::{
-    OpenedProject, OpenedRemote, RemoteMetadata, TokenFingerprint, open_cached,
-    open_cached_with_adapters, open_cached_with_source_error, open_local_markdown_read_only,
+    OpenedProject, OpenedRemote, RemoteMetadata, TokenFingerprint, check_project_access,
+    check_project_access_with_adapters, open_cached, open_cached_with_adapters,
+    open_cached_with_source_error, open_local_markdown_read_only,
     open_local_markdown_read_only_with_adapters, open_project, open_project_with_adapters,
     open_remote, open_remote_with_adapters, project_capabilities,
     project_capabilities_with_adapters, require_project_capability,
-    require_project_capability_with_adapters, token_fingerprint,
+    require_project_capability_with_adapters, require_remote_undo_capabilities_with_adapters,
+    supports_remote_undo_capabilities, token_fingerprint,
 };

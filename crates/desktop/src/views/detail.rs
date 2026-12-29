@@ -1806,7 +1806,7 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
 
     let detail = &editor.detail;
     let project_name = project_display_name(&detail.project, Some(&detail.config));
-    let can_undo = detail.can_undo;
+    let can_undo = detail.can_undo && model.undo_block(&detail.project.id).is_none();
     let has_markdown_file =
         detail.project.backend == BackendKind::Markdown && detail.file_path.is_some();
 
@@ -2046,6 +2046,18 @@ fn back_button(
     .into_any_element()
 }
 
+fn detail_undo_tooltip(backend: BackendKind, project_name: &str, shortcut: Option<&str>) -> String {
+    let base = if backend == BackendKind::Remote {
+        format!("Undo your last remote change in project \"{project_name}\"")
+    } else {
+        format!("Undo last change in project \"{project_name}\"")
+    };
+    match shortcut.filter(|label| !label.is_empty()) {
+        Some(label) => format!("{base} ({label})"),
+        None => base,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_breadcrumb(
     task_ref: &TaskRef,
@@ -2069,9 +2081,9 @@ fn render_breadcrumb(
     let weak_copy = weak.clone();
     let weak_undo = weak.clone();
     let undo_project_id = project_id.to_string();
-    let undo_tooltip: SharedString =
-        format!("Undo last change in project \"{project_name}\" (⌘Z)").into();
     let undo_shortcut = shortcuts.primary_shortcut_label(CTX_APP, AppAction::Undo.id(), cx);
+    let undo_tooltip: SharedString =
+        detail_undo_tooltip(backend, project_name, undo_shortcut.as_deref()).into();
     let editor_shortcut =
         shortcuts.primary_shortcut_label(CTX_DETAIL, DetailAction::OpenExternalEditor.id(), cx);
     let delete_shortcut =
@@ -2199,13 +2211,17 @@ fn render_breadcrumb(
         .items_center()
         .when(stack_toolbar, |el| el.w_full().min_w_0().flex_wrap())
         .when(!stack_toolbar, |el| el.flex_shrink_0())
-        .when(can_undo, |el| {
+        .when(can_undo && !blocked, |el| {
             el.child(
                 accessible_button(
                     h_flex()
                         .id("detail-undo-project-btn")
                         .debug_selector(|| "detail-undo-project-btn".to_string()),
-                    format!("Undo last change in {project_name}"),
+                    if backend == BackendKind::Remote {
+                        format!("Undo your last remote change in {project_name}")
+                    } else {
+                        format!("Undo last change in {project_name}")
+                    },
                     true,
                     palette,
                     move |_, cx| {
@@ -5363,5 +5379,74 @@ mod tests {
             });
             std::mem::drop(window);
         });
+    }
+
+    #[gpui::test]
+    fn detail_undo_tooltip_tracks_default_reassigned_and_unbound_shortcut(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_shortcutkit::action::{ActionRef, ShortcutAction as _};
+        use gpui_shortcutkit::shortcut::Shortcut;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let runtime =
+            cx.update(|cx| crate::shortcuts::build_shortcut_registry(dir.path(), false, cx));
+        let undo_action = ActionRef::new(CTX_APP, AppAction::Undo.id());
+
+        let default_label =
+            cx.read(|cx| runtime.primary_shortcut_label(CTX_APP, AppAction::Undo.id(), cx));
+        assert_eq!(default_label.as_deref(), Some("⌘Z"));
+        assert_eq!(
+            detail_undo_tooltip(BackendKind::Markdown, "Alpha", default_label.as_deref()),
+            "Undo last change in project \"Alpha\" (⌘Z)"
+        );
+        assert_eq!(
+            detail_undo_tooltip(BackendKind::Remote, "Team", default_label.as_deref()),
+            "Undo your last remote change in project \"Team\" (⌘Z)"
+        );
+
+        let rebound = Shortcut::parse_ascii("opt+cmd+u").unwrap();
+        cx.update(|cx| {
+            runtime
+                .registry
+                .update(cx, |reg, cx| {
+                    reg.set_shortcuts(&undo_action, vec![rebound], cx)
+                })
+                .unwrap();
+        });
+        let reassigned_label =
+            cx.read(|cx| runtime.primary_shortcut_label(CTX_APP, AppAction::Undo.id(), cx));
+        let reassigned = reassigned_label
+            .as_deref()
+            .expect("reassigned shortcut label");
+        assert_ne!(reassigned, "⌘Z");
+        assert_eq!(
+            detail_undo_tooltip(BackendKind::Markdown, "Alpha", reassigned_label.as_deref()),
+            format!("Undo last change in project \"Alpha\" ({reassigned})")
+        );
+        assert_eq!(
+            detail_undo_tooltip(BackendKind::Remote, "Team", reassigned_label.as_deref()),
+            format!("Undo your last remote change in project \"Team\" ({reassigned})")
+        );
+
+        cx.update(|cx| {
+            runtime
+                .registry
+                .update(cx, |reg, cx| {
+                    reg.set_shortcuts(&undo_action, Vec::new(), cx)
+                })
+                .unwrap();
+        });
+        let unbound_label =
+            cx.read(|cx| runtime.primary_shortcut_label(CTX_APP, AppAction::Undo.id(), cx));
+        assert_eq!(unbound_label, None);
+        assert_eq!(
+            detail_undo_tooltip(BackendKind::Markdown, "Alpha", unbound_label.as_deref()),
+            "Undo last change in project \"Alpha\""
+        );
+        assert_eq!(
+            detail_undo_tooltip(BackendKind::Remote, "Team", unbound_label.as_deref()),
+            "Undo your last remote change in project \"Team\""
+        );
     }
 }

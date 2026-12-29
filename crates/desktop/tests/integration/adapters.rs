@@ -1880,3 +1880,228 @@ fn desktop_refuses_open_editor_save_after_cadet_server_identity_switch(cx: &mut 
     let _ = stop_tx.send(());
     handle.join().unwrap();
 }
+
+#[gpui::test]
+fn remote_undo_gates_read_only_fixture_adapter_with_zero_requests(cx: &mut TestAppContext) {
+    use cadet_store_sqlite::{
+        DiscoveredProjectRecord, DiscoveryRecord, SavedListingCompleteness, SavedProjectStatus,
+        SqliteIndex,
+    };
+
+    let machines = Machines::new();
+    let fixture_srv = MockFixtureServer::start(move |_method, path, token| {
+        if token != Some(FIXTURE_TOKEN) {
+            return MockResponse::status(401, "bad token");
+        }
+        match path {
+            "/whoami" => MockResponse::json(&FixtureWhoami {
+                account_id: Some("acct-1".into()),
+            }),
+            p if p == "/projects" || p.starts_with("/projects?") => {
+                MockResponse::json(&FixtureProjectsPage {
+                    account_id: Some("acct-1".into()),
+                    projects: vec![FixtureProjectItem {
+                        id: "alpha".into(),
+                        provider_id: "p-alpha".into(),
+                        name: Some("Alpha".into()),
+                        status: "listed".into(),
+                    }],
+                    next_cursor: None,
+                    checkpoint: Some("cp-1".into()),
+                    partial: false,
+                    partial_reason: None,
+                })
+            }
+            "/projects/alpha/config" => MockResponse::json(&FixtureProjectConfigDto {
+                account_id: Some("acct-1".into()),
+                name: "Alpha".into(),
+                prefix: "FIX".into(),
+                states: vec!["todo".into(), "doing".into(), "done".into()],
+                initial: "todo".into(),
+                terminal: vec!["done".into()],
+            }),
+            p if p.starts_with("/projects/alpha/tasks") => MockResponse::json(&FixtureTasksPage {
+                account_id: Some("acct-1".into()),
+                mode: "snapshot".into(),
+                tasks: vec![FixtureTaskDto {
+                    provider_id: "ext-1".into(),
+                    id_scope: None,
+                    title: "Read-only external task".into(),
+                    state: "todo".into(),
+                    created: "2026-08-01T10:00:00Z".into(),
+                    updated: "2026-08-02T10:00:00Z".into(),
+                    due: None,
+                    priority: "high".into(),
+                    tags: Vec::new(),
+                    parent_id: None,
+                    depends_on: Vec::new(),
+                    body: String::new(),
+                }],
+                deleted_ids: Vec::new(),
+                next_cursor: None,
+                checkpoint: Some("t-1".into()),
+                partial_reason: None,
+            }),
+            _ => MockResponse::status(404, "not found"),
+        }
+    });
+
+    let adapters = AdapterRegistry::with_fixture();
+    let service = CadetService::with_adapters(machines.mac(), adapters.clone());
+    service
+        .save_source(fixture_form(&fixture_srv.url), &|_| {})
+        .unwrap();
+
+    let mut desk = Desk::open_with_adapters(machines.mac(), adapters, cx);
+    desk.wait("fixture synced", |w| {
+        w.model()
+            .project_snapshot("readonly/alpha")
+            .is_some_and(|p| {
+                !p.can_undo
+                    && p.tasks
+                        .iter()
+                        .any(|t| t.summary.title == "Read-only external task")
+            })
+            && w.active_requests() == 0
+    });
+
+    fixture_srv.clear_requests();
+    desk.read(|w| {
+        assert!(
+            w.model()
+                .undo_block("readonly/alpha")
+                .is_some_and(|msg| msg.contains("read-only"))
+        );
+    });
+    desk.act(|w, _, cx| {
+        w.request_undo_project("readonly/alpha".into(), cx);
+    });
+    desk.wait("no in-flight requests after read-only undo attempt", |w| {
+        w.active_requests() == 0 && w.undo_dialog().is_none()
+    });
+    assert!(desk.toast().contains("read-only"), "{}", desk.toast());
+    assert_eq!(fixture_srv.request_count(), 0);
+
+    match service.undo_project("readonly/alpha", None, today()) {
+        Err(ServiceError::Remote {
+            problem,
+            may_be_saved: false,
+        }) => {
+            assert_eq!(problem.kind, ProblemKind::Unsupported, "{problem:?}");
+            assert!(problem.detail.contains("remote undo"), "{problem:?}");
+        }
+        other => panic!("expected unsupported error for fixture undo, got {other:?}"),
+    }
+    assert_eq!(fixture_srv.request_count(), 0);
+
+    let record_status = |status: SavedProjectStatus| {
+        let index = SqliteIndex::open(&machines.mac().join("index.db")).unwrap();
+        index
+            .record_discovery(DiscoveryRecord {
+                source: "readonly",
+                provider: "fixture",
+                url: &fixture_srv.url,
+                account_id: Some("acct-1"),
+                server_version: None,
+                capabilities: cadet_core::SourceCapabilities::read_only(),
+                completeness: SavedListingCompleteness::Complete,
+                checkpoint: Some(b"cp-2"),
+                projects: &[DiscoveredProjectRecord {
+                    id: "alpha".into(),
+                    storage: None,
+                    status,
+                    provider_id: Some("p-alpha".into()),
+                    display_name: Some("Alpha".into()),
+                    capabilities: cadet_core::SourceCapabilities::read_only(),
+                }],
+                now_ms: 9_000,
+            })
+            .unwrap();
+    };
+
+    record_status(SavedProjectStatus::LostAccess);
+    match service.undo_project("readonly/alpha", None, today()) {
+        Err(ServiceError::Remote {
+            problem,
+            may_be_saved: false,
+        }) => {
+            assert_eq!(problem.kind, ProblemKind::AccessLost, "{problem:?}");
+            assert!(problem.detail.contains("lost access"), "{problem:?}");
+        }
+        other => panic!("expected AccessLost for fixture undo, got {other:?}"),
+    }
+    assert_eq!(fixture_srv.request_count(), 0);
+
+    record_status(SavedProjectStatus::Deleted);
+    match service.undo_project("readonly/alpha", None, today()) {
+        Err(ServiceError::Remote {
+            problem,
+            may_be_saved: false,
+        }) => {
+            assert_eq!(problem.kind, ProblemKind::ProjectDeleted, "{problem:?}");
+            assert!(problem.detail.contains("deleted"), "{problem:?}");
+        }
+        other => panic!("expected ProjectDeleted for fixture undo, got {other:?}"),
+    }
+    assert_eq!(fixture_srv.request_count(), 0);
+}
+
+#[gpui::test]
+fn remote_undo_gates_todoist_adapter_with_zero_requests(cx: &mut TestAppContext) {
+    use cadet_sources::todoist::fake::FakeTodoist;
+
+    let machines = Machines::new();
+    let fake = FakeTodoist::start("synthetic-todoist-desktop-undo-token", "u-undo");
+    fake.first_snapshot();
+    let adapters = fake.adapters();
+    let service = CadetService::with_adapters(machines.mac(), adapters.clone());
+    service
+        .save_source(
+            SourceForm {
+                name: "todo".into(),
+                kind: "todoist".into(),
+                url: fake.url().into(),
+                account: Some("u-undo".into()),
+                token: Some(Secret::new("synthetic-todoist-desktop-undo-token")),
+                token_env: None,
+                projects: None,
+                exclude: Vec::new(),
+                replace: false,
+            },
+            &|_| {},
+        )
+        .unwrap();
+
+    let mut desk = Desk::open_with_adapters(machines.mac(), adapters, cx);
+    desk.wait("todoist synced", |w| {
+        w.model()
+            .project_snapshot("todo/p-A")
+            .is_some_and(|p| !p.can_undo && !p.tasks.is_empty())
+            && w.active_requests() == 0
+    });
+
+    fake.take_asked();
+    desk.read(|w| {
+        assert!(w.model().undo_block("todo/p-A").is_some());
+    });
+    desk.act(|w, _, cx| {
+        w.request_undo_project("todo/p-A".into(), cx);
+    });
+    desk.wait("no in-flight requests after todoist undo attempt", |w| {
+        w.active_requests() == 0 && w.undo_dialog().is_none()
+    });
+    assert!(!desk.toast().is_empty());
+    assert_eq!(fake.take_asked(), Vec::<String>::new());
+
+    match service.undo_project("todo/p-A", None, today()) {
+        Err(ServiceError::Remote {
+            problem,
+            may_be_saved: false,
+        }) => {
+            assert_eq!(problem.kind, ProblemKind::Unsupported, "{problem:?}");
+            assert!(problem.detail.contains("remote undo"), "{problem:?}");
+        }
+        other => panic!("expected unsupported error for todoist undo, got {other:?}"),
+    }
+    assert_eq!(fake.take_asked(), Vec::<String>::new());
+}

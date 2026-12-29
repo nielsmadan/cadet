@@ -700,14 +700,16 @@ impl RemoteBackend {
         Ok((fetched.config, supports_transfer))
     }
 
-    pub fn supports_remote_undo(&self) -> Result<bool, BackendError> {
-        if let Some(cached) = self
-            .config_cache
+    pub fn cached_supports_remote_undo(&self) -> Option<bool> {
+        self.config_cache
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            && let Some(supported) = cached.supports_remote_undo
-        {
+            .and_then(|cached| cached.supports_remote_undo)
+    }
+
+    pub fn supports_remote_undo(&self) -> Result<bool, BackendError> {
+        if let Some(supported) = self.cached_supports_remote_undo() {
             return Ok(supported);
         }
         self.load_project_supports_remote_undo_fresh()

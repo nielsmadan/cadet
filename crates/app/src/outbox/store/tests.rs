@@ -1611,3 +1611,83 @@ fn outbox_recover_completes_already_applied_claim_without_resending() {
     assert_eq!(applied_writes.load(Ordering::SeqCst), 0);
     assert_eq!(project_entries(&outbox.db, &proj).unwrap().len(), 0);
 }
+
+#[test]
+fn pending_for_project_tracks_waiting_and_problems_per_target() {
+    let home = tempfile::tempdir().unwrap();
+    let queue = Outbox::open(home.path()).unwrap();
+    let alice_work =
+        OutboxProject::for_identity("team", "https://example.test", Some("alice"), "work").unwrap();
+    let bob_work =
+        OutboxProject::for_identity("team", "https://example.test", Some("bob"), "work").unwrap();
+    let alice_other =
+        OutboxProject::for_identity("team", "https://example.test", Some("alice"), "other")
+            .unwrap();
+
+    assert_eq!(
+        queue.pending_for_project(&alice_work).unwrap(),
+        PendingProjectChanges::default()
+    );
+    assert!(queue.pending_for_project(&alice_work).unwrap().is_empty());
+
+    let wait_id = queue.enqueue(&alice_work, change()).unwrap();
+    assert_eq!(
+        queue.pending_for_project(&alice_work).unwrap(),
+        PendingProjectChanges {
+            waiting: true,
+            problems: false,
+        }
+    );
+    assert_eq!(
+        queue.pending_for_project(&bob_work).unwrap(),
+        PendingProjectChanges::default()
+    );
+    assert_eq!(
+        queue.pending_for_project(&alice_other).unwrap(),
+        PendingProjectChanges::default()
+    );
+
+    let problem_change = change();
+    let problem_id = queue.enqueue(&alice_work, problem_change.clone()).unwrap();
+    save_phase(
+        &queue.db,
+        &problem_id,
+        &Phase::Problem(Box::new(Problem {
+            change: problem_change,
+            reason: "conflict".into(),
+            kind: ProblemKind::Conflict,
+            attempt: None,
+        })),
+    )
+    .unwrap();
+    assert_eq!(
+        queue.pending_for_project(&alice_work).unwrap(),
+        PendingProjectChanges {
+            waiting: true,
+            problems: true,
+        }
+    );
+    assert_eq!(
+        queue.pending_for_project(&bob_work).unwrap(),
+        PendingProjectChanges::default()
+    );
+    assert_eq!(
+        queue.pending_for_project(&alice_other).unwrap(),
+        PendingProjectChanges::default()
+    );
+
+    queue.take_back(&wait_id).unwrap();
+    assert_eq!(
+        queue.pending_for_project(&alice_work).unwrap(),
+        PendingProjectChanges {
+            waiting: false,
+            problems: true,
+        }
+    );
+
+    queue.resolve(&problem_id, ProblemResolution::Drop).unwrap();
+    assert_eq!(
+        queue.pending_for_project(&alice_work).unwrap(),
+        PendingProjectChanges::default()
+    );
+}

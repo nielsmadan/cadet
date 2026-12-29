@@ -200,7 +200,7 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 | Before individual identities | Configured projects with `[[identities]]` | Works for ordinary reads and writes. Under an individual or automated login, `GET …/config` without `?identity_bound=true` returns `checks_operations: false`, so legacy clients refuse to send unbound queued outbox writes (and `claim` with prerequisites prints its non-recheck warning); shared `CADET_SERVER_TOKEN` logins keep `checks_operations: true` |
 | Before field defaults | Current | Works. The client ignores `default` and keeps asking for a required field, or refusing a task without it. The server stores the default of an optional field the client left out. If the server's answer is lost, `cadet add` then reports that the change may have been saved instead of confirming it, so check with `cadet show` before adding the task again |
 | Current | Before field defaults | Works. The client sends the default as part of the new task; the server ignores `default` in `project.toml` |
-| Current | Before remote undo (`supports_remote_undo = false`) | Normal commands work. `RemoteBackend` treats absent `supports_remote_undo` as `false` for capability checks and maps `404` `not_found` from `/undo/*` to `Unsupported`; CLI and desktop gating and confirmation flows follow separately |
+| Current | Before remote undo (`supports_remote_undo = false`) | Normal commands work. `cadet undo` reports that the server does not support remote undo and asks to update `cadet-server`; `cadet-desktop` hides remote undo actions |
 
 ## Architecture
 
@@ -400,17 +400,17 @@ no longer in the restored `high_water` counter and can be handed out again to ne
 - **Remote `undo` (configured Markdown projects with individual identities)**: authenticated
   writes and deletes on configured Markdown projects record `cadet-actor` and `cadet-actor-kind`
   in the server's Git safety net from the verified bearer credential (never from client headers).
-  Individual identities (`kind = "individual"`) can preview, execute, and check lost-reply status
-  for only their own most recent recorded command through `POST …/undo/preview`, `POST …/undo`,
-  and `GET …/undo/status` (`ProjectConfigResponse.supports_remote_undo`); CLI (`cadet undo`) and
-  desktop confirmation flows are not wired yet. No lock is held between preview and execution;
-  execution re-verifies every affected task, active task-path filter, intervening edit, move/copy,
-  unrecorded change, workflow state/priority, hierarchy, and dependency under the project lock and
-  records a forward compensating commit rather than rewriting Git history. Unknown execute request
-  fields (such as `force`), legacy shared logins, automated identities, configured `local-db`
-  projects, and standalone SQLite servers are refused
-  ([limitations.md](limitations.md#backend-parity)). On an uncertain transport or `5xx` error
-  during execution, `RemoteBackend` checks read-only `GET …/undo/status` once and never resends
+  Individual identities (`kind = "individual"`) can preview and confirm undo of only their own
+  most recent recorded command from `cadet undo` or `cadet-desktop` through `POST …/undo/preview`,
+  `POST …/undo`, and `GET …/undo/status` (`ProjectConfigResponse.supports_remote_undo`). No lock is
+  held across the confirmation prompt; execution re-verifies every affected task, active task-path
+  filter, intervening edit, move/copy, unrecorded change, workflow state/priority, hierarchy, and
+  dependency under the project lock and records a forward compensating commit rather than rewriting
+  Git history. Remote `--force`, unknown execute request fields (such as `force`), legacy shared
+  logins, automated identities, configured `local-db` projects, and standalone SQLite servers are
+  refused ([limitations.md](limitations.md#backend-parity)). On an uncertain transport or `5xx`
+  error during execution, `RemoteBackend` confirms status once through read-only `GET …/undo/status`
+  and never resends
   `POST …/undo`.
 - **No secret logging**: HTTP request spans record only method and path, never `Authorization`
   headers or query strings; CLI and server `Debug` impls redact tokens.
@@ -462,13 +462,13 @@ A configured server recognises a repeated create and answers with the stored rev
 
 A client may send `X-Cadet-Command: <ULID>` with a task `PUT` or `DELETE`, using one value for all
 requests of one command. Configured Markdown projects record it, so one `cadet undo` (once
-confirmed, or with `--op`) on the server's machine reverts neighbouring writes with the same value
-together; another write in between splits them. Without the header, or with any other value, each
-request is its own undo step. The CLI sends a new value for each command. Library users opt in with
-`RemoteBackend::for_command`.
+confirmed, or with `--op`) — locally on the server or remotely under an individual identity —
+reverts neighbouring writes with the same value together; another write in between splits them.
+Without the header, or with any other value, each request is its own undo step. The CLI sends a new
+value for each command. Library users opt in with `RemoteBackend::for_command`.
 
 `X-Cadet-Unrecorded: 1` on the answer to a `PUT` or `DELETE` says that the change is saved but could
-not be recorded, so `cadet undo` on the server's machine cannot take it back
+not be recorded, so `cadet undo` (locally or remotely) cannot take it back
 ([storage.md](storage.md#changes-that-were-not-recorded)). The server logs the reason. The CLI prints a
 warning; clients from before this header ignore it.
 

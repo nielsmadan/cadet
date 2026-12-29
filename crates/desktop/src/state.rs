@@ -598,6 +598,63 @@ impl AppModel {
         self.remote_advice(project_id)
     }
 
+    pub fn undo_block(&self, project_id: &str) -> Option<String> {
+        if self.removed_project.as_deref() == Some(project_id) {
+            return Some(
+                "This project was removed from Cadet. Copy any text you want to keep before leaving."
+                    .into(),
+            );
+        }
+        if let Some(project) = self.project_snapshot(project_id)
+            && project.project.backend == BackendKind::Remote
+        {
+            if let Some(advice) = self.remote_advice(project_id) {
+                return Some(advice);
+            }
+            if self.is_read_only(project_id) {
+                return Some("This source is read-only — editing is disabled.".into());
+            }
+            if !cadet_sources::supports_remote_undo_capabilities(
+                self.project_capabilities(project_id),
+            ) {
+                return Some("This source does not support remote undo.".into());
+            }
+            if let Some(remote) = &project.remote {
+                match &remote.queue {
+                    crate::service::TaskQueue::Ready(_)
+                        if remote.queue.has_waiting()
+                            || remote.queue.target().is_some_and(|target| {
+                                self.sync_status
+                                    .waiting
+                                    .iter()
+                                    .any(|change| change.project == *target)
+                            }) =>
+                    {
+                        return Some(cadet_sources::outbox::WAITING_UNDO_REFUSAL.into());
+                    }
+                    crate::service::TaskQueue::Ready(_)
+                        if remote.queue.target().is_some_and(|target| {
+                            self.sync_status
+                                .problems
+                                .iter()
+                                .any(|problem| problem.project == *target)
+                        }) =>
+                    {
+                        return Some(cadet_sources::outbox::PROBLEMS_UNDO_REFUSAL.into());
+                    }
+                    crate::service::TaskQueue::Unavailable(error) => return Some(error.clone()),
+                    _ => {}
+                }
+            }
+        }
+        if self.pending_changes.has_project(project_id) {
+            return Some(
+                "Your last change is still being saved. Undo it once that is done.".into(),
+            );
+        }
+        None
+    }
+
     fn set_projects(
         &mut self,
         previous: Vec<ProjectSnapshot>,
@@ -1376,6 +1433,7 @@ fn merge_cached(
             problem: shown.problem.clone(),
         })
     };
+    let can_keep_undo = cadet_sources::supports_remote_undo_capabilities(cached.capabilities);
     if prev.config.is_some()
         && shown.names == cached.names
         && (shown.synced_ms > cached.synced_ms
@@ -1383,11 +1441,20 @@ fn merge_cached(
     {
         return ProjectSnapshot {
             project: incoming.project.clone(),
+            can_undo: prev.can_undo && can_keep_undo,
             remote: remote(shown.synced_ms, shown.queue.clone()),
             ..prev.clone()
         };
     }
+    let keep_can_undo = can_keep_undo
+        && shown.queue.target().is_some()
+        && shown.queue.target() == cached.queue.target();
     ProjectSnapshot {
+        can_undo: if keep_can_undo {
+            prev.can_undo
+        } else {
+            incoming.can_undo && can_keep_undo
+        },
         remote: remote(cached.synced_ms, cached.queue.clone()),
         ..incoming
     }
@@ -2325,7 +2392,7 @@ mod tests {
         let prev_alice = snap(
             "Alice task",
             Some(200),
-            crate::service::TaskQueue::test_ready(alice),
+            crate::service::TaskQueue::test_ready(alice.clone()),
         );
         let cleared_same_ts = snap("Alice task", Some(200), crate::service::TaskQueue::Unknown);
         let merged_cleared = merge_cached(&prev_alice, cleared_same_ts, false);
@@ -2333,6 +2400,133 @@ mod tests {
         assert_eq!(
             merged_cleared.remote.unwrap().queue,
             crate::service::TaskQueue::Unknown
+        );
+        assert!(!merged_cleared.can_undo);
+
+        let mut prev_undoable = snap(
+            "Alice task",
+            Some(100),
+            crate::service::TaskQueue::test_ready(alice.clone()),
+        );
+        prev_undoable.can_undo = true;
+        let newer_same_target = snap(
+            "Alice synced",
+            Some(200),
+            crate::service::TaskQueue::test_ready(alice),
+        );
+        let merged_keep = merge_cached(&prev_undoable, newer_same_target, false);
+        assert!(merged_keep.can_undo);
+        let newer_other_target = snap(
+            "Bob synced",
+            Some(200),
+            crate::service::TaskQueue::test_ready(bob),
+        );
+        let merged_reset = merge_cached(&prev_undoable, newer_other_target, false);
+        assert!(!merged_reset.can_undo);
+    }
+
+    #[test]
+    fn undo_block_requires_online_and_no_waiting_queue_even_when_edit_block_allows_queuing() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = cadet_registry::Registry::load_from(dir.path().to_path_buf()).unwrap();
+        let project = Project {
+            id: "team/work".into(),
+            backend: BackendKind::Remote,
+            url: Some("http://127.0.0.1:18080".into()),
+            remote_project: Some("work".into()),
+            path: None,
+            place: None,
+            token_env: None,
+            source: Some("team".into()),
+            dirs: vec![],
+        };
+        let alice = cadet_sources::outbox::target_for_identity(&project, Some("alice")).unwrap();
+        let mut model = AppModel::new(dir.path().to_path_buf(), ThemeMode::Dark);
+        model.snapshot.projects.push(ProjectSnapshot {
+            project: project.clone(),
+            config: Some(cfg("")),
+            tasks: vec![],
+            warnings: vec![],
+            error: None,
+            lock_busy: false,
+            pending_adoption: 0,
+            earliest_pending_since_ms: None,
+            can_undo: true,
+            reconciled_clean: true,
+            known_paths: Default::default(),
+            db_stamp: None,
+            md_stamp: None,
+            remote: Some(crate::remote::RemoteState {
+                queue: crate::service::TaskQueue::test_ready(alice.clone()),
+                outbox_target: Some(alice.clone()),
+                names: cadet_sources::ProjectNames::new(&reg, &project.id),
+                synced_ms: Some(100),
+                listed: true,
+                storage: None,
+                access: ProjectAccess::Listed,
+                capabilities: SourceCapabilities::full(),
+                binding: None,
+                token_fingerprint: None,
+                problem: None,
+            }),
+        });
+
+        assert_eq!(model.edit_block("team/work"), None);
+        assert_eq!(model.undo_block("team/work"), None);
+        assert_eq!(model.undo_block("unloaded-local"), None);
+
+        model.snapshot.projects[0].remote.as_mut().unwrap().problem = Some(
+            crate::remote::RemoteProblem::new(crate::remote::ProblemKind::Unreachable, "offline"),
+        );
+        assert_eq!(model.edit_block("team/work"), None);
+        assert!(model.undo_block("team/work").is_some());
+
+        model.snapshot.projects[0].remote.as_mut().unwrap().problem = None;
+        let queue = cadet_app::outbox::Outbox::open(dir.path()).unwrap();
+        queue
+            .enqueue(
+                &alice,
+                cadet_app::outbox::TaskChange::create(cadet_core::Task {
+                    uid: cadet_core::TaskUid::generate(),
+                    key: cadet_core::TaskKey::new("WRK", 0),
+                    title: "Queued".into(),
+                    state: "todo".into(),
+                    created: jiff::Timestamp::UNIX_EPOCH,
+                    updated: jiff::Timestamp::UNIX_EPOCH,
+                    due: None,
+                    priority: Priority::Normal,
+                    tags: vec![],
+                    renumbered_from: None,
+                    possible_duplicate_of: None,
+                    depends_on: vec![],
+                    parent: None,
+                    fields: Default::default(),
+                    body: String::new(),
+                }),
+            )
+            .unwrap();
+        let waiting = queue.waiting_changes().unwrap();
+        model.sync_status.waiting = std::sync::Arc::from(waiting.clone());
+        assert_eq!(model.edit_block("team/work"), None);
+        assert!(
+            model
+                .undo_block("team/work")
+                .is_some_and(|msg| msg.contains("queued changes"))
+        );
+
+        model.sync_status.waiting = std::sync::Arc::from([]);
+        model.sync_status.problems = std::sync::Arc::from([cadet_app::outbox::OutboxProblem {
+            id: waiting[0].id.clone(),
+            project: alice,
+            change: waiting[0].change.clone(),
+            reason: "conflict".into(),
+            retry_action: None,
+        }]);
+        assert_eq!(model.edit_block("team/work"), None);
+        assert!(
+            model
+                .undo_block("team/work")
+                .is_some_and(|msg| msg.contains("Task sync"))
         );
     }
 
@@ -2398,12 +2592,13 @@ mod tests {
             }
         };
 
-        let newer_bob = make_snap(
+        let mut newer_bob = make_snap(
             "Bob newer task",
             Some(200),
             crate::service::TaskQueue::test_ready(bob.clone()),
             SourceCapabilities::full(),
         );
+        newer_bob.can_undo = true;
         let older_no_outbox = make_snap(
             "Older cached task",
             Some(100),
@@ -2413,6 +2608,7 @@ mod tests {
 
         let merged = merge_cached(&newer_bob, older_no_outbox, false);
         assert_eq!(merged.tasks[0].summary.title, "Bob newer task");
+        assert!(merged.can_undo);
         let merged_remote = merged.remote.as_ref().unwrap();
         assert_eq!(merged_remote.synced_ms, Some(200));
         assert_eq!(merged_remote.capabilities, direct_only);
@@ -2421,6 +2617,24 @@ mod tests {
         assert_eq!(merged_remote.queue.target(), None);
         assert_eq!(merged_remote.outbox_target, None);
         assert_eq!(merged.outbox_target(), None);
+
+        let state_only = SourceCapabilities {
+            change_state: true,
+            ..SourceCapabilities::read_only()
+        };
+        let older_state_only = make_snap(
+            "Older restricted task",
+            Some(100),
+            crate::service::TaskQueue::Unsupported,
+            state_only,
+        );
+        let merged_restricted = merge_cached(&newer_bob, older_state_only, false);
+        assert_eq!(merged_restricted.tasks[0].summary.title, "Bob newer task");
+        assert!(!merged_restricted.can_undo);
+        assert_eq!(
+            merged_restricted.remote.as_ref().unwrap().queue,
+            crate::service::TaskQueue::Unsupported
+        );
 
         let queue = cadet_app::outbox::Outbox::open(dir.path()).unwrap();
         queue

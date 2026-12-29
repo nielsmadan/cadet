@@ -303,7 +303,9 @@ listed project. A server that serves Markdown folders scans the whole folder for
 Once the desktop has read a project that supports background saving, you can keep editing it
 through connection and token errors. Saved changes wait on this Mac and appear in **Task sync**
 in the title bar. Projects without support for background saving require a connection to edit.
-Undo, adopting notes and opening the file in an editor work on local Markdown projects.
+Adopting notes and opening the file in an editor work only on local Markdown projects; remote undo
+works only on Markdown-backed projects served by a configured server with an individual server
+identity while the source is online and no queued changes are waiting for that project.
 
 ## Remote credentials: `credentials.toml`
 
@@ -483,7 +485,7 @@ Additional project-lookup rules:
 - When `depends add` or `depends remove` targets a task outside the current project (without `--project`), use a full key for the prerequisite or a UID for `remove`. If the task's project has a client prefix, a number selects a prerequisite in that project.
 - Multi-key commands (`done`, `rm`, `transfer`) refuse before changing anything when keys belong to different projects.
 - Plain-text output of a write outside the current project prefixes the key with `<project>/` (for example `work/DEMO-12 done`); JSON output keeps its existing schema, and plain-text output for the current project stays unchanged.
-- `cadet undo` after a write outside the current project still offers the current project's last change; pass `cadet --project <id> undo` to take back a write in another project.
+- `cadet undo` after a write outside the current project still offers the current project's last change; pass `cadet --project <id> undo` to take back a write in another project. On a remote Markdown project backed by a configured server with individual identities, `cadet undo` previews and confirms only your own most recent recorded change (and refuses `--force`).
 
 A key's prefix counts here if a task or the project uses it, in any case, or if it is written in
 capitals before a number.

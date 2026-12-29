@@ -419,7 +419,7 @@ impl CommandContext {
                     prefix,
                     backend: proj.project.backend,
                     pending_adoption: proj.pending_adoption,
-                    can_undo: proj.can_undo,
+                    can_undo: proj.can_undo && model.undo_block(&proj.project.id).is_none(),
                 }
             })
             .collect();
@@ -762,10 +762,21 @@ impl CommandProvider for CadetCommandProvider {
             && let Some(proj) = ctx.projects.iter().find(|p| &p.id == target_id)
             && proj.can_undo
         {
+            let (label, subtitle) = if proj.backend == BackendKind::Remote {
+                (
+                    format!("Undo Your Last Remote Change in {}", proj.name),
+                    format!("Remote undo · {}", proj.id),
+                )
+            } else {
+                (
+                    format!("Undo Last Change in {}", proj.name),
+                    format!("Git undo · {}", proj.id),
+                )
+            };
             commands.push(make_command(
                 format!("undo:{}", proj.id),
-                format!("Undo Last Change in {}", proj.name),
-                Some(format!("Git undo · {}", proj.id)),
+                label,
+                Some(subtitle),
                 vec!["undo".into(), "revert".into(), proj.id.clone()],
                 handler.clone(),
                 WindowCommand::UndoProject(proj.id.clone()),
@@ -3028,5 +3039,106 @@ mod tests {
             detail_guard.deactivate(cx);
             app_guard.deactivate(cx);
         });
+    }
+
+    #[gpui::test]
+    fn remote_undo_command_uses_remote_copy_and_hides_when_offline_or_queued(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = cx.update(|cx| build_shortcut_registry(dir.path(), false, cx));
+        let cfg = sample_cfg("");
+        let mut proj = sample_project("team/work", Vec::new(), cfg);
+        proj.project.backend = BackendKind::Remote;
+        proj.project.path = None;
+        proj.project.url = Some("http://127.0.0.1:7485".into());
+        proj.project.remote_project = Some("work".into());
+        proj.project.source = Some("team".into());
+        let alice_target =
+            cadet_sources::outbox::target_for_identity(&proj.project, Some("alice")).unwrap();
+        proj.can_undo = true;
+        proj.remote = Some(crate::remote::RemoteState {
+            queue: crate::service::TaskQueue::test_ready(alice_target.clone()),
+            outbox_target: Some(alice_target.clone()),
+            names: cadet_sources::ProjectNames::default(),
+            synced_ms: Some(1),
+            listed: true,
+            storage: None,
+            access: cadet_sources::ProjectAccess::Listed,
+            capabilities: cadet_core::SourceCapabilities::full(),
+            binding: None,
+            token_fingerprint: None,
+            problem: None,
+        });
+
+        let mut model = AppModel::new(dir.path().to_path_buf(), ThemeMode::Dark);
+        model.snapshot.projects.push(proj);
+        model.nav = crate::state::NavTarget::Project("team/work".into());
+
+        let online = model.clone();
+        runtime.set_command_source(move |query, _| CommandContext::from_model(&online, query));
+        let commands = cx.read(|cx| runtime.command_provider.commands("", cx));
+        let undo_cmd = commands
+            .iter()
+            .find(|cmd| {
+                matches!(
+                    &cmd.id,
+                    CommandId::Custom { command_id, .. } if command_id == "undo:team/work"
+                )
+            })
+            .expect("remote undo command");
+        assert_eq!(
+            undo_cmd.display_name,
+            "Undo Your Last Remote Change in Proj · team"
+        );
+        assert_eq!(
+            undo_cmd.subtitle.as_deref(),
+            Some("Remote undo · team/work")
+        );
+
+        model.snapshot.projects[0].remote.as_mut().unwrap().problem =
+            Some(crate::remote::RemoteProblem::new(
+                crate::remote::ProblemKind::Unreachable,
+                "connection refused",
+            ));
+        assert!(model.edit_block("team/work").is_none());
+        assert!(model.undo_block("team/work").is_some());
+        let offline = model.clone();
+        runtime.set_command_source(move |query, _| CommandContext::from_model(&offline, query));
+        assert!(!CommandContext::from_model(&model, "").projects[0].can_undo);
+        let offline_commands = cx.read(|cx| runtime.command_provider.commands("", cx));
+        assert!(!offline_commands.iter().any(|cmd| matches!(
+            &cmd.id,
+            CommandId::Custom { command_id, .. } if command_id == "undo:team/work"
+        )));
+
+        model.snapshot.projects[0].remote.as_mut().unwrap().problem = None;
+        let queue = cadet_app::outbox::Outbox::open(dir.path()).unwrap();
+        queue
+            .enqueue(
+                &alice_target,
+                cadet_app::outbox::TaskChange::create(cadet_core::Task {
+                    uid: cadet_core::TaskUid::generate(),
+                    key: cadet_core::TaskKey::new("WRK", 0),
+                    title: "Queued edit".into(),
+                    state: "todo".into(),
+                    created: jiff::Timestamp::UNIX_EPOCH,
+                    updated: jiff::Timestamp::UNIX_EPOCH,
+                    due: None,
+                    priority: cadet_core::Priority::Normal,
+                    tags: Vec::new(),
+                    renumbered_from: None,
+                    possible_duplicate_of: None,
+                    depends_on: Vec::new(),
+                    parent: None,
+                    fields: Default::default(),
+                    body: String::new(),
+                }),
+            )
+            .unwrap();
+        model.sync_status.waiting = std::sync::Arc::from(queue.waiting_changes().unwrap());
+        assert!(model.undo_block("team/work").is_some());
+        assert!(!CommandContext::from_model(&model, "").projects[0].can_undo);
     }
 }

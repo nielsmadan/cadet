@@ -22,6 +22,7 @@ mod priorities;
 mod rebinding;
 mod remote;
 mod remote_create;
+mod remote_undo;
 mod sources;
 mod sub_tasks;
 mod task_filters;
