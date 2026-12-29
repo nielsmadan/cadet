@@ -106,19 +106,17 @@ pub fn ask_with<R: BufRead, W: Write>(
     label: &str,
     default: Option<&str>,
 ) -> std::io::Result<String> {
-    match default {
-        Some(d) => write!(w, "  {label}  [{d}] › ")?,
-        None => write!(w, "  {label} › ")?,
+    match ask_cancelable_with(r, w, label, default)? {
+        PromptInput::DefaultAccepted => Ok(default.unwrap_or("").to_string()),
+        PromptInput::Value(typed) => Ok(typed),
+        PromptInput::Eof => {
+            writeln!(w)?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "cancelled",
+            ))
+        }
     }
-    w.flush()?;
-    let mut line = String::new();
-    r.read_line(&mut line)?;
-    let typed = line.trim();
-    Ok(if typed.is_empty() {
-        default.unwrap_or("").to_string()
-    } else {
-        typed.to_string()
-    })
 }
 
 pub fn ask_cancelable_with<R: BufRead, W: Write>(
@@ -128,7 +126,7 @@ pub fn ask_cancelable_with<R: BufRead, W: Write>(
     default: Option<&str>,
 ) -> std::io::Result<PromptInput> {
     match default {
-        Some(d) => write!(w, "  {label}  [{d}] › ")?,
+        Some(d) => write!(w, "  {label}  [{}] › ", crate::terminal_safe(d))?,
         None => write!(w, "  {label} › ")?,
     }
     w.flush()?;
@@ -240,9 +238,25 @@ mod tests {
     }
 
     #[test]
-    fn eof_with_a_default_takes_the_default() {
-        let (got, _) = run("", "path", Some("/tmp/x"));
-        assert_eq!(got, "/tmp/x");
+    fn eof_cancels_instead_of_taking_the_default() {
+        let mut r = Cursor::new(Vec::<u8>::new());
+        let mut w: Vec<u8> = vec![];
+        let err = ask_with(&mut r, &mut w, "path", Some("/tmp/x")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(err.to_string(), "cancelled");
+
+        let mut r = Cursor::new(Vec::<u8>::new());
+        let mut w: Vec<u8> = vec![];
+        let err = ask_with(&mut r, &mut w, "path", None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(err.to_string(), "cancelled");
+    }
+
+    #[test]
+    fn default_label_escapes_control_sequences() {
+        let (_, shown) = run("\n", "state", Some("do\x1b[31ming"));
+        assert!(!shown.contains('\x1b'), "{shown:?}");
+        assert!(shown.contains("do\\u{001B}[31ming"), "{shown}");
     }
 
     #[test]

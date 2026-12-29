@@ -546,7 +546,11 @@ fn known_priorities(priorities: &Priorities) -> String {
 }
 
 fn known_states(wf: &Workflow) -> String {
-    wf.states.join(", ")
+    wf.states
+        .iter()
+        .map(|s| crate::terminal_safe(s))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn open_workflow_app(
@@ -613,7 +617,10 @@ fn move_them(
     let app = open_workflow_app(reg, f, stderr)?;
     let _warnings = crate::CollectWarnings(&app, stderr);
     let moved = app.move_tasks(keys, to).map_err(|e| e.to_string())?;
-    crate::output::push_line(stdout, format_args!("moved {moved} task(s) to `{to}`"));
+    crate::output::push_line(
+        stdout,
+        format_args!("moved {moved} task(s) to `{}`", crate::terminal_safe(to)),
+    );
     Ok(())
 }
 
@@ -630,6 +637,7 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             };
             let mut out = String::new();
             for s in &f.workflow.states {
+                let safe = crate::terminal_safe(s);
                 let mut notes = vec![];
                 if *s == f.workflow.initial {
                     notes.push("initial");
@@ -638,10 +646,10 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
                     notes.push("terminal");
                 }
                 match notes.is_empty() {
-                    true => crate::output::push_line(&mut out, format_args!("{s}")),
+                    true => crate::output::push_line(&mut out, format_args!("{safe}")),
                     false => crate::output::push_line(
                         &mut out,
-                        format_args!("{s}  ({})", notes.join(", ")),
+                        format_args!("{safe}  ({})", notes.join(", ")),
                     ),
                 }
             }
@@ -668,7 +676,8 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
                 Ok(())
             })?;
             crate::output::write_stdout_line(&format!(
-                "new projects will use `{project_id}`'s workflow: {}",
+                "new projects will use `{}`'s workflow: {}",
+                crate::terminal_safe(&project_id),
                 known_states(&workflow)
             ))
             .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
@@ -724,7 +733,8 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             drop(f);
             crate::output::write_stderr_lines(&stderr);
             crate::output::write_stdout_line(&format!(
-                "added `{state}` — states are now: {}",
+                "added `{}` — states are now: {}",
+                crate::terminal_safe(&state),
                 known_states(&wf)
             ))
             .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
@@ -818,7 +828,11 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             crate::output::write_stderr_lines(&stderr);
             crate::output::push_line(
                 &mut stdout,
-                format_args!("removed `{state}` — states are now: {}", known_states(&wf)),
+                format_args!(
+                    "removed `{}` — states are now: {}",
+                    crate::terminal_safe(&state),
+                    known_states(&wf)
+                ),
             );
             crate::output::write_stdout(&stdout).map_err(|e| {
                 crate::output::stdout_write_error(e, crate::output::SAVED).to_string()
@@ -942,7 +956,14 @@ fn state_cmd(reg: &mut Registry, cmd: StateCmd) -> Result<(), String> {
             }
             drop(f);
             crate::output::write_stderr_lines(&stderr);
-            crate::output::push_line(&mut stdout, format_args!("renamed `{from}` to `{to}`"));
+            crate::output::push_line(
+                &mut stdout,
+                format_args!(
+                    "renamed `{}` to `{}`",
+                    crate::terminal_safe(&from),
+                    crate::terminal_safe(&to)
+                ),
+            );
             crate::output::write_stdout(&stdout)
                 .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
         }
@@ -969,8 +990,13 @@ fn resolve_destination(
         Some(d) => d,
         None if prompt::is_interactive() => {
             crate::output::write_stdout_line(&format!(
-                "{count} task(s) are in `{removing}`. Move them to which state? ({})",
-                candidates.join(", ")
+                "{count} task(s) are in `{}`. Move them to which state? ({})",
+                crate::terminal_safe(removing),
+                candidates
+                    .iter()
+                    .map(|c| crate::terminal_safe(c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))
             .map_err(|e| crate::output::stdout_write_error(e, None).to_string())?;
             prompt::ask("state", candidates.first().copied()).map_err(|e| e.to_string())?

@@ -680,6 +680,20 @@ fn offline_reads_fall_back_and_writes_fail_fast() {
         "{show_as_of}"
     );
 
+    for args in [
+        &["--project", "remote", "show", "REM-999"][..],
+        &["--project", "remote", "show", "REM-999", "--json"][..],
+        &["--project", "remote", "tree", "REM-999"][..],
+    ] {
+        cadet(home.path())
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("showing cached data"))
+            .stderr(predicate::str::contains("as of "))
+            .stderr(predicate::str::contains("no task with key REM-999"));
+    }
+
     cadet(home.path())
         .args(["ls", "--all-projects"])
         .assert()

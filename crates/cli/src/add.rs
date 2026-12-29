@@ -380,9 +380,13 @@ fn collect<R: BufRead, W: Write>(
         }
     }
 
-    let mut tags = seed.title_tags.clone();
-    tags.extend(seed.description_tags.clone());
-    tags.extend(seed.explicit_tags.clone());
+    let mut tags = dedup_tags(
+        seed.title_tags
+            .iter()
+            .chain(&seed.description_tags)
+            .chain(&seed.explicit_tags)
+            .cloned(),
+    );
     loop {
         let shown = (!tags.is_empty()).then(|| tags.join(", "));
         match ask(
@@ -462,9 +466,13 @@ fn finalize(seed: Seed, today: jiff::civil::Date) -> Result<TaskDraft, String> {
         .as_deref()
         .map(|spec| resolve_due(spec, today).map_err(|e| e.to_string()))
         .transpose()?;
-    let mut tags = seed.title_tags.clone();
-    tags.extend(seed.description_tags.clone());
-    tags.extend(seed.explicit_tags.clone());
+    let tags = dedup_tags(
+        seed.title_tags
+            .iter()
+            .chain(&seed.description_tags)
+            .chain(&seed.explicit_tags)
+            .cloned(),
+    );
     Ok(build_draft(seed, due, tags))
 }
 
@@ -479,8 +487,14 @@ fn build_draft(seed: Seed, due: Option<String>, tags: Vec<String>) -> TaskDraft 
         fields: seed.fields,
         body: match seed.body_from_file {
             Some(body) => body,
-            None if seed.description.trim().is_empty() => String::new(),
-            None => format!("\n{}\n", seed.description.trim()),
+            None => {
+                let body = crate::trim_blank_lines(&seed.description);
+                if body.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{body}\n")
+                }
+            }
         },
     }
 }
@@ -497,12 +511,24 @@ fn resolved_due<W: Write>(
     Ok(resolved)
 }
 
+fn dedup_tags(tags: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for tag in tags {
+        if !out.contains(&tag) {
+            out.push(tag);
+        }
+    }
+    out
+}
+
 fn parse_tags(raw: &str) -> Result<Vec<String>, String> {
-    raw.split(',')
+    let parsed: Vec<String> = raw
+        .split(',')
         .map(str::trim)
         .filter(|tag| !tag.is_empty())
         .map(parse_tag)
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok(dedup_tags(parsed))
 }
 
 fn ask<R: BufRead, W: Write>(
@@ -804,5 +830,18 @@ type = "text"
         let mut input = options(&["Already titled"]);
         input.interactive = true;
         assert!(run(input, "", false, None).0.is_err());
+    }
+
+    #[test]
+    fn duplicate_tags_from_shorthand_and_flags_are_deduplicated_in_order() {
+        let mut input = options(&["[bug] Fix it | details [ui] [bug]"]);
+        input.tags = vec!["bug".into(), "ops".into(), "ui".into()];
+        let draft = run(input, "", false, None).0.unwrap().unwrap();
+        assert_eq!(draft.tags, vec!["bug", "ui", "ops"]);
+
+        assert_eq!(
+            parse_tags("bug, ui, bug, ops").unwrap(),
+            vec!["bug", "ui", "ops"]
+        );
     }
 }
