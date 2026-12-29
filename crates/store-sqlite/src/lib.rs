@@ -284,6 +284,14 @@ fn enable_wal(conn: &Connection, timeout: Duration) -> rusqlite::Result<()> {
     }
 }
 
+// The batch drops the old non-unique index before creating the unique one,
+// so a failed attempt rolls back and leaves the old index in place.
+fn create_unique_key_index(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(schema::UNIQUE_KEY_INDEX)?;
+    tx.commit()
+}
+
 impl SqliteIndex {
     pub fn open(path: &std::path::Path) -> Result<Self, IndexError> {
         Self::from_connection(Connection::open(path)?, true)
@@ -348,13 +356,16 @@ impl SqliteIndex {
         }
         tx.execute(MISSING_UPDATED_INDEX, [])?;
         tx.commit()?;
-        if conn.execute_batch(schema::UNIQUE_KEY_INDEX).is_err() {
+        if let Err(error) = create_unique_key_index(&mut conn) {
             // A cache built before the constraint existed may already hold
             // the duplicate keys the constraint exists to prevent. `tasks` is
             // disposable display data, refilled by the next reconcile — empty
             // it and retry rather than refusing to open the index at all.
+            if error.sqlite_error_code() != Some(ErrorCode::ConstraintViolation) {
+                return Err(error.into());
+            }
             conn.execute_batch("DELETE FROM tasks; DELETE FROM task_priorities;")?;
-            conn.execute_batch(schema::UNIQUE_KEY_INDEX)?;
+            create_unique_key_index(&mut conn)?;
         }
         Ok(Self { conn })
     }
@@ -3695,6 +3706,130 @@ default = "p1"
         assert_eq!(
             index.list_cached_entries("p").unwrap()[0].task.priority,
             Priority::from("p1")
+        );
+    }
+
+    #[test]
+    fn a_cache_with_duplicate_keys_still_opens_and_is_emptied() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::DDL).unwrap();
+        conn.execute_batch(
+            "CREATE INDEX tasks_by_key ON tasks (project, key_num);
+             INSERT INTO tasks (project, uid, key_num, key_prefix, title, state, priority) VALUES
+                 ('p', 'u1', 7, 'P', 'first', 'todo', 2),
+                 ('p', 'u2', 7, 'P', 'second', 'todo', 2);
+             INSERT INTO task_priorities (project, uid, priority_name, legacy_priority) VALUES
+                 ('p', 'u1', 'normal', 2),
+                 ('p', 'u2', 'normal', 2);",
+        )
+        .unwrap();
+
+        let index = SqliteIndex::from_connection(conn, false).unwrap();
+
+        assert!(index.list_cached_tasks("p").unwrap().is_empty());
+        assert_eq!(
+            index
+                .conn
+                .query_row("SELECT COUNT(*) FROM task_priorities", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            index
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'tasks_unique_key'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1,
+            "recovery must still install the unique index"
+        );
+        assert_eq!(
+            index
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'tasks_by_key'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0,
+            "recovery must leave the schema current so the next open short-circuits"
+        );
+    }
+
+    #[test]
+    fn an_index_failure_that_is_not_a_duplicate_key_is_returned_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let conn = Connection::open(&path).unwrap();
+        // An index file whose `tasks` lacks a column the unique index needs:
+        // the CREATE fails with SQLITE_ERROR, not a constraint violation.
+        conn.execute_batch(
+            "CREATE TABLE tasks (
+                 project TEXT NOT NULL,
+                 uid TEXT NOT NULL,
+                 key_num INTEGER NOT NULL,
+                 title TEXT NOT NULL,
+                 state TEXT NOT NULL,
+                 due TEXT,
+                 priority INTEGER NOT NULL,
+                 body TEXT NOT NULL DEFAULT '',
+                 created TEXT NOT NULL DEFAULT '',
+                 updated TEXT,
+                 renumbered_from TEXT,
+                 possible_duplicate_of TEXT,
+                 PRIMARY KEY (project, uid));
+             CREATE INDEX tasks_by_key ON tasks (project, key_num);
+             INSERT INTO tasks (project, uid, key_num, title, state, priority) VALUES ('p', 'u1', 7, 'kept', 'todo', 2);
+             CREATE TABLE task_priorities (
+                 project TEXT NOT NULL,
+                 uid TEXT NOT NULL,
+                 priority_name TEXT NOT NULL,
+                 legacy_priority INTEGER NOT NULL,
+                 PRIMARY KEY (project, uid));
+             INSERT INTO task_priorities VALUES ('p', 'u1', 'normal', 2);",
+        )
+        .unwrap();
+
+        let error = match SqliteIndex::from_connection(conn, false) {
+            Err(error) => error,
+            Ok(_) => panic!("a non-constraint index failure must not open the index"),
+        };
+        assert!(
+            error.to_string().contains("no such column"),
+            "the original error must be returned unchanged, got: {error}"
+        );
+
+        let check = Connection::open(&path).unwrap();
+        assert_eq!(
+            check
+                .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1,
+            "a failure unrelated to duplicate keys must not clear cached rows"
+        );
+        assert_eq!(
+            check
+                .query_row("SELECT COUNT(*) FROM task_priorities", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1,
+            "a failure unrelated to duplicate keys must not clear cached priorities"
+        );
+        assert_eq!(
+            check
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'tasks_by_key'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1,
+            "the failed attempt must not drop the index that was there before"
         );
     }
 }
