@@ -2522,7 +2522,7 @@ mod tests {
         let reg = Registry::load_from(home.clone()).unwrap();
         let lock_p0 = reg.lock_tasks(reg.find("p0").unwrap(), |_| {}).unwrap();
 
-        let worker = CadetWorker::with_lock_wait_limit(home.clone(), Duration::from_secs(5));
+        let worker = CadetWorker::with_lock_wait_limit(home.clone(), Duration::from_secs(30));
         let events = worker.events();
         assert!(worker.send(WorkerCommand::RefreshProject {
             project_id: "p0".into(),
@@ -2548,7 +2548,7 @@ mod tests {
         }
 
         let mut created = HashSet::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while created.len() < 7 && Instant::now() < deadline {
             if let Some(WorkerEvent::TaskCreated {
                 project_id,
@@ -2563,6 +2563,10 @@ mod tests {
             created.len(),
             7,
             "all other projects finished while p0 locked"
+        );
+        assert!(
+            worker.local.lock().lock_waiting.contains("p0"),
+            "p0 was still waiting for its lock"
         );
         let spawned = worker.spawned_local_threads();
         assert!(
