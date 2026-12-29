@@ -1957,8 +1957,9 @@ mod source_tests {
             uid: TaskUid,
             key: TaskKey,
             now: jiff::Timestamp,
+            possible_duplicate_of: Option<TaskUid>,
         ) -> Result<Task, BackendError> {
-            self.0.adopt(path, uid, key, now)
+            self.0.adopt(path, uid, key, now, possible_duplicate_of)
         }
         fn scan(
             &self,

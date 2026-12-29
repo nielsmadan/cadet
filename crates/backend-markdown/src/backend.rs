@@ -1,7 +1,8 @@
 use crate::frontmatter::{
-    Frontmatter, find_fences, has_ambiguous_keys, has_duplicate_uid, is_readable_list_entry,
-    is_readable_one_line_scalar, is_readable_typed_scalar, is_trivia_line, parse_entries,
-    parse_frontmatter, render_list, render_string, replace_body, splice, split_lines, unquote_key,
+    Frontmatter, find_fences, has_ambiguous_keys, has_duplicate_key, has_duplicate_uid,
+    is_readable_list_entry, is_readable_one_line_scalar, is_readable_typed_scalar, is_trivia_line,
+    parse_entries, parse_frontmatter, render_list, render_string, replace_body, splice,
+    split_lines, unquote_key,
 };
 use crate::merge::merge;
 use crate::probe::{Probe, probe};
@@ -910,6 +911,7 @@ impl Backend for MarkdownBackend {
         uid: TaskUid,
         key: TaskKey,
         now: jiff::Timestamp,
+        possible_duplicate_of: Option<TaskUid>,
     ) -> Result<Task, BackendError> {
         let full = self.root.join(&path);
         let (target, raw) = Self::read_existing(&full)?;
@@ -917,6 +919,12 @@ impl Backend for MarkdownBackend {
             return Err(BackendError::Malformed {
                 path: full.display().to_string(),
                 reason: "file has more than one `uid:` line — keep one".into(),
+            });
+        }
+        if possible_duplicate_of.is_some() && has_duplicate_key(&raw, "possible_duplicate_of") {
+            return Err(BackendError::Malformed {
+                path: full.display().to_string(),
+                reason: "file has more than one `possible_duplicate_of:` line — keep one".into(),
             });
         }
         let mut edits = vec![
@@ -927,9 +935,23 @@ impl Backend for MarkdownBackend {
             edits.push(("created", Some(now.to_string())));
         }
         edits.push(("updated", Some(now.to_string())));
+        if let Some(source) = &possible_duplicate_of {
+            edits.push(("possible_duplicate_of", Some(source.as_str().to_string())));
+        }
         let spliced = splice(&raw, &edits);
-        match self.parse_task(&full, &spliced)? {
-            Some((task, _)) if task.uid == uid => {}
+        let task = match self.parse_task(&full, &spliced)? {
+            Some((task, _)) if task.uid == uid => {
+                if let Some(source) = &possible_duplicate_of
+                    && task.possible_duplicate_of.as_ref() != Some(source)
+                {
+                    return Err(BackendError::Malformed {
+                        path: full.display().to_string(),
+                        reason: "file has more than one `possible_duplicate_of:` line — keep one"
+                            .into(),
+                    });
+                }
+                task
+            }
             Some(_) => {
                 return Err(BackendError::Malformed {
                     path: full.display().to_string(),
@@ -937,9 +959,8 @@ impl Backend for MarkdownBackend {
                 });
             }
             None => return Err(BackendError::NotFound),
-        }
+        };
         self.write_atomic_checked(&full, &target, raw.as_bytes(), &spliced)?;
-        let task = self.read_task(&full)?.ok_or(BackendError::NotFound)?;
         self.path_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2050,6 +2071,7 @@ mod tests {
                 TaskUid::generate(),
                 TaskKey::new("EX", 2),
                 jiff::Timestamp::UNIX_EPOCH,
+                None,
             )
             .unwrap_err();
         b.clear_before_replace();
@@ -2057,6 +2079,34 @@ mod tests {
         let loose_disk = std::fs::read_to_string(&loose).unwrap();
         assert!(!loose_disk.contains("uid:"), "{loose_disk}");
         assert!(loose_disk.ends_with("saved meanwhile\n"), "{loose_disk}");
+        assert!(tmp_files(&proj).is_empty());
+
+        let source_uid = t.uid.clone();
+        let copy = proj.join("copy.md");
+        let copy_raw = format!(
+            "---\nuid: {}\nkey: EX-1\ntitle: Copy\nstate: todo\n---\nbody\n",
+            source_uid.as_str()
+        );
+        std::fs::write(&copy, &copy_raw).unwrap();
+        b.set_before_replace(|_, target| {
+            let cur = std::fs::read_to_string(target).unwrap();
+            std::fs::write(target, format!("{cur}copy race\n")).unwrap();
+        });
+        let err = b
+            .adopt(
+                "copy.md".into(),
+                TaskUid::generate(),
+                TaskKey::new("EX", 3),
+                jiff::Timestamp::UNIX_EPOCH,
+                Some(source_uid.clone()),
+            )
+            .unwrap_err();
+        b.clear_before_replace();
+        assert!(matches!(err, BackendError::RevisionMismatch), "{err:?}");
+        let copy_disk = std::fs::read_to_string(&copy).unwrap();
+        assert!(copy_disk.contains(&format!("uid: {}", source_uid.as_str())));
+        assert!(!copy_disk.contains("possible_duplicate_of:"));
+        assert!(copy_disk.ends_with("copy race\n"), "{copy_disk}");
         assert!(tmp_files(&proj).is_empty());
 
         let current = b.get(t.uid.clone()).unwrap().unwrap();
@@ -2199,6 +2249,7 @@ mod tests {
                 adopted_uid.clone(),
                 TaskKey::new("EX", 2),
                 jiff::Timestamp::UNIX_EPOCH,
+                None,
             )
             .unwrap();
         assert_eq!(adopted.uid, adopted_uid);
@@ -2228,6 +2279,7 @@ mod tests {
             sub_uid.clone(),
             TaskKey::new("EX", 3),
             jiff::Timestamp::UNIX_EPOCH,
+            None,
         )
         .unwrap();
         assert!(proj.join("sub").symlink_metadata().unwrap().is_symlink());
@@ -2304,6 +2356,7 @@ mod tests {
                 TaskUid::generate(),
                 TaskKey::new("EX", 99),
                 jiff::Timestamp::UNIX_EPOCH,
+                None,
             )
             .unwrap_err();
         assert!(matches!(err, BackendError::Io(_)), "{err:?}");

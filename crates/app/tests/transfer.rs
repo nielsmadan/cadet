@@ -492,8 +492,9 @@ impl Backend for CountingBackend {
         uid: TaskUid,
         key: TaskKey,
         now: jiff::Timestamp,
+        possible_duplicate_of: Option<TaskUid>,
     ) -> Result<cadet_core::Task, cadet_core::BackendError> {
-        self.inner.adopt(path, uid, key, now)
+        self.inner.adopt(path, uid, key, now, possible_duplicate_of)
     }
     fn location_of(&self, uid: TaskUid) -> Result<Option<String>, cadet_core::BackendError> {
         self.inner.location_of(uid)
@@ -3270,6 +3271,7 @@ impl Backend for MockRemoteBackend {
         _uid: TaskUid,
         _key: TaskKey,
         _now: jiff::Timestamp,
+        _possible_duplicate_of: Option<TaskUid>,
     ) -> Result<Task, BackendError> {
         Err(BackendError::Unsupported {
             capability: "adopt".into(),

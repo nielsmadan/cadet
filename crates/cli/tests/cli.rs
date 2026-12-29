@@ -5379,7 +5379,7 @@ fn project_state_rename_refuses_while_the_scan_is_rejected() {
         .assert()
         .failure()
         .stderr(predicates::str::contains(
-            "the scan was rejected, so the tasks in `todo` cannot be enumerated",
+            "the scan is incomplete, so the tasks in `todo` cannot be enumerated",
         ));
 
     let toml = std::fs::read_to_string(e.vault.join("project.toml")).unwrap();

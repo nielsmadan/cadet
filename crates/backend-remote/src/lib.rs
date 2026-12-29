@@ -1002,6 +1002,7 @@ impl Backend for RemoteBackend {
         _uid: TaskUid,
         _key: TaskKey,
         _now: jiff::Timestamp,
+        _possible_duplicate_of: Option<TaskUid>,
     ) -> Result<Task, BackendError> {
         Err(BackendError::Unsupported {
             capability: "adopting task files".into(),

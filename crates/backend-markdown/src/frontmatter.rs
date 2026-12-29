@@ -624,13 +624,17 @@ pub(crate) fn has_ambiguous_keys(src: &str, keys: &[&str]) -> bool {
     })
 }
 
-pub(crate) fn has_duplicate_uid(src: &str) -> bool {
+pub(crate) fn has_duplicate_key(src: &str, key: &str) -> bool {
     let lines = split_lines(src);
     let Some((open, close)) = find_fences(&lines) else {
         return false;
     };
     let entries = parse_entries(&lines[open + 1..close]);
-    entries.iter().filter(|entry| entry.key == "uid").count() > 1
+    entries.iter().filter(|entry| entry.key == key).count() > 1
+}
+
+pub(crate) fn has_duplicate_uid(src: &str) -> bool {
+    has_duplicate_key(src, "uid")
 }
 
 /// Classifies a header's value: a non-empty header value is always a

@@ -1277,8 +1277,9 @@ impl cadet_core::Backend for IncompleteBackend {
         uid: cadet_core::TaskUid,
         key: cadet_core::TaskKey,
         now: jiff::Timestamp,
+        possible_duplicate_of: Option<cadet_core::TaskUid>,
     ) -> Result<cadet_core::Task, cadet_core::BackendError> {
-        self.inner.adopt(path, uid, key, now)
+        self.inner.adopt(path, uid, key, now, possible_duplicate_of)
     }
     fn scan(
         &self,
@@ -1448,15 +1449,17 @@ fn an_incomplete_scan_does_not_drop_a_task_from_the_cache_on_a_write() {
 /// when the truth is one file Cadet could not open.
 #[cfg(unix)]
 #[test]
-fn an_unreadable_file_rejects_the_scan_as_incomplete_not_as_a_mass_deletion() {
+fn an_unreadable_file_with_a_missing_task_rejects_as_incomplete_not_as_a_mass_deletion() {
     use std::os::unix::fs::PermissionsExt;
     let f = fixture();
     f.app.add("locked").unwrap();
+    f.app.add("missing").unwrap();
     f.app.add("other").unwrap();
     f.app.reconcile(0).unwrap();
 
     let locked = f.vault_path.join("locked.md");
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::remove_file(f.vault_path.join("missing.md")).unwrap();
     let r = f.app.reconcile(1_000).unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
 
@@ -3008,8 +3011,9 @@ impl cadet_core::Backend for DeltaBackend {
         uid: cadet_core::TaskUid,
         key: cadet_core::TaskKey,
         now: jiff::Timestamp,
+        possible_duplicate_of: Option<cadet_core::TaskUid>,
     ) -> Result<cadet_core::Task, cadet_core::BackendError> {
-        self.inner.adopt(path, uid, key, now)
+        self.inner.adopt(path, uid, key, now, possible_duplicate_of)
     }
 
     fn scan(
@@ -3967,6 +3971,7 @@ impl cadet_core::Backend for MockBackend {
         _uid: cadet_core::TaskUid,
         _key: cadet_core::TaskKey,
         _now: jiff::Timestamp,
+        _possible_duplicate_of: Option<cadet_core::TaskUid>,
     ) -> Result<cadet_core::Task, cadet_core::BackendError> {
         Err(cadet_core::BackendError::Unsupported {
             capability: "adopt".into(),
@@ -5345,6 +5350,7 @@ fn unreachable_backend_error_during_adopt_still_fails() {
             _uid: cadet_core::TaskUid,
             _key: cadet_core::TaskKey,
             _now: jiff::Timestamp,
+            _possible_duplicate_of: Option<cadet_core::TaskUid>,
         ) -> Result<cadet_core::Task, cadet_core::BackendError> {
             Err(cadet_core::BackendError::Unavailable(
                 "remote unreachable".into(),
@@ -5525,4 +5531,687 @@ fn renumbering_preserves_exact_bytes_in_history_and_undo_skips_both_snapshots() 
     let undone = f.app.undo().unwrap();
     assert_eq!(undone.id, next.id);
     assert_eq!(std::fs::read(f.vault_path.join("loser.md")).unwrap(), after);
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_edit_is_shown_while_another_known_file_is_unreadable_or_unmaterialised_and_recovers() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[derive(Clone, Copy)]
+    enum Cause {
+        NoPermission,
+        NotUtf8,
+        BrokenLink,
+        #[cfg(target_os = "macos")]
+        Placeholder,
+    }
+
+    let causes: &[Cause] = &[
+        Cause::NoPermission,
+        Cause::NotUtf8,
+        Cause::BrokenLink,
+        #[cfg(target_os = "macos")]
+        Cause::Placeholder,
+    ];
+
+    for &cause in causes {
+        let f = fixture();
+        let t1 = f.app.add("First task").unwrap();
+        let t2 = f.app.add("Second task").unwrap();
+        f.app.reconcile(0).unwrap();
+
+        let first_path = f.vault_path.join("first-task.md");
+        let second_path = f.vault_path.join("second-task.md");
+        let second_original = std::fs::read(&second_path).unwrap();
+        #[cfg(target_os = "macos")]
+        let sidecar = f.vault_path.join(".second-task.md.icloud");
+
+        match cause {
+            Cause::NoPermission => {
+                std::fs::set_permissions(&second_path, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+            }
+            Cause::NotUtf8 => {
+                let mut bad = second_original.clone();
+                bad.extend_from_slice(b"\xff\xfe\xfd\n");
+                std::fs::write(&second_path, bad).unwrap();
+            }
+            Cause::BrokenLink => {
+                std::fs::remove_file(&second_path).unwrap();
+                symlink(f.vault_path.join("missing.md"), &second_path).unwrap();
+            }
+            #[cfg(target_os = "macos")]
+            Cause::Placeholder => {
+                std::fs::write(&sidecar, "").unwrap();
+            }
+        }
+
+        let edited_first = std::fs::read_to_string(&first_path)
+            .unwrap()
+            .replace("First task", "First task edited directly");
+        std::fs::write(&first_path, edited_first).unwrap();
+
+        let r1 = f.app.reconcile(120_000).unwrap();
+        assert_eq!(r1.scan_rejected, None);
+        assert!(r1.incomplete_scan);
+        assert_eq!(r1.deleted, 0);
+        assert_eq!(r1.pending_deletion, 0);
+        let warnings = format_incomplete_warnings(&r1);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("second-task.md"), "{warnings:?}");
+
+        let listed = f.app.list(true).unwrap();
+        assert_eq!(listed.len(), 2);
+        let first_row = listed.iter().find(|t| t.uid == t1.uid.as_str()).unwrap();
+        let second_row = listed.iter().find(|t| t.uid == t2.uid.as_str()).unwrap();
+        assert_eq!(first_row.title, "First task edited directly");
+        assert_eq!(second_row.title, "Second task");
+
+        let r2 = f.app.reconcile(240_000).unwrap();
+        assert_eq!(r2.scan_rejected, None);
+        assert!(r2.incomplete_scan);
+        assert_eq!(r2.deleted, 0);
+        assert_eq!(r2.pending_deletion, 0);
+        assert_eq!(f.app.list(true).unwrap().len(), 2);
+
+        let second_updated = String::from_utf8(second_original.clone())
+            .unwrap()
+            .replace("Second task", "Second task recovered");
+        match cause {
+            Cause::NoPermission => {
+                std::fs::set_permissions(&second_path, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                std::fs::write(&second_path, second_updated).unwrap();
+            }
+            Cause::NotUtf8 => {
+                std::fs::write(&second_path, second_updated).unwrap();
+            }
+            Cause::BrokenLink => {
+                std::fs::remove_file(&second_path).unwrap();
+                std::fs::write(&second_path, second_updated).unwrap();
+            }
+            #[cfg(target_os = "macos")]
+            Cause::Placeholder => {
+                std::fs::remove_file(&sidecar).unwrap();
+                std::fs::write(&second_path, second_updated).unwrap();
+            }
+        }
+
+        let r3 = f.app.reconcile(240_001).unwrap();
+        assert_eq!(r3.scan_rejected, None);
+        assert!(!r3.incomplete_scan);
+        assert!(r3.unreadable_paths.is_empty());
+        assert!(r3.unmaterialised_paths.is_empty());
+        let recovered = f.app.list(true).unwrap();
+        let second_after = recovered.iter().find(|t| t.uid == t2.uid.as_str()).unwrap();
+        assert_eq!(second_after.title, "Second task recovered");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_known_task_keeps_cached_row_across_key_collision_until_readable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = fixture();
+    let _t1 = f.app.add("First").unwrap();
+    let t2 = f.app.add("Locked").unwrap();
+    f.app.reconcile(0).unwrap();
+
+    let locked_path = f.vault_path.join("locked.md");
+    std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let collider_uid = cadet_core::TaskUid::generate();
+    plant_task_file(
+        &f,
+        "collider.md",
+        collider_uid.as_str(),
+        2,
+        "Collider",
+        "2026-03-01T00:00:00Z",
+    );
+
+    for now in [1_000, 2_000] {
+        let r = f.app.reconcile(now).unwrap();
+        let warnings = f.app.drain_warnings();
+        assert_eq!(r.scan_rejected, None);
+        assert!(r.incomplete_scan);
+        assert_eq!(r.held_from_list, 1);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("P-2") && w.contains("Collider")),
+            "expected duplicate key warning for Collider: {warnings:?}"
+        );
+        let listed = f.app.list(true).unwrap();
+        let locked_row = listed.iter().find(|t| t.uid == t2.uid.as_str()).unwrap();
+        assert_eq!(locked_row.title, "Locked");
+        assert_eq!(locked_row.key, cadet_core::TaskKey::new("P", 2));
+    }
+
+    std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let r3 = f.app.reconcile(3_000).unwrap();
+    assert_eq!(r3.scan_rejected, None);
+    assert!(!r3.incomplete_scan);
+    assert_eq!(r3.held_from_list, 0);
+    let listed = f.app.list(true).unwrap();
+    assert_eq!(listed.len(), 3);
+    assert!(listed.iter().any(|t| t.title == "Locked"));
+    assert!(listed.iter().any(|t| t.title == "Collider"));
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_known_file_plus_missing_file_rejects_and_keeps_unrelated_edit_out() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = fixture();
+    let t1 = f.app.add("First").unwrap();
+    let _t2 = f.app.add("Locked").unwrap();
+    let t3 = f.app.add("Missing").unwrap();
+    f.app.reconcile(0).unwrap();
+
+    let locked_path = f.vault_path.join("locked.md");
+    std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::remove_file(f.vault_path.join("missing.md")).unwrap();
+    let first_path = f.vault_path.join("first.md");
+    let edited = std::fs::read_to_string(&first_path)
+        .unwrap()
+        .replace("First", "Should not apply");
+    std::fs::write(&first_path, edited).unwrap();
+
+    let r = f.app.reconcile(120_000).unwrap();
+    std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    assert_eq!(r.scan_rejected, Some(RejectReason::Incomplete));
+    assert_eq!(r.deleted, 0);
+    assert_eq!(r.pending_deletion, 0);
+    let listed = f.app.list(true).unwrap();
+    assert_eq!(listed.len(), 3);
+    assert_eq!(
+        listed
+            .iter()
+            .find(|t| t.uid == t1.uid.as_str())
+            .unwrap()
+            .title,
+        "First"
+    );
+    assert!(listed.iter().any(|t| t.uid == t3.uid.as_str()));
+}
+
+#[cfg(unix)]
+#[test]
+fn copied_note_adoption_failure_in_read_only_dir_and_retry_preserves_identity_hint_history_and_pending()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = fixture();
+    let _first = f.app.add("First").unwrap();
+    let orig = f.app.add("Original").unwrap();
+    f.app.reconcile(0).unwrap();
+
+    let ro = f.vault_path.join("ro");
+    std::fs::create_dir_all(&ro).unwrap();
+    let copy_path = ro.join("copy.md");
+    let original_bytes = std::fs::read(f.vault_path.join("original.md")).unwrap();
+    std::fs::write(&copy_path, &original_bytes).unwrap();
+
+    let r0 = f.app.reconcile(0).unwrap();
+    assert_eq!(r0.pending_adoption, 1);
+    assert_eq!(f.app.earliest_pending_since_ms().unwrap(), Some(0));
+    let _ = f.app.drain_warnings();
+
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let r1 = f.app.reconcile(60_001).unwrap();
+    let warnings = f.app.drain_warnings();
+    assert_eq!(r1.copies, 0);
+    assert_eq!(r1.held_adoptions, 1);
+    assert_eq!(r1.held_write_adoptions, 1);
+    assert_eq!(r1.held_writes.len(), 1);
+    assert_eq!(r1.held_writes[0].path, "ro/copy.md");
+    assert!(
+        warnings.iter().any(|w| w.contains("ro/copy.md")),
+        "expected held-write warning for ro/copy.md: {warnings:?}"
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.contains("carries the same identity")),
+        "failed copy adoption must not emit a duplicate-identity warning: {warnings:?}"
+    );
+    assert_eq!(
+        std::fs::read(&copy_path).unwrap(),
+        original_bytes,
+        "failed copy adoption must leave file bytes untouched"
+    );
+    assert_eq!(f.app.earliest_pending_since_ms().unwrap(), Some(0));
+
+    let log_before = String::from_utf8(git_stdout(&f.repo_dir, &["log", "--format=%s"])).unwrap();
+    let subjects_before: Vec<&str> = log_before.lines().collect();
+    assert_eq!(subjects_before[0], "snapshot before reconcile");
+
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r2 = f.app.reconcile(60_002).unwrap();
+    assert_eq!(r2.copies, 1);
+    assert_eq!(r2.held_adoptions, 0);
+    assert!(r2.held_writes.is_empty());
+    assert_eq!(f.app.earliest_pending_since_ms().unwrap(), None);
+
+    let listed = f.app.list(true).unwrap();
+    assert_eq!(listed.len(), 3);
+    let copy_row = listed
+        .iter()
+        .find(|t| t.title == "Original" && t.uid != orig.uid.as_str())
+        .expect("copy must be listed with a distinct uid");
+    assert_eq!(copy_row.key, cadet_core::TaskKey::new("P", 3));
+    let copy_task = f.app.get_by_key(&copy_row.key).unwrap();
+    assert_eq!(copy_task.possible_duplicate_of, Some(orig.uid.clone()));
+
+    let after_bytes = std::fs::read(&copy_path).unwrap();
+    let after_text = String::from_utf8(after_bytes.clone()).unwrap();
+    assert!(after_text.contains(&format!("uid: {}", copy_task.uid.as_str())));
+    assert!(after_text.contains("key: P-3"));
+    assert!(after_text.contains(&format!("possible_duplicate_of: {}", orig.uid.as_str())));
+
+    let log_after = String::from_utf8(git_stdout(&f.repo_dir, &["log", "--format=%s"])).unwrap();
+    let subjects_after: Vec<&str> = log_after.lines().collect();
+    assert_eq!(subjects_after[0], "snapshot after reconcile");
+    assert_eq!(subjects_after[1], "snapshot before reconcile");
+    assert_eq!(
+        git_stdout(&f.repo_dir, &["show", "HEAD~1:ro/copy.md"]),
+        original_bytes
+    );
+    assert_eq!(
+        git_stdout(&f.repo_dir, &["show", "HEAD:ro/copy.md"]),
+        after_bytes
+    );
+
+    let next = f.app.next_undo(false).unwrap();
+    assert_eq!(next.keys, vec![orig.key.clone()]);
+}
+
+#[test]
+fn copied_note_adoption_fault_injection_and_retry_preserves_identity_hint_and_pending() {
+    struct FailAdoptOnce {
+        inner: MarkdownBackend,
+        fail_next: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl cadet_core::Backend for FailAdoptOnce {
+        fn load_project(&self) -> Result<cadet_core::ProjectConfig, cadet_core::BackendError> {
+            self.inner.load_project()
+        }
+        fn save_project(
+            &self,
+            cfg: cadet_core::ProjectConfig,
+        ) -> Result<(), cadet_core::BackendError> {
+            self.inner.save_project(cfg)
+        }
+        fn get(
+            &self,
+            uid: cadet_core::TaskUid,
+        ) -> Result<Option<cadet_core::Task>, cadet_core::BackendError> {
+            self.inner.get(uid)
+        }
+        fn put(
+            &self,
+            task: cadet_core::Task,
+            expected: Option<cadet_core::Revision>,
+            options: cadet_core::PutOptions,
+        ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
+            self.inner.put(task, expected, options)
+        }
+        fn delete(
+            &self,
+            uid: cadet_core::TaskUid,
+            expected: Option<cadet_core::Revision>,
+        ) -> Result<(), cadet_core::BackendError> {
+            self.inner.delete(uid, expected)
+        }
+        fn adopt(
+            &self,
+            path: String,
+            uid: cadet_core::TaskUid,
+            key: cadet_core::TaskKey,
+            now: jiff::Timestamp,
+            possible_duplicate_of: Option<cadet_core::TaskUid>,
+        ) -> Result<cadet_core::Task, cadet_core::BackendError> {
+            if self
+                .fail_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(cadet_core::BackendError::RevisionMismatch);
+            }
+            self.inner.adopt(path, uid, key, now, possible_duplicate_of)
+        }
+        fn location_of(
+            &self,
+            uid: cadet_core::TaskUid,
+        ) -> Result<Option<String>, cadet_core::BackendError> {
+            self.inner.location_of(uid)
+        }
+        fn scan(
+            &self,
+            since: Option<cadet_core::Cursor>,
+        ) -> Result<cadet_core::ChangeSet, cadet_core::BackendError> {
+            self.inner.scan(since)
+        }
+    }
+
+    let vault = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(vault.path().join("project.toml"), CFG).unwrap();
+    let fail_next = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let app = App::new(
+        Box::new(FailAdoptOnce {
+            inner: MarkdownBackend::new(vault.path().to_path_buf()),
+            fail_next: std::sync::Arc::clone(&fail_next),
+        }),
+        SqliteIndex::open_in_memory().unwrap(),
+        Some(GitNet::new(
+            repo.path().to_path_buf(),
+            vault.path().to_path_buf(),
+        )),
+        "p".into(),
+    );
+
+    let orig = app.add("Original").unwrap();
+    app.reconcile(0).unwrap();
+    let copy_path = vault.path().join("original-copy.md");
+    let original_bytes = std::fs::read(vault.path().join("original.md")).unwrap();
+    std::fs::write(&copy_path, &original_bytes).unwrap();
+
+    assert_eq!(app.reconcile(0).unwrap().pending_adoption, 1);
+    let r1 = app.reconcile(60_001).unwrap();
+    assert_eq!(r1.copies, 0);
+    assert_eq!(r1.held_adoptions, 1);
+    assert_eq!(r1.held_write_adoptions, 1);
+    assert_eq!(std::fs::read(&copy_path).unwrap(), original_bytes);
+    assert_eq!(app.earliest_pending_since_ms().unwrap(), Some(0));
+
+    let r2 = app.reconcile(60_002).unwrap();
+    assert_eq!(r2.copies, 1);
+    assert_eq!(r2.held_adoptions, 0);
+    assert_eq!(app.earliest_pending_since_ms().unwrap(), None);
+
+    let listed = app.list(true).unwrap();
+    assert_eq!(listed.len(), 2);
+    let copy_row = listed
+        .iter()
+        .find(|t| t.uid != orig.uid.as_str())
+        .expect("copy must be listed");
+    assert_eq!(copy_row.key, cadet_core::TaskKey::new("P", 2));
+    let copy_task = app.get_by_key(&copy_row.key).unwrap();
+    assert_eq!(copy_task.possible_duplicate_of, Some(orig.uid.clone()));
+
+    // Even if a crash happens immediately after the atomic backend adopt before index cleanup,
+    // the file already holds the hint and the next pass registers it and clears pending state.
+    let second_copy = vault.path().join("crash-copy.md");
+    std::fs::write(&second_copy, &original_bytes).unwrap();
+    assert_eq!(app.reconcile(70_000).unwrap().pending_adoption, 1);
+    assert_eq!(app.earliest_pending_since_ms().unwrap(), Some(70_000));
+    let direct_backend = MarkdownBackend::new(vault.path().to_path_buf());
+    let crash_uid = cadet_core::TaskUid::generate();
+    cadet_core::Backend::adopt(
+        &direct_backend,
+        "crash-copy.md".into(),
+        crash_uid.clone(),
+        cadet_core::TaskKey::new("P", 3),
+        "2026-01-01T00:02:00Z".parse().unwrap(),
+        Some(orig.uid.clone()),
+    )
+    .unwrap();
+    let r3 = app.reconcile(130_001).unwrap();
+    assert_eq!(r3.adopted, 1);
+    assert_eq!(app.earliest_pending_since_ms().unwrap(), None);
+    let recovered = app.get_by_key(&cadet_core::TaskKey::new("P", 3)).unwrap();
+    assert_eq!(recovered.uid, crash_uid);
+    assert_eq!(recovered.possible_duplicate_of, Some(orig.uid));
+}
+
+#[cfg(unix)]
+#[test]
+fn returning_unreadable_or_placeholder_path_restarts_pending_deletion_grace() {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[derive(Clone, Copy)]
+    enum ReturnKind {
+        Unreadable,
+        #[cfg(target_os = "macos")]
+        Placeholder,
+    }
+
+    let kinds: &[ReturnKind] = &[
+        ReturnKind::Unreadable,
+        #[cfg(target_os = "macos")]
+        ReturnKind::Placeholder,
+    ];
+
+    for &kind in kinds {
+        let f = fixture();
+        let _keep = f.app.add("Keep").unwrap();
+        let flaky = f.app.add("Flaky").unwrap();
+        f.app.reconcile(0).unwrap();
+
+        let flaky_path = f.vault_path.join("flaky.md");
+        let flaky_bytes = std::fs::read(&flaky_path).unwrap();
+        #[cfg(target_os = "macos")]
+        let sidecar = f.vault_path.join(".flaky.md.icloud");
+
+        std::fs::remove_file(&flaky_path).unwrap();
+        let r1 = f.app.reconcile(1_000).unwrap();
+        assert_eq!(r1.pending_deletion, 1);
+        assert_eq!(r1.deleted, 0);
+
+        std::fs::write(&flaky_path, &flaky_bytes).unwrap();
+        match kind {
+            ReturnKind::Unreadable => {
+                std::fs::set_permissions(&flaky_path, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+            }
+            #[cfg(target_os = "macos")]
+            ReturnKind::Placeholder => {
+                std::fs::write(&sidecar, "").unwrap();
+            }
+        }
+        let r2 = f.app.reconcile(30_000).unwrap();
+        assert_eq!(r2.scan_rejected, None);
+        assert!(r2.incomplete_scan);
+        assert_eq!(r2.pending_deletion, 0);
+        assert_eq!(r2.deleted, 0);
+        assert!(
+            f.app
+                .list(true)
+                .unwrap()
+                .iter()
+                .any(|t| t.uid == flaky.uid.as_str())
+        );
+
+        match kind {
+            ReturnKind::Unreadable => {
+                std::fs::set_permissions(&flaky_path, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                std::fs::remove_file(&flaky_path).unwrap();
+            }
+            #[cfg(target_os = "macos")]
+            ReturnKind::Placeholder => {
+                std::fs::remove_file(&sidecar).unwrap();
+                std::fs::remove_file(&flaky_path).unwrap();
+            }
+        }
+
+        // Past the original grace (1_000 + 60_000), the second absence must start a fresh grace.
+        let r3 = f.app.reconcile(70_000).unwrap();
+        assert_eq!(r3.scan_rejected, None);
+        assert_eq!(r3.pending_deletion, 1);
+        assert_eq!(r3.deleted, 0);
+        assert!(
+            f.app
+                .list(true)
+                .unwrap()
+                .iter()
+                .any(|t| t.uid == flaky.uid.as_str())
+        );
+
+        let r4 = f.app.reconcile(130_001).unwrap();
+        assert_eq!(r4.deleted, 1);
+        assert!(
+            !f.app
+                .list(true)
+                .unwrap()
+                .iter()
+                .any(|t| t.uid == flaky.uid.as_str())
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn moved_task_with_reused_old_path_keeps_identity_under_ordinary_and_forced_adoption() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for make_bravo_unreadable in [false, true] {
+        for use_adopt_pending in [false, true] {
+            let f = fixture();
+            let alpha = f.app.add("Alpha").unwrap();
+            let bravo = f.app.add("Bravo").unwrap();
+            let charlie = f.app.add("Charlie").unwrap();
+            f.app.reconcile(0).unwrap();
+
+            let alpha_path = f.vault_path.join("alpha.md");
+            let bravo_path = f.vault_path.join("bravo.md");
+            let charlie_path = f.vault_path.join("charlie.md");
+            let moved_path = f.vault_path.join("moved.md");
+            let alpha_bytes = std::fs::read(&alpha_path).unwrap();
+
+            std::fs::rename(&alpha_path, &moved_path).unwrap();
+            std::fs::rename(&charlie_path, &alpha_path).unwrap();
+            if make_bravo_unreadable {
+                std::fs::set_permissions(&bravo_path, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+            }
+
+            let report = if use_adopt_pending {
+                f.app.adopt_pending(1_000).unwrap()
+            } else {
+                f.app.reconcile(1_000).unwrap()
+            };
+            let warnings = f.app.drain_warnings();
+
+            if make_bravo_unreadable {
+                std::fs::set_permissions(&bravo_path, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+            }
+
+            assert_eq!(report.scan_rejected, None);
+            assert_eq!(report.incomplete_scan, make_bravo_unreadable);
+            assert_eq!(report.renamed, 2);
+            assert_eq!(report.copies, 0);
+            assert_eq!(report.pending_adoption, 0);
+            assert!(
+                !warnings.iter().any(|w| w.contains("is a copy of")),
+                "moved.md must not be warned as a copy: {warnings:?}"
+            );
+            assert_eq!(
+                std::fs::read(&moved_path).unwrap(),
+                alpha_bytes,
+                "original Alpha file must remain unchanged on disk"
+            );
+
+            let listed = f.app.list(true).unwrap();
+            assert_eq!(listed.len(), 3);
+            let alpha_row = listed
+                .iter()
+                .find(|t| t.uid == alpha.uid.as_str())
+                .expect("Alpha must stay indexed under its original UID");
+            assert_eq!(alpha_row.key, alpha.key);
+            assert_eq!(alpha_row.title, "Alpha");
+            assert!(listed.iter().any(|t| t.uid == bravo.uid.as_str()));
+            assert!(listed.iter().any(|t| t.uid == charlie.uid.as_str()));
+            let alpha_live = f.app.get_by_key(&alpha.key).unwrap();
+            assert_eq!(alpha_live.uid, alpha.uid);
+            assert_eq!(alpha_live.possible_duplicate_of, None);
+        }
+    }
+}
+
+#[test]
+fn copied_note_with_duplicate_possible_duplicate_of_lines_is_held_and_recovers_after_fix() {
+    let other_uid = cadet_core::TaskUid::generate();
+
+    for order in ["source-then-other", "other-then-source", "equal"] {
+        let f = fixture();
+        let orig = f.app.add("Original").unwrap();
+        f.app.reconcile(0).unwrap();
+
+        let (first, second) = match order {
+            "source-then-other" => (orig.uid.as_str(), other_uid.as_str()),
+            "other-then-source" => (other_uid.as_str(), orig.uid.as_str()),
+            _ => (orig.uid.as_str(), orig.uid.as_str()),
+        };
+        let orig_text = std::fs::read_to_string(f.vault_path.join("original.md")).unwrap();
+        let copy_path = f.vault_path.join("copy.md");
+        let bad_copy = orig_text.replacen(
+            "\n---\n",
+            &format!("\npossible_duplicate_of: {first}\npossible_duplicate_of: {second}\n---\n"),
+            1,
+        );
+        std::fs::write(&copy_path, &bad_copy).unwrap();
+
+        let r0 = f.app.reconcile(0).unwrap();
+        assert_eq!(r0.pending_adoption, 1, "{order}");
+        assert_eq!(f.app.earliest_pending_since_ms().unwrap(), Some(0));
+
+        let r1 = f.app.reconcile(60_001).unwrap();
+        let warnings = f.app.drain_warnings();
+        assert_eq!(r1.copies, 0, "{order}");
+        assert_eq!(r1.held_adoptions, 1, "{order}");
+        assert_eq!(r1.held_write_adoptions, 1, "{order}");
+        assert_eq!(r1.held_writes.len(), 1, "{order}");
+        assert_eq!(r1.held_writes[0].path, "copy.md", "{order}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("copy.md") && w.contains("possible_duplicate_of")),
+            "{order}: expected duplicate possible_duplicate_of warning: {warnings:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&copy_path).unwrap(),
+            bad_copy,
+            "{order}: held copy must remain byte-for-byte untouched"
+        );
+        assert_eq!(
+            f.app.earliest_pending_since_ms().unwrap(),
+            Some(0),
+            "{order}: pending row must stay"
+        );
+
+        std::fs::write(&copy_path, &orig_text).unwrap();
+        let r2 = f.app.reconcile(70_000).unwrap();
+        assert_eq!(
+            r2.copies, 1,
+            "{order}: preserved pending row retries immediately"
+        );
+        assert_eq!(r2.held_adoptions, 0, "{order}");
+        assert!(r2.held_writes.is_empty(), "{order}");
+        assert_eq!(f.app.earliest_pending_since_ms().unwrap(), None, "{order}");
+
+        let listed = f.app.list(true).unwrap();
+        assert_eq!(listed.len(), 2, "{order}");
+        let copy_row = listed
+            .iter()
+            .find(|t| t.uid != orig.uid.as_str())
+            .expect("repaired copy must adopt");
+        assert_eq!(
+            copy_row.key,
+            cadet_core::TaskKey::new("P", 2),
+            "{order}: failed attempt must not burn a key number"
+        );
+        let copy_task = f.app.get_by_key(&copy_row.key).unwrap();
+        assert_eq!(
+            copy_task.possible_duplicate_of,
+            Some(orig.uid.clone()),
+            "{order}"
+        );
+    }
 }

@@ -629,9 +629,14 @@ fn tasks_in(
     }
     // A rejected scan reports no holds at all, so the count above cannot
     // speak for a listing this pass never assembled.
-    if report.scan_rejected.is_some() {
+    if report.scan_rejected.is_some() || report.incomplete_scan {
+        let status = if report.scan_rejected.is_some() {
+            "was rejected"
+        } else {
+            "is incomplete"
+        };
         return Err(format!(
-            "the scan was rejected, so the tasks in `{state}` cannot be enumerated — fix the \
+            "the scan {status}, so the tasks in `{state}` cannot be enumerated — fix the \
              unreadable file(s) named above and run this again"
         ));
     }
@@ -1076,9 +1081,14 @@ fn tasks_with_priority(
             report.held_from_list
         ));
     }
-    if report.scan_rejected.is_some() {
+    if report.scan_rejected.is_some() || report.incomplete_scan {
+        let status = if report.scan_rejected.is_some() {
+            "was rejected"
+        } else {
+            "is incomplete"
+        };
         return Err(format!(
-            "the scan was rejected, so the tasks with priority `{priority}` cannot be \
+            "the scan {status}, so the tasks with priority `{priority}` cannot be \
              enumerated — fix the unreadable file(s) named above and run this again"
         ));
     }
