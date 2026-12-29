@@ -1,6 +1,7 @@
 #[allow(dead_code)]
 mod support;
 
+mod completion;
 mod e2e;
 mod leave;
 mod shared_edits;

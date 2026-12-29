@@ -542,9 +542,11 @@ required = false
   required field does not block claiming, moving, completing, linking, or repairing one field at a
   time.
 
-`cadet done` moves a task to the state literally named `done`, so it fails in a workflow that
-does not declare one; `cadet mv <key> <state>` works with any workflow
-([limitations.md](limitations.md#configuration-and-commands)).
+`cadet done` (and marking a task done in `cadet-desktop`) uses `done` when `done` is in
+`workflow.terminal`, otherwise the sole terminal state. When several terminal states remain,
+interactive CLI and desktop sessions ask which one to use, while non-interactive scripts get an
+error pointing to `cadet mv <key> <state>`. When `workflow.terminal` is empty, completion reports
+that no terminal states are configured. Transition rules and open sub-task checks still apply.
 
 A new project starts from the registry `[workflow]` if one is set, otherwise from the built-in
 template (`TEMPLATE` in `crates/cli/src/main.rs`: `todo`, `doing`, `blocked`, `done`).

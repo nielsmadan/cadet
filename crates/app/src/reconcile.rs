@@ -279,6 +279,16 @@ pub enum AppError {
     Dependency(String),
     #[error("{0}")]
     Refused(String),
+    #[error("project `{project}` has no terminal states configured, so completion is unavailable")]
+    NoTerminalState { project: String },
+    #[error(
+        "project `{project}` has multiple terminal states ({}) — choose one explicitly",
+        .states.join(", ")
+    )]
+    MultipleTerminalStates {
+        project: String,
+        states: Vec<String>,
+    },
     #[error("{client_message}")]
     TransferCheckFailed {
         client_message: String,

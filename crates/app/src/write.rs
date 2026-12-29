@@ -132,6 +132,22 @@ fn changes_are_noop(task: &Task, changes: &TaskChanges) -> bool {
         && changes.body.as_ref().is_none_or(|b| b == &task.body)
 }
 
+fn validate_terminal_target(
+    cfg: &ProjectConfig,
+    project: &str,
+    target_state: &str,
+) -> Result<(), AppError> {
+    if !cfg.workflow.states.iter().any(|s| s == target_state) {
+        return Err(CoreError::UnknownState(target_state.to_string()).into());
+    }
+    if !cfg.workflow.terminal.iter().any(|s| s == target_state) {
+        return Err(AppError::Refused(format!(
+            "state `{target_state}` is not a terminal state in project `{project}`"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_blocked_entry(
     cfg: &ProjectConfig,
     from: Option<&str>,
@@ -1284,11 +1300,15 @@ impl App {
         }
     }
 
-    /// Resolves every key before any of them is written, so a typo in the
-    /// last key of a batch does not leave the first three already applied.
-    /// Deduplicates by uid: naming one task twice must not write it twice.
-    fn resolve_batch(&self, keys: &[TaskKey]) -> Result<Vec<Task>, AppError> {
-        let mut uids: Vec<(&TaskKey, TaskUid)> = Vec::new();
+    fn key_reassigned_error(&self, key: &TaskKey) -> AppError {
+        let shown = self.display_key(key);
+        AppError::Refused(format!(
+            "{shown} changed or was reassigned while waiting for confirmation; nothing was changed — review the task list and retry"
+        ))
+    }
+
+    pub fn resolve_task_uids(&self, keys: &[TaskKey]) -> Result<Vec<(TaskKey, TaskUid)>, AppError> {
+        let mut uids: Vec<(TaskKey, TaskUid)> = Vec::new();
         for key in keys {
             let uid = self.uid_of(key)?;
             self.check_no_open_transfer(&uid)?;
@@ -1296,15 +1316,59 @@ impl App {
                 if let Some(err) = self.unreadable_task_error(&uid)? {
                     return Err(err);
                 }
-                uids.push((key, uid));
+                uids.push((key.clone(), uid));
             }
         }
+        Ok(uids)
+    }
+
+    /// Resolves every key before any of them is written, so a typo in the
+    /// last key of a batch does not leave the first three already applied.
+    /// Deduplicates by uid: naming one task twice must not write it twice.
+    fn resolve_batch(&self, keys: &[TaskKey]) -> Result<Vec<Task>, AppError> {
+        let uids = self.resolve_task_uids(keys)?;
         let mut stored = self.stored(uids.iter().map(|(_, uid)| uid.clone()).collect())?;
         let tasks = uids.into_iter().map(|(key, uid)| {
             let files = stored.remove(&uid);
             self.only_file(files.ok_or_else(|| AppError::NoSuchKey(key.to_string()))?)
         });
         tasks.collect()
+    }
+
+    fn resolve_expected_batch(
+        &self,
+        expected: &[(TaskKey, TaskUid)],
+    ) -> Result<Vec<Task>, AppError> {
+        let mut checked: Vec<(TaskKey, TaskUid)> = Vec::with_capacity(expected.len());
+        for (key, expected_uid) in expected {
+            let current_uid = self
+                .index
+                .find_by_key(&self.project, key)?
+                .and_then(|summary| TaskUid::parse(&summary.uid));
+            if current_uid.as_ref() != Some(expected_uid) {
+                return Err(self.key_reassigned_error(key));
+            }
+            self.check_no_open_transfer(expected_uid)?;
+            if checked.iter().all(|(_, known)| known != expected_uid) {
+                if let Some(err) = self.unreadable_task_error(expected_uid)? {
+                    return Err(err);
+                }
+                checked.push((key.clone(), expected_uid.clone()));
+            }
+        }
+        let mut stored = self.stored(checked.iter().map(|(_, uid)| uid.clone()).collect())?;
+        let mut resolved = Vec::with_capacity(checked.len());
+        for (key, expected_uid) in checked {
+            let Some(files) = stored.remove(&expected_uid) else {
+                return Err(self.key_reassigned_error(&key));
+            };
+            let task = self.only_file(files)?;
+            if task.uid != expected_uid || self.listed_key(&task)? != key {
+                return Err(self.key_reassigned_error(&key));
+            }
+            resolved.push(task);
+        }
+        Ok(resolved)
     }
 
     /// `cadet done`, for any number of keys. Unlike `move_tasks` this honours
@@ -1327,30 +1391,64 @@ impl App {
     ) -> Result<StateChangeReport, AppError> {
         let cfg = self.backend.load_project()?;
         let tasks = self.order_tasks_children_before_parents(self.resolve_batch(keys)?);
+        let target_state = match crate::resolve_completion_target(&cfg) {
+            crate::CompletionTarget::Resolved(state) => state.to_string(),
+            crate::CompletionTarget::NoneConfigured => {
+                return Err(AppError::NoTerminalState {
+                    project: self.project.clone(),
+                });
+            }
+            crate::CompletionTarget::Choose(states) => {
+                return Err(AppError::MultipleTerminalStates {
+                    project: self.project.clone(),
+                    states: states.into_iter().map(str::to_string).collect(),
+                });
+            }
+        };
+        self.complete_tasks_in_config(&cfg, tasks, &target_state, reconciled, force)
+    }
+
+    pub fn complete_tasks_to_expected_with_force(
+        &self,
+        expected: &[(TaskKey, TaskUid)],
+        target_state: &str,
+        reconciled: bool,
+        force: bool,
+    ) -> Result<StateChangeReport, AppError> {
+        let cfg = self.backend.load_project()?;
+        validate_terminal_target(&cfg, &self.project, target_state)?;
+        let tasks =
+            self.order_tasks_children_before_parents(self.resolve_expected_batch(expected)?);
+        self.complete_tasks_in_config(&cfg, tasks, target_state, reconciled, force)
+    }
+
+    fn complete_tasks_in_config(
+        &self,
+        cfg: &ProjectConfig,
+        tasks: Vec<Task>,
+        target_state: &str,
+        reconciled: bool,
+        force: bool,
+    ) -> Result<StateChangeReport, AppError> {
         let keys = self.listed_keys(&tasks)?;
         for task in &tasks {
-            check_transition(&cfg.workflow, &task.state, "done")?;
+            check_transition(&cfg.workflow, &task.state, target_state)?;
+            validate_blocked_entry(cfg, Some(&task.state), target_state, &task.fields)?;
         }
-        let terminal = cfg.workflow.terminal.iter().any(|state| state == "done");
         let closing_any = !force
-            && terminal
             && tasks
                 .iter()
-                .any(|t| t.state != "done" && !cfg.workflow.terminal.contains(&t.state));
+                .any(|t| t.state != target_state && !cfg.workflow.terminal.contains(&t.state));
         let _parent_lock = if closing_any {
             self.acquire_parent_links_lock()?
         } else {
             None
         };
         if closing_any {
-            self.check_close_sub_tasks(&tasks, "done", force, &cfg, false)?;
+            self.check_close_sub_tasks(&tasks, target_state, force, cfg, false)?;
         }
-        let before = if terminal {
-            self.completion_snapshot(reconciled)
-        } else {
-            None
-        };
-        let what = format!("{} -> done", joined(&keys));
+        let before = self.completion_snapshot(reconciled);
+        let what = format!("{} -> {target_state}", joined(&keys));
         let write = self.begin_write(&what, self.locations(&tasks));
         let now = Self::now();
         let mut completed = Vec::new();
@@ -1359,7 +1457,7 @@ impl App {
         for task in &tasks {
             let was_open = !cfg.workflow.terminal.contains(&task.state);
             let next = Task {
-                state: "done".to_string(),
+                state: target_state.to_string(),
                 updated: now,
                 ..task.clone()
             };
@@ -1386,23 +1484,16 @@ impl App {
         drop(_parent_lock);
         let message = match &keys[..completed.len()] {
             [] => None,
-            [one] => Some(format!("{one} -> done")),
-            many => Some(format!("done {} task(s)", many.len())),
+            [one] => Some(format!("{one} -> {target_state}")),
+            many if target_state == "done" => Some(format!("done {} task(s)", many.len())),
+            many => Some(format!("complete {} task(s) -> {target_state}", many.len())),
         };
         if let Some(message) = message {
             write.record(&message, self.locations(&completed), None);
             self.refresh_cache_or_warn();
         }
-        let unblocked = if terminal {
-            self.newly_unblocked(before, &completed, &cfg.workflow.terminal)
-        } else {
-            Some(Vec::new())
-        };
-        let completed_parents = if terminal {
-            self.completed_parents_after_close(&newly_closed, &cfg)
-        } else {
-            Vec::new()
-        };
+        let unblocked = self.newly_unblocked(before, &completed, &cfg.workflow.terminal);
+        let completed_parents = self.completed_parents_after_close(&newly_closed, cfg);
         let completed = completed.into_iter().zip(keys);
         Ok(StateChangeReport {
             tasks: completed.map(|(task, key)| Task { key, ..task }).collect(),
@@ -1428,7 +1519,31 @@ impl App {
         reconciled: bool,
         force: bool,
     ) -> Result<StateChangeReport, AppError> {
+        self.move_task_inner(key, state, reconciled, force, false)
+    }
+
+    pub fn complete_task_to_with_force(
+        &self,
+        key: &TaskKey,
+        state: &str,
+        reconciled: bool,
+        force: bool,
+    ) -> Result<StateChangeReport, AppError> {
+        self.move_task_inner(key, state, reconciled, force, true)
+    }
+
+    fn move_task_inner(
+        &self,
+        key: &TaskKey,
+        state: &str,
+        reconciled: bool,
+        force: bool,
+        require_terminal: bool,
+    ) -> Result<StateChangeReport, AppError> {
         let cfg = self.backend.load_project()?;
+        if require_terminal {
+            validate_terminal_target(&cfg, &self.project, state)?;
+        }
         let terminal = cfg
             .workflow
             .terminal
@@ -2304,5 +2419,149 @@ mod desktop_helpers_tests {
 
         let reloaded = app.get_by_uid(&task.uid).unwrap().unwrap();
         assert_eq!(reloaded.tags, vec!["#urgent", "fix #12", "plain", "extra"]);
+    }
+
+    #[test]
+    fn complete_tasks_uses_workflow_terminal_states_and_rejects_non_terminal_targets() {
+        let with_workflow = |workflow: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let vault = dir.path().join("vault");
+            std::fs::create_dir_all(&vault).unwrap();
+            std::fs::write(
+                vault.join("project.toml"),
+                format!("[project]\nid = \"p\"\nprefix = \"T\"\n[workflow]\n{workflow}\n"),
+            )
+            .unwrap();
+            let backend = cadet_backend_markdown::MarkdownBackend::new(vault);
+            let index = cadet_store_sqlite::SqliteIndex::open_in_memory().unwrap();
+            let app = App::new(Box::new(backend), index, None, "p".into());
+            app.reconcile(1_000).unwrap();
+            (dir, app)
+        };
+
+        let (_d1, pref) = with_workflow(
+            "states = [\"open\", \"shipped\", \"done\"]\ninitial = \"open\"\nterminal = [\"shipped\", \"done\"]",
+        );
+        let t1 = pref.add("Prefer done").unwrap();
+        let report = pref
+            .complete_tasks(std::slice::from_ref(&t1.key), true)
+            .unwrap();
+        assert_eq!(report.tasks[0].state, "done");
+
+        let (_d2, sole) = with_workflow(
+            "states = [\"open\", \"done\", \"closed\"]\ninitial = \"open\"\nterminal = [\"closed\"]",
+        );
+        let t2 = sole.add("Sole closed").unwrap();
+        let report = sole
+            .complete_tasks(std::slice::from_ref(&t2.key), true)
+            .unwrap();
+        assert_eq!(report.tasks[0].state, "closed");
+
+        let (_d3, multi) = with_workflow(
+            "states = [\"open\", \"shipped\", \"wontfix\"]\ninitial = \"open\"\nterminal = [\"shipped\", \"wontfix\"]",
+        );
+        let t3 = multi.add("Choose one").unwrap();
+        let err = multi
+            .complete_tasks(std::slice::from_ref(&t3.key), true)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            AppError::MultipleTerminalStates { ref states, .. }
+                if states == &["shipped", "wontfix"]
+        ));
+        let t3_target = [(t3.key.clone(), t3.uid.clone())];
+        let non_terminal_err = multi
+            .complete_tasks_to_expected_with_force(&t3_target, "open", true, false)
+            .err()
+            .unwrap();
+        assert!(
+            non_terminal_err
+                .to_string()
+                .contains("not a terminal state"),
+            "{non_terminal_err}"
+        );
+        let report = multi
+            .complete_tasks_to_expected_with_force(&t3_target, "wontfix", true, false)
+            .unwrap();
+        assert_eq!(report.tasks[0].state, "wontfix");
+
+        let (_d4, empty) =
+            with_workflow("states = [\"open\", \"active\"]\ninitial = \"open\"\nterminal = []");
+        let t4 = empty.add("No terminal").unwrap();
+        let err = empty
+            .complete_tasks(std::slice::from_ref(&t4.key), true)
+            .err()
+            .unwrap();
+        assert!(matches!(err, AppError::NoTerminalState { .. }));
+    }
+
+    #[test]
+    fn complete_tasks_to_expected_refuses_reassigned_keys_before_writing_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(
+            vault.join("project.toml"),
+            "[project]\nid = \"p\"\nprefix = \"T\"\n\
+             [workflow]\nstates = [\"open\", \"shipped\", \"wontfix\"]\ninitial = \"open\"\nterminal = [\"shipped\", \"wontfix\"]\n",
+        )
+        .unwrap();
+        let backend = cadet_backend_markdown::MarkdownBackend::new(vault.clone());
+        let index = cadet_store_sqlite::SqliteIndex::open_in_memory().unwrap();
+        let app = App::new(Box::new(backend), index, None, "p".into());
+        app.reconcile(1_000).unwrap();
+
+        let alpha = app.add("alpha").unwrap();
+        let beta = app.add("beta").unwrap();
+        let charlie = app.add("charlie").unwrap();
+        let targets = app
+            .resolve_task_uids(&[alpha.key.clone(), beta.key.clone()])
+            .unwrap();
+
+        let mut swapped = 0usize;
+        for entry in std::fs::read_dir(&vault).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let next = if raw.contains("key: T-2\n") {
+                swapped += 1;
+                raw.replacen("key: T-2\n", "key: T-3\n", 1)
+            } else if raw.contains("key: T-3\n") {
+                swapped += 1;
+                raw.replacen("key: T-3\n", "key: T-2\n", 1)
+            } else {
+                continue;
+            };
+            std::fs::write(&path, next).unwrap();
+        }
+        assert_eq!(swapped, 2);
+        app.reconcile(2_000).unwrap();
+
+        for force in [false, true] {
+            let err = app
+                .complete_tasks_to_expected_with_force(&targets, "shipped", true, force)
+                .err()
+                .unwrap();
+            assert!(
+                matches!(err, AppError::Refused(ref msg) if msg.contains("T-2") && msg.contains("reassigned") && msg.contains("retry")),
+                "force={force}: {err}"
+            );
+        }
+
+        assert_eq!(app.get_by_uid(&alpha.uid).unwrap().unwrap().state, "open");
+        assert_eq!(app.get_by_uid(&beta.uid).unwrap().unwrap().state, "open");
+        assert_eq!(app.get_by_uid(&charlie.uid).unwrap().unwrap().state, "open");
+
+        let non_terminal = app
+            .complete_task_to_with_force(&alpha.key, "open", true, false)
+            .err()
+            .unwrap();
+        assert!(
+            non_terminal.to_string().contains("not a terminal state"),
+            "{non_terminal}"
+        );
     }
 }

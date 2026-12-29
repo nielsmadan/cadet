@@ -768,7 +768,7 @@ impl WorkerEvent {
                 result.as_ref().map(drop)
             }
             Self::TaskMoved {
-                result: Err(ServiceError::ConfirmClose(_)),
+                result: Err(ServiceError::ConfirmClose(_) | ServiceError::ChooseTerminal(_)),
                 ..
             } => return Some(Ok(())),
             Self::TaskMoved { result, .. } => result.as_ref().map(drop),

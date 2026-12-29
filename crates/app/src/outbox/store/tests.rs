@@ -247,3 +247,37 @@ fn an_unreadable_or_newer_outbox_is_preserved() {
     ));
     assert_eq!(fs::read(db).unwrap(), corrupt);
 }
+
+#[test]
+fn edit_options_defaults_require_terminal_and_preserves_it_only_for_state_changes() {
+    let legacy: crate::outbox::EditOptions =
+        serde_json::from_str(r#"{"operation":"edit","allow_open_sub_tasks":false}"#).unwrap();
+    assert!(!legacy.require_terminal);
+
+    let mut base = change().task().clone();
+    base.key = TaskKey::new("TASK", 1);
+    let mut completed = base.clone();
+    completed.state = "shipped".into();
+    completed.title = "renamed".into();
+    let edit = TaskChange::edit(
+        base.clone(),
+        completed,
+        crate::outbox::EditOptions {
+            require_terminal: true,
+            ..Default::default()
+        },
+    );
+    let only_title = edit.restrict(&BTreeSet::from([TaskField::Title]));
+    assert!(!only_title.options.require_terminal);
+    let with_state = edit.restrict(&BTreeSet::from([TaskField::State]));
+    assert!(with_state.options.require_terminal);
+
+    let mut later_after = base.clone();
+    later_after.state = "wontfix".into();
+    let superseded = edit.after_superseding_edit(&TaskChange::edit(
+        base,
+        later_after,
+        crate::outbox::EditOptions::default(),
+    ));
+    assert!(!superseded.options.require_terminal);
+}
