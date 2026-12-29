@@ -55,6 +55,22 @@ pub(super) fn button(
 
 pub(super) fn count(progress: &Progress, palette: &CadetPalette, uid: &str) -> AnyElement {
     let label = progress.label();
+    count_inner(progress, palette, uid)
+        .role(Role::Label)
+        .aria_value(format!("{label} sub-tasks done"))
+        .into_any_element()
+}
+
+pub(super) fn count_badge(progress: &Progress, palette: &CadetPalette, uid: &str) -> AnyElement {
+    count_inner(progress, palette, uid).into_any_element()
+}
+
+fn count_inner(
+    progress: &Progress,
+    palette: &CadetPalette,
+    uid: &str,
+) -> gpui::Stateful<gpui::Div> {
+    let label = progress.label();
     let explanation = progress.explanation.clone();
     let id = format!("sub-task-count-{uid}");
     div()
@@ -67,13 +83,11 @@ pub(super) fn count(progress: &Progress, palette: &CadetPalette, uid: &str) -> A
         } else {
             palette.text_muted
         })
-        .aria_label(format!("{label} sub-tasks done"))
         .when(progress.counts.incomplete, |el| {
             el.aria_description(explanation.clone())
                 .tooltip(move |window, cx| Tooltip::new(explanation.clone()).build(window, cx))
         })
         .child(label)
-        .into_any_element()
 }
 
 pub(super) fn section(
@@ -475,7 +489,7 @@ fn link(
                 )
                 .when_some(state, |el, state| el.child(state.to_string()))
                 .when_some(row.and_then(|r| r.progress.as_ref()), |el, progress| {
-                    el.child(count(progress, palette, &uid))
+                    el.child(count_badge(progress, palette, &uid))
                 }),
         )
         .child(div().truncate().child(if available {

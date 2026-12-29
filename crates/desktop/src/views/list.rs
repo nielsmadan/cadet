@@ -1,18 +1,25 @@
 use cadet_registry::BackendKind;
 use gpui::{
-    AnyElement, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, WeakEntity, div,
+    AnyElement, App, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Role, ScrollHandle, StatefulInteractiveElement as _, Styled as _, WeakEntity, accesskit, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::{h_flex, v_flex};
+use gpui_shortcutkit::action::ShortcutAction as _;
 
 use crate::remote::{ProblemKind, RemoteNotice, format_synced};
 use crate::service::{ProjectSnapshot, TaskRow};
+use crate::shortcuts::{AppAction, CTX_APP, ShortcutRuntime};
 use crate::state::{AppModel, NavTarget, SmartView, TaskGroup};
 use crate::theme::CadetPalette;
+use crate::views::a11y::{
+    accessible_button, accessible_disclosure, accessible_heading, accessible_label_node,
+    accessible_primary_button, accessible_toggle, activates_task_row, focus_ring,
+    interactive_control, live_alert, live_status,
+};
 use crate::views::glyphs::{
-    clickable, due_color, format_due_label, kbd_hint, priority_label, priority_list_mark,
+    due_color, format_due_label, kbd_hint, priority_label, priority_list_mark,
     project_backend_pill, project_monogram, state_status_category, status_glyph, svg_icon,
     task_status_category,
 };
@@ -26,7 +33,14 @@ pub struct ListViewProps<'a> {
     pub today: jiff::civil::Date,
     pub active_requests: usize,
     pub notices: &'a [String],
+    pub root_focused: bool,
+    pub shortcuts: &'a ShortcutRuntime,
     pub weak: WeakEntity<CadetWindow>,
+    pub cx: &'a App,
+}
+
+fn task_word(count: usize) -> &'static str {
+    if count == 1 { "task" } else { "tasks" }
 }
 
 pub fn selected_child_index(model: &AppModel) -> Option<usize> {
@@ -56,13 +70,24 @@ pub fn render_list_view(props: ListViewProps<'_>) -> AnyElement {
         today,
         active_requests,
         notices,
+        root_focused,
+        shortcuts,
         weak,
+        cx,
     } = props;
 
     let groups = model.visible_groups();
     let total_visible: usize = groups.iter().map(|g| g.tasks.len()).sum();
 
-    let header = render_header(model, total_visible, active_requests, palette, &weak);
+    let header = render_header(
+        model,
+        total_visible,
+        active_requests,
+        palette,
+        shortcuts,
+        &weak,
+        cx,
+    );
     let filter_bar = render_filter_bar(model, search_input, palette, &weak);
     let banners = render_banners(model, notices, today, palette, &weak);
 
@@ -87,6 +112,7 @@ pub fn render_list_view(props: ListViewProps<'_>) -> AnyElement {
                     children.push(render_task_row(
                         row,
                         is_selected,
+                        root_focused,
                         model,
                         today,
                         palette,
@@ -97,6 +123,8 @@ pub fn render_list_view(props: ListViewProps<'_>) -> AnyElement {
         }
         div()
             .id("cadet-task-list-scroll")
+            .role(Role::List)
+            .aria_label("Tasks")
             .flex_1()
             .min_h_0()
             .w_full()
@@ -136,7 +164,9 @@ fn render_header(
     count: usize,
     active_requests: usize,
     palette: &CadetPalette,
+    shortcuts: &ShortcutRuntime,
     weak: &WeakEntity<CadetWindow>,
+    cx: &App,
 ) -> AnyElement {
     let (title_icon, title, project_backend, undo_project) = match &model.nav {
         NavTarget::Smart(view) => {
@@ -151,7 +181,7 @@ fn render_header(
                 .as_deref()
                 .and_then(|id| model.project_snapshot(id))
                 .filter(|p| p.can_undo)
-                .map(|p| p.project.id.clone());
+                .map(|p| (p.project.id.clone(), p.display_name()));
             (
                 svg_icon(icon_path, 15., palette.text_secondary).into_any_element(),
                 view.label().to_string(),
@@ -171,7 +201,9 @@ fn render_header(
                     p.remote.as_ref().and_then(|remote| remote.storage),
                 )
             });
-            let undo_proj = proj.filter(|p| p.can_undo).map(|p| p.project.id.clone());
+            let undo_proj = proj
+                .filter(|p| p.can_undo)
+                .map(|p| (p.project.id.clone(), p.display_name()));
             (
                 project_monogram(id, prefix, palette.is_dark, 18.),
                 name,
@@ -180,6 +212,10 @@ fn render_header(
             )
         }
     };
+
+    let undo_shortcut = shortcuts.primary_shortcut_label(CTX_APP, AppAction::Undo.id(), cx);
+    let refresh_shortcut = shortcuts.primary_shortcut_label(CTX_APP, AppAction::Refresh.id(), cx);
+    let new_shortcut = shortcuts.primary_shortcut_label(CTX_APP, AppAction::NewTask.id(), cx);
 
     let weak_new = weak.clone();
     let weak_refresh = weak.clone();
@@ -202,16 +238,18 @@ fn render_header(
                 .items_center()
                 .child(title_icon)
                 .child(
-                    div()
+                    accessible_heading("list-view-heading", 1, title)
                         .min_w_0()
                         .truncate()
                         .text_size(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child(title),
+                        .text_color(palette.text_primary),
                 )
                 .child(
                     div()
+                        .id("list-view-count")
+                        .role(Role::Label)
+                        .aria_value(format!("{count} {}", task_word(count)))
                         .flex_shrink_0()
                         .px(px(6.))
                         .py(px(1.))
@@ -233,87 +271,98 @@ fn render_header(
                 .items_center()
                 .when(active_requests > 0, |el| {
                     el.child(
-                        div()
+                        live_status("list-syncing-status", "Syncing…")
                             .text_size(px(11.))
-                            .text_color(palette.text_muted)
-                            .child("Syncing…"),
+                            .text_color(palette.text_muted),
                     )
                 })
-                .when_some(undo_project, |el, proj_id| {
+                .when_some(undo_project, |el, (proj_id, proj_name)| {
                     el.child(
-                        h_flex()
-                            .id("list-undo-btn")
-                            .h(px(26.))
-                            .px(px(8.))
-                            .gap(px(4.))
-                            .items_center()
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface_elevated)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, _, cx| {
+                        accessible_button(
+                            h_flex().id("list-undo-btn"),
+                            format!("Undo last change in {proj_name}"),
+                            true,
+                            palette,
+                            move |_, cx| {
                                 let _ = weak_undo.update(cx, |this, cx| {
                                     this.request_undo_project(proj_id.clone(), cx);
                                 });
-                            })
-                            .child(svg_icon("icons/undo-2.svg", 12., palette.text_secondary))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_secondary)
-                                    .child("Undo"),
-                            ),
-                    )
-                })
-                .child(
-                    h_flex()
-                        .id("list-refresh-btn")
-                        .size(px(26.))
+                            },
+                        )
+                        .when_some(undo_shortcut.clone(), |el, key| el.aria_keyshortcuts(key))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .gap(px(4.))
                         .items_center()
-                        .justify_center()
                         .rounded(px(5.))
                         .border_1()
                         .border_color(palette.border)
                         .bg(palette.surface_elevated)
-                        .cursor_pointer()
                         .hover(|s| s.bg(palette.surface_hover))
-                        .on_click(move |_, _, cx| {
-                            let _ = weak_refresh.update(cx, |this, cx| {
-                                this.request_refresh_workspace(cx);
-                            });
-                        })
-                        .child(svg_icon(
-                            "icons/refresh-cw.svg",
-                            12.,
-                            palette.text_secondary,
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .id("list-new-task-btn")
-                        .h(px(26.))
-                        .px(px(8.))
-                        .gap(px(5.))
-                        .items_center()
-                        .rounded(px(5.))
-                        .bg(palette.accent)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(palette.accent_hover))
-                        .on_click(move |_, window, cx| {
-                            let _ = weak_new.update(cx, |this, cx| {
-                                this.open_quick_create(window, cx);
-                            });
-                        })
-                        .child(svg_icon("icons/plus.svg", 12., palette.accent_foreground))
+                        .child(svg_icon("icons/undo-2.svg", 12., palette.text_secondary))
                         .child(
                             div()
                                 .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent_foreground)
-                                .child("New"),
+                                .text_color(palette.text_secondary)
+                                .child("Undo"),
                         ),
+                    )
+                })
+                .child(
+                    accessible_button(
+                        h_flex().id("list-refresh-btn"),
+                        "Refresh workspace",
+                        true,
+                        palette,
+                        move |_, cx| {
+                            let _ = weak_refresh.update(cx, |this, cx| {
+                                this.request_refresh_workspace(cx);
+                            });
+                        },
+                    )
+                    .when_some(refresh_shortcut, |el, key| el.aria_keyshortcuts(key))
+                    .size(px(26.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface_elevated)
+                    .hover(|s| s.bg(palette.surface_hover))
+                    .child(svg_icon(
+                        "icons/refresh-cw.svg",
+                        12.,
+                        palette.text_secondary,
+                    )),
+                )
+                .child(
+                    accessible_primary_button(
+                        h_flex().id("list-new-task-btn"),
+                        "New task",
+                        true,
+                        palette,
+                        move |window, cx| {
+                            let _ = weak_new.update(cx, |this, cx| {
+                                this.open_quick_create(window, cx);
+                            });
+                        },
+                    )
+                    .when_some(new_shortcut, |el, key| el.aria_keyshortcuts(key))
+                    .h(px(26.))
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .items_center()
+                    .rounded(px(5.))
+                    .bg(palette.accent)
+                    .hover(|s| s.bg(palette.accent_hover))
+                    .child(svg_icon("icons/plus.svg", 12., palette.accent_foreground))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.accent_foreground)
+                            .child("New"),
+                    ),
                 ),
         )
         .into_any_element()
@@ -341,13 +390,22 @@ fn render_filter_bar(
     };
 
     let is_project_view = matches!(model.nav, NavTarget::Project(_));
-    let priority_text = match &model.filter.priority {
-        Some(p) => format!("Priority: {}", priority_label(p)),
-        None => "Priority".to_string(),
+    let (priority_text, priority_aria) = match &model.filter.priority {
+        Some(p) => {
+            let label = priority_label(p);
+            (
+                format!("Priority: {label}"),
+                format!("Filter by priority: {label}"),
+            )
+        }
+        None => (
+            "Priority".to_string(),
+            "Filter by priority: All".to_string(),
+        ),
     };
-    let tag_text = match &model.filter.tag {
-        Some(tag) => format!("#{tag}"),
-        None => "Tag".to_string(),
+    let (tag_text, tag_aria) = match &model.filter.tag {
+        Some(tag) => (format!("#{tag}"), format!("Filter by tag: #{tag}")),
+        None => ("Tag".to_string(), "Filter by tag: All".to_string()),
     };
 
     let weak_elig = weak.clone();
@@ -358,6 +416,9 @@ fn render_filter_bar(
     let weak_esc = weak.clone();
 
     h_flex()
+        .id("list-filter-bar")
+        .role(Role::Toolbar)
+        .aria_label("Task filters")
         .w_full()
         .flex_shrink_0()
         .px(px(16.))
@@ -372,9 +433,10 @@ fn render_filter_bar(
                 .flex_wrap()
                 .gap(px(6.))
                 .items_center()
-                .child(filter_pill(
+                .child(filter_toggle_pill(
                     "filter-eligible",
                     "Eligible",
+                    "Filter eligible tasks only",
                     model.filter.eligible_only,
                     palette,
                     move |_, cx| {
@@ -384,9 +446,10 @@ fn render_filter_bar(
                     },
                 ))
                 .when(is_project_view, |el| {
-                    el.child(filter_pill(
+                    el.child(filter_toggle_pill(
                         "filter-show-done",
                         "Show Done",
+                        "Show finished tasks",
                         model.filter.show_terminal,
                         palette,
                         move |_, cx| {
@@ -396,9 +459,10 @@ fn render_filter_bar(
                         },
                     ))
                 })
-                .child(filter_pill(
+                .child(filter_cycle_pill(
                     "filter-priority",
                     priority_text,
+                    priority_aria,
                     model.filter.priority.is_some(),
                     palette,
                     move |_, cx| {
@@ -411,9 +475,10 @@ fn render_filter_bar(
                     !available_tags.is_empty() || model.filter.tag.is_some(),
                     |el| {
                         let tags_for_click = available_tags.clone();
-                        el.child(filter_pill(
+                        el.child(filter_cycle_pill(
                             "filter-tag",
                             tag_text,
+                            tag_aria,
                             model.filter.tag.is_some(),
                             palette,
                             move |_, cx| {
@@ -426,21 +491,24 @@ fn render_filter_bar(
                 )
                 .when(model.is_filter_active(), |el| {
                     el.child(
-                        div()
-                            .id("filter-clear-btn")
-                            .px(px(6.))
-                            .py(px(3.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .text_color(palette.text_muted)
-                            .hover(|s| s.text_color(palette.text_primary).bg(palette.surface_hover))
-                            .on_click(move |_, window, cx| {
+                        accessible_button(
+                            div().id("filter-clear-btn"),
+                            "Clear filters",
+                            true,
+                            palette,
+                            move |window, cx| {
                                 let _ = weak_clear.update(cx, |this, cx| {
                                     this.clear_filters(window, cx);
                                 });
-                            })
-                            .child("Clear filters"),
+                            },
+                        )
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .text_size(px(12.))
+                        .text_color(palette.text_muted)
+                        .hover(|s| s.text_color(palette.text_primary).bg(palette.surface_hover))
+                        .child("Clear filters"),
                     )
                 }),
         )
@@ -459,6 +527,8 @@ fn render_filter_bar(
                 })
                 .child(
                     Input::new(search_input)
+                        .role(Role::SearchInput)
+                        .aria_label("Filter tasks")
                         .cleanable(true)
                         .prefix(svg_icon("icons/search.svg", 13., palette.text_muted))
                         .suffix(kbd_hint("/", palette)),
@@ -467,16 +537,13 @@ fn render_filter_bar(
         .into_any_element()
 }
 
-fn filter_pill(
-    id: &'static str,
-    label: impl Into<String>,
+fn style_filter_pill(
+    el: gpui::Stateful<gpui::Div>,
     active: bool,
     palette: &CadetPalette,
-    on_click: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+    label: impl Into<String>,
 ) -> AnyElement {
-    div()
-        .id(id)
-        .h(px(24.))
+    el.h(px(24.))
         .px(px(8.))
         .rounded(px(5.))
         .border_1()
@@ -492,7 +559,6 @@ fn filter_pill(
         })
         .flex()
         .items_center()
-        .cursor_pointer()
         .text_size(px(12.))
         .font_weight(if active {
             FontWeight::MEDIUM
@@ -511,9 +577,40 @@ fn filter_pill(
                 palette.surface_hover
             })
         })
-        .on_click(move |_, window, cx| on_click(window, cx))
         .child(label.into())
         .into_any_element()
+}
+
+fn filter_toggle_pill(
+    id: &'static str,
+    label: &'static str,
+    aria_label: &'static str,
+    active: bool,
+    palette: &CadetPalette,
+    on_click: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    style_filter_pill(
+        accessible_toggle(div().id(id), aria_label, active, true, palette, on_click),
+        active,
+        palette,
+        label,
+    )
+}
+
+fn filter_cycle_pill(
+    id: &'static str,
+    label: String,
+    aria_label: String,
+    active: bool,
+    palette: &CadetPalette,
+    on_click: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    style_filter_pill(
+        accessible_button(div().id(id), aria_label, true, palette, on_click),
+        active,
+        palette,
+        label,
+    )
 }
 
 fn render_banners(
@@ -527,6 +624,7 @@ fn render_banners(
 
     if let Some(err) = &model.snapshot.registry_error {
         banners.push(banner_box(
+            "banner-registry-error",
             format!("Registry error: {err}"),
             true,
             None,
@@ -535,11 +633,23 @@ fn render_banners(
     }
 
     if let Some(err) = &model.snapshot.sources_error {
-        banners.push(banner_box(format!("Sources: {err}"), true, None, palette));
+        banners.push(banner_box(
+            "banner-sources-error",
+            format!("Sources: {err}"),
+            true,
+            None,
+            palette,
+        ));
     }
 
-    for msg in notices {
-        banners.push(banner_box(msg.clone(), false, None, palette));
+    for (idx, msg) in notices.iter().enumerate() {
+        banners.push(banner_box(
+            &format!("banner-notice-{idx}"),
+            msg.clone(),
+            false,
+            None,
+            palette,
+        ));
     }
 
     let remote = match &model.nav {
@@ -573,7 +683,13 @@ fn render_banners(
             } else {
                 err.clone()
             };
-            banners.push(banner_box(msg, true, None, palette));
+            banners.push(banner_box(
+                &format!("banner-project-error-{}", proj.project.id),
+                msg,
+                true,
+                None,
+                palette,
+            ));
         }
 
         let adopt_btn = (proj.project.backend == BackendKind::Markdown
@@ -582,29 +698,32 @@ fn render_banners(
                 let proj_id = proj.project.id.clone();
                 let count = proj.pending_adoption;
                 let weak_adopt = weak.clone();
-                div()
-                    .id(format!("adopt-pending-{proj_id}"))
-                    .flex_shrink_0()
-                    .h(px(22.))
-                    .px(px(8.))
-                    .rounded(px(4.))
-                    .bg(palette.warning.alpha(0.18))
-                    .border_1()
-                    .border_color(palette.warning.alpha(0.5))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.text_primary)
-                    .hover(|s| s.bg(palette.warning.alpha(0.28)))
-                    .on_click(move |_, _, cx| {
+                accessible_button(
+                    div().id(format!("adopt-pending-{proj_id}")),
+                    format!("Adopt {count} pending notes in {name}"),
+                    true,
+                    palette,
+                    move |_, cx| {
                         let _ = weak_adopt.update(cx, |this, cx| {
                             this.request_adopt_pending(proj_id.clone(), cx);
                         });
-                    })
-                    .child(format!("Adopt {count} pending"))
-                    .into_any_element()
+                    },
+                )
+                .flex_shrink_0()
+                .h(px(22.))
+                .px(px(8.))
+                .rounded(px(4.))
+                .bg(palette.warning.alpha(0.18))
+                .border_1()
+                .border_color(palette.warning.alpha(0.5))
+                .flex()
+                .items_center()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .hover(|s| s.bg(palette.warning.alpha(0.28)))
+                .child(format!("Adopt {count} pending"))
+                .into_any_element()
             });
 
         if !proj.warnings.is_empty() {
@@ -614,9 +733,16 @@ fn render_banners(
             } else {
                 joined
             };
-            banners.push(banner_box(msg, false, adopt_btn, palette));
+            banners.push(banner_box(
+                &format!("banner-project-warnings-{}", proj.project.id),
+                msg,
+                false,
+                adopt_btn,
+                palette,
+            ));
         } else if adopt_btn.is_some() {
             banners.push(banner_box(
+                &format!("banner-project-adopt-{}", proj.project.id),
                 format!("{name}: {} note(s) ready to adopt", proj.pending_adoption),
                 false,
                 adopt_btn,
@@ -652,26 +778,28 @@ pub fn render_remote_notice(
     let weak = weak.clone();
     let source = notice.source;
     let project_id = notice.project_id;
-    let button = div()
-        .id(format!(
-            "remote-notice-{}",
-            source.as_deref().or(project_id.as_deref()).unwrap_or("")
-        ))
-        .flex_shrink_0()
-        .h(px(22.))
-        .px(px(8.))
-        .rounded(px(4.))
-        .bg(accent.alpha(0.18))
-        .border_1()
-        .border_color(accent.alpha(0.5))
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .text_size(px(11.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(palette.text_primary)
-        .hover(|s| s.bg(accent.alpha(0.28)))
-        .on_click(move |_, _, cx| {
+    let notice_key = match (source.as_deref(), project_id.as_deref()) {
+        (Some(s), Some(p)) => format!("source-{s}-project-{p}"),
+        (Some(s), None) => format!("source-{s}"),
+        (None, Some(p)) => format!("project-{p}"),
+        (None, None) => "unknown".to_string(),
+    };
+    let aria_label = if opens_settings {
+        let target = source.as_deref().unwrap_or("");
+        format!("Open settings for {target}")
+    } else if let Some(p) = project_id.as_deref() {
+        format!("Try again for {p}")
+    } else if let Some(s) = source.as_deref() {
+        format!("Try again for {s}")
+    } else {
+        "Try again".to_string()
+    };
+    let button = accessible_button(
+        div().id(format!("remote-notice-{notice_key}")),
+        aria_label,
+        true,
+        palette,
+        move |_, cx| {
             let _ = weak.update(cx, |this, cx| match (&source, &project_id) {
                 (Some(name), _) if opens_settings => {
                     this.open_source_settings(Some(name.clone()), cx);
@@ -682,17 +810,38 @@ pub fn render_remote_notice(
                 }
                 (None, None) => {}
             });
-        })
-        .child(if opens_settings {
-            "Open Settings"
-        } else {
-            "Try Again"
-        })
-        .into_any_element();
-    banner_box(message, is_error, Some(button), palette)
+        },
+    )
+    .flex_shrink_0()
+    .h(px(22.))
+    .px(px(8.))
+    .rounded(px(4.))
+    .bg(accent.alpha(0.18))
+    .border_1()
+    .border_color(accent.alpha(0.5))
+    .flex()
+    .items_center()
+    .text_size(px(11.))
+    .font_weight(FontWeight::MEDIUM)
+    .text_color(palette.text_primary)
+    .hover(|s| s.bg(accent.alpha(0.28)))
+    .child(if opens_settings {
+        "Open Settings"
+    } else {
+        "Try Again"
+    })
+    .into_any_element();
+    banner_box(
+        &format!("banner-remote-{notice_key}"),
+        message,
+        is_error,
+        Some(button),
+        palette,
+    )
 }
 
 pub fn banner_box(
+    id: &str,
     message: String,
     is_error: bool,
     action: Option<AnyElement>,
@@ -703,7 +852,18 @@ pub fn banner_box(
     } else {
         palette.warning
     };
+    let msg_id = format!("{id}-message");
+    let message_node = if is_error {
+        live_alert(msg_id, message)
+    } else {
+        live_status(msg_id, message)
+    }
+    .flex_1()
+    .min_w_0()
+    .text_size(px(12.))
+    .text_color(palette.text_primary);
     h_flex()
+        .id(id.to_string())
         .w_full()
         .px(px(10.))
         .py(px(6.))
@@ -721,14 +881,7 @@ pub fn banner_box(
                 .gap(px(6.))
                 .items_center()
                 .child(svg_icon("icons/triangle-alert.svg", 13., accent))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(12.))
-                        .text_color(palette.text_primary)
-                        .child(message),
-                ),
+                .child(message_node),
         )
         .when_some(action, |el, btn| el.child(btn))
         .into_any_element()
@@ -761,58 +914,66 @@ fn render_group_header(
 
     let group_id = group.id.clone();
     let weak_toggle = weak.clone();
-    h_flex()
-        .id(format!("group-header-{}", group.id))
-        .h(px(28.))
-        .w_full()
-        .flex_shrink_0()
-        .px(px(16.))
-        .gap(px(6.))
-        .items_center()
-        .bg(palette.canvas)
-        .border_b_1()
-        .border_color(palette.border_subtle)
-        .cursor_pointer()
-        .hover(|s| s.bg(palette.surface_hover.alpha(0.5)))
-        .on_click(move |_, _, cx| {
+    let count = group.tasks.len();
+    let aria_label = format!("{}, {count} {}", group.label, task_word(count));
+
+    accessible_disclosure(
+        h_flex().id(format!("group-header-{}", group.id)),
+        aria_label,
+        !collapsed,
+        true,
+        palette,
+        move |_, cx| {
             let _ = weak_toggle.update(cx, |this, cx| {
                 this.toggle_group(&group_id, cx);
             });
-        })
-        .child(svg_icon(
-            if collapsed {
-                "icons/chevron-right.svg"
+        },
+    )
+    .h(px(28.))
+    .w_full()
+    .flex_shrink_0()
+    .px(px(16.))
+    .gap(px(6.))
+    .items_center()
+    .bg(palette.canvas)
+    .border_b_1()
+    .border_color(palette.border_subtle)
+    .hover(|s| s.bg(palette.surface_hover.alpha(0.5)))
+    .child(svg_icon(
+        if collapsed {
+            "icons/chevron-right.svg"
+        } else {
+            "icons/chevron-down.svg"
+        },
+        12.,
+        palette.text_muted,
+    ))
+    .child(icon)
+    .child(
+        div()
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if group.is_terminal {
+                palette.text_muted
             } else {
-                "icons/chevron-down.svg"
-            },
-            12.,
-            palette.text_muted,
-        ))
-        .child(icon)
-        .child(
-            div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if group.is_terminal {
-                    palette.text_muted
-                } else {
-                    palette.text_primary
-                })
-                .child(group.label.clone()),
-        )
-        .child(
-            div()
-                .font_family(palette.mono_font)
-                .text_size(px(11.))
-                .text_color(palette.text_muted)
-                .child(group.tasks.len().to_string()),
-        )
-        .into_any_element()
+                palette.text_primary
+            })
+            .child(group.label.clone()),
+    )
+    .child(
+        div()
+            .font_family(palette.mono_font)
+            .text_size(px(11.))
+            .text_color(palette.text_muted)
+            .child(count.to_string()),
+    )
+    .into_any_element()
 }
 
 fn render_task_row(
     row: &TaskRow,
     is_selected: bool,
+    root_focused: bool,
     model: &AppModel,
     today: jiff::civil::Date,
     palette: &CadetPalette,
@@ -822,6 +983,9 @@ fn render_task_row(
     let cfg = project.and_then(|p| p.config.as_ref());
     let category = task_status_category(row, cfg);
     let task_ref = AppModel::task_ref(row);
+    let key_str = crate::task_changes::task_number_label(&row.summary.key);
+    let waiting_status =
+        super::sync::task_waiting_label(model, &row.project_id, &row.summary.uid, project);
     let waiting = super::sync::task_waiting(
         model,
         &row.project_id,
@@ -835,8 +999,10 @@ fn render_task_row(
 
     let weak_click = weak.clone();
     let ref_click = task_ref.clone();
+    let weak_a11y = weak.clone();
+    let ref_a11y = task_ref.clone();
     let weak_status = weak.clone();
-    let ref_status = task_ref.clone();
+    let ref_status = task_ref;
     let editable = model.edit_block(&row.project_id).is_none();
     let status_id = format!("task-status-{}-{}", row.project_id, row.summary.uid);
     let is_terminal = row.is_terminal;
@@ -854,17 +1020,248 @@ fn render_task_row(
         .unwrap_or_else(|| cadet_core::Priorities::standard());
     let priority = &row.summary.priority;
 
+    let status_aria_label = if is_terminal {
+        format!("Change state of {key_str}, currently {}", row.summary.state)
+    } else {
+        format!("Mark {key_str} done, currently {}", row.summary.state)
+    };
+
+    let mut row_aria_label = format!("{key_str}, {}, {}", row.summary.title, row.summary.state);
+    if row.summary.key.number == 0 {
+        row_aria_label.push_str(", waiting for a task number");
+    }
+    if let Some(status) = waiting_status {
+        row_aria_label.push_str(", ");
+        row_aria_label.push_str(status);
+    }
+    if is_blocked {
+        let word = if wait_count == 1 {
+            "prerequisite"
+        } else {
+            "prerequisites"
+        };
+        row_aria_label.push_str(&format!(", waiting on {wait_count} {word}"));
+    } else if eligibility_unknown {
+        row_aria_label.push_str(", eligibility unknown");
+    }
+    if let Some(progress) = &row.progress {
+        row_aria_label.push_str(&format!(", {} sub-tasks done", progress.label()));
+    }
+    if let Some(due) = &due_text {
+        if row.is_overdue && !is_terminal {
+            row_aria_label.push_str(&format!(", overdue {due}"));
+        } else {
+            row_aria_label.push_str(&format!(", due {due}"));
+        }
+    }
+    row_aria_label.push_str(&format!(", {} priority", priority_label(priority)));
+    if !row.summary.tags.is_empty() {
+        row_aria_label.push_str(&format!(", tags {}", row.summary.tags.join(", ")));
+    }
+
+    let item_id = format!("task-item-{}-{}", row.project_id, row.summary.uid);
     let row_id = format!("task-row-{}-{}", row.project_id, row.summary.uid);
+    let status_button = accessible_button(
+        div()
+            .id(status_id.clone())
+            .debug_selector(move || status_id),
+        status_aria_label,
+        editable,
+        palette,
+        move |window, cx| {
+            let _ = weak_status.update(cx, |this, cx| {
+                if is_terminal {
+                    this.select_task_for_picker(ref_status.clone(), cx);
+                    this.open_state_picker(window, cx);
+                } else {
+                    this.request_complete_task(ref_status.clone(), cx);
+                }
+            });
+        },
+    )
+    .size(px(20.))
+    .flex_shrink_0()
+    .rounded(px(4.))
+    .flex()
+    .items_center()
+    .justify_center()
+    .when(editable, |el| el.hover(|s| s.bg(palette.surface_elevated)))
+    .when(!editable, |el| el.opacity(0.45))
+    .child(status_glyph(category, palette, 14.));
+
+    let incomplete_explanation = row
+        .progress
+        .as_ref()
+        .filter(|p| p.counts.incomplete && !p.explanation.is_empty())
+        .map(|p| p.explanation.clone());
+    let task_open_button = interactive_control(
+        h_flex().id(row_id.clone()).debug_selector(move || row_id),
+        Role::Button,
+        row_aria_label,
+        true,
+        focus_ring(palette.accent),
+        move |event, window, cx| {
+            let open_detail = activates_task_row(event);
+            let _ = weak_click.update(cx, |this, cx| {
+                this.select_task_row(ref_click.clone(), open_detail, window, cx);
+            });
+        },
+    )
+    .when_some(incomplete_explanation, |el, desc| el.aria_description(desc))
+    .when(is_selected && root_focused, |el| {
+        el.aria_active_descendant()
+    })
+    .on_a11y_action(accesskit::Action::Click, move |_, window, cx| {
+        let _ = weak_a11y.update(cx, |this, cx| {
+            this.select_task_row(ref_a11y.clone(), true, window, cx);
+        });
+    })
+    .flex_1()
+    .min_w_0()
+    .h(px(28.))
+    .px(px(4.))
+    .rounded(px(4.))
+    .gap(px(10.))
+    .items_center()
+    .child(
+        div()
+            .flex_shrink_0()
+            .w(px(74.))
+            .truncate()
+            .font_family(palette.mono_font)
+            .text_size(px(11.5))
+            .text_color(palette.text_muted)
+            .child(if row.summary.key.number == 0 {
+                div()
+                    .id(format!("list-number-{}", row.summary.uid))
+                    .tooltip(super::sync::temporary_number_tooltip)
+                    .child("◇")
+                    .into_any_element()
+            } else {
+                row.summary.key.to_string().into_any_element()
+            }),
+    )
+    .child(
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(7.))
+            .items_center()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .font_weight(if is_selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if is_terminal {
+                        palette.text_muted
+                    } else {
+                        palette.text_primary
+                    })
+                    .child(row.summary.title.clone()),
+            )
+            .when_some(row.progress.as_ref(), |el, progress| {
+                el.child(super::subtasks::count_badge(
+                    progress,
+                    palette,
+                    &row.summary.uid,
+                ))
+            }),
+    )
+    .child(
+        h_flex()
+            .flex_shrink_0()
+            .gap(px(6.))
+            .items_center()
+            .when_some(waiting, |el, mark| el.child(mark))
+            .when(is_blocked, |el| {
+                el.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(palette.status_blocked.alpha(0.14))
+                        .border_1()
+                        .border_color(palette.status_blocked.alpha(0.35))
+                        .text_size(px(11.))
+                        .line_height(px(13.))
+                        .text_color(palette.status_blocked)
+                        .child(format!("Waiting on {wait_count}")),
+                )
+            })
+            .when(!is_blocked && eligibility_unknown, |el| {
+                el.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(palette.warning.alpha(0.12))
+                        .border_1()
+                        .border_color(palette.warning.alpha(0.35))
+                        .text_size(px(11.))
+                        .line_height(px(13.))
+                        .text_color(palette.warning)
+                        .child("Eligibility ?"),
+                )
+            })
+            .children(visible_tags.into_iter().map(|tag| {
+                div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(palette.surface_elevated)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .text_size(px(11.))
+                    .line_height(px(13.))
+                    .text_color(palette.text_secondary)
+                    .child(tag)
+            }))
+            .when(extra_tags > 0, |el| {
+                el.child(
+                    div()
+                        .px(px(4.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(palette.surface_elevated)
+                        .font_family(palette.mono_font)
+                        .text_size(px(10.))
+                        .line_height(px(12.))
+                        .text_color(palette.text_muted)
+                        .child(format!("+{extra_tags}")),
+                )
+            })
+            .when_some(due_text, |el, label| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .font_family(palette.mono_font)
+                        .text_size(px(11.))
+                        .text_color(due_tint)
+                        .child(label),
+                )
+            })
+            .child(priority_list_mark(priority, priorities, palette)),
+    );
+
     h_flex()
-        .id(row_id.clone())
-        .debug_selector(move || row_id)
+        .id(item_id)
+        .role(Role::ListItem)
+        .aria_selected(is_selected)
         .relative()
         .h(px(34.))
         .w_full()
         .flex_shrink_0()
         .pl(px(16.))
-        .pr(px(16.))
-        .gap(px(10.))
+        .pr(px(12.))
+        .gap(px(6.))
         .items_center()
         .border_b_1()
         .border_color(palette.border_subtle)
@@ -880,13 +1277,6 @@ fn render_task_row(
                 palette.surface_hover
             })
         })
-        .cursor_pointer()
-        .on_click(move |event, window, cx| {
-            let open_detail = event.click_count() >= 2;
-            let _ = weak_click.update(cx, |this, cx| {
-                this.select_task_row(ref_click.clone(), open_detail, window, cx);
-            });
-        })
         .when(is_selected, |el| {
             el.child(
                 div()
@@ -898,154 +1288,8 @@ fn render_task_row(
                     .bg(palette.accent),
             )
         })
-        .child(
-            div()
-                .id(status_id.clone())
-                .debug_selector(move || status_id)
-                .size(px(20.))
-                .flex_shrink_0()
-                .rounded(px(4.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .map(|el| {
-                    clickable(el, editable, palette.surface_elevated, move |window, cx| {
-                        cx.stop_propagation();
-                        let _ = weak_status.update(cx, |this, cx| {
-                            if is_terminal {
-                                this.select_task_row(ref_status.clone(), false, window, cx);
-                                this.open_state_picker(window, cx);
-                            } else {
-                                this.request_complete_task(ref_status.clone(), cx);
-                            }
-                        });
-                    })
-                })
-                .child(status_glyph(category, palette, 14.)),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .w(px(74.))
-                .truncate()
-                .font_family(palette.mono_font)
-                .text_size(px(11.5))
-                .text_color(palette.text_muted)
-                .child(if row.summary.key.number == 0 {
-                    div()
-                        .id(format!("list-number-{}", row.summary.uid))
-                        .tooltip(super::sync::temporary_number_tooltip)
-                        .child("◇")
-                        .into_any_element()
-                } else {
-                    row.summary.key.to_string().into_any_element()
-                }),
-        )
-        .child(
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(7.))
-                .items_center()
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(13.))
-                        .font_weight(if is_selected {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if is_terminal {
-                            palette.text_muted
-                        } else {
-                            palette.text_primary
-                        })
-                        .child(row.summary.title.clone()),
-                )
-                .when_some(row.progress.as_ref(), |el, progress| {
-                    el.child(super::subtasks::count(progress, palette, &row.summary.uid))
-                }),
-        )
-        .child(
-            h_flex()
-                .flex_shrink_0()
-                .gap(px(6.))
-                .items_center()
-                .when_some(waiting, |el, mark| el.child(mark))
-                .when(is_blocked, |el| {
-                    el.child(
-                        div()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .bg(palette.status_blocked.alpha(0.14))
-                            .border_1()
-                            .border_color(palette.status_blocked.alpha(0.35))
-                            .text_size(px(11.))
-                            .line_height(px(13.))
-                            .text_color(palette.status_blocked)
-                            .child(format!("Waiting on {wait_count}")),
-                    )
-                })
-                .when(!is_blocked && eligibility_unknown, |el| {
-                    el.child(
-                        div()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .bg(palette.warning.alpha(0.12))
-                            .border_1()
-                            .border_color(palette.warning.alpha(0.35))
-                            .text_size(px(11.))
-                            .line_height(px(13.))
-                            .text_color(palette.warning)
-                            .child("Eligibility ?"),
-                    )
-                })
-                .children(visible_tags.into_iter().map(|tag| {
-                    div()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .bg(palette.surface_elevated)
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .text_size(px(11.))
-                        .line_height(px(13.))
-                        .text_color(palette.text_secondary)
-                        .child(tag)
-                }))
-                .when(extra_tags > 0, |el| {
-                    el.child(
-                        div()
-                            .px(px(4.))
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .bg(palette.surface_elevated)
-                            .font_family(palette.mono_font)
-                            .text_size(px(10.))
-                            .line_height(px(12.))
-                            .text_color(palette.text_muted)
-                            .child(format!("+{extra_tags}")),
-                    )
-                })
-                .when_some(due_text, |el, label| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .font_family(palette.mono_font)
-                            .text_size(px(11.))
-                            .text_color(due_tint)
-                            .child(label),
-                    )
-                })
-                .child(priority_list_mark(priority, priorities, palette)),
-        )
+        .child(status_button)
+        .child(task_open_button)
         .into_any_element()
 }
 
@@ -1059,16 +1303,18 @@ fn render_loading_workspace(palette: &CadetPalette) -> AnyElement {
         .justify_center()
         .p(px(24.))
         .child(
-            div()
+            live_status("list-loading-status", "Loading workspace…")
                 .text_size(px(13.))
-                .text_color(palette.text_muted)
-                .child("Loading workspace…"),
+                .text_color(palette.text_muted),
         )
         .into_any_element()
 }
 
 fn render_registry_error_empty(palette: &CadetPalette) -> AnyElement {
     div()
+        .id("empty-registry-error")
+        .role(Role::Alert)
+        .aria_label("Registry unavailable")
         .flex_1()
         .min_h_0()
         .w_full()
@@ -1081,17 +1327,18 @@ fn render_registry_error_empty(palette: &CadetPalette) -> AnyElement {
                 .items_center()
                 .gap(px(8.))
                 .child(
-                    div()
+                    accessible_heading("empty-registry-error-heading", 2, "Registry unavailable")
                         .text_size(px(14.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_primary)
-                        .child("Registry unavailable"),
+                        .text_color(palette.text_primary),
                 )
                 .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(palette.text_muted)
-                        .child("Fix the registry configuration and press Refresh (⌘R)."),
+                    accessible_label_node(
+                        "empty-registry-error-hint",
+                        "Fix the registry configuration and press Refresh (⌘R).",
+                    )
+                    .text_size(px(12.))
+                    .text_color(palette.text_muted),
                 ),
         )
         .into_any_element()
@@ -1101,6 +1348,8 @@ fn render_no_projects_empty(palette: &CadetPalette) -> AnyElement {
     div()
         .id("empty-no-projects")
         .debug_selector(|| "empty-no-projects".to_string())
+        .role(Role::Region)
+        .aria_label("No projects registered")
         .flex_1()
         .min_h_0()
         .w_full()
@@ -1118,17 +1367,18 @@ fn render_no_projects_empty(palette: &CadetPalette) -> AnyElement {
                 .border_color(palette.border)
                 .bg(palette.surface)
                 .child(
-                    div()
+                    accessible_heading("empty-no-projects-heading", 2, "No projects registered")
                         .text_size(px(15.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child("No projects registered"),
+                        .text_color(palette.text_primary),
                 )
                 .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(palette.text_secondary)
-                        .child("Register a Markdown folder or local database project with the Cadet CLI, then press Refresh (⌘R)."),
+                    accessible_label_node(
+                        "empty-no-projects-hint",
+                        "Register a Markdown folder or local database project with the Cadet CLI, then press Refresh (⌘R).",
+                    )
+                    .text_size(px(13.))
+                    .text_color(palette.text_secondary),
                 )
                 .child(
                     v_flex()
@@ -1141,8 +1391,14 @@ fn render_no_projects_empty(palette: &CadetPalette) -> AnyElement {
                         .font_family(palette.mono_font)
                         .text_size(px(12.))
                         .text_color(palette.text_primary)
-                        .child("cadet project add <id> --path <path>")
-                        .child("cadet project add <id> --backend local-db"),
+                        .child(accessible_label_node(
+                            "empty-no-projects-cmd-md",
+                            "cadet project add <id> --path <path>",
+                        ))
+                        .child(accessible_label_node(
+                            "empty-no-projects-cmd-db",
+                            "cadet project add <id> --backend local-db",
+                        )),
                 ),
         )
         .into_any_element()
@@ -1156,7 +1412,20 @@ fn render_empty_tasks(
     let filtered = model.is_filter_active();
     let is_project = matches!(model.nav, NavTarget::Project(_));
     let weak_clear = weak.clone();
+    let heading_text = if filtered {
+        "No tasks match your filters"
+    } else {
+        "No tasks in this view"
+    };
+    let hint_text = if filtered {
+        "Try adjusting search or clearing active filter pills."
+    } else if is_project {
+        "Press c to create a task or enable Show Done."
+    } else {
+        "Press c to create a task."
+    };
     div()
+        .id("empty-tasks-state")
         .flex_1()
         .min_h_0()
         .w_full()
@@ -1169,48 +1438,39 @@ fn render_empty_tasks(
                 .items_center()
                 .gap(px(10.))
                 .child(
-                    div()
+                    live_status("empty-tasks-status", heading_text)
                         .text_size(px(14.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_primary)
-                        .child(if filtered {
-                            "No tasks match your filters"
-                        } else {
-                            "No tasks in this view"
-                        }),
+                        .text_color(palette.text_primary),
                 )
                 .child(
-                    div()
+                    accessible_label_node("empty-tasks-hint", hint_text)
                         .text_size(px(12.))
-                        .text_color(palette.text_muted)
-                        .child(if filtered {
-                            "Try adjusting search or clearing active filter pills."
-                        } else if is_project {
-                            "Press c to create a task or enable Show Done."
-                        } else {
-                            "Press c to create a task."
-                        }),
+                        .text_color(palette.text_muted),
                 )
                 .when(filtered, |el| {
                     el.child(
-                        div()
-                            .id("empty-clear-filters-btn")
-                            .px(px(10.))
-                            .py(px(5.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface_elevated)
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .text_color(palette.text_primary)
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, window, cx| {
+                        accessible_button(
+                            div().id("empty-clear-filters-btn"),
+                            "Clear filters",
+                            true,
+                            palette,
+                            move |window, cx| {
                                 let _ = weak_clear.update(cx, |this, cx| {
                                     this.clear_filters(window, cx);
                                 });
-                            })
-                            .child("Clear Filters"),
+                            },
+                        )
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface_elevated)
+                        .text_size(px(12.))
+                        .text_color(palette.text_primary)
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .child("Clear Filters"),
                     )
                 }),
         )

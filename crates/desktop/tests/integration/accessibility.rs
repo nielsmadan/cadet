@@ -6,15 +6,17 @@ use std::time::{Duration, Instant};
 use cadet_core::Priority;
 use cadet_desktop::DesktopConfig;
 use cadet_desktop::prefs::{DEFAULT_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH};
+use cadet_desktop::remote::{ProblemKind, RemoteNotice, RemoteProblem};
 use cadet_desktop::service::{CadetService, CreateDraft};
 use cadet_desktop::state::{NavTarget, Route, SmartView};
 use cadet_desktop::theme::CadetPalette;
 use cadet_desktop::views::a11y::{accessible_button_with_focus, tab_traversable_textarea};
+use cadet_desktop::views::list::render_remote_notice;
 use cadet_desktop::window::CadetWindow;
 use gpui::{
     AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
-    IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, ParentElement as _, Render, Styled as _,
-    TestAppContext, VisualTestContext, Window, div, px,
+    IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ParentElement as _, Render,
+    Styled as _, TestAppContext, VisualTestContext, Window, div, px,
 };
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{Root, WindowExt as _};
@@ -159,6 +161,11 @@ fn a11y_tree(vcx: &mut VisualTestContext) -> Value {
 
 fn focused_node(tree: &Value) -> Option<&Value> {
     let key = tree.get("gpui_focus")?.as_str()?;
+    tree.get("nodes")?.get(key)
+}
+
+fn active_descendant_node(tree: &Value) -> Option<&Value> {
+    let key = tree.get("active_descendant_focus")?.as_str()?;
     tree.get("nodes")?.get(key)
 }
 
@@ -888,5 +895,584 @@ fn textarea_tab_and_shift_tab_escape_and_respect_modal_containment(cx: &mut Test
     assert_eq!(
         textarea.read_with(&vcx, |state, _| state.value().to_string()),
         ""
+    );
+}
+
+#[gpui::test]
+fn sidebar_navigation_shortcuts_footer_and_a11y_semantics(cx: &mut TestAppContext) {
+    let (_dir, home) = seed_workspace();
+    let (view, mut vcx) = open_window(home, cx);
+
+    let tree = a11y_tree(&mut vcx);
+    let nav = find_node_by_element_id(&tree, "cadet-sidebar").expect("sidebar node");
+    assert_eq!(nav["aria"]["role"], "Navigation");
+    assert_eq!(nav["aria"]["label"], "Workspace navigation");
+
+    let projects_heading =
+        find_node_by_element_id(&tree, "sidebar-projects-heading").expect("projects heading");
+    assert_eq!(projects_heading["aria"]["role"], "Heading");
+    assert_eq!(projects_heading["aria"]["level"], 2);
+    assert_eq!(projects_heading["aria"]["label"], "Projects");
+
+    let expected_overdue_shortcut = view
+        .read_with(&vcx, |w, cx| {
+            w.shortcuts().primary_shortcut_label(
+                cadet_desktop::shortcuts::CTX_APP,
+                "go_overdue",
+                cx,
+            )
+        })
+        .expect("go_overdue shortcut");
+    let expected_proj1_shortcut = view
+        .read_with(&vcx, |w, cx| {
+            w.shortcuts().primary_shortcut_label(
+                cadet_desktop::shortcuts::CTX_APP,
+                "go_project_1",
+                cx,
+            )
+        })
+        .expect("go_project_1 shortcut");
+    let expected_legend_shortcut = view
+        .read_with(&vcx, |w, cx| {
+            w.shortcuts().primary_shortcut_label(
+                cadet_desktop::shortcuts::CTX_APP,
+                "show_legend",
+                cx,
+            )
+        })
+        .expect("show_legend shortcut");
+
+    let active_btn = tab_until(&mut vcx, "sidebar-smart-active", false);
+    assert_eq!(active_btn["aria"]["role"], "Button");
+    assert_eq!(active_btn["aria"]["label"], "Active, 2 tasks, current");
+
+    let overdue_btn = tab_until(&mut vcx, "sidebar-smart-overdue", false);
+    assert_eq!(overdue_btn["aria"]["role"], "Button");
+    assert_eq!(overdue_btn["aria"]["label"], "Overdue, 0 tasks");
+    assert_eq!(
+        overdue_btn["aria"]["keyboard_shortcut"],
+        expected_overdue_shortcut
+    );
+
+    press_key(&mut vcx, "enter");
+    assert_eq!(
+        view.read_with(&vcx, |w, _| w.model().nav.clone()),
+        NavTarget::Smart(SmartView::Overdue)
+    );
+    let after_overdue = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&after_overdue).and_then(element_name),
+        Some("cadet-window-root")
+    );
+    assert_eq!(
+        find_node_by_element_id(&after_overdue, "sidebar-smart-overdue").unwrap()["aria"]["label"],
+        "Overdue, 0 tasks, current"
+    );
+
+    let proj_btn = tab_until(&mut vcx, "sidebar-project-alpha", false);
+    assert_eq!(proj_btn["aria"]["role"], "Button");
+    assert_eq!(proj_btn["aria"]["label"], "Alpha Synthetic (ALP), 2 tasks");
+    assert_eq!(
+        proj_btn["aria"]["keyboard_shortcut"],
+        expected_proj1_shortcut
+    );
+    press_key(&mut vcx, "space");
+    assert_eq!(
+        view.read_with(&vcx, |w, _| w.model().nav.clone()),
+        NavTarget::Project("alpha".into())
+    );
+    let after_proj = a11y_tree(&mut vcx);
+    assert_eq!(
+        find_node_by_element_id(&after_proj, "sidebar-project-alpha").unwrap()["aria"]["label"],
+        "Alpha Synthetic (ALP), 2 tasks, current"
+    );
+
+    let shortcuts_btn = tab_until(&mut vcx, "sidebar-shortcuts-btn", false);
+    assert_eq!(shortcuts_btn["aria"]["role"], "Button");
+    assert_eq!(shortcuts_btn["aria"]["label"], "Shortcuts");
+    assert_eq!(
+        shortcuts_btn["aria"]["keyboard_shortcut"],
+        expected_legend_shortcut
+    );
+    press_key(&mut vcx, "enter");
+    assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+    press_key(&mut vcx, "escape");
+    assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+    let after_legend = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&after_legend).and_then(element_name),
+        Some("sidebar-shortcuts-btn"),
+        "Cancelling Legend opened from sidebar must restore focus to Shortcuts button"
+    );
+
+    let prefs_btn = tab_until(&mut vcx, "sidebar-prefs-btn", false);
+    assert_eq!(prefs_btn["aria"]["role"], "Button");
+    assert_eq!(prefs_btn["aria"]["label"], "Preferences");
+
+    let theme_btn = tab_until(&mut vcx, "sidebar-theme-btn", false);
+    assert_eq!(theme_btn["aria"]["role"], "Button");
+    assert_eq!(theme_btn["aria"]["label"], "Theme: System");
+    press_key(&mut vcx, "space");
+    let after_theme = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&after_theme).and_then(element_name),
+        Some("sidebar-theme-btn")
+    );
+    assert_eq!(
+        find_node_by_element_id(&after_theme, "sidebar-theme-btn").unwrap()["aria"]["label"],
+        "Theme: Dark"
+    );
+
+    let back_to_prefs = tab_until(&mut vcx, "sidebar-prefs-btn", true);
+    assert_eq!(element_name(&back_to_prefs), Some("sidebar-prefs-btn"));
+}
+
+#[gpui::test]
+fn list_header_filters_search_empty_and_undo_accessibility(cx: &mut TestAppContext) {
+    let (_dir, home) = seed_workspace();
+    let (view, mut vcx) = open_window(home, cx);
+
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| {
+            w.select_nav(NavTarget::Project("alpha".into()), window, cx);
+        });
+    });
+    draw(&mut vcx);
+
+    let tree = a11y_tree(&mut vcx);
+    let heading = find_node_by_element_id(&tree, "list-view-heading").expect("list heading");
+    assert_eq!(heading["aria"]["role"], "Heading");
+    assert_eq!(heading["aria"]["level"], 1);
+    assert_eq!(heading["aria"]["label"], "Alpha Synthetic");
+
+    let count = find_node_by_element_id(&tree, "list-view-count").expect("list count");
+    assert_eq!(count["aria"]["role"], "Label");
+    assert_eq!(count["aria"]["value"], "2 tasks");
+
+    let toolbar = find_node_by_element_id(&tree, "list-filter-bar").expect("filter toolbar");
+    assert_eq!(toolbar["aria"]["role"], "Toolbar");
+    assert_eq!(toolbar["aria"]["label"], "Task filters");
+
+    let refresh_btn = tab_until(&mut vcx, "list-refresh-btn", false);
+    assert_eq!(refresh_btn["aria"]["role"], "Button");
+    assert_eq!(refresh_btn["aria"]["label"], "Refresh workspace");
+
+    let new_btn = tab_until(&mut vcx, "list-new-task-btn", false);
+    assert_eq!(new_btn["aria"]["role"], "Button");
+    assert_eq!(new_btn["aria"]["label"], "New task");
+    press_key(&mut vcx, "enter");
+    assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+    press_key(&mut vcx, "escape");
+    assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+    let after_create_cancel = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&after_create_cancel).and_then(element_name),
+        Some("list-new-task-btn")
+    );
+
+    let eligible = tab_until(&mut vcx, "filter-eligible", false);
+    assert_eq!(eligible["aria"]["role"], "Button");
+    assert_eq!(eligible["aria"]["label"], "Filter eligible tasks only");
+    assert_eq!(eligible["aria"]["toggled"], "False");
+    press_key(&mut vcx, "space");
+    let after_elig = a11y_tree(&mut vcx);
+    assert_eq!(
+        find_node_by_element_id(&after_elig, "filter-eligible").unwrap()["aria"]["toggled"],
+        "True"
+    );
+
+    let show_done = tab_until(&mut vcx, "filter-show-done", false);
+    assert_eq!(show_done["aria"]["label"], "Show finished tasks");
+    assert_eq!(show_done["aria"]["toggled"], "False");
+    press_key(&mut vcx, "enter");
+    let after_done = a11y_tree(&mut vcx);
+    assert_eq!(
+        find_node_by_element_id(&after_done, "filter-show-done").unwrap()["aria"]["toggled"],
+        "True"
+    );
+
+    let prio = tab_until(&mut vcx, "filter-priority", false);
+    assert_eq!(prio["aria"]["label"], "Filter by priority: All");
+    press_key(&mut vcx, "space");
+    let after_prio = a11y_tree(&mut vcx);
+    assert_eq!(
+        find_node_by_element_id(&after_prio, "filter-priority").unwrap()["aria"]["label"],
+        "Filter by priority: High"
+    );
+
+    let tag = tab_until(&mut vcx, "filter-tag", false);
+    assert_eq!(tag["aria"]["label"], "Filter by tag: All");
+    press_key(&mut vcx, "enter");
+    let after_tag = a11y_tree(&mut vcx);
+    assert_eq!(
+        find_node_by_element_id(&after_tag, "filter-tag").unwrap()["aria"]["label"],
+        "Filter by tag: #a11y"
+    );
+
+    let clear = tab_until(&mut vcx, "filter-clear-btn", false);
+    assert_eq!(clear["aria"]["label"], "Clear filters");
+    press_key(&mut vcx, "enter");
+    assert!(!view.read_with(&vcx, |w, _| w.model().is_filter_active()));
+    let after_clear = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&after_clear).and_then(element_name),
+        Some("cadet-window-root")
+    );
+
+    let search_node = tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|n| n["aria"]["role"] == "SearchInput" && n["aria"]["label"] == "Filter tasks")
+        .expect("search input with SearchInput role and Filter tasks label");
+    assert_eq!(search_node["aria"]["role"], "SearchInput");
+
+    vcx.update(|window, cx| {
+        let input = view.read(cx).search_input().clone();
+        input.update(cx, |s, cx| s.focus(window, cx));
+    });
+    vcx.simulate_input("no-such-task");
+    draw(&mut vcx);
+    let empty_tree = a11y_tree(&mut vcx);
+    let empty_status =
+        find_node_by_element_id(&empty_tree, "empty-tasks-status").expect("empty tasks status");
+    assert_eq!(empty_status["aria"]["role"], "Status");
+    assert_eq!(empty_status["aria"]["value"], "No tasks match your filters");
+    assert_eq!(empty_status["aria"]["label"], "No tasks match your filters");
+    let empty_hint =
+        find_node_by_element_id(&empty_tree, "empty-tasks-hint").expect("empty tasks hint");
+    assert_eq!(empty_hint["aria"]["role"], "Label");
+    assert_eq!(
+        empty_hint["aria"]["value"],
+        "Try adjusting search or clearing active filter pills."
+    );
+
+    let empty_clear = tab_until(&mut vcx, "empty-clear-filters-btn", false);
+    assert_eq!(empty_clear["aria"]["label"], "Clear filters");
+    press_key(&mut vcx, "space");
+    assert!(!view.read_with(&vcx, |w, _| w.model().is_filter_active()));
+    let after_empty_clear = a11y_tree(&mut vcx);
+    assert!(find_node_by_element_id(&after_empty_clear, "cadet-task-list-scroll").is_some());
+
+    let first_task = view
+        .read_with(&vcx, |w, _| w.model().selected_task().cloned())
+        .unwrap();
+    vcx.update(|_, cx| {
+        view.update(cx, |w, cx| w.request_complete_task(first_task.clone(), cx));
+    });
+    wait_for(&mut vcx, &view, |w| {
+        w.active_requests() == 0
+            && w.model()
+                .project_snapshot("alpha")
+                .is_some_and(|p| p.can_undo)
+    });
+
+    let undo_btn = tab_until(&mut vcx, "list-undo-btn", false);
+    assert_eq!(undo_btn["aria"]["role"], "Button");
+    assert_eq!(
+        undo_btn["aria"]["label"],
+        "Undo last change in Alpha Synthetic"
+    );
+    press_key(&mut vcx, "enter");
+    wait_for(&mut vcx, &view, |w| {
+        w.active_requests() == 0
+            && w.model()
+                .project_snapshot("alpha")
+                .and_then(|p| p.tasks.iter().find(|t| t.summary.uid == first_task.uid))
+                .is_some_and(|t| t.summary.state == "todo")
+    });
+    let after_undo = tab_until(&mut vcx, "list-refresh-btn", false);
+    assert_eq!(element_name(&after_undo), Some("list-refresh-btn"));
+}
+
+#[gpui::test]
+fn task_list_groups_sibling_controls_active_descendant_and_a11y_click(cx: &mut TestAppContext) {
+    let (_dir, home) = seed_workspace();
+    let (view, mut vcx) = open_window(home, cx);
+
+    vcx.update(|window, cx| {
+        view.update(cx, |w, cx| {
+            w.select_nav(NavTarget::Project("alpha".into()), window, cx);
+        });
+    });
+    draw(&mut vcx);
+
+    let tasks = view.read_with(&vcx, |w, _| {
+        w.model()
+            .project_snapshot("alpha")
+            .unwrap()
+            .tasks
+            .iter()
+            .map(|t| (t.summary.key.to_string(), t.summary.uid.clone()))
+            .collect::<Vec<_>>()
+    });
+    let (_, uid1) = tasks.iter().find(|(k, _)| k == "ALP-1").unwrap().clone();
+    let (_, uid2) = tasks.iter().find(|(k, _)| k == "ALP-2").unwrap().clone();
+    let row1_id = format!("task-row-alpha-{uid1}");
+    let row2_id = format!("task-row-alpha-{uid2}");
+    let status1_id = format!("task-status-alpha-{uid1}");
+    let item1_id = format!("task-item-alpha-{uid1}");
+    let item2_id = format!("task-item-alpha-{uid2}");
+
+    let tree = a11y_tree(&mut vcx);
+    let list_node = find_node_by_element_id(&tree, "cadet-task-list-scroll").expect("task list");
+    assert_eq!(list_node["aria"]["role"], "List");
+    assert_eq!(list_node["aria"]["label"], "Tasks");
+
+    let item1 = find_node_by_element_id(&tree, &item1_id).expect("task list item");
+    assert_eq!(item1["aria"]["role"], "ListItem");
+    assert_eq!(item1["aria"]["selected"], true);
+    let item2 = find_node_by_element_id(&tree, &item2_id).expect("second task list item");
+    assert_eq!(item2["aria"]["role"], "ListItem");
+    assert_eq!(item2["aria"]["selected"], false);
+
+    let row1 = find_node_by_element_id(&tree, &row1_id).expect("task row button");
+    assert_eq!(row1["aria"]["role"], "Button");
+    let row1_label = row1["aria"]["label"].as_str().unwrap();
+    assert!(row1_label.contains("ALP-1"), "label={row1_label}");
+    assert!(
+        row1_label.contains("First synthetic task"),
+        "label={row1_label}"
+    );
+    assert!(row1_label.contains("High priority"), "label={row1_label}");
+    assert!(row1_label.contains("tags a11y"), "label={row1_label}");
+    let row1_actions = row1["aria"]["on_action"].as_array().unwrap();
+    assert!(
+        row1_actions.iter().any(|a| a == "Click"),
+        "Task row must expose explicit AccessKit Click action for VoiceOver activation"
+    );
+    assert_eq!(
+        active_descendant_node(&tree).and_then(element_name),
+        Some(row1_id.as_str()),
+        "Root must point active_descendant_focus at selected task row"
+    );
+
+    press_key(&mut vcx, "j");
+    let after_j = a11y_tree(&mut vcx);
+    assert_eq!(
+        find_node_by_element_id(&after_j, &item1_id).unwrap()["aria"]["selected"],
+        false
+    );
+    assert_eq!(
+        find_node_by_element_id(&after_j, &item2_id).unwrap()["aria"]["selected"],
+        true
+    );
+    assert_eq!(
+        active_descendant_node(&after_j).and_then(element_name),
+        Some(row2_id.as_str())
+    );
+
+    let row1_selector: &'static str = Box::leak(row1_id.clone().into_boxed_str());
+    let row1_bounds = vcx.debug_bounds(row1_selector).expect("row1 bounds");
+    vcx.simulate_click(row1_bounds.center(), Modifiers::default());
+    draw(&mut vcx);
+    assert_eq!(
+        view.read_with(&vcx, |w, _| w.model().route.clone()),
+        Route::List,
+        "Single mouse click on task row must select without opening Detail"
+    );
+    assert_eq!(
+        view.read_with(&vcx, |w, _| w
+            .model()
+            .selected_task()
+            .map(|t| t.uid.clone())),
+        Some(uid1.clone())
+    );
+
+    let group_header = tab_until(&mut vcx, "group-header-project:alpha:todo", false);
+    assert_eq!(group_header["aria"]["role"], "Button");
+    assert_eq!(group_header["aria"]["label"], "todo, 2 tasks");
+    assert_eq!(group_header["aria"]["expanded"], true);
+    press_key(&mut vcx, "space");
+    let collapsed_tree = a11y_tree(&mut vcx);
+    assert_eq!(
+        find_node_by_element_id(&collapsed_tree, "group-header-project:alpha:todo").unwrap()["aria"]
+            ["expanded"],
+        false
+    );
+    assert!(find_node_by_element_id(&collapsed_tree, &row1_id).is_none());
+    press_key(&mut vcx, "enter");
+    let expanded_tree = a11y_tree(&mut vcx);
+    assert_eq!(
+        find_node_by_element_id(&expanded_tree, "group-header-project:alpha:todo").unwrap()["aria"]
+            ["expanded"],
+        true
+    );
+
+    let focused_row1 = tab_until(&mut vcx, &row1_id, false);
+    assert_eq!(element_name(&focused_row1), Some(row1_id.as_str()));
+    press_key(&mut vcx, "enter");
+    wait_for(&mut vcx, &view, |w| {
+        matches!(w.model().route, Route::Detail(_)) && w.active_requests() == 0
+    });
+    let detail_tree = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&detail_tree).and_then(element_name),
+        Some("cadet-window-root"),
+        "Opening Detail from a focused task row must land focus cleanly on cadet-window-root"
+    );
+    press_key(&mut vcx, "escape");
+    assert_eq!(
+        view.read_with(&vcx, |w, _| w.model().route.clone()),
+        Route::List
+    );
+
+    let status1 = tab_until(&mut vcx, &status1_id, false);
+    assert_eq!(status1["aria"]["role"], "Button");
+    assert_eq!(status1["aria"]["label"], "Mark ALP-1 done, currently todo");
+    press_key(&mut vcx, "space");
+    wait_for(&mut vcx, &view, |w| {
+        w.active_requests() == 0
+            && w.model()
+                .project_snapshot("alpha")
+                .and_then(|p| p.tasks.iter().find(|t| t.summary.uid == uid1))
+                .is_some_and(|t| t.summary.state == "done")
+    });
+    let after_complete = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&after_complete).and_then(element_name),
+        Some("cadet-window-root"),
+        "Unmounting completed task status button must recover focus to cadet-window-root"
+    );
+
+    let show_done = tab_until(&mut vcx, "filter-show-done", false);
+    assert_eq!(element_name(&show_done), Some("filter-show-done"));
+    press_key(&mut vcx, "space");
+    let status1_done = tab_until(&mut vcx, &status1_id, false);
+    assert_eq!(
+        status1_done["aria"]["label"],
+        "Change state of ALP-1, currently done"
+    );
+    press_key(&mut vcx, "enter");
+    assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+    press_key(&mut vcx, "escape");
+    assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+    let after_picker_cancel = a11y_tree(&mut vcx);
+    assert_eq!(
+        focused_node(&after_picker_cancel).and_then(element_name),
+        Some(status1_id.as_str()),
+        "Cancelling State Picker opened from terminal task status button must restore focus to it"
+    );
+}
+
+struct MultiRemoteNoticesHarness {
+    notices: Vec<RemoteNotice>,
+    window: Entity<CadetWindow>,
+    palette: CadetPalette,
+}
+
+impl Render for MultiRemoteNoticesHarness {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = self.window.downgrade();
+        div().id("multi-remote-notices").size_full().children(
+            self.notices
+                .iter()
+                .cloned()
+                .map(|notice| render_remote_notice(notice, today(), &self.palette, &weak)),
+        )
+    }
+}
+
+#[gpui::test]
+fn multiple_per_project_remote_notices_have_unique_a11y_ids_and_labels(cx: &mut TestAppContext) {
+    let (_dir, home) = seed_workspace();
+    let (cadet_win, _) = open_window(home, cx);
+    let notices = vec![
+        RemoteNotice {
+            problem: RemoteProblem::new(ProblemKind::ProjectUnavailable, "project alpha offline"),
+            message: "alpha is not available.".into(),
+            synced_ms: None,
+            source: Some("studio".into()),
+            project_id: Some("alpha".into()),
+        },
+        RemoteNotice {
+            problem: RemoteProblem::new(ProblemKind::NotServed, "project beta not served"),
+            message: "beta is not served.".into(),
+            synced_ms: None,
+            source: Some("studio".into()),
+            project_id: Some("beta".into()),
+        },
+        RemoteNotice {
+            problem: RemoteProblem::new(ProblemKind::Unreachable, "standalone studio offline"),
+            message: "studio is unreachable.".into(),
+            synced_ms: None,
+            source: None,
+            project_id: Some("studio".into()),
+        },
+    ];
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|_| MultiRemoteNoticesHarness {
+            notices,
+            window: cadet_win,
+            palette: CadetPalette::dark(),
+        });
+        Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.simulate_accessibility_activation();
+
+    let tree = a11y_tree(&mut vcx);
+    let btn_alpha = find_node_by_element_id(&tree, "remote-notice-source-studio-project-alpha")
+        .expect("alpha notice button");
+    assert_eq!(btn_alpha["aria"]["role"], "Button");
+    assert_eq!(btn_alpha["aria"]["label"], "Try again for alpha");
+
+    let btn_beta = find_node_by_element_id(&tree, "remote-notice-source-studio-project-beta")
+        .expect("beta notice button");
+    assert_eq!(btn_beta["aria"]["role"], "Button");
+    assert_eq!(btn_beta["aria"]["label"], "Try again for beta");
+
+    let btn_standalone = find_node_by_element_id(&tree, "remote-notice-project-studio")
+        .expect("standalone notice button");
+    assert_eq!(btn_standalone["aria"]["role"], "Button");
+    assert_eq!(btn_standalone["aria"]["label"], "Try again for studio");
+
+    let msg_alpha =
+        find_node_by_element_id(&tree, "banner-remote-source-studio-project-alpha-message")
+            .expect("alpha live message");
+    assert_eq!(msg_alpha["aria"]["value"], "alpha is not available.");
+    let msg_beta =
+        find_node_by_element_id(&tree, "banner-remote-source-studio-project-beta-message")
+            .expect("beta live message");
+    assert_eq!(msg_beta["aria"]["value"], "beta is not served.");
+}
+
+#[gpui::test]
+fn empty_workspace_exposes_no_projects_labels(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let (_view, mut vcx) = open_window(home, cx);
+
+    let tree = a11y_tree(&mut vcx);
+    let sidebar_empty =
+        find_node_by_element_id(&tree, "sidebar-no-projects").expect("sidebar no-projects label");
+    assert_eq!(sidebar_empty["aria"]["role"], "Label");
+    assert_eq!(sidebar_empty["aria"]["value"], "No projects registered");
+
+    let empty_hint =
+        find_node_by_element_id(&tree, "empty-no-projects-hint").expect("empty setup hint");
+    assert_eq!(empty_hint["aria"]["role"], "Label");
+    assert!(
+        empty_hint["aria"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Register a Markdown folder")
+    );
+
+    let cmd_md =
+        find_node_by_element_id(&tree, "empty-no-projects-cmd-md").expect("markdown cli command");
+    assert_eq!(cmd_md["aria"]["role"], "Label");
+    assert_eq!(
+        cmd_md["aria"]["value"],
+        "cadet project add <id> --path <path>"
+    );
+
+    let cmd_db =
+        find_node_by_element_id(&tree, "empty-no-projects-cmd-db").expect("local-db cli command");
+    assert_eq!(cmd_db["aria"]["role"], "Label");
+    assert_eq!(
+        cmd_db["aria"]["value"],
+        "cadet project add <id> --backend local-db"
     );
 }

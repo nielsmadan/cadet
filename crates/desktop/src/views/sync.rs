@@ -44,6 +44,25 @@ pub(super) fn temporary_number_tooltip(window: &mut Window, cx: &mut App) -> Any
     Tooltip::new("Waiting for a task number").build(window, cx)
 }
 
+pub(crate) fn task_waiting_label(
+    model: &AppModel,
+    project: &str,
+    uid: &str,
+    snapshot: Option<&ProjectSnapshot>,
+) -> Option<&'static str> {
+    let is_saving = model.pending_changes.contains(project, uid);
+    let is_waiting = snapshot
+        .and_then(|p| p.remote.as_ref())
+        .is_some_and(|remote| remote.queue.waiting(uid));
+    if is_saving {
+        Some("Saving on this Mac")
+    } else if is_waiting {
+        Some("Waiting to be sent")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn task_waiting(
     model: &AppModel,
     project: &str,
@@ -52,17 +71,7 @@ pub(crate) fn task_waiting(
     id: impl FnOnce() -> String,
     palette: &CadetPalette,
 ) -> Option<AnyElement> {
-    let is_saving = model.pending_changes.contains(project, uid);
-    let is_waiting = snapshot
-        .and_then(|p| p.remote.as_ref())
-        .is_some_and(|remote| remote.queue.waiting(uid));
-    let label = if is_saving {
-        "Saving on this Mac"
-    } else if is_waiting {
-        "Waiting to be sent"
-    } else {
-        return None;
-    };
+    let label = task_waiting_label(model, project, uid, snapshot)?;
     Some(
         div()
             .id(id())
@@ -72,6 +81,27 @@ pub(crate) fn task_waiting(
             .text_color(palette.text_muted)
             .child("◷")
             .into_any_element(),
+    )
+}
+
+pub(crate) fn project_waiting_summary(
+    model: &AppModel,
+    project: &ProjectSnapshot,
+) -> Option<String> {
+    let target = cadet_sources::outbox::target(&project.project).ok()?;
+    let count = model
+        .sync_status
+        .waiting
+        .iter()
+        .filter(|row| row.project == target)
+        .count();
+    if count == 0 {
+        return None;
+    }
+    let caption = waiting_label(count);
+    Some(
+        blocked_reason(model, &target)
+            .map_or_else(|| caption.clone(), |reason| format!("{caption}. {reason}")),
     )
 }
 
