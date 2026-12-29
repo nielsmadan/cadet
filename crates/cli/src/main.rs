@@ -597,7 +597,7 @@ fn is_unavailable_err(err: &(dyn std::error::Error + 'static)) -> bool {
 pub(crate) fn local_time(ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ms)
         .map(|at| {
-            at.to_zoned(jiff::tz::TimeZone::system())
+            at.to_zoned_datetime(jiff::tz::TimeZone::system())
                 .strftime("%Y-%m-%d %H:%M")
                 .to_string()
         })
@@ -3526,7 +3526,7 @@ fn short_id(id: &str) -> &str {
 }
 
 fn undo_line(change: &cadet_app::UndoneChange) -> String {
-    let at = change.at.to_zoned(jiff::tz::TimeZone::system());
+    let at = change.at.to_zoned_datetime(jiff::tz::TimeZone::system());
     let keys: Vec<String> = change.keys.iter().map(TaskKey::to_string).collect();
     let tasks = match keys.as_slice() {
         [] => String::new(),
@@ -5041,7 +5041,7 @@ fn run_in_project(
 /// `--due today` means their own day.
 fn today(now_ms: i64) -> Result<jiff::civil::Date, jiff::Error> {
     Ok(jiff::Timestamp::from_millisecond(now_ms)?
-        .to_zoned(jiff::tz::TimeZone::system())
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
         .date())
 }
 

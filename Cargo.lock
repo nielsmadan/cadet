@@ -917,7 +917,7 @@ dependencies = [
  "cadet-core",
  "cadet-remote-protocol",
  "cadet-store-sqlite",
- "jiff 0.2.35",
+ "jiff 1.1.1",
  "proptest",
  "rusqlite",
  "rustix",
@@ -933,7 +933,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "cadet-core",
- "jiff 0.2.35",
+ "jiff 1.1.1",
  "rusqlite",
  "rustix",
  "tempfile",
@@ -945,7 +945,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "cadet-core",
- "jiff 0.2.35",
+ "jiff 1.1.1",
  "tempfile",
  "thiserror 2.0.24",
 ]
@@ -958,7 +958,7 @@ dependencies = [
  "cadet-core",
  "cadet-remote-protocol",
  "cadet-server",
- "jiff 0.2.35",
+ "jiff 1.1.1",
  "rustls",
  "serde",
  "serde_json",
@@ -983,7 +983,7 @@ dependencies = [
  "cadet-sources",
  "cadet-store-sqlite",
  "clap",
- "jiff 0.2.35",
+ "jiff 1.1.1",
  "miette",
  "predicates",
  "rusqlite",
@@ -1001,7 +1001,7 @@ name = "cadet-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "jiff 0.2.35",
+ "jiff 1.1.1",
  "thiserror 2.0.24",
  "toml_edit 0.25.22+spec-1.1.0",
  "ulid",
@@ -1026,7 +1026,7 @@ dependencies = [
  "gpui-kit-assets",
  "gpui-shortcutkit",
  "gpui_platform",
- "jiff 0.2.35",
+ "jiff 1.1.1",
  "notify",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -1058,7 +1058,7 @@ name = "cadet-remote-protocol"
 version = "0.1.0"
 dependencies = [
  "cadet-core",
- "jiff 0.2.35",
+ "jiff 1.1.1",
  "serde",
  "serde_json",
 ]
@@ -1076,7 +1076,7 @@ dependencies = [
  "cadet-remote-protocol",
  "clap",
  "constant_time_eq",
- "jiff 0.2.35",
+ "jiff 1.1.1",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1102,7 +1102,7 @@ dependencies = [
  "cadet-registry",
  "cadet-server",
  "cadet-store-sqlite",
- "jiff 0.2.35",
+ "jiff 1.1.1",
  "rusqlite",
  "serde_json",
  "socket2",
@@ -1117,7 +1117,7 @@ name = "cadet-store-sqlite"
 version = "0.1.0"
 dependencies = [
  "cadet-core",
- "jiff 0.2.35",
+ "jiff 1.1.1",
  "rusqlite",
  "tempfile",
  "thiserror 2.0.24",

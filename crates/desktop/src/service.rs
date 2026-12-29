@@ -604,7 +604,7 @@ pub fn now_ms() -> i64 {
 pub fn today_from_ms(ms: i64) -> jiff::civil::Date {
     jiff::Timestamp::from_millisecond(ms)
         .unwrap_or_else(|_| jiff::Timestamp::now())
-        .to_zoned(jiff::tz::TimeZone::system())
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
         .date()
 }
 
