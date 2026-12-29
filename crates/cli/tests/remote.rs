@@ -33,6 +33,26 @@ impl LiveServer {
     }
 
     fn start_with_listener(token: &str, listener: Option<std::net::TcpListener>) -> Self {
+        Self::start_with_storage(
+            token,
+            listener,
+            Arc::new(SqliteStorage::open_in_memory(2_592_000).unwrap()),
+        )
+    }
+
+    fn start_with_db(token: &str, listener: std::net::TcpListener, db_path: &Path) -> Self {
+        Self::start_with_storage(
+            token,
+            Some(listener),
+            Arc::new(SqliteStorage::open(db_path, 2_592_000).unwrap()),
+        )
+    }
+
+    fn start_with_storage(
+        token: &str,
+        listener: Option<std::net::TcpListener>,
+        storage: Arc<SqliteStorage>,
+    ) -> Self {
         let token = token.to_string();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -43,7 +63,6 @@ impl LiveServer {
                 .build()
                 .unwrap();
             rt.block_on(async move {
-                let storage = Arc::new(SqliteStorage::open_in_memory(2_592_000).unwrap());
                 let state = AppState::new(storage, token, 2 * 1024 * 1024);
                 let router = build_router(state);
                 let listener = match listener {
@@ -2922,6 +2941,181 @@ fn standalone_remote_allows_edits_on_bad_missing_required_and_odd_bool_fields() 
         .assert()
         .code(1)
         .stderr(predicate::str::contains("due"));
+
+    server.stop();
+}
+
+#[test]
+fn client_converges_after_standalone_backup_change_and_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("cadet.db");
+    let backup_path = dir.path().join("backup.db");
+    let client_a = dir.path().join("client-a");
+    let client_b = dir.path().join("client-b");
+    let client_c = dir.path().join("client-c");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut server = LiveServer::start_with_db(TEST_TOKEN, listener.try_clone().unwrap(), &db_path);
+    let base_url = server.base_url.clone();
+
+    let register = |home: &Path, create: bool| {
+        let mut args = vec![
+            "project",
+            "add",
+            "work",
+            "--backend",
+            "remote",
+            "--url",
+            &base_url,
+            "--token-stdin",
+        ];
+        if create {
+            args.extend(["--prefix", "WRK"]);
+        }
+        cadet(home)
+            .args(args)
+            .write_stdin(format!("{TEST_TOKEN}\n"))
+            .assert()
+            .success();
+    };
+    let list_snapshot = |home: &Path| -> Vec<(String, String, String, String)> {
+        let out = cadet(home)
+            .args(["ls", "--all", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        let mut rows: Vec<(String, String, String, String)> = parsed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                (
+                    t["key"].as_str().unwrap().to_string(),
+                    t["uid"].as_str().unwrap().to_string(),
+                    t["title"].as_str().unwrap().to_string(),
+                    t["state"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+
+    register(&client_a, true);
+    register(&client_b, false);
+
+    cadet(&client_a)
+        .args(["add", "keep-alpha"])
+        .assert()
+        .success();
+    cadet(&client_a)
+        .args(["add", "restore-me"])
+        .assert()
+        .success();
+    assert_eq!(list_snapshot(&client_b).len(), 2);
+
+    let backup_conn = rusqlite::Connection::open(&db_path).unwrap();
+    backup_conn
+        .execute("VACUUM INTO ?1", [backup_path.to_str().unwrap()])
+        .unwrap();
+    drop(backup_conn);
+
+    cadet(&client_a)
+        .args(["mv", "WRK-1", "doing"])
+        .assert()
+        .success();
+    cadet(&client_a).args(["rm", "WRK-2"]).assert().success();
+    cadet(&client_a)
+        .args(["add", "only-after-backup-3"])
+        .assert()
+        .success();
+    cadet(&client_a)
+        .args(["add", "only-after-backup-4"])
+        .assert()
+        .success();
+
+    let client_b_before_restore = list_snapshot(&client_b);
+    assert_eq!(client_b_before_restore.len(), 3);
+    assert_eq!(client_b_before_restore[0].0, "WRK-1");
+    assert_eq!(client_b_before_restore[0].3, "doing");
+
+    let old_cursor = {
+        let index = SqliteIndex::open(&client_b.join("index.db")).unwrap();
+        String::from_utf8(index.cursor("work").unwrap().unwrap().0).unwrap()
+    };
+    let (old_epoch, old_seq) = old_cursor.split_once(':').unwrap();
+    assert_eq!(old_seq, "6");
+
+    server.stop();
+    for suffix in ["", "-wal", "-shm"] {
+        let p = std::path::PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if p.exists() {
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+    std::fs::copy(&backup_path, &db_path).unwrap();
+
+    let mut server = LiveServer::start_with_db(TEST_TOKEN, listener.try_clone().unwrap(), &db_path);
+    assert_eq!(server.base_url, base_url);
+
+    for title in [
+        "post-restore-3",
+        "post-restore-4",
+        "post-restore-5",
+        "post-restore-6",
+    ] {
+        cadet(&client_a).args(["add", title]).assert().success();
+    }
+    cadet(&client_a)
+        .args(["mv", "WRK-2", "done"])
+        .assert()
+        .success();
+
+    let cursor_right_before_sync = {
+        let index = SqliteIndex::open(&client_b.join("index.db")).unwrap();
+        String::from_utf8(index.cursor("work").unwrap().unwrap().0).unwrap()
+    };
+    assert_eq!(cursor_right_before_sync, old_cursor);
+
+    register(&client_c, false);
+    let truth = list_snapshot(&client_c);
+    let converged_b = list_snapshot(&client_b);
+    let converged_a = list_snapshot(&client_a);
+
+    assert_eq!(converged_b, truth);
+    assert_eq!(converged_a, truth);
+    assert_eq!(
+        truth
+            .iter()
+            .map(|(k, _, t, s)| (k.as_str(), t.as_str(), s.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("WRK-1", "keep-alpha", "todo"),
+            ("WRK-2", "restore-me", "done"),
+            ("WRK-3", "post-restore-3", "todo"),
+            ("WRK-4", "post-restore-4", "todo"),
+            ("WRK-5", "post-restore-5", "todo"),
+            ("WRK-6", "post-restore-6", "todo"),
+        ]
+    );
+    assert_ne!(
+        converged_b[2].1, client_b_before_restore[1].1,
+        "reused WRK-3 must carry the post-restore task UID"
+    );
+
+    let new_cursor = {
+        let index = SqliteIndex::open(&client_b.join("index.db")).unwrap();
+        String::from_utf8(index.cursor("work").unwrap().unwrap().0).unwrap()
+    };
+    let (new_epoch, new_seq) = new_cursor.split_once(':').unwrap();
+    assert_ne!(new_epoch, old_epoch);
+    assert_eq!(new_seq, "7");
+
+    assert_eq!(list_snapshot(&client_b), truth);
 
     server.stop();
 }
