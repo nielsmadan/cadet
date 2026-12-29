@@ -831,3 +831,325 @@ fn project_creation_settings_in_server_toml_are_validated_at_startup() {
         "{empty_log}"
     );
 }
+
+#[test]
+fn configured_server_identities_support_multi_device_rotation_revocation_and_fail_closed() {
+    use std::io::Write;
+
+    let machine = Machine::with_project();
+    let local_db_dir = machine.path("ldb");
+    std::fs::create_dir(&local_db_dir).unwrap();
+    let local_db_dir = local_db_dir.canonicalize().unwrap();
+    std::fs::write(
+        local_db_dir.join("ldb.toml"),
+        "[project]\nid = \"ldb\"\nname = \"Ldb\"\nprefix = \"LDB\"\n\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    cadet_backend_local_db::LocalDbBackend::initialize(&cadet_backend_local_db::Place::new(
+        local_db_dir.join("ldb.db"),
+        local_db_dir.join("ldb.toml"),
+    ))
+    .unwrap();
+    let reg_path = machine.path("home/config.toml");
+    let mut reg_src = std::fs::read_to_string(&reg_path).unwrap();
+    reg_src.push_str(&format!(
+        "\n[projects.ldb]\nbackend = \"local-db\"\npath = \"{}\"\n",
+        local_db_dir.join("ldb.db").display()
+    ));
+    std::fs::write(&reg_path, reg_src).unwrap();
+
+    let server_toml = machine.path("home/server.toml");
+    let write_server_toml = |body: &str| std::fs::write(&server_toml, body).unwrap();
+    let get = |addr: std::net::SocketAddr, path: &str, token: &str| {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    write_server_toml(
+        r#"
+retired_identities = ["former-user"]
+
+[[identities]]
+id = "alice"
+kind = "individual"
+token_envs = ["TOK_ALICE_LAPTOP", "TOK_ALICE_DESKTOP"]
+
+[[identities]]
+id = "sync-bot"
+kind = "automated"
+token_envs = ["TOK_SYNC_BOT"]
+"#,
+    );
+
+    let mut child = ChildGuard(
+        machine
+            .command()
+            .env_remove("CADET_SERVER_TOKEN")
+            .env("TOK_ALICE_LAPTOP", "alice-laptop-secret-001")
+            .env("TOK_ALICE_DESKTOP", "alice-desktop-secret-002")
+            .env("TOK_SYNC_BOT", "sync-bot-secret-003")
+            .spawn()
+            .unwrap(),
+    );
+    let log = log_until_listening(&mut child.0);
+    assert!(!log.contains("alice-laptop-secret-001"), "{log}");
+    assert!(!log.contains("sync-bot-secret-003"), "{log}");
+    let addr = listening_address(&log);
+
+    let parse_config = |resp: &str| -> cadet_remote_protocol::ProjectConfigResponse {
+        let (_, body) = resp
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("missing HTTP body separator: {resp}"));
+        serde_json::from_str(body)
+            .unwrap_or_else(|err| panic!("invalid ProjectConfigResponse ({err}): {body}"))
+    };
+
+    for token in ["alice-laptop-secret-001", "alice-desktop-secret-002"] {
+        let id_resp = get(addr, "/v1/identity", token);
+        assert!(id_resp.starts_with("HTTP/1.1 200"), "{id_resp}");
+        assert!(
+            id_resp.contains(r#"{"id":"alice","kind":"individual"}"#),
+            "{id_resp}"
+        );
+
+        let md_cfg = get(addr, "/v1/projects/notes/config?identity_bound=true", token);
+        assert!(md_cfg.starts_with("HTTP/1.1 200"), "{md_cfg}");
+        assert!(parse_config(&md_cfg).checks_operations, "{md_cfg}");
+
+        let legacy_cfg = get(addr, "/v1/projects/notes/config", token);
+        assert!(legacy_cfg.starts_with("HTTP/1.1 200"), "{legacy_cfg}");
+        assert!(!parse_config(&legacy_cfg).checks_operations, "{legacy_cfg}");
+    }
+
+    let bot_id = get(addr, "/v1/identity", "sync-bot-secret-003");
+    assert!(bot_id.starts_with("HTTP/1.1 200"), "{bot_id}");
+    assert!(
+        bot_id.contains(r#"{"id":"sync-bot","kind":"automated"}"#),
+        "{bot_id}"
+    );
+    let bot_cfg = get(
+        addr,
+        "/v1/projects/notes/config?identity_bound=true",
+        "sync-bot-secret-003",
+    );
+    assert!(bot_cfg.starts_with("HTTP/1.1 200"), "{bot_cfg}");
+    assert!(parse_config(&bot_cfg).checks_operations, "{bot_cfg}");
+
+    let legacy_rejected = get(addr, "/v1/identity", "startup-test-token");
+    assert!(
+        legacy_rejected.starts_with("HTTP/1.1 401"),
+        "{legacy_rejected}"
+    );
+
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+
+    write_server_toml(
+        r#"
+retired_identities = ["former-user"]
+
+[[identities]]
+id = "alice"
+kind = "individual"
+token_envs = ["TOK_ALICE_DESKTOP"]
+"#,
+    );
+    let mut rotated = ChildGuard(
+        machine
+            .command()
+            .env("CADET_SERVER_TOKEN", "legacy-shared-secret-004")
+            .env("TOK_ALICE_DESKTOP", "alice-desktop-secret-002")
+            .spawn()
+            .unwrap(),
+    );
+    let rotated_addr = listening_address(&log_until_listening(&mut rotated.0));
+    assert!(
+        get(rotated_addr, "/v1/identity", "alice-laptop-secret-001").starts_with("HTTP/1.1 401")
+    );
+    assert!(
+        get(rotated_addr, "/v1/identity", "alice-desktop-secret-002")
+            .contains(r#"{"id":"alice","kind":"individual"}"#)
+    );
+    assert!(
+        get(rotated_addr, "/v1/identity", "legacy-shared-secret-004")
+            .contains(r#"{"kind":"shared"}"#)
+    );
+    let shared_cfg = get(
+        rotated_addr,
+        "/v1/projects/notes/config",
+        "legacy-shared-secret-004",
+    );
+    assert!(parse_config(&shared_cfg).checks_operations, "{shared_cfg}");
+    rotated.0.kill().unwrap();
+    rotated.0.wait().unwrap();
+
+    let pasted_secret = "pasted_inline_secret_value_0123456789abcdef0";
+    let duplicate_pasted_toml = format!(
+        "[[identities]]\nid = \"alice\"\nkind = \"individual\"\ntoken_envs = [\"{pasted_secret}\", \"{pasted_secret}\"]\n"
+    );
+    for (body, extra_env, expected) in [
+        (
+            "[[identities]]\nid = \"alice\"\nkind = \"individual\"\ntoken = \"inline-secret\"\n",
+            &[][..],
+            "not inline secrets",
+        ),
+        (
+            duplicate_pasted_toml.as_str(),
+            &[][..],
+            "the configured token environment variable",
+        ),
+        (
+            "retired_identities = [\"alice\"]\n[[identities]]\nid = \"alice\"\nkind = \"individual\"\ntoken_envs = [\"TOK_A\"]\n",
+            &[("TOK_A", "valid-secret-00001")][..],
+            "retired and cannot be reassigned",
+        ),
+        (
+            "[[identities]]\nid = \"alice\"\nkind = \"individual\"\ntoken_envs = [\"TOK_A\"]\n[[identities]]\nid = \"alice\"\nkind = \"individual\"\ntoken_envs = [\"TOK_B\"]\n",
+            &[
+                ("TOK_A", "valid-secret-00001"),
+                ("TOK_B", "valid-secret-00002"),
+            ][..],
+            "duplicate identity `alice`",
+        ),
+        (
+            "[[identities]]\nid = \"alice\"\nkind = \"individual\"\ntoken_envs = [\"TOK_SHARED_VAR\"]\n[[identities]]\nid = \"bob\"\nkind = \"individual\"\ntoken_envs = [\"TOK_SHARED_VAR\"]\n",
+            &[("TOK_SHARED_VAR", "valid-secret-00001")][..],
+            "both reference `TOK_SHARED_VAR`",
+        ),
+        (
+            "[[identities]]\nid = \"alice\"\nkind = \"individual\"\ntoken_envs = [\"TOK_A\"]\n[[identities]]\nid = \"bob\"\nkind = \"individual\"\ntoken_envs = [\"TOK_B\"]\n",
+            &[
+                ("TOK_A", "collision-secret-val"),
+                ("TOK_B", "collision-secret-val"),
+            ][..],
+            "ambiguous credentials",
+        ),
+        (
+            "[[identities]]\nid = \"alice\"\nkind = \"individual\"\ntoken_envs = [\"TOK_WS\"]\n",
+            &[("TOK_WS", "bad secret with space")][..],
+            "must not contain whitespace",
+        ),
+        (
+            "[[identities]]\nid = \"alice\"\nkind = \"individual\"\ntoken_envs = [\"CADET_SERVER_TOKEN\"]\n",
+            &[][..],
+            "cannot use `CADET_SERVER_TOKEN`",
+        ),
+        (
+            "[[identities]]\nid = \"alice\"\nkind = \"individual\"\ntoken_envs = [\"TOK_MISSING\"]\n",
+            &[][..],
+            "TOK_MISSING",
+        ),
+        (
+            "[[identities]]\nid = \"alice\"\nkind = \"robot\"\ntoken_envs = [\"TOK_A\"]\n",
+            &[("TOK_A", "valid-secret-00001")][..],
+            "\"individual\" or \"automated\"",
+        ),
+    ] {
+        write_server_toml(body);
+        let out = machine
+            .command()
+            .env_remove("CADET_SERVER_TOKEN")
+            .envs(extra_env.iter().copied())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{body}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(expected), "{body}: {stderr}");
+        assert!(!stderr.contains("collision-secret-val"), "{stderr}");
+        assert!(!stderr.contains("inline-secret"), "{stderr}");
+        assert!(!stderr.contains(pasted_secret), "{stderr}");
+        assert!(!stderr.contains("bad secret with space"), "{stderr}");
+    }
+
+    write_server_toml(
+        "[[identities]]\nid = \"alice\"\nkind = \"individual\"\ntoken_envs = [\"TOK_SHORT\"]\n",
+    );
+    let mut weak = ChildGuard(
+        machine
+            .command()
+            .env_remove("CADET_SERVER_TOKEN")
+            .env("TOK_SHORT", "short-tok")
+            .spawn()
+            .unwrap(),
+    );
+    let weak_log = log_until_listening(&mut weak.0);
+    weak.0.kill().unwrap();
+    weak.0.wait().unwrap();
+    assert!(
+        weak_log.contains("shorter than 16 characters"),
+        "{weak_log}"
+    );
+    assert!(weak_log.contains("identity `alice`"), "{weak_log}");
+    assert!(!weak_log.contains("short-tok"), "{weak_log}");
+
+    write_server_toml(
+        "[[identities]]\nid = \"alice\"\nkind = \"individual\"\ntoken_envs = [\"TOK_ALICE\"]\n",
+    );
+    let standalone_db = machine.path("standalone.db");
+    let standalone_missing_token = machine
+        .command()
+        .arg("--db")
+        .arg(&standalone_db)
+        .env_remove("CADET_SERVER_TOKEN")
+        .env("TOK_ALICE", "alice-standalone-secret-001")
+        .output()
+        .unwrap();
+    assert!(!standalone_missing_token.status.success());
+    let standalone_stderr = String::from_utf8(standalone_missing_token.stderr).unwrap();
+    assert!(
+        standalone_stderr.contains("CADET_SERVER_TOKEN"),
+        "{standalone_stderr}"
+    );
+
+    let mut standalone = ChildGuard(
+        machine
+            .command()
+            .arg("--db")
+            .arg(&standalone_db)
+            .env("CADET_SERVER_TOKEN", "standalone-shared-secret-001")
+            .env("TOK_ALICE", "alice-standalone-secret-001")
+            .spawn()
+            .unwrap(),
+    );
+    let standalone_addr = listening_address(&log_until_listening(&mut standalone.0));
+    assert!(
+        get(
+            standalone_addr,
+            "/v1/identity",
+            "alice-standalone-secret-001"
+        )
+        .starts_with("HTTP/1.1 401")
+    );
+    assert!(
+        get(
+            standalone_addr,
+            "/v1/identity",
+            "standalone-shared-secret-001"
+        )
+        .contains(r#"{"kind":"shared"}"#)
+    );
+    standalone.0.kill().unwrap();
+    standalone.0.wait().unwrap();
+
+    std::fs::copy(&standalone_db, machine.path("cwd/cadet.db")).unwrap();
+    let legacy_missing_token = machine
+        .command()
+        .env_remove("CADET_SERVER_TOKEN")
+        .env("TOK_ALICE", "alice-standalone-secret-001")
+        .output()
+        .unwrap();
+    assert!(!legacy_missing_token.status.success());
+    let legacy_stderr = String::from_utf8(legacy_missing_token.stderr).unwrap();
+    assert!(
+        legacy_stderr.contains("CADET_SERVER_TOKEN"),
+        "{legacy_stderr}"
+    );
+}

@@ -265,6 +265,10 @@ pub trait SourceBackend: Backend + Send + Sync {
         None
     }
 
+    fn server_identity(&self) -> Result<Option<String>, BackendError> {
+        Ok(None)
+    }
+
     fn load_project_toml(&self) -> Result<(String, i64), BackendError> {
         let cfg = self.load_project()?;
         Ok((cfg.render_toml(), 0))

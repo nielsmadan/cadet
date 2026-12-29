@@ -1,4 +1,5 @@
 use cadet_registry::Registry;
+use cadet_server::auth::AuthRegistry;
 use cadet_server::config::{Cli, LEGACY_DB, Selection, ServerConfig, Source};
 use cadet_server::http::{AppState, build_router};
 use cadet_server::storage::Storage;
@@ -22,10 +23,10 @@ async fn main() {
         std::fs::exists(LEGACY_DB).map_err(|err| format!("could not check for {LEGACY_DB}: {err}"))
     }));
     let limits = cadet_server::serve::ServerLimits::for_process();
-    let storage = exit_on_error(open_storage(&cfg));
+    let (storage, auth) = exit_on_error(open_storage_and_auth(&cfg));
 
-    let warnings = cadet_server::config::startup_warnings(cfg.bind, &cfg.token);
-    let state = AppState::new(storage, cfg.token, cfg.max_body_bytes);
+    let warnings = cadet_server::config::startup_warnings_for_auth(cfg.bind, &auth);
+    let state = AppState::with_auth(storage, auth, cfg.max_body_bytes);
     let router = build_router(state);
 
     let listener = match tokio::net::TcpListener::bind(cfg.bind).await {
@@ -63,23 +64,34 @@ fn exit_on_error<T>(result: Result<T, String>) -> T {
     })
 }
 
-fn open_storage(cfg: &ServerConfig) -> Result<Arc<dyn Storage>, String> {
+fn open_storage_and_auth(cfg: &ServerConfig) -> Result<(Arc<dyn Storage>, AuthRegistry), String> {
     let server_config = match &cfg.source {
         Source::Standalone { db } => {
+            let token = cfg.token.as_deref().ok_or_else(|| {
+                "CADET_SERVER_TOKEN (or --token) must be set and non-empty".to_string()
+            })?;
+            let auth = AuthRegistry::legacy_token(token)?;
             tracing::info!(db = %db.display(), "serving a standalone database");
-            return open_standalone(db, cfg.tombstone_retention_secs);
+            return Ok((open_standalone(db, cfg.tombstone_retention_secs)?, auth));
         }
         Source::LegacyStandalone { db } => {
+            let token = cfg.token.as_deref().ok_or_else(|| {
+                "CADET_SERVER_TOKEN (or --token) must be set and non-empty".to_string()
+            })?;
+            let auth = AuthRegistry::legacy_token(token)?;
             tracing::warn!(
                 "serving the standalone database `{LEGACY_DB}` found in the working directory, \
                  as earlier versions did. Pass `--db {LEGACY_DB}` to keep it, or `--config \
                  <server.toml>` to serve this machine's configured Cadet projects instead"
             );
-            return open_standalone(db, cfg.tombstone_retention_secs);
+            return Ok((open_standalone(db, cfg.tombstone_retention_secs)?, auth));
         }
         Source::Configured { server_config } => server_config,
     };
     let selection = Selection::load(server_config.as_deref(), Registry::home())?;
+    let auth = AuthRegistry::from_policy(cfg.token.as_deref(), &selection.identities, |key| {
+        std::env::var(key).ok()
+    })?;
     if selection.unused_projects_dir {
         tracing::warn!(
             "`projects_dir` is set in server.toml while `allow_project_creation` is off"
@@ -120,10 +132,12 @@ fn open_storage(cfg: &ServerConfig) -> Result<Arc<dyn Storage>, String> {
         tracing::info!(
             home = %selection.home.display(),
             projects = projects.join(", "),
+            identities = selection.identities.identities.len(),
+            legacy_token = cfg.token.is_some(),
             "serving configured projects"
         );
     }
-    Ok(Arc::new(storage))
+    Ok((Arc::new(storage), auth))
 }
 
 fn open_standalone(

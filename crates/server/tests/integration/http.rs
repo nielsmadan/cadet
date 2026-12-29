@@ -1,10 +1,11 @@
 use cadet_core::{Priority, Revision, Task, TaskKey, TaskUid};
 use cadet_remote_protocol::{
-    CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse, HealthResponse,
-    NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest,
-    PutTaskResponse, ScanResponse, StorageKind, TaskDto, TransferLookupResponse, UnownedResponse,
-    UpdateProjectConfigRequest, VERSION_HEADER,
+    ActorKindDto, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse, HealthResponse,
+    IdentityResponse, NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto,
+    PutTaskRequest, PutTaskResponse, ScanResponse, StorageKind, TaskDto, TransferLookupResponse,
+    UnownedResponse, UpdateProjectConfigRequest, VERSION_HEADER,
 };
+use cadet_server::auth::{ActorKind, AuthRegistry, IdentitiesPolicy, IdentityRule};
 use cadet_server::config::{resolve_bind, resolve_token};
 use cadet_server::http::{AppState, build_router};
 use cadet_server::storage::configured::ConfiguredStorage;
@@ -2570,4 +2571,169 @@ async fn configured_and_standalone_servers_report_storage_and_version_without_pa
         solo_cfg.json::<ProjectConfigResponse>().storage,
         Some(StorageKind::Sqlite)
     );
+}
+
+#[tokio::test]
+async fn identity_endpoint_and_legacy_client_outbox_gate_on_configured_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let proj_dir = dir.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(proj_dir.join("project.toml"), project_config("work", false)).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[projects.work]\nbackend = \"markdown\"\npath = \"{}\"\n",
+            proj_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let policy = IdentitiesPolicy {
+        retired: vec![],
+        identities: vec![
+            IdentityRule {
+                id: "alice".into(),
+                kind: ActorKind::Individual,
+                token_envs: vec!["TOK_ALICE".into()],
+            },
+            IdentityRule {
+                id: "sync-bot".into(),
+                kind: ActorKind::Automated,
+                token_envs: vec!["TOK_BOT".into()],
+            },
+        ],
+    };
+    let auth = AuthRegistry::from_policy(Some(TEST_TOKEN), &policy, |k| match k {
+        "TOK_ALICE" => Some("alice-token-secret".into()),
+        "TOK_BOT" => Some("bot-token-secret".into()),
+        _ => None,
+    })
+    .unwrap();
+
+    let storage: Arc<dyn Storage> = Arc::new(ConfiguredStorage::open(home, None).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(AppState::with_auth(storage, auth, 2 * 1024 * 1024));
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let unauth = send(addr, "GET", "/v1/identity", &[], "").await;
+    assert_eq!(unauth.status, 401);
+
+    let shared_id = send(
+        addr,
+        "GET",
+        "/v1/identity",
+        &[("Authorization", &format!("Bearer {TEST_TOKEN}"))],
+        "",
+    )
+    .await;
+    assert_eq!(shared_id.status, 200);
+    assert_eq!(shared_id.header("vary"), Some("Authorization"));
+    assert_eq!(shared_id.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        shared_id.json::<IdentityResponse>(),
+        IdentityResponse {
+            id: None,
+            kind: ActorKindDto::Shared,
+        }
+    );
+
+    let alice_auth = [("Authorization", "Bearer alice-token-secret")];
+    let alice_id = send(addr, "GET", "/v1/identity", &alice_auth, "").await;
+    assert_eq!(alice_id.status, 200);
+    assert_eq!(alice_id.header("vary"), Some("Authorization"));
+    assert_eq!(alice_id.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        alice_id.json::<IdentityResponse>(),
+        IdentityResponse {
+            id: Some("alice".into()),
+            kind: ActorKindDto::Individual,
+        }
+    );
+
+    let bot_auth = [("Authorization", "Bearer bot-token-secret")];
+    let bot_id = send(addr, "GET", "/v1/identity", &bot_auth, "").await;
+    assert_eq!(bot_id.status, 200);
+    assert_eq!(bot_id.header("vary"), Some("Authorization"));
+    assert_eq!(bot_id.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        bot_id.json::<IdentityResponse>(),
+        IdentityResponse {
+            id: Some("sync-bot".into()),
+            kind: ActorKindDto::Automated,
+        }
+    );
+
+    let legacy_shared_cfg = send(
+        addr,
+        "GET",
+        "/v1/projects/work/config",
+        &[("Authorization", &format!("Bearer {TEST_TOKEN}"))],
+        "",
+    )
+    .await;
+    assert_eq!(legacy_shared_cfg.status, 200);
+    let legacy_etag = legacy_shared_cfg.header("etag").unwrap().to_string();
+    assert_eq!(legacy_shared_cfg.header("vary"), Some("Authorization"));
+    let parsed_shared: ProjectConfigResponse = legacy_shared_cfg.json();
+    assert!(parsed_shared.checks_operations);
+
+    let legacy_alice_cfg = send(
+        addr,
+        "GET",
+        "/v1/projects/work/config",
+        &[
+            ("Authorization", "Bearer alice-token-secret"),
+            ("If-None-Match", &legacy_etag),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(legacy_alice_cfg.status, 200);
+    let legacy_alice_etag = legacy_alice_cfg.header("etag").unwrap().to_string();
+    assert_ne!(legacy_alice_etag, legacy_etag);
+    let parsed_legacy_alice: ProjectConfigResponse = legacy_alice_cfg.json();
+    assert!(!parsed_legacy_alice.checks_operations);
+
+    let bound_alice_cfg = send(
+        addr,
+        "GET",
+        "/v1/projects/work/config?identity_bound=true",
+        &alice_auth,
+        "",
+    )
+    .await;
+    assert_eq!(bound_alice_cfg.status, 200);
+    let alice_etag = bound_alice_cfg.header("etag").unwrap().to_string();
+    let parsed_bound_alice: ProjectConfigResponse = bound_alice_cfg.json();
+    assert!(parsed_bound_alice.checks_operations);
+
+    let not_modified = send(
+        addr,
+        "GET",
+        "/v1/projects/work/config?identity_bound=true",
+        &[
+            ("Authorization", "Bearer alice-token-secret"),
+            ("If-None-Match", &alice_etag),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(not_modified.status, 304);
+
+    let bound_bot_cfg = send(
+        addr,
+        "GET",
+        "/v1/projects/work/config?identity_bound=true",
+        &bot_auth,
+        "",
+    )
+    .await;
+    assert_eq!(bound_bot_cfg.status, 200);
+    let parsed_bot: ProjectConfigResponse = bound_bot_cfg.json();
+    assert!(parsed_bot.checks_operations);
 }

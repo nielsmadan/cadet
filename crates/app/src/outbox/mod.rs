@@ -136,8 +136,25 @@ impl OutboxProject {
             }
             None => None,
         };
-        if provider == "cadet" && account.is_none() {
-            return Self::new(source, endpoint, project);
+        if provider == "cadet" {
+            if account.is_none() {
+                return Self::new(source, endpoint, project);
+            }
+            validate_project_id(project).map_err(OutboxError::Change)?;
+            let canonical = Self::canonical_url(endpoint)?;
+            let url_hash = blake3::hash(canonical.as_bytes()).to_hex();
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"cadet-outbox-binding-v1\0");
+            for part in [provider, canonical.as_str(), account.unwrap_or("")] {
+                hasher.update(&(part.len() as u64).to_le_bytes());
+                hasher.update(part.as_bytes());
+            }
+            let binding_hash = hasher.finalize().to_hex();
+            return Ok(Self {
+                source: source.into(),
+                endpoint: format!("v1:{url_hash}:{binding_hash}"),
+                project: project.into(),
+            });
         }
         validate_project_id(project).map_err(OutboxError::Change)?;
         let trimmed = endpoint.trim();
@@ -167,6 +184,28 @@ impl OutboxProject {
 
     pub fn is_legacy_endpoint(&self) -> bool {
         !self.endpoint.starts_with("v1:")
+    }
+
+    pub fn for_identity(
+        source: &str,
+        address: &str,
+        identity: Option<&str>,
+        project: &str,
+    ) -> Result<Self, OutboxError> {
+        Self::for_binding(source, "cadet", address, identity, project)
+    }
+
+    pub fn matches_address(&self, address: &str) -> Result<bool, OutboxError> {
+        let canonical = Self::canonical_url(address)?;
+        let want = blake3::hash(canonical.as_bytes()).to_hex();
+        let want = want.as_str();
+        Ok(self.endpoint == want
+            || self
+                .endpoint
+                .strip_prefix("v1:")
+                .and_then(|rest| rest.strip_prefix(want))
+                .and_then(|rest| rest.strip_prefix(':'))
+                .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(':')))
     }
 
     pub fn source(&self) -> &str {
@@ -594,4 +633,69 @@ fn project_changes(cached: Vec<Task>, entries: &[store::Entry]) -> Vec<Projected
         };
     }
     tasks.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    #[test]
+    fn outbox_project_separates_identities_on_the_same_server_and_preserves_legacy_hash() {
+        let legacy = OutboxProject::new("studio", "https://example.test:443/", "work").unwrap();
+        let legacy_via_binding =
+            OutboxProject::for_identity("studio", "HTTPS://EXAMPLE.TEST", None, "work").unwrap();
+        assert_eq!(legacy, legacy_via_binding);
+
+        let alice =
+            OutboxProject::for_identity("studio", "https://example.test", Some("alice"), "work")
+                .unwrap();
+        let alice_equiv = OutboxProject::for_identity(
+            "studio",
+            "HTTPS://EXAMPLE.TEST:443/",
+            Some("alice"),
+            "work",
+        )
+        .unwrap();
+        let bob =
+            OutboxProject::for_identity("studio", "https://example.test", Some("bob"), "work")
+                .unwrap();
+        assert_eq!(alice, alice_equiv);
+        assert_ne!(alice, legacy);
+        assert_ne!(alice, bob);
+        assert_ne!(bob, legacy);
+
+        assert!(legacy.matches_address("https://example.test").unwrap());
+        assert!(alice.matches_address("HTTPS://EXAMPLE.TEST:443/").unwrap());
+        assert!(!alice.matches_address("https://other.test").unwrap());
+        assert!(!legacy.matches_address("https://other.test").unwrap());
+        for (case, bad_endpoint) in [
+            ("unprefixed_suffix", format!("{}:deadbeef", legacy.endpoint)),
+            ("v1_empty_suffix", format!("v1:{}:", legacy.endpoint)),
+            ("v1_missing_suffix", format!("v1:{}", legacy.endpoint)),
+            ("v1_extra_colon", format!("v1:{}:a:b", legacy.endpoint)),
+        ] {
+            let malformed = OutboxProject {
+                source: "studio".into(),
+                endpoint: bad_endpoint,
+                project: "work".into(),
+            };
+            assert!(
+                !malformed.matches_address("https://example.test").unwrap(),
+                "{case} should not match address"
+            );
+        }
+
+        assert!(
+            OutboxProject::for_identity("studio", "https://example.test", Some("   "), "work")
+                .is_err()
+        );
+        assert!(
+            OutboxProject::for_identity("studio", "ftp://example.test", Some("alice"), "work")
+                .is_err()
+        );
+        assert!(
+            OutboxProject::for_identity("studio", " https://example.test ", Some("alice"), "work")
+                .is_err()
+        );
+    }
 }

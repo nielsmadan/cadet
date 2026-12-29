@@ -3,16 +3,16 @@ use cadet_core::{
     RemoteTransferLookup, Revision, Snapshot, Task, TaskKey, TaskUid,
     UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE, UNSUPPORTED_PARENT_MESSAGE, revision,
 };
+pub use cadet_remote_protocol::{
+    ActorKindDto, IdentityResponse as RemoteIdentity, StorageKind, is_loopback,
+    is_non_loopback_http, is_same_address, normalize_base_url, normalize_server_version,
+};
 use cadet_remote_protocol::{
     COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
-    NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest,
-    PutTaskResponse, ScanResponse, TaskDto, TransferLookupResponse, UNRECORDED_HEADER,
-    UnownedResponse, UpdateProjectConfigRequest, VERSION_HEADER, WriteOperationDto,
-    validate_project_id,
-};
-pub use cadet_remote_protocol::{
-    StorageKind, is_loopback, is_non_loopback_http, is_same_address, normalize_base_url,
-    normalize_server_version,
+    IdentityResponse, NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto,
+    PutTaskRequest, PutTaskResponse, ScanResponse, TaskDto, TransferLookupResponse,
+    UNRECORDED_HEADER, UnownedResponse, UpdateProjectConfigRequest, VERSION_HEADER,
+    WriteOperationDto, validate_actor_id, validate_project_id,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -48,6 +48,7 @@ pub struct ServerListing {
 
 struct CachedConfig {
     version: i64,
+    etag: String,
     toml: String,
     config: ProjectConfig,
     storage: Option<StorageKind>,
@@ -193,6 +194,37 @@ impl RemoteServer {
             display_key: None,
             queued_errors: false,
         })
+    }
+
+    pub fn identity(&self) -> Result<Option<IdentityResponse>, BackendError> {
+        let mut resp = self
+            .agent
+            .get(format!("{}/v1/identity", self.base_url))
+            .header("Authorization", self.bearer_header())
+            .config()
+            .timeout_global(Some(LISTING_TIMEOUT))
+            .build()
+            .call()
+            .map_err(|err| self.map_transport_error(err))?;
+        let status = resp.status().as_u16();
+        if status == 404 {
+            let bytes = read_error_body(&mut resp);
+            if serde_json::from_slice::<ErrorResponse>(&bytes)
+                .is_ok_and(|err| err.code == ErrorCode::NotFound)
+            {
+                return Ok(None);
+            }
+            return Err(BackendError::Io(
+                self.format_fallback_message(status, &bytes),
+            ));
+        }
+        if !(200..=299).contains(&status) {
+            let bytes = read_error_body(&mut resp);
+            return Err(self.error_for_status(status, &bytes));
+        }
+        let payload: IdentityResponse = self.read_json(resp)?;
+        validate_identity_response(&payload, |msg| self.redact(msg))?;
+        Ok(Some(payload))
     }
 
     pub fn list_projects(&self) -> Result<ServerListing, BackendError> {
@@ -493,6 +525,7 @@ impl RemoteBackend {
             .server
             .agent
             .get(&url)
+            .query("identity_bound", "true")
             .header("Authorization", self.server.bearer_header())
             .call()
             .map_err(|err| self.server.map_transport_error(err))?;
@@ -501,12 +534,14 @@ impl RemoteBackend {
         match status {
             200..=299 => {
                 let server_version = read_server_version(&resp);
+                let etag = response_etag(&resp);
                 let payload: ProjectConfigResponse = self.server.read_json(resp)?;
                 self.checks_operations
                     .store(payload.checks_operations, Ordering::Relaxed);
                 let cfg = self.parse_config(&payload.config_toml)?;
                 self.store_cached_config(
                     payload.version,
+                    etag.unwrap_or_else(|| format!("\"{}\"", payload.version)),
                     payload.config_toml,
                     cfg,
                     payload.storage,
@@ -569,6 +604,7 @@ impl RemoteBackend {
             let cfg = self.parse_config(&summary.config_toml)?;
             self.store_cached_config(
                 summary.config_version,
+                format!("\"{}\"", summary.config_version),
                 summary.config_toml.clone(),
                 cfg,
                 summary.storage,
@@ -622,6 +658,7 @@ impl RemoteBackend {
             .server
             .agent
             .put(&url)
+            .query("identity_bound", "true")
             .header("Authorization", self.server.bearer_header())
             .send_json(&body)
             .map_err(|err| self.server.map_transport_error(err))?;
@@ -633,12 +670,14 @@ impl RemoteBackend {
         }
 
         let server_version = read_server_version(&resp);
+        let etag = response_etag(&resp);
         let payload: ProjectConfigResponse = self.server.read_json(resp)?;
         self.checks_operations
             .store(payload.checks_operations, Ordering::Relaxed);
         let cfg = self.parse_config(&payload.config_toml)?;
         self.store_cached_config(
             payload.version,
+            etag.unwrap_or_else(|| format!("\"{}\"", payload.version)),
             payload.config_toml,
             cfg,
             payload.storage,
@@ -661,18 +700,18 @@ impl RemoteBackend {
     }
 
     fn fetch_project_config(&self) -> Result<FetchedConfig, BackendError> {
-        let cached_version = self
+        let cached_etag = self
             .config_cache
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|c| c.version);
-        self.fetch_project_config_with(cached_version, true, false)
+            .map(|c| c.etag.clone());
+        self.fetch_project_config_with(cached_etag.as_deref(), true, false)
     }
 
     fn fetch_project_config_with(
         &self,
-        if_none_match_version: Option<i64>,
+        if_none_match: Option<&str>,
         allow_retry: bool,
         check_transfer: bool,
     ) -> Result<FetchedConfig, BackendError> {
@@ -681,22 +720,23 @@ impl RemoteBackend {
             .server
             .agent
             .get(&url)
+            .query("identity_bound", "true")
             .header("Authorization", self.server.bearer_header());
         if check_transfer {
             req = req.query("check_transfer", "true");
         }
-        if let Some(version) = if_none_match_version {
-            req = req.header("If-None-Match", format!("\"{version}\""));
+        if let Some(etag) = if_none_match {
+            req = req.header("If-None-Match", etag);
         }
         let mut resp = self.send_read(req)?;
         let status = resp.status().as_u16();
         match status {
             304 => {
                 let server_version = read_server_version(&resp);
-                if let Some(expected) = if_none_match_version {
+                if let Some(expected) = if_none_match {
                     let mut cache = self.config_cache.write().unwrap_or_else(|e| e.into_inner());
                     if let Some(cached) = cache.as_mut()
-                        && cached.version == expected
+                        && cached.etag == expected
                     {
                         cached.server_version = server_version;
                         return Ok(FetchedConfig {
@@ -718,12 +758,14 @@ impl RemoteBackend {
             }
             200..=299 => {
                 let server_version = read_server_version(&resp);
+                let etag = response_etag(&resp);
                 let payload: ProjectConfigResponse = self.server.read_json(resp)?;
                 self.checks_operations
                     .store(payload.checks_operations, Ordering::Relaxed);
                 let cfg = self.parse_config(&payload.config_toml)?;
                 self.store_cached_config(
                     payload.version,
+                    etag.unwrap_or_else(|| format!("\"{}\"", payload.version)),
                     payload.config_toml.clone(),
                     cfg.clone(),
                     payload.storage,
@@ -763,6 +805,7 @@ impl RemoteBackend {
     fn store_cached_config(
         &self,
         version: i64,
+        etag: String,
         toml: String,
         config: ProjectConfig,
         storage: Option<StorageKind>,
@@ -779,6 +822,7 @@ impl RemoteBackend {
         }
         *cache = Some(CachedConfig {
             version,
+            etag,
             toml,
             config,
             storage,
@@ -1552,6 +1596,37 @@ fn encode_path_segment(raw: &str) -> String {
     out
 }
 
+fn validate_identity_response(
+    resp: &IdentityResponse,
+    redact: impl Fn(&str) -> String,
+) -> Result<(), BackendError> {
+    let malformed = |reason: String| BackendError::Malformed {
+        path: "/v1/identity".into(),
+        reason: redact(&reason),
+    };
+    match (resp.kind, resp.id.as_deref()) {
+        (ActorKindDto::Shared, None) => Ok(()),
+        (ActorKindDto::Shared, Some(_)) => Err(malformed(
+            "shared server identity must not include an id".into(),
+        )),
+        (ActorKindDto::Individual | ActorKindDto::Automated, Some(id)) => {
+            validate_actor_id(id).map_err(malformed)
+        }
+        (ActorKindDto::Individual | ActorKindDto::Automated, None) => {
+            Err(malformed("identified server actor is missing an id".into()))
+        }
+    }
+}
+
+fn response_etag(resp: &Response<Body>) -> Option<String> {
+    resp.headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
 fn read_error_body(resp: &mut Response<Body>) -> Vec<u8> {
     let mut buf = Vec::new();
     let _ = resp
@@ -1754,6 +1829,7 @@ mod tests {
 
         backend.store_cached_config(
             2,
+            "\"2\"".into(),
             toml_v2.into(),
             cfg_v2,
             Some(StorageKind::Markdown),
@@ -1763,6 +1839,7 @@ mod tests {
         );
         backend.store_cached_config(
             1,
+            "\"1\"".into(),
             toml_v1.into(),
             cfg_v1,
             Some(StorageKind::Sqlite),

@@ -43,6 +43,10 @@ impl RemoteMetadata {
     pub fn server_version(&self) -> Option<String> {
         self.backend.server_version()
     }
+
+    pub fn server_identity(&self) -> Result<Option<String>, BackendError> {
+        self.backend.server_identity()
+    }
 }
 
 pub struct OpenedProject {
@@ -417,6 +421,10 @@ impl SourceBackend for ScopedCapabilitiesBackend {
 
     fn server_version(&self) -> Option<String> {
         self.inner.server_version()
+    }
+
+    fn server_identity(&self) -> Result<Option<String>, BackendError> {
+        self.inner.server_identity()
     }
 
     fn load_project_toml(&self) -> Result<(String, i64), BackendError> {

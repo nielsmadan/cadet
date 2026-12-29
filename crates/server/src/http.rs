@@ -1,9 +1,9 @@
-use crate::auth;
+use crate::auth::{self, AuthRegistry, AuthenticatedActor};
 use crate::storage::{ProjectRecord, ScanResult, Storage, StorageError, WriteIntent, Written};
 use axum::body::HttpBody;
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{FromRequest, Path, Query, Request, State};
-use axum::http::header::{CONTENT_LENGTH, ETAG, IF_NONE_MATCH};
+use axum::extract::{Extension, FromRequest, Path, Query, Request, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, ETAG, IF_NONE_MATCH, VARY};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -11,9 +11,10 @@ use axum::{Json, Router, middleware};
 use cadet_core::{Revision, Task, TaskKey, TaskUid, WriteOperation, revision};
 use cadet_remote_protocol::{
     COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
-    HealthResponse, NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto,
-    PutTaskRequest, PutTaskResponse, ScanResponse, TaskDto, TransferLookupResponse,
-    UNRECORDED_HEADER, UnownedResponse, UpdateProjectConfigRequest, VERSION_HEADER,
+    HealthResponse, IdentityResponse, NextKeyRequest, NextKeyResponse, ProjectConfigResponse,
+    ProjectSummaryDto, PutTaskRequest, PutTaskResponse, ScanResponse, TaskDto,
+    TransferLookupResponse, UNRECORDED_HEADER, UnownedResponse, UpdateProjectConfigRequest,
+    VERSION_HEADER,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -28,16 +29,24 @@ pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub struct AppState {
     pub storage: Arc<dyn Storage>,
-    pub token: Arc<str>,
+    pub auth: AuthRegistry,
     pub max_body_bytes: usize,
     pub body_read_timeout: Duration,
 }
 
 impl AppState {
     pub fn new(storage: Arc<dyn Storage>, token: String, max_body_bytes: usize) -> Self {
+        Self::with_auth(
+            storage,
+            AuthRegistry::from_legacy_raw(token),
+            max_body_bytes,
+        )
+    }
+
+    pub fn with_auth(storage: Arc<dyn Storage>, auth: AuthRegistry, max_body_bytes: usize) -> Self {
         Self {
             storage,
-            token: Arc::from(token),
+            auth,
             max_body_bytes,
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
         }
@@ -205,6 +214,8 @@ fn payload_too_large(limit: usize) -> ApiError {
 struct ConfigQuery {
     #[serde(default)]
     check_transfer: bool,
+    #[serde(default)]
+    identity_bound: bool,
 }
 
 #[derive(Deserialize)]
@@ -224,6 +235,7 @@ struct DeleteTaskQuery {
 
 pub fn build_router(state: AppState) -> Router {
     let v1 = Router::new()
+        .route("/identity", get(get_identity))
         .route("/projects", get(list_projects).post(create_project))
         .route(
             "/projects/{project_id}/config",
@@ -282,6 +294,21 @@ async fn healthz(State(state): State<AppState>) -> Result<Json<HealthResponse>, 
     }))
 }
 
+async fn get_identity(Extension(actor): Extension<AuthenticatedActor>) -> Response {
+    let mut response = Json(IdentityResponse {
+        id: actor.id().map(str::to_owned),
+        kind: actor.kind_dto(),
+    })
+    .into_response();
+    response
+        .headers_mut()
+        .insert(VARY, HeaderValue::from_static("Authorization"));
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 async fn list_projects(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ProjectSummaryDto>>, ApiError> {
@@ -302,6 +329,7 @@ async fn create_project(
 
 async fn get_project_config(
     State(state): State<AppState>,
+    Extension(actor): Extension<AuthenticatedActor>,
     Path(project_id): Path<String>,
     headers: HeaderMap,
     query: Result<Query<ConfigQuery>, QueryRejection>,
@@ -321,7 +349,13 @@ async fn get_project_config(
     if query.check_transfer {
         state.storage.check_transfer_readiness(&project_id).await?;
     }
-    let etag = format!("\"{}\"", record.config_version);
+    let checks_operations = state.storage.checks_operations()
+        && (actor == AuthenticatedActor::LegacyShared || query.identity_bound);
+    let etag = config_etag(
+        record.config_version,
+        state.storage.checks_operations(),
+        checks_operations,
+    );
     if !query.check_transfer && if_none_match_hits(&headers, &etag) {
         return Ok(etag_response(StatusCode::NOT_MODIFIED, &etag, None));
     }
@@ -332,7 +366,7 @@ async fn get_project_config(
             config_toml: record.config_toml,
             version: record.config_version,
             storage: record.storage,
-            checks_operations: state.storage.checks_operations(),
+            checks_operations,
             supports_transfer: state.storage.supports_transfer(),
             supports_custom_priorities: state.storage.supports_custom_priorities(),
             supports_parent: state.storage.supports_parent(),
@@ -342,14 +376,29 @@ async fn get_project_config(
 
 async fn update_project_config(
     State(state): State<AppState>,
+    Extension(actor): Extension<AuthenticatedActor>,
     Path(project_id): Path<String>,
+    query: Result<Query<ConfigQuery>, QueryRejection>,
     JsonBody(body): JsonBody<UpdateProjectConfigRequest>,
 ) -> Result<Response, ApiError> {
+    let Query(query) = query.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BadRequest,
+            format!("invalid query parameters: {e}"),
+        )
+    })?;
     let record = state
         .storage
         .save_project_config(&project_id, body.config_toml, body.expected_version)
         .await?;
-    let etag = format!("\"{}\"", record.config_version);
+    let checks_operations = state.storage.checks_operations()
+        && (actor == AuthenticatedActor::LegacyShared || query.identity_bound);
+    let etag = config_etag(
+        record.config_version,
+        state.storage.checks_operations(),
+        checks_operations,
+    );
     Ok(etag_response(
         StatusCode::OK,
         &etag,
@@ -357,7 +406,7 @@ async fn update_project_config(
             config_toml: record.config_toml,
             version: record.config_version,
             storage: record.storage,
-            checks_operations: state.storage.checks_operations(),
+            checks_operations,
             supports_transfer: state.storage.supports_transfer(),
             supports_custom_priorities: state.storage.supports_custom_priorities(),
             supports_parent: state.storage.supports_parent(),
@@ -662,6 +711,14 @@ fn if_none_match_hits(headers: &HeaderMap, etag: &str) -> bool {
         })
 }
 
+fn config_etag(version: i64, storage_checks_operations: bool, checks_operations: bool) -> String {
+    if checks_operations == storage_checks_operations {
+        format!("\"{version}\"")
+    } else {
+        format!("\"{version}:{}\"", u8::from(checks_operations))
+    }
+}
+
 fn etag_response(status: StatusCode, etag: &str, body: Option<ProjectConfigResponse>) -> Response {
     let mut resp = match body {
         Some(payload) => (status, Json(payload)).into_response(),
@@ -670,5 +727,7 @@ fn etag_response(status: StatusCode, etag: &str, body: Option<ProjectConfigRespo
     if let Ok(val) = HeaderValue::from_str(etag) {
         resp.headers_mut().insert(ETAG, val);
     }
+    resp.headers_mut()
+        .insert(VARY, HeaderValue::from_static("Authorization"));
     resp
 }

@@ -1,6 +1,9 @@
+use crate::auth::{ActorKind, AuthRegistry, IdentitiesPolicy, IdentityRule, shown_env_name};
 use crate::http::DEFAULT_MAX_BODY_BYTES;
-use cadet_registry::ProjectFilter;
+use cadet_registry::{ProjectFilter, validate_token_env};
+use cadet_remote_protocol::validate_actor_id;
 use clap::Parser;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -97,6 +100,7 @@ pub struct Selection {
     pub filter: ProjectFilter,
     pub project_creation: Option<ProjectCreation>,
     pub unused_projects_dir: bool,
+    pub identities: IdentitiesPolicy,
 }
 
 impl Selection {
@@ -112,6 +116,7 @@ impl Selection {
                     filter: ProjectFilter::default(),
                     project_creation: None,
                     unused_projects_dir: false,
+                    identities: IdentitiesPolicy::default(),
                 })
             }
             Err(err) => Err(format!("could not read {}: {err}", path.display())),
@@ -133,11 +138,17 @@ impl Selection {
         if let Some((key, _)) = doc.iter().find(|(key, _)| {
             !matches!(
                 *key,
-                "cadet_config" | "projects" | "exclude" | "allow_project_creation" | "projects_dir"
+                "cadet_config"
+                    | "projects"
+                    | "exclude"
+                    | "allow_project_creation"
+                    | "projects_dir"
+                    | "retired_identities"
+                    | "identities"
             )
         }) {
             return Err(format!(
-                "unknown key `{key}` — expected `cadet_config`, `projects`, `exclude`, `allow_project_creation`, or `projects_dir`"
+                "unknown key `{key}` — expected `cadet_config`, `projects`, `exclude`, `allow_project_creation`, `projects_dir`, `retired_identities`, or `identities`"
             ));
         }
         let home = match doc.get("cadet_config") {
@@ -189,13 +200,132 @@ impl Selection {
         } else {
             (None, projects_dir.is_some())
         };
+        let identities = parse_identities(doc.get("retired_identities"), doc.get("identities"))?;
         Ok(Self {
             home,
             filter,
             project_creation,
             unused_projects_dir,
+            identities,
         })
     }
+}
+
+fn parse_identities(
+    retired_item: Option<&toml_edit::Item>,
+    identities_item: Option<&toml_edit::Item>,
+) -> Result<IdentitiesPolicy, String> {
+    let mut retired = Vec::new();
+    let mut retired_set = BTreeSet::new();
+    if let Some(item) = retired_item {
+        let arr = item
+            .as_array()
+            .ok_or("`retired_identities` must be a list of identity ids")?;
+        for val in arr.iter() {
+            let id = val
+                .as_str()
+                .ok_or("`retired_identities` must be a list of identity ids")?;
+            validate_actor_id(id)?;
+            if !retired_set.insert(id.to_string()) {
+                return Err(format!("duplicate retired identity `{id}`"));
+            }
+            retired.push(id.to_string());
+        }
+    }
+
+    let mut identities = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_vars: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(item) = identities_item {
+        let tables: Vec<&dyn toml_edit::TableLike> = match item {
+            toml_edit::Item::ArrayOfTables(list) => list
+                .iter()
+                .map(|tbl| tbl as &dyn toml_edit::TableLike)
+                .collect(),
+            toml_edit::Item::Value(toml_edit::Value::Array(arr)) => arr
+                .iter()
+                .map(|val| {
+                    val.as_inline_table()
+                        .map(|tbl| tbl as &dyn toml_edit::TableLike)
+                        .ok_or_else(|| "`identities` must be an array of tables".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err("`identities` must be an array of tables".into()),
+        };
+        for tbl in tables {
+            if let Some((key, _)) = tbl
+                .iter()
+                .find(|(key, _)| !matches!(*key, "id" | "kind" | "token_envs"))
+            {
+                if key == "token" {
+                    return Err(
+                        "unknown key `token` in `identities` — reference named environment variables via `token_envs`, not inline secrets"
+                            .into(),
+                    );
+                }
+                return Err(format!(
+                    "unknown key `{key}` in `identities` — expected `id`, `kind`, or `token_envs`"
+                ));
+            }
+            let id = tbl
+                .get("id")
+                .and_then(toml_edit::Item::as_str)
+                .ok_or("each identity entry must set string `id`")?;
+            validate_actor_id(id)?;
+            if retired_set.contains(id) {
+                return Err(format!(
+                    "identity `{id}` is retired and cannot be reassigned"
+                ));
+            }
+            if !seen_ids.insert(id.to_string()) {
+                return Err(format!("duplicate identity `{id}`"));
+            }
+            let kind_raw = tbl
+                .get("kind")
+                .and_then(toml_edit::Item::as_str)
+                .ok_or_else(|| format!("identity `{id}` must set string `kind`"))?;
+            let kind = ActorKind::parse(kind_raw)?;
+            let env_arr = tbl
+                .get("token_envs")
+                .and_then(toml_edit::Item::as_array)
+                .ok_or_else(|| {
+                    format!("identity `{id}` must set `token_envs` to a list of environment variable names")
+                })?;
+            let mut token_envs = Vec::with_capacity(env_arr.len());
+            for val in env_arr.iter() {
+                let var = val.as_str().ok_or_else(|| {
+                    format!("identity `{id}` `token_envs` entries must be strings")
+                })?;
+                let var = validate_token_env(var)?;
+                if var == "CADET_SERVER_TOKEN" {
+                    return Err(format!(
+                        "identity `{id}` cannot use `CADET_SERVER_TOKEN` — use a dedicated environment variable"
+                    ));
+                }
+                if let Some(other) = seen_vars.insert(var.clone(), id.to_string()) {
+                    let shown = shown_env_name(&var);
+                    return Err(if other == id {
+                        format!("identity `{id}` lists {shown} more than once")
+                    } else {
+                        format!(
+                            "ambiguous identity config: `{other}` and `{id}` both reference {shown}"
+                        )
+                    });
+                }
+                token_envs.push(var);
+            }
+            identities.push(IdentityRule {
+                id: id.to_string(),
+                kind,
+                token_envs,
+            });
+        }
+    }
+
+    Ok(IdentitiesPolicy {
+        retired,
+        identities,
+    })
 }
 
 fn cadet_home_of(path: &Path) -> Result<PathBuf, String> {
@@ -215,7 +345,7 @@ fn cadet_home_of(path: &Path) -> Result<PathBuf, String> {
 pub struct ServerConfig {
     pub bind: SocketAddr,
     pub source: Source,
-    pub token: String,
+    pub token: Option<String>,
     pub tombstone_retention_secs: u64,
     pub max_body_bytes: usize,
 }
@@ -225,7 +355,7 @@ impl fmt::Debug for ServerConfig {
         f.debug_struct("ServerConfig")
             .field("bind", &self.bind)
             .field("source", &self.source)
-            .field("token", &"[REDACTED]")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("tombstone_retention_secs", &self.tombstone_retention_secs)
             .field("max_body_bytes", &self.max_body_bytes)
             .finish()
@@ -238,8 +368,14 @@ impl Cli {
         port_env: Option<&str>,
         legacy_db_exists: impl FnOnce() -> Result<bool, String>,
     ) -> Result<ServerConfig, String> {
-        let token = resolve_token(self.token.as_deref())?;
         let source = select_source(self.db, self.config, legacy_db_exists)?;
+        let token = match (&source, self.token.as_deref()) {
+            (_, Some(raw)) => Some(resolve_token(Some(raw))?),
+            (Source::Configured { .. }, None) => None,
+            (Source::Standalone { .. } | Source::LegacyStandalone { .. }, None) => {
+                Some(resolve_token(None)?)
+            }
+        };
         let default_host = match source {
             Source::Configured { .. } => "127.0.0.1",
             Source::Standalone { .. } | Source::LegacyStandalone { .. } => "0.0.0.0",
@@ -298,6 +434,22 @@ pub fn startup_warnings(bind: SocketAddr, token: &str) -> Vec<&'static str> {
         warnings.push(
             "bound to a non-loopback address without TLS — terminate TLS at a reverse proxy or \
              restrict network access",
+        );
+    }
+    warnings
+}
+
+pub fn startup_warnings_for_auth(bind: SocketAddr, auth: &AuthRegistry) -> Vec<String> {
+    let mut warnings: Vec<String> = auth
+        .weak_token_labels(MIN_RECOMMENDED_TOKEN_LEN)
+        .into_iter()
+        .map(|label| format!("{label} is shorter than 16 characters — use a longer random token"))
+        .collect();
+    if !bind.ip().is_loopback() {
+        warnings.push(
+            "bound to a non-loopback address without TLS — terminate TLS at a reverse proxy or \
+             restrict network access"
+                .into(),
         );
     }
     warnings

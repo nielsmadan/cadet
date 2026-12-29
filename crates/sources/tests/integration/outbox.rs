@@ -5,6 +5,7 @@ use cadet_app::outbox::{
 use cadet_backend_local_db::{LocalDbBackend, Place};
 use cadet_core::{Backend, FieldValue, Priority, PutOptions, Task, TaskKey, TaskUid, revision};
 use cadet_registry::{BackendKind, CadetSource, Project, ProjectRename, Registry};
+use cadet_server::auth::{ActorKind, AuthRegistry, IdentitiesPolicy, IdentityRule};
 use cadet_server::http::{AppState, build_router};
 use cadet_server::storage::configured::ConfiguredStorage;
 use cadet_sources::{ProjectNames, RemoteBackend, credentials, outbox};
@@ -35,10 +36,14 @@ struct Server {
 
 impl Server {
     fn start(home: &Path) -> Self {
+        Self::start_with_auth(home, AuthRegistry::from_legacy_raw(TOKEN.into()))
+    }
+
+    fn start_with_auth(home: &Path, auth: AuthRegistry) -> Self {
         let storage = ConfiguredStorage::open(home.to_path_buf(), None).unwrap();
-        let router = build_router(AppState::new(
+        let router = build_router(AppState::with_auth(
             Arc::new(storage),
-            TOKEN.into(),
+            auth,
             MAX_REQUEST_BODY,
         ));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2274,4 +2279,227 @@ fn queued_markdown_delete_refuses_when_local_db_peer_depends_on_it() {
         fixture.server.project("work").get(target.uid).unwrap(),
         None
     );
+}
+
+#[test]
+fn identity_bound_outbox_blocks_credential_switch_and_allows_same_identity_rotation() {
+    let client = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let work_dir = storage.path().join("work");
+    fs::create_dir(&work_dir).unwrap();
+    fs::write(
+        work_dir.join("project.toml"),
+        "[project]\nid = \"work\"\nname = \"work\"\nprefix = \"WRK\"\n\n[workflow]\nstates = [\"todo\", \"working\", \"blocked\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        storage.path().join("config.toml"),
+        format!(
+            "[projects.work]\nbackend = \"markdown\"\npath = {:?}\n",
+            work_dir.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let policy = IdentitiesPolicy {
+        retired: vec![],
+        identities: vec![
+            IdentityRule {
+                id: "alice".into(),
+                kind: ActorKind::Individual,
+                token_envs: vec!["TOK_ALICE_1".into(), "TOK_ALICE_2".into()],
+            },
+            IdentityRule {
+                id: "bob".into(),
+                kind: ActorKind::Individual,
+                token_envs: vec!["TOK_BOB".into()],
+            },
+            IdentityRule {
+                id: "sync-bot".into(),
+                kind: ActorKind::Automated,
+                token_envs: vec!["TOK_BOT".into()],
+            },
+        ],
+    };
+    let auth = AuthRegistry::from_policy(Some(TOKEN), &policy, |k| match k {
+        "TOK_ALICE_1" => Some("alice-laptop-tok-001".into()),
+        "TOK_ALICE_2" => Some("alice-desktop-tok-002".into()),
+        "TOK_BOB" => Some("bob-laptop-tok-003".into()),
+        "TOK_BOT" => Some("bot-runner-tok-004".into()),
+        _ => None,
+    })
+    .unwrap();
+    let server = Server::start_with_auth(storage.path(), auth);
+    let gateway = Gateway::new();
+    gateway.route(&server);
+
+    let mut reg = Registry::load_from(client.path().to_path_buf()).unwrap();
+    reg.update(|reg| reg.put_source(SOURCE, &source(&gateway.url()), false))
+        .unwrap();
+    let project = reg.source_project(SOURCE, "work").unwrap();
+    let queue = Outbox::open(client.path()).unwrap();
+
+    let alice_target = outbox::target_for_identity(&project, Some("alice")).unwrap();
+    let bob_target = outbox::target_for_identity(&project, Some("bob")).unwrap();
+    let legacy_target = outbox::target(&project).unwrap();
+    assert_ne!(alice_target, bob_target);
+    assert_ne!(alice_target, legacy_target);
+
+    let alice_task = draft("alice queued task");
+    let alice_uid = alice_task.uid.clone();
+    let alice_change = queue
+        .enqueue(&alice_target, TaskChange::create(alice_task))
+        .unwrap();
+    let bob_view = outbox::read_project_for_identity(&queue, &project, Some("bob")).unwrap();
+    assert!(bob_view.tasks.is_empty());
+    let alice_view = outbox::read_project_for_identity(&queue, &project, Some("alice")).unwrap();
+    assert_eq!(alice_view.tasks.len(), 1);
+    assert_eq!(alice_view.tasks[0].task.uid, alice_uid);
+
+    for (switched_token, expected_fragment) in [
+        ("bob-laptop-tok-003", "identity `bob`"),
+        ("bot-runner-tok-004", "identity `sync-bot`"),
+        (TOKEN, "shared or unidentified login"),
+    ] {
+        credentials::save_source_token(client.path(), SOURCE, &gateway.url(), switched_token)
+            .unwrap();
+        let step = outbox::sync_project(&queue, &alice_target, later(1), &|_| {}).unwrap();
+        assert_eq!(step, SyncStep::Progress, "{switched_token}");
+        let problem = queue
+            .problems()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == alice_change)
+            .unwrap();
+        assert!(
+            problem.reason.contains(expected_fragment),
+            "{switched_token}: {}",
+            problem.reason
+        );
+        assert!(gateway.writes().is_empty(), "{switched_token} wrote!");
+        assert!(
+            server
+                .project("work")
+                .get(alice_uid.clone())
+                .unwrap()
+                .is_none()
+        );
+        queue
+            .resolve(&alice_change, ProblemResolution::Retry)
+            .unwrap();
+    }
+
+    credentials::save_source_token(client.path(), SOURCE, &gateway.url(), "revoked-token-xyz")
+        .unwrap();
+    assert!(matches!(
+        outbox::sync_project(&queue, &alice_target, later(2), &|_| {}).unwrap(),
+        SyncStep::Blocked { .. }
+    ));
+    assert!(gateway.writes().is_empty());
+
+    fs::remove_file(credentials::path(client.path())).unwrap();
+    let missing_step = outbox::sync_project(&queue, &alice_target, later(20), &|_| {}).unwrap();
+    assert!(
+        matches!(
+            &missing_step,
+            SyncStep::Blocked { reason, .. } if reason.contains("no token found")
+        ),
+        "{missing_step:?}"
+    );
+    assert!(queue.problems().unwrap().is_empty());
+
+    credentials::save_source_token(
+        client.path(),
+        SOURCE,
+        "http://other.example:9999",
+        "alice-desktop-tok-002",
+    )
+    .unwrap();
+    let mismatched_token_step =
+        outbox::sync_project(&queue, &alice_target, later(60), &|_| {}).unwrap();
+    assert!(
+        matches!(
+            &mismatched_token_step,
+            SyncStep::Blocked { reason, .. } if reason.contains("other.example:9999")
+        ),
+        "{mismatched_token_step:?}"
+    );
+    assert!(queue.problems().unwrap().is_empty());
+
+    credentials::save_source_token(
+        client.path(),
+        SOURCE,
+        &gateway.url(),
+        "alice-desktop-tok-002",
+    )
+    .unwrap();
+    assert_eq!(
+        outbox::sync_project(&queue, &alice_target, later(200), &|_| {}).unwrap(),
+        SyncStep::Progress
+    );
+    assert_eq!(
+        outbox::sync_project(&queue, &alice_target, later(200), &|_| {}).unwrap(),
+        SyncStep::Idle
+    );
+    assert_eq!(
+        server
+            .project("work")
+            .get(alice_uid)
+            .unwrap()
+            .unwrap()
+            .title,
+        "alice queued task"
+    );
+
+    let legacy_task = draft("legacy queued task");
+    let legacy_uid = legacy_task.uid.clone();
+    let legacy_change = queue
+        .enqueue(&legacy_target, TaskChange::create(legacy_task))
+        .unwrap();
+    assert_eq!(
+        outbox::sync_project(&queue, &legacy_target, later(201), &|_| {}).unwrap(),
+        SyncStep::Progress
+    );
+    let legacy_problem = queue
+        .problems()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == legacy_change)
+        .unwrap();
+    assert!(
+        legacy_problem
+            .reason
+            .contains("does not match the earlier shared login"),
+        "{}",
+        legacy_problem.reason
+    );
+    assert!(server.project("work").get(legacy_uid).unwrap().is_none());
+
+    let new_gateway = Gateway::new();
+    let env_change = queue
+        .enqueue(
+            &alice_target,
+            TaskChange::create(draft("env address change")),
+        )
+        .unwrap();
+    let mut env_source = source(&new_gateway.url());
+    env_source.token_env = Some("CADET_TEST_OUTBOX_ENV_TOKEN".into());
+    reg.update(|reg| reg.put_source(SOURCE, &env_source, true))
+        .unwrap();
+    assert_eq!(
+        outbox::sync_project(&queue, &alice_target, later(202), &|_| {}).unwrap(),
+        SyncStep::Progress
+    );
+    let address_problem = queue
+        .problems()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == env_change)
+        .unwrap();
+    assert!(
+        address_problem.reason.contains("has changed its address"),
+        "{}",
+        address_problem.reason
+    );
+    assert_eq!(new_gateway.state.lock().unwrap().requests, 0);
 }
