@@ -469,7 +469,16 @@ required = false
   by distance from each project's own default (`high` one step above default ties across projects,
   and a value two steps above default sorts above both). An invalid `[priorities]` table fails to
   load and names the config file.
-- **`[rules] require_hold_reason = true`** requires a nonblank `hold_reason` when a task is created in or moves into the state named `blocked`. Declare `hold_reason` as an optional `string` or `text` custom field, and set it with `--set hold_reason=...` on creation or `cadet set` before moving. The rule is off by default. Existing blocked tasks remain editable and can leave that state without a reason. Administrative batch moves check all affected tasks before writing.
+- **`[rules] require_hold_reason = true`** *(off by default)* requires a nonblank `hold_reason`
+  whenever a task is created in, transferred into, or moves into the state named `blocked`.
+
+  Declare `hold_reason` as a `string` or `text` custom field (typically `required = false`).
+  Provide the reason with `--set hold_reason=...` when creating a blocked task, or run
+  `cadet set <key> hold_reason=...` before moving an existing task into `blocked`.
+
+  Tasks already in `blocked` can still be edited and moved out of `blocked` without a reason.
+  Administrative batch moves (`state rm --move-to`, `state rename`, `doctor repair-state`) check
+  all affected tasks before writing.
 
   ```toml
   [rules]
