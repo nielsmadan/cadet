@@ -43,10 +43,16 @@ def sample_sources(check_pid):
         return
     with TemporaryDirectory() as capture:
         path = Path(capture) / "sources-sample.txt"
-        subprocess.run(
-            ["/usr/bin/sample", str(pid), "3", "10", "-mayDie", "-file", str(path)],
-            stdin=subprocess.DEVNULL, timeout=15, check=True,
-        )
+        try:
+            subprocess.run(
+                ["/usr/bin/sample", str(pid), "3", "10", "-mayDie", "-file", str(path)],
+                stdin=subprocess.DEVNULL, timeout=90, check=True,
+            )
+        except subprocess.TimeoutExpired as err:
+            print(f"Sampling PID {pid} exceeded {err.timeout} seconds.", flush=True)
+        if not path.is_file():
+            print(f"The sampler produced no report for PID {pid}.", flush=True)
+            return
         report = path.read_text(errors="replace")
         header = rf"^Process:\s+{re.escape(name)}[0-9a-f]* \[{pid}\]$"
         if not re.search(header, report, re.MULTILINE):
