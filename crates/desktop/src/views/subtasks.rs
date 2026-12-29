@@ -9,6 +9,10 @@ use gpui::{
 };
 use gpui_component::{h_flex, tooltip::Tooltip, v_flex};
 
+use super::a11y::{
+    accessible_button, accessible_button_with_focus, accessible_disclosure, accessible_label_node,
+    accessible_primary_button,
+};
 use super::detail::section_label;
 use super::triage::{CloseSlot, OwnedDialogSpec, TriageContext, open_owned_dialog};
 use crate::service::{CloseQuestion, Progress, TaskDetailData, TaskRef};
@@ -24,33 +28,39 @@ pub(super) fn button(
     action: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let label = label.into();
-    let accent = palette.accent;
+    button_with_aria(id, label.clone(), label, enabled, palette, action)
+}
+
+pub(super) fn button_with_aria(
+    id: &'static str,
+    label: impl Into<String>,
+    aria_label: impl Into<String>,
+    enabled: bool,
+    palette: &CadetPalette,
+    action: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label = label.into();
     let hover = palette.surface_hover;
-    h_flex()
-        .id(id)
-        .debug_selector(move || id.into())
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .rounded(px(4.))
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.surface_elevated)
-        .px(px(6.))
-        .h(px(23.))
-        .items_center()
-        .text_size(px(11.))
-        .text_color(palette.text_secondary)
-        .child(label)
-        .when(enabled, |el| {
-            el.focusable()
-                .tab_stop(true)
-                .focus_visible(move |s| s.border_color(accent))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .on_click(move |_, window, cx| action(window, cx))
-        })
-        .when(!enabled, |el| el.opacity(0.45))
-        .into_any_element()
+    accessible_button(
+        h_flex().id(id).debug_selector(move || id.into()),
+        aria_label.into(),
+        enabled,
+        palette,
+        action,
+    )
+    .rounded(px(4.))
+    .border_1()
+    .border_color(palette.border)
+    .bg(palette.surface_elevated)
+    .px(px(6.))
+    .h(px(23.))
+    .items_center()
+    .text_size(px(11.))
+    .text_color(palette.text_secondary)
+    .when(enabled, |el| el.hover(move |s| s.bg(hover)))
+    .when(!enabled, |el| el.opacity(0.45))
+    .child(label)
+    .into_any_element()
 }
 
 pub(super) fn count(progress: &Progress, palette: &CadetPalette, uid: &str) -> AnyElement {
@@ -115,9 +125,11 @@ pub(super) fn section(
             "Refresh this project to check whether the server supports sub-tasks.".into()
         };
         return area
-            .text_size(px(11.))
-            .text_color(palette.text_muted)
-            .child(message)
+            .child(
+                accessible_label_node("detail-subtasks-unsupported", message)
+                    .text_size(px(11.))
+                    .text_color(palette.text_muted),
+            )
             .into_any_element();
     }
     let task = TaskRef {
@@ -126,13 +138,15 @@ pub(super) fn section(
         uid: detail.task.uid.as_str().to_string(),
     };
     let weak_picker = weak.clone();
-    let picker = button(
+    let (picker_label, picker_aria) = if hierarchy.parent.is_some() {
+        ("Change", "Change parent")
+    } else {
+        ("Set parent", "Set parent")
+    };
+    let picker = button_with_aria(
         "detail-set-parent",
-        if hierarchy.parent.is_some() {
-            "Change"
-        } else {
-            "Set parent"
-        },
+        picker_label,
+        picker_aria,
         !blocked,
         palette,
         move |window, cx| {
@@ -199,12 +213,11 @@ pub(super) fn section(
                     }
                     _ => "Parent cannot be read.",
                 };
-                div()
+                accessible_label_node("detail-parent-unreadable", message)
                     .debug_selector(move || message.to_string())
                     .flex_1()
                     .text_size(px(11.))
                     .text_color(palette.text_muted)
-                    .child(message)
                     .into_any_element()
             }
         };
@@ -214,7 +227,7 @@ pub(super) fn section(
                     .items_center()
                     .gap(px(5.))
                     .justify_between()
-                    .child(section_label("Parent", palette))
+                    .child(section_label("detail-section-parent", "Parent", palette))
                     .child(picker),
             )
             .child(
@@ -241,18 +254,21 @@ pub(super) fn section(
             .gap(px(5.))
             .items_center()
             .justify_between()
-            .child(section_label("Sub-tasks", palette))
+            .child(section_label(
+                "detail-section-subtasks",
+                "Sub-tasks",
+                palette,
+            ))
             .when_some(progress.as_ref(), |el, progress| {
                 el.child(count(progress, palette, &task.uid))
             })
             .child(add),
     );
-    for warning in &hierarchy.warnings {
+    for (idx, warning) in hierarchy.warnings.iter().enumerate() {
         area = area.child(
-            div()
+            accessible_label_node(format!("detail-subtask-warning-{idx}"), warning.clone())
                 .text_size(px(11.))
-                .text_color(palette.warning)
-                .child(warning.clone()),
+                .text_color(palette.warning),
         );
     }
     if hierarchy.sub_tasks.is_empty() {
@@ -277,14 +293,25 @@ pub(super) fn section(
                 .map(|row| ((p.project.id.as_str(), row.summary.uid.as_str()), row))
         })
         .collect();
-    let render = |item: &SubTaskItem| {
+    let mut next_idx = 0usize;
+    let mut render = |item: &SubTaskItem| {
+        let idx = next_idx;
+        next_idx += 1;
         let project_id = item.project.as_deref().unwrap_or(&task.project_id);
         let row = rows.get(&(project_id, item.uid.as_str())).copied();
         let Some(key) = row
             .map(|row| row.summary.key.clone())
             .or_else(|| TaskKey::parse(&item.key))
         else {
-            return div().child(item.key.clone()).into_any_element();
+            return h_flex()
+                .id(format!("detail-subtask-raw-item-{idx}-{}", item.uid))
+                .role(Role::ListItem)
+                .w_full()
+                .child(accessible_label_node(
+                    format!("detail-subtask-raw-{idx}-{}", item.uid),
+                    item.key.clone(),
+                ))
+                .into_any_element();
         };
         let target = TaskRef {
             project_id: item
@@ -295,6 +322,11 @@ pub(super) fn section(
             key,
         };
         h_flex()
+            .id(format!(
+                "detail-subtask-item-{idx}-{}-{}",
+                target.project_id, target.uid
+            ))
+            .role(Role::ListItem)
             .w_full()
             .items_center()
             .gap(px(5.))
@@ -318,45 +350,76 @@ pub(super) fn section(
             ))
             .into_any_element()
     };
-    area = area.children(
-        hierarchy
-            .sub_tasks
-            .iter()
-            .filter(|item| !item.is_terminal)
-            .map(render),
-    );
+    let mut list_items: Vec<AnyElement> = hierarchy
+        .sub_tasks
+        .iter()
+        .filter(|item| !item.is_terminal)
+        .map(&mut render)
+        .collect();
     if finished >= 10 {
         let weak = weak.clone();
-        let label = if show_finished {
-            "Hide finished".into()
+        let hover = palette.surface_hover;
+        let (label, aria_label) = if show_finished {
+            (
+                "Hide finished".to_string(),
+                "Hide finished sub-tasks".to_string(),
+            )
         } else {
-            format!("{finished} finished")
+            (
+                format!("{finished} finished"),
+                format!("Show {finished} finished sub-tasks"),
+            )
         };
-        area = area.child(button(
-            "detail-show-finished",
-            label,
-            true,
-            palette,
-            move |_, cx| {
-                let _ = weak.update(cx, |w, cx| {
-                    if let Some(editor) = w.detail_editor_mut() {
-                        editor.show_finished = !editor.show_finished;
-                        cx.notify();
-                    }
-                });
-            },
-        ));
+        list_items.push(
+            accessible_disclosure(
+                h_flex()
+                    .id("detail-show-finished")
+                    .debug_selector(|| "detail-show-finished".into()),
+                aria_label,
+                show_finished,
+                true,
+                palette,
+                move |_, cx| {
+                    let _ = weak.update(cx, |w, cx| {
+                        if let Some(editor) = w.detail_editor_mut() {
+                            editor.show_finished = !editor.show_finished;
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+            .rounded(px(4.))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface_elevated)
+            .px(px(6.))
+            .h(px(23.))
+            .items_center()
+            .text_size(px(11.))
+            .text_color(palette.text_secondary)
+            .hover(move |s| s.bg(hover))
+            .child(label)
+            .into_any_element(),
+        );
     }
     if finished < 10 || show_finished {
-        area = area.children(
+        list_items.extend(
             hierarchy
                 .sub_tasks
                 .iter()
                 .filter(|item| item.is_terminal)
-                .map(render),
+                .map(&mut render),
         );
     }
-    area.into_any_element()
+    area.child(
+        v_flex()
+            .id("detail-subtasks-list")
+            .role(Role::List)
+            .aria_label("Sub-tasks")
+            .gap(px(5.))
+            .children(list_items),
+    )
+    .into_any_element()
 }
 
 fn remove_link(
@@ -383,39 +446,34 @@ fn remove_link(
     };
     let weak = weak.clone();
     let hover = palette.danger.alpha(0.16);
-    let focus = palette.accent;
-    div()
-        .id(id.clone())
-        .debug_selector(move || id)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-        .size(px(21.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.))
-        .text_color(palette.text_muted)
-        .when(!blocked, |el| {
-            el.focusable()
-                .tab_stop(true)
-                .focus_visible(move |s| s.bg(focus.alpha(0.2)))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .on_click(move |_, _, cx| {
-                    let _ = weak.update(cx, |w, cx| {
-                        w.request_parent_change(task.clone(), expected.clone(), None, cx)
-                    });
-                })
-        })
-        .when(blocked, |el| el.opacity(0.45))
-        .child(super::glyphs::svg_icon(
-            "icons/x.svg",
-            12.,
-            palette.text_muted,
-        ))
-        .into_any_element()
+    let tooltip_label = label.clone();
+    accessible_button(
+        div().id(id.clone()).debug_selector(move || id),
+        label,
+        !blocked,
+        palette,
+        move |_, cx| {
+            let _ = weak.update(cx, |w, cx| {
+                w.request_parent_change(task.clone(), expected.clone(), None, cx)
+            });
+        },
+    )
+    .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
+    .size(px(21.))
+    .flex_shrink_0()
+    .flex()
+    .items_center()
+    .justify_center()
+    .rounded(px(4.))
+    .text_color(palette.text_muted)
+    .when(!blocked, |el| el.hover(move |s| s.bg(hover)))
+    .when(blocked, |el| el.opacity(0.45))
+    .child(super::glyphs::svg_icon(
+        "icons/x.svg",
+        12.,
+        palette.text_muted,
+    ))
+    .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -437,15 +495,36 @@ fn link(
     };
     let available = row.is_some();
     let id = format!("detail-link-{}", target.uid);
-    let label = format!("Open {key} {title} {}", state.unwrap_or(""));
+    let progress = row.and_then(|r| r.progress.as_ref());
+    let mut label = match state {
+        Some(st) => format!("Open {key}, {title}, {st}"),
+        None => format!("Open {key}, {title}"),
+    };
+    if let Some(p) = progress {
+        label.push_str(&format!(", {} sub-tasks done", p.label()));
+    }
+    let incomplete_desc = progress
+        .filter(|p| p.counts.incomplete && !p.explanation.is_empty())
+        .map(|p| p.explanation.clone());
     let target = target.clone();
     let uid = target.uid.clone();
     let weak = weak.clone();
     let hover = palette.surface_hover;
-    let focus = palette.accent;
-    v_flex()
-        .id(id.clone())
-        .debug_selector(move || id)
+    let base = v_flex().id(id.clone()).debug_selector(move || id);
+    let container = if available {
+        accessible_button(base, label, true, palette, move |window, cx| {
+            let _ = weak.update(cx, |w, cx| {
+                w.navigate_to_prerequisite(target.clone(), window, cx)
+            });
+        })
+        .when_some(incomplete_desc, |el, desc| el.aria_description(desc))
+        .hover(move |s| s.bg(hover))
+    } else {
+        base.role(Role::Label)
+            .aria_value(format!("{key}, Task cannot be read."))
+    };
+
+    container
         .flex_1()
         .min_w_0()
         .gap(px(2.))
@@ -461,20 +540,6 @@ fn link(
         } else {
             palette.text_primary
         })
-        .when(available, |el| {
-            el.role(Role::Button)
-                .aria_label(label)
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(move |s| s.border_color(focus))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .on_click(move |_, window, cx| {
-                    let _ = weak.update(cx, |w, cx| {
-                        w.navigate_to_prerequisite(target.clone(), window, cx)
-                    });
-                })
-        })
         .child(
             h_flex()
                 .gap(px(6.))
@@ -488,7 +553,7 @@ fn link(
                         .child(key),
                 )
                 .when_some(state, |el, state| el.child(state.to_string()))
-                .when_some(row.and_then(|r| r.progress.as_ref()), |el, progress| {
+                .when_some(progress, |el, progress| {
                     el.child(count_badge(progress, palette, &uid))
                 }),
         )
@@ -514,65 +579,99 @@ pub(crate) fn confirm_close(
         "Close {}?",
         crate::task_changes::task_number_label(&question.task.key)
     );
+    let cancel_focus = cx.focus_handle();
+    let initial_cancel = cancel_focus.clone();
     let (_, dismiss) = open_owned_dialog(
         ctx.registry,
         OwnedDialogSpec {
             title,
             width: 430.,
-            initial_focus: Rc::new(|_, _| {}),
+            initial_focus: Rc::new(move |window, cx| {
+                initial_cancel.focus(window, cx);
+            }),
             body: Rc::new(move |_, _| {
                 let cancel = close.clone();
                 let proceed = close.clone();
                 let question = question.clone();
                 let weak = weak.clone();
+                let cancel_focus = cancel_focus.clone();
+                let reason = question.reason.clone();
+                let reason_selector = reason.clone();
                 v_flex()
                     .w_full()
                     .p(px(12.))
                     .gap(px(14.))
                     .text_size(px(13.))
                     .child(
-                        div()
-                            .debug_selector({
-                                let reason = question.reason.clone();
-                                move || format!("close-question-{reason}")
-                            })
-                            .child(question.reason.clone()),
+                        accessible_label_node("close-question-reason", reason)
+                            .debug_selector(move || format!("close-question-{reason_selector}")),
                     )
                     .child(
                         h_flex()
                             .gap(px(8.))
                             .justify_end()
-                            .child(button(
-                                "close-cancel",
-                                "Cancel",
-                                true,
-                                &palette,
-                                move |window, cx| {
-                                    if let Some(dismiss) = cancel.borrow().clone() {
-                                        dismiss(window, cx);
-                                    }
-                                },
-                            ))
-                            .child(button(
-                                "close-anyway",
-                                "Close anyway",
-                                true,
-                                &palette,
-                                move |window, cx| {
-                                    if let Some(dismiss) = proceed.borrow().clone() {
-                                        dismiss(window, cx);
-                                        let _ = weak.update(cx, |w, cx| {
-                                            w.move_to_state(
-                                                question.task.clone(),
-                                                question.state.clone(),
-                                                true,
-                                                question.require_terminal,
-                                                cx,
-                                            )
-                                        });
-                                    }
-                                },
-                            )),
+                            .child(
+                                accessible_button_with_focus(
+                                    h_flex()
+                                        .id("close-cancel")
+                                        .debug_selector(|| "close-cancel".into()),
+                                    &cancel_focus,
+                                    "Cancel",
+                                    true,
+                                    &palette,
+                                    move |window, cx| {
+                                        if let Some(dismiss) = cancel.borrow().clone() {
+                                            dismiss(window, cx);
+                                        }
+                                    },
+                                )
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.surface_elevated)
+                                .px(px(10.))
+                                .h(px(26.))
+                                .items_center()
+                                .text_size(px(12.))
+                                .text_color(palette.text_secondary)
+                                .hover(move |s| s.bg(palette.surface_hover))
+                                .child("Cancel"),
+                            )
+                            .child(
+                                accessible_primary_button(
+                                    h_flex()
+                                        .id("close-anyway")
+                                        .debug_selector(|| "close-anyway".into()),
+                                    "Close anyway",
+                                    true,
+                                    &palette,
+                                    move |window, cx| {
+                                        if let Some(dismiss) = proceed.borrow().clone() {
+                                            dismiss(window, cx);
+                                            let _ = weak.update(cx, |w, cx| {
+                                                w.move_to_state(
+                                                    question.task.clone(),
+                                                    question.state.clone(),
+                                                    true,
+                                                    question.require_terminal,
+                                                    cx,
+                                                )
+                                            });
+                                        }
+                                    },
+                                )
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(palette.accent)
+                                .bg(palette.accent)
+                                .px(px(10.))
+                                .h(px(26.))
+                                .items_center()
+                                .text_size(px(12.))
+                                .text_color(palette.accent_foreground)
+                                .hover(move |s| s.bg(palette.accent_hover))
+                                .child("Close anyway"),
+                            ),
                     )
                     .into_any_element()
             }),

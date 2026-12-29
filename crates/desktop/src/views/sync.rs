@@ -84,6 +84,29 @@ pub(crate) fn task_waiting(
     )
 }
 
+pub(crate) fn task_waiting_accessible(
+    model: &AppModel,
+    project: &str,
+    uid: &str,
+    snapshot: Option<&ProjectSnapshot>,
+    id: impl FnOnce() -> String,
+    palette: &CadetPalette,
+) -> Option<AnyElement> {
+    let label = task_waiting_label(model, project, uid, snapshot)?;
+    Some(
+        div()
+            .id(id())
+            .role(gpui::Role::Label)
+            .aria_value(label)
+            .flex_shrink_0()
+            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+            .text_size(px(13.))
+            .text_color(palette.text_muted)
+            .child("◷")
+            .into_any_element(),
+    )
+}
+
 pub(crate) fn project_waiting_summary(
     model: &AppModel,
     project: &ProjectSnapshot,
@@ -550,6 +573,7 @@ fn problem_card(
     .when(use_mine || problem.change.after().is_some(), |item| {
         item.child(render_comparison(ConflictComparisonProps {
             scope,
+            heading_level: 4,
             mine_label: "Yours",
             other_source: OtherSource::Server,
             fields,

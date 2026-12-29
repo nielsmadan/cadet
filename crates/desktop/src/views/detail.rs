@@ -22,15 +22,22 @@ use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable as _, h_flex, v_flex};
 use gpui_shortcutkit::GpuiShortcutRegistry;
+use gpui_shortcutkit::action::ShortcutAction as _;
 
 use crate::service::{TaskDetailData, TaskRef, TaskRow, project_display_name};
+use crate::shortcuts::{AppAction, CTX_APP, CTX_DETAIL, DetailAction, ShortcutRuntime};
 use crate::theme::CadetPalette;
+use crate::views::a11y::{
+    accessible_button, accessible_heading, accessible_label_node, accessible_primary_button,
+    accessible_toggle, control_scope, focus_ring, interactive_control, live_alert, live_status,
+    wrap_tab_traversable_textarea,
+};
 use crate::views::conflict::{
     ComparisonField, ConflictComparisonProps, FieldContent, OtherSource, OtherVersion,
     render_comparison, task_field_content, task_field_label,
 };
 use crate::views::glyphs::{
-    StatusCategory, clickable, format_due_label, kbd_hint, priority_icon, priority_label,
+    StatusCategory, format_due_label, kbd_hint, priority_icon, priority_label,
     project_backend_pill, project_monogram, state_status_category, status_glyph, svg_icon,
 };
 use crate::views::triage::{CloseSlot, OwnedDialogSpec, TriageContext, open_owned_dialog};
@@ -1737,6 +1744,7 @@ pub struct DetailViewProps<'a> {
     pub blocked: Option<AnyElement>,
     pub palette: &'a CadetPalette,
     pub pane_size: gpui::Size<gpui::Pixels>,
+    pub shortcuts: &'a ShortcutRuntime,
     pub weak: WeakEntity<CadetWindow>,
     pub cx: &'a App,
 }
@@ -1751,13 +1759,14 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         blocked,
         palette,
         pane_size,
+        shortcuts,
         weak,
         cx,
     } = props;
     let is_blocked = blocked.is_some();
 
     let Some(editor) = editor else {
-        return render_loading_detail(task_ref, palette, weak);
+        return render_loading_detail(task_ref, palette, shortcuts, weak, cx);
     };
 
     let detail = &editor.detail;
@@ -1780,7 +1789,7 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         can_undo,
         has_markdown_file,
         is_blocked,
-        super::sync::task_waiting(
+        super::sync::task_waiting_accessible(
             model,
             &task_ref.project_id,
             &task_ref.uid,
@@ -1789,12 +1798,14 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
             palette,
         ),
         palette,
+        shortcuts,
         &weak,
+        cx,
     );
     let conflict_banner = editor.conflict.as_ref().map(|conflict| {
         render_conflict_banner(editor, conflict, is_blocked, pane_size, palette, &weak, cx)
     });
-    let main_col = render_main_column(editor, is_blocked, palette, &weak, cx);
+    let main_col = render_main_column(editor, is_blocked, palette, shortcuts, &weak, cx);
     let right_sidebar = render_properties_sidebar(
         editor,
         model,
@@ -1802,7 +1813,9 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         today,
         is_blocked,
         palette,
+        shortcuts,
         &weak,
+        cx,
     );
 
     v_flex()
@@ -1831,7 +1844,9 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
 fn render_loading_detail(
     task_ref: &TaskRef,
     palette: &CadetPalette,
+    shortcuts: &ShortcutRuntime,
     weak: WeakEntity<CadetWindow>,
+    cx: &App,
 ) -> AnyElement {
     v_flex()
         .flex_1()
@@ -1841,6 +1856,9 @@ fn render_loading_detail(
         .bg(palette.canvas)
         .child(
             h_flex()
+                .id("detail-loading-breadcrumb")
+                .role(Role::Toolbar)
+                .aria_label("Task actions")
                 .h(px(44.))
                 .w_full()
                 .flex_shrink_0()
@@ -1849,15 +1867,24 @@ fn render_loading_detail(
                 .border_color(palette.border_subtle)
                 .gap(px(10.))
                 .items_center()
-                .child(back_button(palette, weak))
+                .child(back_button(palette, shortcuts, weak, cx))
                 .child(project_monogram(
                     &task_ref.project_id,
                     &task_ref.key.prefix,
                     palette.is_dark,
                     16.,
                 ))
-                .child(
+                .child({
+                    let key_label = crate::task_changes::task_number_label(&task_ref.key);
+                    let key_aria = if task_ref.key.number == 0 {
+                        format!("{key_label}, waiting for a task number")
+                    } else {
+                        key_label
+                    };
                     div()
+                        .id("detail-loading-key")
+                        .role(Role::Label)
+                        .aria_value(key_aria)
                         .font_family(palette.mono_font)
                         .text_size(px(12.))
                         .text_color(palette.text_muted)
@@ -1865,51 +1892,60 @@ fn render_loading_detail(
                             &task_ref.key,
                             || format!("loading-number-{}", task_ref.uid),
                             palette,
-                        )),
-                ),
+                        ))
+                }),
         )
         .child(
-            div()
+            live_status("detail-loading-status", "Loading task…")
                 .p(px(32.))
                 .text_size(px(13.))
-                .text_color(palette.text_muted)
-                .child("Loading task…"),
+                .text_color(palette.text_muted),
         )
         .into_any_element()
 }
 
-fn back_button(palette: &CadetPalette, weak: WeakEntity<CadetWindow>) -> AnyElement {
-    h_flex()
-        .id("detail-back-btn")
-        .h(px(26.))
-        .px(px(8.))
-        .gap(px(5.))
-        .flex_shrink_0()
-        .items_center()
-        .rounded(px(5.))
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.surface_elevated)
-        .cursor_pointer()
-        .hover(|s| s.bg(palette.surface_hover))
-        .on_click(move |_, window, cx| {
+fn back_button(
+    palette: &CadetPalette,
+    shortcuts: &ShortcutRuntime,
+    weak: WeakEntity<CadetWindow>,
+    cx: &App,
+) -> AnyElement {
+    let shortcut = shortcuts.primary_shortcut_label(CTX_DETAIL, DetailAction::BackToList.id(), cx);
+    accessible_button(
+        h_flex().id("detail-back-btn"),
+        "Back to task list",
+        true,
+        palette,
+        move |window, cx| {
             let _ = weak.update(cx, |this, cx| {
                 this.pop_detail(window, cx);
             });
-        })
-        .child(svg_icon(
-            "icons/chevron-left.svg",
-            13.,
-            palette.text_secondary,
-        ))
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(palette.text_secondary)
-                .child("Back"),
-        )
-        .child(kbd_hint("ESC", palette))
-        .into_any_element()
+        },
+    )
+    .when_some(shortcut, |el, key| el.aria_keyshortcuts(key))
+    .h(px(26.))
+    .px(px(8.))
+    .gap(px(5.))
+    .flex_shrink_0()
+    .items_center()
+    .rounded(px(5.))
+    .border_1()
+    .border_color(palette.border)
+    .bg(palette.surface_elevated)
+    .hover(|s| s.bg(palette.surface_hover))
+    .child(svg_icon(
+        "icons/chevron-left.svg",
+        13.,
+        palette.text_secondary,
+    ))
+    .child(
+        div()
+            .text_size(px(12.))
+            .text_color(palette.text_secondary)
+            .child("Back"),
+    )
+    .child(kbd_hint("ESC", palette))
+    .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1924,7 +1960,9 @@ fn render_breadcrumb(
     blocked: bool,
     waiting: Option<AnyElement>,
     palette: &CadetPalette,
+    shortcuts: &ShortcutRuntime,
     weak: &WeakEntity<CadetWindow>,
+    cx: &App,
 ) -> AnyElement {
     let key_str = crate::task_changes::task_number_label(&task_ref.key);
     let key_for_copy = key_str.clone();
@@ -1933,12 +1971,20 @@ fn render_breadcrumb(
     let undo_project_id = project_id.to_string();
     let undo_tooltip: SharedString =
         format!("Undo last change in project \"{project_name}\" (⌘Z)").into();
+    let undo_shortcut = shortcuts.primary_shortcut_label(CTX_APP, AppAction::Undo.id(), cx);
+    let editor_shortcut =
+        shortcuts.primary_shortcut_label(CTX_DETAIL, DetailAction::OpenExternalEditor.id(), cx);
+    let delete_shortcut =
+        shortcuts.primary_shortcut_label(CTX_DETAIL, DetailAction::DeleteTask.id(), cx);
     let weak_editor = weak.clone();
     let editor_ref = task_ref.clone();
     let weak_delete = weak.clone();
     let delete_ref = task_ref.clone();
 
     h_flex()
+        .id("detail-breadcrumb")
+        .role(Role::Toolbar)
+        .aria_label("Task actions")
         .h(px(44.))
         .w_full()
         .flex_shrink_0()
@@ -1953,9 +1999,12 @@ fn render_breadcrumb(
                 .min_w_0()
                 .gap(px(8.))
                 .items_center()
-                .child(back_button(palette, weak.clone()))
+                .child(back_button(palette, shortcuts, weak.clone(), cx))
                 .child(
                     h_flex()
+                        .id("detail-project-label")
+                        .role(Role::Label)
+                        .aria_value(format!("Project: {project_name}"))
                         .gap(px(6.))
                         .items_center()
                         .px(px(6.))
@@ -1979,10 +2028,48 @@ fn render_breadcrumb(
                                 .child(project_name.to_string()),
                         ),
                 )
-                .child(
+                .child(if task_ref.key.number > 0 {
+                    accessible_button(
+                        h_flex()
+                            .id("detail-copy-key-btn")
+                            .debug_selector(|| "detail-copy-key-btn".to_string()),
+                        format!("Copy task key {key_str}"),
+                        true,
+                        palette,
+                        move |_, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(key_for_copy.clone()));
+                            let msg = format!("Copied {key_for_copy}");
+                            let _ = weak_copy.update(cx, |this, cx| {
+                                this.show_notice(msg, false, cx);
+                            });
+                        },
+                    )
+                    .h(px(24.))
+                    .px(px(7.))
+                    .gap(px(5.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .bg(palette.surface)
+                    .hover(|s| s.bg(palette.surface_hover))
+                    .child(
+                        div()
+                            .font_family(palette.mono_font)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_primary)
+                            .child(key_str.clone()),
+                    )
+                    .child(svg_icon("icons/copy.svg", 11., palette.text_muted))
+                    .into_any_element()
+                } else {
                     h_flex()
                         .id("detail-copy-key-btn")
                         .debug_selector(|| "detail-copy-key-btn".to_string())
+                        .role(Role::Label)
+                        .aria_value(format!("{key_str}, waiting for a task number"))
                         .h(px(24.))
                         .px(px(7.))
                         .gap(px(5.))
@@ -1992,19 +2079,6 @@ fn render_breadcrumb(
                         .border_1()
                         .border_color(palette.border_subtle)
                         .bg(palette.surface)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(palette.surface_hover))
-                        .when(task_ref.key.number > 0, |item| {
-                            item.on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    key_for_copy.clone(),
-                                ));
-                                let msg = format!("Copied {key_for_copy}");
-                                let _ = weak_copy.update(cx, |this, cx| {
-                                    this.show_notice(msg, false, cx);
-                                });
-                            })
-                        })
                         .child(
                             div()
                                 .font_family(palette.mono_font)
@@ -2017,10 +2091,8 @@ fn render_breadcrumb(
                                     palette,
                                 )),
                         )
-                        .when(task_ref.key.number > 0, |item| {
-                            item.child(svg_icon("icons/copy.svg", 11., palette.text_muted))
-                        }),
-                )
+                        .into_any_element()
+                })
                 .child(project_backend_pill(backend, remote_storage, palette, true))
                 .when_some(waiting, |el, mark| el.child(mark)),
         )
@@ -2031,79 +2103,90 @@ fn render_breadcrumb(
                 .items_center()
                 .when(can_undo, |el| {
                     el.child(
-                        h_flex()
-                            .id("detail-undo-project-btn")
-                            .h(px(26.))
-                            .px(px(8.))
-                            .gap(px(5.))
-                            .items_center()
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface_elevated)
-                            .cursor_pointer()
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(undo_tooltip.clone()).build(window, cx)
-                            })
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, _, cx| {
+                        accessible_button(
+                            h_flex().id("detail-undo-project-btn"),
+                            format!("Undo last change in {project_name}"),
+                            true,
+                            palette,
+                            move |_, cx| {
                                 let _ = weak_undo.update(cx, |this, cx| {
                                     this.request_undo_project(undo_project_id.clone(), cx);
                                 });
-                            })
-                            .child(svg_icon("icons/undo-2.svg", 12., palette.text_secondary))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_secondary)
-                                    .child("Undo Project"),
-                            ),
+                            },
+                        )
+                        .when_some(undo_shortcut.clone(), |el, key| el.aria_keyshortcuts(key))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .gap(px(5.))
+                        .items_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface_elevated)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(undo_tooltip.clone()).build(window, cx)
+                        })
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .child(svg_icon("icons/undo-2.svg", 12., palette.text_secondary))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.text_secondary)
+                                .child("Undo Project"),
+                        ),
                     )
                 })
                 .when(has_markdown_file, |el| {
                     el.child(
-                        h_flex()
-                            .id("detail-open-editor-btn")
-                            .h(px(26.))
-                            .px(px(8.))
-                            .gap(px(5.))
-                            .items_center()
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface_elevated)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, _, cx| {
+                        accessible_button(
+                            h_flex().id("detail-open-editor-btn"),
+                            "Open in external editor",
+                            true,
+                            palette,
+                            move |_, cx| {
                                 let _ = weak_editor.update(cx, |this, cx| {
                                     this.open_external_editor(&editor_ref, cx);
                                 });
-                            })
-                            .child(svg_icon(
-                                "icons/external-link.svg",
-                                12.,
-                                palette.text_secondary,
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_secondary)
-                                    .child("Open in Editor"),
-                            ),
+                            },
+                        )
+                        .when_some(editor_shortcut.clone(), |el, key| el.aria_keyshortcuts(key))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .gap(px(5.))
+                        .items_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface_elevated)
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .child(svg_icon(
+                            "icons/external-link.svg",
+                            12.,
+                            palette.text_secondary,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.text_secondary)
+                                .child("Open in Editor"),
+                        ),
                     )
                 })
                 .child(
-                    clickable(
-                        h_flex().id("detail-delete-btn"),
+                    accessible_button(
+                        h_flex()
+                            .id("detail-delete-btn")
+                            .debug_selector(|| "detail-delete-btn".to_string()),
+                        format!("Delete {key_str}"),
                         !blocked,
-                        palette.danger.alpha(0.12),
+                        palette,
                         move |window, cx| {
                             let _ = weak_delete.update(cx, |this, cx| {
                                 this.open_delete_confirm(Some(delete_ref.clone()), window, cx);
                             });
                         },
                     )
-                    .debug_selector(|| "detail-delete-btn".to_string())
+                    .when_some(delete_shortcut, |el, key| el.aria_keyshortcuts(key))
                     .h(px(26.))
                     .px(px(8.))
                     .gap(px(5.))
@@ -2112,6 +2195,10 @@ fn render_breadcrumb(
                     .border_1()
                     .border_color(palette.danger.alpha(0.35))
                     .bg(palette.surface_elevated)
+                    .when(!blocked, |el| {
+                        el.hover(|s| s.bg(palette.danger.alpha(0.12)))
+                    })
+                    .when(blocked, |el| el.opacity(0.45))
                     .child(svg_icon("icons/trash.svg", 12., palette.danger))
                     .child(
                         div()
@@ -2359,14 +2446,20 @@ fn render_conflict_banner(
         conflict.latest_detail.as_ref().map(|detail| &detail.task),
         cx,
     );
-    let accent = palette.accent;
     let available_width = (f32::from(pane_size.width) - 32.0).max(0.0);
     let max_body_height = (f32::from(pane_size.height) - 300.0).clamp(96.0, 260.0);
     let keep_enabled = !blocked && has_other;
+    let keep_ring = focus_ring(if palette.is_dark {
+        palette.canvas
+    } else {
+        palette.accent_foreground
+    });
 
     v_flex()
         .id("detail-conflict-banner")
         .debug_selector(|| "detail-conflict-banner".into())
+        .role(Role::Region)
+        .aria_label("External modification conflict")
         .w_full()
         .flex_shrink_0()
         .px(px(16.))
@@ -2393,14 +2486,13 @@ fn render_conflict_banner(
                         .items_center()
                         .child(svg_icon("icons/triangle-alert.svg", 14., palette.warning))
                         .child(
-                            div()
+                            live_alert("detail-conflict-message", msg)
                                 .flex_1()
                                 .min_w_0()
                                 .whitespace_normal()
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .child(msg),
+                                .text_color(palette.text_primary),
                         ),
                 )
                 .child(
@@ -2410,23 +2502,18 @@ fn render_conflict_banner(
                         .gap(px(6.))
                         .when(can_retry_load, |row| {
                             row.child(
-                                clickable(
-                                    div()
-                                        .id("detail-conflict-retry-btn")
-                                        .debug_selector(|| "detail-conflict-retry-btn".into())
-                                        .role(Role::Button)
-                                        .aria_label("Retry loading comparison")
-                                        .focusable()
-                                        .tab_stop(true)
-                                        .focus_visible(move |style| style.border_color(accent)),
+                                accessible_button(
+                                    div().id("detail-conflict-retry-btn"),
+                                    "Retry loading comparison",
                                     true,
-                                    palette.surface_hover,
-                                    move |_, cx| {
+                                    palette,
+                                    move |window, cx| {
                                         let _ = weak_retry.update(cx, |this, cx| {
-                                            this.retry_detail_conflict_load(cx);
+                                            this.retry_detail_conflict_load(window, cx);
                                         });
                                     },
                                 )
+                                .debug_selector(|| "detail-conflict-retry-btn".into())
                                 .h(px(24.))
                                 .px(px(9.))
                                 .rounded(px(5.))
@@ -2438,23 +2525,16 @@ fn render_conflict_banner(
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
+                                .hover(|s| s.bg(palette.surface_hover))
                                 .child("Retry load"),
                             )
                         })
                         .child(
-                            clickable(
-                                div()
-                                    .id("detail-conflict-reload-btn")
-                                    .debug_selector(|| "detail-conflict-reload-btn".into())
-                                    .role(Role::Button)
-                                    .aria_label("Reload")
-                                    .when(has_other, |el| {
-                                        el.focusable()
-                                            .tab_stop(true)
-                                            .focus_visible(move |style| style.border_color(accent))
-                                    }),
+                            accessible_button(
+                                div().id("detail-conflict-reload-btn"),
+                                "Reload",
                                 has_other,
-                                palette.surface_hover,
+                                palette,
                                 move |window, cx| {
                                     if let Some(revision) = reload_revision.as_ref() {
                                         let _ = weak_reload.update(cx, |this, cx| {
@@ -2467,6 +2547,7 @@ fn render_conflict_banner(
                                     }
                                 },
                             )
+                            .debug_selector(|| "detail-conflict-reload-btn".into())
                             .h(px(24.))
                             .px(px(9.))
                             .rounded(px(5.))
@@ -2478,23 +2559,18 @@ fn render_conflict_banner(
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_primary)
+                            .when(has_other, |el| el.hover(|s| s.bg(palette.surface_hover)))
+                            .when(!has_other, |el| el.opacity(0.45))
                             .child("Reload"),
                         )
                         .child(
-                            clickable(
-                                div()
-                                    .id("detail-conflict-keep-btn")
-                                    .debug_selector(|| "detail-conflict-keep-btn".into())
-                                    .role(Role::Button)
-                                    .aria_label("Keep Mine")
-                                    .when(keep_enabled, |el| {
-                                        el.focusable()
-                                            .tab_stop(true)
-                                            .focus_visible(move |style| style.border_color(accent))
-                                    }),
+                            interactive_control(
+                                div().id("detail-conflict-keep-btn"),
+                                Role::Button,
+                                "Keep Mine",
                                 keep_enabled,
-                                palette.warning,
-                                move |window, cx| {
+                                keep_ring,
+                                move |_, window, cx| {
                                     if let Some(revision) = keep_revision.as_ref() {
                                         let _ = weak_keep.update(cx, |this, cx| {
                                             this.keep_mine_shown_detail_conflict(
@@ -2506,6 +2582,7 @@ fn render_conflict_banner(
                                     }
                                 },
                             )
+                            .debug_selector(|| "detail-conflict-keep-btn".into())
                             .h(px(24.))
                             .px(px(9.))
                             .rounded(px(5.))
@@ -2521,12 +2598,14 @@ fn render_conflict_banner(
                             } else {
                                 palette.accent_foreground
                             })
+                            .when(!keep_enabled, |el| el.opacity(0.45))
                             .child("Keep Mine"),
                         ),
                 ),
         )
         .child(render_comparison(ConflictComparisonProps {
             scope: "detail-conflict".into(),
+            heading_level: 3,
             mine_label: "Yours",
             other_source,
             fields,
@@ -2543,10 +2622,13 @@ fn render_main_column(
     editor: &DetailEditorState,
     blocked: bool,
     palette: &CadetPalette,
+    shortcuts: &ShortcutRuntime,
     weak: &WeakEntity<CadetWindow>,
     cx: &App,
 ) -> AnyElement {
     let can_edit_body = !blocked || editor.body_dirty;
+    let body_shortcut =
+        shortcuts.primary_shortcut_label(CTX_DETAIL, DetailAction::ToggleBodyEdit.id(), cx);
     let weak_title_save = weak.clone();
     let weak_title_discard = weak.clone();
     let weak_toggle_preview = weak.clone();
@@ -2580,6 +2662,7 @@ fn render_main_column(
                         .child(
                             div().id("detail-title-wrapper").w_full().child(
                                 Input::new(&editor.title_input)
+                                    .aria_label("Task title")
                                     .readonly(blocked && !editor.title_dirty)
                                     .appearance(false)
                                     .bordered(false)
@@ -2592,14 +2675,18 @@ fn render_main_column(
                         )
                         .when_some(editor.title_error.clone(), |el, err| {
                             el.child(
-                                div()
+                                live_alert("detail-title-error", err)
                                     .text_size(px(11.))
-                                    .text_color(palette.danger)
-                                    .child(err),
+                                    .text_color(palette.danger),
                             )
                         })
                         .when(editor.title_dirty, |el| {
                             let can_save = editor.title_error.is_none() && !blocked;
+                            let unsaved_text = if blocked {
+                                "Unsaved title · saving is off for now"
+                            } else {
+                                "Unsaved title"
+                            };
                             el.child(
                                 h_flex()
                                     .gap(px(8.))
@@ -2615,19 +2702,18 @@ fn render_main_column(
                                                     .bg(palette.warning),
                                             )
                                             .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(palette.text_muted)
-                                                    .child(if blocked {
-                                                        "Unsaved title · saving is off for now"
-                                                    } else {
-                                                        "Unsaved title"
-                                                    }),
+                                                accessible_label_node(
+                                                    "detail-title-unsaved",
+                                                    unsaved_text,
+                                                )
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_muted),
                                             ),
                                     )
                                     .child(mini_button(
                                         "detail-title-discard-btn",
                                         "Discard",
+                                        "Discard title changes",
                                         false,
                                         true,
                                         palette,
@@ -2640,6 +2726,7 @@ fn render_main_column(
                                     .child(mini_button(
                                         "detail-title-save-btn",
                                         "Save Title",
+                                        "Save title",
                                         can_save,
                                         !blocked,
                                         palette,
@@ -2667,15 +2754,21 @@ fn render_main_column(
                                         .gap(px(8.))
                                         .items_center()
                                         .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(palette.text_secondary)
-                                                .child("Description"),
+                                            accessible_heading(
+                                                "detail-description-heading",
+                                                2,
+                                                "Description",
+                                            )
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.text_secondary),
                                         )
                                         .when(editor.body_dirty, |el| {
                                             el.child(
                                                 h_flex()
+                                                    .id("detail-body-unsaved")
+                                                    .role(Role::Label)
+                                                    .aria_value("Unsaved description")
                                                     .gap(px(4.))
                                                     .items_center()
                                                     .px(px(6.))
@@ -2713,8 +2806,10 @@ fn render_main_column(
                                                     "detail-body-preview-btn",
                                                     "icons/eye.svg",
                                                     "Preview",
+                                                    "Preview description",
                                                     !editor.body_editing,
                                                     true,
+                                                    None,
                                                     palette,
                                                     move |window, cx| {
                                                         let _ = weak_toggle_preview.update(
@@ -2731,8 +2826,10 @@ fn render_main_column(
                                                     "detail-body-edit-btn",
                                                     "icons/pencil.svg",
                                                     "Edit",
+                                                    "Edit description",
                                                     editor.body_editing,
                                                     can_edit_body,
+                                                    body_shortcut.clone(),
                                                     palette,
                                                     move |window, cx| {
                                                         let _ = weak_toggle_edit.update(
@@ -2750,14 +2847,21 @@ fn render_main_column(
                                 ),
                         )
                         .child(if editor.body_editing {
+                            let hint_text = if blocked {
+                                "Saving is off for now · Esc for preview"
+                            } else {
+                                "⌘Enter to save · Esc for preview"
+                            };
                             v_flex()
                                 .w_full()
                                 .gap(px(8.))
-                                .child(
+                                .child(wrap_tab_traversable_textarea(
+                                    "detail-body-textarea-wrap",
                                     Textarea::new(&editor.body_textarea)
+                                        .aria_label("Task description")
                                         .readonly(blocked && !editor.body_dirty)
                                         .h(px(300.)),
-                                )
+                                ))
                                 .child(
                                     h_flex()
                                         .w_full()
@@ -2765,14 +2869,12 @@ fn render_main_column(
                                         .justify_between()
                                         .gap(px(8.))
                                         .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(palette.text_muted)
-                                                .child(if blocked {
-                                                    "Saving is off for now · Esc for preview"
-                                                } else {
-                                                    "⌘Enter to save · Esc for preview"
-                                                }),
+                                            accessible_label_node(
+                                                "detail-body-edit-hint",
+                                                hint_text,
+                                            )
+                                            .text_size(px(11.))
+                                            .text_color(palette.text_muted),
                                         )
                                         .child(
                                             h_flex()
@@ -2781,6 +2883,7 @@ fn render_main_column(
                                                     el.child(mini_button(
                                                         "detail-body-discard-btn",
                                                         "Discard",
+                                                        "Discard description changes",
                                                         false,
                                                         true,
                                                         palette,
@@ -2799,6 +2902,7 @@ fn render_main_column(
                                                 .child(mini_button(
                                                     "detail-body-cancel-btn",
                                                     "Cancel",
+                                                    "Cancel description editing",
                                                     false,
                                                     true,
                                                     palette,
@@ -2816,6 +2920,7 @@ fn render_main_column(
                                                 .child(mini_button(
                                                     "detail-body-save-btn",
                                                     "Save",
+                                                    "Save description",
                                                     editor.body_dirty && !blocked,
                                                     !blocked,
                                                     palette,
@@ -2835,31 +2940,44 @@ fn render_main_column(
                                 .into_any_element()
                         } else {
                             let preview_content = if body_preview.trim().is_empty() {
-                                clickable(
-                                    div().id("detail-body-empty"),
-                                    can_edit_body,
-                                    palette.surface_hover,
-                                    move |window, cx| {
-                                        let _ = weak_body_click.update(cx, |this, cx| {
-                                            this.set_detail_body_editing(true, window, cx);
-                                        });
-                                    },
-                                )
-                                .w_full()
-                                .px(px(12.))
-                                .py(px(16.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .bg(palette.surface.alpha(0.5))
-                                .text_size(px(13.))
-                                .text_color(palette.text_muted)
-                                .child(if blocked {
-                                    "No description."
+                                if can_edit_body {
+                                    accessible_button(
+                                        div().id("detail-body-empty"),
+                                        "Add description",
+                                        true,
+                                        palette,
+                                        move |window, cx| {
+                                            let _ = weak_body_click.update(cx, |this, cx| {
+                                                this.set_detail_body_editing(true, window, cx);
+                                            });
+                                        },
+                                    )
+                                    .when_some(body_shortcut, |el, key| el.aria_keyshortcuts(key))
+                                    .w_full()
+                                    .px(px(12.))
+                                    .py(px(16.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .bg(palette.surface.alpha(0.5))
+                                    .hover(|s| s.bg(palette.surface_hover))
+                                    .text_size(px(13.))
+                                    .text_color(palette.text_muted)
+                                    .child("No description yet. Press E or click to add Markdown.")
+                                    .into_any_element()
                                 } else {
-                                    "No description yet. Press E or click to add Markdown."
-                                })
-                                .into_any_element()
+                                    accessible_label_node("detail-body-empty", "No description.")
+                                        .w_full()
+                                        .px(px(12.))
+                                        .py(px(16.))
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(palette.border_subtle)
+                                        .bg(palette.surface.alpha(0.5))
+                                        .text_size(px(13.))
+                                        .text_color(palette.text_muted)
+                                        .into_any_element()
+                                }
                             } else {
                                 div()
                                     .w_full()
@@ -2883,6 +3001,7 @@ fn render_main_column(
                                             .child(mini_button(
                                                 "detail-preview-discard-btn",
                                                 "Discard",
+                                                "Discard description changes",
                                                 false,
                                                 true,
                                                 palette,
@@ -2898,6 +3017,7 @@ fn render_main_column(
                                             .child(mini_button(
                                                 "detail-preview-save-btn",
                                                 "Save Description",
+                                                "Save description",
                                                 !blocked,
                                                 !blocked,
                                                 palette,
@@ -2919,12 +3039,15 @@ fn render_main_column(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mode_tab_button(
     id: &'static str,
     icon_path: &'static str,
     label: &'static str,
+    aria_label: &'static str,
     active: bool,
     enabled: bool,
+    shortcut: Option<String>,
     palette: &CadetPalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -2933,47 +3056,58 @@ fn mode_tab_button(
     } else {
         palette.surface_hover
     };
-    clickable(h_flex().id(id), enabled, hover, on_click)
-        .h(px(22.))
-        .px(px(7.))
-        .gap(px(4.))
-        .items_center()
-        .rounded(px(4.))
-        .bg(if active {
-            palette.surface_selected
+    accessible_toggle(
+        h_flex().id(id),
+        aria_label,
+        active,
+        enabled,
+        palette,
+        on_click,
+    )
+    .when_some(shortcut, |el, key| el.aria_keyshortcuts(key))
+    .h(px(22.))
+    .px(px(7.))
+    .gap(px(4.))
+    .items_center()
+    .rounded(px(4.))
+    .bg(if active {
+        palette.surface_selected
+    } else {
+        palette.surface
+    })
+    .when(enabled, |el| el.hover(move |s| s.bg(hover)))
+    .when(!enabled, |el| el.opacity(0.45))
+    .child(svg_icon(
+        icon_path,
+        11.,
+        if active {
+            palette.text_primary
         } else {
-            palette.surface
-        })
-        .child(svg_icon(
-            icon_path,
-            11.,
-            if active {
+            palette.text_muted
+        },
+    ))
+    .child(
+        div()
+            .text_size(px(11.))
+            .font_weight(if active {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if active {
                 palette.text_primary
             } else {
                 palette.text_muted
-            },
-        ))
-        .child(
-            div()
-                .text_size(px(11.))
-                .font_weight(if active {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if active {
-                    palette.text_primary
-                } else {
-                    palette.text_muted
-                })
-                .child(label),
-        )
-        .into_any_element()
+            })
+            .child(label),
+    )
+    .into_any_element()
 }
 
 fn mini_button(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
+    aria_label: impl Into<SharedString>,
     primary: bool,
     enabled: bool,
     palette: &CadetPalette,
@@ -2984,8 +3118,12 @@ fn mini_button(
     } else {
         palette.surface_hover
     };
-    clickable(div().id(id), enabled, hover, on_click)
-        .h(px(24.))
+    let el = if primary && enabled {
+        accessible_primary_button(div().id(id), aria_label, true, palette, on_click)
+    } else {
+        accessible_button(div().id(id), aria_label, enabled, palette, on_click)
+    };
+    el.h(px(24.))
         .px(px(9.))
         .rounded(px(5.))
         .border_1()
@@ -3008,10 +3146,13 @@ fn mini_button(
         } else {
             palette.text_secondary
         })
+        .when(enabled, |el| el.hover(move |s| s.bg(hover)))
+        .when(!enabled, |el| el.opacity(0.45))
         .child(label)
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_properties_sidebar(
     editor: &DetailEditorState,
     model: &crate::state::AppModel,
@@ -3019,7 +3160,9 @@ fn render_properties_sidebar(
     today: jiff::civil::Date,
     blocked: bool,
     palette: &CadetPalette,
+    shortcuts: &ShortcutRuntime,
     weak: &WeakEntity<CadetWindow>,
+    cx: &App,
 ) -> AnyElement {
     let task = crate::task_changes::detail_task(model, &editor.detail);
     let detail = &editor.detail;
@@ -3057,15 +3200,30 @@ fn render_properties_sidebar(
         .as_deref()
         .map(|raw| format_due_label(raw, today))
         .unwrap_or_else(|| "None".into());
+    let state_shortcut =
+        shortcuts.primary_shortcut_label(CTX_DETAIL, DetailAction::SetState.id(), cx);
+    let prio_shortcut =
+        shortcuts.primary_shortcut_label(CTX_DETAIL, DetailAction::SetPriority.id(), cx);
+    let due_shortcut = shortcuts.primary_shortcut_label(CTX_DETAIL, DetailAction::SetDue.id(), cx);
+    let tags_shortcut =
+        shortcuts.primary_shortcut_label(CTX_DETAIL, DetailAction::EditTags.id(), cx);
 
     let weak_state = weak.clone();
     let weak_prio = weak.clone();
     let weak_due = weak.clone();
     let weak_tags = weak.clone();
     let weak_add_prereq = weak.clone();
+    let dep_count = detail.dependencies.len();
+    let dep_word = if dep_count == 1 {
+        "prerequisite"
+    } else {
+        "prerequisites"
+    };
 
     div()
         .id("detail-sidebar-scroll")
+        .role(Role::Complementary)
+        .aria_label("Task details")
         .w(px(280.))
         .flex_shrink_0()
         .min_h_0()
@@ -3085,11 +3243,17 @@ fn render_properties_sidebar(
                         .gap(px(10.))
                         .border_b_1()
                         .border_color(palette.border_subtle)
-                        .child(section_label("Properties", palette))
+                        .child(section_label(
+                            "detail-section-properties",
+                            "Properties",
+                            palette,
+                        ))
                         .child(property_row(
                             "detail-prop-state",
                             "State",
+                            format!("State: {}", task.state),
                             "S",
+                            state_shortcut,
                             h_flex()
                                 .gap(px(6.))
                                 .items_center()
@@ -3113,7 +3277,9 @@ fn render_properties_sidebar(
                         .child(property_row(
                             "detail-prop-priority",
                             "Priority",
+                            format!("Priority: {}", priority_label(&task.priority)),
                             "P",
+                            prio_shortcut,
                             h_flex()
                                 .gap(px(6.))
                                 .items_center()
@@ -3136,7 +3302,9 @@ fn render_properties_sidebar(
                         .child(property_row(
                             "detail-prop-due",
                             "Due",
+                            format!("Due: {due_label}"),
                             "D",
+                            due_shortcut,
                             h_flex()
                                 .gap(px(6.))
                                 .items_center()
@@ -3175,28 +3343,39 @@ fn render_properties_sidebar(
                                                     palette.text_muted,
                                                 ))
                                                 .child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .text_color(palette.text_muted)
-                                                        .child("Tags"),
+                                                    accessible_heading(
+                                                        "detail-section-tags",
+                                                        3,
+                                                        "Tags",
+                                                    )
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.text_muted),
                                                 ),
                                         )
                                         .child(
-                                            clickable(
+                                            accessible_button(
                                                 h_flex().id("detail-edit-tags-btn"),
+                                                "Edit tags",
                                                 !blocked,
-                                                palette.surface_hover,
+                                                palette,
                                                 move |window, cx| {
                                                     let _ = weak_tags.update(cx, |this, cx| {
                                                         this.open_tag_picker(window, cx);
                                                     });
                                                 },
                                             )
+                                            .when_some(tags_shortcut, |el, key| {
+                                                el.aria_keyshortcuts(key)
+                                            })
                                             .gap(px(4.))
                                             .items_center()
                                             .px(px(5.))
                                             .py(px(2.))
                                             .rounded(px(4.))
+                                            .when(!blocked, |el| {
+                                                el.hover(|s| s.bg(palette.surface_hover))
+                                            })
+                                            .when(blocked, |el| el.opacity(0.45))
                                             .child(
                                                 div()
                                                     .text_size(px(11.))
@@ -3207,10 +3386,9 @@ fn render_properties_sidebar(
                                         ),
                                 )
                                 .child(if task.tags.is_empty() {
-                                    div()
+                                    accessible_label_node("detail-no-tags", "No tags")
                                         .text_size(px(11.))
                                         .text_color(palette.text_muted)
-                                        .child("No tags")
                                         .into_any_element()
                                 } else {
                                     h_flex()
@@ -3230,18 +3408,21 @@ fn render_properties_sidebar(
                                                 .border_color(palette.border)
                                                 .bg(palette.surface_elevated)
                                                 .child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .text_color(palette.text_secondary)
-                                                        .child(format!("#{tag}")),
+                                                    accessible_label_node(
+                                                        format!("detail-tag-label-{idx}-{tag}"),
+                                                        format!("#{tag}"),
+                                                    )
+                                                    .text_size(px(11.))
+                                                    .text_color(palette.text_secondary),
                                                 )
                                                 .child(
-                                                    clickable(
+                                                    accessible_button(
                                                         div().id(format!(
                                                             "detail-rm-tag-{idx}-{tag}"
                                                         )),
+                                                        format!("Remove tag #{tag}"),
                                                         !blocked,
-                                                        palette.surface_hover,
+                                                        palette,
                                                         move |_, cx| {
                                                             let _ =
                                                                 weak_rm.update(cx, |this, cx| {
@@ -3257,6 +3438,10 @@ fn render_properties_sidebar(
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
+                                                    .when(!blocked, |el| {
+                                                        el.hover(|s| s.bg(palette.surface_hover))
+                                                    })
+                                                    .when(blocked, |el| el.opacity(0.45))
                                                     .child(svg_icon(
                                                         "icons/x.svg",
                                                         9.,
@@ -3290,20 +3475,28 @@ fn render_properties_sidebar(
                                             12.,
                                             palette.text_muted,
                                         ))
-                                        .child(section_label("Prerequisites", palette))
+                                        .child(section_label(
+                                            "detail-section-prerequisites",
+                                            "Prerequisites",
+                                            palette,
+                                        ))
                                         .child(
                                             div()
+                                                .id("detail-prereq-count")
+                                                .role(Role::Label)
+                                                .aria_value(format!("{dep_count} {dep_word}"))
                                                 .font_family(palette.mono_font)
                                                 .text_size(px(10.))
                                                 .text_color(palette.text_muted)
-                                                .child(detail.dependencies.len().to_string()),
+                                                .child(dep_count.to_string()),
                                         ),
                                 )
                                 .child(
-                                    clickable(
+                                    accessible_button(
                                         h_flex().id("detail-add-prereq-btn"),
+                                        "Add prerequisite",
                                         !blocked,
-                                        palette.surface_hover,
+                                        palette,
                                         move |window, cx| {
                                             let _ = weak_add_prereq.update(cx, |this, cx| {
                                                 this.open_add_prerequisite_picker(window, cx);
@@ -3318,6 +3511,8 @@ fn render_properties_sidebar(
                                     .border_1()
                                     .border_color(palette.border)
                                     .bg(palette.surface_elevated)
+                                    .when(!blocked, |el| el.hover(|s| s.bg(palette.surface_hover)))
+                                    .when(blocked, |el| el.opacity(0.45))
                                     .child(svg_icon("icons/plus.svg", 10., palette.text_secondary))
                                     .child(
                                         div()
@@ -3328,13 +3523,15 @@ fn render_properties_sidebar(
                                 ),
                         )
                         .child(if detail.dependencies.is_empty() {
-                            div()
+                            accessible_label_node("detail-no-prereqs", "No prerequisites.")
                                 .text_size(px(11.))
                                 .text_color(palette.text_muted)
-                                .child("No prerequisites.")
                                 .into_any_element()
                         } else {
                             v_flex()
+                                .id("detail-prereq-list")
+                                .role(Role::List)
+                                .aria_label("Prerequisites")
                                 .gap(px(5.))
                                 .children(detail.dependencies.iter().enumerate().map(
                                     |(idx, dep)| {
@@ -3370,7 +3567,11 @@ fn render_properties_sidebar(
                             .gap(px(12.))
                             .border_b_1()
                             .border_color(palette.border_subtle)
-                            .child(section_label("Custom Fields", palette))
+                            .child(section_label(
+                                "detail-section-custom-fields",
+                                "Custom Fields",
+                                palette,
+                            ))
                             .children(editor.custom_fields.iter().map(|(name, field_editor)| {
                                 render_custom_field(
                                     name,
@@ -3393,25 +3594,32 @@ fn render_properties_sidebar(
         .into_any_element()
 }
 
-pub(crate) fn section_label(text: &'static str, palette: &CadetPalette) -> AnyElement {
-    div()
+pub(crate) fn section_label(
+    id: &'static str,
+    text: &'static str,
+    palette: &CadetPalette,
+) -> AnyElement {
+    accessible_heading(id, 2, text)
         .text_size(px(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette.text_muted)
-        .child(text)
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn property_row(
     id: &'static str,
     label: &'static str,
+    aria_label: String,
     hint: &'static str,
+    shortcut: Option<String>,
     value: AnyElement,
     enabled: bool,
     palette: &CadetPalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    clickable(h_flex().id(id), enabled, palette.surface_hover, on_click)
+    accessible_button(h_flex().id(id), aria_label, enabled, palette, on_click)
+        .when_some(shortcut, |el, key| el.aria_keyshortcuts(key))
         .w_full()
         .min_h(px(28.))
         .px(px(6.))
@@ -3420,6 +3628,8 @@ fn property_row(
         .items_center()
         .justify_between()
         .rounded(px(5.))
+        .when(enabled, |el| el.hover(|s| s.bg(palette.surface_hover)))
+        .when(!enabled, |el| el.opacity(0.45))
         .child(
             div()
                 .w(px(64.))
@@ -3503,71 +3713,84 @@ fn render_prerequisite_row(
     let reason = dep.reason;
     let uid_id = dep.uid.clone();
     let rm_selector = format!("detail-remove-prereq-{idx}-{uid_id}");
+    let reason_suffix = reason.map(|r| format!(", {r}")).unwrap_or_default();
 
-    let mut content = h_flex()
-        .id(format!("detail-prereq-nav-{idx}-{uid_id}"))
-        .flex_1()
-        .min_w_0()
-        .gap(px(6.))
-        .items_center()
-        .child(status_glyph(category, palette, 13.))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(1.))
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .w_full()
-                        .gap(px(5.))
-                        .items_center()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(palette.mono_font)
-                                .text_size(px(11.))
-                                .text_color(palette.text_secondary)
-                                .child(key_text),
-                        )
-                        .when_some(reason, |el, r| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(4.))
-                                    .py(px(1.))
-                                    .rounded(px(3.))
-                                    .bg(palette.status_blocked.alpha(0.16))
-                                    .text_size(px(10.))
-                                    .line_height(px(12.))
-                                    .text_color(palette.status_blocked)
-                                    .child(r),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(11.))
-                        .text_color(if nav_ref.is_some() {
-                            palette.text_primary
-                        } else {
-                            palette.text_muted
-                        })
-                        .child(title_text),
-                ),
-        );
-
-    if let Some(target_ref) = nav_ref {
-        content = content.cursor_pointer().on_click(move |_, window, cx| {
-            let _ = weak_nav.update(cx, |this, cx| {
-                this.navigate_to_prerequisite(target_ref.clone(), window, cx);
-            });
-        });
+    let is_navigable = nav_ref.is_some();
+    let base_content = h_flex().id(format!("detail-prereq-nav-{idx}-{uid_id}"));
+    let content = if let Some(target_ref) = nav_ref {
+        accessible_button(
+            base_content,
+            format!("Open prerequisite {key_text}, {title_text}{reason_suffix}"),
+            true,
+            palette,
+            move |window, cx| {
+                let _ = weak_nav.update(cx, |this, cx| {
+                    this.navigate_to_prerequisite(target_ref.clone(), window, cx);
+                });
+            },
+        )
+        .rounded(px(4.))
+    } else {
+        base_content
+            .role(Role::Label)
+            .aria_value(format!("{key_text}, {title_text}{reason_suffix}"))
     }
+    .flex_1()
+    .min_w_0()
+    .gap(px(6.))
+    .items_center()
+    .child(status_glyph(category, palette, 13.))
+    .child(
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(1.))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .w_full()
+                    .gap(px(5.))
+                    .items_center()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(palette.mono_font)
+                            .text_size(px(11.))
+                            .text_color(palette.text_secondary)
+                            .child(key_text.clone()),
+                    )
+                    .when_some(reason, |el, r| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(palette.status_blocked.alpha(0.16))
+                                .text_size(px(10.))
+                                .line_height(px(12.))
+                                .text_color(palette.status_blocked)
+                                .child(r),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(if is_navigable {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    })
+                    .child(title_text),
+            ),
+    );
 
     h_flex()
+        .id(format!("detail-prereq-item-{idx}-{uid_id}"))
+        .role(Role::ListItem)
         .w_full()
         .px(px(7.))
         .py(px(5.))
@@ -3580,12 +3803,13 @@ fn render_prerequisite_row(
         .hover(|s| s.bg(palette.surface_hover))
         .child(content)
         .child(
-            clickable(
+            accessible_button(
                 div()
                     .id(format!("detail-remove-prereq-{idx}-{uid_id}"))
                     .debug_selector(move || rm_selector.clone()),
+                format!("Remove prerequisite {key_text}"),
                 !blocked,
-                palette.danger.alpha(0.16),
+                palette,
                 move |_, cx| {
                     let _ = weak_rm.update(cx, |this, cx| {
                         this.request_remove_stored_prerequisite(target_rm.clone(), cx);
@@ -3598,6 +3822,10 @@ fn render_prerequisite_row(
             .flex()
             .items_center()
             .justify_center()
+            .when(!blocked, |el| {
+                el.hover(|s| s.bg(palette.danger.alpha(0.16)))
+            })
+            .when(blocked, |el| el.opacity(0.45))
             .child(svg_icon("icons/x.svg", 11., palette.text_muted)),
         )
         .into_any_element()
@@ -3613,6 +3841,11 @@ fn render_custom_field(
 ) -> AnyElement {
     let readonly = blocked && !field_editor.is_dirty();
     let def = field_editor.def();
+    let field_aria_label = if def.required {
+        format!("{name} (required)")
+    } else {
+        name.to_string()
+    };
     let can_clear = !def.required
         && (has_saved_value
             || field_editor.is_dirty()
@@ -3651,10 +3884,11 @@ fn render_custom_field(
         )
         .when(can_clear, |el| {
             el.child(
-                clickable(
+                accessible_button(
                     div().id(format!("detail-field-clear-{name}")),
+                    format!("Clear {name}"),
                     !blocked,
-                    palette.surface_hover,
+                    palette,
                     move |window, cx| {
                         let _ = weak_clear.update(cx, |this, cx| {
                             this.clear_detail_custom_field(&name_for_clear, window, cx);
@@ -3666,6 +3900,8 @@ fn render_custom_field(
                 .rounded(px(3.))
                 .text_size(px(10.))
                 .text_color(palette.text_muted)
+                .when(!blocked, |el| el.hover(|s| s.bg(palette.surface_hover)))
+                .when(blocked, |el| el.opacity(0.45))
                 .child("Clear"),
             )
         });
@@ -3684,6 +3920,7 @@ fn render_custom_field(
                 .gap(px(4.))
                 .child(
                     Input::new(input)
+                        .aria_label(field_aria_label)
                         .cleanable(!def.required)
                         .readonly(readonly),
                 )
@@ -3691,6 +3928,7 @@ fn render_custom_field(
                     el.child(h_flex().justify_end().child(mini_button(
                         format!("detail-field-save-{name}"),
                         "Save",
+                        format!("Save {name}"),
                         can_save,
                         !blocked,
                         palette,
@@ -3710,11 +3948,18 @@ fn render_custom_field(
             let weak_save = weak.clone();
             v_flex()
                 .gap(px(4.))
-                .child(Textarea::new(textarea).readonly(readonly).h(px(76.)))
+                .child(wrap_tab_traversable_textarea(
+                    format!("detail-field-text-wrap-{name}"),
+                    Textarea::new(textarea)
+                        .aria_label(field_aria_label)
+                        .readonly(readonly)
+                        .h(px(76.)),
+                ))
                 .when(*dirty, |el| {
                     el.child(h_flex().justify_end().child(mini_button(
                         format!("detail-field-save-{name}"),
                         "Save",
+                        format!("Save {name}"),
                         true,
                         !blocked,
                         palette,
@@ -3730,11 +3975,17 @@ fn render_custom_field(
         CustomFieldEditor::Bool { value, .. } => {
             let name_toggle = name.to_string();
             let weak_toggle = weak.clone();
+            let val_text = match value {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "unset",
+            };
             h_flex()
                 .gap(px(8.))
                 .items_center()
-                .child(
+                .child(control_scope(
                     Switch::new(format!("detail-field-bool-{name}"))
+                        .accessibility_label(field_aria_label)
                         .checked(value.unwrap_or(false))
                         .disabled(blocked)
                         .on_change(move |checked, window, cx| {
@@ -3743,19 +3994,14 @@ fn render_custom_field(
                                 this.set_detail_bool_field(&name_toggle, val, window, cx);
                             });
                         }),
-                )
+                ))
                 .child(
-                    div()
+                    accessible_label_node(format!("detail-field-bool-val-{name}"), val_text)
                         .text_size(px(12.))
                         .text_color(if value.is_some() {
                             palette.text_primary
                         } else {
                             palette.text_muted
-                        })
-                        .child(match value {
-                            Some(true) => "true",
-                            Some(false) => "false",
-                            None => "unset",
                         }),
                 )
                 .into_any_element()
@@ -3763,10 +4009,12 @@ fn render_custom_field(
         CustomFieldEditor::Enum { value, .. } => {
             let name_open = name.to_string();
             let weak_open = weak.clone();
-            clickable(
+            let display_val = value.as_deref().unwrap_or("Unset");
+            accessible_button(
                 h_flex().id(format!("detail-field-enum-{name}")),
+                format!("{field_aria_label}: {display_val}"),
                 !blocked,
-                palette.surface_hover,
+                palette,
                 move |window, cx| {
                     let _ = weak_open.update(cx, |this, cx| {
                         this.open_detail_enum_picker(&name_open, window, cx);
@@ -3782,6 +4030,8 @@ fn render_custom_field(
             .border_1()
             .border_color(palette.border)
             .bg(palette.surface)
+            .when(!blocked, |el| el.hover(|s| s.bg(palette.surface_hover)))
+            .when(blocked, |el| el.opacity(0.45))
             .child(
                 div()
                     .truncate()
@@ -3791,7 +4041,7 @@ fn render_custom_field(
                     } else {
                         palette.text_muted
                     })
-                    .child(value.clone().unwrap_or_else(|| "Unset".into())),
+                    .child(display_val.to_string()),
             )
             .child(svg_icon("icons/chevron-down.svg", 12., palette.text_muted))
             .into_any_element()
@@ -3823,16 +4073,19 @@ fn render_custom_field(
                                 .border_color(palette.border)
                                 .bg(palette.surface_elevated)
                                 .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(palette.text_primary)
-                                        .child(item.clone()),
+                                    accessible_label_node(
+                                        format!("detail-field-{name}-item-{idx}"),
+                                        item.clone(),
+                                    )
+                                    .text_size(px(11.))
+                                    .text_color(palette.text_primary),
                                 )
                                 .child(
-                                    clickable(
+                                    accessible_button(
                                         div().id(format!("detail-field-{name}-rm-{idx}-{item}")),
+                                        format!("Remove {item} from {name}"),
                                         !blocked,
-                                        palette.surface_hover,
+                                        palette,
                                         move |window, cx| {
                                             let _ = weak_rm.update(cx, |this, cx| {
                                                 this.remove_detail_list_item(
@@ -3846,6 +4099,8 @@ fn render_custom_field(
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .when(!blocked, |el| el.hover(|s| s.bg(palette.surface_hover)))
+                                    .when(blocked, |el| el.opacity(0.45))
                                     .child(svg_icon(
                                         "icons/x.svg",
                                         9.,
@@ -3855,11 +4110,16 @@ fn render_custom_field(
                         }),
                     ))
                 })
-                .child(Input::new(input).readonly(readonly))
+                .child(
+                    Input::new(input)
+                        .aria_label(format!("Add item to {field_aria_label}"))
+                        .readonly(readonly),
+                )
                 .when(*input_dirty, |el| {
                     el.child(h_flex().justify_end().child(mini_button(
                         format!("detail-field-add-{name}"),
                         "Add",
+                        format!("Add item to {name}"),
                         true,
                         !blocked,
                         palette,
@@ -3875,16 +4135,16 @@ fn render_custom_field(
     };
 
     v_flex()
+        .id(format!("detail-field-row-{name}"))
         .w_full()
         .gap(px(4.))
         .child(header)
         .child(control)
         .when_some(field_editor.error(), |el, err| {
             el.child(
-                div()
+                live_alert(format!("detail-field-error-{name}"), err.to_string())
                     .text_size(px(11.))
-                    .text_color(palette.danger)
-                    .child(err.to_string()),
+                    .text_color(palette.danger),
             )
         })
         .into_any_element()
@@ -3901,11 +4161,30 @@ fn render_metadata_footer(
         .px(px(16.))
         .py(px(14.))
         .gap(px(7.))
-        .child(section_label("Metadata", palette))
-        .child(meta_row("Created", format_timestamp(task.created), palette))
-        .child(meta_row("Updated", format_timestamp(task.updated), palette))
+        .child(section_label(
+            "detail-section-metadata",
+            "Metadata",
+            palette,
+        ))
+        .child(meta_row(
+            "created",
+            "Created",
+            format_timestamp(task.created),
+            palette,
+        ))
+        .child(meta_row(
+            "updated",
+            "Updated",
+            format_timestamp(task.updated),
+            palette,
+        ))
         .when_some(task.renumbered_from.as_ref(), |el, old_key| {
-            el.child(meta_row("Renumbered from", old_key.to_string(), palette))
+            el.child(meta_row(
+                "renumbered",
+                "Renumbered from",
+                old_key.to_string(),
+                palette,
+            ))
         })
         .when_some(file_path.as_ref(), |el, path| {
             let path_copy = path.clone();
@@ -3922,47 +4201,60 @@ fn render_metadata_footer(
                             .child("File"),
                     )
                     .child(
-                        h_flex()
-                            .id("detail-copy-path-btn")
-                            .w_full()
-                            .px(px(6.))
-                            .py(px(4.))
-                            .gap(px(6.))
-                            .items_center()
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(palette.border_subtle)
-                            .bg(palette.surface)
-                            .cursor_pointer()
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(tooltip.clone()).build(window, cx)
-                            })
-                            .hover(|s| s.bg(palette.surface_hover))
-                            .on_click(move |_, _, cx| {
+                        accessible_button(
+                            h_flex().id("detail-copy-path-btn"),
+                            format!("Copy file path {path}"),
+                            true,
+                            palette,
+                            move |_, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
                                 let _ = weak_copy.update(cx, |this, cx| {
                                     this.show_notice("Copied file path", false, cx);
                                 });
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(palette.mono_font)
-                                    .text_size(px(10.))
-                                    .text_color(palette.text_secondary)
-                                    .child(path.clone()),
-                            )
-                            .child(svg_icon("icons/copy.svg", 10., palette.text_muted)),
+                            },
+                        )
+                        .w_full()
+                        .px(px(6.))
+                        .py(px(4.))
+                        .gap(px(6.))
+                        .items_center()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .bg(palette.surface)
+                        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                        .hover(|s| s.bg(palette.surface_hover))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(palette.mono_font)
+                                .text_size(px(10.))
+                                .text_color(palette.text_secondary)
+                                .child(path.clone()),
+                        )
+                        .child(svg_icon(
+                            "icons/copy.svg",
+                            10.,
+                            palette.text_muted,
+                        )),
                     ),
             )
         })
         .into_any_element()
 }
 
-fn meta_row(label: &'static str, value: String, palette: &CadetPalette) -> AnyElement {
+fn meta_row(
+    id: &'static str,
+    label: &'static str,
+    value: String,
+    palette: &CadetPalette,
+) -> AnyElement {
     h_flex()
+        .id(format!("detail-meta-{id}"))
+        .role(Role::Label)
+        .aria_value(format!("{label}: {value}"))
         .w_full()
         .justify_between()
         .gap(px(8.))
@@ -4199,31 +4491,55 @@ impl Render for PrerequisitePickerView {
                 cx.stop_propagation();
             })
             .on_key_down(move |event, window, cx| {
-                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
-                    let _ = weak_keys.update(cx, |this, cx| {
-                        this.cancel(window, cx);
-                    });
-                    cx.stop_propagation();
+                if event.keystroke.modifiers.modified() {
+                    return;
                 }
+                let key = event.keystroke.key.as_str();
+                let _ = weak_keys.update(cx, |this, cx| match key {
+                    "escape" => {
+                        this.cancel(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "down" if !this.input.read(cx).focus_handle(cx).is_focused(window) => {
+                        let count = this.options().len();
+                        if count > 0 {
+                            this.selected = (this.selected + 1).min(count - 1);
+                            this.input.update(cx, |input, cx| input.focus(window, cx));
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }
+                    "up" if !this.input.read(cx).focus_handle(cx).is_focused(window) => {
+                        this.selected = this.selected.saturating_sub(1);
+                        this.input.update(cx, |input, cx| input.focus(window, cx));
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                });
             })
-            .child(Input::new(&self.input).cleanable(true).prefix(svg_icon(
-                "icons/search.svg",
-                13.,
-                palette.text_muted,
-            )))
+            .child(
+                Input::new(&self.input)
+                    .role(Role::SearchInput)
+                    .aria_label("Filter tasks by key or title")
+                    .cleanable(true)
+                    .prefix(svg_icon("icons/search.svg", 13., palette.text_muted)),
+            )
             .child(
                 v_flex()
                     .id("prereq-picker-scroll")
+                    .role(Role::ListBox)
+                    .aria_label("Available tasks")
+                    .aria_size_of_set(len)
                     .max_h(px(260.))
                     .overflow_y_scroll()
                     .gap(px(2.))
                     .when(len == 0, |el| {
                         el.child(
-                            div()
+                            live_status("prereq-picker-empty", "No matching tasks available.")
                                 .py(px(12.))
                                 .text_size(px(12.))
-                                .text_color(palette.text_muted)
-                                .child("No matching tasks available."),
+                                .text_color(palette.text_muted),
                         )
                     })
                     .children(options.into_iter().enumerate().map(|(idx, opt)| {
@@ -4232,87 +4548,106 @@ impl Render for PrerequisitePickerView {
                         match opt {
                             PickerOption::Foreign(foreign_key) => {
                                 let target = foreign_key.clone();
-                                h_flex()
-                                    .id("prereq-opt-foreign")
-                                    .h(px(32.))
-                                    .w_full()
-                                    .px(px(8.))
-                                    .gap(px(8.))
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .bg(if is_selected {
-                                        palette.surface_selected
-                                    } else {
-                                        palette.surface_elevated
-                                    })
-                                    .hover(|s| s.bg(palette.surface_hover))
-                                    .on_click(move |_, window, cx| {
+                                interactive_control(
+                                    h_flex().id("prereq-opt-foreign"),
+                                    Role::ListBoxOption,
+                                    format!("Add {foreign_key}"),
+                                    true,
+                                    focus_ring(palette.accent),
+                                    move |_, window, cx| {
                                         let _ = weak_click.update(cx, |this, cx| {
                                             this.confirm_uid(target.clone(), window, cx);
                                         });
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .font_family(palette.mono_font)
-                                            .text_size(px(11.))
-                                            .text_color(palette.text_secondary)
-                                            .child(format!("Add {foreign_key}")),
-                                    )
+                                    },
+                                )
+                                .aria_selected(is_selected)
+                                .aria_position_in_set(idx)
+                                .h(px(32.))
+                                .w_full()
+                                .px(px(8.))
+                                .gap(px(8.))
+                                .items_center()
+                                .rounded(px(5.))
+                                .bg(if is_selected {
+                                    palette.surface_selected
+                                } else {
+                                    palette.surface_elevated
+                                })
+                                .hover(|s| s.bg(palette.surface_hover))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(palette.mono_font)
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_secondary)
+                                        .child(format!("Add {foreign_key}")),
+                                )
                             }
                             PickerOption::Local(row) => {
                                 let target_uid = row.summary.uid.clone();
                                 let key_str =
                                     crate::task_changes::task_number_label(&row.summary.key);
-                                h_flex()
-                                    .id(if row.summary.key.number == 0 {
-                                        format!("prereq-opt-{}", row.summary.uid)
-                                    } else {
-                                        format!("prereq-opt-{key_str}")
-                                    })
-                                    .h(px(32.))
-                                    .w_full()
-                                    .px(px(8.))
-                                    .gap(px(8.))
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .bg(if is_selected {
-                                        palette.surface_selected
-                                    } else {
-                                        palette.surface_elevated
-                                    })
-                                    .hover(|s| s.bg(palette.surface_hover))
-                                    .on_click(move |_, window, cx| {
+                                let option_label = if row.summary.key.number == 0 {
+                                    format!(
+                                        "{key_str}, waiting for a task number, {}, {}",
+                                        row.summary.title, row.summary.state
+                                    )
+                                } else {
+                                    format!(
+                                        "{key_str}, {}, {}",
+                                        row.summary.title, row.summary.state
+                                    )
+                                };
+                                interactive_control(
+                                    h_flex().id(format!("prereq-opt-{idx}-{target_uid}")),
+                                    Role::ListBoxOption,
+                                    option_label,
+                                    true,
+                                    focus_ring(palette.accent),
+                                    move |_, window, cx| {
                                         let _ = weak_click.update(cx, |this, cx| {
                                             this.confirm_uid(target_uid.clone(), window, cx);
                                         });
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .font_family(palette.mono_font)
-                                            .text_size(px(11.))
-                                            .text_color(palette.text_secondary)
-                                            .child(key_str),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(12.))
-                                            .text_color(palette.text_primary)
-                                            .child(row.summary.title),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(11.))
-                                            .text_color(palette.text_muted)
-                                            .child(row.summary.state),
-                                    )
+                                    },
+                                )
+                                .aria_selected(is_selected)
+                                .aria_position_in_set(idx)
+                                .h(px(32.))
+                                .w_full()
+                                .px(px(8.))
+                                .gap(px(8.))
+                                .items_center()
+                                .rounded(px(5.))
+                                .bg(if is_selected {
+                                    palette.surface_selected
+                                } else {
+                                    palette.surface_elevated
+                                })
+                                .hover(|s| s.bg(palette.surface_hover))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(palette.mono_font)
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_secondary)
+                                        .child(key_str),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .text_color(palette.text_primary)
+                                        .child(row.summary.title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_muted)
+                                        .child(row.summary.state),
+                                )
                             }
                         }
                     })),
@@ -4330,8 +4665,10 @@ pub fn open_enum_picker(
     cx: &mut App,
 ) {
     let close_slot: CloseSlot = Rc::new(RefCell::new(None));
+    let title = format!("Set {field_name}");
     let view = cx.new(|cx| {
         EnumPickerView::new(
+            field_name,
             current,
             options,
             ctx.palette,
@@ -4342,7 +4679,6 @@ pub fn open_enum_picker(
     });
     let focus_view = view.clone();
     let render_view = view.clone();
-    let title = format!("Set {field_name}");
     let (_, close_fn) = open_owned_dialog(
         ctx.registry,
         OwnedDialogSpec {
@@ -4359,6 +4695,7 @@ pub fn open_enum_picker(
 }
 
 struct EnumPickerView {
+    field_name: String,
     current: Option<String>,
     options: Vec<String>,
     selected: usize,
@@ -4370,6 +4707,7 @@ struct EnumPickerView {
 
 impl EnumPickerView {
     fn new(
+        field_name: String,
         current: Option<String>,
         options: Vec<String>,
         palette: CadetPalette,
@@ -4382,6 +4720,7 @@ impl EnumPickerView {
             .and_then(|c| options.iter().position(|o| o == c))
             .unwrap_or(0);
         Self {
+            field_name,
             current,
             options,
             selected,
@@ -4416,11 +4755,16 @@ impl Focusable for EnumPickerView {
 }
 
 impl Render for EnumPickerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
         let weak = cx.weak_entity();
+        let list_focused = self.focus_handle.is_focused(window);
+        let len = self.options.len();
         v_flex()
             .id("detail-enum-picker")
+            .role(Role::ListBox)
+            .aria_label(format!("{} options", self.field_name))
+            .aria_size_of_set(len)
             .track_focus(&self.focus_handle)
             .w_full()
             .p(px(12.))
@@ -4434,18 +4778,26 @@ impl Render for EnumPickerView {
                     "j" | "down" => {
                         if !this.options.is_empty() {
                             this.selected = (this.selected + 1).min(this.options.len() - 1);
+                            if !this.focus_handle.is_focused(window) {
+                                this.focus_handle.focus(window, cx);
+                            }
                             cx.notify();
                         }
                         cx.stop_propagation();
                     }
                     "k" | "up" => {
                         this.selected = this.selected.saturating_sub(1);
+                        if !this.focus_handle.is_focused(window) {
+                            this.focus_handle.focus(window, cx);
+                        }
                         cx.notify();
                         cx.stop_propagation();
                     }
-                    "enter" => {
-                        this.confirm(this.selected, window, cx);
-                        cx.stop_propagation();
+                    "enter" | "space" => {
+                        if this.focus_handle.is_focused(window) && !window.default_prevented() {
+                            this.confirm(this.selected, window, cx);
+                            cx.stop_propagation();
+                        }
                     }
                     "escape" => {
                         this.cancel(window, cx);
@@ -4458,45 +4810,59 @@ impl Render for EnumPickerView {
                 let is_selected = idx == self.selected;
                 let is_current = self.current.as_deref() == Some(option.as_str());
                 let weak_click = cx.weak_entity();
-                h_flex()
-                    .id(format!("enum-opt-{idx}-{option}"))
-                    .h(px(30.))
-                    .w_full()
-                    .px(px(10.))
-                    .items_center()
-                    .justify_between()
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .bg(if is_selected {
-                        palette.surface_selected
-                    } else {
-                        palette.surface_elevated
-                    })
-                    .hover(|s| s.bg(palette.surface_hover))
-                    .on_click(move |_, window, cx| {
+                let option_label = if is_current {
+                    format!("{option}, current")
+                } else {
+                    option.clone()
+                };
+                interactive_control(
+                    h_flex().id(format!("enum-opt-{idx}-{option}")),
+                    Role::ListBoxOption,
+                    option_label,
+                    true,
+                    focus_ring(palette.accent),
+                    move |_, window, cx| {
                         let _ = weak_click.update(cx, |this, cx| {
                             this.confirm(idx, window, cx);
                         });
-                    })
-                    .child(
+                    },
+                )
+                .aria_selected(is_selected)
+                .aria_position_in_set(idx)
+                .when(is_selected && list_focused, |el| {
+                    el.aria_active_descendant()
+                })
+                .h(px(30.))
+                .w_full()
+                .px(px(10.))
+                .items_center()
+                .justify_between()
+                .rounded(px(5.))
+                .bg(if is_selected {
+                    palette.surface_selected
+                } else {
+                    palette.surface_elevated
+                })
+                .hover(|s| s.bg(palette.surface_hover))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(if is_selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(palette.text_primary)
+                        .child(option.clone()),
+                )
+                .when(is_current, |el| {
+                    el.child(
                         div()
-                            .text_size(px(12.))
-                            .font_weight(if is_selected {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(palette.text_primary)
-                            .child(option.clone()),
+                            .text_size(px(11.))
+                            .text_color(palette.text_muted)
+                            .child("Current"),
                     )
-                    .when(is_current, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(palette.text_muted)
-                                .child("Current"),
-                        )
-                    })
+                })
             }))
     }
 }
