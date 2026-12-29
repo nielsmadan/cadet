@@ -345,3 +345,139 @@ fn text_added_while_the_edit_drops_the_last_line_break_is_kept() {
     assert!(task.ends_with("\n---\nRepro: run foo twice\n"), "{task}");
     assert!(m.ok(&["ls"]).contains("Mine"));
 }
+
+#[test]
+fn an_edit_setting_an_undeclared_state_is_refused_and_kept() {
+    let m = Machine::new();
+    let out =
+        m.edit("sed 's/^state: todo$/state: nonsense/' \"$1\" > \"$1.new\"; mv \"$1.new\" \"$1\"");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    m.assert_refused(
+        &out,
+        "state `nonsense` is not declared",
+        "\nstate: nonsense\n",
+    );
+    assert!(m.task().contains("\nstate: todo\n"), "{}", m.task());
+
+    let m = Machine::new();
+    let out = m.edit("sed '/^state: todo$/d' \"$1\" > \"$1.new\"; mv \"$1.new\" \"$1\"");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    m.assert_refused(&out, "the text is no longer a task", "title: \"Shared\"");
+    assert!(m.task().contains("\nstate: todo\n"), "{}", m.task());
+
+    let m = Machine::new();
+    let out = m.edit("sed 's/^state: todo$/state:/' \"$1\" > \"$1.new\"; mv \"$1.new\" \"$1\"");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    m.assert_refused(&out, "state cannot be empty", "\nstate:\n");
+    assert!(m.task().contains("\nstate: todo\n"), "{}", m.task());
+}
+
+#[test]
+fn a_task_already_in_an_undeclared_state_can_still_be_edited() {
+    let m = Machine::new();
+    let task_path = m.path("tasks/shared.md");
+    let legacy = m.task().replace("state: todo", "state: legacy");
+    std::fs::write(&task_path, legacy).unwrap();
+
+    let out = m.edit("echo 'edited while legacy' >> \"$1\"");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let after = m.task();
+    assert!(after.contains("\nstate: legacy\n"), "{after}");
+    assert!(after.ends_with("edited while legacy\n"), "{after}");
+    assert_eq!(m.drafts(), Vec::<PathBuf>::new());
+
+    let out =
+        m.edit("sed 's/^state: legacy$/state: bogus/' \"$1\" > \"$1.new\"; mv \"$1.new\" \"$1\"");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    m.assert_refused(&out, "state `bogus` is not declared", "\nstate: bogus\n");
+    assert!(m.task().contains("\nstate: legacy\n"), "{}", m.task());
+
+    let out =
+        m.edit("sed 's/^state: legacy$/state: doing/' \"$1\" > \"$1.new\"; mv \"$1.new\" \"$1\"");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(m.task().contains("\nstate: doing\n"), "{}", m.task());
+}
+
+#[test]
+fn writes_to_a_linked_task_keep_the_link_intact_across_commands() {
+    let m = Machine::new();
+    let (link, target) = (m.path("tasks/shared.md"), m.path("elsewhere.md"));
+    std::fs::rename(&link, &target).unwrap();
+    std::os::unix::fs::symlink("../elsewhere.md", &link).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    let check_link = |expected_fragment: &str| {
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            Path::new("../elsewhere.md")
+        );
+        assert_eq!(mode(&target), 0o640);
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains(expected_fragment), "{text}");
+    };
+
+    let out = m.cadet(&["mv", "T-1", "doing"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("could not record it"),
+        "{}",
+        stderr(&out)
+    );
+    check_link("\nstate: doing\n");
+
+    let out = m
+        .cadet(&["set", "T-1", "title=Linked", "priority=high"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("could not record it"),
+        "{}",
+        stderr(&out)
+    );
+    check_link("title: \"Linked\"");
+    check_link("priority: high");
+
+    let body_file = m.path("body.txt");
+    std::fs::write(&body_file, "replaced body\n").unwrap();
+    let out = m
+        .cadet(&["edit", "T-1", "--body-file", body_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("could not record it"),
+        "{}",
+        stderr(&out)
+    );
+    check_link("replaced body\n");
+
+    let append_file = m.path("append.txt");
+    std::fs::write(&append_file, "appended note\n").unwrap();
+    let out = m
+        .cadet(&[
+            "edit",
+            "T-1",
+            "--append-body-file",
+            append_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("could not record it"),
+        "{}",
+        stderr(&out)
+    );
+    check_link("appended note\n");
+
+    let out = m.cadet(&["done", "T-1"]).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("could not record it"),
+        "{}",
+        stderr(&out)
+    );
+    check_link("\nstate: done\n");
+}

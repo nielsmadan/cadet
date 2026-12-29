@@ -694,3 +694,145 @@ fn an_adoption_that_cannot_be_recorded_says_so() {
     let told = "could not record what was written to loose.md";
     assert!(log(&out).contains(told), "{}", log(&out));
 }
+
+#[test]
+fn a_linked_task_write_warns_and_stops_undo_without_reverting_earlier_work() {
+    let m = Machine::new();
+    std::fs::rename(m.path("tasks/mine.md"), m.path("elsewhere.md")).unwrap();
+    std::os::unix::fs::symlink(m.path("elsewhere.md"), m.path("tasks/mine.md")).unwrap();
+    m.ok(&["set", "T-2", "body=before"]);
+    let before = m.note("theirs.md");
+
+    let out = m.run(&["mv", "T-1", "doing"]);
+    assert!(out.status.success(), "{}", log(&out));
+    assert!(log(&out).contains("could not record it"), "{}", log(&out));
+    assert!(
+        m.path("tasks/mine.md")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(
+        std::fs::read_to_string(m.path("elsewhere.md"))
+            .unwrap()
+            .contains("\nstate: doing\n")
+    );
+    m.refused(&["undo"], "T-1 -> doing");
+    assert_eq!(m.note("theirs.md"), before);
+
+    m.ok(&["set", "T-2", "body=after"]);
+    m.undo(&[]);
+    assert_eq!(m.note("theirs.md"), before);
+    m.refused(&["undo"], "was not recorded");
+    m.undo(&["--force"]);
+    assert!(!m.note("theirs.md").contains("before"));
+    assert!(
+        m.path("tasks/mine.md")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(
+        std::fs::read_to_string(m.path("elsewhere.md"))
+            .unwrap()
+            .contains("\nstate: doing\n")
+    );
+}
+
+#[test]
+fn linked_adoption_warns_only_for_links_keeps_regular_snapshot_and_steps_over_undo() {
+    let m = Machine::new();
+    m.ok(&["set", "T-2", "body=before"]);
+    let regular = "---\ntitle: Regular\nstate: todo\n---\nregular body\n";
+    let linked_note = "---\ntitle: Linked note\nstate: todo\n---\nlinked body\n";
+    let sub_note = "---\ntitle: Subdir note\nstate: todo\n---\nsubdir body\n";
+    std::fs::write(m.path("tasks/regular.md"), regular).unwrap();
+    let outside = m.path("outside-note.md");
+    std::fs::write(&outside, linked_note).unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::os::unix::fs::symlink(&outside, m.path("tasks/linked.md")).unwrap();
+
+    let outside_sub = m.path("outside-sub");
+    std::fs::create_dir(&outside_sub).unwrap();
+    let sub_target = outside_sub.join("in-sub.md");
+    std::fs::write(&sub_target, sub_note).unwrap();
+    std::os::unix::fs::symlink(&outside_sub, m.path("tasks/sub")).unwrap();
+
+    let out = m.run(&["adopt"]);
+    assert!(out.status.success(), "{}", log(&out));
+    let warned = log(&out);
+    for expected in [
+        "the safety net could not record the text before rewriting: linked.md is a link or inside a linked folder",
+        "the safety net could not record what was written: linked.md is a link or inside a linked folder",
+        "the safety net could not record the text before rewriting: sub/in-sub.md is a link or inside a linked folder",
+        "the safety net could not record what was written: sub/in-sub.md is a link or inside a linked folder",
+    ] {
+        assert_eq!(
+            warned.matches(expected).count(),
+            1,
+            "expected exactly one `{expected}` warning:\n{warned}"
+        );
+    }
+    assert!(
+        !warned.contains("regular.md"),
+        "regular file was recorded and must not be named in linked warning: {warned}"
+    );
+
+    assert!(
+        m.path("tasks/linked.md")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(m.path("tasks/sub").symlink_metadata().unwrap().is_symlink());
+    let target_text = std::fs::read_to_string(&outside).unwrap();
+    assert!(target_text.contains("uid: "), "{target_text}");
+    assert!(target_text.contains("linked body"), "{target_text}");
+    assert_eq!(
+        std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let sub_text = std::fs::read_to_string(&sub_target).unwrap();
+    assert!(sub_text.contains("uid: "), "{sub_text}");
+    assert!(sub_text.contains("subdir body"), "{sub_text}");
+
+    let history = m.history();
+    assert_eq!(history[0], "snapshot after reconcile");
+    assert_eq!(history[1], "snapshot before reconcile");
+    let before_snap = git(
+        &m.path("home/repos/work.git"),
+        &["show", "HEAD~1:regular.md"],
+    );
+    assert_eq!(before_snap, regular);
+    let after_snap = git(&m.path("home/repos/work.git"), &["show", "HEAD:regular.md"]);
+    assert!(after_snap.contains("uid: "), "{after_snap}");
+    assert!(after_snap.contains("regular body"), "{after_snap}");
+
+    let told = m.undo(&[]);
+    assert!(told.contains("update T-2"), "{told}");
+    assert!(!m.note("theirs.md").contains("before"));
+    assert!(
+        m.path("tasks/linked.md")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), target_text);
+    assert_eq!(std::fs::read_to_string(&sub_target).unwrap(), sub_text);
+
+    let linked_key = target_text
+        .lines()
+        .find_map(|line| line.strip_prefix("key: "))
+        .unwrap()
+        .trim()
+        .to_string();
+    let mv_out = m.run(&["mv", &linked_key, "doing"]);
+    assert!(mv_out.status.success(), "{}", log(&mv_out));
+    assert!(
+        log(&mv_out).contains("could not record it"),
+        "{}",
+        log(&mv_out)
+    );
+    m.refused(&["undo"], &format!("{linked_key} -> doing"));
+    assert!(m.path("tasks/theirs.md").exists());
+}
