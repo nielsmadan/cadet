@@ -1288,6 +1288,7 @@ fn merge_error_snapshot(mut prev: ProjectSnapshot, incoming: ProjectSnapshot) ->
     prev.lock_busy = incoming.lock_busy;
     prev.warnings = incoming.warnings;
     prev.db_stamp = incoming.db_stamp;
+    prev.md_stamp = incoming.md_stamp;
     prev.reconciled_clean = false;
     prev
 }
@@ -1560,6 +1561,7 @@ mod tests {
             reconciled_clean: true,
             known_paths: HashSet::new(),
             db_stamp: None,
+            md_stamp: None,
             remote: None,
         }
     }
@@ -1950,6 +1952,37 @@ mod tests {
         incoming_none.db_stamp = None;
         let merged_none = merge_error_snapshot(merged, incoming_none);
         assert_eq!(merged_none.db_stamp, None);
+        assert!(merged_none.lock_busy);
+    }
+
+    #[test]
+    fn merge_error_snapshot_takes_incoming_md_stamp_including_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cfg_path = root.join("project.toml");
+        std::fs::write(&cfg_path, "[project]\nid = \"a\"\n").unwrap();
+        let stamp_one = std::sync::Arc::new(crate::markdown_stamp::MarkdownStamp::read(root));
+
+        std::fs::write(&cfg_path, "[project\nbroken = true\n").unwrap();
+        let stamp_two = std::sync::Arc::new(crate::markdown_stamp::MarkdownStamp::read(root));
+        assert_ne!(stamp_one, stamp_two);
+
+        let mut prev = project_snap("a", vec![row("a", "u1", 1, "Keep", "todo")], None);
+        prev.md_stamp = Some(stamp_one);
+
+        let mut incoming_some = project_snap("a", vec![], None);
+        incoming_some.error = Some("bad toml".into());
+        incoming_some.md_stamp = Some(std::sync::Arc::clone(&stamp_two));
+        let merged = merge_error_snapshot(prev, incoming_some);
+        assert_eq!(merged.md_stamp, Some(stamp_two));
+        assert_eq!(merged.tasks.len(), 1);
+
+        let mut incoming_none = project_snap("a", vec![], None);
+        incoming_none.error = Some("locked".into());
+        incoming_none.lock_busy = true;
+        incoming_none.md_stamp = None;
+        let merged_none = merge_error_snapshot(merged, incoming_none);
+        assert_eq!(merged_none.md_stamp, None);
         assert!(merged_none.lock_busy);
     }
 

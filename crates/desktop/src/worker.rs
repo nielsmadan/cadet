@@ -2325,6 +2325,7 @@ mod tests {
             reconciled_clean: true,
             known_paths: HashSet::new(),
             db_stamp: None,
+            md_stamp: None,
             remote: None,
         };
         let route = || {
@@ -3143,6 +3144,7 @@ mod tests {
             reconciled_clean: false,
             known_paths: HashSet::new(),
             db_stamp: None,
+            md_stamp: None,
             remote: Some(crate::remote::RemoteState {
                 queue: Default::default(),
                 names: Default::default(),

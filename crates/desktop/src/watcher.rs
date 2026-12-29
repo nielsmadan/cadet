@@ -67,6 +67,12 @@ impl ProjectWatcher {
         })
     }
 
+    pub fn new_silent(debounce: Duration) -> Result<Self, notify::Error> {
+        Self::with_factory(debounce, |_| {
+            Ok(Box::new(notify::NullWatcher) as Box<dyn Watcher + Send>)
+        })
+    }
+
     fn with_factory<F>(debounce: Duration, factory: F) -> Result<Self, notify::Error>
     where
         F: FnOnce(
@@ -482,7 +488,7 @@ fn is_ignored_relative_path(rel: &Path) -> bool {
     })
 }
 
-fn probe_task_file(path: &Path) -> bool {
+pub(crate) fn probe_task_file(path: &Path) -> bool {
     const PROBE_BYTES: usize = 2048;
 
     if is_placeholder(path).unwrap_or(true) {

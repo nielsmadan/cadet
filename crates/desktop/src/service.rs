@@ -4,7 +4,8 @@ use cadet_app::{
 };
 use cadet_core::{
     BackendError, Dependency, FieldValue, Priority, ProjectConfig, Revision, Task, TaskKey,
-    TaskText, TaskUid, canonical_due_date, resolve_due, resolve_due_for_new_task, revision,
+    TaskPathFilter, TaskText, TaskUid, canonical_due_date, resolve_due, resolve_due_for_new_task,
+    revision,
 };
 use cadet_registry::{BackendKind, CadetSource, Project, Registry, load_project_config};
 use cadet_sources::{
@@ -58,6 +59,7 @@ fn current_write_order() -> u64 {
 pub use crate::worker::{CadetWorker, WorkerEnqueue};
 
 use crate::db_stamp::DbStamp;
+use crate::markdown_stamp::{EntryFacts, MarkdownStamp};
 use crate::remote::{
     ProblemKind, RemoteProblem, RemoteState, SaveClaim, SourceForm, SourceSnapshot,
 };
@@ -219,6 +221,7 @@ pub struct ProjectSnapshot {
     pub reconciled_clean: bool,
     pub known_paths: HashSet<PathBuf>,
     pub db_stamp: Option<DbStamp>,
+    pub md_stamp: Option<Arc<MarkdownStamp>>,
     pub remote: Option<RemoteState>,
 }
 
@@ -664,6 +667,20 @@ pub(crate) struct CrashPlan {
     pub write_count: Arc<AtomicUsize>,
 }
 
+#[cfg(test)]
+type AfterReconcileCallback = Box<dyn FnMut(&str) + Send>;
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct AfterReconcileHook(Arc<Mutex<Option<AfterReconcileCallback>>>);
+
+#[cfg(test)]
+impl fmt::Debug for AfterReconcileHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AfterReconcileHook(..)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CadetService {
     cadet_home: PathBuf,
@@ -673,6 +690,8 @@ pub struct CadetService {
     task_target: Option<Project>,
     #[cfg(test)]
     crash_plan: Arc<Mutex<Option<CrashPlan>>>,
+    #[cfg(test)]
+    after_reconcile_hook: AfterReconcileHook,
 }
 
 pub(crate) struct WorkspaceMeta {
@@ -695,7 +714,9 @@ struct Opened {
     project: Project,
     reg: Registry,
     local_config: Option<ProjectConfig>,
+    md_filter: TaskPathFilter,
     stamp_before_cfg: Option<DbStamp>,
+    md_stamp_before: Option<Arc<MarkdownStamp>>,
     warnings: Vec<String>,
     own_writes: OwnWrites,
     write_order: u64,
@@ -735,6 +756,16 @@ impl Opened {
             Some(before) => after.with_config_from(before),
             None => after,
         })
+    }
+
+    fn refresh_md_stamp_before_reconcile(&mut self) {
+        let Some(fresh) = md_stamp_for_project(&self.project, self.md_filter.clone()) else {
+            return;
+        };
+        self.md_stamp_before = Some(match self.md_stamp_before.as_deref() {
+            Some(earlier) => Arc::new(Arc::unwrap_or_clone(fresh).with_config_from(earlier)),
+            None => fresh,
+        });
     }
 
     fn is_remote(&self) -> bool {
@@ -873,6 +904,7 @@ impl Opened {
             // Close the SQLite connection while holding `_lock` so the stamp sees the checkpointed files.
             self.close_app();
             snapshot.db_stamp = self.db_stamp();
+            snapshot.md_stamp = self.md_stamp_before.clone();
             return snapshot;
         }
         self.keep_warnings();
@@ -915,6 +947,39 @@ pub(crate) fn db_stamp_for_project(project: &Project) -> Option<DbStamp> {
     Some(DbStamp::read(&place.store, &place.config))
 }
 
+fn md_config_facts_for_project(project: &Project) -> Option<EntryFacts> {
+    if project.backend != BackendKind::Markdown {
+        return None;
+    }
+    let root = project.path.as_deref()?;
+    MarkdownStamp::read_config_facts(root)
+}
+
+pub(crate) fn md_stamp_for_project(
+    project: &Project,
+    filter: TaskPathFilter,
+) -> Option<Arc<MarkdownStamp>> {
+    if project.backend != BackendKind::Markdown {
+        return None;
+    }
+    let root = project.path.as_deref()?;
+    Some(Arc::new(MarkdownStamp::read_with_filter(root, filter)))
+}
+
+fn md_stamp_with_config(
+    project: &Project,
+    filter: TaskPathFilter,
+    config_before: Option<EntryFacts>,
+) -> Option<Arc<MarkdownStamp>> {
+    if project.backend != BackendKind::Markdown {
+        return None;
+    }
+    let root = project.path.as_deref()?;
+    Some(Arc::new(
+        MarkdownStamp::read_with_filter(root, filter).with_config_facts(config_before),
+    ))
+}
+
 pub(crate) fn lock_busy_snapshot(project: &Project, detail: impl Into<String>) -> ProjectSnapshot {
     ProjectSnapshot {
         lock_busy: true,
@@ -955,7 +1020,18 @@ impl CadetService {
             task_target: None,
             #[cfg(test)]
             crash_plan: Arc::default(),
+            #[cfg(test)]
+            after_reconcile_hook: AfterReconcileHook::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_reconcile_hook(&self, hook: impl FnMut(&str) + Send + 'static) {
+        *self
+            .after_reconcile_hook
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
     // Concurrent opens of a brand-new index.db can race on initial WAL mode setup.
@@ -1290,7 +1366,7 @@ impl CadetService {
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<TaskDetailData, ServiceError> {
         let task_uid = parse_uid(uid)?;
-        let opened = self.open(project_id, on_lock_wait)?;
+        let opened = self.open_for_read(project_id, on_lock_wait)?;
         opened.detail(opened.config()?, &task_uid)
     }
 
@@ -1883,6 +1959,7 @@ impl CadetService {
             Err(err) => return Err(err.into()),
         };
         self.own_writes.remove_undone(project_id, &change.id);
+        opened.refresh_md_stamp_before_reconcile();
         let reconciled = opened.app().reconcile_after_undo(now_ms());
         opened.keep_warnings();
         let (snapshot, not_refreshed) = match reconciled {
@@ -1895,6 +1972,7 @@ impl CadetService {
                     warnings,
                     can_undo,
                     db_stamp: opened.db_stamp(),
+                    md_stamp: opened.md_stamp_before.clone(),
                     ..error_snapshot(&project, Some(cfg), err.to_string())
                 };
                 (snapshot, Some(err.to_string()))
@@ -2023,17 +2101,36 @@ impl CadetService {
         self.open_in(&reg, &project, on_lock_wait)
     }
 
+    fn open_for_read(
+        &self,
+        project_id: &str,
+        on_lock_wait: &dyn Fn(&str),
+    ) -> Result<Opened, ServiceError> {
+        let (reg, project) = self.find_project(project_id)?;
+        self.open_in_with_stamp(&reg, &project, on_lock_wait, false)
+    }
+
     fn open_in(
         &self,
         reg: &Registry,
         project: &Project,
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<Opened, ServiceError> {
+        self.open_in_with_stamp(reg, project, on_lock_wait, true)
+    }
+
+    fn open_in_with_stamp(
+        &self,
+        reg: &Registry,
+        project: &Project,
+        on_lock_wait: &dyn Fn(&str),
+        capture_md_stamp: bool,
+    ) -> Result<Opened, ServiceError> {
         let lock = match self.lock_wait_limit {
             Some(limit) => reg.lock_tasks_for(project, limit, |_| on_lock_wait(&project.id))?,
             None => reg.lock_tasks(project, |_| on_lock_wait(&project.id))?,
         };
-        self.open_with_lock(reg, project, lock)
+        self.open_with_lock(reg, project, lock, capture_md_stamp)
     }
 
     fn open_with_lock(
@@ -2041,12 +2138,23 @@ impl CadetService {
         reg: &Registry,
         project: &Project,
         lock: File,
+        capture_md_stamp: bool,
     ) -> Result<Opened, ServiceError> {
         let stamp_before_cfg = db_stamp_for_project(project);
+        let md_config_before = capture_md_stamp
+            .then(|| md_config_facts_for_project(project))
+            .flatten();
         let local_config = match project.backend {
             BackendKind::Remote => None,
             _ => Some(load_project_config(project)?.0),
         };
+        let md_filter = local_config
+            .as_ref()
+            .and_then(|cfg| cfg.task_path_filter().ok())
+            .unwrap_or_default();
+        let md_stamp_before = capture_md_stamp
+            .then(|| md_stamp_with_config(project, md_filter.clone(), md_config_before))
+            .flatten();
         self.ensure_index_ready(reg)?;
         let opened =
             open_project(reg, project, &lock, None).map_err(
@@ -2064,7 +2172,9 @@ impl CadetService {
             project: project.clone(),
             reg: reg.clone(),
             local_config,
+            md_filter,
             stamp_before_cfg,
+            md_stamp_before,
             // The warnings of a source belong to it, not to each of its projects.
             warnings: match project.source {
                 Some(_) => Vec::new(),
@@ -2109,7 +2219,7 @@ impl CadetService {
             return Ok(PreparedExternalEdit::Unsupported);
         }
         let task_uid = TaskUid::parse(uid).ok_or(ServiceError::TaskGone)?;
-        let mut opened = self.open_in(&reg, &project, on_lock_wait)?;
+        let mut opened = self.open_in_with_stamp(&reg, &project, on_lock_wait, false)?;
         opened.reconcile()?;
         let task = opened
             .app()
@@ -2210,7 +2320,7 @@ impl CadetService {
                 Err(err) => return Err(kept(format!("Could not lock project: {err}."))),
             };
         let mut opened = self
-            .open_with_lock(&reg, &project, lock)
+            .open_with_lock(&reg, &project, lock, true)
             .map_err(|err| kept(err.to_string()))?;
         opened.reconcile().map_err(|err| kept(err.to_string()))?;
         let current = opened
@@ -2252,6 +2362,7 @@ impl CadetService {
             false
         };
         let can_undo = opened.app().can_undo();
+        opened.refresh_md_stamp_before_reconcile();
         let (snapshot, detail) = match opened.reconcile().and_then(|report| {
             let cfg = opened.config()?;
             let detail = opened.written_detail(cfg.clone(), &task_uid, None)?;
@@ -2316,36 +2427,57 @@ impl CadetService {
         // Capture config metadata before reading `.toml` so a concurrent edit during load
         // leaves the snapshot paired with the earlier config stamp and triggers one more refresh.
         let stamp_before_cfg = db_stamp_for_project(project);
+        let md_config_before = md_config_facts_for_project(project);
+        let md_stamp_before;
         let mut snapshot = match load_project_config(project) {
-            Err(err) => error_snapshot(project, None, err.to_string()),
-            Ok((cfg, _)) => match self.ensure_index_ready(reg) {
-                Err(err) => error_snapshot(project, Some(cfg), err.to_string()),
-                Ok(()) => match open_project(reg, project, &lock, None) {
+            Err(err) => {
+                md_stamp_before =
+                    md_stamp_with_config(project, TaskPathFilter::default(), md_config_before);
+                error_snapshot(project, None, err.to_string())
+            }
+            Ok((cfg, _)) => {
+                let md_filter = cfg.task_path_filter().unwrap_or_default();
+                // Captured before reading task files so the baseline stamp is never newer than the snapshot.
+                md_stamp_before = md_stamp_with_config(project, md_filter, md_config_before);
+                match self.ensure_index_ready(reg) {
                     Err(err) => error_snapshot(project, Some(cfg), err.to_string()),
-                    Ok(opened) => {
-                        let names = ProjectNames::new(reg, &project.id);
-                        let app = opened.app;
-                        let snap = match app.reconcile(ts_ms) {
-                            Ok(report) => snapshot_from_app(
-                                project,
-                                &names,
-                                cfg,
-                                &app,
-                                &report,
-                                today,
-                                opened.warnings,
-                            ),
-                            Err(err) => ProjectSnapshot {
-                                warnings: dedup_warnings(app.drain_warnings()),
-                                can_undo: app.can_undo(),
-                                ..error_snapshot(project, Some(cfg), err.to_string())
-                            },
-                        };
-                        drop(app);
-                        snap
-                    }
-                },
-            },
+                    Ok(()) => match open_project(reg, project, &lock, None) {
+                        Err(err) => error_snapshot(project, Some(cfg), err.to_string()),
+                        Ok(opened) => {
+                            let names = ProjectNames::new(reg, &project.id);
+                            let app = opened.app;
+                            let snap = match app.reconcile(ts_ms) {
+                                Ok(report) => snapshot_from_app(
+                                    project,
+                                    &names,
+                                    cfg,
+                                    &app,
+                                    &report,
+                                    today,
+                                    opened.warnings,
+                                ),
+                                Err(err) => ProjectSnapshot {
+                                    warnings: dedup_warnings(app.drain_warnings()),
+                                    can_undo: app.can_undo(),
+                                    ..error_snapshot(project, Some(cfg), err.to_string())
+                                },
+                            };
+                            drop(app);
+                            #[cfg(test)]
+                            if let Some(hook) = self
+                                .after_reconcile_hook
+                                .0
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_mut()
+                            {
+                                hook(&project.id);
+                            }
+                            snap
+                        }
+                    },
+                }
+            }
         };
         if snapshot.error.is_some()
             && let Ok(Some(index)) = reg.open_index_if_present()
@@ -2359,6 +2491,7 @@ impl CadetService {
             (Some(before), Some(after)) => Some(after.with_config_from(&before)),
             (_, after) => after,
         };
+        snapshot.md_stamp = md_stamp_before;
         drop(lock);
         snapshot
     }
@@ -2400,6 +2533,7 @@ impl Opened {
         let reconciled = if self.is_remote() {
             Ok(ReconcileReport::default())
         } else {
+            self.refresh_md_stamp_before_reconcile();
             self.app().reconcile(now_ms())
         };
         self.keep_warnings();
@@ -2426,6 +2560,7 @@ impl Opened {
                     warnings,
                     can_undo,
                     db_stamp: self.db_stamp(),
+                    md_stamp: self.md_stamp_before.clone(),
                     ..error_snapshot(&self.project, Some(cfg), err.to_string())
                 };
                 (detail, snapshot)
@@ -2816,6 +2951,7 @@ pub(crate) fn error_snapshot(
         reconciled_clean: false,
         known_paths: HashSet::new(),
         db_stamp: None,
+        md_stamp: None,
         remote: (project.backend == BackendKind::Remote).then_some(RemoteState {
             queue: TaskQueue::default(),
             names: ProjectNames::default(),
@@ -2881,6 +3017,7 @@ fn snapshot_from_app(
                 reconciled_clean: false,
                 known_paths,
                 db_stamp: None,
+                md_stamp: None,
                 remote: None,
             };
         }
@@ -2905,6 +3042,7 @@ fn snapshot_from_app(
                     reconciled_clean: false,
                     known_paths,
                     db_stamp: None,
+                    md_stamp: None,
                     remote: None,
                 };
             }
@@ -2937,6 +3075,7 @@ fn snapshot_from_app(
         reconciled_clean,
         known_paths,
         db_stamp: None,
+        md_stamp: None,
         remote: None,
     }
 }
@@ -5062,6 +5201,86 @@ mod tests {
         assert!(bad_db.error.is_some());
         assert!(!bad_db.lock_busy);
         assert_eq!(bad_db.db_stamp, Some(DbStamp::read(&db_path, &cfg_path)));
+    }
+
+    #[test]
+    fn load_local_project_sets_md_stamp_before_read_on_errors_and_none_when_locked() {
+        let (_dir, home, md_dir, _db_path) = seed_workspace(std_workflow(), "", None);
+        let cfg_path = md_dir.join("project.toml");
+        let svc = CadetService::new(home.clone()).with_lock_wait_limit(Duration::from_millis(80));
+        let reg = Registry::load_from(home.clone()).unwrap();
+        let proj = reg.find("md").unwrap().clone();
+
+        let lock = reg.lock_tasks(&proj, |_| {}).unwrap();
+        let locked = svc.load_project("md", today()).unwrap();
+        assert!(locked.lock_busy);
+        assert!(locked.error.is_some());
+        assert_eq!(locked.md_stamp, None);
+        drop(lock);
+
+        let original_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        std::fs::write(&cfg_path, "[project\nbroken = true\n").unwrap();
+        let bad_cfg = svc.load_project("md", today()).unwrap();
+        assert!(bad_cfg.error.is_some());
+        assert!(!bad_cfg.lock_busy);
+        assert_eq!(
+            bad_cfg.md_stamp.as_deref(),
+            Some(&MarkdownStamp::read(&md_dir))
+        );
+        std::fs::write(&cfg_path, &original_cfg).unwrap();
+
+        let good = svc.load_project("md", today()).unwrap();
+        assert!(good.error.is_none());
+        assert_eq!(
+            good.md_stamp.as_deref(),
+            Some(&MarkdownStamp::read(&md_dir))
+        );
+    }
+
+    #[test]
+    fn silent_edit_during_load_after_reconcile_is_not_masked_by_md_stamp() {
+        let (_dir, home, md_dir, _db_path) = seed_workspace(std_workflow(), "", None);
+        let svc = CadetService::new(home.clone());
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Before mid-load edit".into(),
+                    ..Default::default()
+                },
+                today(),
+            )
+            .unwrap();
+        let task_file = std::fs::read_dir(&md_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("md"))
+            .unwrap();
+        let edit_path = task_file.clone();
+        let fired = Arc::new(AtomicUsize::new(0));
+        let fired_hook = Arc::clone(&fired);
+        svc.set_after_reconcile_hook(move |project_id| {
+            if project_id == "md" && fired_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                let text = std::fs::read_to_string(&edit_path).unwrap();
+                let edited = text.replace("Before mid-load edit", "Edited mid-load silently");
+                std::fs::write(&edit_path, edited).unwrap();
+            }
+        });
+
+        let snap = svc.load_project("md", today()).unwrap();
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        assert_eq!(snap.tasks.len(), 1);
+        assert_eq!(snap.tasks[0].summary.uid, created.created.uid);
+        assert_eq!(snap.tasks[0].summary.title, "Before mid-load edit");
+
+        let changed = MarkdownStamp::scan_if_changed(&md_dir, snap.md_stamp.as_deref())
+            .expect("mid-load edit must leave snapshot md_stamp older than disk");
+        let known_rel: HashSet<PathBuf> = snap
+            .known_paths
+            .iter()
+            .filter_map(|p| p.strip_prefix(&md_dir).ok().map(Path::to_path_buf))
+            .collect();
+        assert!(changed.has_relevant_change(&md_dir, snap.md_stamp.as_deref(), &known_rel, false));
     }
 
     #[test]
