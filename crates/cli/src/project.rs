@@ -43,13 +43,14 @@ pub enum ProjectCmd {
     /// `markdown`, a single database file for `local-db`, or a remote server
     /// for `remote`
     Add {
+        /// Project id
         id: String,
         /// Where this project's tasks live: `markdown` (a folder of files),
         /// `local-db` (a single SQLite file), or `remote` (a cadet-server).
         /// Defaults to what `<id>` is registered with, else `markdown`.
         #[arg(long, value_enum, ignore_case = true)]
         backend: Option<BackendArg>,
-        /// Defaults to where `<id>` is registered
+        /// Folder path (`markdown`) or SQLite file path (`local-db`). Defaults to where `<id>` is registered
         #[arg(long)]
         path: Option<String>,
         /// Base URL of the remote server (with `--backend remote`). Defaults
@@ -70,8 +71,10 @@ pub enum ProjectCmd {
         /// Environment variable that holds the token
         #[arg(long = "token-env", value_name = "VAR")]
         token_env: Option<String>,
+        /// Key prefix for tasks (defaults to the first 4 alphanumeric chars of `<id>`, uppercased)
         #[arg(long)]
         prefix: Option<String>,
+        /// Human-readable project name (defaults to `<id>` capitalized)
         #[arg(long)]
         name: Option<String>,
         /// Use a path that already has a project.toml, point an id that is in
@@ -90,6 +93,7 @@ pub enum ProjectCmd {
     },
     /// Show or change the directories that select a project
     Dirs {
+        /// Project id
         id: String,
         /// Add a directory pattern. Repeatable.
         #[arg(long = "add")]
@@ -103,11 +107,20 @@ pub enum ProjectCmd {
     /// List configured projects
     Ls,
     /// Set the default project
-    Use { id: String },
+    Use {
+        /// Project id (or `<source>/<project>`)
+        id: String,
+    },
     /// Forget a project. Never deletes its files.
-    Rm { id: String },
+    Rm {
+        /// Project id (or `<source>/<project>`)
+        id: String,
+    },
     /// Show or set the folder new projects are offered under
-    Root { path: Option<String> },
+    Root {
+        /// Root folder path to set (omitting prints the current value)
+        path: Option<String>,
+    },
     /// Show or change the states a task can be in
     State {
         #[command(subcommand)]
@@ -128,10 +141,15 @@ pub enum ProjectCmd {
 #[derive(Subcommand)]
 pub enum StateCmd {
     /// List the states, in order
-    Ls { id: Option<String> },
+    Ls {
+        /// Project id (defaults to the current project)
+        id: Option<String>,
+    },
     /// Add a state
     Add {
+        /// State name to add
         state: String,
+        /// Project id (defaults to the current project)
         id: Option<String>,
         /// Place it after this state. Defaults to last.
         #[arg(long, conflicts_with = "before")]
@@ -145,7 +163,9 @@ pub enum StateCmd {
     },
     /// Remove a state
     Rm {
+        /// State name to remove
         state: String,
+        /// Project id (defaults to the current project)
         id: Option<String>,
         /// Move tasks still in this state here first
         #[arg(long = "move-to")]
@@ -153,21 +173,32 @@ pub enum StateCmd {
     },
     /// Rename a state, moving every task that holds it
     Rename {
+        /// Existing state name
         from: String,
+        /// New state name
         to: String,
+        /// Project id (defaults to the current project)
         id: Option<String>,
     },
     /// Use this project's workflow for every project created from now on
-    SetDefault { id: Option<String> },
+    SetDefault {
+        /// Project id (defaults to the current project)
+        id: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
 pub enum PriorityCmd {
     /// List the priority values, highest first
-    Ls { id: Option<String> },
+    Ls {
+        /// Project id (defaults to the current project)
+        id: Option<String>,
+    },
     /// Add a priority value
     Add {
+        /// Priority value to add
         priority: String,
+        /// Project id (defaults to the current project)
         id: Option<String>,
         /// Place it after this priority (lower). Defaults to last.
         #[arg(long, conflicts_with = "before")]
@@ -178,7 +209,9 @@ pub enum PriorityCmd {
     },
     /// Remove a priority value
     Rm {
+        /// Priority value to remove
         priority: String,
+        /// Project id (defaults to the current project)
         id: Option<String>,
         /// Move tasks with this priority here first
         #[arg(long = "move-to")]
@@ -186,12 +219,20 @@ pub enum PriorityCmd {
     },
     /// Rename a priority value, moving every task that holds it
     Rename {
+        /// Existing priority value
         from: String,
+        /// New priority value
         to: String,
+        /// Project id (defaults to the current project)
         id: Option<String>,
     },
     /// Set this project's default priority for new tasks (unlike `state set-default`, this affects only this project)
-    SetDefault { value: String, id: Option<String> },
+    SetDefault {
+        /// Declared priority value to make the default
+        value: String,
+        /// Project id (defaults to the current project)
+        id: Option<String>,
+    },
 }
 
 pub fn derive_prefix(id: &str) -> String {

@@ -9,6 +9,7 @@ use std::io::Read;
 pub enum SourceCmd {
     /// Add another machine's cadet-server. Asks for its token without showing it.
     Add {
+        /// Local name for this source (projects appear as `<name>/<project>`)
         name: String,
         /// Base URL of its cadet-server
         #[arg(long)]
@@ -44,13 +45,17 @@ pub enum SourceCmd {
     },
     /// Replace the stored token of a source
     Token {
+        /// Source name
         name: String,
         /// Read the token from standard input
         #[arg(long)]
         token_stdin: bool,
     },
     /// Forget a source, its token and its cached tasks. Changes nothing on the server.
-    Rm { name: String },
+    Rm {
+        /// Source name
+        name: String,
+    },
 }
 
 #[derive(Args)]

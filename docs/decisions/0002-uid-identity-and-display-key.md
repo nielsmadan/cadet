@@ -1,7 +1,7 @@
 # 0002: A permanent uid for identity, a renumberable key for display
 
 **Status:** accepted
-**Date:** 2026-08-01 (`b415b9c`, `3aea5d1`)
+**Date:** 2026-08-01 (`b415b9c`, `3aea5d1`); amended 2026-12-29
 
 ## Context
 
@@ -22,6 +22,7 @@ A key alone cannot identify a task across those events.
 ## Consequences
 
 - Renaming or moving a task file never changes the task.
-- A task's key can change after a sync; `renumbered_from` and `cadet doctor` show where.
-- Every device resolves the same collision the same way, so they converge without
-  coordinating.
+- A task's key can change after a sync; `renumbered_from` records the old key on the task, and
+  `cadet doctor` reports counts of recorded and pending renumbers.
+- Every device picks the same winner for a collision without coordinating, though the loser's new
+  number can differ when devices have different local high-water marks.

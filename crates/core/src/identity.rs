@@ -62,7 +62,7 @@ pub struct ScanClock {
     pub now_ms: i64,
     pub grace_ms: i64,
     /// True only for the single reconcile pass that immediately follows an
-    /// explicit `undo`: a `git reset --hard` makes an absence intentional,
+    /// explicit `undo`: restoring the previous commit's files makes an absence intentional,
     /// not a possible sync artefact, so a uid observed absent for the FIRST
     /// time in this pass — no `pending_deletions` record yet — is deleted
     /// at once instead of entering the normal grace period. A uid that
