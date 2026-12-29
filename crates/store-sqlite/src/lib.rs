@@ -15,6 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const WAL_BUSY_SLICE: Duration = Duration::from_millis(250);
 const WAL_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(2);
 const WAL_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(25);
 
@@ -258,7 +259,8 @@ fn enable_wal(conn: &Connection, timeout: Duration) -> rusqlite::Result<()> {
     let mut backoff = WAL_RETRY_INITIAL_BACKOFF;
     let mut attempt = 0u32;
     loop {
-        conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        conn.busy_timeout(remaining.min(WAL_BUSY_SLICE))?;
         match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| {
             row.get::<_, String>(0)
         }) {

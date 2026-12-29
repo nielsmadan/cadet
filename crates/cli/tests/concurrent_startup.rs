@@ -4,8 +4,10 @@ use rusqlite::Connection;
 use std::fs;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Barrier;
+use std::sync::{Barrier, Mutex};
 use std::time::{Duration, Instant};
+
+static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
 fn setup_template_home(root: &Path, projects: usize) -> std::path::PathBuf {
     let home = root.join("template-home");
@@ -66,6 +68,7 @@ fn run_concurrent_ls(home: &Path, projects: usize, per_project: usize) {
 
 #[test]
 fn simultaneous_starts_on_missing_index_succeed() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let template = setup_template_home(dir.path(), 4);
 
@@ -85,6 +88,7 @@ fn simultaneous_starts_on_missing_index_succeed() {
 
 #[test]
 fn simultaneous_starts_on_existing_index_succeed() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let template = setup_template_home(dir.path(), 4);
     let home = dir.path().join("warm");
@@ -109,6 +113,7 @@ fn simultaneous_starts_on_existing_index_succeed() {
 
 #[test]
 fn startup_on_held_lock_fails_within_busy_timeout() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let template = setup_template_home(dir.path(), 1);
     let home = dir.path().join("locked");
