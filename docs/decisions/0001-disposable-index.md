@@ -1,7 +1,7 @@
 # 0001: The backend is canonical; the local index is disposable
 
 **Status:** accepted
-**Date:** 2026-08-01 (`5778220`)
+**Date:** 2026-08-01 (`5778220`); amended 2026-12-29
 
 ## Context
 
@@ -14,7 +14,9 @@ edit and sync. Cadet still needs fast listing, filtering and key lookup across t
 - A single SQLite index (`index.db` in the Cadet home) caches identities, display data and
   reconcile bookkeeping. Deleting it loses nothing the backend has: the next reconcile rebuilds
   it.
-- Reads such as `cadet ls` are served from the index, never from the backend.
+- Listing reads such as `cadet ls` are served from the index after reconciliation, while `show`,
+  `ls --unowned`, and `ls --eligible` read the backend (authoritative backends such as `local-db`
+  and `remote` may reuse a complete reconciled cache for `--eligible`).
 - The registry (`config.toml`) is the one piece of local state that is not disposable, because
   it is how a fresh install finds the backends.
 

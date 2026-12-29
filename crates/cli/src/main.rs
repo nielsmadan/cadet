@@ -251,6 +251,7 @@ enum Cmd {
     Mv {
         /// Task key (e.g. DEMO-1 or project/DEMO-1), its number, or the start of the title
         key: String,
+        /// Target workflow state
         state: String,
         /// Move to a terminal state even if the task still has open sub-tasks
         #[arg(long)]
@@ -300,7 +301,7 @@ enum Cmd {
     },
     /// Adopt every pending hand-written note immediately
     Adopt,
-    /// Report quarantined tasks
+    /// Report project health, pending counts, stranded states, and unreadable files
     Doctor {
         #[command(subcommand)]
         cmd: Option<DoctorCmd>,
@@ -388,7 +389,12 @@ enum DoctorCmd {
     /// another machine, or otherwise changed out from under tasks that were
     /// already in the removed state — every ordinary write refuses those
     /// tasks, including the move that would fix them.
-    RepairState { from: String, to: String },
+    RepairState {
+        /// Undeclared state currently held by stranded tasks
+        from: String,
+        /// Declared workflow state to move them into
+        to: String,
+    },
     /// Confirm that missing task files were removed outside Cadet and drop them from the index.
     ///
     /// Lists every missing task by key, title, and path, asks for confirmation at a terminal
@@ -396,8 +402,10 @@ enum DoctorCmd {
     /// only those tasks without lowering the high-water key number. `cadet undo` cannot take
     /// back this removal.
     AcceptMissing {
+        /// Required without a terminal: must match the number of missing tasks
         #[arg(long)]
         count: Option<usize>,
+        /// Emit the accepted missing tasks as JSON
         #[arg(long)]
         json: bool,
     },
@@ -2833,12 +2841,6 @@ pub(crate) fn trim_blank_lines(raw: &str) -> &str {
     }
 }
 
-/// A title lands in the same line-oriented frontmatter block a custom field
-/// value does, so it gets the same guard `parse_field_value` gives every
-/// single-line field — `cadet_core::reject_newlines`, the one copy of that
-/// rule, not a second one that agrees today. Without it `cadet add $'two\nlines'`
-/// writes an orphan frontmatter line, silently truncates the task to `two`, and
-/// a value shaped like `estimate: 999` is injected outright.
 /// Turns `name=value` into a change. Reserved names are handled directly;
 /// everything else must be declared in project.toml, and the error says so.
 /// Shared by `add --set` and `set` — the single most common defect in this

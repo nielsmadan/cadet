@@ -13,6 +13,7 @@ const DEFAULT_PORT: &str = "8080";
 #[derive(Parser)]
 #[command(name = "cadet-server", version = env!("CADET_VERSION"))]
 pub struct Cli {
+    /// Socket address to listen on (defaults to 127.0.0.1 for configured projects, or 0.0.0.0 for standalone --db, on $PORT or 8080)
     #[arg(long, env = "CADET_SERVER_BIND")]
     pub bind: Option<String>,
     /// Serve a standalone database instead of this machine's projects
@@ -25,12 +26,14 @@ pub struct Cli {
     /// machine can read an option with `ps`
     #[arg(long, env = "CADET_SERVER_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
+    /// Seconds a standalone database keeps delete tombstones before pruning (0 retains forever)
     #[arg(
         long,
         env = "CADET_TOMBSTONE_RETENTION_SECS",
         default_value_t = DEFAULT_TOMBSTONE_RETENTION_SECS
     )]
     pub tombstone_retention_secs: u64,
+    /// Maximum request body size in bytes (must be > 0)
     #[arg(
         long,
         env = "CADET_MAX_BODY_BYTES",

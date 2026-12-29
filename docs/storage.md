@@ -21,7 +21,7 @@ per task with YAML frontmatter. The folder may also hold ordinary notes.
 
 The scan walks the folder recursively, skips any entry whose name starts with `.`, and looks
 only at `.md` files. A file is a task when its first line is `---` and its frontmatter has a
-top-level `state` key (`probe`, `crates/backend-markdown/src/probe.rs:38`), including a `state`
+top-level `state` key (`probe`, `crates/backend-markdown/src/probe.rs`), including a `state`
 with a block value. A nested `state:` under another key does not make a note a task. Every other
 file is an ordinary note and is ignored. A task-shaped file without a valid `uid` is an adoption
 candidate ([reconcile.md](reconcile.md#identity-resolution)).
@@ -150,7 +150,7 @@ machine can end up split from its parent.
 
 - Reading a Markdown task never changes the file's bytes.
 - Cadet reads a `due` scalar that names a calendar date as that date's canonical spelling in
-  the task model (`canonical_due_date`, `crates/core/src/due.rs:48`). That covers the extended,
+  the task model (`canonical_due_date`, `crates/core/src/due.rs`). That covers the extended,
   basic, and expanded-year ISO 8601 calendar-date spellings (`2026-08-10`, `20260810`,
   `+002026-08-10`), unpadded forms such as `2026-8-10`, and the time-bearing and zoned
   spellings `jiff::civil::Date` parses: `2026-08-10T14:30`, `2026-08-10 14:30`,
@@ -173,7 +173,7 @@ machine can end up split from its parent.
 
 - A later write that does not itself set `due` keeps the author's original value text,
   including quotes, while that text still names the task's date (`PutOptions` in
-  `crates/core/src/backend.rs:94`).
+  `crates/core/src/backend.rs`).
 - A write that explicitly sets `due` writes the canonical form, even when the calendar date it
   names is the one already in the file.
 - A write changes only the fields it is about, and `updated`. Every other key keeps its exact
@@ -233,9 +233,10 @@ do not conflict and stay untouched.
 
 `crates/app/src/git.rs`. Markdown projects only; local-db projects have none.
 
-- For a Markdown project in a shared Cadet home, task commands take a per-project file
-  lock under `<cadet home>/locks/` before reconciliation and hold it through the write and
-  Git commit. When another command holds the lock (or waiters are already queued), Cadet
+- For every project in a shared Cadet home (Markdown, `local-db`, and `remote`), task commands
+  take a per-project file lock under `<cadet home>/locks/` before reconciliation and hold it
+  through the write (and Git commit for Markdown). When another command holds the lock (or waiters
+  are already queued), Cadet
   reports the wait on stderr, enters a per-lock FIFO queue under `<cadet home>/locks/<name>.queue/`
   where each waiter holds an OS lock on its own ticket file, and gives up after ten seconds.
   A dead waiter's lock is released by the OS and its ticket is removed by the next waiter; a
@@ -501,7 +502,7 @@ path to `<cadet home>/projects/<id>.db`.
   number. Both update `prune_floor` so numeric consumers with an older cursor get a complete snapshot.
 - Applying every delta after a cursor must reconstruct the same state as a fresh complete
   snapshot. That equivalence is the backend's central conformance property
-  (`assert_deltas_reconstruct_the_snapshot`, `crates/core/src/conformance.rs:235`).
+  (`assert_deltas_reconstruct_the_snapshot`, `crates/core/src/conformance.rs`).
 - `put` ignores `PutOptions`: rows hold no author-written text to preserve.
 - Only declared fields are reported; stored values of a field the config no longer declares are
   kept, not deleted.
@@ -524,8 +525,9 @@ for server configuration, deployment, HTTP API, and backup/restore.
 - `allocate_key_number` calls `POST /v1/projects/{id}/next-key` so concurrent clients receive
   distinct monotonic key numbers.
 - `load_project` caches the last `(version, toml, ProjectConfig)` and sends `If-None-Match`
-  so unchanged configs return `304 Not Modified`; `save_project` and `save_project_toml` write
-  through `PUT /v1/projects/{id}/config` with compare-and-swap.
+  so unchanged configs return `304 Not Modified`; `save_project_toml` writes through
+  `PUT /v1/projects/{id}/config` with optional compare-and-swap (`expected_version`), while
+  `Backend::save_project` calls it without an expected version.
 - In a standalone database, delete tombstones are retained for `CADET_TOMBSTONE_RETENTION_SECS`
   (default 30 days) rather than pruned on `scan`. Cursors are `<epoch>:<seq>`; a stale cursor or changed
   epoch triggers a complete snapshot resync.
@@ -569,10 +571,11 @@ normal grace periods, and an index from before `sources` existed is kept. For `l
 or empty database file is refused immediately and a restored database replaces the index
 immediately.
 
-`SqliteIndex::clear` (behind `App::clear_index`) wipes every table for a project except
-`high_water`; `SqliteIndex::purge_project` removes every table including `high_water` and
-`project_configs` when `cadet project rm` forgets a project. Deleting `index.db` is the
-user-facing rebuild.
+`SqliteIndex::clear` (behind `App::clear_index`) wipes a project's task, cache, and reconcile
+tables while keeping `high_water`, `sources`, and `snapshots` (as well as the source-level
+`source_listings` and `source_projects` tables); `SqliteIndex::purge_project` removes every
+per-project table including `high_water`, `sources`, `snapshots`, and `project_configs` when
+`cadet project rm` forgets a project. Deleting `index.db` is the user-facing rebuild.
 
 `ls` sorts by due date (empty last, compared as text), then priority rank (distance from the
 project's default priority, computed from the live `project_configs` entry so priority list changes

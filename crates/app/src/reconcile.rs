@@ -742,7 +742,7 @@ impl App {
     /// Reconciles as `reconcile` does, except a uid observed absent for the
     /// FIRST time in this pass is deleted at once instead of entering the
     /// normal deletion grace period. Meant to be called exactly once,
-    /// immediately after `undo`: a `git reset --hard` makes an absence
+    /// immediately after `undo`: restoring the previous commit's files makes an absence
     /// intentional, not a possible sync artefact, so there is nothing to
     /// wait out. A uid that already had a `pending_deletions` record before
     /// this pass — mid grace period for a reason unrelated to the undo —

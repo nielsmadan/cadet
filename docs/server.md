@@ -309,7 +309,9 @@ This applies to a standalone database. Configured projects are backed up where t
 Because `SqliteStorage` runs in WAL mode, copying `cadet.db` while the server is running can
 produce a corrupt backup if `-wal` and `-shm` are out of sync.
 
-Safe online backup (while `cadet-server` is running):
+Safe online backup (while `cadet-server` is running). The Docker image installs only
+`ca-certificates` (no `sqlite3`), so run these commands on the host against the mounted volume or
+from a container that has `sqlite3` installed:
 
 ```bash
 sqlite3 /data/cadet.db ".backup '/backups/cadet-$(date +%Y%m%d).db'"
@@ -334,14 +336,21 @@ no longer in the restored `high_water` counter and can be handed out again to ne
   whenever a token is sent over non-loopback `http://`, and says so when that goes through a proxy.
 - **Fail-closed auth**: `cadet-server` refuses to start if `CADET_SERVER_TOKEN` is unset or
   empty. All `/v1/*` endpoints require `Authorization: Bearer <token>` (RFC 6750
-  case-insensitive scheme) checked with constant-time comparison.
+  case-insensitive scheme) checked with constant-time comparison. At startup, `cadet-server` also
+  logs informational warnings if the token is shorter than 16 characters or if it binds to a
+  non-loopback address without TLS, without preventing the server from starting.
 - **One token, all served projects**: anyone with the token can read and write every project the
   server serves. Use `projects` and `exclude` to limit them. Responses leave out server paths; the log has them.
 - **No secret logging**: HTTP request spans record only method and path, never `Authorization`
   headers or query strings; CLI and server `Debug` impls redact tokens.
-- **Client credentials**: `config.toml` never stores tokens. Tokens live in environment
+- **Pass tokens via environment or file, not `--token`**: a `--token` flag is visible to other
+  users on the machine via `ps` and may be saved in shell history; prefer `CADET_SERVER_TOKEN` or
+  an `--env-file` with mode `0600`.
+- **Client credentials and cache**: `config.toml` never stores tokens. Tokens live in environment
   variables (`token_env` or `CADET_REMOTE_TOKEN`) or `<cadet home>/credentials.toml` written
   atomically with Unix mode `0600` ([configuration.md](configuration.md#remote-credentials-credentialstoml)).
+  Tasks synced from a server are cached in the client's `<cadet home>/index.db` and can be read
+  locally by `cadet ls` and `cadet show` without re-presenting the bearer token.
 
 ## HTTP API
 
@@ -353,10 +362,10 @@ no longer in the restored `high_water` counter and can be handed out again to ne
 | `GET /v1/projects/{project_id}/config` | Bearer | Returns `ProjectConfigResponse` with `ETag: "<version>"`; supports `If-None-Match` -> `304`, and `?check_transfer=true` to verify server-wide duplicate-check readiness before transferring (`409` on unreadable projects) |
 | `PUT /v1/projects/{project_id}/config` | Bearer | Updates `project.toml` with optional `expected_version` CAS (`200`, `400`, `404`, `409`) |
 | `POST /v1/projects/{project_id}/next-key` | Bearer | Allocates next key number for project prefix (`200`, `400`, `404`, `409`) |
-| `GET /v1/projects/{project_id}/scan` | Bearer | Returns `Snapshot` or `Delta` given optional `?since=<cursor>` (`200`, `404`) |
+| `GET /v1/projects/{project_id}/scan` | Bearer | Returns `Snapshot` or `Delta` given optional `?since=<cursor>` (`200`, `400`, `404`) |
 | `GET /v1/projects/{project_id}/tasks/{uid}` | Bearer | Fetches one task and its revision (`200`, `400`, `404`) |
-| `PUT /v1/projects/{project_id}/tasks/{uid}` | Bearer | Upserts a task with optional `expected_revision` CAS and optional `transfer_from` for idempotent transfers (`200`, `400`, `404`, `409`) |
-| `DELETE /v1/projects/{project_id}/tasks/{uid}` | Bearer | Deletes a task with optional `?expected_revision=<rev>` and `?expected_key=<key>` (`204`, `400`, `404`, `409`) |
+| `PUT /v1/projects/{project_id}/tasks/{uid}` | Bearer | Upserts a task with optional `expected_revision` CAS (required on configured projects for updates) and optional `transfer_from` for idempotent transfers (`200`, `400`, `404`, `409`, `422`) |
+| `DELETE /v1/projects/{project_id}/tasks/{uid}` | Bearer | Deletes a task with optional `?expected_revision=<rev>` (required on configured projects) and `?expected_key=<key>` (`204`, `400`, `404`, `409`) |
 | `GET /v1/projects/{project_id}/unowned` | Bearer | Lists task UIDs missing optional string `owner` field (`200`, `404`, `422`) |
 | `GET /v1/projects/{project_id}/transfers/{key}` | Bearer | Resolves an old key recorded by a transfer (`200` `TransferLookupResponse`, `400`, `404`; unserved destinations return `hidden`) |
 
@@ -369,18 +378,23 @@ reallocation if the reserved key was taken meanwhile, duplicate-UID rejection ac
 and `cadet-transfer` safety-net commits) and `GET …/transfers/{key}`. `ProjectConfigResponse.supports_parent` tells a client that the server stores and validates `parent` links (with `parent_aware` and `allow_open_sub_tasks` on `PUT`, and `parent_aware` on `DELETE`); a standalone database stores parent links in a `task_parents` side table so rolling back to an older server binary keeps parent rows intact on edits.
 
 A client may send `X-Cadet-Command: <ULID>` with a task `PUT` or `DELETE`, using one value for all
-requests of one command. Configured Markdown projects record it, so one `cadet undo` on the
-server's machine reverts neighbouring writes with the same value together; another write in between
-splits them. Without the header, or with any other value, each request is its own undo step. The
-CLI sends a new value for each command. Library users opt in with `RemoteBackend::for_command`.
+requests of one command. Configured Markdown projects record it, so one `cadet undo` (once
+confirmed, or with `--op`) on the server's machine reverts neighbouring writes with the same value
+together; another write in between splits them. Without the header, or with any other value, each
+request is its own undo step. The CLI sends a new value for each command. Library users opt in with
+`RemoteBackend::for_command`.
 
 `X-Cadet-Unrecorded: 1` on the answer to a `PUT` or `DELETE` says that the change is saved but could
 not be recorded, so `cadet undo` on the server's machine cannot take it back
 ([storage.md](storage.md#changes-that-were-not-recorded)). The server logs the reason. The CLI prints a
 warning; clients from before this header ignore it.
 
-Error responses use JSON `{"code": "<snake_case>", "message": "..."}` (`ErrorResponse` in
-`crates/remote-protocol/src/lib.rs`).
+`POST` and `PUT` routes with JSON bodies can also return `408` (request body timeout) and `413`
+(body exceeds `--max-body-bytes`), and any route can return `500` on an internal storage error.
+API handler errors use JSON `{"code": "<snake_case>", "message": "..."}` (`ErrorResponse` in
+`crates/remote-protocol/src/lib.rs`); HTTP-layer rejections such as `405` Method Not Allowed,
+`404` on paths outside `/v1`, and `431` Request Header Fields Too Large return empty bodies, and
+malformed percent-encoding in a path returns plain text.
 
 ## Adding Postgres via `Storage`
 

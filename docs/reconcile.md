@@ -2,7 +2,7 @@
 
 How the index converges with a project's backend, and the rules that keep a half-synced folder
 from destroying data. Cadet treats an incomplete or surprising scan as uncertainty, not as
-permission to delete. Entry point: `App::reconcile_with` (`crates/app/src/reconcile.rs:486`).
+permission to delete. Entry point: `App::reconcile_with` (`crates/app/src/reconcile.rs`).
 
 ## Contents
 
@@ -47,7 +47,7 @@ Every task has an immutable ULID `uid` and a mutable human-facing key. The uid d
 reconciliation and identity; renumbering a collision changes only the key
 ([ADR 0002](decisions/0002-uid-identity-and-display-key.md)).
 
-`resolve_identity` (`crates/core/src/identity.rs:159`) is pure: it compares the snapshot with
+`resolve_identity` (`crates/core/src/identity.rs`) is pure: it compares the snapshot with
 the index's `IndexView` and returns one `Outcome` per observation. Rows are classified in path
 order, so the result does not depend on directory walk order.
 
@@ -124,7 +124,7 @@ tasks stranded in states the workflow no longer declares.
 ## Key collisions and renumbering
 
 Two files can carry the same key, for example when two machines each create the next task
-before syncing. `resolve_collisions` (`crates/core/src/collision.rs:50`) runs over every
+before syncing. `resolve_collisions` (`crates/core/src/collision.rs`) runs over every
 parsed task, whatever its prefix, so input order cannot decide the winner:
 
 - Within a group sharing a key, the earliest `created` keeps it; ties break on the canonical
@@ -180,7 +180,7 @@ The remaining gaps around the ceiling are in [limitations.md](limitations.md#hig
 
 ## Revisions and conditional writes
 
-A task's revision is the BLAKE3 hash of its canonical projection (`crates/core/src/canonical.rs:74`).
+A task's revision is the BLAKE3 hash of its canonical projection (`revision` in `crates/core/src/canonical.rs`).
 The projection normalises CRLF and trailing whitespace, sorts tags, length-prefixes every value,
 and leaves out the fields Cadet rewrites itself: `key`, `updated`, `renumbered_from` and
 `possible_duplicate_of`. Renumbering therefore never changes a revision.

@@ -25,12 +25,14 @@ backends.
 
 ## Install
 
-Cadet needs a Rust toolchain. `git` is optional; Markdown projects use it to record every
-change Cadet makes, which is what `cadet undo` reverts.
+Cadet needs a Rust toolchain. `git` is optional; Markdown projects use it to record task
+changes so `cadet undo` can revert them.
 
 ```bash
 just install      # cargo install --path crates/cli --locked --force
 cadet --version
+# For cadet-server:
+cargo install --path crates/server --locked --force
 ```
 
 Development builds include the short source commit in their version. Checkouts add `.dirty`
@@ -115,8 +117,13 @@ sub-task leaves its parent open.
 | `/` | Filter tasks |
 | `j` / `k`, `Enter` / `o`, `Esc` | Navigate list, open detail, return to list |
 | `s` / `p` / `d` / `t` / `x` | Set state, priority, due date, tags, or mark done. If the selected task left the list without your doing, select one first |
+| `Cmd+Shift+Backspace` | Delete selected task |
 | `e`, `Cmd+Shift+E` | Toggle Markdown body editor, open task file in external editor |
 | `Cmd+Z` | Undo your last change in a Markdown project, one for each press; asks before it undoes any other change |
+| `Cmd+R` | Refresh projects |
+| `Cmd+\` | Toggle sidebar |
+| `g` then `a` / `e` / `o` / `l` | Go to Active / Eligible / Overdue / All Tasks |
+| `g` then `1`–`9` | Go to project 1–9 |
 | `Cmd+Shift+L` | Cycle theme (`System` / `Dark` / `Light`) |
 | `?` (`Shift+/`) | Keyboard shortcuts legend |
 | `Cmd+W` / `Cmd+Q` | Close the window, quit. Asks first when text or a change is not saved yet |
@@ -242,7 +249,7 @@ required = false
 
 Use `cadet ls --state ready --unowned --eligible --json` to list candidates, then re-read the task
 and use its key and UID with the project's own state names. For a workflow with `ready`
-and `doing`:
+and `doing` (add `ready` first with `cadet project state add ready --before doing` if your project uses the default states):
 
 ```bash
 cadet claim DEMO-1 --uid "$uid" --owner alice --from ready --to doing --json
@@ -281,7 +288,8 @@ homes do not share that lock.
 ## Remote server
 
 `cadet-server` serves the Markdown and local-db projects configured on its machine, so local and
-remote commands edit the same tasks:
+remote commands edit the same tasks (install it with `cargo install --path crates/server --locked --force`,
+or run `CADET_SERVER_TOKEN=dev-secret just serve` from a checkout):
 
 ```bash
 CADET_SERVER_TOKEN=dev-secret cadet-server
@@ -330,7 +338,8 @@ when `./cadet.db` exists, it serves a standalone database instead, which is what
 over plain HTTP, with only the token to protect it: put TLS in front, or pass `--bind`.
 
 When the server is unreachable, `cadet ls` and `cadet show` warn on stderr and serve from the
-local `index.db` cache; writes, `--unowned`, and `--eligible` fail fast. If many task files are
+local `index.db` cache; writes, `--unowned`, and `--eligible` fail rather than falling back to
+cache (waiting up to 30 seconds if the server hangs). If many task files are
 moved or deleted outside Cadet at once, Cadet holds the scan and names the missing tasks; run
 `cadet doctor accept-missing` on the machine that holds the files to confirm their removal (`--count
 <n>` without a terminal; `cadet undo` cannot take it back). See
