@@ -233,24 +233,22 @@ impl Scheduler {
         run.running = false;
         if std::mem::take(&mut run.try_again) {
             run.due = Some(Instant::now());
-            Outbox::open(&self.home)?.try_now(&project)?;
+            if let Some(queue) = open_existing(&self.home)? {
+                queue.try_now(&project)?;
+            }
             changed.insert(project);
             return Ok(());
         }
         let delay = match step {
-            Ok(SyncStep::Idle | SyncStep::Progress) => {
+            Ok(SyncStep::Idle) => {
+                // The reader can still be attached to a queue that has been removed or replaced.
+                self.reader = None;
+                self.status.blocked.remove(&project);
+                CHECK_INTERVAL
+            }
+            Ok(SyncStep::Progress) => {
                 self.status.blocked.remove(&project);
                 changed.insert(project.clone());
-                if matches!(step, Ok(SyncStep::Idle))
-                    && !self
-                        .status
-                        .waiting
-                        .iter()
-                        .any(|change| change.project == project)
-                {
-                    self.projects.remove(&project);
-                    return Ok(());
-                }
                 Duration::ZERO
             }
             Ok(SyncStep::Blocked { reason, retry_at }) => {
@@ -340,7 +338,7 @@ impl Scheduler {
             self.reader = open_existing(&self.home)?.map(|queue| (queue, None));
         }
         let Some((queue, previous)) = &mut self.reader else {
-            return Ok(None);
+            return Ok(Some((Vec::new(), Vec::new())));
         };
         let version = queue.data_version()?;
         if *previous == Some(version) {
@@ -366,14 +364,15 @@ impl Scheduler {
                 .spawn(move || {
                     let warnings = RefCell::new(Vec::new());
                     let result = catch_unwind(AssertUnwindSafe(|| {
-                        Outbox::open(&home).and_then(|queue| {
-                            cadet_sources::outbox::sync_project(
-                                &queue,
-                                &target,
-                                Timestamp::now(),
-                                &|warning| warnings.borrow_mut().push(warning.to_owned()),
-                            )
-                        })
+                        let Some(queue) = open_existing(&home)? else {
+                            return Ok(SyncStep::Idle);
+                        };
+                        cadet_sources::outbox::sync_project(
+                            &queue,
+                            &target,
+                            Timestamp::now(),
+                            &|warning| warnings.borrow_mut().push(warning.to_owned()),
+                        )
                     }))
                     .unwrap_or_else(|_| {
                         Err(OutboxError::Change(
@@ -430,4 +429,71 @@ fn open_existing(home: &Path) -> Result<Option<Outbox>, OutboxError> {
         return Outbox::open(home).map(Some);
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cadet_app::outbox::TaskChange;
+    use cadet_core::{Priority, TaskKey, TaskUid};
+
+    #[test]
+    fn an_idle_sender_releases_the_snapshot_of_a_removed_queue() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("client");
+        let project = OutboxProject::new("studio", "https://example.test", "work").unwrap();
+        let change = TaskChange::create(Task {
+            uid: TaskUid::generate(),
+            key: TaskKey::new("WRK", 0),
+            title: "A saved draft".into(),
+            state: "todo".into(),
+            created: Timestamp::UNIX_EPOCH,
+            updated: Timestamp::UNIX_EPOCH,
+            due: None,
+            priority: Priority::Normal,
+            tags: Vec::new(),
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: Vec::new(),
+            parent: None,
+            fields: BTreeMap::new(),
+            body: String::new(),
+        });
+        let saved = Outbox::open(&home)
+            .unwrap()
+            .enqueue(&project, change)
+            .unwrap();
+        let (tx, requests) = mpsc::channel();
+        let (events, _receiver) = async_channel::unbounded();
+        let mut scheduler = Scheduler {
+            home: home.clone(),
+            tx,
+            events,
+            status: SyncStatus::default(),
+            projects: BTreeMap::new(),
+            reader: None,
+            next_comparison: Instant::now(),
+        };
+        let mut changed = BTreeSet::new();
+        scheduler.inspect(&mut changed);
+        assert_eq!(scheduler.status.waiting[0].id, saved);
+        std::fs::rename(&home, directory.path().join("removed")).unwrap();
+
+        scheduler.start_due();
+        let finished = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(&finished, Request::Finished(target, Ok(SyncStep::Idle), _) if target == &project)
+        );
+        changed.clear();
+        scheduler.handle(finished, &mut changed);
+        scheduler.inspect(&mut changed);
+
+        assert_eq!(scheduler.status.waiting.as_ref(), &[]);
+        assert_eq!(changed, BTreeSet::from([project]));
+        assert!(scheduler.projects.is_empty());
+        assert!(
+            !home.exists(),
+            "a sender must leave the removed home absent"
+        );
+    }
 }
