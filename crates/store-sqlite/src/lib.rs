@@ -6,8 +6,18 @@ use cadet_core::{
     fieldcodec::{decode_field, encode_field},
     priority_from_legacy_i64, priority_to_legacy_i64, resolve_stored_priority,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const WAL_BUSY_SLICE: Duration = Duration::from_millis(250);
+const WAL_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(2);
+const WAL_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(25);
 
 const TASK_COLUMN_MIGRATIONS: &[(&str, &str)] = &[
     ("body", "TEXT NOT NULL DEFAULT ''"),
@@ -231,6 +241,49 @@ fn schema_is_current(conn: &Connection) -> rusqlite::Result<bool> {
         .all(|(name, _)| columns.contains(*name)))
 }
 
+fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+}
+
+fn wal_retry_jitter(attempt: u32) -> Duration {
+    let mut hasher = DefaultHasher::new();
+    std::process::id().hash(&mut hasher);
+    std::thread::current().id().hash(&mut hasher);
+    attempt.hash(&mut hasher);
+    Duration::from_millis(hasher.finish() % 11)
+}
+
+// Concurrent WAL switches on a new file can return SQLITE_BUSY without waiting on busy_timeout.
+fn enable_wal(conn: &Connection, timeout: Duration) -> rusqlite::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut backoff = WAL_RETRY_INITIAL_BACKOFF;
+    let mut attempt = 0u32;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        conn.busy_timeout(remaining.min(WAL_BUSY_SLICE))?;
+        match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(_) => return conn.busy_timeout(timeout),
+            Err(error) if is_sqlite_busy(&error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining < Duration::from_millis(1) {
+                    let _ = conn.busy_timeout(timeout);
+                    return Err(error);
+                }
+                let sleep_for = (backoff + wal_retry_jitter(attempt)).min(remaining);
+                std::thread::sleep(sleep_for);
+                backoff = (backoff * 2).min(WAL_RETRY_MAX_BACKOFF);
+                attempt = attempt.saturating_add(1);
+            }
+            Err(error) => {
+                let _ = conn.busy_timeout(timeout);
+                return Err(error);
+            }
+        }
+    }
+}
+
 impl SqliteIndex {
     pub fn open(path: &std::path::Path) -> Result<Self, IndexError> {
         Self::from_connection(Connection::open(path)?, true)
@@ -241,9 +294,9 @@ impl SqliteIndex {
     }
 
     fn from_connection(mut conn: Connection, file_backed: bool) -> Result<Self, IndexError> {
-        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         if file_backed {
-            let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
+            enable_wal(&conn, BUSY_TIMEOUT)?;
             if schema_is_current(&conn)? {
                 return Ok(Self { conn });
             }
@@ -3284,6 +3337,94 @@ mod tests {
             .unwrap();
         assert_eq!(mode.to_ascii_lowercase(), "wal");
         assert_eq!(timeout, 5_000);
+    }
+
+    #[test]
+    fn concurrent_opens_on_missing_index_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..50 {
+            let path = dir.path().join(format!("index-{round}.db"));
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    let (path, start) = (&path, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        let ix = SqliteIndex::open(path).unwrap();
+                        let mode: String = ix
+                            .conn
+                            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+                            .unwrap();
+                        let timeout: i64 = ix
+                            .conn
+                            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+                            .unwrap();
+                        assert_eq!(mode.to_ascii_lowercase(), "wal");
+                        assert_eq!(timeout, 5_000);
+                    });
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn open_on_held_exclusive_lock_fails_within_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.db");
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let started = Instant::now();
+        let err = match SqliteIndex::open(&path) {
+            Ok(_) => panic!("expected open to fail while exclusive lock is held"),
+            Err(err) => err,
+        };
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(
+                err,
+                IndexError::Sqlite(ref sqlite_err)
+                    if sqlite_err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+            ),
+            "expected SQLITE_BUSY, got {err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(4_500) && elapsed < Duration::from_millis(8_000),
+            "expected wait near 5s busy_timeout, waited {elapsed:?}"
+        );
+
+        holder.execute_batch("COMMIT;").unwrap();
+    }
+
+    #[test]
+    fn open_on_held_immediate_lock_fails_within_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked-immediate.db");
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let started = Instant::now();
+        let err = match SqliteIndex::open(&path) {
+            Ok(_) => panic!("expected open to fail while immediate lock is held"),
+            Err(err) => err,
+        };
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(
+                err,
+                IndexError::Sqlite(ref sqlite_err)
+                    if sqlite_err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+            ),
+            "expected SQLITE_BUSY, got {err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(4_500) && elapsed < Duration::from_millis(8_000),
+            "expected wait near 5s busy_timeout, waited {elapsed:?}"
+        );
+
+        holder.execute_batch("COMMIT;").unwrap();
     }
 
     #[test]
