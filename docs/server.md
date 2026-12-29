@@ -162,7 +162,8 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 ## Architecture
 
 - **`crates/server`** (`cadet-server`): `axum` 0.8 HTTP server with constant-time bearer auth
-  middleware, structured JSON errors, and graceful `SIGINT`/`SIGTERM` shutdown.
+  middleware, structured JSON errors, and bounded graceful `SIGINT`/`SIGTERM` shutdown (5-second
+  drain deadline).
 - **`Storage` trait** (`crates/server/src/storage/mod.rs`): async persistence boundary held as
   `Arc<dyn Storage>`. HTTP handlers and auth do not depend on SQLite directly.
 - **`ConfiguredStorage`** (`crates/server/src/storage/configured.rs`): opens the machine's own
