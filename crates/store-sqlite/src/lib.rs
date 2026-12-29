@@ -256,6 +256,12 @@ fn wal_retry_jitter(attempt: u32) -> Duration {
 // Concurrent WAL switches on a new file can return SQLITE_BUSY without waiting on busy_timeout.
 fn enable_wal(conn: &Connection, timeout: Duration) -> rusqlite::Result<()> {
     let deadline = Instant::now() + timeout;
+    conn.busy_timeout(Duration::ZERO)?;
+    if let Ok(mode) = conn.query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
+        && mode.eq_ignore_ascii_case("wal")
+    {
+        return conn.busy_timeout(timeout);
+    }
     let mut backoff = WAL_RETRY_INITIAL_BACKOFF;
     let mut attempt = 0u32;
     loop {
@@ -756,6 +762,9 @@ impl SqliteIndex {
 
     /// Monotonic: keys are never reused, so this only ever increases (§5).
     pub fn bump_high_water(&self, project: &str, value: u32) -> Result<(), IndexError> {
+        if self.high_water(project)? >= value {
+            return Ok(());
+        }
         Self::bump_high_water_in(&self.conn, project, value)
     }
 

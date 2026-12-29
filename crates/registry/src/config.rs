@@ -844,8 +844,10 @@ fn lock_file(
     lock_file_for(home, name, LOCK_WAIT_LIMIT, on_wait)
 }
 
+const HEAD_POLL_INITIAL: Duration = Duration::from_millis(1);
 const HEAD_POLL_INTERVAL: Duration = Duration::from_millis(15);
-const WAITER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const WAITER_POLL_INITIAL: Duration = Duration::from_millis(2);
+const WAITER_POLL_INTERVAL: Duration = Duration::from_millis(30);
 const QUEUE_STALL_GRACE: Duration = Duration::from_millis(500);
 static NEXT_TICKET_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -992,13 +994,37 @@ fn sweep_dead_entries(queue_dir: &Path) -> io::Result<()> {
 }
 
 fn has_live_waiters(queue_dir: &Path) -> io::Result<bool> {
-    let names = list_queue_entries(queue_dir)?;
+    let entries = match std::fs::read_dir(queue_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let mut names = Vec::new();
+    let mut has_tmp = false;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(".tmp-") {
+            has_tmp = true;
+        } else if !name.starts_with('.') {
+            names.push(name.to_string());
+        }
+    }
+    if names.is_empty() && !has_tmp {
+        return Ok(false);
+    }
+    names.sort();
     for name in names {
         if !try_remove_dead_ticket(&queue_dir.join(name))? {
             return Ok(true);
         }
     }
-    let _ = sweep_dead_entries(queue_dir);
+    if has_tmp {
+        let _ = sweep_dead_entries(queue_dir);
+    }
     Ok(false)
 }
 
@@ -1008,6 +1034,7 @@ fn lock_file_polling(
     wait_limit: Duration,
     mut on_wait: Option<impl FnOnce(Duration)>,
 ) -> io::Result<Option<()>> {
+    let mut interval = HEAD_POLL_INITIAL;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(Some(())),
@@ -1021,7 +1048,8 @@ fn lock_file_polling(
         if let Some(on_wait) = on_wait.take() {
             on_wait(wait_limit);
         }
-        std::thread::sleep(remaining.min(WAITER_POLL_INTERVAL));
+        std::thread::sleep(remaining.min(interval));
+        interval = (interval * 2).min(WAITER_POLL_INTERVAL);
     }
 }
 
@@ -1136,6 +1164,9 @@ fn lock_file_for(
     };
 
     let mut stall: Option<StallTracker> = None;
+    let mut head_backoff = HEAD_POLL_INITIAL;
+    let mut waiter_backoff = WAITER_POLL_INITIAL;
+    let mut last_ahead_count: Option<usize> = None;
     loop {
         let (own_present, ahead) = match scan_ahead(&queue_dir, &ticket.name) {
             Ok(result) => result,
@@ -1156,8 +1187,18 @@ fn lock_file_for(
                 }
             };
             stall = None;
+            head_backoff = HEAD_POLL_INITIAL;
+            waiter_backoff = WAITER_POLL_INITIAL;
+            last_ahead_count = None;
             continue;
         }
+
+        let ahead_count = ahead.len();
+        if last_ahead_count.is_some_and(|prev| ahead_count < prev) {
+            head_backoff = HEAD_POLL_INITIAL;
+            waiter_backoff = WAITER_POLL_INITIAL;
+        }
+        last_ahead_count = Some(ahead_count);
 
         let poll_interval = if ahead.is_empty() {
             stall = None;
@@ -1172,7 +1213,9 @@ fn lock_file_for(
                     return Err(error);
                 }
             }
-            HEAD_POLL_INTERVAL
+            let delay = head_backoff;
+            head_backoff = (head_backoff * 2).min(HEAD_POLL_INTERVAL);
+            delay
         } else {
             let head = &ahead[0];
             let tracker = match &mut stall {
@@ -1187,7 +1230,9 @@ fn lock_file_for(
                 drop(ticket);
                 return Err(error);
             }
-            WAITER_POLL_INTERVAL
+            let delay = waiter_backoff;
+            waiter_backoff = (waiter_backoff * 2).min(WAITER_POLL_INTERVAL);
+            delay
         };
 
         let remaining = deadline.saturating_duration_since(Instant::now());

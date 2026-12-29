@@ -5,7 +5,7 @@ use crate::frontmatter::{
     split_lines, unquote_key,
 };
 use crate::merge::merge;
-use crate::probe::{Probe, probe};
+use crate::probe::{Probe, ProbeRead, probe, probe_and_read};
 use crate::slug::slugify;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldDef, FieldType, FieldValue, Observed,
@@ -35,6 +35,15 @@ pub struct MarkdownBackend {
     on_high_water_lock_wait: Mutex<Option<HighWaterLockWaitHook>>,
     #[cfg(test)]
     before_replace: Mutex<Option<ReplaceHook>>,
+}
+
+fn is_valid_relative_task_path(rel: &Path) -> bool {
+    !rel.is_absolute()
+        && rel.extension().is_some_and(|ext| ext == "md")
+        && rel.components().all(|c| match c {
+            std::path::Component::Normal(seg) => !seg.to_string_lossy().starts_with('.'),
+            _ => false,
+        })
 }
 
 /// Every `.md` under `root`, dot entries skipped, in unspecified order —
@@ -640,11 +649,17 @@ impl MarkdownBackend {
         path: &Path,
         cfg: &ProjectConfig,
     ) -> Result<Option<(Task, bool)>, BackendError> {
-        if probe(path).map_err(|e| Self::io_path(path, e))? != Probe::Task {
-            return Ok(None);
+        match probe_and_read(path).map_err(|e| Self::io_path(path, e))? {
+            ProbeRead::Task(raw) => self.parse_task_with_config(path, &raw, cfg),
+            ProbeRead::NotATask | ProbeRead::NotMaterialised => Ok(None),
+            ProbeRead::InvalidUtf8 => Err(Self::io_path(
+                path,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-8",
+                ),
+            )),
         }
-        let raw = std::fs::read_to_string(path).map_err(|e| Self::io_path(path, e))?;
-        self.parse_task_with_config(path, &raw, cfg)
     }
 
     fn parse_task_with_config(
@@ -1183,6 +1198,23 @@ impl Backend for MarkdownBackend {
         Ok(self.locate_task(&uid)?.map(|(_, task)| task))
     }
 
+    fn get_at(&self, path: String, uid: TaskUid) -> Result<Option<Task>, BackendError> {
+        let (cfg, filter) = self.load_project_with_filter()?;
+        let rel = Path::new(&path);
+        if !is_valid_relative_task_path(rel) {
+            return Ok(None);
+        }
+        let full = self.root.join(rel);
+        if !self.matches_filter(&full, &filter) {
+            return Ok(None);
+        }
+        match self.read_task_with_config(&full, &cfg) {
+            Ok(Some(task)) if task.uid == uid => Ok(Some(task)),
+            Ok(_) | Err(BackendError::Malformed { .. } | BackendError::Io(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn raw_priority(&self, uid: TaskUid) -> Result<Option<Option<String>>, BackendError> {
         let Some((path, _)) = self.locate_task(&uid)? else {
             return Ok(None);
@@ -1627,35 +1659,32 @@ impl Backend for MarkdownBackend {
         let mut complete = true;
         for p in self.markdown_files_for(&filter)? {
             let rel = self.relative(&p);
-            // A single locked file, cloud-sync permission glitch or stray
-            // ACL must not take down every read in the project — treat it
-            // the same as a cloud placeholder: mark the snapshot incomplete
-            // and move on, rather than aborting the whole scan.
-            let probed = match probe(&p) {
-                Ok(v) => v,
+            let raw = match probe_and_read(&p) {
+                Ok(ProbeRead::Task(raw)) => raw,
+                Ok(ProbeRead::NotATask) => {
+                    non_tasks.push(rel);
+                    continue;
+                }
+                Ok(ProbeRead::NotMaterialised) => {
+                    unmaterialised.push(rel);
+                    complete = false;
+                    continue;
+                }
+                Ok(ProbeRead::InvalidUtf8) => {
+                    if let Some(key) = Self::extract_key_from_bytes(&p) {
+                        unreadable_keys.push(key);
+                    }
+                    unreadable.push(rel);
+                    complete = false;
+                    continue;
+                }
                 Err(_) => {
                     unreadable.push(rel);
                     complete = false;
                     continue;
                 }
             };
-            match probed {
-                Probe::NotATask => {
-                    non_tasks.push(rel);
-                    continue;
-                }
-                // A placeholder means the tree is not fully materialised: the
-                // snapshot must not be used to infer deletion (§5 guard 1).
-                Probe::NotMaterialised => {
-                    unmaterialised.push(rel);
-                    complete = false;
-                    continue;
-                }
-                Probe::Task => {}
-            }
-            // A task-shaped file whose uid is missing is not an error here — it
-            // is a candidate for adoption, so record it with `uid: None`.
-            match self.read_task_with_status_config(&p, &cfg) {
+            match self.parse_task_with_config(&p, &raw, &cfg) {
                 Ok(Some((t, unsafe_dependency_target))) => {
                     observed.push(Observed {
                         unsafe_dependency_target,
@@ -1667,32 +1696,23 @@ impl Backend for MarkdownBackend {
                     tasks.insert(rel, t);
                 }
                 Ok(None) => {}
-                Err(BackendError::Malformed { .. }) => match std::fs::read_to_string(&p) {
-                    Ok(raw) => {
-                        let fm = parse_frontmatter(&raw);
-                        if let Some(parent) = fm.as_ref().and_then(Frontmatter::parent_uid) {
-                            unidentified_parents.push((rel.clone(), parent));
-                        }
-                        observed.push(Observed {
-                            unsafe_dependency_target: true,
-                            unidentified_dependencies: fm
-                                .map(|fm| fm.dependencies())
-                                .unwrap_or_default(),
-                            uid: None,
-                            path: rel,
-                            revision: Revision::from_raw(
-                                blake3::hash(raw.as_bytes()).to_hex().to_string(),
-                            ),
-                        });
+                Err(BackendError::Malformed { .. }) => {
+                    let fm = parse_frontmatter(&raw);
+                    if let Some(parent) = fm.as_ref().and_then(Frontmatter::parent_uid) {
+                        unidentified_parents.push((rel.clone(), parent));
                     }
-                    Err(_) => {
-                        if let Some(key) = Self::extract_key_from_bytes(&p) {
-                            unreadable_keys.push(key);
-                        }
-                        unreadable.push(rel);
-                        complete = false;
-                    }
-                },
+                    observed.push(Observed {
+                        unsafe_dependency_target: true,
+                        unidentified_dependencies: fm
+                            .map(|fm| fm.dependencies())
+                            .unwrap_or_default(),
+                        uid: None,
+                        path: rel,
+                        revision: Revision::from_raw(
+                            blake3::hash(raw.as_bytes()).to_hex().to_string(),
+                        ),
+                    });
+                }
                 Err(BackendError::Io(_)) => {
                     if let Some(key) = Self::extract_key_from_bytes(&p) {
                         unreadable_keys.push(key);
@@ -1879,13 +1899,7 @@ impl Backend for MarkdownBackend {
 
     fn hint_path(&self, uid: TaskUid, rel_path: String) {
         let rel = Path::new(&rel_path);
-        if rel.is_absolute()
-            || rel.extension().is_none_or(|ext| ext != "md")
-            || rel.components().any(|c| match c {
-                std::path::Component::Normal(seg) => seg.to_string_lossy().starts_with('.'),
-                _ => true,
-            })
-        {
+        if !is_valid_relative_task_path(rel) {
             return;
         }
         self.path_cache

@@ -1317,8 +1317,62 @@ fn list_cached(
     })
 }
 
+struct ShowPayload {
+    task: Task,
+    default_priority: Priority,
+    dependencies: Vec<Dependency>,
+    hierarchy: TaskHierarchy,
+    json: bool,
+    cached: bool,
+    as_of: Option<String>,
+    warnings: Vec<String>,
+}
+
+impl ShowPayload {
+    fn render(&self, names: &ProjectNames) -> Result<String, Box<dyn std::error::Error>> {
+        format_show(
+            names,
+            &self.task,
+            &self.default_priority,
+            &self.dependencies,
+            Some(&self.hierarchy),
+            self.json,
+            self.cached,
+            self.as_of.clone(),
+            self.warnings.clone(),
+            None,
+        )
+    }
+}
+
+struct TreePayload {
+    result: cadet_app::TreeResult,
+    json: bool,
+    cached: bool,
+    as_of: Option<String>,
+    warnings: Vec<String>,
+}
+
+impl TreePayload {
+    fn render(
+        &self,
+        names: &ProjectNames,
+        project_id: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        tree::format_tree(
+            &self.result,
+            names,
+            Some(project_id),
+            self.json,
+            self.cached,
+            self.as_of.clone(),
+            self.warnings.clone(),
+        )
+    }
+}
+
 enum ShowOutcome {
-    Rendered(String),
+    Ready(Box<ShowPayload>),
     Transferred(cadet_app::ResolvedTransfer),
 }
 
@@ -1346,7 +1400,7 @@ fn show_task(
     let report = match app.reconcile(now) {
         Ok(r) => r,
         Err(e) if allow_offline && e.is_unavailable() => {
-            return Ok(ShowOutcome::Rendered(show_task_cached(
+            return Ok(ShowOutcome::Ready(Box::new(load_show_task_cached(
                 names,
                 project,
                 app,
@@ -1354,7 +1408,7 @@ fn show_task(
                 json,
                 OfflineReason::from_app(&e),
                 stderr,
-            )?));
+            )?)));
         }
         Err(e) => return Err(reconcile_error(project, e)),
     };
@@ -1390,23 +1444,21 @@ fn show_task(
             }
         }
         let default_priority = project_default_priority(app);
-        Ok(ShowOutcome::Rendered(format_show(
-            names,
-            &t,
-            &default_priority,
-            &dependencies,
-            Some(&hierarchy),
+        Ok(ShowOutcome::Ready(Box::new(ShowPayload {
+            task: t,
+            default_priority,
+            dependencies,
+            hierarchy,
             json,
-            false,
-            None,
+            cached: false,
+            as_of: None,
             warnings,
-            None,
-        )?))
+        })))
     })();
     match online {
         Ok(outcome) => Ok(outcome),
         Err(e) if allow_offline && is_unavailable_err(&*e) => {
-            Ok(ShowOutcome::Rendered(show_task_cached(
+            Ok(ShowOutcome::Ready(Box::new(load_show_task_cached(
                 names,
                 project,
                 app,
@@ -1414,13 +1466,13 @@ fn show_task(
                 json,
                 OfflineReason::from_err(&*e),
                 stderr,
-            )?))
+            )?)))
         }
         Err(e) => Err(e),
     }
 }
 
-fn show_task_cached(
+fn load_show_task_cached(
     names: &ProjectNames,
     project: &Project,
     app: &App,
@@ -1428,7 +1480,7 @@ fn show_task_cached(
     json: bool,
     reason: OfflineReason,
     stderr: &mut Vec<String>,
-) -> Result<String, Box<dyn std::error::Error>> {
+) -> Result<ShowPayload, Box<dyn std::error::Error>> {
     let reason_text = match &reason {
         OfflineReason::Unreachable(s) | OfflineReason::ProjectUnavailable(s) => s.as_str(),
         OfflineReason::BusyLock => "project is in use by another Cadet command",
@@ -1456,22 +1508,33 @@ fn show_task_cached(
     if let Some(as_of_ms) = offline_as_of {
         collect_offline_warning(project, as_of_ms, false, reason, stderr);
     }
-    let (t, default_priority, dependencies, hierarchy, as_of_ms) = loaded?;
+    let (task, default_priority, dependencies, hierarchy, as_of_ms) = loaded?;
     for w in &hierarchy.warnings {
         collect_note(&format!("⚠ {w}"), stderr);
     }
-    format_show(
-        names,
-        &t,
-        &default_priority,
-        &dependencies,
-        Some(&hierarchy),
+    let warnings = hierarchy.warnings.clone();
+    Ok(ShowPayload {
+        task,
+        default_priority,
+        dependencies,
+        hierarchy,
         json,
-        true,
-        as_of_ms.and_then(rfc3339_ms),
-        hierarchy.warnings.clone(),
-        None,
-    )
+        cached: true,
+        as_of: as_of_ms.and_then(rfc3339_ms),
+        warnings,
+    })
+}
+
+fn show_task_cached(
+    names: &ProjectNames,
+    project: &Project,
+    app: &App,
+    raw_key: &str,
+    json: bool,
+    reason: OfflineReason,
+    stderr: &mut Vec<String>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    load_show_task_cached(names, project, app, raw_key, json, reason, stderr)?.render(names)
 }
 
 fn render_transferred_show(
@@ -1564,7 +1627,7 @@ fn render_transferred_show(
                 .into());
             };
             enum RemoteHopOutcome {
-                Rendered(String),
+                Ready(Box<ShowPayload>),
                 Follow(cadet_app::ResolvedTransfer),
                 Missing,
             }
@@ -1586,18 +1649,16 @@ fn render_transferred_show(
                         }
                     }
                     let default_priority = project_default_priority(&app);
-                    return Ok(RemoteHopOutcome::Rendered(format_show(
-                        &ProjectNames::new(reg, &target_id),
-                        &live,
-                        &default_priority,
-                        &deps,
-                        Some(&hierarchy),
+                    return Ok(RemoteHopOutcome::Ready(Box::new(ShowPayload {
+                        task: live,
+                        default_priority,
+                        dependencies: deps,
+                        hierarchy,
                         json,
-                        false,
-                        None,
+                        cached: false,
+                        as_of: None,
                         warnings,
-                        Some((&from_names, &resolved.from_key)),
-                    )?));
+                    })));
                 }
                 if let Some(mut further) = app.resolve_transferred_key(&target_key)?
                     && further.uid == resolved.uid
@@ -1611,7 +1672,19 @@ fn render_transferred_show(
             drop(lock);
             output::write_stderr_lines(&stderr);
             match res {
-                Ok(RemoteHopOutcome::Rendered(stdout)) => {
+                Ok(RemoteHopOutcome::Ready(payload)) => {
+                    let stdout = format_show(
+                        &ProjectNames::new(reg, &target_id),
+                        &payload.task,
+                        &payload.default_priority,
+                        &payload.dependencies,
+                        Some(&payload.hierarchy),
+                        payload.json,
+                        payload.cached,
+                        payload.as_of,
+                        payload.warnings,
+                        Some((&from_names, &resolved.from_key)),
+                    )?;
                     output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None))
                 }
                 Ok(RemoteHopOutcome::Follow(further)) => {
@@ -2151,12 +2224,12 @@ fn tree_task(
     now: i64,
     json: bool,
     stderr: &mut Vec<String>,
-) -> Result<String, Box<dyn std::error::Error>> {
+) -> Result<TreePayload, Box<dyn std::error::Error>> {
     let allow_offline = project.backend == BackendKind::Remote;
     let report = match app.reconcile(now) {
         Ok(r) => r,
         Err(e) if allow_offline && e.is_unavailable() => {
-            return tree_task_cached(
+            return load_tree_task_cached(
                 names,
                 project,
                 app,
@@ -2173,25 +2246,23 @@ fn tree_task(
     check_fresh_remote_prefix(names, project, app, prefix_assumed_keys)?;
     let warnings = collect_reconcile_warnings(&report, stderr);
     collect_warnings(app, stderr);
-    let online = (|| -> Result<String, Box<dyn std::error::Error>> {
+    let online = (|| -> Result<TreePayload, Box<dyn std::error::Error>> {
         let root_key = raw_key.map(|k| parse_key(reg, app, names, k)).transpose()?;
         let result = app.build_tree(root_key.as_ref(), all, all_projects)?;
         for w in &result.warnings {
             collect_note(&format!("⚠ {w}"), stderr);
         }
-        tree::format_tree(
-            &result,
-            names,
-            Some(&project.id),
+        Ok(TreePayload {
+            result,
             json,
-            false,
-            None,
+            cached: false,
+            as_of: None,
             warnings,
-        )
+        })
     })();
     match online {
-        Ok(out) => Ok(out),
-        Err(e) if allow_offline && is_unavailable_err(&*e) => tree_task_cached(
+        Ok(payload) => Ok(payload),
+        Err(e) if allow_offline && is_unavailable_err(&*e) => load_tree_task_cached(
             names,
             project,
             app,
@@ -2207,7 +2278,7 @@ fn tree_task(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tree_task_cached(
+fn load_tree_task_cached(
     names: &ProjectNames,
     project: &Project,
     app: &App,
@@ -2217,7 +2288,7 @@ fn tree_task_cached(
     json: bool,
     reason: OfflineReason,
     stderr: &mut Vec<String>,
-) -> Result<String, Box<dyn std::error::Error>> {
+) -> Result<TreePayload, Box<dyn std::error::Error>> {
     let reason_text = match &reason {
         OfflineReason::Unreachable(s) | OfflineReason::ProjectUnavailable(s) => s.as_str(),
         OfflineReason::BusyLock => "project is in use by another Cadet command",
@@ -2242,15 +2313,39 @@ fn tree_task_cached(
     for w in &result.warnings {
         collect_note(&format!("⚠ {w}"), stderr);
     }
-    tree::format_tree(
-        &result,
-        names,
-        Some(&project.id),
+    Ok(TreePayload {
+        result,
         json,
-        true,
-        as_of_ms.and_then(rfc3339_ms),
-        Vec::new(),
-    )
+        cached: true,
+        as_of: as_of_ms.and_then(rfc3339_ms),
+        warnings: Vec::new(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tree_task_cached(
+    names: &ProjectNames,
+    project: &Project,
+    app: &App,
+    raw_key: Option<&str>,
+    all: bool,
+    all_projects: bool,
+    json: bool,
+    reason: OfflineReason,
+    stderr: &mut Vec<String>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    load_tree_task_cached(
+        names,
+        project,
+        app,
+        raw_key,
+        all,
+        all_projects,
+        json,
+        reason,
+        stderr,
+    )?
+    .render(names, &project.id)
 }
 
 fn tree_all_projects(
@@ -2997,6 +3092,12 @@ struct CommandOutput {
 
 enum LockedOutcome {
     Done(CommandOutput),
+    List {
+        tasks: Box<ListedTasks>,
+        json: bool,
+    },
+    Show(Box<ShowPayload>),
+    Tree(Box<TreePayload>),
     ShowTransferred {
         resolved: cadet_app::ResolvedTransfer,
         json: bool,
@@ -4050,13 +4151,10 @@ fn run_in_project(
                     };
                     let tasks =
                         list_project(project, app, &options, today(now)?, now, false, stderr)?;
-                    let stdout = format_list(names, &tasks, json)?;
-                    return Ok(LockedOutcome::Done(CommandOutput {
-                        stdout,
-                        post_stderr: Vec::new(),
-                        saved_notice: None,
-                        error: None,
-                    }));
+                    return Ok(LockedOutcome::List {
+                        tasks: Box::new(tasks),
+                        json,
+                    });
                 }
                 Prepared::Other(Cmd::Show { key, json }) => {
                     match show_task(
@@ -4071,13 +4169,8 @@ fn run_in_project(
                         },
                         stderr,
                     )? {
-                        ShowOutcome::Rendered(stdout) => {
-                            return Ok(LockedOutcome::Done(CommandOutput {
-                                stdout,
-                                post_stderr: Vec::new(),
-                                saved_notice: None,
-                                error: None,
-                            }));
+                        ShowOutcome::Ready(payload) => {
+                            return Ok(LockedOutcome::Show(payload));
                         }
                         ShowOutcome::Transferred(resolved) => {
                             return Ok(LockedOutcome::ShowTransferred { resolved, json });
@@ -4090,7 +4183,7 @@ fn run_in_project(
                     all_projects,
                     json,
                 }) => {
-                    let stdout = tree_task(
+                    let payload = tree_task(
                         reg,
                         names,
                         project,
@@ -4103,12 +4196,7 @@ fn run_in_project(
                         json,
                         stderr,
                     )?;
-                    return Ok(LockedOutcome::Done(CommandOutput {
-                        stdout,
-                        post_stderr: Vec::new(),
-                        saved_notice: None,
-                        error: None,
-                    }));
+                    return Ok(LockedOutcome::Tree(Box::new(payload)));
                 }
                 _ => {}
             }
@@ -5052,6 +5140,24 @@ fn run_in_project(
             if let Some(err) = out.error {
                 return Err(err);
             }
+        }
+        LockedOutcome::List { tasks, json } => {
+            let stdout = format_list(names, &tasks, json)?;
+            let res = output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None));
+            output::write_stderr_lines(&trailing_warnings);
+            return res;
+        }
+        LockedOutcome::Show(payload) => {
+            let stdout = payload.render(names)?;
+            let res = output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None));
+            output::write_stderr_lines(&trailing_warnings);
+            return res;
+        }
+        LockedOutcome::Tree(payload) => {
+            let stdout = payload.render(names, &project.id)?;
+            let res = output::write_stdout(&stdout).map_err(|e| output::stdout_write_error(e, None));
+            output::write_stderr_lines(&trailing_warnings);
+            return res;
         }
         LockedOutcome::ShowTransferred { resolved, json } => {
             output::write_stderr_lines(&trailing_warnings);

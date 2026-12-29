@@ -1385,6 +1385,15 @@ impl App {
         statuses
     }
 
+    fn read_dependency_snapshot(&self) -> Result<DependencySnapshot, AppError> {
+        if let Some((snap, tasks)) = self.peek_cached_dependency_snapshot()
+            && snap.complete
+        {
+            return self.dependency_snapshot_from(snap, tasks);
+        }
+        self.dependency_snapshot()
+    }
+
     pub fn list_dependencies(
         &self,
         tasks: &mut Vec<TaskSummary>,
@@ -1393,7 +1402,7 @@ impl App {
         if !eligible && tasks.iter().all(|task| task.depends_on.is_empty()) {
             return Ok(BTreeMap::new());
         }
-        let mut snapshot = self.dependency_snapshot()?;
+        let mut snapshot = self.read_dependency_snapshot()?;
         if eligible && !snapshot.complete {
             return Err(AppError::Dependency(format!(
                 "cannot check prerequisites from an incomplete project snapshot{}",
@@ -1447,7 +1456,7 @@ impl App {
         if task.depends_on.is_empty() {
             return Ok(Vec::new());
         }
-        let mut snapshot = self.dependency_snapshot()?;
+        let mut snapshot = self.read_dependency_snapshot()?;
         self.populate_foreign(&mut snapshot, &task.depends_on);
         let cfg = self.backend.load_project()?;
         Ok(Self::task_dependencies_with(task, &snapshot, &cfg))

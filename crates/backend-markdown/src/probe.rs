@@ -35,6 +35,45 @@ pub enum Probe {
 /// whole truncated window for `state:`" would misclassify a note whose
 /// frontmatter is followed by prose that happens to contain a
 /// `state:`-shaped line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProbeRead {
+    Task(String),
+    NotATask,
+    NotMaterialised,
+    InvalidUtf8,
+}
+
+pub(crate) fn probe_and_read(path: &Path) -> io::Result<ProbeRead> {
+    if is_placeholder(path)? {
+        return Ok(ProbeRead::NotMaterialised);
+    }
+    let mut buf = vec![0u8; PROBE_BYTES];
+    let mut f = File::open(path)?;
+    let n = f.read(&mut buf)?;
+    buf.truncate(n);
+    let head = String::from_utf8_lossy(&buf);
+    let lines = split_lines(&head);
+    if lines.is_empty() || lines[0].0 != "---" {
+        return Ok(ProbeRead::NotATask);
+    }
+    let head_state = has_top_level_key(&lines, "state");
+    if head_state == Some(false) {
+        return Ok(ProbeRead::NotATask);
+    }
+    f.read_to_end(&mut buf)?;
+    let raw = match String::from_utf8(buf) {
+        Ok(raw) => raw,
+        Err(_) => return Ok(ProbeRead::InvalidUtf8),
+    };
+    if head_state.is_none() {
+        let full_lines = split_lines(&raw);
+        if !has_top_level_key(&full_lines, "state").unwrap_or(false) {
+            return Ok(ProbeRead::NotATask);
+        }
+    }
+    Ok(ProbeRead::Task(raw))
+}
+
 pub fn probe(path: &Path) -> io::Result<Probe> {
     if is_placeholder(path)? {
         return Ok(Probe::NotMaterialised);

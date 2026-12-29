@@ -60,6 +60,11 @@ impl App {
         if let Some(err) = self.unreadable_task_error(uid)? {
             return Err(err);
         }
+        if let Some(path) = self.index.entry_path(&self.project, uid)?
+            && let Some(task) = self.backend.get_at(path, uid.clone())?
+        {
+            return Ok(Some(task));
+        }
         let files = self.stored(vec![uid.clone()])?.remove(uid);
         Ok(files.and_then(|files| files.into_iter().next().map(|file| file.task)))
     }

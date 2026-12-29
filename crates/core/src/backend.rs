@@ -155,6 +155,9 @@ pub trait Backend {
     fn save_project(&self, cfg: ProjectConfig) -> Result<(), BackendError>;
 
     fn get(&self, uid: TaskUid) -> Result<Option<Task>, BackendError>;
+    fn get_at(&self, _path: String, _uid: TaskUid) -> Result<Option<Task>, BackendError> {
+        Ok(None)
+    }
     fn raw_priority(&self, uid: TaskUid) -> Result<Option<Option<String>>, BackendError> {
         Ok(self
             .get(uid)?

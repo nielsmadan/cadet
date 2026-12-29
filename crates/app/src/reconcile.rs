@@ -1068,25 +1068,28 @@ impl App {
             && cache_matches(parsed.len(), parsed.values(), &cached_by_uid, None)
         {
             self.sync_persisted_high_water_in_reconcile(effective_hw, live_max, persisted_hw)?;
-            self.index.commit_snapshot(
-                &self.project,
-                SnapshotCommit {
-                    clear_pending: false,
-                    high_water: None,
-                    entries: None,
-                    tasks: None,
-                    observed_tasks: None,
-                    reap_live_paths: None,
-                    config_toml: &cfg_toml,
-                    cursor: snap_cursor.as_ref(),
-                    hierarchy: self.hierarchy_for_cache(snap.complete)?,
-                },
-            )?;
-            if snap.observed.iter().any(|o| o.unsafe_dependency_target)
-                || parsed.values().any(|task| !task.depends_on.is_empty())
+            let hierarchy = self.hierarchy_for_cache(snap.complete)?;
+            if self.index.cached_project_config(&self.project)?.as_deref()
+                != Some(cfg_toml.as_str())
+                || self.index.cursor(&self.project)? != snap_cursor
+                || self.index.cached_hierarchy(&self.project)? != hierarchy
             {
-                self.store_cached_dependency_snapshot(snap, parsed);
+                self.index.commit_snapshot(
+                    &self.project,
+                    SnapshotCommit {
+                        clear_pending: false,
+                        high_water: None,
+                        entries: None,
+                        tasks: None,
+                        observed_tasks: None,
+                        reap_live_paths: None,
+                        config_toml: &cfg_toml,
+                        cursor: snap_cursor.as_ref(),
+                        hierarchy,
+                    },
+                )?;
             }
+            self.store_cached_dependency_snapshot(snap, parsed);
             return Ok(ReconcileReport::default());
         }
         let has_duplicate_uid = {
@@ -1796,6 +1799,58 @@ impl App {
         let floor_hw = max_transferred.max(persisted_hw.unwrap_or(0));
         if floor_hw > 0 {
             self.index.bump_high_water(&self.project, floor_hw)?;
+        }
+        if upserts.is_empty() && deletes.is_empty() {
+            let final_hw = self.index.high_water(&self.project)?.max(floor_hw);
+            if final_hw > 0 && !persisted_hw.is_some_and(|p| p >= final_hw) {
+                let cached_max = self
+                    .index
+                    .list_cached_entries(&self.project)?
+                    .into_iter()
+                    .map(|entry| entry.task.key)
+                    .filter(|k| k.prefix == prefix)
+                    .map(|k| k.number)
+                    .chain((max_transferred > 0).then_some(max_transferred))
+                    .max()
+                    .unwrap_or(0);
+                let effective_hw = final_hw.max(cached_max);
+                if effective_hw > final_hw {
+                    self.index.bump_high_water(&self.project, effective_hw)?;
+                }
+                self.sync_persisted_high_water_in_reconcile(
+                    effective_hw,
+                    cached_max,
+                    persisted_hw,
+                )?;
+            }
+            let hierarchy = self.hierarchy_for_cache(true)?;
+            let needs_commit = self.index.cached_project_config(&self.project)?.as_deref()
+                != Some(cfg_toml.as_str())
+                || self.index.cursor(&self.project)?.as_ref() != Some(&cursor)
+                || self.index.cached_hierarchy(&self.project)? != hierarchy
+                || !self.index.view(&self.project)?.pending_deletions.is_empty();
+            if needs_commit {
+                self.index.commit_delta(
+                    &self.project,
+                    DeltaCommit {
+                        deletes: &[],
+                        settled_renumbers: &[],
+                        high_water: None,
+                        clear_pending_deletions: &[],
+                        entries: &[],
+                        forget_tasks: &[],
+                        upsert_tasks: &[],
+                        config_toml: &cfg_toml,
+                        cursor: Some(&cursor),
+                        hierarchy,
+                    },
+                )?;
+            }
+            self.cache_complete.store(
+                self.backend.has_authoritative_snapshots(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            return Ok(ReconcileReport::default());
         }
         let mut high_water_warned = false;
         let mut report = ReconcileReport {
