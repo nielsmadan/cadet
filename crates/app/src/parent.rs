@@ -172,6 +172,13 @@ fn build_multi_project_graph(
 
 type LocalParentScan = (Vec<Task>, Vec<(String, TaskUid)>, bool, String);
 
+struct CloseSubTasksOptions {
+    force: bool,
+    on_server: bool,
+    show_force_hint: bool,
+    pre_scanned_local: Option<LocalParentScan>,
+}
+
 struct PeerProjectData {
     id: String,
     states: Vec<String>,
@@ -265,7 +272,7 @@ fn close_force_command(app: &App, parent_key: &TaskKey, to_state: &str) -> Strin
 
 fn format_open_sub_tasks_error(
     parent_key: &TaskKey,
-    force_cmd: &str,
+    force_cmd: Option<&str>,
     served_open: &[String],
     has_unserved_open: bool,
 ) -> String {
@@ -276,19 +283,19 @@ fn format_open_sub_tasks_error(
     if has_unserved_open {
         parts.push("open sub-task(s) in another project not shared by this server".to_string());
     }
+    let hint = force_cmd
+        .map(|cmd| format!(" — run `{cmd}` to close anyway"))
+        .unwrap_or_default();
     if served_open.is_empty() && has_unserved_open {
-        format!(
-            "cannot close {parent_key}: {} — run `{force_cmd}` to close anyway",
-            parts.join(", ")
-        )
+        format!("cannot close {parent_key}: {}{hint}", parts.join(", "))
     } else if has_unserved_open {
         format!(
-            "cannot close {parent_key}: open sub-task(s): {} — run `{force_cmd}` to close anyway",
+            "cannot close {parent_key}: open sub-task(s): {}{hint}",
             parts.join(", ")
         )
     } else {
         format!(
-            "cannot close {parent_key}: {} open sub-task(s): {} — run `{force_cmd}` to close anyway",
+            "cannot close {parent_key}: {} open sub-task(s): {}{hint}",
             served_open.len(),
             parts.join(", ")
         )
@@ -1327,6 +1334,42 @@ impl App {
         cfg: &ProjectConfig,
         on_server: bool,
     ) -> Result<(), AppError> {
+        self.check_close_sub_tasks_with_options(
+            tasks,
+            to_state,
+            cfg,
+            CloseSubTasksOptions {
+                force,
+                on_server,
+                show_force_hint: true,
+                pre_scanned_local: None,
+            },
+        )
+    }
+
+    fn check_close_sub_tasks_with_options(
+        &self,
+        tasks: &[Task],
+        to_state: &str,
+        cfg: &ProjectConfig,
+        opts: CloseSubTasksOptions,
+    ) -> Result<(), AppError> {
+        let CloseSubTasksOptions {
+            force,
+            on_server,
+            show_force_hint,
+            pre_scanned_local,
+        } = opts;
+        let force_hint = |key: &TaskKey| {
+            if show_force_hint {
+                format!(
+                    " — run `{}` to close anyway",
+                    close_force_command(self, key, to_state)
+                )
+            } else {
+                String::new()
+            }
+        };
         if force || !cfg.workflow.terminal.iter().any(|s| s == to_state) {
             return Ok(());
         }
@@ -1370,7 +1413,10 @@ impl App {
         }
 
         let (local_tasks, local_unidentified_parents, local_complete, local_incomplete_suffix) =
-            self.fresh_local_parent_scan()?;
+            match pre_scanned_local {
+                Some(scan) => scan,
+                None => self.fresh_local_parent_scan()?,
+            };
         if !has_any_parents
             && local_unidentified_parents.is_empty()
             && !local_tasks.iter().any(|t| t.parent.is_some())
@@ -1468,11 +1514,10 @@ impl App {
                             if !snap.complete {
                                 if has_known_link {
                                     let key = self.display_key(&closing[0].key);
-                                    let force_cmd =
-                                        close_force_command(self, &closing[0].key, to_state);
+                                    let hint = force_hint(&closing[0].key);
                                     if on_server && !is_served {
                                         return Err(AppError::Refused(format!(
-                                            "cannot close {key}: cannot check sub-tasks in another project not shared by this server — run `{force_cmd}` to close anyway"
+                                            "cannot close {key}: cannot check sub-tasks in another project not shared by this server{hint}"
                                         )));
                                     }
                                     let suffix = if on_server {
@@ -1481,7 +1526,7 @@ impl App {
                                         snap.incomplete_suffix()
                                     };
                                     return Err(AppError::Refused(format!(
-                                        "cannot close {key}: project `{proj_id}` has incomplete files{suffix} — run `{force_cmd}` to close anyway"
+                                        "cannot close {key}: project `{proj_id}` has incomplete files{suffix}{hint}"
                                     )));
                                 } else if on_server && !is_served {
                                     self.warn(format!(
@@ -1503,20 +1548,19 @@ impl App {
                         Err(err) => {
                             if has_known_link {
                                 let key = self.display_key(&closing[0].key);
-                                let force_cmd =
-                                    close_force_command(self, &closing[0].key, to_state);
+                                let hint = force_hint(&closing[0].key);
                                 if on_server && !is_served {
                                     return Err(AppError::Refused(format!(
-                                        "cannot close {key}: cannot check sub-tasks in another project not shared by this server — run `{force_cmd}` to close anyway"
+                                        "cannot close {key}: cannot check sub-tasks in another project not shared by this server{hint}"
                                     )));
                                 }
                                 if on_server {
                                     return Err(AppError::Refused(format!(
-                                        "cannot close {key}: project `{proj_id}` cannot be read — run `{force_cmd}` to close anyway"
+                                        "cannot close {key}: project `{proj_id}` cannot be read{hint}"
                                     )));
                                 }
                                 return Err(AppError::Refused(format!(
-                                    "cannot close {key}: project `{proj_id}` cannot be read ({err}) — run `{force_cmd}` to close anyway"
+                                    "cannot close {key}: project `{proj_id}` cannot be read ({err}){hint}"
                                 )));
                             } else if on_server && !is_served {
                                 self.warn(format!(
@@ -1581,23 +1625,25 @@ impl App {
             }
 
             if !served_open.is_empty() || has_unserved_open {
+                let force_cmd =
+                    show_force_hint.then(|| close_force_command(self, &task.key, to_state));
                 return Err(AppError::Refused(format_open_sub_tasks_error(
                     &self.display_key(&task.key),
-                    &close_force_command(self, &task.key, to_state),
+                    force_cmd.as_deref(),
                     &served_open,
                     has_unserved_open,
                 )));
             }
             if !local_complete && graph.counts(task.uid.as_str()).total > 0 {
                 let key = self.display_key(&task.key);
-                let force_cmd = close_force_command(self, &task.key, to_state);
+                let hint = force_hint(&task.key);
                 let suffix = if on_server {
                     String::new()
                 } else {
                     local_incomplete_suffix.clone()
                 };
                 return Err(AppError::Refused(format!(
-                    "cannot close {key}: incomplete project snapshot{suffix} — run `{force_cmd}` to close anyway"
+                    "cannot close {key}: incomplete project snapshot{suffix}{hint}"
                 )));
             }
         }
@@ -1610,12 +1656,27 @@ impl App {
         on_server: bool,
         preloaded_peers: Option<&[(ForeignProjectInfo, crate::ForeignProjectSnapshot)]>,
     ) -> Result<(), AppError> {
+        self.check_deletion_sub_tasks_inner(tasks, on_server, preloaded_peers, None)
+    }
+
+    fn check_deletion_sub_tasks_inner(
+        &self,
+        tasks: &[Task],
+        on_server: bool,
+        preloaded_peers: Option<&[(ForeignProjectInfo, crate::ForeignProjectSnapshot)]>,
+        pre_scanned: Option<(&Snapshot, &BTreeMap<String, Task>)>,
+    ) -> Result<(), AppError> {
         if tasks.is_empty() {
             return Ok(());
         }
         let deleting_uids: HashSet<&str> = tasks.iter().map(|t| t.uid.as_str()).collect();
         let (local_tasks, local_unidentified_parents, local_complete, local_incomplete_suffix) =
-            self.fresh_local_parent_scan()?;
+            match pre_scanned {
+                Some((snap, tasks_map)) => {
+                    self.local_parent_scan_from(snap.clone(), tasks_map.clone())?
+                }
+                None => self.fresh_local_parent_scan()?,
+            };
         if !local_complete {
             let suffix = if on_server {
                 String::new()
@@ -1698,6 +1759,55 @@ impl App {
             for (info, snap) in preloaded {
                 let unserved = on_server && !info.is_served;
                 record_peer_children(&info.id, unserved, snap, &mut children_by_parent);
+            }
+        } else if !self.backend.is_remote()
+            && let Some(reader) = &self.foreign_reader
+            && reader.source_name().is_none()
+        {
+            for info in reader.other_projects()? {
+                if !info.is_local || info.id == self.project {
+                    continue;
+                }
+                let unserved = on_server && !info.is_served;
+                let snap = match reader.read_project_fresh(&info.id) {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        let key = self.display_key(&tasks[0].key);
+                        if unserved {
+                            return Err(AppError::Refused(format!(
+                                "cannot delete {key}: cannot verify sub-tasks in another project not shared by this server"
+                            )));
+                        }
+                        if on_server {
+                            return Err(AppError::Refused(format!(
+                                "cannot delete {key}: project `{}` cannot be read — cannot verify sub-tasks",
+                                info.id
+                            )));
+                        }
+                        return Err(AppError::Refused(format!(
+                            "cannot delete {key}: project `{}` cannot be read ({err}) — cannot verify sub-tasks",
+                            info.id
+                        )));
+                    }
+                };
+                if !snap.complete {
+                    let key = self.display_key(&tasks[0].key);
+                    if unserved {
+                        return Err(AppError::Refused(format!(
+                            "cannot delete {key}: cannot verify sub-tasks in another project not shared by this server"
+                        )));
+                    }
+                    let suffix = if on_server {
+                        String::new()
+                    } else {
+                        snap.incomplete_suffix()
+                    };
+                    return Err(AppError::Refused(format!(
+                        "cannot delete {key}: project `{}` has incomplete files{suffix} — cannot verify sub-tasks",
+                        info.id
+                    )));
+                }
+                record_peer_children(&info.id, unserved, &snap, &mut children_by_parent);
             }
         }
 
@@ -1829,27 +1939,52 @@ impl App {
     }
 
     pub(crate) fn check_undo_hierarchy(&self, undo: &Undo) -> Result<(), AppError> {
+        self.check_undo_hierarchy_files(undo.files(), false, None, None)
+    }
+
+    pub(crate) fn check_undo_hierarchy_files<'a>(
+        &self,
+        files: impl Iterator<Item = (Option<&'a [u8]>, Option<&'a [u8]>)>,
+        on_server: bool,
+        preloaded_peers: Option<&[(ForeignProjectInfo, crate::ForeignProjectSnapshot)]>,
+        pre_scanned: Option<(&Snapshot, &BTreeMap<String, Task>)>,
+    ) -> Result<(), AppError> {
         let cfg = self.backend.load_project()?;
         let mut restored: BTreeMap<TaskUid, Option<TaskUid>> = BTreeMap::new();
+        let mut restored_states: BTreeMap<TaskUid, String> = BTreeMap::new();
+        let mut restored_from_absent: Vec<Task> = Vec::new();
         let mut changed_to_some: Vec<(TaskUid, TaskUid, String)> = Vec::new();
         let mut deleted_tasks: Vec<Task> = Vec::new();
+        let mut deleted_uids: HashSet<TaskUid> = HashSet::new();
         let mut closing_tasks: Vec<(Task, String)> = Vec::new();
 
-        for (next_bytes, now_bytes) in undo.files() {
+        for (next_bytes, now_bytes) in files {
             let now_fm = now_bytes
                 .and_then(|b| std::str::from_utf8(b).ok())
                 .and_then(parse_frontmatter);
             let next_fm = next_bytes
                 .and_then(|b| std::str::from_utf8(b).ok())
                 .and_then(parse_frontmatter);
-            if next_fm.is_none()
+            let now_uid = now_fm
+                .as_ref()
+                .and_then(|now| now.get("uid").and_then(TaskUid::parse));
+            let next_uid = next_fm
+                .as_ref()
+                .and_then(|next| next.get("uid").and_then(TaskUid::parse));
+            let removes_now = if on_server {
+                now_uid.is_some() && next_uid != now_uid
+            } else {
+                next_fm.is_none() && now_uid.is_some()
+            };
+            if removes_now
                 && let Some(now) = &now_fm
-                && let Some(uid) = now.get("uid").and_then(TaskUid::parse)
+                && let Some(uid) = now_uid
             {
                 let key = now
                     .get("key")
                     .and_then(TaskKey::parse)
                     .unwrap_or_else(|| TaskKey::new(cfg.prefix.clone(), 0));
+                deleted_uids.insert(uid.clone());
                 deleted_tasks.push(Task {
                     uid,
                     key,
@@ -1870,12 +2005,14 @@ impl App {
                     fields: BTreeMap::new(),
                     body: String::new(),
                 });
-                continue;
+                if next_fm.is_none() {
+                    continue;
+                }
             }
             let Some(fm) = next_fm else {
                 continue;
             };
-            let Some(uid) = fm.get("uid").and_then(TaskUid::parse) else {
+            let Some(uid) = next_uid else {
                 continue;
             };
             let next_parent = fm.parent_uid();
@@ -1889,63 +2026,154 @@ impl App {
                     .unwrap_or_else(|| uid.as_str().to_string());
                 changed_to_some.push((uid.clone(), p.clone(), key_label));
             }
-            if let (Some(now), Some(next_s)) = (&now_fm, fm.get("state"))
-                && let Some(now_s) = now.get("state")
-                && now_s != next_s
-                && !cfg.workflow.terminal.iter().any(|s| s == now_s)
-                && cfg.workflow.terminal.iter().any(|s| s == next_s)
-            {
-                let key = now
+            if let Some(next_s) = fm.get("state") {
+                restored_states.insert(uid.clone(), next_s.to_string());
+                if let Some(now) = &now_fm
+                    && let Some(now_s) = now.get("state")
+                    && now_s != next_s
+                    && !cfg.workflow.terminal.iter().any(|s| s == now_s)
+                    && cfg.workflow.terminal.iter().any(|s| s == next_s)
+                {
+                    let key = now
+                        .get("key")
+                        .and_then(TaskKey::parse)
+                        .or_else(|| fm.get("key").and_then(TaskKey::parse))
+                        .unwrap_or_else(|| TaskKey::new(cfg.prefix.clone(), 0));
+                    closing_tasks.push((
+                        Task {
+                            uid: uid.clone(),
+                            key,
+                            title: now.get("title").unwrap_or_default().to_string(),
+                            state: now_s.to_string(),
+                            created: jiff::Timestamp::UNIX_EPOCH,
+                            updated: jiff::Timestamp::UNIX_EPOCH,
+                            due: None,
+                            priority: Priority::default(),
+                            tags: Vec::new(),
+                            renumbered_from: None,
+                            possible_duplicate_of: None,
+                            depends_on: Vec::new(),
+                            parent: now_parent,
+                            fields: BTreeMap::new(),
+                            body: String::new(),
+                        },
+                        next_s.to_string(),
+                    ));
+                }
+            }
+            if now_fm.is_none() {
+                let key = fm
                     .get("key")
                     .and_then(TaskKey::parse)
-                    .or_else(|| fm.get("key").and_then(TaskKey::parse))
                     .unwrap_or_else(|| TaskKey::new(cfg.prefix.clone(), 0));
-                closing_tasks.push((
-                    Task {
-                        uid: uid.clone(),
-                        key,
-                        title: now.get("title").unwrap_or_default().to_string(),
-                        state: now_s.to_string(),
-                        created: jiff::Timestamp::UNIX_EPOCH,
-                        updated: jiff::Timestamp::UNIX_EPOCH,
-                        due: None,
-                        priority: Priority::default(),
-                        tags: Vec::new(),
-                        renumbered_from: None,
-                        possible_duplicate_of: None,
-                        depends_on: Vec::new(),
-                        parent: now_parent,
-                        fields: BTreeMap::new(),
-                        body: String::new(),
-                    },
-                    next_s.to_string(),
-                ));
+                restored_from_absent.push(Task {
+                    uid: uid.clone(),
+                    key,
+                    title: fm.get("title").unwrap_or_default().to_string(),
+                    state: fm.get("state").unwrap_or(&cfg.workflow.initial).to_string(),
+                    created: jiff::Timestamp::UNIX_EPOCH,
+                    updated: jiff::Timestamp::UNIX_EPOCH,
+                    due: None,
+                    priority: Priority::default(),
+                    tags: Vec::new(),
+                    renumbered_from: None,
+                    possible_duplicate_of: None,
+                    depends_on: Vec::new(),
+                    parent: next_parent.clone(),
+                    fields: BTreeMap::new(),
+                    body: String::new(),
+                });
             }
             restored.insert(uid, next_parent);
         }
 
         if !deleted_tasks.is_empty() {
-            self.check_undo_deletions(&deleted_tasks)?;
+            if on_server {
+                self.check_deletion_sub_tasks_inner(
+                    &deleted_tasks,
+                    true,
+                    preloaded_peers,
+                    pre_scanned,
+                )?;
+            } else {
+                self.check_undo_deletions(&deleted_tasks)?;
+            }
         }
         if !closing_tasks.is_empty() {
             let target_state = closing_tasks[0].1.clone();
             let batch: Vec<Task> = closing_tasks.into_iter().map(|(t, _)| t).collect();
-            self.check_close_sub_tasks(&batch, &target_state, false, &cfg, false)?;
+            let pre_scanned_local = if on_server {
+                let (mut local_tasks, local_unidentified, local_complete, local_suffix) =
+                    match pre_scanned {
+                        Some((snap, tasks_map)) => {
+                            self.local_parent_scan_from(snap.clone(), tasks_map.clone())?
+                        }
+                        None => self.fresh_local_parent_scan()?,
+                    };
+                local_tasks.retain(|t| !deleted_uids.contains(&t.uid));
+                let mut present_uids: HashSet<TaskUid> = HashSet::new();
+                for t in &mut local_tasks {
+                    present_uids.insert(t.uid.clone());
+                    if let Some(next_parent) = restored.get(&t.uid) {
+                        t.parent = next_parent.clone();
+                    }
+                    if let Some(next_state) = restored_states.get(&t.uid) {
+                        t.state = next_state.clone();
+                    }
+                }
+                for task in &restored_from_absent {
+                    if !present_uids.contains(&task.uid) {
+                        local_tasks.push(task.clone());
+                    }
+                }
+                Some((
+                    local_tasks,
+                    local_unidentified,
+                    local_complete,
+                    local_suffix,
+                ))
+            } else {
+                None
+            };
+            self.check_close_sub_tasks_with_options(
+                &batch,
+                &target_state,
+                &cfg,
+                CloseSubTasksOptions {
+                    force: false,
+                    on_server,
+                    show_force_hint: !on_server,
+                    pre_scanned_local,
+                },
+            )?;
         }
         if changed_to_some.is_empty() {
             return Ok(());
         }
 
-        let (local_tasks, _, local_complete, local_suffix) = self.fresh_local_parent_scan()?;
+        let (local_tasks, _, local_complete, local_suffix) = match pre_scanned {
+            Some((snap, tasks_map)) => {
+                self.local_parent_scan_from(snap.clone(), tasks_map.clone())?
+            }
+            None => self.fresh_local_parent_scan()?,
+        };
         if !local_complete {
+            let suffix = if on_server {
+                String::new()
+            } else {
+                local_suffix
+            };
             return Err(AppError::Refused(format!(
-                "cannot undo: project snapshot is incomplete{local_suffix} — cannot verify parent links"
+                "cannot undo: project snapshot is incomplete{suffix} — cannot verify parent links"
             )));
         }
 
         let mut local_uids: HashSet<TaskUid> = HashSet::new();
         let mut parent_map: HashMap<TaskUid, TaskUid> = HashMap::new();
         for t in &local_tasks {
+            if deleted_uids.contains(&t.uid) {
+                continue;
+            }
             local_uids.insert(t.uid.clone());
             if let Some(p) = &t.parent {
                 parent_map.insert(t.uid.clone(), p.clone());
@@ -1971,6 +2199,16 @@ impl App {
                 return Ok(());
             }
             *peers_loaded = true;
+            if let Some(preloaded) = preloaded_peers {
+                for (_, snap) in preloaded {
+                    for t in &snap.tasks {
+                        if let Some(p) = &t.parent {
+                            parent_map.entry(t.uid.clone()).or_insert_with(|| p.clone());
+                        }
+                    }
+                }
+                return Ok(());
+            }
             if let Some(reader) = &self.foreign_reader
                 && reader.source_name().is_none()
             {
@@ -1979,16 +2217,38 @@ impl App {
                         continue;
                     }
                     let snap = reader.read_project_fresh(&info.id).map_err(|e| {
-                        AppError::Refused(format!(
-                            "cannot undo: project `{}` cannot be read ({e}) — cannot verify parent links",
-                            info.id
-                        ))
+                        if on_server && !info.is_served {
+                            AppError::Refused(
+                                "cannot undo: another project on this server cannot be read — cannot verify parent links"
+                                    .into(),
+                            )
+                        } else if on_server {
+                            AppError::Refused(format!(
+                                "cannot undo: project `{}` cannot be read — cannot verify parent links",
+                                info.id
+                            ))
+                        } else {
+                            AppError::Refused(format!(
+                                "cannot undo: project `{}` cannot be read ({e}) — cannot verify parent links",
+                                info.id
+                            ))
+                        }
                     })?;
                     if !snap.complete {
-                        return Err(AppError::Refused(format!(
-                            "cannot undo: project `{}` has incomplete files{} — cannot verify parent links",
-                            info.id,
+                        if on_server && !info.is_served {
+                            return Err(AppError::Refused(
+                                "cannot undo: another project on this server has incomplete files — cannot verify parent links"
+                                    .into(),
+                            ));
+                        }
+                        let suffix = if on_server {
+                            String::new()
+                        } else {
                             snap.incomplete_suffix()
+                        };
+                        return Err(AppError::Refused(format!(
+                            "cannot undo: project `{}` has incomplete files{suffix} — cannot verify parent links",
+                            info.id
                         )));
                     }
                     for t in snap.tasks {
@@ -2266,6 +2526,14 @@ impl App {
             };
             (snapshot, tasks)
         };
+        self.local_parent_scan_from(snapshot, tasks)
+    }
+
+    fn local_parent_scan_from(
+        &self,
+        snapshot: Snapshot,
+        tasks: BTreeMap<String, Task>,
+    ) -> Result<LocalParentScan, AppError> {
         let cached = self.index.list_tasks(&self.project, true, &[])?;
         let keys: BTreeMap<_, _> = cached.iter().map(|t| (t.uid.as_str(), &t.key)).collect();
         let tasks = tasks
