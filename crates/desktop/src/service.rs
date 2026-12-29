@@ -362,9 +362,10 @@ impl ServiceError {
     }
 
     fn remote(problem: RemoteProblem) -> Self {
+        let may_be_saved = problem.may_be_saved;
         Self::Remote {
             problem,
-            may_be_saved: false,
+            may_be_saved,
         }
     }
 }
@@ -898,8 +899,10 @@ fn service_error(project: &Project, step: Step, err: AppError) -> ServiceError {
         && let AppError::Backend(cause) = &err
     {
         if let Some(problem) = RemoteProblem::from_backend(project, cause, step == Step::Project) {
+            let may_be_saved = problem.may_be_saved
+                || (step == Step::Write && problem.kind == ProblemKind::Unreachable);
             return ServiceError::Remote {
-                may_be_saved: step == Step::Write && problem.kind == ProblemKind::Unreachable,
+                may_be_saved,
                 problem,
             };
         }
@@ -4913,5 +4916,40 @@ mod tests {
                 "desktop edit on `{proj_id}` must preserve parent"
             );
         }
+    }
+
+    #[test]
+    fn remote_refresh_uncertain_write_marks_may_be_saved_without_saying_not_saved() {
+        let project = Project {
+            id: "work".into(),
+            path: None,
+            place: None,
+            backend: BackendKind::Remote,
+            url: Some("http://127.0.0.1:8080".into()),
+            remote_project: None,
+            token_env: None,
+            source: None,
+            dirs: Vec::new(),
+        };
+        let err = service_error(
+            &project,
+            Step::Project,
+            AppError::Backend(BackendError::WriteUncertain(
+                "HTTP 524; the change may have been saved — check with `cadet show WRK-2`".into(),
+            )),
+        );
+        assert!(
+            matches!(
+                err,
+                ServiceError::Remote {
+                    may_be_saved: true,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("may or may not have been saved"), "{text}");
+        assert!(!text.starts_with("Not saved,"), "{text}");
     }
 }

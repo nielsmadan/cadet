@@ -294,8 +294,24 @@ pub enum AppError {
         left: Vec<TaskKey>,
         cause: Box<AppError>,
     },
+    #[error("{cause}; duplicate-key renumbering already saved {} during refresh — check with `cadet ls`", keys(.renumbered))]
+    RefreshWriteFailed {
+        renumbered: Vec<TaskKey>,
+        cause: Box<AppError>,
+    },
     #[error("{key} was changed while you were editing it, and your edit also changed {}", .both.join(", "))]
     EditConflict { key: TaskKey, both: Vec<String> },
+}
+
+fn wrap_refresh_error(renumbered: Vec<TaskKey>, err: AppError) -> AppError {
+    if renumbered.is_empty() {
+        err
+    } else {
+        AppError::RefreshWriteFailed {
+            renumbered,
+            cause: Box::new(err),
+        }
+    }
 }
 
 fn keys(keys: &[TaskKey]) -> String {
@@ -1368,6 +1384,7 @@ impl App {
         }
         let mut updated_revs: std::collections::BTreeMap<TaskUid, Revision> =
             std::collections::BTreeMap::new();
+        let mut renumbered_keys: Vec<TaskKey> = Vec::new();
         for (i, change) in resolved.changes.iter().enumerate() {
             let Some(task) = parsed.get_mut(&change.path) else {
                 continue;
@@ -1390,14 +1407,20 @@ impl App {
                     );
                     break;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(wrap_refresh_error(renumbered_keys, err.into())),
             }
-            let rev = self.backend.put(
-                task.clone(),
-                Some(change.on_disk.clone()),
-                PutOptions::default(),
-            )?;
-            self.index.bump_high_water(&self.project, task.key.number)?;
+            let rev = self
+                .backend
+                .put(
+                    task.clone(),
+                    Some(change.on_disk.clone()),
+                    PutOptions::default(),
+                )
+                .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
+            renumbered_keys.push(task.key.clone());
+            self.index
+                .bump_high_water(&self.project, task.key.number)
+                .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
             updated_revs.insert(task.uid.clone(), rev);
             report.renumbered += 1;
         }
@@ -1414,12 +1437,14 @@ impl App {
                 first_seen_ms: known.get(&task.uid).copied().unwrap_or(now_ms),
             })
             .collect();
-        let (cached, hidden) = self.assemble_cache(
-            false,
-            parsed,
-            &std::collections::BTreeSet::new(),
-            std::iter::empty(),
-        )?;
+        let (cached, hidden) = self
+            .assemble_cache(
+                false,
+                parsed,
+                &std::collections::BTreeSet::new(),
+                std::iter::empty(),
+            )
+            .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err))?;
         report.held_from_list += hidden.len();
         for notice in hidden {
             self.warn(notice);
@@ -1438,20 +1463,25 @@ impl App {
         } else {
             None
         };
-        self.index.commit_snapshot(
-            &self.project,
-            SnapshotCommit {
-                clear_pending: true,
-                high_water,
-                entries: Some(&entries),
-                tasks: Some(&cached),
-                observed_tasks: None,
-                reap_live_paths: None,
-                config_toml: cfg_toml,
-                cursor,
-                hierarchy: self.hierarchy_for_cache(snap.complete && report.held_from_list == 0)?,
-            },
-        )?;
+        let hierarchy = self
+            .hierarchy_for_cache(snap.complete && report.held_from_list == 0)
+            .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err))?;
+        self.index
+            .commit_snapshot(
+                &self.project,
+                SnapshotCommit {
+                    clear_pending: true,
+                    high_water,
+                    entries: Some(&entries),
+                    tasks: Some(&cached),
+                    observed_tasks: None,
+                    reap_live_paths: None,
+                    config_toml: cfg_toml,
+                    cursor,
+                    hierarchy,
+                },
+            )
+            .map_err(|err| wrap_refresh_error(renumbered_keys, err.into()))?;
         self.cache_complete.store(
             !resolved.refused() && report.held_from_list == 0,
             std::sync::atomic::Ordering::Relaxed,
@@ -1543,6 +1573,7 @@ impl App {
         let needed = colliding.len() as u64;
         let held_back = needed > u64::from(u32::MAX - floor);
 
+        let mut renumbered_keys: Vec<TaskKey> = Vec::new();
         if held_back {
             // A held row has to leave `parsed`, not merely keep its key: this
             // arm hands `assemble_cache` an empty `previously_cached`, so the
@@ -1587,14 +1618,19 @@ impl App {
                         remote_exhausted = true;
                         break;
                     }
-                    Err(err) => return Err(err.into()),
+                    Err(err) => return Err(wrap_refresh_error(renumbered_keys, err.into())),
                 }
-                self.backend.put(
-                    task.clone(),
-                    Some(change.on_disk.clone()),
-                    PutOptions::default(),
-                )?;
-                self.index.bump_high_water(&self.project, task.key.number)?;
+                self.backend
+                    .put(
+                        task.clone(),
+                        Some(change.on_disk.clone()),
+                        PutOptions::default(),
+                    )
+                    .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
+                renumbered_keys.push(task.key.clone());
+                self.index
+                    .bump_high_water(&self.project, task.key.number)
+                    .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
                 next = next.max(task.key.number);
                 report.renumbered += 1;
             }
@@ -1624,13 +1660,17 @@ impl App {
                             );
                             break;
                         }
-                        Err(err) => return Err(err),
+                        Err(err) => return Err(wrap_refresh_error(renumbered_keys, err)),
                     };
                     task.renumbered_from = Some(task.key.clone());
                     task.key = TaskKey::new(prefix.to_string(), next);
                     self.backend
-                        .put(task.clone(), Some(on_disk), PutOptions::default())?;
-                    self.index.bump_high_water(&self.project, next)?;
+                        .put(task.clone(), Some(on_disk), PutOptions::default())
+                        .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
+                    renumbered_keys.push(task.key.clone());
+                    self.index
+                        .bump_high_water(&self.project, next)
+                        .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
                     report.renumbered += 1;
                 }
             }
@@ -1654,7 +1694,8 @@ impl App {
         // Read before commit_delta mutates entries, or every upsert would already look known.
         let known: std::collections::BTreeSet<TaskUid> = self
             .index
-            .view(&self.project)?
+            .view(&self.project)
+            .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?
             .entries
             .into_iter()
             .map(|e| e.uid)
@@ -1687,12 +1728,14 @@ impl App {
         // says what changed and the rest of the cache is left standing — so
         // the `complete` flag and the observed-uid set have nothing to gate
         // and are passed at their most conservative.
-        let (swept, hidden) = self.assemble_cache(
-            false,
-            parsed,
-            &std::collections::BTreeSet::new(),
-            std::iter::empty(),
-        )?;
+        let (swept, hidden) = self
+            .assemble_cache(
+                false,
+                parsed,
+                &std::collections::BTreeSet::new(),
+                std::iter::empty(),
+            )
+            .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err))?;
         report.held_from_list += hidden.len();
         for notice in hidden {
             self.warn(notice);
@@ -1713,23 +1756,26 @@ impl App {
         } else {
             None
         };
-        self.index.commit_delta(
-            &self.project,
-            DeltaCommit {
-                deletes: &deletes,
-                settled_renumbers: &resolved.settled,
-                high_water,
-                clear_pending_deletions: &clear_pending_deletions,
-                entries: &entries,
-                forget_tasks: &forget,
-                upsert_tasks: &swept,
-                config_toml: &cfg_toml,
-                cursor: next_cursor,
-                hierarchy: self.hierarchy_for_cache(
-                    !held_back && !resolved.refused() && report.held_from_list == 0,
-                )?,
-            },
-        )?;
+        let hierarchy = self
+            .hierarchy_for_cache(!held_back && !resolved.refused() && report.held_from_list == 0)
+            .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err))?;
+        self.index
+            .commit_delta(
+                &self.project,
+                DeltaCommit {
+                    deletes: &deletes,
+                    settled_renumbers: &resolved.settled,
+                    high_water,
+                    clear_pending_deletions: &clear_pending_deletions,
+                    entries: &entries,
+                    forget_tasks: &forget,
+                    upsert_tasks: &swept,
+                    config_toml: &cfg_toml,
+                    cursor: next_cursor,
+                    hierarchy,
+                },
+            )
+            .map_err(|err| wrap_refresh_error(renumbered_keys, err.into()))?;
         self.cache_complete.store(
             self.backend.has_authoritative_snapshots()
                 && !held_back

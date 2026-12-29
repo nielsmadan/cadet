@@ -49,7 +49,7 @@ impl From<IndexError> for SourceError {
 impl SourceError {
     pub fn from_backend(source: &str, err: &BackendError) -> Self {
         match err {
-            BackendError::Unavailable(reason) => {
+            BackendError::Unavailable(reason) | BackendError::WriteUncertain(reason) => {
                 Self::Unreachable(format!("source `{source}` is unreachable: {reason}"))
             }
             BackendError::ProjectUnavailable(reason) => {
