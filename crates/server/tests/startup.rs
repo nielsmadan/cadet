@@ -514,12 +514,10 @@ fn sigterm_stops_within_grace_with_a_half_sent_request_open() {
         rest
     });
 
-    let health = get_healthz(addr);
-    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
-
     let mut stalled = std::net::TcpStream::connect(addr).unwrap();
     stalled.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
-    std::thread::sleep(Duration::from_millis(100));
+    let health = get_healthz(addr);
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
 
     let started = Instant::now();
     send_sigterm(child.0.id());
@@ -568,4 +566,109 @@ fn sigterm_exits_promptly_after_normal_request_completes() {
         elapsed < Duration::from_secs(3),
         "idle shutdown took too long: {elapsed:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn three_hundred_half_open_connections_do_not_block_healthz() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    use std::io::Write;
+    use std::time::Duration;
+
+    let current = getrlimit(Resource::Nofile);
+    if current.maximum.is_some_and(|max| max < 512) {
+        return;
+    }
+    if current.current.is_some_and(|soft| soft < 512) {
+        let desired = current.maximum.map_or(1024, |max| 1024u64.min(max));
+        if setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(desired),
+                maximum: current.maximum,
+            },
+        )
+        .is_err()
+        {
+            return;
+        }
+    }
+
+    let machine = Machine::new();
+    let db = machine.path("half-open.db");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.env_clear()
+        .env("CADET_HOME", machine.path("home"))
+        .env("CADET_SERVER_TOKEN", "startup-test-token")
+        .env("NO_COLOR", "1")
+        .current_dir(machine.path("cwd"))
+        .args([
+            "-c",
+            "ulimit -Sn 256 && exec \"$@\"",
+            "_",
+            env!("CARGO_BIN_EXE_cadet-server"),
+            "--db",
+            db.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = ChildGuard(cmd.spawn().unwrap());
+    let log = log_until_listening(&mut child.0);
+    assert!(
+        log.contains("raised open-file soft limit"),
+        "expected server to raise soft limit from 256:\n{log}"
+    );
+    let addr = listening_address(&log);
+    let initial = get_healthz(addr);
+    assert!(initial.starts_with("HTTP/1.1 200"), "{initial}");
+
+    let mut half_open = Vec::with_capacity(300);
+    for _ in 0..300 {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+        half_open.push(stream);
+    }
+
+    let mut health = std::net::TcpStream::connect(addr).unwrap();
+    health
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        health,
+        "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut health_resp = String::new();
+    health.read_to_string(&mut health_resp).unwrap();
+    assert!(
+        health_resp.starts_with("HTTP/1.1 200"),
+        "healthz failed under 300 half-open connections: {health_resp}"
+    );
+
+    let body = r#"{"id":"qa","config_toml":"[project]\nid = \"qa\"\nname = \"QA\"\nprefix = \"QA\"\n\n[workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"}"#;
+    let mut create = std::net::TcpStream::connect(addr).unwrap();
+    create
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        create,
+        "POST /v1/projects HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer startup-test-token\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut create_resp = String::new();
+    create.read_to_string(&mut create_resp).unwrap();
+    assert!(
+        create_resp.starts_with("HTTP/1.1 201"),
+        "write failed under 300 half-open connections: {create_resp}"
+    );
+
+    drop(half_open);
+    send_sigterm(child.0.id());
+    let status = wait_for_exit(&mut child.0, Duration::from_secs(4));
+    assert!(status.success(), "exit={status}");
 }
