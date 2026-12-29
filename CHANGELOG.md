@@ -4,6 +4,97 @@
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.2.0 - 2026-12-29
+
+### Features
+
+- Add task prerequisites (#6)
+- Expose updated timestamps in list JSON
+- Add self-hosted cadet-server backend and remote CLI sync
+- Serve this machine's configured projects from cadet-server
+- Add gpui desktop app with gpui-shortcutkit
+- Minor UI improvements
+- Add sources for projects served by another Cadet
+- Show and edit tasks from sources in the desktop app
+- Add doctor accept-missing and name missing tasks (#36)
+- Add --body-file to add and edit (#38)
+- Merge external editor saves in desktop app (#39)
+- Commands waiting for the same project take turns in the order they arrived (#43)
+- Refuse a key prefix that another project already uses (#44)
+- Support cross-project task prerequisites (#45)
+- Link tasks across projects of a source and in the desktop app (#46)
+- Move tasks to another project with cadet transfer (#47)
+- Move tasks to a project on another machine (#48)
+- Find a task's project from its key in every command (#49)
+- Add the helmet app icon
+- Show Cadet as the app name in the menu bar
+- Add configurable per-project priority values (#53)
+- Choose shared and shown projects with wildcards and exclusions (#60)
+- Add sub-tasks with parent links and tree view (#62)
+- Give source projects a client prefix and display name (#63)
+- Show and manage sub-tasks on the desktop (#64)
+- Protect concurrent task description edits (#65)
+- Keep offline task changes until they reach the server (#67)
+- Identify development builds by commit (#66)
+- Blocking a task can require a reason
+
+### Fixes
+
+- Keep task data through edits, failed batches and name clashes (#12)
+- Keep the place in the list when a task leaves it (#14)
+- Ask before unsaved work is lost, and keep what others changed (#17)
+- Undo names the change it takes back and never crosses one that was not recorded (#15)
+- Wait for changes to sources before quitting, and for earlier changes before saving text (#19)
+- A command takes only the task it names, never a guess from an empty, short or mangled argument (#22)
+- Show what someone else wrote after an own change to the task failed (#21)
+- Cmd+Z takes back your own last change and asks before any other (#20)
+- Never change a copied task, list a linked file twice, or reuse a key the list shows (#23)
+- Undo in the app asks again when more would be lost than it said (#24)
+- Never write a waiting key into a copy, and name a change by the key the list shows (#26)
+- Project add --force keeps a project's configuration and says where an id was (#25)
+- A stored token is only sent to the address it was given for (#27)
+- Registering a project again without a place leaves it where it is (#28)
+- Name unreadable task files and keep served projects running (#29)
+- Serve cached reads when a remote project is busy and mark cached JSON (#30)
+- Confirm lost remote write answers and skip cancelled writes on lock (#31)
+- Ignore closed pipes and release lock before printing (#32)
+- Keep listing healthy projects when one fails in ls --all-projects (#33)
+- Require tag brackets to sit at word or tag boundaries (#34)
+- Hold unwritable files during reconciliation and name paths (#35)
+- Distinguish server holds from unreachable and note uid-less files (#37)
+- Read merge base from .original and merge text by stretches (#40)
+- Remove VOLUME from Dockerfile for Railway compatibility (#42)
+- Apply local-db snapshots authoritatively and refuse missing or empty stores (#41)
+- Batch watcher root sync off main thread
+- A mistyped date or an odd field value no longer crashes Cadet or blocks a task (#50)
+- Typing in the app no longer triggers commands, loses text or keeps the wrong due date (#51)
+- Improve app icon legibility at small sizes
+- Keep the app working after internal errors and locked projects (#61)
+- Restore task keyboard focus with Preferences open (#68)
+- Reconcile restored local databases (#69)
+- Release the outbox sender lock when a sync step ends (#70)
+- Identify development builds from Git archives
+- Wait for the local project before testing desktop forms (#73)
+- Make the state removal prompt test report subprocess failures
+- Retain listener for concurrent cached reads (#74)
+- Isolate Cadet tests from exported Cadet and Git settings (#78)
+- Refuse odd server answers when finding a key's project (#79)
+- Log bound server address and stop reclaiming a released port in startup test (#80)
+- Bound server shutdown grace period
+- Require top-level state in note probes and snapshot before reconcile rewrites
+- Preserve task symlinks on writes and validate states in edit (#86)
+- Retry concurrent WAL switch on missing index startup (#84)
+- Bound server request timeouts and half-open connections
+- Rotate standalone project epochs on database open
+- Align repeated-line merges and debounce external-edit retries (#90)
+- Limit duplicate-key cache recovery to constraint violations (#91)
+- Tighten CLI prompts, output escaping, assignments, and offline cache warnings (#93)
+- Warn on weak server config and clean up build and prompt tests (#92)
+- Improve source command diagnostics and credential error handling (#94)
+- Anchor draft watcher debounce after reads and stabilize retry tests (#97)
+- Report uncertain remote writes and refresh renumbering accurately (#98)
+- Preserve unreadable known paths and adopt copies atomically (#99)
+
 ## 0.1.0 - 2026-12-20
 
 ### Features

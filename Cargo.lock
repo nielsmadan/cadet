@@ -900,7 +900,7 @@ checksum = "cd17eb909a8c6a894926bfcc3400a4bb0e732f5a57d37b1f14e8b29e329bace8"
 
 [[package]]
 name = "cadet-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "cadet-backend-local-db",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "cadet-backend-local-db"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "cadet-core",
@@ -932,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "cadet-backend-markdown"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "cadet-core",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "cadet-backend-remote"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "cadet-core",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "cadet-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -989,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "cadet-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "jiff 1.1.1",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "cadet-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "axum",
@@ -1030,7 +1030,7 @@ dependencies = [
 
 [[package]]
 name = "cadet-registry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "cadet-app",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "cadet-remote-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cadet-core",
  "jiff 1.1.1",
@@ -1056,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "cadet-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "blake3",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "cadet-sources"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "cadet-app",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "cadet-store-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cadet-core",
  "jiff 1.1.1",
