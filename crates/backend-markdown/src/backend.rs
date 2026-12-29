@@ -17,10 +17,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(test)]
+type ReplaceHook = Box<dyn FnMut(&Path, &Path) + Send>;
+
 pub struct MarkdownBackend {
     root: PathBuf,
     config: OnceLock<ProjectConfig>,
     path_cache: Mutex<HashMap<TaskUid, PathBuf>>,
+    #[cfg(test)]
+    before_replace: Mutex<Option<ReplaceHook>>,
 }
 
 /// Every `.md` under `root`, dot entries skipped, in unspecified order —
@@ -263,6 +268,8 @@ impl MarkdownBackend {
             root,
             config: OnceLock::new(),
             path_cache: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            before_replace: Mutex::new(None),
         }
     }
 
@@ -523,20 +530,148 @@ impl MarkdownBackend {
         Err(Self::io("no file name is left for this task"))
     }
 
-    /// Atomic: write to a temp file in the same directory, then rename.
-    fn write_atomic(path: &Path, contents: &str) -> Result<(), BackendError> {
-        let mode = std::fs::metadata(path)
-            .map_err(|e| Self::io_write_path(path, e))?
-            .permissions();
-        let tmp = path.with_extension("md.tmp");
-        let mut file = std::fs::File::create(&tmp).map_err(|e| Self::io_write_path(path, e))?;
-        file.set_permissions(mode)
-            .and_then(|()| file.write_all(contents.as_bytes()))
-            .and_then(|()| std::fs::rename(&tmp, path))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                Self::io_write_path(path, e)
-            })
+    fn read_existing(path: &Path) -> Result<(PathBuf, String), BackendError> {
+        let target = match std::fs::canonicalize(path) {
+            Ok(target) => target,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return match std::fs::symlink_metadata(path) {
+                    Ok(_) => Err(Self::io_path(path, e)),
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                        Err(BackendError::RevisionMismatch)
+                    }
+                    Err(meta_err) => Err(Self::io_path(path, meta_err)),
+                };
+            }
+            Err(e) => return Err(Self::io_path(path, e)),
+        };
+        let raw = match std::fs::read_to_string(&target) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(BackendError::RevisionMismatch);
+            }
+            Err(e) => return Err(Self::io_path(path, e)),
+        };
+        Ok((target, raw))
+    }
+
+    fn write_atomic_checked(
+        &self,
+        path: &Path,
+        target: &Path,
+        expected_bytes: &[u8],
+        contents: &str,
+    ) -> Result<(), BackendError> {
+        let mode = match std::fs::metadata(target) {
+            Ok(meta) => meta.permissions(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(BackendError::RevisionMismatch);
+            }
+            Err(e) => return Err(Self::io_write_path(target, e)),
+        };
+        let parent = target
+            .parent()
+            .ok_or_else(|| Self::io_write_path(target, "path has no parent directory"))?;
+        let tmp = parent.join(format!(
+            ".cadet-{}-{}.tmp",
+            std::process::id(),
+            TaskUid::generate().as_str()
+        ));
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let mut file = open
+            .open(&tmp)
+            .map_err(|e| Self::io_write_path(target, e))?;
+        if let Err(e) = file
+            .write_all(contents.as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| file.set_permissions(mode))
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Self::io_write_path(target, e));
+        }
+        drop(file);
+
+        #[cfg(test)]
+        if let Some(hook) = self
+            .before_replace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            hook(path, target);
+        }
+
+        let res = (|| -> Result<(), BackendError> {
+            let current_target = match std::fs::canonicalize(path) {
+                Ok(current) => current,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(BackendError::RevisionMismatch);
+                }
+                Err(e) => return Err(Self::io_path(path, e)),
+            };
+            if current_target != target {
+                return Err(BackendError::RevisionMismatch);
+            }
+            let current_bytes = match std::fs::read(target) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(BackendError::RevisionMismatch);
+                }
+                Err(e) => return Err(Self::io_path(target, e)),
+            };
+            if current_bytes != expected_bytes {
+                return Err(BackendError::RevisionMismatch);
+            }
+            std::fs::rename(&tmp, target).map_err(|e| Self::io_write_path(target, e))
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
+    }
+
+    fn validate_merged_state(
+        current: &str,
+        merged: &str,
+        merged_fm: &Frontmatter,
+        cfg: &ProjectConfig,
+    ) -> Result<(), BackendError> {
+        if !has_ambiguous_keys(current, &["state"]) && has_ambiguous_keys(merged, &["state"]) {
+            return Err(BackendError::Refused(
+                "duplicate or quoted `state` key in frontmatter".to_string(),
+            ));
+        }
+        let current_state =
+            parse_frontmatter(current).and_then(|fm| fm.get("state").map(str::to_owned));
+        let declared = &cfg.workflow.states;
+        match merged_fm.get("state") {
+            None => {
+                if current_state.is_some() {
+                    return Err(BackendError::Refused(format!(
+                        "state must be a single value (declared: {})",
+                        declared.join(", ")
+                    )));
+                }
+            }
+            Some(state) => {
+                let is_declared = declared.iter().any(|s| s == state);
+                if !is_declared && current_state.as_deref() != Some(state) {
+                    let message = if state.is_empty() {
+                        format!("state cannot be empty (declared: {})", declared.join(", "))
+                    } else {
+                        format!(
+                            "state `{state}` is not declared in the workflow (declared: {})",
+                            declared.join(", ")
+                        )
+                    };
+                    return Err(BackendError::Refused(message));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -686,9 +821,12 @@ impl Backend for MarkdownBackend {
         } else {
             self.path_for(&task.uid)?
         };
-        let base = match &existing {
-            Some(path) => std::fs::read_to_string(path).map_err(|e| Self::io_path(path, e))?,
-            None => String::new(),
+        let (target, base) = match &existing {
+            Some(path) => {
+                let (target, base) = Self::read_existing(path)?;
+                (Some(target), base)
+            }
+            None => (None, String::new()),
         };
         let current = match &existing {
             Some(path) => Some(
@@ -736,9 +874,11 @@ impl Backend for MarkdownBackend {
         // filename choice at creation (spec §4); renaming later would rot
         // links Cadet never touched in the first place, so `put` always
         // writes back to `existing` when a path is already known.
-        match existing {
-            Some(path) => Self::write_atomic(&path, &out)?,
-            None => {
+        match (existing, target) {
+            (Some(path), Some(target)) => {
+                self.write_atomic_checked(&path, &target, base.as_bytes(), &out)?;
+            }
+            _ => {
                 let created = self.create(&task, &out)?;
                 self.path_cache
                     .lock()
@@ -772,7 +912,7 @@ impl Backend for MarkdownBackend {
         now: jiff::Timestamp,
     ) -> Result<Task, BackendError> {
         let full = self.root.join(&path);
-        let raw = std::fs::read_to_string(&full).map_err(|e| Self::io_path(&full, e))?;
+        let (target, raw) = Self::read_existing(&full)?;
         if has_duplicate_uid(&raw) {
             return Err(BackendError::Malformed {
                 path: full.display().to_string(),
@@ -798,7 +938,7 @@ impl Backend for MarkdownBackend {
             }
             None => return Err(BackendError::NotFound),
         }
-        Self::write_atomic(&full, &spliced)?;
+        self.write_atomic_checked(&full, &target, raw.as_bytes(), &spliced)?;
         let task = self.read_task(&full)?.ok_or(BackendError::NotFound)?;
         self.path_cache
             .lock()
@@ -856,13 +996,23 @@ impl Backend for MarkdownBackend {
             }
             Err(e) => return Err(Self::io_path(&opened, e)),
         };
-        let current = std::fs::read_to_string(&path).map_err(|e| Self::io_path(&path, e))?;
+        let (target, current) = Self::read_existing(&path)?;
         let identity = |raw: &str| {
             let task = self.parse_task(&path, raw).ok().flatten();
             task.map(|(task, _)| (task.uid, task.key))
         };
         match merge(&text, &current, &edited) {
             Ok(merged) => {
+                let Some(merged_fm) = parse_frontmatter(&merged) else {
+                    return Err(BackendError::Refused(
+                        "the text is no longer a task".to_string(),
+                    ));
+                };
+                if !merged_fm.contains_key("state") {
+                    return Err(BackendError::Refused(
+                        "the text is no longer a task".to_string(),
+                    ));
+                }
                 let merged_id = identity(&merged);
                 if merged_id.is_none() {
                     return Err(BackendError::Refused(
@@ -877,10 +1027,10 @@ impl Backend for MarkdownBackend {
                 if current != text && merged_id != identity(&current) {
                     return Ok(TextMerge::Conflict(vec!["the task's uid or key".into()]));
                 }
+                let cfg = self.config()?;
+                Self::validate_merged_state(&current, &merged, &merged_fm, cfg)?;
                 if merged != current {
-                    // `edit` writes through a link, like an editor that opened the file itself.
-                    let file = std::fs::canonicalize(&path).map_err(Self::io)?;
-                    Self::write_atomic(&file, &merged)?;
+                    self.write_atomic_checked(&path, &target, current.as_bytes(), &merged)?;
                 }
                 Ok(TextMerge::Saved {
                     path: path.to_string_lossy().into_owned(),
@@ -1503,10 +1653,15 @@ impl Backend for MarkdownBackend {
         } else {
             self.path_for(&task.uid)?
         };
+        let existing_read = match &existing {
+            Some(path) => Some((path.clone(), Self::read_existing(path)?)),
+            None => None,
+        };
         if let Some(exp) = expected {
-            match &existing {
-                Some(path) => {
-                    let current = self.read_task(path)?.ok_or(BackendError::NotFound)?;
+            match &existing_read {
+                Some((path, (_, base))) => {
+                    let (current, _) =
+                        self.parse_task(path, base)?.ok_or(BackendError::NotFound)?;
                     if revision(&current) != exp {
                         return Err(BackendError::RevisionMismatch);
                     }
@@ -1521,8 +1676,10 @@ impl Backend for MarkdownBackend {
             state_mapped,
             priority_mapped,
         );
-        match existing {
-            Some(path) => Self::write_atomic(&path, &out)?,
+        match existing_read {
+            Some((path, (target, base))) => {
+                self.write_atomic_checked(&path, &target, base.as_bytes(), &out)?;
+            }
             None => {
                 let created = self.create(&task, &out)?;
                 self.path_cache
@@ -1798,5 +1955,511 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftover_tmp.is_empty(), "{leftover_tmp:?}");
+    }
+
+    fn write_project_toml(root: &std::path::Path) {
+        std::fs::write(
+            root.join("project.toml"),
+            "[project]\nid = \"t\"\nname = \"Test\"\nprefix = \"EX\"\n\
+             [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+    }
+
+    fn tmp_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with(".tmp"))
+            })
+            .collect()
+    }
+
+    impl MarkdownBackend {
+        fn set_before_replace(
+            &self,
+            hook: impl FnMut(&std::path::Path, &std::path::Path) + Send + 'static,
+        ) {
+            *self
+                .before_replace
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+        }
+
+        fn clear_before_replace(&self) {
+            *self
+                .before_replace
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    #[test]
+    fn intervening_external_edit_or_delete_refuses_replacement_and_cleans_temp_files() {
+        use cadet_core::{Backend, PutOptions, TaskKey, TaskUid, revision};
+
+        let d = tempfile::tempdir().unwrap();
+        let proj = d.path().join("proj");
+        std::fs::create_dir(&proj).unwrap();
+        write_project_toml(&proj);
+        let b = MarkdownBackend::new(proj.clone());
+
+        let mut t = sample_task(1, "Alpha");
+        b.put(t.clone(), None, PutOptions::default()).unwrap();
+        let path = proj.join("alpha.md");
+
+        b.set_before_replace(|_, target| {
+            let cur = std::fs::read_to_string(target).unwrap();
+            std::fs::write(target, format!("{cur}external edit\n")).unwrap();
+        });
+        t.state = "doing".into();
+        let err = b.put(t.clone(), None, PutOptions::default()).unwrap_err();
+        b.clear_before_replace();
+        assert!(matches!(err, BackendError::RevisionMismatch), "{err:?}");
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("state: todo"), "{disk}");
+        assert!(disk.ends_with("external edit\n"), "{disk}");
+        assert!(tmp_files(&proj).is_empty());
+
+        let original = b.read_text(t.uid.clone()).unwrap().unwrap();
+        let edited = format!("{}my draft edit\n", original.text);
+        b.set_before_replace(|_, target| {
+            let cur = std::fs::read_to_string(target).unwrap();
+            std::fs::write(target, format!("{cur}concurrent save\n")).unwrap();
+        });
+        let err = b.merge_text(original, edited).unwrap_err();
+        b.clear_before_replace();
+        assert!(matches!(err, BackendError::RevisionMismatch), "{err:?}");
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(disk.ends_with("concurrent save\n"), "{disk}");
+        assert!(!disk.contains("my draft edit"), "{disk}");
+        assert!(tmp_files(&proj).is_empty());
+
+        let loose = proj.join("loose.md");
+        std::fs::write(&loose, "---\ntitle: Loose\nstate: todo\n---\nbody\n").unwrap();
+        b.set_before_replace(|_, target| {
+            let cur = std::fs::read_to_string(target).unwrap();
+            std::fs::write(target, format!("{cur}saved meanwhile\n")).unwrap();
+        });
+        let err = b
+            .adopt(
+                "loose.md".into(),
+                TaskUid::generate(),
+                TaskKey::new("EX", 2),
+                jiff::Timestamp::UNIX_EPOCH,
+            )
+            .unwrap_err();
+        b.clear_before_replace();
+        assert!(matches!(err, BackendError::RevisionMismatch), "{err:?}");
+        let loose_disk = std::fs::read_to_string(&loose).unwrap();
+        assert!(!loose_disk.contains("uid:"), "{loose_disk}");
+        assert!(loose_disk.ends_with("saved meanwhile\n"), "{loose_disk}");
+        assert!(tmp_files(&proj).is_empty());
+
+        let current = b.get(t.uid.clone()).unwrap().unwrap();
+        let cur_rev = revision(&current);
+        let source_text = std::fs::read_to_string(&path).unwrap();
+        let mut transferred = current.clone();
+        transferred.key = TaskKey::new("EX", 9);
+        b.set_before_replace(|_, target| {
+            let cur = std::fs::read_to_string(target).unwrap();
+            std::fs::write(target, format!("{cur}transfer race\n")).unwrap();
+        });
+        let err = b
+            .write_transferred_markdown(
+                transferred,
+                source_text,
+                Vec::new(),
+                false,
+                false,
+                Some(cur_rev),
+                false,
+            )
+            .unwrap_err();
+        b.clear_before_replace();
+        assert!(matches!(err, BackendError::RevisionMismatch), "{err:?}");
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("key: EX-1"), "{disk}");
+        assert!(disk.ends_with("transfer race\n"), "{disk}");
+        assert!(tmp_files(&proj).is_empty());
+
+        b.set_before_replace(|_, target| {
+            std::fs::remove_file(target).unwrap();
+        });
+        let err = b.put(t.clone(), None, PutOptions::default()).unwrap_err();
+        b.clear_before_replace();
+        assert!(matches!(err, BackendError::RevisionMismatch), "{err:?}");
+        assert!(!path.exists());
+        assert!(tmp_files(&proj).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_writes_preserve_links_modes_and_refuse_intervening_retargets() {
+        use cadet_core::{Backend, PutOptions, TaskKey, TaskUid, TextMerge, revision};
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let d = tempfile::tempdir().unwrap();
+        let proj = d.path().join("proj");
+        let outside = d.path().join("outside");
+        let outside_sub = d.path().join("outside-sub");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&outside_sub).unwrap();
+        write_project_toml(&proj);
+        let b = MarkdownBackend::new(proj.clone());
+
+        let mut t = sample_task(1, "Linked");
+        b.put(t.clone(), None, PutOptions::default()).unwrap();
+        let link = proj.join("linked.md");
+        let target = outside.join("real.txt");
+        std::fs::rename(&link, &target).unwrap();
+        symlink("../outside/real.txt", &link).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        t.state = "doing".into();
+        b.put(t.clone(), None, PutOptions::default()).unwrap();
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            std::path::Path::new("../outside/real.txt")
+        );
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("state: doing")
+        );
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert!(tmp_files(&proj).is_empty());
+        assert!(tmp_files(&outside).is_empty());
+
+        let orig = b.read_text(t.uid.clone()).unwrap().unwrap();
+        let res = b
+            .merge_text(orig.clone(), format!("{}added line\n", orig.text))
+            .unwrap();
+        assert!(matches!(res, TextMerge::Saved { .. }), "{res:?}");
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .ends_with("added line\n")
+        );
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let loaded = b.get(t.uid.clone()).unwrap().unwrap();
+        let rev = revision(&loaded);
+        let src_text = std::fs::read_to_string(&target).unwrap();
+        let mut transferred = loaded.clone();
+        transferred.key = TaskKey::new("EX", 5);
+        b.write_transferred_markdown(
+            transferred,
+            src_text,
+            Vec::new(),
+            false,
+            false,
+            Some(rev),
+            false,
+        )
+        .unwrap();
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("key: EX-5")
+        );
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let chain_target = outside.join("chain-real.md");
+        let chain_mid = outside.join("chain-mid.md");
+        let chain_link = proj.join("chain.md");
+        std::fs::write(
+            &chain_target,
+            "---\ntitle: Chained\nstate: todo\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&chain_target, std::fs::Permissions::from_mode(0o444)).unwrap();
+        symlink(&chain_target, &chain_mid).unwrap();
+        symlink(&chain_mid, &chain_link).unwrap();
+        let adopted_uid = TaskUid::generate();
+        let adopted = b
+            .adopt(
+                "chain.md".into(),
+                adopted_uid.clone(),
+                TaskKey::new("EX", 2),
+                jiff::Timestamp::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(adopted.uid, adopted_uid);
+        assert!(chain_link.symlink_metadata().unwrap().is_symlink());
+        assert!(chain_mid.symlink_metadata().unwrap().is_symlink());
+        assert!(
+            std::fs::read_to_string(&chain_target)
+                .unwrap()
+                .contains(&format!("uid: {}", adopted_uid.as_str()))
+        );
+        assert_eq!(
+            std::fs::metadata(&chain_target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+        std::fs::set_permissions(&chain_target, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let sub_target = outside_sub.join("in-sub.md");
+        std::fs::write(&sub_target, "---\ntitle: In sub\nstate: todo\n---\nbody\n").unwrap();
+        symlink(&outside_sub, proj.join("sub")).unwrap();
+        let sub_uid = TaskUid::generate();
+        b.adopt(
+            "sub/in-sub.md".into(),
+            sub_uid.clone(),
+            TaskKey::new("EX", 3),
+            jiff::Timestamp::UNIX_EPOCH,
+        )
+        .unwrap();
+        assert!(proj.join("sub").symlink_metadata().unwrap().is_symlink());
+        assert!(
+            std::fs::read_to_string(&sub_target)
+                .unwrap()
+                .contains(&format!("uid: {}", sub_uid.as_str()))
+        );
+
+        let decoy = outside.join("decoy.txt");
+        let before_target = std::fs::read(&target).unwrap();
+        std::fs::write(&decoy, &before_target).unwrap();
+        let decoy_clone = decoy.clone();
+        b.set_before_replace(move |link_path, _| {
+            std::fs::remove_file(link_path).unwrap();
+            symlink(&decoy_clone, link_path).unwrap();
+        });
+        let mut t2 = b.get(t.uid.clone()).unwrap().unwrap();
+        t2.state = "done".into();
+        let err = b.put(t2, None, PutOptions::default()).unwrap_err();
+        b.clear_before_replace();
+        assert!(matches!(err, BackendError::RevisionMismatch), "{err:?}");
+        assert_eq!(std::fs::read(&target).unwrap(), before_target);
+        assert_eq!(std::fs::read(&decoy).unwrap(), before_target);
+        assert!(tmp_files(&proj).is_empty());
+        assert!(tmp_files(&outside).is_empty());
+
+        let target_for_hook = target.clone();
+        b.set_before_replace(move |_, _| {
+            std::fs::set_permissions(&target_for_hook, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+        });
+        std::fs::remove_file(&link).unwrap();
+        symlink("../outside/real.txt", &link).unwrap();
+        let mut t3 = b.get(t.uid.clone()).unwrap().unwrap();
+        t3.state = "done".into();
+        let err = b.put(t3, None, PutOptions::default()).unwrap_err();
+        b.clear_before_replace();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(matches!(err, BackendError::Io(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("real.txt"),
+            "expected target path in error: {err}"
+        );
+        assert!(tmp_files(&outside).is_empty());
+
+        let regular_task = sample_task(4, "Swapped");
+        b.put(regular_task.clone(), None, PutOptions::default())
+            .unwrap();
+        let regular_path = proj.join("swapped.md");
+        let regular_bytes = std::fs::read(&regular_path).unwrap();
+        let swap_target = outside.join("swap-target.md");
+        std::fs::write(&swap_target, &regular_bytes).unwrap();
+        let swap_target_clone = swap_target.clone();
+        b.set_before_replace(move |orig_path, _| {
+            std::fs::remove_file(orig_path).unwrap();
+            symlink(&swap_target_clone, orig_path).unwrap();
+        });
+        let mut swapped = b.get(regular_task.uid.clone()).unwrap().unwrap();
+        swapped.state = "doing".into();
+        let err = b.put(swapped, None, PutOptions::default()).unwrap_err();
+        b.clear_before_replace();
+        assert!(matches!(err, BackendError::RevisionMismatch), "{err:?}");
+        assert!(regular_path.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read(&swap_target).unwrap(), regular_bytes);
+        assert!(tmp_files(&proj).is_empty());
+        assert!(tmp_files(&outside).is_empty());
+
+        let broken = proj.join("broken.md");
+        symlink(outside.join("does-not-exist.md"), &broken).unwrap();
+        let err = b
+            .adopt(
+                "broken.md".into(),
+                TaskUid::generate(),
+                TaskKey::new("EX", 99),
+                jiff::Timestamp::UNIX_EPOCH,
+            )
+            .unwrap_err();
+        assert!(matches!(err, BackendError::Io(_)), "{err:?}");
+        assert!(err.to_string().contains("broken.md"), "{err}");
+    }
+
+    #[test]
+    fn merge_text_validates_newly_invalid_states_and_allows_already_undeclared_states() {
+        use cadet_core::{Backend, PutOptions, TextMerge};
+
+        let d = tempfile::tempdir().unwrap();
+        write_project_toml(d.path());
+        let b = MarkdownBackend::new(d.path().to_path_buf());
+
+        let t = sample_task(1, "StateCheck");
+        b.put(t.clone(), None, PutOptions::default()).unwrap();
+        let original = b.read_text(t.uid.clone()).unwrap().unwrap();
+        let path = std::path::PathBuf::from(&original.path);
+        let disk_before = std::fs::read(&path).unwrap();
+
+        let err = b
+            .merge_text(
+                original.clone(),
+                original.text.replace("state: todo", "state: nonsense"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, BackendError::Refused(msg) if msg.contains("nonsense") && msg.contains("todo, doing, done")),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), disk_before);
+
+        let err = b
+            .merge_text(original.clone(), original.text.replace("state: todo\n", ""))
+            .unwrap_err();
+        assert!(
+            matches!(&err, BackendError::Refused(msg) if msg.contains("no longer a task")),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), disk_before);
+
+        let err = b
+            .merge_text(
+                original.clone(),
+                original.text.replace("state: todo", "state:"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, BackendError::Refused(msg) if msg.contains("empty")),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), disk_before);
+
+        let err = b
+            .merge_text(
+                original.clone(),
+                original
+                    .text
+                    .replace("state: todo", "state:\n  - todo\n  - doing"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, BackendError::Refused(msg) if msg.contains("single value")),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), disk_before);
+
+        let err = b
+            .merge_text(
+                original.clone(),
+                original
+                    .text
+                    .replace("state: todo", "state: todo\nstate: todo"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, BackendError::Refused(msg) if msg.contains("duplicate or quoted")),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), disk_before);
+
+        let err = b
+            .merge_text(
+                original.clone(),
+                original
+                    .text
+                    .replace("state: todo", "state: todo\n\"state\": doing"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, BackendError::Refused(msg) if msg.contains("duplicate or quoted")),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), disk_before);
+
+        let err = b
+            .merge_text(
+                original.clone(),
+                original.text.replace("state: todo", "\"state\": todo"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, BackendError::Refused(msg) if msg.contains("no longer a task")),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), disk_before);
+
+        let disk_legacy = original.text.replace("state: todo", "state: legacy");
+        std::fs::write(&path, &disk_legacy).unwrap();
+        let res = b
+            .merge_text(original.clone(), format!("{}body note\n", original.text))
+            .unwrap();
+        assert!(matches!(res, TextMerge::Saved { .. }), "{res:?}");
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("state: legacy\n"), "{after}");
+        assert!(after.ends_with("body note\n"), "{after}");
+
+        let legacy_orig = b.read_text(t.uid.clone()).unwrap().unwrap();
+        let res = b
+            .merge_text(
+                legacy_orig.clone(),
+                format!("{}second note\n", legacy_orig.text),
+            )
+            .unwrap();
+        assert!(matches!(res, TextMerge::Saved { .. }), "{res:?}");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .ends_with("second note\n")
+        );
+
+        let legacy_orig = b.read_text(t.uid.clone()).unwrap().unwrap();
+        let before_refusal = std::fs::read(&path).unwrap();
+        let err = b
+            .merge_text(
+                legacy_orig.clone(),
+                legacy_orig.text.replace("state: legacy", "state: bogus"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, BackendError::Refused(msg) if msg.contains("bogus")),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before_refusal);
+
+        let res = b
+            .merge_text(
+                legacy_orig.clone(),
+                legacy_orig.text.replace("state: legacy", "state: doing"),
+            )
+            .unwrap();
+        assert!(matches!(res, TextMerge::Saved { .. }), "{res:?}");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("state: doing\n")
+        );
     }
 }
