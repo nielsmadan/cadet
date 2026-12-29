@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_TOMBSTONE_RETENTION_SECS: u64 = 2_592_000;
 pub const LEGACY_DB: &str = "cadet.db";
+pub const MIN_RECOMMENDED_TOKEN_LEN: usize = 16;
 const DEFAULT_PORT: &str = "8080";
 
 #[derive(Parser)]
@@ -222,4 +223,21 @@ pub fn resolve_bind(
     };
     raw.parse::<SocketAddr>()
         .map_err(|e| format!("invalid bind address `{raw}`: {e}"))
+}
+
+pub fn startup_warnings(bind: SocketAddr, token: &str) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    if token.chars().count() < MIN_RECOMMENDED_TOKEN_LEN {
+        warnings.push(
+            "CADET_SERVER_TOKEN (or --token) is shorter than 16 characters — use a longer random \
+             token",
+        );
+    }
+    if !bind.ip().is_loopback() {
+        warnings.push(
+            "bound to a non-loopback address without TLS — terminate TLS at a reverse proxy or \
+             restrict network access",
+        );
+    }
+    warnings
 }

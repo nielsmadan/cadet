@@ -1,4 +1,4 @@
-use cadet_server::config::{Selection, Source, resolve_bind, select_source};
+use cadet_server::config::{Selection, Source, resolve_bind, select_source, startup_warnings};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -671,4 +671,86 @@ fn three_hundred_half_open_connections_do_not_block_healthz() {
     send_sigterm(child.0.id());
     let status = wait_for_exit(&mut child.0, Duration::from_secs(4));
     assert!(status.success(), "exit={status}");
+}
+
+#[test]
+fn startup_warnings_flag_short_tokens_and_non_loopback_binds() {
+    let loopback: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let loopback_v6: std::net::SocketAddr = "[::1]:8080".parse().unwrap();
+    let all_v4: std::net::SocketAddr = "0.0.0.0:8080".parse().unwrap();
+    let all_v6: std::net::SocketAddr = "[::]:8080".parse().unwrap();
+    let lan: std::net::SocketAddr = "192.0.2.10:8080".parse().unwrap();
+
+    assert!(startup_warnings(loopback, "0123456789abcdef").is_empty());
+    assert!(startup_warnings(loopback_v6, "0123456789abcdef").is_empty());
+
+    let short = startup_warnings(loopback, "x");
+    assert_eq!(short.len(), 1);
+    assert!(short[0].contains("shorter than 16 characters"), "{short:?}");
+
+    let fifteen = startup_warnings(loopback, "0123456789abcde");
+    assert_eq!(fifteen.len(), 1);
+    assert!(
+        fifteen[0].contains("shorter than 16 characters"),
+        "{fifteen:?}"
+    );
+
+    let multibyte = startup_warnings(loopback, "éééééééé");
+    assert_eq!(multibyte.len(), 1);
+    assert!(
+        multibyte[0].contains("shorter than 16 characters"),
+        "{multibyte:?}"
+    );
+
+    for addr in [all_v4, all_v6, lan] {
+        let exposed = startup_warnings(addr, "0123456789abcdef");
+        assert_eq!(exposed.len(), 1, "{addr}: {exposed:?}");
+        assert!(
+            exposed[0].contains("non-loopback address without TLS"),
+            "{addr}: {exposed:?}"
+        );
+    }
+
+    let both = startup_warnings(all_v4, "x");
+    assert_eq!(both.len(), 2);
+    assert!(
+        both.iter()
+            .any(|w| w.contains("shorter than 16 characters")),
+        "{both:?}"
+    );
+    assert!(
+        both.iter()
+            .any(|w| w.contains("non-loopback address without TLS")),
+        "{both:?}"
+    );
+}
+
+#[test]
+fn server_warns_at_startup_on_short_token() {
+    let machine = Machine::with_project();
+
+    let clean = machine.started(&[], &[]);
+    assert!(clean.contains("cadet-server listening"), "{clean}");
+    assert!(!clean.contains("shorter than 16 characters"), "{clean}");
+    assert!(
+        !clean.contains("non-loopback address without TLS"),
+        "{clean}"
+    );
+
+    let mut child = machine
+        .command()
+        .env("CADET_SERVER_TOKEN", "x")
+        .spawn()
+        .unwrap();
+    let short_log = log_until_listening(&mut child);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(
+        short_log.contains("shorter than 16 characters"),
+        "{short_log}"
+    );
+    assert!(
+        !short_log.contains("non-loopback address without TLS"),
+        "{short_log}"
+    );
 }

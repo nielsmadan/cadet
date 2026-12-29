@@ -24,6 +24,7 @@ async fn main() {
     let limits = cadet_server::serve::ServerLimits::for_process();
     let storage = exit_on_error(open_storage(&cfg));
 
+    let warnings = cadet_server::config::startup_warnings(cfg.bind, &cfg.token);
     let state = AppState::new(storage, cfg.token, cfg.max_body_bytes);
     let router = build_router(state);
 
@@ -42,6 +43,9 @@ async fn main() {
         }
     };
 
+    for warning in warnings {
+        tracing::warn!("{warning}");
+    }
     let shutdown = prepare_shutdown_signal();
     tracing::info!(bind = %bound, max_connections = limits.max_connections, "cadet-server listening");
     if let Err(err) =
