@@ -5244,3 +5244,195 @@ fn project_excluded_after_restart_stays_hidden_from_cached_client_prereq_and_tra
         transferred_lookup.err
     );
 }
+
+#[test]
+fn removed_source_project_names_source_ls_and_reports_default_change() {
+    let m = Machines::new();
+    ok(&m.mac(), &["project", "use", "studio/base"]);
+    ok(&m.studio(), &["project", "rm", "base"]);
+
+    let stale_read = run(&m.mac(), &["--project", "studio/base", "ls"]);
+    assert!(!stale_read.ok, "{}", stale_read.out);
+    assert!(
+        stale_read.err.contains("does not serve `base`")
+            && stale_read.err.contains("cadet source ls")
+            && stale_read.err.contains("cadet project rm studio/base"),
+        "{}",
+        stale_read.err
+    );
+
+    let early_rm = run(&m.mac(), &["project", "rm", "studio/base"]);
+    assert!(!early_rm.ok, "{}", early_rm.out);
+    assert!(
+        early_rm.err.contains("serves `base`") && early_rm.err.contains("cadet source ls"),
+        "{}",
+        early_rm.err
+    );
+
+    let ls = ok(&m.mac(), &["source", "ls"]);
+    assert!(ls.contains("studio/base  not listed now"), "{ls}");
+
+    let forgotten = ok(&m.mac(), &["project", "rm", "studio/base"]);
+    assert_eq!(
+        forgotten.trim(),
+        "forgot project `studio/base` — its remote data was not touched; default project is now `own`"
+    );
+
+    ok(&m.mac(), &["project", "rm", "own"]);
+    ok(&m.mac(), &["project", "use", "studio/work"]);
+    ok(&m.studio(), &["project", "rm", "work"]);
+    ok(&m.mac(), &["source", "ls"]);
+
+    let forgotten_last = ok(&m.mac(), &["project", "rm", "studio/work"]);
+    assert_eq!(
+        forgotten_last.trim(),
+        "forgot project `studio/work` — its remote data was not touched; no default project is set"
+    );
+}
+
+#[test]
+fn source_add_reports_unserved_only_and_unmatched_exclude() {
+    let m = Machines::new();
+
+    let partial = finish(
+        cadet(&m.mac())
+            .args([
+                "source",
+                "add",
+                "studio",
+                "--url",
+                &m.url(),
+                "--only",
+                "work",
+                "--only",
+                "typo",
+                "--exclude",
+                "missing-*",
+                "--token-stdin",
+                "--force",
+            ])
+            .write_stdin(format!("{TOKEN}\n")),
+    );
+    assert!(partial.ok, "{}", partial.err);
+    assert!(partial.out.contains("  studio/work\n"), "{}", partial.out);
+    assert!(
+        partial.out.contains("  studio/typo  not served\n"),
+        "{}",
+        partial.out
+    );
+    assert!(
+        partial
+            .out
+            .contains("  exclude `missing-*` matched no project\n"),
+        "{}",
+        partial.out
+    );
+
+    let none_matched = finish(
+        cadet(&m.mac())
+            .args([
+                "source",
+                "add",
+                "studio",
+                "--url",
+                &m.url(),
+                "--only",
+                "wrok",
+                "--token-stdin",
+                "--force",
+            ])
+            .write_stdin(format!("{TOKEN}\n")),
+    );
+    assert!(none_matched.ok, "{}", none_matched.err);
+    assert!(
+        none_matched
+            .out
+            .contains("  none of its projects match your filter\n"),
+        "{}",
+        none_matched.out
+    );
+    assert!(
+        none_matched.out.contains("  studio/wrok  not served\n"),
+        "{}",
+        none_matched.out
+    );
+
+    let wildcard_only = finish(
+        cadet(&m.mac())
+            .args([
+                "source",
+                "add",
+                "studio",
+                "--url",
+                &m.url(),
+                "--only",
+                "missing-*",
+                "--token-stdin",
+                "--force",
+            ])
+            .write_stdin(format!("{TOKEN}\n")),
+    );
+    assert!(wildcard_only.ok, "{}", wildcard_only.err);
+    assert!(
+        wildcard_only
+            .out
+            .contains("  none of its projects match your filter\n"),
+        "{}",
+        wildcard_only.out
+    );
+    assert!(
+        !wildcard_only.out.contains("not served"),
+        "{}",
+        wildcard_only.out
+    );
+}
+
+#[test]
+fn source_add_reports_malformed_credentials_instead_of_missing_token() {
+    let m = Machines::new();
+    let creds = m.mac().join("credentials.toml");
+
+    std::fs::write(&creds, "[[broken\n").unwrap();
+    let malformed = run(
+        &m.mac(),
+        &["source", "add", "studio", "--url", &m.url(), "--force"],
+    );
+    assert!(!malformed.ok, "{}", malformed.out);
+    assert!(
+        malformed.err.contains("malformed credentials"),
+        "{}",
+        malformed.err
+    );
+
+    std::fs::write(
+        &creds,
+        format!("[sources.studio]\ntoken = 5\nurl = \"{}\"\n", m.url()),
+    )
+    .unwrap();
+    let wrong_type = run(
+        &m.mac(),
+        &["source", "add", "studio", "--url", &m.url(), "--force"],
+    );
+    assert!(!wrong_type.ok, "{}", wrong_type.out);
+    assert!(
+        wrong_type.err.contains("must be a string"),
+        "{}",
+        wrong_type.err
+    );
+
+    std::fs::write(
+        &creds,
+        format!("[sources.studio]\ntoken = \"{TOKEN}\"\nurl = \"http://127.0.0.1:9\"\n"),
+    )
+    .unwrap();
+    let moved_url = run(
+        &m.mac(),
+        &["source", "add", "studio", "--url", &m.url(), "--force"],
+    );
+    assert!(!moved_url.ok, "{}", moved_url.out);
+    assert!(
+        moved_url.err.contains("a token is required"),
+        "{}",
+        moved_url.err
+    );
+}

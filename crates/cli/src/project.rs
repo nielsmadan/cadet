@@ -1582,10 +1582,16 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
         }
         ProjectCmd::Rm { id } if reg.split_source_id(&id).is_some() => {
             check_no_open_transfers_for_project_rm(&reg.root, &id)?;
+            let default = reg.default.clone();
             cadet_sources::forget_project(&mut reg, &id, crate::announce_wait)
                 .map_err(|e| e.to_string())?;
+            let moved = match &reg.default {
+                _ if reg.default == default => String::new(),
+                Some(new_default) => format!("; default project is now `{new_default}`"),
+                None => "; no default project is set".to_string(),
+            };
             crate::output::write_stdout_line(&format!(
-                "forgot project `{id}` — its remote data was not touched"
+                "forgot project `{id}` — its remote data was not touched{moved}"
             ))
             .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
         }
