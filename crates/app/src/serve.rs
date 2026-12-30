@@ -45,7 +45,7 @@ pub(crate) fn same_transferred_task_ignoring_key(existing: &Task, candidate: &Ta
     revision(&probe) == revision(existing)
 }
 
-fn check_owner_change(
+pub(crate) fn check_owner_change(
     cfg: &ProjectConfig,
     current: &Task,
     next: &Task,
@@ -507,7 +507,7 @@ impl App {
         let state_changed = next.state != current.state;
         let parent_changed = next.parent != current.parent;
         let deps_changed = next.depends_on != current.depends_on;
-        if write.transfer_from.is_none() && state_changed {
+        if write.transfer_from.is_none() && (state_changed || ownership) {
             self.require_capability(Capability::ChangeState)?;
         }
         if parent_changed {
@@ -517,19 +517,18 @@ impl App {
             self.require_capability(Capability::ChangeDependencies)?;
         }
         if write.transfer_from.is_none() {
+            let ownership_with_state = ownership && state_changed;
             let other_changed = next.title != current.title
                 || next.due != current.due
                 || next.priority != current.priority
                 || next.tags != current.tags
                 || next.body != current.body
-                || next
-                    .fields
-                    .iter()
-                    .any(|(k, v)| !(ownership && k == "owner") && current.fields.get(k) != Some(v))
-                || current
-                    .fields
-                    .keys()
-                    .any(|k| !(ownership && k == "owner") && !next.fields.contains_key(k));
+                || next.fields.iter().any(|(k, v)| {
+                    !(ownership_with_state && k == "owner") && current.fields.get(k) != Some(v)
+                })
+                || current.fields.keys().any(|k| {
+                    !(ownership_with_state && k == "owner") && !next.fields.contains_key(k)
+                });
             if other_changed || (!ownership && !state_changed && !parent_changed && !deps_changed) {
                 self.require_capability(Capability::Edit)?;
             }

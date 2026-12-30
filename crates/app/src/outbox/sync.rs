@@ -553,7 +553,9 @@ fn prepare(
             } else {
                 merge_task(base, mine, &current)
             };
-            Ok(prepare_edit(change, current, merged, force, None, now))
+            Ok(prepare_edit(
+                &config, change, current, merged, force, None, now,
+            ))
         }
         (Some(_), Some(_), None) => Ok(Plan::Refresh(Some(Box::new(problem(
             change,
@@ -626,6 +628,7 @@ fn read_task(backend: &impl Backend, uid: &TaskUid) -> Result<Option<Task>, Back
 }
 
 fn prepare_edit(
+    config: &ProjectConfig,
     change: &TaskChange,
     current: Task,
     mut merged: TaskMerge,
@@ -652,6 +655,36 @@ fn prepare_edit(
     };
     if merged.changed.is_empty() {
         return Plan::Refresh(conflict);
+    }
+    if change.options.operation != EditOperation::Edit
+        && let Err(err) = crate::serve::check_owner_change(
+            config,
+            &current,
+            &merged.task,
+            change.options.operation.into(),
+        )
+    {
+        let (reason, kind) = match err {
+            crate::reconcile::AppError::ClaimConflict => {
+                if change
+                    .before()
+                    .zip(change.after())
+                    .is_some_and(|(before, after)| before.state == after.state)
+                {
+                    (
+                        "claim and release must change the task state".to_string(),
+                        ProblemKind::Refusal,
+                    )
+                } else {
+                    (
+                        "the task changed on the server before ownership could change".to_string(),
+                        ProblemKind::Conflict,
+                    )
+                }
+            }
+            other => (other.to_string(), ProblemKind::Refusal),
+        };
+        return Plan::Refresh(Some(Box::new(problem(change, reason, kind))));
     }
     merged.task.updated = now;
     let mut options = change.options;
@@ -790,7 +823,7 @@ fn recover_edit(
     if !merged.changed.is_empty() && current == *base {
         return Plan::Send(Box::new(attempt.clone()));
     }
-    prepare_edit(&entry.change, current, merged, false, conflict, now)
+    prepare_edit(config, &entry.change, current, merged, false, conflict, now)
 }
 
 impl Attempt {

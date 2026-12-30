@@ -295,18 +295,24 @@ impl TaskChange {
             }
             (Some(_), None) => caps.push(Capability::Delete),
             (Some(_), Some(_)) => {
-                if self.options.operation != EditOperation::Edit {
+                let ownership = self.options.operation != EditOperation::Edit;
+                let fields = self.fields();
+                let ownership_with_state = ownership && fields.contains(&TaskField::State);
+                if ownership {
                     caps.push(Capability::Claim);
                 }
-                let fields = self.fields();
                 let mut needs_edit = false;
                 for field in fields {
                     match field {
                         TaskField::State => caps.push(Capability::ChangeState),
                         TaskField::Parent => caps.push(Capability::ChangeParent),
                         TaskField::Prerequisites => caps.push(Capability::ChangeDependencies),
+                        TaskField::Custom(name) if ownership_with_state && name == "owner" => {}
                         _ => needs_edit = true,
                     }
+                }
+                if ownership && !caps.contains(&Capability::ChangeState) {
+                    caps.push(Capability::ChangeState);
                 }
                 if needs_edit || caps.len() == 1 {
                     caps.push(Capability::Edit);

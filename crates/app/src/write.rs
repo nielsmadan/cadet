@@ -129,6 +129,15 @@ impl TaskChanges {
             || self.body.is_some()
             || !self.fields.is_empty()
     }
+
+    fn has_non_state_edits_ignoring_owner(&self) -> bool {
+        self.title.is_some()
+            || self.due.is_some()
+            || self.priority.is_some()
+            || self.tags.is_some()
+            || self.body.is_some()
+            || self.fields.keys().any(|k| k != "owner")
+    }
 }
 
 fn changes_are_noop(task: &Task, changes: &TaskChanges) -> bool {
@@ -1127,13 +1136,25 @@ impl App {
         if expected.is_none() && changes.is_empty() {
             return self.get_by_key(key).map(|task| (task, false));
         }
-        if expected.is_some() {
+        let ownership = expected.is_some();
+        let ownership_with_state = expected.is_some_and(|(_, from_state, _)| {
+            changes
+                .state
+                .as_deref()
+                .is_some_and(|next| next != from_state)
+        });
+        if ownership {
             self.require_capability(Capability::Claim)?;
-        }
-        if changes.state.is_some() {
+            self.require_capability(Capability::ChangeState)?;
+        } else if changes.state.is_some() {
             self.require_capability(Capability::ChangeState)?;
         }
-        if changes.has_non_state_edits() {
+        let needs_edit = if ownership_with_state {
+            changes.has_non_state_edits_ignoring_owner()
+        } else {
+            changes.has_non_state_edits()
+        };
+        if needs_edit {
             self.require_capability(Capability::Edit)?;
         }
 
@@ -1159,6 +1180,9 @@ impl App {
             if &task.uid != uid || &task.key != key || task.state != state || !matches_owner {
                 return Err(AppError::ClaimConflict);
             }
+            let mut next = task.clone();
+            changes.clone().apply_to(&mut next);
+            crate::serve::check_owner_change(&cfg, &task, &next, operation)?;
             if owner.is_none() {
                 self.check_prerequisites(&task)?;
             }
