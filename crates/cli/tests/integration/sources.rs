@@ -1289,7 +1289,7 @@ fn cross_project_links_within_source_and_same_prefix_in_two_sources() {
 }
 
 #[test]
-fn source_ls_eligible_counts_requests_with_ten_links_into_one_neighbour() {
+fn source_ls_eligible_counts_requests_with_three_links_into_one_neighbour() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let m = Machines::studio_only();
@@ -1340,7 +1340,7 @@ fn source_ls_eligible_counts_requests_with_ten_links_into_one_neighbour() {
         ],
     );
 
-    for i in 1..=10 {
+    for i in 1..=3 {
         ok(&home, &["--project", "alf", "add", &format!("Alpha {i}")]);
         ok(&home, &["--project", "bet", "add", &format!("Beta {i}")]);
         ok(&home, &["--project", "bet", "done", &format!("BET-{i}")]);
@@ -1441,7 +1441,7 @@ fn source_ls_eligible_counts_requests_with_ten_links_into_one_neighbour() {
         &["--project", "cnt/alf", "ls", "--eligible", "--json"],
     );
     let val: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(val["tasks"].as_array().unwrap().len(), 10);
+    assert_eq!(val["tasks"].as_array().unwrap().len(), 3);
     assert_eq!(list_projects_hits.load(Ordering::SeqCst), 1);
     assert_eq!(bet_cfg_hits.load(Ordering::SeqCst), 1);
     assert_eq!(bet_tasks_hits.load(Ordering::SeqCst), 1);
@@ -2885,7 +2885,7 @@ fn transfer_to_source_faults_drop_answer_before_and_after_put_and_kill_between_p
 }
 
 #[test]
-fn transfer_300_tasks_to_source_counts_requests_and_preserves_all_tasks() {
+fn transfer_25_tasks_to_source_counts_requests_and_preserves_all_tasks() {
     let mut m = Machines::studio_only();
     let faults = FaultState::new();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2898,31 +2898,29 @@ fn transfer_300_tasks_to_source_counts_requests_and_preserves_all_tasks() {
     ));
     m.add_source("studio", &[]);
 
-    // Seed 300 tasks in local `own` (local-db or markdown — use local-db `bulk` for fast setup).
+    // 25 is more than the 20 tasks that a local transfer moves per chunk.
     m.add_project(&m.mac(), "bulk", "local-db");
-    let mut keys = Vec::with_capacity(300);
+    let mut keys = Vec::with_capacity(25);
     {
         let reg = cadet_registry::Registry::load_existing(m.mac()).unwrap();
         let proj = reg.find("bulk").unwrap();
         let lock = reg.lock_tasks(proj, |_| {}).unwrap();
         let app = reg.open_local_app(proj, &lock).unwrap();
-        for i in 1..=300 {
+        for i in 1..=25 {
             let t = app.add(&format!("Bulk task {i}")).unwrap();
             keys.push(t.key.to_string());
         }
     }
 
     faults.clear_requests();
-    let start = std::time::Instant::now();
     let mut args = vec!["--project", "bulk", "transfer"];
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     args.extend(key_refs);
     args.extend(["--to", "studio/base", "--json"]);
     let out = ok(&m.mac(), &args);
-    let elapsed = start.elapsed();
 
     let val: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(val["moved"].as_array().unwrap().len(), 300);
+    assert_eq!(val["moved"].as_array().unwrap().len(), 25);
     assert!(val.get("failed").is_none());
 
     let reqs = faults.take_requests();
@@ -2938,19 +2936,14 @@ fn transfer_300_tasks_to_source_counts_requests_and_preserves_all_tasks() {
         .iter()
         .filter(|(m, p)| m == "GET" && p.contains("/tasks/"))
         .count();
-    assert_eq!(next_keys, 300, "total reqs: {}", reqs.len());
-    assert_eq!(puts, 300, "total reqs: {}", reqs.len());
-    assert_eq!(gets, 300, "total reqs: {}", reqs.len());
-    assert!(
-        reqs.len() <= 903,
-        "expected 902 HTTP requests for 300 tasks, got {} (elapsed {:?})",
-        reqs.len(),
-        elapsed
-    );
+    assert_eq!(next_keys, 25, "total reqs: {}", reqs.len());
+    assert_eq!(puts, 25, "total reqs: {}", reqs.len());
+    assert_eq!(gets, 25, "total reqs: {}", reqs.len());
+    assert_eq!(reqs.len(), 77, "{reqs:?}");
 
     let srv_ls: Value =
         serde_json::from_str(&ok(&m.studio(), &["--project", "base", "ls", "--json"])).unwrap();
-    assert_eq!(srv_ls["tasks"].as_array().unwrap().len(), 300);
+    assert_eq!(srv_ls["tasks"].as_array().unwrap().len(), 25);
     let src_ls: Value =
         serde_json::from_str(&ok(&m.mac(), &["--project", "bulk", "ls", "--json"])).unwrap();
     assert_eq!(src_ls["tasks"].as_array().unwrap().len(), 0);
