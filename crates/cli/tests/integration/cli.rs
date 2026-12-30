@@ -6794,3 +6794,147 @@ required = true
     .assert()
     .success();
 }
+
+#[test]
+fn cli_deleting_highest_markdown_key_and_rebuilding_index_mints_fresh_key() {
+    let e = env();
+    for title in ["First", "Second", "Third"] {
+        cadet(&e.home).args(["add", title]).assert().success();
+    }
+    cadet(&e.home).args(["rm", "PERS-3"]).assert().success();
+
+    for suffix in ["", "-wal", "-shm"] {
+        let p = e.home.join(format!("index.db{suffix}"));
+        if p.exists() {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+
+    let added = cadet(&e.home)
+        .args(["add", "Fourth after rebuild"])
+        .output()
+        .unwrap();
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&added.stdout),
+        "PERS-4  Fourth after rebuild\n"
+    );
+
+    let listed = cadet(&e.home).args(["ls", "--json"]).output().unwrap();
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let keys: Vec<&str> = json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, vec!["PERS-1", "PERS-2", "PERS-4"]);
+}
+
+#[test]
+fn cli_deleting_highest_local_db_key_and_rebuilding_index_mints_fresh_key() {
+    let h = harness();
+    h.cadet(&[
+        "project",
+        "add",
+        "demo",
+        "--backend",
+        "local-db",
+        "--prefix",
+        "DEMO",
+    ])
+    .assert()
+    .success();
+
+    for title in ["First", "Second", "Third"] {
+        h.cadet(&["add", title]).assert().success();
+    }
+    h.cadet(&["rm", "DEMO-3"]).assert().success();
+
+    for suffix in ["", "-wal", "-shm"] {
+        let p = h.home().join(format!("index.db{suffix}"));
+        if p.exists() {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+
+    assert_eq!(listed_keys(&h), ["DEMO-1", "DEMO-2"]);
+
+    let added = h.cadet(&["add", "Fourth after rebuild"]).output().unwrap();
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&added.stdout),
+        "DEMO-4  Fourth after rebuild\n"
+    );
+    assert_eq!(listed_keys(&h), ["DEMO-1", "DEMO-2", "DEMO-4"]);
+
+    let db = h.home().join("projects/demo.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let high_water: String = conn
+        .query_row("SELECT v FROM meta WHERE k = 'high_water'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(high_water, "4");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_add_fails_bounded_and_actionably_when_project_folder_is_locked() {
+    let e = env();
+    let held = std::fs::File::open(&e.vault).unwrap();
+    held.lock().unwrap();
+
+    let start = std::time::Instant::now();
+    let blocked = cadet(&e.home)
+        .args(["add", "Blocked task"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(
+        !blocked.status.success(),
+        "expected bounded busy failure while project folder is locked"
+    );
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        stderr.contains("the project is busy — try again"),
+        "expected actionable busy message, got: {stderr}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(4)
+            && elapsed < std::time::Duration::from_secs(15),
+        "expected ~5s bounded wait, got {elapsed:?}"
+    );
+    assert!(!e.vault.join("blocked-task.md").exists());
+    assert!(!e.vault.join("high-water.toml").exists());
+
+    drop(held);
+
+    let added = cadet(&e.home)
+        .args(["add", "After unlock"])
+        .output()
+        .unwrap();
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&added.stdout),
+        "PERS-1  After unlock\n"
+    );
+}

@@ -524,6 +524,27 @@ impl Backend for CountingBackend {
     fn hint_path(&self, uid: TaskUid, rel_path: String) {
         self.inner.hint_path(uid, rel_path);
     }
+    fn adopt_reserving_key(
+        &self,
+        path: String,
+        uid: TaskUid,
+        prefix: String,
+        floor: u32,
+        now: jiff::Timestamp,
+        possible_duplicate_of: Option<TaskUid>,
+    ) -> Result<Option<cadet_core::Task>, cadet_core::BackendError> {
+        self.inner
+            .adopt_reserving_key(path, uid, prefix, floor, now, possible_duplicate_of)
+    }
+    fn persisted_high_water(&self) -> Result<Option<u32>, cadet_core::BackendError> {
+        self.inner.persisted_high_water()
+    }
+    fn persist_high_water(&self, min_value: u32) -> Result<(), cadet_core::BackendError> {
+        self.inner.persist_high_water(min_value)
+    }
+    fn reserve_next_key_number(&self, floor: u32) -> Result<Option<u32>, cadet_core::BackendError> {
+        self.inner.reserve_next_key_number(floor)
+    }
     fn read_text(
         &self,
         uid: TaskUid,
@@ -5064,4 +5085,102 @@ fn remote_transfer_reserved_key_provenance_two_computers_cancel_guard_and_corrup
         "{err3_resume}"
     );
     assert!(rig_a.open_app("own").get_by_uid(&t3.uid).unwrap().is_some());
+}
+
+#[test]
+fn markdown_transfer_preserves_durable_high_water_after_target_delete_and_index_rebuild() {
+    let mut rig = TestRig::new();
+    let src_dir = rig.add_markdown("src", "SRC", "");
+    let dst_dir = rig.add_markdown("dst", "DST", "");
+
+    let s1 = rig.open_app("src").add("Move me").unwrap();
+    let runner = rig.runner("src", "dst");
+    let plan = rig.plan_for("src", "dst", std::slice::from_ref(&s1.key));
+    let done = execute_transfer_plan(&runner, &plan, &options("dst", None), |_| {});
+    assert_eq!(done.failed, None);
+    assert_eq!(done.moved[0].to_key, TaskKey::new("DST", 1));
+    assert_eq!(
+        std::fs::read_to_string(src_dir.join(cadet_backend_markdown::HIGH_WATER_FILE)).unwrap(),
+        "high_water = 1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dst_dir.join(cadet_backend_markdown::HIGH_WATER_FILE)).unwrap(),
+        "high_water = 1\n"
+    );
+
+    rig.open_app("dst").delete(&TaskKey::new("DST", 1)).unwrap();
+    std::fs::remove_file(&rig.index_path).unwrap();
+
+    let next_dst = rig.open_app("dst").add("After rebuild").unwrap();
+    assert_eq!(next_dst.key, TaskKey::new("DST", 2));
+    let next_src = rig.open_app("src").add("Source after rebuild").unwrap();
+    assert_eq!(next_src.key, TaskKey::new("SRC", 2));
+}
+
+#[test]
+fn markdown_transfer_of_foreign_prefix_task_does_not_pollute_source_high_water() {
+    let mut rig = TestRig::new();
+    let src_dir = rig.add_markdown("src", "SRC", "");
+    rig.add_markdown("dst", "DST", "");
+
+    let foreign_uid = TaskUid::generate();
+    std::fs::write(
+        src_dir.join("foreign.md"),
+        format!(
+            "---\nuid: {}\nkey: OTHER-999\ntitle: Foreign\nstate: todo\n\
+             created: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\n---\n",
+            foreign_uid.as_str()
+        ),
+    )
+    .unwrap();
+    rig.open_app("src").reconcile(now_ms()).unwrap();
+    let runner = rig.runner("src", "dst");
+    let plan = rig.plan_for("src", "dst", &[TaskKey::new("OTHER", 999)]);
+    let done = execute_transfer_plan(&runner, &plan, &options("dst", None), |_| {});
+    assert_eq!(done.failed, None, "{:?}", done.failed);
+    assert!(
+        !src_dir
+            .join(cadet_backend_markdown::HIGH_WATER_FILE)
+            .exists()
+    );
+    let next_src = rig.open_app("src").add("First native").unwrap();
+    assert_eq!(next_src.key, TaskKey::new("SRC", 1));
+}
+
+#[test]
+fn local_db_transfer_persists_high_water_across_index_rebuild() {
+    let mut rig = TestRig::new();
+    let src_db = rig.add_local_db("src", "SRC", "");
+    let dst_db = rig.add_local_db("dst", "DST", "");
+
+    let s1 = rig.open_app("src").add("Move me").unwrap();
+    let runner = rig.runner("src", "dst");
+    let plan = rig.plan_for("src", "dst", std::slice::from_ref(&s1.key));
+    let done = execute_transfer_plan(&runner, &plan, &options("dst", None), |_| {});
+    assert_eq!(done.failed, None);
+    assert_eq!(done.moved[0].to_key, TaskKey::new("DST", 1));
+
+    let meta_hw = |db: &PathBuf| -> String {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row("SELECT v FROM meta WHERE k = 'high_water'", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(meta_hw(&src_db), "1");
+    assert_eq!(meta_hw(&dst_db), "1");
+
+    rig.open_app("dst").delete(&TaskKey::new("DST", 1)).unwrap();
+    for suffix in ["", "-wal", "-shm"] {
+        let p = rig.index_path.with_file_name(format!("index.db{suffix}"));
+        if p.exists() {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+
+    let next_dst = rig.open_app("dst").add("After rebuild").unwrap();
+    assert_eq!(next_dst.key, TaskKey::new("DST", 2));
+    let next_src = rig.open_app("src").add("Source after rebuild").unwrap();
+    assert_eq!(next_src.key, TaskKey::new("SRC", 2));
 }

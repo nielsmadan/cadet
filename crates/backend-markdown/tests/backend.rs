@@ -2713,3 +2713,517 @@ fn warm_path_cache_and_direct_ops_block_symlink_once_in_root_target_is_excluded(
     ));
     assert_eq!(std::fs::read(d.path().join("theirs.md")).unwrap(), before);
 }
+
+#[test]
+fn adopt_reserving_key_refuses_excluded_file_without_writing_high_water() {
+    let d = setup_with_config(
+        "[project]\nid = \"p\"\nname = \"P\"\nprefix = \"P\"\n\
+         [tasks]\nexclude = [\"archive/**\"]\n\
+         [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    );
+    std::fs::create_dir_all(d.path().join("archive")).unwrap();
+    let hidden_path = d.path().join("archive/note.md");
+    let hidden_raw = "---\ntitle: \"Excluded\"\nstate: todo\n---\nbody\n";
+    std::fs::write(&hidden_path, hidden_raw).unwrap();
+    let b = backend_at(d.path());
+
+    let err = b
+        .adopt_reserving_key(
+            "archive/note.md".into(),
+            TaskUid::generate(),
+            "P".into(),
+            0,
+            jiff::Timestamp::UNIX_EPOCH,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, BackendError::Refused(_)), "{err:?}");
+    assert_eq!(std::fs::read_to_string(&hidden_path).unwrap(), hidden_raw);
+    assert!(
+        !d.path()
+            .join(cadet_backend_markdown::HIGH_WATER_FILE)
+            .exists()
+    );
+}
+
+#[test]
+fn high_water_round_trips_monotonically_and_never_creates_for_zero() {
+    let (d, b) = setup();
+    let hw_path = d.path().join(cadet_backend_markdown::HIGH_WATER_FILE);
+
+    assert_eq!(b.persisted_high_water().unwrap(), None);
+    b.persist_high_water(0).unwrap();
+    assert!(!hw_path.exists());
+
+    b.persist_high_water(5).unwrap();
+    assert_eq!(b.persisted_high_water().unwrap(), Some(5));
+    assert_eq!(
+        std::fs::read_to_string(&hw_path).unwrap(),
+        "high_water = 5\n"
+    );
+
+    #[cfg(unix)]
+    let ino_before = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&hw_path).unwrap());
+
+    b.persist_high_water(3).unwrap();
+    b.persist_high_water(5).unwrap();
+    assert_eq!(b.persisted_high_water().unwrap(), Some(5));
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&hw_path).unwrap()),
+        ino_before
+    );
+
+    assert_eq!(b.reserve_next_key_number(0).unwrap(), Some(6));
+    assert_eq!(b.persisted_high_water().unwrap(), Some(6));
+    assert_eq!(b.reserve_next_key_number(20).unwrap(), Some(21));
+    assert_eq!(b.persisted_high_water().unwrap(), Some(21));
+    assert!(matches!(
+        b.reserve_next_key_number(u32::MAX),
+        Err(BackendError::KeySpaceExhausted)
+    ));
+    assert_eq!(b.persisted_high_water().unwrap(), Some(21));
+
+    let stray: Vec<_> = std::fs::read_dir(d.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp") || name.ends_with(".lock"))
+        .collect();
+    assert!(stray.is_empty(), "{stray:?}");
+}
+
+#[test]
+fn high_water_rejects_malformed_symlink_and_directory() {
+    let (d, b) = setup();
+    let hw_path = d.path().join(cadet_backend_markdown::HIGH_WATER_FILE);
+
+    std::fs::write(
+        &hw_path,
+        "<<<<<<< HEAD\nhigh_water = 4\n=======\nhigh_water = 5\n>>>>>>> other\n",
+    )
+    .unwrap();
+    let err = b.persisted_high_water().unwrap_err();
+    assert!(
+        matches!(err, BackendError::MalformedHighWater { .. }),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string().contains("malformed high-water file")
+            && err.to_string().contains("high-water.toml"),
+        "{err}"
+    );
+    assert!(matches!(
+        b.persist_high_water(0),
+        Err(BackendError::MalformedHighWater { .. })
+    ));
+    assert!(b.reserve_next_key_number(10).is_err());
+
+    std::fs::remove_file(&hw_path).unwrap();
+    std::fs::create_dir(&hw_path).unwrap();
+    let dir_err = b.persisted_high_water().unwrap_err();
+    assert!(matches!(dir_err, BackendError::Io(_)), "{dir_err:?}");
+    assert!(dir_err.to_string().contains("high-water.toml"), "{dir_err}");
+
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir(&hw_path).unwrap();
+        let outside = d.path().join("outside.toml");
+        std::fs::write(&outside, "high_water = 9\n").unwrap();
+        std::os::unix::fs::symlink(&outside, &hw_path).unwrap();
+        let link_err = b.persist_high_water(12).unwrap_err();
+        assert!(matches!(link_err, BackendError::Io(_)), "{link_err:?}");
+        assert!(
+            link_err.to_string().contains("high-water.toml"),
+            "{link_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "high_water = 9\n"
+        );
+    }
+}
+
+#[test]
+fn concurrent_reserve_next_key_number_is_strictly_distinct_and_monotonic() {
+    let d = setup_with_config(CFG);
+    let root = d.path().to_path_buf();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let root = root.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let b = MarkdownBackend::new(root);
+            barrier.wait();
+            let mut allocated = Vec::new();
+            for _ in 0..10 {
+                allocated.push(b.reserve_next_key_number(0).unwrap().unwrap());
+            }
+            allocated
+        }));
+    }
+    let mut all: Vec<u32> = handles
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect();
+    all.sort_unstable();
+    let expected: Vec<u32> = (1..=80).collect();
+    assert_eq!(all, expected);
+    assert_eq!(
+        MarkdownBackend::new(root).persisted_high_water().unwrap(),
+        Some(80)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn competing_directory_lock_fails_with_project_busy_within_timeout() {
+    let d = setup_with_config(CFG);
+    let note = d.path().join("unadopted.md");
+    let raw = "---\ntitle: Unadopted\nstate: todo\n---\nbody\n";
+    std::fs::write(&note, raw).unwrap();
+
+    let held = std::fs::File::open(d.path()).unwrap();
+    held.lock().unwrap();
+
+    let timeout = std::time::Duration::from_millis(80);
+    let b = MarkdownBackend::new(d.path().to_path_buf()).with_high_water_lock_timeout(timeout);
+
+    let start = std::time::Instant::now();
+    let reserve_err = b.reserve_next_key_number(0).unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(reserve_err, BackendError::ProjectBusy),
+        "{reserve_err:?}"
+    );
+    assert_eq!(reserve_err.to_string(), "the project is busy — try again");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(60)
+            && elapsed < std::time::Duration::from_secs(2),
+        "unexpected lock wait duration: {elapsed:?}"
+    );
+
+    let persist_err = b.persist_high_water(3).unwrap_err();
+    assert!(
+        matches!(persist_err, BackendError::ProjectBusy),
+        "{persist_err:?}"
+    );
+
+    let adopt_err = b
+        .adopt_reserving_key(
+            "unadopted.md".into(),
+            TaskUid::generate(),
+            "P".into(),
+            0,
+            jiff::Timestamp::UNIX_EPOCH,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(adopt_err, BackendError::ProjectBusy),
+        "{adopt_err:?}"
+    );
+
+    assert!(
+        !d.path()
+            .join(cadet_backend_markdown::HIGH_WATER_FILE)
+            .exists()
+    );
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), raw);
+
+    drop(held);
+    assert_eq!(b.reserve_next_key_number(0).unwrap(), Some(1));
+    assert_eq!(b.persisted_high_water().unwrap(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn adopt_reserving_key_preserves_intervening_edit_while_waiting_on_dir_lock() {
+    let d = setup_with_config(CFG);
+    let note = d.path().join("note.md");
+    std::fs::write(&note, "---\ntitle: Original\nstate: todo\n---\nold body\n").unwrap();
+
+    let held = std::fs::File::open(d.path()).unwrap();
+    held.lock().unwrap();
+
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let root = d.path().to_path_buf();
+    let uid = TaskUid::generate();
+    let worker_uid = uid.clone();
+    let handle = std::thread::spawn(move || {
+        let b = MarkdownBackend::new(root).with_high_water_lock_wait_hook(move || {
+            let _ = waiting_tx.send(());
+        });
+        b.adopt_reserving_key(
+            "note.md".into(),
+            worker_uid,
+            "P".into(),
+            0,
+            jiff::Timestamp::UNIX_EPOCH,
+            None,
+        )
+    });
+
+    waiting_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    std::fs::write(
+        &note,
+        "---\ntitle: Edited while waiting\nstate: done\n---\nnew body\n",
+    )
+    .unwrap();
+    drop(held);
+
+    let adopted = handle.join().unwrap().unwrap().unwrap();
+    assert_eq!(adopted.uid, uid);
+    assert_eq!(adopted.key, TaskKey::new("P", 1));
+    assert_eq!(adopted.title, "Edited while waiting");
+    assert_eq!(adopted.state, "done");
+    assert_eq!(adopted.body.trim(), "new body");
+
+    let on_disk = std::fs::read_to_string(&note).unwrap();
+    assert!(on_disk.contains("Edited while waiting"), "{on_disk}");
+    assert!(on_disk.contains("state: done"), "{on_disk}");
+    assert!(on_disk.contains("new body"), "{on_disk}");
+    assert!(on_disk.contains(uid.as_str()), "{on_disk}");
+    assert!(on_disk.contains("key: P-1"), "{on_disk}");
+    assert_eq!(
+        std::fs::read_to_string(d.path().join(cadet_backend_markdown::HIGH_WATER_FILE)).unwrap(),
+        "high_water = 1\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn adopt_reserving_key_preserves_intervening_adoption_while_waiting_on_dir_lock() {
+    let d = setup_with_config(CFG);
+    let note = d.path().join("note.md");
+    std::fs::write(&note, "---\ntitle: Shared\nstate: todo\n---\ninitial\n").unwrap();
+
+    let held = std::fs::File::open(d.path()).unwrap();
+    held.lock().unwrap();
+
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let root = d.path().to_path_buf();
+    let uid_b = TaskUid::generate();
+    let handle = std::thread::spawn(move || {
+        let b = MarkdownBackend::new(root).with_high_water_lock_wait_hook(move || {
+            let _ = waiting_tx.send(());
+        });
+        b.adopt_reserving_key(
+            "note.md".into(),
+            uid_b,
+            "P".into(),
+            0,
+            jiff::Timestamp::UNIX_EPOCH,
+            None,
+        )
+    });
+
+    waiting_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let uid_a = TaskUid::generate();
+    let adopted_by_home_a = format!(
+        "---\nuid: {}\nkey: P-1\ntitle: Shared edited by home A\nstate: done\ncreated: 2026-08-01T00:00:00Z\nupdated: 2026-08-01T00:00:00Z\n---\nbody from home A\n",
+        uid_a.as_str()
+    );
+    std::fs::write(&note, &adopted_by_home_a).unwrap();
+    std::fs::write(
+        d.path().join(cadet_backend_markdown::HIGH_WATER_FILE),
+        "high_water = 1\n",
+    )
+    .unwrap();
+    drop(held);
+
+    let observed = handle.join().unwrap().unwrap().unwrap();
+    assert_eq!(observed.uid, uid_a);
+    assert_eq!(observed.key, TaskKey::new("P", 1));
+    assert_eq!(observed.title, "Shared edited by home A");
+    assert_eq!(observed.state, "done");
+    assert_eq!(observed.body.trim(), "body from home A");
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), adopted_by_home_a);
+    assert_eq!(
+        std::fs::read_to_string(d.path().join(cadet_backend_markdown::HIGH_WATER_FILE)).unwrap(),
+        "high_water = 1\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn adopt_reserving_key_for_copy_preserves_intervening_adoption_while_waiting_on_dir_lock() {
+    let d = setup_with_config(CFG);
+    let source_uid = TaskUid::generate();
+    let copy = d.path().join("copy.md");
+    std::fs::write(
+        &copy,
+        format!(
+            "---\nuid: {}\nkey: P-1\ntitle: Copied\nstate: todo\ncreated: 2026-08-01T00:00:00Z\nupdated: 2026-08-01T00:00:00Z\n---\nbody\n",
+            source_uid.as_str()
+        ),
+    )
+    .unwrap();
+
+    let held = std::fs::File::open(d.path()).unwrap();
+    held.lock().unwrap();
+
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let root = d.path().to_path_buf();
+    let worker_source = source_uid.clone();
+    let handle = std::thread::spawn(move || {
+        let b = MarkdownBackend::new(root).with_high_water_lock_wait_hook(move || {
+            let _ = waiting_tx.send(());
+        });
+        b.adopt_reserving_key(
+            "copy.md".into(),
+            TaskUid::generate(),
+            "P".into(),
+            1,
+            jiff::Timestamp::UNIX_EPOCH,
+            Some(worker_source),
+        )
+    });
+
+    waiting_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let winning_uid = TaskUid::generate();
+    let adopted_by_home_a = format!(
+        "---\nuid: {}\nkey: P-2\npossible_duplicate_of: {}\ntitle: Copied edited\nstate: todo\ncreated: 2026-08-01T00:00:00Z\nupdated: 2026-08-01T00:00:00Z\n---\nupdated body\n",
+        winning_uid.as_str(),
+        source_uid.as_str()
+    );
+    std::fs::write(&copy, &adopted_by_home_a).unwrap();
+    std::fs::write(
+        d.path().join(cadet_backend_markdown::HIGH_WATER_FILE),
+        "high_water = 2\n",
+    )
+    .unwrap();
+    drop(held);
+
+    let observed = handle.join().unwrap().unwrap().unwrap();
+    assert_eq!(observed.uid, winning_uid);
+    assert_eq!(observed.key, TaskKey::new("P", 2));
+    assert_eq!(observed.possible_duplicate_of, Some(source_uid));
+    assert_eq!(observed.title, "Copied edited");
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), adopted_by_home_a);
+    assert_eq!(
+        std::fs::read_to_string(d.path().join(cadet_backend_markdown::HIGH_WATER_FILE)).unwrap(),
+        "high_water = 2\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn adopt_reserving_key_holds_if_note_loses_state_while_waiting_on_dir_lock() {
+    let d = setup_with_config(CFG);
+    let note = d.path().join("note.md");
+    std::fs::write(&note, "---\ntitle: Was a task\nstate: todo\n---\nbody\n").unwrap();
+
+    let held = std::fs::File::open(d.path()).unwrap();
+    held.lock().unwrap();
+
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let root = d.path().to_path_buf();
+    let handle = std::thread::spawn(move || {
+        let b = MarkdownBackend::new(root).with_high_water_lock_wait_hook(move || {
+            let _ = waiting_tx.send(());
+        });
+        b.adopt_reserving_key(
+            "note.md".into(),
+            TaskUid::generate(),
+            "P".into(),
+            0,
+            jiff::Timestamp::UNIX_EPOCH,
+            None,
+        )
+    });
+
+    waiting_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let plain_note = "---\ntitle: Plain note now\n---\nbody\n";
+    std::fs::write(&note, plain_note).unwrap();
+    drop(held);
+
+    let err = handle.join().unwrap().unwrap_err();
+    assert!(matches!(err, BackendError::RevisionMismatch), "{err:?}");
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), plain_note);
+    assert!(
+        !d.path()
+            .join(cadet_backend_markdown::HIGH_WATER_FILE)
+            .exists()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn adopt_reserving_key_refuses_when_prefix_changes_while_waiting_on_dir_lock() {
+    let d = setup_with_config(CFG);
+    let note = d.path().join("note.md");
+    let raw = "---\ntitle: Waiting for prefix\nstate: todo\n---\nbody\n";
+    std::fs::write(&note, raw).unwrap();
+    let hw_path = d.path().join(cadet_backend_markdown::HIGH_WATER_FILE);
+    std::fs::write(&hw_path, "high_water = 3\n").unwrap();
+
+    let held = std::fs::File::open(d.path()).unwrap();
+    held.lock().unwrap();
+
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let root = d.path().to_path_buf();
+    let handle = std::thread::spawn(move || {
+        let b = MarkdownBackend::new(root).with_high_water_lock_wait_hook(move || {
+            let _ = waiting_tx.send(());
+        });
+        b.adopt_reserving_key(
+            "note.md".into(),
+            TaskUid::generate(),
+            "P".into(),
+            3,
+            jiff::Timestamp::UNIX_EPOCH,
+            None,
+        )
+    });
+
+    waiting_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    std::fs::write(
+        d.path().join("project.toml"),
+        CFG.replace("prefix = \"P\"", "prefix = \"Q\""),
+    )
+    .unwrap();
+    drop(held);
+
+    let err = handle.join().unwrap().unwrap_err();
+    assert!(matches!(err, BackendError::Refused(_)), "{err:?}");
+    assert!(
+        err.to_string()
+            .contains("project prefix changed from `P` to `Q`"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), raw);
+    assert_eq!(
+        std::fs::read_to_string(&hw_path).unwrap(),
+        "high_water = 3\n"
+    );
+
+    let fresh = MarkdownBackend::new(d.path().to_path_buf())
+        .adopt_reserving_key(
+            "note.md".into(),
+            TaskUid::generate(),
+            "Q".into(),
+            3,
+            jiff::Timestamp::UNIX_EPOCH,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.key, TaskKey::new("Q", 4));
+    assert!(std::fs::read_to_string(&note).unwrap().contains("key: Q-4"));
+    assert_eq!(
+        std::fs::read_to_string(&hw_path).unwrap(),
+        "high_water = 4\n"
+    );
+}

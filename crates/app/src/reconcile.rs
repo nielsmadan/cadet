@@ -537,17 +537,111 @@ impl App {
         Ok(Some(cursor.unwrap_or_else(|| Cursor(b"0".to_vec()))))
     }
 
-    pub(crate) fn last_key_number(&self) -> Result<u32, AppError> {
-        let shown = self.index.shown_keys(&self.project)?.into_values().max();
-        let cfg = self.backend.load_project()?;
+    pub(crate) fn persisted_high_water_floor(&self, cfg: &ProjectConfig) -> Result<u32, AppError> {
         let transferred = self.max_transferred_key_number(&cfg.prefix)?;
         let reserved = self.max_open_transfer_target_key_number(&cfg.prefix)?;
+        let persisted = self.backend.persisted_high_water()?.unwrap_or(0);
         Ok(self
             .index
             .high_water(&self.project)?
-            .max(shown.unwrap_or_default())
             .max(transferred)
-            .max(reserved))
+            .max(reserved)
+            .max(persisted))
+    }
+
+    pub(crate) fn last_key_number_with_cfg(&self, cfg: &ProjectConfig) -> Result<u32, AppError> {
+        let shown = self.index.shown_keys(&self.project)?.into_values().max();
+        Ok(self
+            .persisted_high_water_floor(cfg)?
+            .max(shown.unwrap_or_default()))
+    }
+
+    pub(crate) fn record_high_water(&self, value: u32) -> Result<(), AppError> {
+        if self.backend.has_authoritative_snapshots() {
+            let effective = self.index.high_water(&self.project)?.max(value);
+            if effective > 0 {
+                self.index.bump_high_water(&self.project, effective)?;
+            }
+            self.backend.persist_high_water(effective)?;
+            return Ok(());
+        }
+        self.index
+            .bump_high_water_with(&self.project, value, |effective| {
+                Ok(self.backend.persist_high_water(effective)?)
+            })
+    }
+
+    pub(crate) fn reserve_local_key_number(
+        &self,
+        floor: u32,
+        index_hw: u32,
+    ) -> Result<u32, AppError> {
+        let base = floor.max(index_hw);
+        match self.backend.reserve_next_key_number(base) {
+            Ok(Some(n)) => Ok(n),
+            Ok(None) => base
+                .checked_add(1)
+                .ok_or_else(|| AppError::KeySpaceExhausted {
+                    project: self.project.clone(),
+                    exhausted: base,
+                }),
+            Err(BackendError::KeySpaceExhausted) => Err(AppError::KeySpaceExhausted {
+                project: self.project.clone(),
+                exhausted: u32::MAX,
+            }),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub(crate) fn reserve_next_key(&self, prefix: &str, floor: u32) -> Result<u32, AppError> {
+        match self.backend.allocate_key_number(prefix.to_string()) {
+            Ok(Some(n)) => {
+                self.index.bump_high_water(&self.project, n)?;
+                return Ok(n);
+            }
+            Ok(None) => {}
+            Err(BackendError::KeySpaceExhausted) => {
+                return Err(AppError::KeySpaceExhausted {
+                    project: self.project.clone(),
+                    exhausted: u32::MAX,
+                });
+            }
+            Err(err) => return Err(err.into()),
+        }
+        self.index
+            .reserve_high_water_with(&self.project, |index_hw| {
+                self.reserve_local_key_number(floor, index_hw)
+            })
+    }
+
+    fn persist_high_water_after_write(&self, value: u32, warn_state: &mut bool) {
+        if let Err(err) = self.backend.persist_high_water(value)
+            && !*warn_state
+        {
+            self.warn(format!("could not persist key high-water mark: {err}"));
+            *warn_state = true;
+        }
+    }
+
+    fn sync_persisted_high_water_in_reconcile(
+        &self,
+        effective_hw: u32,
+        live_max: u32,
+        persisted_hw: Option<u32>,
+    ) -> Result<(), AppError> {
+        if effective_hw == 0 || persisted_hw.is_some_and(|p| p >= effective_hw) {
+            return Ok(());
+        }
+        match self.backend.persist_high_water(effective_hw) {
+            Ok(()) => Ok(()),
+            Err(err @ BackendError::Io(_)) => {
+                if effective_hw > live_max {
+                    self.warn(format!("could not persist key high-water mark: {err}"));
+                }
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     // An older build does not know these numbers and may have given one away.
@@ -850,6 +944,44 @@ impl App {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = (Vec::new(), Vec::new());
         let Some(scan) = self.backend.scan_for_reconcile(self.reconcile_cursor()?)? else {
+            let persisted_hw = self.backend.persisted_high_water()?;
+            let index_hw = self.index.high_water(&self.project)?;
+            let effective_hw = index_hw.max(persisted_hw.unwrap_or(0));
+            if effective_hw > index_hw {
+                self.index.bump_high_water(&self.project, effective_hw)?;
+            }
+            if effective_hw > persisted_hw.unwrap_or(0) {
+                let owned_cfg;
+                let cfg = match preloaded_cfg {
+                    Some(cfg) => cfg,
+                    None => {
+                        owned_cfg = self.backend.load_project()?;
+                        &owned_cfg
+                    }
+                };
+                let max_transferred = self
+                    .max_transferred_key_number(&cfg.prefix)?
+                    .max(self.max_open_transfer_target_key_number(&cfg.prefix)?);
+                let cached_max = self
+                    .index
+                    .list_cached_entries(&self.project)?
+                    .into_iter()
+                    .map(|entry| entry.task.key)
+                    .filter(|k| k.prefix == cfg.prefix)
+                    .map(|k| k.number)
+                    .chain((max_transferred > 0).then_some(max_transferred))
+                    .max()
+                    .unwrap_or(0);
+                let effective_hw = effective_hw.max(cached_max);
+                if effective_hw > index_hw {
+                    self.index.bump_high_water(&self.project, effective_hw)?;
+                }
+                self.sync_persisted_high_water_in_reconcile(
+                    effective_hw,
+                    cached_max,
+                    persisted_hw,
+                )?;
+            }
             self.cache_complete
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return Ok(ReconcileReport::default());
@@ -902,19 +1034,23 @@ impl App {
             .into_iter()
             .map(|entry| (entry.task.uid.as_str().to_string(), entry))
             .collect();
+        let persisted_hw = self.backend.persisted_high_water()?;
         let max_transferred = self
             .max_transferred_key_number(prefix)?
             .max(self.max_open_transfer_target_key_number(prefix)?);
-        let max_key = parsed
+        let live_max = parsed
             .values()
             .map(|t| &t.key)
             .chain(snap.unreadable_keys.iter())
             .filter(|k| k.prefix == prefix)
             .map(|k| k.number)
             .chain((max_transferred > 0).then_some(max_transferred))
-            .max();
-        if let Some(max) = max_key {
-            self.index.bump_high_water(&self.project, max)?;
+            .max()
+            .unwrap_or(0);
+        let index_hw = self.index.high_water(&self.project)?;
+        let effective_hw = index_hw.max(live_max).max(persisted_hw.unwrap_or(0));
+        if effective_hw > index_hw {
+            self.index.bump_high_water(&self.project, effective_hw)?;
         }
         if !snap.complete || !snap.unreadable.is_empty() || !snap.unmaterialised.is_empty() {
             self.scan_incomplete
@@ -931,6 +1067,7 @@ impl App {
             && self.index.pending_renumbers(&self.project)?.is_empty()
             && cache_matches(parsed.len(), parsed.values(), &cached_by_uid, None)
         {
+            self.sync_persisted_high_water_in_reconcile(effective_hw, live_max, persisted_hw)?;
             self.index.commit_snapshot(
                 &self.project,
                 SnapshotCommit {
@@ -995,6 +1132,8 @@ impl App {
             ..Default::default()
         };
         let mut adoption_held = false;
+        let mut high_water_warned = false;
+        let mut observed_external_adopt = false;
         let mut rewritten: Vec<String> = Vec::new();
         if let Some(Outcome::ScanRejected { reason }) = outcomes
             .iter()
@@ -1033,6 +1172,11 @@ impl App {
                     }
                 }
                 if forgot_any {
+                    self.sync_persisted_high_water_in_reconcile(
+                        effective_hw,
+                        live_max,
+                        persisted_hw,
+                    )?;
                     self.index.cache_project_config(&self.project, &cfg_toml)?;
                     if self.index.cached_hierarchy(&self.project)?.is_some() {
                         self.index.mark_hierarchy_incomplete(&self.project)?;
@@ -1095,16 +1239,26 @@ impl App {
                             true
                         }
                         None => {
-                            let ok = self.adopt(
+                            let outcome = self.adopt(
                                 path,
                                 now_ms,
                                 &mut entries,
                                 &mut parsed,
                                 None,
                                 &mut report,
+                                &mut high_water_warned,
                             )?;
-                            rewritten.extend(ok.then(|| path.clone()));
-                            ok
+                            match outcome {
+                                AdoptOutcome::Written => {
+                                    rewritten.push(path.clone());
+                                    true
+                                }
+                                AdoptOutcome::ObservedExisting => {
+                                    observed_external_adopt = true;
+                                    true
+                                }
+                                AdoptOutcome::Held => false,
+                            }
                         }
                     };
                     if !adopted {
@@ -1186,15 +1340,26 @@ impl App {
                     // not have before, and it is not the renumber path, so
                     // `renumbered_from` never gets written here — without
                     // this the copy carries no breadcrumb at all.
-                    let adopted = self.adopt(
+                    let outcome = self.adopt(
                         path,
                         now_ms,
                         &mut entries,
                         &mut parsed,
                         Some(source),
                         &mut report,
+                        &mut high_water_warned,
                     )?;
-                    rewritten.extend(adopted.then(|| path.clone()));
+                    let adopted = match outcome {
+                        AdoptOutcome::Written => {
+                            rewritten.push(path.clone());
+                            true
+                        }
+                        AdoptOutcome::ObservedExisting => {
+                            observed_external_adopt = true;
+                            true
+                        }
+                        AdoptOutcome::Held => false,
+                    };
                     if !adopted {
                         parsed.remove(path);
                         adoption_held = true;
@@ -1263,11 +1428,22 @@ impl App {
         let shown = self.free_shown_keys(&parsed, prefix)?;
         let resolved = self.resolve_duplicates(&mut parsed, prefix, &shown)?;
         self.report_unsettled(&resolved);
-        let renumbered =
-            self.apply_renumbers(now_ms, &snap, &resolved, &parsed, &mut entries, &mut report)?;
+        let renumbered = self.apply_renumbers(
+            now_ms,
+            &snap,
+            &resolved,
+            &parsed,
+            &mut entries,
+            &mut report,
+            &mut high_water_warned,
+        )?;
         self.keep_shown_keys(&resolved, &renumbered, snap.complete, &filtered_uids)?;
         rewritten.extend(renumbered);
         self.record_rewritten(&rewritten);
+        if !resolved.refused() && !high_water_warned {
+            let final_hw = self.index.high_water(&self.project)?.max(effective_hw);
+            self.sync_persisted_high_water_in_reconcile(final_hw, live_max, persisted_hw)?;
+        }
         *self.held_writes.lock().unwrap_or_else(|e| e.into_inner()) = report.held_writes.clone();
         if warn_held_writes && let Some(warning) = format_held_writes_warning(&report.held_writes) {
             self.warn(warning);
@@ -1341,6 +1517,7 @@ impl App {
             },
         )?;
         if rewritten.is_empty()
+            && !observed_external_adopt
             && report.scan_rejected.is_none()
             && let Some((snap, tasks)) = raw_snapshot
         {
@@ -1358,11 +1535,22 @@ impl App {
         snap_cursor: Option<Cursor>,
         now_ms: i64,
     ) -> Result<ReconcileReport, AppError> {
+        let persisted_hw = self.backend.persisted_high_water()?;
         let max_transferred = self
             .max_transferred_key_number(&cfg.prefix)?
             .max(self.max_open_transfer_target_key_number(&cfg.prefix)?);
-        if max_transferred > self.index.high_water(&self.project)? {
-            self.index.bump_high_water(&self.project, max_transferred)?;
+        let live_max = parsed
+            .values()
+            .map(|t| &t.key)
+            .filter(|k| k.prefix == cfg.prefix)
+            .map(|k| k.number)
+            .chain((max_transferred > 0).then_some(max_transferred))
+            .max()
+            .unwrap_or(0);
+        let index_hw = self.index.high_water(&self.project)?;
+        let floor_hw = max_transferred.max(persisted_hw.unwrap_or(0));
+        if floor_hw > index_hw {
+            self.index.bump_high_water(&self.project, floor_hw)?;
         }
         let view = self.index.view(&self.project)?;
         let cached_by_uid: std::collections::BTreeMap<String, CachedTask> = self
@@ -1377,6 +1565,11 @@ impl App {
             && self.index.pending_renumbers(&self.project)?.is_empty()
             && cache_matches(parsed.len(), parsed.values(), &cached_by_uid, None)
         {
+            let effective_hw = index_hw.max(floor_hw).max(live_max);
+            if effective_hw > index_hw.max(floor_hw) {
+                self.index.bump_high_water(&self.project, effective_hw)?;
+            }
+            self.sync_persisted_high_water_in_reconcile(effective_hw, live_max, persisted_hw)?;
             let hierarchy = self.hierarchy_for_cache(snap.complete)?;
             if self.index.cached_project_config(&self.project)?.as_deref() != Some(cfg_toml)
                 || self.index.cursor(&self.project)? != snap_cursor
@@ -1457,6 +1650,7 @@ impl App {
         let mut updated_revs: std::collections::BTreeMap<TaskUid, Revision> =
             std::collections::BTreeMap::new();
         let mut renumbered_keys: Vec<TaskKey> = Vec::new();
+        let mut high_water_warned = false;
         for (i, change) in resolved.changes.iter().enumerate() {
             let Some(task) = parsed.get_mut(&change.path) else {
                 continue;
@@ -1490,6 +1684,7 @@ impl App {
                 )
                 .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
             renumbered_keys.push(task.key.clone());
+            self.persist_high_water_after_write(task.key.number, &mut high_water_warned);
             self.index
                 .bump_high_water(&self.project, task.key.number)
                 .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
@@ -1529,8 +1724,18 @@ impl App {
                 .iter()
                 .filter(|t| t.key.prefix == cfg.prefix)
                 .map(|t| t.key.number)
+                .chain((floor_hw > 0).then_some(floor_hw))
                 .max()
         };
+        if !resolved.refused() && report.held_from_list == 0 && !high_water_warned {
+            let final_hw = self
+                .index
+                .high_water(&self.project)
+                .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?
+                .max(high_water.unwrap_or(0));
+            self.sync_persisted_high_water_in_reconcile(final_hw, live_max, persisted_hw)
+                .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err))?;
+        }
         let cursor = if !resolved.refused() && report.held_from_list == 0 {
             snap_cursor.as_ref()
         } else {
@@ -1584,12 +1789,15 @@ impl App {
         };
         let cfg_toml = cfg.render_toml();
         let prefix = cfg.prefix.as_str();
+        let persisted_hw = self.backend.persisted_high_water()?;
         let max_transferred = self
             .max_transferred_key_number(prefix)?
             .max(self.max_open_transfer_target_key_number(prefix)?);
-        if max_transferred > 0 {
-            self.index.bump_high_water(&self.project, max_transferred)?;
+        let floor_hw = max_transferred.max(persisted_hw.unwrap_or(0));
+        if floor_hw > 0 {
+            self.index.bump_high_water(&self.project, floor_hw)?;
         }
+        let mut high_water_warned = false;
         let mut report = ReconcileReport {
             deleted: deletes.len(),
             ..Default::default()
@@ -1701,6 +1909,7 @@ impl App {
                     )
                     .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
                 renumbered_keys.push(task.key.clone());
+                self.persist_high_water_after_write(task.key.number, &mut high_water_warned);
                 self.index
                     .bump_high_water(&self.project, task.key.number)
                     .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
@@ -1741,6 +1950,7 @@ impl App {
                         .put(task.clone(), Some(on_disk), PutOptions::default())
                         .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
                     renumbered_keys.push(task.key.clone());
+                    self.persist_high_water_after_write(next, &mut high_water_warned);
                     self.index
                         .bump_high_water(&self.project, next)
                         .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
@@ -1761,6 +1971,7 @@ impl App {
                 .values()
                 .filter(|t| t.key.prefix == prefix)
                 .map(|t| t.key.number)
+                .chain((floor_hw > 0).then_some(floor_hw))
                 .max()
         };
 
@@ -1849,7 +2060,23 @@ impl App {
                     hierarchy,
                 },
             )
-            .map_err(|err| wrap_refresh_error(renumbered_keys, err.into()))?;
+            .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?;
+        if !held_back && !resolved.refused() && report.held_from_list == 0 && !high_water_warned {
+            let live_max = swept
+                .iter()
+                .filter(|t| t.key.prefix == prefix)
+                .map(|t| t.key.number)
+                .chain((max_transferred > 0).then_some(max_transferred))
+                .max()
+                .unwrap_or(0);
+            let final_hw = self
+                .index
+                .high_water(&self.project)
+                .map_err(|err| wrap_refresh_error(renumbered_keys.clone(), err.into()))?
+                .max(high_water.unwrap_or(0));
+            self.sync_persisted_high_water_in_reconcile(final_hw, live_max, persisted_hw)
+                .map_err(|err| wrap_refresh_error(renumbered_keys, err))?;
+        }
         self.cache_complete.store(
             self.backend.has_authoritative_snapshots()
                 && !held_back
@@ -1934,7 +2161,10 @@ impl App {
         // `(key_prefix, key_num)` for every row it stores, so resolution has
         // to be total over exactly that domain or it hands the index a
         // duplicate it was never taught to resolve.
-        let high_water = self.index.high_water(&self.project)?;
+        let high_water = self
+            .index
+            .high_water(&self.project)?
+            .max(self.backend.persisted_high_water()?.unwrap_or(0));
         let outcome =
             resolve_collisions_preserving(collision_candidates(parsed), high_water, shown, keep);
         // A member of an unresolved group kept the key it came with, and the
@@ -1991,6 +2221,7 @@ impl App {
     /// tasks under one key and `cadet show` has no answer for them either.
     /// Gating the whole rule on `complete` rather than just the write is what
     /// turned an unresolvable duplicate into a hard abort on every read.
+    #[allow(clippy::too_many_arguments)]
     fn apply_renumbers(
         &self,
         now_ms: i64,
@@ -1999,6 +2230,7 @@ impl App {
         parsed: &std::collections::BTreeMap<String, Task>,
         entries: &mut [IndexEntry],
         report: &mut ReconcileReport,
+        high_water_warned: &mut bool,
     ) -> Result<Vec<String>, AppError> {
         let mut rewritten = Vec::new();
         let waiting = self.index.pending_renumbers(&self.project)?;
@@ -2060,6 +2292,7 @@ impl App {
                 Err(e) => return Err(e.into()),
             };
             rewritten.push(change.path.clone());
+            self.persist_high_water_after_write(change.to.number, high_water_warned);
             self.index
                 .bump_high_water(&self.project, change.to.number)?;
             self.index
@@ -2147,6 +2380,7 @@ impl App {
     /// Stamps `uid` and `key` into a file that lacks them. The only case where
     /// Cadet modifies a file it did not create, and it is purely additive (§5).
     /// All file I/O goes through the backend — `app` never touches the work tree.
+    #[allow(clippy::too_many_arguments)]
     fn adopt(
         &self,
         path: &str,
@@ -2155,33 +2389,81 @@ impl App {
         parsed: &mut std::collections::BTreeMap<String, Task>,
         duplicate_of: Option<&TaskUid>,
         report: &mut ReconcileReport,
-    ) -> Result<bool, AppError> {
+        high_water_warned: &mut bool,
+    ) -> Result<AdoptOutcome, AppError> {
         let cfg = self.backend.load_project()?;
-        // Ahead of `Backend::adopt`: §5 lets Cadet write this file only in order
-        // to adopt it, and a hold must not half-perform that.
-        let next = match self.mint_next(&cfg.prefix, self.last_key_number()?) {
-            Ok(next) => next,
-            Err(AppError::KeySpaceExhausted { exhausted, .. }) => {
-                self.warn(format!(
-                    "no task key number is left above {exhausted} — {path} stays unadopted \
-                     until that is resolved"
-                ));
-                return Ok(false);
-            }
-            Err(e) => return Err(e),
-        };
+        let floor = self.last_key_number_with_cfg(&cfg)?;
         let uid = TaskUid::generate();
-        let key = TaskKey::new(cfg.prefix.clone(), next);
         let now = jiff::Timestamp::from_millisecond(now_ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
 
-        let task = match self.backend.adopt(
+        let (task, next, wrote) = match self.backend.adopt_reserving_key(
             path.to_string(),
             uid.clone(),
-            key,
+            cfg.prefix.clone(),
+            floor,
             now,
             duplicate_of.cloned(),
         ) {
-            Ok(task) => task,
+            Ok(Some(task)) => {
+                let wrote = task.uid == uid;
+                if !wrote
+                    && (entries.iter().any(|entry| entry.uid == task.uid)
+                        || parsed.values().any(|existing| existing.uid == task.uid))
+                {
+                    report.held_write_adoptions += 1;
+                    report.held_writes.push(HeldWrite {
+                        path: path.to_string(),
+                        reason: "file changed on disk during write".into(),
+                    });
+                    return Ok(AdoptOutcome::Held);
+                }
+                let next = (task.key.prefix == cfg.prefix && task.key.number > 0)
+                    .then_some(task.key.number);
+                (task, next, wrote)
+            }
+            Ok(None) => {
+                // Ahead of `Backend::adopt`: §5 lets Cadet write this file only in order
+                // to adopt it, and a hold must not half-perform that.
+                let next = match self.mint_next(&cfg.prefix, floor) {
+                    Ok(next) => next,
+                    Err(AppError::KeySpaceExhausted { exhausted, .. }) => {
+                        self.warn(format!(
+                            "no task key number is left above {exhausted} — {path} stays unadopted \
+                             until that is resolved"
+                        ));
+                        return Ok(AdoptOutcome::Held);
+                    }
+                    Err(e) => return Err(e),
+                };
+                let key = TaskKey::new(cfg.prefix.clone(), next);
+                let task = match self.backend.adopt(
+                    path.to_string(),
+                    uid.clone(),
+                    key,
+                    now,
+                    duplicate_of.cloned(),
+                ) {
+                    Ok(task) => task,
+                    Err(e) if is_held_write_error(&e) => {
+                        let reason = held_write_reason(&e);
+                        report.held_write_adoptions += 1;
+                        report.held_writes.push(HeldWrite {
+                            path: path.to_string(),
+                            reason,
+                        });
+                        return Ok(AdoptOutcome::Held);
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                (task, Some(next), true)
+            }
+            Err(BackendError::KeySpaceExhausted) => {
+                self.warn(format!(
+                    "no task key number is left above {} — {path} stays unadopted until that is resolved",
+                    u32::MAX
+                ));
+                return Ok(AdoptOutcome::Held);
+            }
             Err(e) if is_held_write_error(&e) => {
                 let reason = held_write_reason(&e);
                 report.held_write_adoptions += 1;
@@ -2189,20 +2471,27 @@ impl App {
                     path: path.to_string(),
                     reason,
                 });
-                return Ok(false);
+                return Ok(AdoptOutcome::Held);
             }
             Err(e) => return Err(e.into()),
         };
-        self.index.bump_high_water(&self.project, next)?;
+        if let Some(next) = next {
+            self.persist_high_water_after_write(next, high_water_warned);
+            self.index.bump_high_water(&self.project, next)?;
+        }
 
         entries.push(IndexEntry {
-            uid,
+            uid: task.uid.clone(),
             path: path.to_string(),
             revision: revision(&task),
             first_seen_ms: now_ms,
         });
         parsed.insert(path.to_string(), task);
-        Ok(true)
+        Ok(if wrote {
+            AdoptOutcome::Written
+        } else {
+            AdoptOutcome::ObservedExisting
+        })
     }
 
     fn collect_missing_and_damaged(
@@ -2380,6 +2669,17 @@ impl App {
                     .into(),
             ));
         }
+        let cfg = self.backend.load_project()?;
+        let missing_max = missing
+            .iter()
+            .filter(|m| m.key.prefix == cfg.prefix)
+            .map(|m| m.key.number)
+            .max()
+            .unwrap_or(0);
+        let durable_hw = self.persisted_high_water_floor(&cfg)?.max(missing_max);
+        if durable_hw > 0 {
+            self.record_high_water(durable_hw)?;
+        }
         let report = self.reconcile_with_options(now_ms, false, false, true, accepted)?;
         if report.scan_rejected.is_some() {
             return Err(AppError::Refused(
@@ -2442,6 +2742,12 @@ fn format_held_writes_warning(held: &[HeldWrite]) -> Option<String> {
             }
         }
     }
+}
+
+enum AdoptOutcome {
+    Held,
+    Written,
+    ObservedExisting,
 }
 
 fn is_held_write_error(err: &BackendError) -> bool {

@@ -265,9 +265,51 @@ impl TransferRecord {
     }
 }
 
+pub fn render_high_water_toml(value: u32) -> String {
+    let mut doc = toml_edit::DocumentMut::new();
+    doc["high_water"] = toml_edit::value(i64::from(value));
+    doc.to_string()
+}
+
+pub fn parse_high_water_toml(src: &str) -> Result<u32, String> {
+    let doc: toml_edit::DocumentMut = src.parse().map_err(|e| format!("invalid toml: {e}"))?;
+    for (key, _) in doc.iter() {
+        if key != "high_water" {
+            return Err(format!("unexpected key `{key}`"));
+        }
+    }
+    let raw = doc
+        .get("high_water")
+        .and_then(|item| item.as_integer())
+        .ok_or_else(|| "missing integer `high_water`".to_string())?;
+    u32::try_from(raw).map_err(|_| format!("invalid `high_water`: `{raw}`"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_water_toml_round_trips_and_rejects_invalid() {
+        for value in [0, 1, 42, u32::MAX] {
+            let rendered = render_high_water_toml(value);
+            assert_eq!(parse_high_water_toml(&rendered).unwrap(), value);
+        }
+        assert_eq!(
+            parse_high_water_toml("# comment\nhigh_water = 7\n").unwrap(),
+            7
+        );
+        for bad in [
+            "",
+            "high_water = -1\n",
+            "high_water = 4294967296\n",
+            "high_water = \"7\"\n",
+            "high_water = 7\nextra = 1\n",
+            "<<<<<<< HEAD\nhigh_water = 7\n=======\nhigh_water = 8\n>>>>>>> branch\n",
+        ] {
+            assert!(parse_high_water_toml(bad).is_err(), "accepted: {bad:?}");
+        }
+    }
 
     #[test]
     fn task_key_round_trips() {

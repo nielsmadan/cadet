@@ -61,10 +61,15 @@ proptest! {
         );
         let app = open(SqliteIndex::open(&index_path).unwrap());
 
+        let mut max_issued = 0u32;
         for op in ops {
             let live = app.list(true).unwrap();
             match op {
-                Op::Add(title) => { let _ = app.add(&title); }
+                Op::Add(title) => {
+                    if let Ok(added) = app.add(&title) {
+                        max_issued = max_issued.max(added.key.number);
+                    }
+                }
                 Op::Done(i) => {
                     if let Some(t) = live.get(i % live.len().max(1)) {
                         let _ = app.set_state(&t.key, "done");
@@ -99,7 +104,13 @@ proptest! {
         // against the FILES, not the index — the index resolves duplicate
         // keys as it caches them, so it is exactly the wrong place to look
         // for one.
-        rebuilt.add("after the rebuild").unwrap();
+        let after_rebuild = rebuilt.add("after the rebuild").unwrap();
+        prop_assert!(
+            after_rebuild.key.number > max_issued,
+            "minted {} after rebuild, but {} was already issued before rebuild",
+            after_rebuild.key.number,
+            max_issued
+        );
         let mut keys: Vec<String> = Vec::new();
         for entry in std::fs::read_dir(vault.path()).unwrap() {
             let path = entry.unwrap().path();

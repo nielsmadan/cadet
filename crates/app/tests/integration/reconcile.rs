@@ -3052,6 +3052,18 @@ impl cadet_core::Backend for DeltaBackend {
     fn snapshots_are_complete_truth(&self) -> bool {
         !self.canonicalize_due
     }
+
+    fn persisted_high_water(&self) -> Result<Option<u32>, cadet_core::BackendError> {
+        self.inner.persisted_high_water()
+    }
+
+    fn persist_high_water(&self, min_value: u32) -> Result<(), cadet_core::BackendError> {
+        self.inner.persist_high_water(min_value)
+    }
+
+    fn reserve_next_key_number(&self, floor: u32) -> Result<Option<u32>, cadet_core::BackendError> {
+        self.inner.reserve_next_key_number(floor)
+    }
 }
 
 fn delta_key_fixture(dir: &tempfile::TempDir, mark: u32) -> (App, LocalDbBackend) {
@@ -5969,6 +5981,371 @@ fn copied_note_adoption_fault_injection_and_retry_preserves_identity_hint_and_pe
     assert_eq!(recovered.possible_duplicate_of, Some(orig.uid));
 }
 
+#[test]
+fn deleted_highest_key_and_empty_project_preserve_high_water_across_index_rebuild() {
+    let f = fixture();
+    let idx_dir = tempfile::tempdir().unwrap();
+    let index_path = idx_dir.path().join("rebuilt-index.db");
+    let open = || {
+        App::new(
+            Box::new(MarkdownBackend::new(f.vault_path.clone())),
+            SqliteIndex::open(&index_path).unwrap(),
+            None,
+            "p".into(),
+        )
+    };
+
+    let hw_path = f.vault_path.join(cadet_backend_markdown::HIGH_WATER_FILE);
+    let app = open();
+    app.reconcile(0).unwrap();
+    assert_eq!(app.list(true).unwrap().len(), 0);
+    assert!(!hw_path.exists());
+
+    let t1 = app.add("Only").unwrap();
+    assert_eq!(t1.key, cadet_core::TaskKey::new("P", 1));
+    app.delete(&t1.key).unwrap();
+    drop(app);
+
+    std::fs::remove_file(&index_path).unwrap();
+    let rebuilt = open();
+    rebuilt.reconcile(1_000).unwrap();
+    assert_eq!(rebuilt.list(true).unwrap().len(), 0);
+    let t2 = rebuilt.add("Second").unwrap();
+    assert_eq!(t2.key, cadet_core::TaskKey::new("P", 2));
+    let t3 = rebuilt.add("Third").unwrap();
+    assert_eq!(t3.key, cadet_core::TaskKey::new("P", 3));
+    rebuilt.delete(&t3.key).unwrap();
+    drop(rebuilt);
+
+    std::fs::remove_file(&index_path).unwrap();
+    let rebuilt2 = open();
+    rebuilt2.reconcile(2_000).unwrap();
+    let t4 = rebuilt2.add("Fourth").unwrap();
+    assert_eq!(t4.key, cadet_core::TaskKey::new("P", 4));
+}
+
+#[test]
+fn existing_high_index_mark_is_persisted_and_survives_index_rebuild() {
+    let f = fixture();
+    let idx_dir = tempfile::tempdir().unwrap();
+    let index_path = idx_dir.path().join("legacy-index.db");
+    let hw_path = f.vault_path.join(cadet_backend_markdown::HIGH_WATER_FILE);
+    plant_task_file(
+        &f,
+        "one.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5G01",
+        1,
+        "One",
+        "2026-01-01T00:00:00Z",
+    );
+    plant_task_file(
+        &f,
+        "two.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5G02",
+        2,
+        "Two",
+        "2026-01-02T00:00:00Z",
+    );
+    let one_before = std::fs::read(f.vault_path.join("one.md")).unwrap();
+    let two_before = std::fs::read(f.vault_path.join("two.md")).unwrap();
+    let index = SqliteIndex::open(&index_path).unwrap();
+    index.bump_high_water("p", 10).unwrap();
+    let app = App::new(
+        Box::new(MarkdownBackend::new(f.vault_path.clone())),
+        index,
+        None,
+        "p".into(),
+    );
+
+    app.reconcile(0).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&hw_path).unwrap(),
+        "high_water = 10\n"
+    );
+    assert_eq!(
+        std::fs::read(f.vault_path.join("one.md")).unwrap(),
+        one_before
+    );
+    assert_eq!(
+        std::fs::read(f.vault_path.join("two.md")).unwrap(),
+        two_before
+    );
+    drop(app);
+
+    std::fs::remove_file(&index_path).unwrap();
+    let rebuilt = App::new(
+        Box::new(MarkdownBackend::new(f.vault_path.clone())),
+        SqliteIndex::open(&index_path).unwrap(),
+        None,
+        "p".into(),
+    );
+    rebuilt.reconcile(1_000).unwrap();
+    let next = rebuilt.add("After rebuild").unwrap();
+    assert_eq!(next.key, cadet_core::TaskKey::new("P", 11));
+}
+
+#[test]
+fn imported_high_key_is_preserved_across_deletion_and_rebuild_without_foreign_prefix_bump() {
+    let f = fixture();
+    let idx_dir = tempfile::tempdir().unwrap();
+    let index_path = idx_dir.path().join("import-index.db");
+    let hw_path = f.vault_path.join(cadet_backend_markdown::HIGH_WATER_FILE);
+    plant_task_file(
+        &f,
+        "imported.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5G10",
+        50,
+        "Imported",
+        "2026-01-01T00:00:00Z",
+    );
+    let foreign_text = "---\nuid: 01ARZ3NDEKTSV4RRFFQ69G5G11\nkey: OTHER-999\ntitle: Foreign\n\
+                        state: todo\ncreated: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:00:00Z\n---\n";
+    std::fs::write(f.vault_path.join("foreign.md"), foreign_text).unwrap();
+    let imported_before = std::fs::read(f.vault_path.join("imported.md")).unwrap();
+
+    let open = || {
+        App::new(
+            Box::new(MarkdownBackend::new(f.vault_path.clone())),
+            SqliteIndex::open(&index_path).unwrap(),
+            None,
+            "p".into(),
+        )
+    };
+    let app = open();
+    app.reconcile(0).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&hw_path).unwrap(),
+        "high_water = 50\n"
+    );
+    assert_eq!(
+        std::fs::read(f.vault_path.join("imported.md")).unwrap(),
+        imported_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.vault_path.join("foreign.md")).unwrap(),
+        foreign_text
+    );
+    drop(app);
+
+    std::fs::remove_file(f.vault_path.join("imported.md")).unwrap();
+    std::fs::remove_file(&index_path).unwrap();
+    let rebuilt = open();
+    rebuilt.reconcile(1_000).unwrap();
+    let next = rebuilt.add("After import delete").unwrap();
+    assert_eq!(next.key, cadet_core::TaskKey::new("P", 51));
+}
+
+#[test]
+fn renumbering_persists_new_key_only_when_written_and_survives_rebuild() {
+    let f = fixture();
+    let idx_dir = tempfile::tempdir().unwrap();
+    let index_path = idx_dir.path().join("renumber-index.db");
+    let hw_path = f.vault_path.join(cadet_backend_markdown::HIGH_WATER_FILE);
+    plant_task_file(
+        &f,
+        "a.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5G20",
+        1,
+        "First",
+        "2026-01-01T00:00:00Z",
+    );
+    plant_task_file(
+        &f,
+        "b.md",
+        "01ARZ3NDEKTSV4RRFFQ69G5G21",
+        1,
+        "Second",
+        "2026-01-02T00:00:00Z",
+    );
+    let open = || {
+        App::new(
+            Box::new(MarkdownBackend::new(f.vault_path.clone())),
+            SqliteIndex::open(&index_path).unwrap(),
+            None,
+            "p".into(),
+        )
+    };
+    let app = open();
+    let r0 = app.reconcile(0).unwrap();
+    assert_eq!(r0.pending_renumber, 1);
+    assert_eq!(
+        std::fs::read_to_string(&hw_path).unwrap(),
+        "high_water = 1\n"
+    );
+
+    let r1 = app.reconcile(60_001).unwrap();
+    assert_eq!(r1.renumbered, 1);
+    assert_eq!(
+        std::fs::read_to_string(&hw_path).unwrap(),
+        "high_water = 2\n"
+    );
+    app.delete(&cadet_core::TaskKey::new("P", 2)).unwrap();
+    drop(app);
+
+    std::fs::remove_file(&index_path).unwrap();
+    let rebuilt = open();
+    rebuilt.reconcile(60_002).unwrap();
+    let next = rebuilt.add("Fresh").unwrap();
+    assert_eq!(next.key, cadet_core::TaskKey::new("P", 3));
+}
+
+#[test]
+fn failed_add_after_durable_reservation_never_reuses_key_on_retry_or_rebuild() {
+    struct FailFirstPutBackend {
+        inner: MarkdownBackend,
+        fail_next_put: std::sync::atomic::AtomicBool,
+    }
+    impl cadet_core::Backend for FailFirstPutBackend {
+        fn load_project(&self) -> Result<cadet_core::ProjectConfig, cadet_core::BackendError> {
+            self.inner.load_project()
+        }
+        fn save_project(
+            &self,
+            cfg: cadet_core::ProjectConfig,
+        ) -> Result<(), cadet_core::BackendError> {
+            self.inner.save_project(cfg)
+        }
+        fn get(
+            &self,
+            uid: cadet_core::TaskUid,
+        ) -> Result<Option<cadet_core::Task>, cadet_core::BackendError> {
+            self.inner.get(uid)
+        }
+        fn put(
+            &self,
+            task: cadet_core::Task,
+            expected: Option<cadet_core::Revision>,
+            options: cadet_core::PutOptions,
+        ) -> Result<cadet_core::Revision, cadet_core::BackendError> {
+            if self
+                .fail_next_put
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(cadet_core::BackendError::Io("simulated disk full".into()));
+            }
+            self.inner.put(task, expected, options)
+        }
+        fn delete(
+            &self,
+            uid: cadet_core::TaskUid,
+            expected: Option<cadet_core::Revision>,
+        ) -> Result<(), cadet_core::BackendError> {
+            self.inner.delete(uid, expected)
+        }
+        fn adopt(
+            &self,
+            path: String,
+            uid: cadet_core::TaskUid,
+            key: cadet_core::TaskKey,
+            now: jiff::Timestamp,
+            possible_duplicate_of: Option<cadet_core::TaskUid>,
+        ) -> Result<cadet_core::Task, cadet_core::BackendError> {
+            self.inner.adopt(path, uid, key, now, possible_duplicate_of)
+        }
+        fn scan(
+            &self,
+            since: Option<cadet_core::Cursor>,
+        ) -> Result<cadet_core::ChangeSet, cadet_core::BackendError> {
+            self.inner.scan(since)
+        }
+        fn persisted_high_water(&self) -> Result<Option<u32>, cadet_core::BackendError> {
+            self.inner.persisted_high_water()
+        }
+        fn persist_high_water(&self, min_value: u32) -> Result<(), cadet_core::BackendError> {
+            self.inner.persist_high_water(min_value)
+        }
+        fn reserve_next_key_number(
+            &self,
+            floor: u32,
+        ) -> Result<Option<u32>, cadet_core::BackendError> {
+            self.inner.reserve_next_key_number(floor)
+        }
+    }
+
+    let f = fixture();
+    let idx_dir = tempfile::tempdir().unwrap();
+    let index_path = idx_dir.path().join("retry-index.db");
+    let app = App::new(
+        Box::new(FailFirstPutBackend {
+            inner: MarkdownBackend::new(f.vault_path.clone()),
+            fail_next_put: std::sync::atomic::AtomicBool::new(true),
+        }),
+        SqliteIndex::open(&index_path).unwrap(),
+        None,
+        "p".into(),
+    );
+
+    let err = app.add("Will fail").unwrap_err();
+    assert!(err.to_string().contains("simulated disk full"), "{err}");
+    assert_eq!(markdown_file_count(&f), 0);
+    assert_eq!(
+        std::fs::read_to_string(f.vault_path.join(cadet_backend_markdown::HIGH_WATER_FILE))
+            .unwrap(),
+        "high_water = 1\n"
+    );
+    drop(app);
+
+    std::fs::remove_file(&index_path).unwrap();
+    let rebuilt = App::new(
+        Box::new(MarkdownBackend::new(f.vault_path.clone())),
+        SqliteIndex::open(&index_path).unwrap(),
+        None,
+        "p".into(),
+    );
+    rebuilt.reconcile(0).unwrap();
+    let retry = rebuilt.add("Retry").unwrap();
+    assert_eq!(retry.key, cadet_core::TaskKey::new("P", 2));
+}
+
+#[test]
+fn undo_and_backup_restore_preserve_monotonic_high_water() {
+    let f = fixture();
+    let idx_dir = tempfile::tempdir().unwrap();
+    let index_path = idx_dir.path().join("restore-index.db");
+    let hw_path = f.vault_path.join(cadet_backend_markdown::HIGH_WATER_FILE);
+    let open = || {
+        App::new(
+            Box::new(MarkdownBackend::new(f.vault_path.clone())),
+            SqliteIndex::open(&index_path).unwrap(),
+            Some(GitNet::new(f.repo_dir.clone(), f.vault_path.clone())),
+            "p".into(),
+        )
+    };
+
+    let app = open();
+    let t1 = app.add("First").unwrap();
+    let t2 = app.add("Second").unwrap();
+    assert_eq!(t1.key, cadet_core::TaskKey::new("P", 1));
+    assert_eq!(t2.key, cadet_core::TaskKey::new("P", 2));
+    app.undo().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&hw_path).unwrap(),
+        "high_water = 2\n"
+    );
+    drop(app);
+
+    std::fs::remove_file(&index_path).unwrap();
+    let rebuilt = open();
+    rebuilt.reconcile(1_000).unwrap();
+    let t3 = rebuilt.add("Third").unwrap();
+    assert_eq!(t3.key, cadet_core::TaskKey::new("P", 3));
+
+    std::fs::write(&hw_path, "high_water = 1\n").unwrap();
+    rebuilt.reconcile(2_000).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&hw_path).unwrap(),
+        "high_water = 3\n"
+    );
+    drop(rebuilt);
+
+    std::fs::write(&hw_path, "high_water = 12\n").unwrap();
+    std::fs::remove_file(&index_path).unwrap();
+    let from_backup = open();
+    from_backup.reconcile(3_000).unwrap();
+    let next = from_backup.add("After backup restore").unwrap();
+    assert_eq!(next.key, cadet_core::TaskKey::new("P", 13));
+}
+
 #[cfg(unix)]
 #[test]
 fn returning_unreadable_or_placeholder_path_restarts_pending_deletion_grace() {
@@ -6214,4 +6591,487 @@ fn copied_note_with_duplicate_possible_duplicate_of_lines_is_held_and_recovers_a
             "{order}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn ordinary_reads_do_not_rewrite_synced_high_water_and_succeed_on_read_only_vault() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let f = fixture();
+    let hw_path = f.vault_path.join(cadet_backend_markdown::HIGH_WATER_FILE);
+    let t1 = f.app.add("One").unwrap();
+    let t2 = f.app.add("Two").unwrap();
+    let ino_before = std::fs::metadata(&hw_path).unwrap().ino();
+    let t1_before = std::fs::read(f.vault_path.join("one.md")).unwrap();
+
+    f.app.reconcile(1_000).unwrap();
+    assert_eq!(f.app.list(true).unwrap().len(), 2);
+    assert_eq!(f.app.get_by_key(&t1.key).unwrap().key, t1.key);
+    assert_eq!(f.app.get_by_key(&t2.key).unwrap().key, t2.key);
+    assert_eq!(std::fs::metadata(&hw_path).unwrap().ino(), ino_before);
+    assert_eq!(
+        std::fs::read(f.vault_path.join("one.md")).unwrap(),
+        t1_before
+    );
+
+    std::fs::remove_file(&hw_path).unwrap();
+    let idx_dir = tempfile::tempdir().unwrap();
+    let ro_index = idx_dir.path().join("ro-index.db");
+    let ro_app = App::new(
+        Box::new(MarkdownBackend::new(f.vault_path.clone())),
+        SqliteIndex::open(&ro_index).unwrap(),
+        None,
+        "p".into(),
+    );
+    std::fs::set_permissions(&f.vault_path, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let res = ro_app.reconcile(2_000);
+    let list_len = ro_app.list(true).unwrap().len();
+    let ro_warnings = ro_app.drain_warnings();
+    std::fs::set_permissions(&f.vault_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    res.unwrap();
+    assert_eq!(list_len, 2);
+    assert!(ro_warnings.is_empty(), "{ro_warnings:?}");
+
+    let high_index = SqliteIndex::open(&ro_index).unwrap();
+    high_index.bump_high_water("p", 9).unwrap();
+    let ro_high_app = App::new(
+        Box::new(MarkdownBackend::new(f.vault_path.clone())),
+        high_index,
+        None,
+        "p".into(),
+    );
+    std::fs::set_permissions(&f.vault_path, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let res_high = ro_high_app.reconcile(3_000);
+    let high_warnings = ro_high_app.drain_warnings();
+    let add_err = ro_high_app.add("Blocked").unwrap_err();
+    let del_err = ro_high_app.delete(&t2.key).unwrap_err();
+    std::fs::set_permissions(&f.vault_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    res_high.unwrap();
+    assert!(
+        high_warnings.iter().any(|w| w.contains("high-water.toml")),
+        "{high_warnings:?}"
+    );
+    assert!(add_err.to_string().contains("high-water.toml"), "{add_err}");
+    assert!(del_err.to_string().contains("high-water.toml"), "{del_err}");
+    assert!(f.vault_path.join("two.md").exists());
+}
+
+#[test]
+fn accept_missing_and_server_reserve_key_persist_high_water_across_rebuild() {
+    let f = fixture();
+    let idx_dir = tempfile::tempdir().unwrap();
+    let index_path = idx_dir.path().join("server-index.db");
+    let hw_path = f.vault_path.join(cadet_backend_markdown::HIGH_WATER_FILE);
+    let open = || {
+        App::new(
+            Box::new(MarkdownBackend::new(f.vault_path.clone())),
+            SqliteIndex::open(&index_path).unwrap(),
+            None,
+            "p".into(),
+        )
+    };
+
+    let app = open();
+    assert_eq!(app.reserve_key("P").unwrap(), 1);
+    assert_eq!(app.reserve_key("P").unwrap(), 2);
+    drop(app);
+    std::fs::remove_file(&index_path).unwrap();
+
+    let rebuilt = open();
+    rebuilt.reconcile(0).unwrap();
+    assert_eq!(rebuilt.reserve_key("P").unwrap(), 3);
+    let mut created = Vec::new();
+    for i in 0..8 {
+        created.push(rebuilt.add(&format!("Task {i}")).unwrap());
+    }
+    assert_eq!(created[0].key, cadet_core::TaskKey::new("P", 4));
+    assert_eq!(created[7].key, cadet_core::TaskKey::new("P", 11));
+    for task in &created[2..] {
+        let slug = format!("task-{}.md", task.key.number - 4);
+        std::fs::remove_file(f.vault_path.join(slug)).unwrap();
+    }
+    std::fs::remove_file(&hw_path).unwrap();
+    let accepted: std::collections::BTreeSet<_> =
+        created[2..].iter().map(|t| t.uid.clone()).collect();
+    let removed = rebuilt.accept_missing(&accepted, 1_000).unwrap();
+    assert_eq!(removed.len(), 6);
+    assert_eq!(
+        std::fs::read_to_string(&hw_path).unwrap(),
+        "high_water = 11\n"
+    );
+    drop(rebuilt);
+
+    std::fs::remove_file(&index_path).unwrap();
+    let after = open();
+    after.reconcile(2_000).unwrap();
+    let fresh = after.add("Fresh after accept-missing").unwrap();
+    assert_eq!(fresh.key, cadet_core::TaskKey::new("P", 12));
+}
+
+#[test]
+fn concurrent_app_adds_across_separate_indexes_get_distinct_monotonic_keys() {
+    let f = fixture();
+    let vault = f.vault_path.clone();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let workers: Vec<_> = (0..4)
+        .map(|worker| {
+            let idx_dir = tempfile::tempdir().unwrap();
+            let index = SqliteIndex::open(&idx_dir.path().join("index.db")).unwrap();
+            (worker, idx_dir, index)
+        })
+        .collect();
+    let mut handles = Vec::new();
+    for (worker, _idx_dir, index) in workers {
+        let vault = vault.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let _keep_dir = _idx_dir;
+            barrier.wait();
+            let app = App::new(
+                Box::new(MarkdownBackend::new(vault)),
+                index,
+                None,
+                "p".into(),
+            );
+            let mut nums = Vec::new();
+            for i in 0..5 {
+                let task = app.add(&format!("Worker {worker} task {i}")).unwrap();
+                nums.push(task.key.number);
+            }
+            nums
+        }));
+    }
+    let mut nums: Vec<u32> = handles
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect();
+    nums.sort_unstable();
+    let expected: Vec<u32> = (1..=20).collect();
+    assert_eq!(nums, expected);
+
+    let idx_dir = tempfile::tempdir().unwrap();
+    let fresh_idx = idx_dir.path().join("fresh-concurrent.db");
+    let rebuilt = App::new(
+        Box::new(MarkdownBackend::new(f.vault_path.clone())),
+        SqliteIndex::open(&fresh_idx).unwrap(),
+        None,
+        "p".into(),
+    );
+    rebuilt.reconcile(0).unwrap();
+    let next = rebuilt.add("After concurrent").unwrap();
+    assert_eq!(next.key, cadet_core::TaskKey::new("P", 21));
+}
+
+#[test]
+fn concurrent_adopt_and_add_across_separate_indexes_get_distinct_keys() {
+    let f = fixture();
+    for i in 0..4 {
+        std::fs::write(
+            f.vault_path.join(format!("note-{i}.md")),
+            format!("---\ntitle: Note {i}\nstate: todo\n---\n"),
+        )
+        .unwrap();
+    }
+    let vault = f.vault_path.clone();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let adopt_vault = vault.clone();
+    let adopt_barrier = std::sync::Arc::clone(&barrier);
+    let adopt_idx_dir = tempfile::tempdir().unwrap();
+    let add_idx_dir = tempfile::tempdir().unwrap();
+    let adopt_index = SqliteIndex::open(&adopt_idx_dir.path().join("index.db")).unwrap();
+    let add_index = SqliteIndex::open(&add_idx_dir.path().join("index.db")).unwrap();
+
+    let adopt_handle = std::thread::spawn(move || {
+        let _keep_dir = adopt_idx_dir;
+        adopt_barrier.wait();
+        let app = App::new(
+            Box::new(MarkdownBackend::new(adopt_vault)),
+            adopt_index,
+            None,
+            "p".into(),
+        );
+        let report = app.adopt_pending(1_000).unwrap();
+        assert_eq!(report.adopted, 4);
+    });
+
+    let add_handle = std::thread::spawn(move || {
+        let _keep_dir = add_idx_dir;
+        barrier.wait();
+        let app = App::new(
+            Box::new(MarkdownBackend::new(vault)),
+            add_index,
+            None,
+            "p".into(),
+        );
+        for i in 0..4 {
+            app.add(&format!("Added {i}")).unwrap();
+        }
+    });
+
+    adopt_handle.join().unwrap();
+    add_handle.join().unwrap();
+
+    let check_idx = tempfile::tempdir().unwrap();
+    let checker = App::new(
+        Box::new(MarkdownBackend::new(f.vault_path.clone())),
+        SqliteIndex::open(&check_idx.path().join("index.db")).unwrap(),
+        None,
+        "p".into(),
+    );
+    let report = checker.reconcile(2_000).unwrap();
+    assert_eq!(report.pending_renumber, 0);
+    assert_eq!(report.renumbered, 0);
+    let mut nums: Vec<u32> = checker
+        .list(true)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.key.number)
+        .collect();
+    nums.sort_unstable();
+    assert_eq!(nums, (1..=8).collect::<Vec<u32>>());
+    assert_eq!(
+        std::fs::read_to_string(f.vault_path.join(cadet_backend_markdown::HIGH_WATER_FILE))
+            .unwrap(),
+        "high_water = 8\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn two_homes_adopting_shared_note_preserve_winning_identity_and_intervening_edit() {
+    let f = fixture();
+    let note = f.vault_path.join("shared.md");
+    std::fs::write(&note, "---\ntitle: Shared\nstate: todo\n---\ninitial\n").unwrap();
+
+    let held = std::fs::File::open(&f.vault_path).unwrap();
+    held.lock().unwrap();
+
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let idx_dir = tempfile::tempdir().unwrap();
+    let idx_path = idx_dir.path().join("index.db");
+    let home_b_index = SqliteIndex::open(&idx_path).unwrap();
+    let vault = f.vault_path.clone();
+    let handle = std::thread::spawn(move || {
+        let backend = MarkdownBackend::new(vault).with_high_water_lock_wait_hook(move || {
+            let _ = waiting_tx.send(());
+        });
+        let app = App::new(Box::new(backend), home_b_index, None, "p".into());
+        app.adopt_pending(1_000).unwrap();
+        let listed = app.list(true).unwrap();
+        let cached = app.get_cached_by_key(&listed[0].key).unwrap();
+        (listed, cached)
+    });
+
+    waiting_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let winning_uid = cadet_core::TaskUid::generate();
+    let winning_text = format!(
+        "---\nuid: {}\nkey: P-1\ntitle: Shared edited while waiting\nstate: doing\ncreated: 2026-08-01T00:00:00Z\nupdated: 2026-08-01T00:00:00Z\n---\nedited body\n",
+        winning_uid.as_str()
+    );
+    std::fs::write(&note, &winning_text).unwrap();
+    std::fs::write(
+        f.vault_path.join(cadet_backend_markdown::HIGH_WATER_FILE),
+        "high_water = 1\n",
+    )
+    .unwrap();
+    drop(held);
+
+    let (listed, cached) = handle.join().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].uid, winning_uid.as_str());
+    assert_eq!(listed[0].key, cadet_core::TaskKey::new("P", 1));
+    assert_eq!(listed[0].title, "Shared edited while waiting");
+    assert_eq!(listed[0].state, "doing");
+    assert_eq!(cached.uid, winning_uid);
+    assert_eq!(cached.key, cadet_core::TaskKey::new("P", 1));
+    assert_eq!(cached.title, "Shared edited while waiting");
+    assert_eq!(cached.state, "doing");
+    assert_eq!(cached.body.trim(), "edited body");
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), winning_text);
+    assert_eq!(
+        std::fs::read_to_string(f.vault_path.join(cadet_backend_markdown::HIGH_WATER_FILE))
+            .unwrap(),
+        "high_water = 1\n"
+    );
+
+    let inspector = SqliteIndex::open(&idx_path).unwrap();
+    assert_eq!(inspector.high_water("p").unwrap(), 1);
+    let view = inspector.view("p").unwrap();
+    assert_eq!(view.entries.len(), 1);
+    assert_eq!(view.entries[0].uid, winning_uid);
+}
+
+#[cfg(unix)]
+#[test]
+fn app_adopt_preserves_intervening_edit_while_waiting_on_markdown_dir_lock() {
+    let f = fixture();
+    let note = f.vault_path.join("edited.md");
+    std::fs::write(&note, "---\ntitle: Original\nstate: todo\n---\nold body\n").unwrap();
+
+    let held = std::fs::File::open(&f.vault_path).unwrap();
+    held.lock().unwrap();
+
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let idx_dir = tempfile::tempdir().unwrap();
+    let idx_path = idx_dir.path().join("index.db");
+    let index = SqliteIndex::open(&idx_path).unwrap();
+    let vault = f.vault_path.clone();
+    let handle = std::thread::spawn(move || {
+        let backend = MarkdownBackend::new(vault).with_high_water_lock_wait_hook(move || {
+            let _ = waiting_tx.send(());
+        });
+        let app = App::new(Box::new(backend), index, None, "p".into());
+        app.adopt_pending(1_000).unwrap();
+        let listed = app.list(true).unwrap();
+        let cached = app.get_cached_by_key(&listed[0].key).unwrap();
+        (listed, cached)
+    });
+
+    waiting_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    std::fs::write(
+        &note,
+        "---\ntitle: Edited while waiting\nstate: doing\n---\nnew body\n",
+    )
+    .unwrap();
+    drop(held);
+
+    let (listed, cached) = handle.join().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].key, cadet_core::TaskKey::new("P", 1));
+    assert_eq!(listed[0].title, "Edited while waiting");
+    assert_eq!(listed[0].state, "doing");
+    assert_eq!(cached.key, cadet_core::TaskKey::new("P", 1));
+    assert_eq!(cached.title, "Edited while waiting");
+    assert_eq!(cached.state, "doing");
+    assert_eq!(cached.body.trim(), "new body");
+    let on_disk = std::fs::read_to_string(&note).unwrap();
+    assert!(on_disk.contains("Edited while waiting"), "{on_disk}");
+    assert!(on_disk.contains("state: doing"), "{on_disk}");
+    assert!(on_disk.contains("new body"), "{on_disk}");
+    assert!(on_disk.contains("key: P-1"), "{on_disk}");
+    assert_eq!(
+        std::fs::read_to_string(f.vault_path.join(cadet_backend_markdown::HIGH_WATER_FILE))
+            .unwrap(),
+        "high_water = 1\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn app_adopt_holds_on_prefix_change_while_waiting_and_retries_with_new_prefix() {
+    let f = fixture();
+    let note = f.vault_path.join("migrated.md");
+    let raw = "---\ntitle: Migrated prefix\nstate: todo\n---\nbody\n";
+    std::fs::write(&note, raw).unwrap();
+
+    let held = std::fs::File::open(&f.vault_path).unwrap();
+    held.lock().unwrap();
+
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let idx_dir = tempfile::tempdir().unwrap();
+    let idx_path = idx_dir.path().join("index.db");
+    let index = SqliteIndex::open(&idx_path).unwrap();
+    let vault = f.vault_path.clone();
+    let handle = std::thread::spawn(move || {
+        let backend = MarkdownBackend::new(vault).with_high_water_lock_wait_hook(move || {
+            let _ = waiting_tx.send(());
+        });
+        let app = App::new(Box::new(backend), index, None, "p".into());
+        app.adopt_pending(1_000).unwrap()
+    });
+
+    waiting_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    std::fs::write(
+        f.vault_path.join("project.toml"),
+        CFG.replace("prefix = \"P\"", "prefix = \"Q\""),
+    )
+    .unwrap();
+    drop(held);
+
+    let first_report = handle.join().unwrap();
+    assert_eq!(first_report.adopted, 0);
+    assert_eq!(first_report.held_adoptions, 1);
+    assert_eq!(first_report.held_write_adoptions, 1);
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), raw);
+    assert!(
+        !f.vault_path
+            .join(cadet_backend_markdown::HIGH_WATER_FILE)
+            .exists()
+    );
+    assert_eq!(
+        SqliteIndex::open(&idx_path)
+            .unwrap()
+            .high_water("p")
+            .unwrap(),
+        0
+    );
+
+    let retry_app = App::new(
+        Box::new(MarkdownBackend::new(f.vault_path.clone())),
+        SqliteIndex::open(&idx_path).unwrap(),
+        None,
+        "p".into(),
+    );
+    let retry_report = retry_app.adopt_pending(2_000).unwrap();
+    assert_eq!(retry_report.adopted, 1);
+    assert_eq!(retry_report.held_adoptions, 0);
+    let listed = retry_app.list(true).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].key, cadet_core::TaskKey::new("Q", 1));
+    assert!(std::fs::read_to_string(&note).unwrap().contains("key: Q-1"));
+    assert_eq!(
+        std::fs::read_to_string(f.vault_path.join(cadet_backend_markdown::HIGH_WATER_FILE))
+            .unwrap(),
+        "high_water = 1\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn app_add_fails_with_project_busy_when_markdown_dir_lock_is_held() {
+    let f = fixture();
+    let held = std::fs::File::open(&f.vault_path).unwrap();
+    held.lock().unwrap();
+
+    let backend = MarkdownBackend::new(f.vault_path.clone())
+        .with_high_water_lock_timeout(std::time::Duration::from_millis(80));
+    let app = App::new(
+        Box::new(backend),
+        SqliteIndex::open_in_memory().unwrap(),
+        None,
+        "p".into(),
+    );
+
+    let start = std::time::Instant::now();
+    let err = app.add("Blocked").unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(
+            err,
+            AppError::Backend(cadet_core::BackendError::ProjectBusy)
+        ),
+        "{err:?}"
+    );
+    assert_eq!(err.to_string(), "the project is busy — try again");
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "expected bounded lock failure, waited {elapsed:?}"
+    );
+    assert!(!f.vault_path.join("blocked.md").exists());
+    assert!(
+        !f.vault_path
+            .join(cadet_backend_markdown::HIGH_WATER_FILE)
+            .exists()
+    );
+
+    drop(held);
+    let created = app.add("Unblocked").unwrap();
+    assert_eq!(created.key, cadet_core::TaskKey::new("P", 1));
 }

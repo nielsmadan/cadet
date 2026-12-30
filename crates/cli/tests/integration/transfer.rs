@@ -1078,15 +1078,21 @@ fn unreadable_forwarding_record_does_not_block_project_reserves_key_and_show_rep
     let show_err = h.fail(Some("a"), &["show", "A-1"], "damaged or unreadable");
     assert!(show_err.contains("A-1.toml"), "{show_err}");
 
-    // Delete index.db and remove A-2 so only the unreadable transferred/A-1.toml holds key 1:
-    // adding a new task must allocate A-2 (never A-1)!
     h.ok(Some("a"), &["rm", "A-2"]);
     let idx = h.dir.path().join("index.db");
     if idx.exists() {
         std::fs::remove_file(&idx).unwrap();
     }
     let added = h.ok(Some("a"), &["add", "Fresh task"]);
-    assert!(added.contains("A-2"), "must not reuse A-1: {added}");
+    assert!(added.contains("A-3"), "must not reuse A-1 or A-2: {added}");
+
+    h.ok(Some("a"), &["rm", "A-3"]);
+    if idx.exists() {
+        std::fs::remove_file(&idx).unwrap();
+    }
+    std::fs::remove_file(dir_a.join(cadet_backend_markdown::HIGH_WATER_FILE)).unwrap();
+    let fallback = h.ok(Some("a"), &["add", "Fallback task"]);
+    assert!(fallback.contains("A-2"), "must not reuse A-1: {fallback}");
 
     std::fs::set_permissions(&rec_path, std::fs::Permissions::from_mode(0o644)).unwrap();
 }

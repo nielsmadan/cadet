@@ -130,6 +130,32 @@ mark at the highest transferred key number, so transferred keys are never reused
 is deleted. A sub-task added in another project while its parent is being transferred to another
 machine can end up split from its parent.
 
+### High-water mark
+
+Markdown projects keep the highest issued task key number in `high-water.toml` beside
+`project.toml` (`high_water = <N>`). Like `transferred/`, it is a non-hidden TOML file so sync
+tools replicate it cleanly, older Cadet builds and Markdown scans ignore it, and `cadet undo`
+never reverts it. Cadet never creates it for an empty project with no issued keys (`0`) and never
+rewrites it when the stored value is already at least the current mark.
+
+- Key reservations (`cadet add`, `cadet transfer` target allocation, and server key reservations)
+  take a bounded exclusive lock on the project folder on Unix (5-second wait, returning
+  `ProjectBusy` if still held; process-local fallback elsewhere), read `high-water.toml`,
+  atomically replace it via a hidden sibling `.tmp` file with the next monotonic number, and record
+  the mark before writing any task file.
+- Explicit deletions (`cadet rm`), `cadet doctor accept-missing`, transfers, adoptions, and
+  renumberings persist the high-water mark so deleting the highest-numbered task and rebuilding
+  `index.db` never reuses its key number. Adoptions acquire the folder lock before reading the note
+  so an intervening edit or adoption from another home is preserved rather than overwritten, and
+  hold without writing if `project.toml` changed prefix while waiting.
+- Reconciliation reads `high-water.toml` to floor `index.db` and backfills it when the index or
+  project holds a higher number (such as an existing index mark, an imported task, or a restored
+  older backup). On a read-only folder, reads still succeed (warning if an index mark above the
+  live files could not be persisted).
+- Only `NotFound` means `high-water.toml` is absent. A symlink, directory, unreadable file, or
+  malformed TOML (such as conflict markers) stops the operation and names the path rather than
+  falling back to `0`.
+
 ### Reading quirks
 
 - A missing `created` reads as the Unix epoch, and an unparseable `key` as `?-0`.
@@ -457,9 +483,17 @@ path to `<cadet home>/projects/<id>.db`.
   committing a write. If the file was replaced, the next command opens the replacement.
 - Tables (`crates/backend-local-db/src/schema.rs`): `tasks`, `task_tags`, `task_fields`, `task_dependencies`,
   `task_parents`, `transfers` (forwarded keys keyed by `(key_prefix, key_num)`), `deleted` (tombstones) and `meta`
-  (`change_seq`, `prune_floor`, `store_id`, `stand_in`). Existing databases gain empty
+  (`change_seq`, `prune_floor`, `store_id`, `stand_in`, `high_water`). Existing databases gain empty
   `transfers` and `task_parents` tables on write open; read-only opens of older databases without them treat them as
-  empty, and older Cadet builds ignore the extra tables.
+  empty, and older Cadet builds ignore the extra tables and `high_water`.
+- `meta.high_water` stores the project's highest issued task key number monotonically inside the
+  same SQLite database without adding sidecar files or changing the schema. Key reservations
+  (`cadet add`, `cadet transfer` target allocation, and server key reservations) advance it inside
+  a write transaction, and deletes, transfers, renumberings, and reconciliation keep it up to date
+  so deleting the highest-numbered task and rebuilding `index.db` never reuses its key. Empty
+  projects leave it absent until a key is issued, steady-state reads do not write to the database,
+  and a corrupt `high_water` value stops the operation and names the database rather than falling
+  back to `0`.
 - `store_id` identifies the database, so a different one at the same path is noticed even when it
   is empty. A missing or empty database file (no schema, or a `stand_in` without a `store_id`)
   is refused by every command and by the desktop app with an error naming its path; only creating or
@@ -479,8 +513,9 @@ path to `<cadet home>/projects/<id>.db`.
     `<path>` as the last step; otherwise SQLite replays the old WAL onto the restored database and
     damages it.
   - The next read reconciles the restored file automatically, including a backup with the same
-    change number on a different history. Keep `index.db` so Cadet remembers numbers it already
-    gave out.
+    change number on a different history. Keep `index.db` when restoring an older backup so Cadet
+    also remembers numbers handed out after that backup was taken and carries them forward into
+    the restored database's `meta.high_water`.
 - `task_dependencies` stores ordered UID links alongside tasks. Existing databases gain an
   empty relation table when opened, and existing records have no prerequisites. The task
   revision includes nonempty prerequisite lists.
@@ -556,8 +591,9 @@ for server configuration, deployment, HTTP API, and backup/restore.
 
 `crates/store-sqlite`. One `index.db` in the Cadet home serves every project; each row carries
 the project id. All of it is derived from the backends (see
-[ADR 0001](decisions/0001-disposable-index.md)), except that the key high-water mark cannot be
-fully recovered for local backends ([reconcile.md](reconcile.md#gotchas)).
+[ADR 0001](decisions/0001-disposable-index.md)), including each project's key high-water mark:
+Markdown projects persist theirs in `high-water.toml` beside `project.toml`, `local-db` projects
+persist theirs in `meta.high_water`, and standalone servers store theirs in `projects.high_water`.
 
 | Tables | Purpose |
 |---|---|

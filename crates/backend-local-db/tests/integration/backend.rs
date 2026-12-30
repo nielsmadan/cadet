@@ -491,3 +491,149 @@ fn task_parents_round_trip_cleans_up_on_delete_and_survives_older_build_edits() 
     let got_parent = ro.get(parent.uid.clone()).unwrap().unwrap();
     assert_eq!(got_parent.parent, None);
 }
+
+#[test]
+fn high_water_persists_monotonically_and_rejects_malformed_meta_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let place = cadet_backend_local_db::Place::new(root.join("t.db"), root.join("t.toml"));
+    std::fs::write(&place.config, CONFIG).unwrap();
+    let b = LocalDbBackend::initialize(&place).unwrap();
+
+    assert_eq!(b.persisted_high_water().unwrap(), None);
+    b.persist_high_water(0).unwrap();
+    assert_eq!(b.persisted_high_water().unwrap(), None);
+
+    b.persist_high_water(5).unwrap();
+    assert_eq!(b.persisted_high_water().unwrap(), Some(5));
+    b.persist_high_water(3).unwrap();
+    assert_eq!(b.persisted_high_water().unwrap(), Some(5));
+    b.persist_high_water(8).unwrap();
+    assert_eq!(b.persisted_high_water().unwrap(), Some(8));
+
+    let foreign = Task {
+        key: TaskKey::new("OTHER", 99),
+        ..task(99, "Foreign")
+    };
+    b.put(foreign.clone(), None, PutOptions::default()).unwrap();
+    b.delete(foreign.uid, None).unwrap();
+    assert_eq!(b.persisted_high_water().unwrap(), Some(8));
+
+    let own = task(12, "Own");
+    b.put(own.clone(), None, PutOptions::default()).unwrap();
+    b.delete(own.uid, None).unwrap();
+    assert_eq!(b.persisted_high_water().unwrap(), Some(8));
+
+    let conn = rusqlite::Connection::open(&place.store).unwrap();
+    conn.execute("UPDATE meta SET v = 'corrupt' WHERE k = 'high_water'", [])
+        .unwrap();
+    let db_str = place.store.display().to_string();
+    assert!(matches!(
+        b.persisted_high_water(),
+        Err(BackendError::MalformedHighWater { ref path, .. }) if path == &db_str
+    ));
+    assert!(matches!(
+        b.persist_high_water(0),
+        Err(BackendError::MalformedHighWater { ref path, .. }) if path == &db_str
+    ));
+    assert!(matches!(
+        b.reserve_next_key_number(0),
+        Err(BackendError::MalformedHighWater { ref path, .. }) if path == &db_str
+    ));
+
+    conn.execute("UPDATE meta SET v = X'00FF' WHERE k = 'high_water'", [])
+        .unwrap();
+    assert!(matches!(
+        b.persisted_high_water(),
+        Err(BackendError::MalformedHighWater { ref path, .. }) if path == &db_str
+    ));
+}
+
+#[test]
+fn read_only_local_db_reads_high_water_and_refuses_mutating_persist() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let place = cadet_backend_local_db::Place::new(root.join("t.db"), root.join("t.toml"));
+    std::fs::write(&place.config, CONFIG).unwrap();
+    let rw = LocalDbBackend::initialize(&place).unwrap();
+    rw.persist_high_water(4).unwrap();
+    drop(rw);
+
+    let ro = LocalDbBackend::open_read_only(&place).unwrap();
+    assert_eq!(ro.persisted_high_water().unwrap(), Some(4));
+    ro.persist_high_water(0).unwrap();
+    ro.persist_high_water(4).unwrap();
+    let db_str = place.store.display().to_string();
+    assert!(matches!(
+        ro.persist_high_water(5),
+        Err(BackendError::Io(ref msg)) if msg.contains(&db_str)
+    ));
+    assert!(matches!(
+        ro.reserve_next_key_number(0),
+        Err(BackendError::Io(ref msg)) if msg.contains(&db_str)
+    ));
+}
+
+#[test]
+fn reserve_next_key_number_accounts_for_existing_tasks_transfers_and_exhaustion() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let place = cadet_backend_local_db::Place::new(root.join("t.db"), root.join("t.toml"));
+    std::fs::write(&place.config, CONFIG).unwrap();
+    let b = LocalDbBackend::initialize(&place).unwrap();
+
+    b.put(task(7, "Existing"), None, PutOptions::default())
+        .unwrap();
+    b.record_transfer(cadet_core::TransferRecord {
+        from_key: TaskKey::new("T", 9),
+        uid: TaskUid::generate(),
+        to_project: "other".into(),
+        to_key: TaskKey::new("O", 1),
+        transferred_at: jiff::Timestamp::UNIX_EPOCH,
+    })
+    .unwrap();
+    assert_eq!(b.persisted_high_water().unwrap(), None);
+
+    assert_eq!(b.reserve_next_key_number(0).unwrap(), Some(10));
+    assert_eq!(b.persisted_high_water().unwrap(), Some(10));
+    assert_eq!(b.reserve_next_key_number(15).unwrap(), Some(16));
+    assert_eq!(b.persisted_high_water().unwrap(), Some(16));
+    assert!(matches!(
+        b.reserve_next_key_number(u32::MAX),
+        Err(BackendError::KeySpaceExhausted)
+    ));
+    assert_eq!(b.persisted_high_water().unwrap(), Some(16));
+}
+
+#[test]
+fn concurrent_reserve_next_key_number_across_handles_is_strictly_unique() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let place = cadet_backend_local_db::Place::new(root.join("t.db"), root.join("t.toml"));
+    std::fs::write(&place.config, CONFIG).unwrap();
+    drop(LocalDbBackend::initialize(&place).unwrap());
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+    let backends: Vec<_> = (0..6)
+        .map(|_| LocalDbBackend::open_existing(&place).unwrap())
+        .collect();
+    let mut handles = Vec::new();
+    for b in backends {
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            (0..5)
+                .map(|_| b.reserve_next_key_number(0).unwrap().unwrap())
+                .collect::<Vec<_>>()
+        }));
+    }
+
+    let mut all: Vec<u32> = handles
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect();
+    all.sort();
+    assert_eq!(all, (1..=30).collect::<Vec<_>>());
+    let b = LocalDbBackend::open_existing(&place).unwrap();
+    assert_eq!(b.persisted_high_water().unwrap(), Some(30));
+}

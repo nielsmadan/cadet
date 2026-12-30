@@ -36,7 +36,7 @@ command-line tools such as `git` and `gh` keep files a user edits by hand.
 | `config.toml` | The registry (secret-free) | No: it is how Cadet finds every project |
 | `credentials.toml` | Remote bearer tokens (Unix mode `0600`) | No, if you store remote tokens here instead of env vars |
 | `server.toml` | Which projects `cadet-server` serves ([server.md](server.md#serving-configured-projects)) | No, if you use it |
-| `index.db` | The index and offline read cache for all projects ([storage.md](storage.md#index)) | Yes, but the key high-water mark goes with it for local backends ([reconcile.md](reconcile.md#gotchas)) |
+| `index.db` | The index and offline read cache for all projects ([storage.md](storage.md#index)) | Yes — rebuilt from the backends (keep it when restoring an older backup so newer issued key numbers stay reserved) |
 | `locks/` | Per-project and `parent-links` lock files and wait queues ([storage.md](storage.md#git-safety-net)) | No while Cadet is running: deleting it lets a second command in |
 | `unrecorded/` | Notes about changes the git safety net could not record, while its repository cannot be written to ([storage.md](storage.md#changes-that-were-not-recorded)) | Yes, but `undo` may then take back an older change |
 | `repos/<id>.git`, `repos/by-source/` | Git safety net per Markdown project folder ([storage.md](storage.md#git-safety-net)) | Yes, but `undo` history goes with it |

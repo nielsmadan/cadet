@@ -704,13 +704,11 @@ impl App {
             }
             None => None,
         };
-        let next = self.mint_next(&cfg.prefix, self.last_key_number()?)?;
+        let next = self.reserve_next_key(&cfg.prefix, self.last_key_number_with_cfg(&cfg)?)?;
         let task = Task {
             key: TaskKey::new(cfg.prefix.clone(), next),
             ..preview
         };
-        // Before the write, or a number whose recording fails is given out again.
-        self.index.bump_high_water(&self.project, next)?;
         let message = format!("add {}: {}", task.key, task.title);
         let write = self.begin_create(&message, &task.uid);
         if let Some(p) = &task.parent {
@@ -1511,6 +1509,11 @@ impl App {
             &format!("remove {}", joined(&listed)),
             named.map_err(|e| GitError::NoFile(e.to_string())),
         );
+        let local_cfg = if self.backend.has_authoritative_snapshots() {
+            None
+        } else {
+            Some(self.backend.load_project()?)
+        };
         let mut keys = Vec::new();
         let mut error = None;
         for (task, key) in tasks.iter().zip(&listed) {
@@ -1523,7 +1526,7 @@ impl App {
             // `ScanRejected` guard) for no reason, and misreported by
             // `cadet doctor` as still pending when the user already confirmed
             // it.
-            match self.delete_and_forget(task) {
+            match self.delete_and_forget(task, local_cfg.as_ref()) {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => self.warn(format!(
                     "{} was removed, but the task list could not be updated: {e}",
@@ -1560,18 +1563,40 @@ impl App {
     fn delete_and_forget(
         &self,
         task: &Task,
+        local_cfg: Option<&ProjectConfig>,
     ) -> Result<Result<(), cadet_store_sqlite::IndexError>, AppError> {
+        // Every project shares the index, so its lock is not held while a server answers.
+        if self.backend.has_authoritative_snapshots() {
+            self.backend
+                .delete(task.uid.clone(), Some(revision(task)))?;
+            return Ok(self.index.forget(&self.project, &task.uid));
+        }
+        let owned_cfg;
+        let cfg = match local_cfg {
+            Some(cfg) => cfg,
+            None => {
+                owned_cfg = self.backend.load_project()?;
+                &owned_cfg
+            }
+        };
+        let floor = self.persisted_high_water_floor(cfg)?;
+        let high_water = if task.key.prefix == cfg.prefix {
+            floor.max(task.key.number)
+        } else {
+            floor
+        };
         let delete = || -> Result<(), AppError> {
+            self.backend.persist_high_water(high_water)?;
             Ok(self
                 .backend
                 .delete(task.uid.clone(), Some(revision(task)))?)
         };
-        // Every project shares the index, so its lock is not held while a server answers.
-        if self.backend.has_authoritative_snapshots() {
-            delete()?;
-            return Ok(self.index.forget(&self.project, &task.uid));
-        }
-        self.index.forget_with(&self.project, &task.uid, delete)
+        self.index.forget_with_high_water(
+            &self.project,
+            &task.uid,
+            (high_water > 0).then_some(high_water),
+            delete,
+        )
     }
 
     /// Every task whose state is not declared in the project's workflow —

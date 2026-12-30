@@ -133,9 +133,24 @@ impl App {
                 cfg.prefix
             ));
         }
-        let next = self.mint_next(prefix, self.last_key_number()?)?;
-        self.index.reserve_key(&self.project, next)?;
-        Ok(next)
+        let floor = self.last_key_number_with_cfg(&cfg)?;
+        match self.backend.allocate_key_number(prefix.to_string()) {
+            Ok(Some(n)) => {
+                self.index.reserve_key(&self.project, n)?;
+                return Ok(n);
+            }
+            Ok(None) => {}
+            Err(BackendError::KeySpaceExhausted) => {
+                return Err(AppError::KeySpaceExhausted {
+                    project: self.project.clone(),
+                    exhausted: u32::MAX,
+                });
+            }
+            Err(err) => return Err(err.into()),
+        }
+        self.index.reserve_key_with(&self.project, |index_hw| {
+            self.reserve_local_key_number(floor, index_hw)
+        })
     }
 
     pub fn apply_client_write(&self, write: ClientWrite) -> Result<Revision, AppError> {
@@ -303,9 +318,9 @@ impl App {
                 && self.index.find_by_key(&self.project, &task.key)?.is_none()
                 && !self.key_taken_by_transfer_record(&task.key)?;
             if !key_free {
-                let mut from_num = self.last_key_number()?;
+                let mut from_num = self.last_key_number_with_cfg(&cfg)?;
                 loop {
-                    let next = self.mint_next(&cfg.prefix, from_num)?;
+                    let next = self.reserve_next_key(&cfg.prefix, from_num)?;
                     from_num = next;
                     let candidate = TaskKey::new(cfg.prefix.clone(), next);
                     if self.index.find_by_key(&self.project, &candidate)?.is_none()
@@ -317,7 +332,7 @@ impl App {
                     }
                 }
             }
-            self.index.bump_high_water(&self.project, number)?;
+            self.record_high_water(number)?;
             self.check_links_for_client(None, &task, &cfg)?;
             let _parent_lock = if task.parent.is_some() {
                 self.acquire_parent_links_lock()?

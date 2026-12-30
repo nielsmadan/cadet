@@ -157,18 +157,20 @@ keeps a live cached task's key when another task claims the same key. A task the
 not place in the display cache (a duplicate `uid` or key carried over from the previous cache)
 is dropped from the list with a warning instead of failing the command.
 
-The high-water mark is stored per project in the index and only ever rises. Each snapshot raises it
-to the highest live key with the project's prefix **and** the highest key recorded in the project's
-transfer log (`transferred/<KEY>.toml` or local-db `transfers`), so an index rebuild never mints a
-key that is live or was transferred out. A plain deleted key is not reused while the index survives;
-see [Gotchas](#gotchas) for what deleting the index does.
+The high-water mark is stored per project in the index and only ever rises. Markdown projects also
+persist it beside `project.toml` in `high-water.toml` ([storage.md](storage.md#high-water-mark)),
+and `local-db` projects persist it in `meta.high_water` inside the project database
+([storage.md](storage.md#local-db-backend)). Each snapshot raises it to the highest live key with
+the project's prefix, the backend's persisted high-water mark, and the highest key recorded in the
+project's transfer log (`transferred/<KEY>.toml` or local-db `transfers`), so an index rebuild
+never mints a key that is live, was transferred out, or was previously issued and deleted.
 
 ## Running out of key numbers
 
 Key numbers are `u32`, so the largest is 4294967295. Nothing aborts a reconcile at that
 ceiling; Cadet holds back what it cannot number and says so:
 
-- `cadet add` fails with "project … has no task key numbers left" (`App::mint_next`).
+- `cadet add` fails with "project … has no task key numbers left" (`App::reserve_next_key`).
 - A note that cannot get a number stays unadopted, keeps its pending record, and is named in a
   warning. `cadet adopt` fails when every note it tried was held.
 - A collision group is renumbered whole or not at all. A group whose losers need more numbers
@@ -232,10 +234,10 @@ SQLite transactions and its change log.
   at least a minute apart". A new hand-written note shows up as "ready to adopt" until then.
 - Because every task command reconciles first, a read such as `cadet ls` can write to the
   project folder (adoption, renumbering) once a grace period has passed.
-- The high-water mark lives in `index.db`. `App::clear_index` keeps it, but deleting the file
-  loses it, and the next snapshot recovers it only from the highest live or transferred key. After
-  that, the number of a plain deleted task above every live and transferred key can be handed out
-  again.
+- Both Markdown (`high-water.toml` beside `project.toml`) and `local-db` (`meta.high_water` in the
+  project database) persist the high-water mark alongside the tasks, so deleting `index.db`
+  preserves it across deletions and rebuilds. Restoring an older backup after also deleting
+  `index.db` only knows the mark recorded in that backup.
 - A hand edit that breaks a task's `uid` line turns the file into an adoption candidate: after
   the grace period its old uid is deleted from the index and the file is adopted under a new uid
   and key.

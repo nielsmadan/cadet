@@ -284,10 +284,22 @@ fn app_error(project: &str, uid: Option<&TaskUid>, err: AppError) -> StorageErro
             "the project is busy — try again",
             "parent-links lock timed out",
         ),
+        AppError::Backend(BackendError::ProjectBusy) => unavailable(
+            project,
+            "the project is busy — try again",
+            "project folder lock timed out",
+        ),
         AppError::Backend(err @ BackendError::Malformed { .. }) => {
             tracing::warn!(project, error = %err, "malformed task file");
             StorageError::Conflict(
                 "the task's file is malformed — repair it on the machine that stores this project"
+                    .into(),
+            )
+        }
+        AppError::Backend(err @ BackendError::MalformedHighWater { .. }) => {
+            tracing::warn!(project, error = %err, "malformed high-water file");
+            StorageError::Conflict(
+                "the project's high-water file is malformed — repair it on the machine that stores this project"
                     .into(),
             )
         }
@@ -3817,6 +3829,15 @@ mod tests {
     }
 
     #[test]
+    fn app_error_preserves_busy_backend_lock_timeout_message() {
+        let mapped = app_error("work", None, AppError::Backend(BackendError::ProjectBusy));
+        assert!(
+            matches!(mapped, StorageError::Unavailable(ref msg) if msg == "the project is busy — try again"),
+            "unexpected mapped error: {mapped:?}"
+        );
+    }
+
+    #[test]
     fn app_error_hides_backend_unavailable_local_path() {
         let mapped = app_error(
             "work",
@@ -3829,5 +3850,65 @@ mod tests {
             matches!(mapped, StorageError::Unavailable(ref msg) if msg == "the project's store is unavailable"),
             "unexpected mapped error: {mapped:?}"
         );
+    }
+
+    #[test]
+    fn served_local_db_preserves_high_water_after_delete_and_index_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("work.db");
+        let cfg = dir.path().join("work.toml");
+        std::fs::write(
+            &cfg,
+            "[project]\nid = \"work\"\nprefix = \"ONE\"\n\
+             [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!(
+                "[projects.work]\nbackend = \"local-db\"\npath = '{}'\n",
+                db.display()
+            ),
+        )
+        .unwrap();
+
+        let registry = Registry::load_existing(dir.path().to_path_buf()).unwrap();
+        let project = registry.find("work").unwrap().clone();
+        cadet_backend_local_db::LocalDbBackend::initialize(&project.place().unwrap()).unwrap();
+        let lock = cadet_registry::lock_project(dir.path(), "work", |_| {}).unwrap();
+        let logged_incomplete = Mutex::default();
+        let served_ids = std::collections::BTreeSet::new();
+        let served = || {
+            let registry = Registry::load_existing(dir.path().to_path_buf()).unwrap();
+            Served {
+                project: registry.find("work").unwrap().clone(),
+                registry,
+                lock: &lock,
+                served: &served_ids,
+                logged_incomplete: &logged_incomplete,
+            }
+        };
+
+        served()
+            .with_reconciled(None, |app| app.add("one"))
+            .unwrap();
+        let two = served()
+            .with_reconciled(None, |app| app.add("two"))
+            .unwrap();
+        served()
+            .with_reconciled(None, |app| app.delete(&two.key))
+            .unwrap();
+
+        for suffix in ["", "-wal", "-shm"] {
+            let path = dir.path().join(format!("index.db{suffix}"));
+            if path.exists() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+
+        let reserved = served()
+            .with_reconciled(None, |app| app.reserve_key("ONE"))
+            .unwrap();
+        assert_eq!(reserved, 3);
     }
 }

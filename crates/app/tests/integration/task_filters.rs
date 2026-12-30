@@ -582,3 +582,94 @@ fn in_root_symlink_cannot_expose_or_mutate_excluded_task() {
         theirs_bytes
     );
 }
+
+#[test]
+fn hidden_highest_key_survives_deleted_index_rebuild_and_unhides_without_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let idx_dir = tempfile::tempdir().unwrap();
+    let index_path = idx_dir.path().join("index.db");
+    let hw_path = dir.path().join(cadet_backend_markdown::HIGH_WATER_FILE);
+    write_config(dir.path(), "");
+
+    let u1 = TaskUid::generate();
+    let u2 = TaskUid::generate();
+    let u5 = TaskUid::generate();
+    write_task(dir.path(), "active/one.md", &u1, 1, "One");
+    write_task(dir.path(), "active/two.md", &u2, 2, "Two");
+    let hidden_bytes = write_task(dir.path(), "archive/five.md", &u5, 5, "Highest hidden");
+
+    let open = || {
+        App::new(
+            Box::new(MarkdownBackend::new(dir.path().to_path_buf())),
+            SqliteIndex::open(&index_path).unwrap(),
+            None,
+            "p".into(),
+        )
+    };
+
+    let app = open();
+    app.reconcile(1_000).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&hw_path).unwrap(),
+        "high_water = 5\n"
+    );
+
+    std::fs::remove_file(&hw_path).unwrap();
+    write_config(dir.path(), "[tasks]\nexclude = [\"archive/**\"]\n");
+    let filtered = app.reconcile(2_000).unwrap();
+    assert_eq!(filtered.filtered, 1);
+    assert_eq!(filtered.deleted, 0);
+    assert_eq!(
+        std::fs::read_to_string(&hw_path).unwrap(),
+        "high_water = 5\n"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("archive/five.md")).unwrap(),
+        hidden_bytes
+    );
+    drop(app);
+
+    for suffix in ["", "-wal", "-shm"] {
+        let p = idx_dir.path().join(format!("index.db{suffix}"));
+        if p.exists() {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+
+    let rebuilt = open();
+    rebuilt.reconcile(3_000).unwrap();
+    let hidden_keys: Vec<_> = rebuilt
+        .list(true)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.key.to_string())
+        .collect();
+    assert_eq!(hidden_keys, ["P-1", "P-2"]);
+
+    let added = rebuilt.add("While hidden").unwrap();
+    assert_eq!(added.key, TaskKey::new("P", 6));
+    assert_eq!(
+        std::fs::read_to_string(&hw_path).unwrap(),
+        "high_water = 6\n"
+    );
+
+    write_config(dir.path(), "");
+    let unhidden = rebuilt.reconcile(4_000).unwrap();
+    assert_eq!(unhidden.renumbered, 0);
+    assert_eq!(unhidden.pending_renumber, 0);
+    let restored = rebuilt.get_by_key(&TaskKey::new("P", 5)).unwrap();
+    assert_eq!(restored.uid, u5);
+    assert_eq!(restored.key, TaskKey::new("P", 5));
+    assert_eq!(
+        rebuilt.get_by_key(&TaskKey::new("P", 6)).unwrap().uid,
+        added.uid
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("archive/five.md")).unwrap(),
+        hidden_bytes
+    );
+    assert_eq!(
+        rebuilt.add("After unhide").unwrap().key,
+        TaskKey::new("P", 7)
+    );
+}
