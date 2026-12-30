@@ -44,10 +44,14 @@ pub struct Desk {
 
 impl Desk {
     pub fn open(machines: &Machines, cx: &mut TestAppContext) -> Self {
+        Self::open_home(machines.mac(), cx)
+    }
+
+    pub fn open_home(cadet_home: std::path::PathBuf, cx: &mut TestAppContext) -> Self {
         cx.executor().allow_parking();
         cx.update(gpui_component::init);
         let config = DesktopConfig {
-            cadet_home: machines.mac(),
+            cadet_home,
             enable_global_hotkeys: false,
             enable_watcher: false,
             watcher_poll_interval: None,

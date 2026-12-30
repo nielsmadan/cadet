@@ -21,6 +21,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+mod task_queue;
+pub(crate) use task_queue::summary as task_summary;
+pub use task_queue::{QueuedMutation, TaskQueue};
+
 thread_local! {
     static WRITE_STARTED: Cell<bool> = const { Cell::new(false) };
     static WRITE_ORDER: Cell<u64> = const { Cell::new(0) };
@@ -287,6 +291,7 @@ pub enum ServiceError {
         may_be_saved: bool,
     },
     TaskGone,
+    TaskTargetChanged,
     Message(String),
 }
 
@@ -373,6 +378,9 @@ impl ServiceError {
 impl fmt::Display for ServiceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ServiceError::TaskTargetChanged => f.write_str(
+                "This project changed its target. Reopen the task to edit it.",
+            ),
             ServiceError::RevisionConflict { .. } => {
                 write!(
                     f,
@@ -437,6 +445,7 @@ impl From<std::io::Error> for ServiceError {
 
 #[derive(Debug, Clone, Default)]
 pub struct CreateDraft {
+    pub uid: Option<TaskUid>,
     pub title: String,
     pub parent: Option<TaskUid>,
     pub body: String,
@@ -591,7 +600,7 @@ impl TagChange {
         self.add.is_empty() && self.remove.is_empty()
     }
 
-    fn apply(&self, tags: &[String]) -> Vec<String> {
+    pub(crate) fn apply(&self, tags: &[String]) -> Vec<String> {
         let kept = tags.iter().filter(|tag| !self.remove.contains(tag));
         let added = self.add.iter().filter(|tag| !tags.contains(tag));
         kept.chain(added).cloned().collect()
@@ -660,6 +669,7 @@ pub struct CadetService {
     own_writes: OwnWrites,
     lock_wait_limit: Option<Duration>,
     index_init: Arc<Mutex<bool>>,
+    task_target: Option<Project>,
     #[cfg(test)]
     crash_plan: Arc<Mutex<Option<CrashPlan>>>,
 }
@@ -920,6 +930,7 @@ impl CadetService {
             own_writes: OwnWrites::default(),
             lock_wait_limit: None,
             index_init: Arc::default(),
+            task_target: None,
             #[cfg(test)]
             crash_plan: Arc::default(),
         }
@@ -1144,7 +1155,21 @@ impl CadetService {
         let refreshed = self.open_in(reg, project, &|_| {}).and_then(|mut opened| {
             let report = opened.reconcile()?;
             let config = opened.config()?;
-            Ok(opened.snapshot(config, &report, today))
+            let supported = if report.scan_rejected.is_some() {
+                None
+            } else if opened.app().supports_queued_writes() {
+                Some(true)
+            } else {
+                match opened.app().load_project() {
+                    Ok(_) => Some(opened.app().supports_queued_writes()),
+                    Err(_) => None,
+                }
+            };
+            let snapshot = opened.snapshot(config, &report, today);
+            Ok(match supported {
+                Some(supported) => task_queue::observe(reg, snapshot, supported, today),
+                None => task_queue::decorate(reg, snapshot, today),
+            })
         });
         refreshed.unwrap_or_else(|err| {
             let mut snapshot = cached_snapshot(reg, project, true, today);
@@ -1251,6 +1276,9 @@ impl CadetService {
         let app = open_cached(&reg, &project)
             .map_err(|err| ServiceError::Message(err.to_string()))?
             .ok_or(ServiceError::TaskGone)?;
+        if let Some(result) = task_queue::detail(&reg, &project, &app, &task_uid) {
+            return result;
+        }
         let cached = app
             .cached_detail(&task_uid)
             .map_err(|err| service_error(&project, Step::Read, err))?;
@@ -1284,50 +1312,20 @@ impl CadetService {
         let mut opened = self.open(project_id, on_lock_wait)?;
         let report = opened.reconcile()?;
         let cfg = opened.config()?;
-
-        let (title, description, title_tags, desc_tags) =
-            parse_message(&draft.title, draft.literal).map_err(ServiceError::Message)?;
-        check_title(&title).map_err(ServiceError::Message)?;
-        let body = match (description.is_empty(), draft.body.is_empty()) {
-            (true, _) => draft.body,
-            (false, true) => description,
-            (false, false) => format!("{description}\n\n{}", draft.body),
-        };
-        let mut tags = Vec::new();
-        for tag in draft.tags.into_iter().chain(title_tags).chain(desc_tags) {
-            if !tags.contains(&tag) {
-                tags.push(tag);
-            }
-        }
-        let explicit_due = draft
-            .due
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let due = resolve_due_for_new_task(
-            explicit_due,
-            draft.no_due,
-            cfg.defaults.due.as_deref(),
-            opened.reg.defaults.due.as_deref(),
-            today,
-        )?;
-        let task_draft = TaskDraft {
-            title,
-            state: draft.state,
-            due,
-            priority: draft.priority,
-            tags,
-            parent: draft.parent,
-            fields: draft.fields,
-            body,
-        };
+        let uid = draft.uid.clone();
+        let task_draft =
+            prepare_task_draft(draft, &cfg, opened.reg.defaults.due.as_deref(), today)?;
         #[cfg(test)]
         self.maybe_crash(CrashMoment::Before, project_id);
         mark_write_started();
-        let task = opened
-            .app()
-            .add_with(task_draft)
-            .map_err(|err| opened.error(Step::Write, err))?;
+        let task = match uid {
+            Some(uid) => opened
+                .app()
+                .add_with_uid(task_draft, uid)
+                .map(|outcome| outcome.task),
+            None => opened.app().add_with(task_draft),
+        }
+        .map_err(|err| opened.error(Step::Write, err))?;
         #[cfg(test)]
         self.maybe_crash(CrashMoment::During, project_id);
         opened.keep_warnings();
@@ -1956,6 +1954,12 @@ impl CadetService {
                 reg.source_project(source, id).ok()
             })
             .ok_or_else(|| ServiceError::Message(format!("unknown project `{project_id}`")))?;
+        if let Some(target) = &self.task_target
+            && target.id == project_id
+            && !target.is_at(&project)
+        {
+            return Err(ServiceError::TaskTargetChanged);
+        }
         Ok((reg, project))
     }
 
@@ -2450,7 +2454,7 @@ fn cached_snapshot(
                 .and_then(credentials::insecure_url_warning),
         );
     }
-    snapshot
+    task_queue::decorate(reg, snapshot, today)
 }
 
 fn cached_rows(
@@ -2491,6 +2495,7 @@ fn cached_rows(
         error: None,
         reconciled_clean: true,
         remote: Some(RemoteState {
+            queue: TaskQueue::default(),
             names: names.clone(),
             synced_ms,
             listed: true,
@@ -2533,7 +2538,51 @@ fn task_rows(
         .collect()
 }
 
-fn checked_changes(
+pub(crate) fn prepare_task_draft(
+    draft: CreateDraft,
+    config: &ProjectConfig,
+    global_due: Option<&str>,
+    today: jiff::civil::Date,
+) -> Result<TaskDraft, ServiceError> {
+    let (title, description, title_tags, desc_tags) =
+        parse_message(&draft.title, draft.literal).map_err(ServiceError::Message)?;
+    check_title(&title).map_err(ServiceError::Message)?;
+    let body = match (description.is_empty(), draft.body.is_empty()) {
+        (true, _) => draft.body,
+        (false, true) => description,
+        (false, false) => format!("{description}\n\n{}", draft.body),
+    };
+    let mut tags = Vec::new();
+    for tag in draft.tags.into_iter().chain(title_tags).chain(desc_tags) {
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    let explicit_due = draft
+        .due
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let due = resolve_due_for_new_task(
+        explicit_due,
+        draft.no_due,
+        config.defaults.due.as_deref(),
+        global_due,
+        today,
+    )?;
+    Ok(TaskDraft {
+        title,
+        state: draft.state,
+        due,
+        priority: draft.priority,
+        tags,
+        parent: draft.parent,
+        fields: draft.fields,
+        body,
+    })
+}
+
+pub(crate) fn checked_changes(
     mut changes: TaskChanges,
     today: jiff::civil::Date,
 ) -> Result<TaskChanges, ServiceError> {
@@ -2666,6 +2715,7 @@ pub(crate) fn error_snapshot(
         known_paths: HashSet::new(),
         db_stamp: None,
         remote: (project.backend == BackendKind::Remote).then_some(RemoteState {
+            queue: TaskQueue::default(),
             names: ProjectNames::default(),
             synced_ms: None,
             listed: true,
@@ -2784,7 +2834,7 @@ fn snapshot_from_app(
     }
 }
 
-fn build_task_row(
+pub(crate) fn build_task_row(
     project: &Project,
     cfg: &ProjectConfig,
     project_name: &str,
@@ -2852,6 +2902,15 @@ fn dedup_warnings(warnings: Vec<String>) -> Vec<String> {
 }
 
 pub enum WorkerCommand {
+    StoreTaskChange(Box<QueuedMutation>),
+    SaveTaskChange {
+        command: Box<WorkerCommand>,
+        project: Box<Project>,
+    },
+    ReadQueuedProject {
+        project_id: String,
+        today: jiff::civil::Date,
+    },
     RefreshWorkspace {
         generation: u64,
         today: jiff::civil::Date,
@@ -3005,6 +3064,10 @@ pub enum WorkerEvent {
         generation: u64,
         result: Result<ProjectSnapshot, ServiceError>,
     },
+    QueuedProjectRead {
+        project_id: String,
+        result: Result<ProjectSnapshot, ServiceError>,
+    },
     EligibilityRefreshed {
         project_id: String,
         result: Result<BTreeMap<String, CachedTaskEligibility>, ServiceError>,
@@ -3100,6 +3163,18 @@ pub(crate) fn execute_command_with_wait(
     on_lock_wait: &dyn Fn(&str),
 ) -> WorkerEvent {
     match cmd {
+        WorkerCommand::StoreTaskChange(mutation) => task_queue::store(service, *mutation),
+        WorkerCommand::SaveTaskChange { command, project } => {
+            let mut service = service.clone();
+            service.task_target = Some(*project);
+            execute_command_with_wait(&service, *command, warn, on_lock_wait)
+        }
+        WorkerCommand::ReadQueuedProject { project_id, today } => WorkerEvent::QueuedProjectRead {
+            result: service
+                .find_project(&project_id)
+                .map(|(reg, project)| cached_snapshot(&reg, &project, true, today)),
+            project_id,
+        },
         WorkerCommand::RefreshSource { name, today } => WorkerEvent::SourceRefreshed {
             result: service.refresh_source(&name, today, &|message| warn(&name, message)),
             requested: true,

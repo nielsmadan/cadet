@@ -280,9 +280,10 @@ listed project. A server that serves Markdown folders scans the whole folder for
 | config error | The entry in `config.toml` cannot be used | Correct it there |
 | not available, not served | The source answers, but not for this one project | Look at the project on its server. The other projects are not affected |
 
-Editing is off in each of these cases and tasks show when they were last read. Text you have
-already typed stays in its field and can be saved once the source answers again. Undo, adopting
-notes and opening the file in an editor work only on local Markdown projects.
+Once the desktop has read a project that supports background saving, you can keep editing it
+through connection and token errors. Saved changes wait on this Mac and appear in **Task sync**
+in the title bar. Projects without support for background saving require a connection to edit.
+Undo, adopting notes and opening the file in an editor work on local Markdown projects.
 
 ## Remote credentials: `credentials.toml`
 

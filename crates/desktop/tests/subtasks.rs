@@ -1,6 +1,7 @@
 #[allow(dead_code)]
 mod support;
 
+use cadet_app::outbox::Outbox;
 use cadet_core::TaskUid;
 use cadet_desktop::service::{CadetService, TaskRef};
 use cadet_desktop::state::{NavTarget, Route};
@@ -306,24 +307,15 @@ fn server_confirmation_and_delete_refusal_use_the_saved_children(cx: &mut TestAp
     desk.click("detail-delete-btn");
     wait_dialog(&mut desk);
     desk.click("delete-confirm-btn");
-    desk.wait("the delete refusal", |w| w.active_requests() == 0);
-    desk.cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
+    let queue = Outbox::open(&machines.mac()).unwrap();
+    desk.wait("the delete refusal", |_| {
+        !queue.problems().unwrap().is_empty()
     });
-    let message = format!(
-        "delete-error-cannot delete {}: it has sub-task(s): {} — remove or re-parent them first",
-        parent.key, child.key
-    );
-    assert!(
-        desk.cx
-            .debug_bounds(Box::leak(message.into_boxed_str()))
-            .is_some(),
-        "{}",
-        desk.describe()
-    );
-    desk.keys("escape");
-    desk.pass(*gpui_component::dialog::ANIMATION_DURATION);
+    let issue = queue.problems().unwrap().remove(0);
+    assert!(issue.reason.contains(&child.key.to_string()));
+    assert_eq!(issue.change.task().uid.as_str(), parent.uid);
+    desk.wait_task(WORK, "first of work");
+    desk.open_task(&parent);
     desk.keys("x");
     wait_dialog(&mut desk);
     desk.click("close-anyway");
@@ -542,13 +534,16 @@ fn server_links_and_refusals_use_client_keys_across_projects(cx: &mut TestAppCon
     wait_progress(&mut desk, &parent, "0 of 1");
     desk.pass(*gpui_component::dialog::ANIMATION_DURATION);
     desk.click(&format!("detail-link-{}", parent.uid));
-    wait_page(&mut desk, &parent);
-    assert_eq!(
-        desk.read(|w| w.detail_editor().unwrap().detail.hierarchy.sub_tasks[0]
-            .key
-            .clone()),
-        "MAP-1"
-    );
+    desk.wait("the linked page with its sub-task", |w| {
+        w.detail_editor().is_some_and(|e| {
+            e.matches(WORK, &parent.uid)
+                && e.detail
+                    .hierarchy
+                    .sub_tasks
+                    .iter()
+                    .any(|child| child.key == "MAP-1")
+        })
+    });
     desk.click("detail-add-sub-task");
     desk.pass(*gpui_component::dialog::ANIMATION_DURATION);
     let form = desk.read(|w| w.quick_create_view().unwrap());
@@ -570,21 +565,31 @@ fn server_links_and_refusals_use_client_keys_across_projects(cx: &mut TestAppCon
     desk.click("detail-delete-btn");
     wait_dialog(&mut desk);
     desk.click("delete-confirm-btn");
-    desk.wait("the refusal", |w| w.active_requests() == 0);
-    desk.cx.update(|window, cx| {
-        window.refresh();
-        let _ = window.draw(cx);
+    let queue = Outbox::open(&machines.mac()).unwrap();
+    desk.wait("the refusal", |_| !queue.problems().unwrap().is_empty());
+    let issue = queue.problems().unwrap().remove(0);
+    assert_eq!(issue.change.task().uid.as_str(), parent.uid);
+    desk.wait_task(WORK, "Prepare a guide");
+    desk.click("titlebar-sync-status");
+    let remote = desk.read(|w| {
+        w.model()
+            .project_snapshot(WORK)
+            .unwrap()
+            .remote
+            .clone()
+            .unwrap()
     });
-    let reason = service
-        .delete_task(WORK, &parent.uid, today())
-        .unwrap_err()
-        .to_string();
+    let reason = remote.names.display_hierarchy_refusal(&issue.reason);
     assert!(
         reason.contains("BOOK-1") && reason.contains("MAP-1"),
         "{reason}"
     );
-    let message = Box::leak(format!("delete-error-{reason}").into_boxed_str());
-    assert!(desk.cx.debug_bounds(message).is_some(), "{reason}");
+    let id = Box::leak(format!("sync-reason-{reason}").into_boxed_str());
+    desk.cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    assert!(desk.cx.debug_bounds(id).is_some(), "{reason}");
 }
 
 #[gpui::test]

@@ -11,6 +11,8 @@ pub mod remote;
 pub mod service;
 pub mod shortcuts;
 pub mod state;
+mod task_changes;
+mod task_sync;
 pub mod theme;
 pub mod views;
 pub mod watcher;

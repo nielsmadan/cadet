@@ -4,6 +4,8 @@ use crate::service::{
     ProjectSnapshot, SourceLoad, TaskDetailData, TaskRef, TaskRow, WorkspaceSnapshot,
     project_display_name,
 };
+use crate::task_changes::PendingChanges;
+use crate::task_sync::SyncStatus;
 use cadet_app::render_field_value;
 use cadet_core::{Priorities, Priority, ProjectConfig, State, TaskKey, canonical_due_date};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -159,6 +161,8 @@ impl SourceState {
 #[derive(Debug, Clone)]
 pub struct AppModel {
     pub snapshot: WorkspaceSnapshot,
+    pub(crate) pending_changes: PendingChanges,
+    pub(crate) sync_status: SyncStatus,
     pub sources: Vec<SourceState>,
     // Holds unsaved text, so it stays on screen even when it is no longer configured.
     pub pinned_project: Option<String>,
@@ -228,6 +232,8 @@ impl AppModel {
                 cadet_home,
                 ..Default::default()
             },
+            pending_changes: PendingChanges::default(),
+            sync_status: SyncStatus::default(),
             sources: Vec::new(),
             pinned_project: None,
             removed_project: None,
@@ -474,6 +480,15 @@ impl AppModel {
                     .into(),
             );
         }
+        if let Some(project) = self.project_snapshot(project_id)
+            && let Some(remote) = &project.remote
+        {
+            match &remote.queue {
+                crate::service::TaskQueue::Ready(_) if project.config.is_some() => return None,
+                crate::service::TaskQueue::Unavailable(error) => return Some(error.clone()),
+                _ => {}
+            }
+        }
         self.remote_advice(project_id)
     }
 
@@ -534,6 +549,7 @@ impl AppModel {
             })
         });
         self.snapshot.projects = projects;
+        self.pending_changes.refresh(&self.snapshot.projects, None);
         self.drop_missing_projects();
         self.follow_selection();
         self.own_changes
@@ -582,6 +598,48 @@ impl AppModel {
     }
 
     pub fn apply_project_snapshot(&mut self, generation: u64, snap: ProjectSnapshot) -> bool {
+        self.apply_snapshot(generation, snap, false)
+    }
+
+    pub(crate) fn apply_queued_projection(&mut self, mut snap: ProjectSnapshot) -> bool {
+        let id = snap.project.id.clone();
+        let Some(previous) = self
+            .snapshot
+            .projects
+            .iter_mut()
+            .find(|p| p.project.id == snap.project.id)
+        else {
+            return false;
+        };
+        let (Some(shown), Some(cached)) = (&previous.remote, &mut snap.remote) else {
+            return false;
+        };
+        if snap.error.is_some()
+            || previous.project.location() != snap.project.location()
+            || shown.synced_ms > cached.synced_ms
+            || (shown.synced_ms == cached.synced_ms
+                && shown.queue == cached.queue
+                && shown.names == cached.names)
+        {
+            return false;
+        }
+        cached.listed = shown.listed;
+        *previous = merge_cached(previous, snap);
+        self.pending_changes
+            .refresh(&self.snapshot.projects, Some(&id));
+        self.follow_selection();
+        true
+    }
+
+    pub(crate) fn apply_written_snapshot(
+        &mut self,
+        generation: u64,
+        snap: ProjectSnapshot,
+    ) -> bool {
+        self.apply_snapshot(generation, snap, true)
+    }
+
+    fn apply_snapshot(&mut self, generation: u64, snap: ProjectSnapshot, written: bool) -> bool {
         let id = snap.project.id.clone();
         let Some(pos) = self
             .snapshot
@@ -597,10 +655,12 @@ impl AppModel {
             return false;
         }
         let current = self.project_gens.get(&id).copied().unwrap_or(0);
-        if generation < current {
+        let last_read = self.applied_project_gens.get(&id).copied().unwrap_or(0);
+        if generation < if written { last_read } else { current } {
             return false;
         }
-        self.project_gens.insert(id.clone(), generation);
+        self.project_gens
+            .insert(id.clone(), current.max(generation));
         if snap.error.is_none() {
             self.applied_project_gens.insert(id.clone(), generation);
         }
@@ -620,6 +680,8 @@ impl AppModel {
         } else {
             self.snapshot.projects[pos] = snap;
         }
+        self.pending_changes
+            .refresh(&self.snapshot.projects, Some(&id));
         self.follow_selection();
         if has_tasks {
             self.own_changes.retain(|change| change.project_id != id);
@@ -659,9 +721,7 @@ impl AppModel {
             }
             NavTarget::Smart(SmartView::Overdue) => {
                 let mut tasks: Vec<TaskRow> = self
-                    .snapshot
-                    .projects
-                    .iter()
+                    .projects()
                     .flat_map(|proj| proj.tasks.iter())
                     .filter(|row| {
                         matches_filter(row, &self.filter, &query, false, Some(SmartView::Overdue))
@@ -716,9 +776,7 @@ impl AppModel {
                 }
             }
             NavTarget::Smart(view) => self
-                .snapshot
-                .projects
-                .iter()
+                .projects()
                 .filter_map(|proj| {
                     let tasks: Vec<TaskRow> = proj
                         .tasks
@@ -924,9 +982,11 @@ impl AppModel {
     }
 
     fn is_own_change(&self, task: &TaskRef) -> bool {
-        self.own_changes
-            .iter()
-            .any(|change| change.project_id == task.project_id && change.uid == task.uid)
+        self.pending_changes.contains(&task.project_id, &task.uid)
+            || self
+                .own_changes
+                .iter()
+                .any(|change| change.project_id == task.project_id && change.uid == task.uid)
     }
 
     fn renumbered(&self, task: TaskRef) -> TaskRef {
@@ -1033,9 +1093,7 @@ impl AppModel {
     }
 
     pub fn smart_view_count(&self, view: SmartView) -> usize {
-        self.snapshot
-            .projects
-            .iter()
+        self.projects()
             .flat_map(|p| p.tasks.iter())
             .filter(|row| view.matches(row))
             .count()
@@ -1048,10 +1106,20 @@ impl AppModel {
     }
 
     pub fn project_snapshot(&self, project_id: &str) -> Option<&ProjectSnapshot> {
+        self.projects().find(|p| p.project.id == project_id)
+    }
+
+    pub(crate) fn projects(&self) -> impl Iterator<Item = &ProjectSnapshot> {
         self.snapshot
             .projects
             .iter()
-            .find(|p| p.project.id == project_id)
+            .map(|base| self.pending_changes.shown(&base.project.id).unwrap_or(base))
+    }
+
+    pub(crate) fn refresh_pending_changes(&mut self, project_id: &str) {
+        self.pending_changes
+            .refresh(&self.snapshot.projects, Some(project_id));
+        self.follow_selection();
     }
 
     pub fn selected_row(&self) -> Option<TaskRow> {
@@ -1060,10 +1128,7 @@ impl AppModel {
     }
 
     pub fn detail_row(&self, task_ref: &TaskRef) -> Option<TaskRow> {
-        self.snapshot
-            .projects
-            .iter()
-            .find(|p| p.project.id == task_ref.project_id)
+        self.project_snapshot(&task_ref.project_id)
             .and_then(|p| p.tasks.iter().find(|r| r.summary.uid == task_ref.uid))
             .cloned()
     }
@@ -1139,13 +1204,18 @@ fn merge_cached(prev: &ProjectSnapshot, incoming: ProjectSnapshot) -> ProjectSna
     }
     let remote = |synced_ms| {
         Some(crate::remote::RemoteState {
+            queue: cached.queue.clone(),
             names: cached.names.clone(),
             synced_ms,
             listed: cached.listed,
             problem: shown.problem.clone(),
         })
     };
-    if prev.config.is_some() && shown.synced_ms >= cached.synced_ms && shown.names == cached.names {
+    if prev.config.is_some()
+        && shown.names == cached.names
+        && (shown.synced_ms > cached.synced_ms
+            || shown.synced_ms == cached.synced_ms && shown.queue == cached.queue)
+    {
         return ProjectSnapshot {
             project: incoming.project.clone(),
             remote: remote(shown.synced_ms),

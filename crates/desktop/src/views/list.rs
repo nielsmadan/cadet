@@ -671,9 +671,9 @@ pub fn render_remote_notice(
                 (Some(name), _) if opens_settings => {
                     this.open_source_settings(Some(name.clone()), cx);
                 }
-                (Some(name), _) => this.request_refresh_source(name, cx),
+                (Some(name), _) => this.refresh_source_now(name, cx),
                 (None, Some(id)) => {
-                    this.request_refresh_project(id, cx);
+                    this.refresh_project_now(id, cx);
                 }
                 (None, None) => {}
             });
@@ -813,12 +813,18 @@ fn render_task_row(
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
 ) -> AnyElement {
-    let cfg = model
-        .project_snapshot(&row.project_id)
-        .and_then(|p| p.config.as_ref());
+    let project = model.project_snapshot(&row.project_id);
+    let cfg = project.and_then(|p| p.config.as_ref());
     let category = task_status_category(row, cfg);
     let task_ref = AppModel::task_ref(row);
-    let key_str = row.summary.key.to_string();
+    let waiting = super::sync::task_waiting(
+        model,
+        &row.project_id,
+        &row.summary.uid,
+        project,
+        || format!("list-sync-{}", row.summary.uid),
+        palette,
+    );
     let visible_tags = row.summary.tags.iter().take(3).cloned().collect::<Vec<_>>();
     let extra_tags = row.summary.tags.len().saturating_sub(3);
 
@@ -920,7 +926,15 @@ fn render_task_row(
                 .font_family(palette.mono_font)
                 .text_size(px(11.5))
                 .text_color(palette.text_muted)
-                .child(key_str),
+                .child(if row.summary.key.number == 0 {
+                    div()
+                        .id(format!("list-number-{}", row.summary.uid))
+                        .tooltip(super::sync::temporary_number_tooltip)
+                        .child("◇")
+                        .into_any_element()
+                } else {
+                    row.summary.key.to_string().into_any_element()
+                }),
         )
         .child(
             h_flex()
@@ -954,6 +968,7 @@ fn render_task_row(
                 .flex_shrink_0()
                 .gap(px(6.))
                 .items_center()
+                .when_some(waiting, |el, mark| el.child(mark))
                 .when(is_blocked, |el| {
                     el.child(
                         div()

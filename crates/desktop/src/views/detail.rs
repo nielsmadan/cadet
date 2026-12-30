@@ -1001,11 +1001,13 @@ impl DetailEditorState {
     }
 
     fn is_title_unsent(&self, sent: Option<&str>, cx: &App) -> bool {
-        self.title_dirty && sent != Some(&*self.title_input.read(cx).value())
+        self.title_dirty
+            && sent.unwrap_or(&self.detail.task.title) != &*self.title_input.read(cx).value()
     }
 
     fn is_body_unsent(&self, sent: Option<&str>, cx: &App) -> bool {
-        self.body_dirty && sent != Some(&*self.body_textarea.read(cx).value())
+        self.body_dirty
+            && sent.unwrap_or(&self.detail.task.body) != &*self.body_textarea.read(cx).value()
     }
 
     // Shows what others have changed in the inputs the user has not typed in.
@@ -1542,6 +1544,14 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
         can_undo,
         has_markdown_file,
         is_blocked,
+        super::sync::task_waiting(
+            model,
+            &task_ref.project_id,
+            &task_ref.uid,
+            model.project_snapshot(&task_ref.project_id),
+            || format!("detail-sync-{}", task_ref.uid),
+            palette,
+        ),
         palette,
         &weak,
     );
@@ -1616,7 +1626,11 @@ fn render_loading_detail(
                         .font_family(palette.mono_font)
                         .text_size(px(12.))
                         .text_color(palette.text_muted)
-                        .child(task_ref.key.to_string()),
+                        .child(super::sync::task_number(
+                            &task_ref.key,
+                            || format!("loading-number-{}", task_ref.uid),
+                            palette,
+                        )),
                 ),
         )
         .child(
@@ -1672,10 +1686,11 @@ fn render_breadcrumb(
     can_undo: bool,
     has_markdown_file: bool,
     blocked: bool,
+    waiting: Option<AnyElement>,
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
 ) -> AnyElement {
-    let key_str = task_ref.key.to_string();
+    let key_str = crate::task_changes::task_number_label(&task_ref.key);
     let key_for_copy = key_str.clone();
     let weak_copy = weak.clone();
     let weak_undo = weak.clone();
@@ -1743,12 +1758,16 @@ fn render_breadcrumb(
                         .bg(palette.surface)
                         .cursor_pointer()
                         .hover(|s| s.bg(palette.surface_hover))
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(key_for_copy.clone()));
-                            let msg = format!("Copied {key_for_copy}");
-                            let _ = weak_copy.update(cx, |this, cx| {
-                                this.show_notice(msg, false, cx);
-                            });
+                        .when(task_ref.key.number > 0, |item| {
+                            item.on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    key_for_copy.clone(),
+                                ));
+                                let msg = format!("Copied {key_for_copy}");
+                                let _ = weak_copy.update(cx, |this, cx| {
+                                    this.show_notice(msg, false, cx);
+                                });
+                            })
                         })
                         .child(
                             div()
@@ -1756,11 +1775,18 @@ fn render_breadcrumb(
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
-                                .child(key_str),
+                                .child(super::sync::task_number(
+                                    &task_ref.key,
+                                    || format!("detail-number-{}", task_ref.uid),
+                                    palette,
+                                )),
                         )
-                        .child(svg_icon("icons/copy.svg", 11., palette.text_muted)),
+                        .when(task_ref.key.number > 0, |item| {
+                            item.child(svg_icon("icons/copy.svg", 11., palette.text_muted))
+                        }),
                 )
-                .child(backend_pill(backend, palette, true)),
+                .child(backend_pill(backend, palette, true))
+                .when_some(waiting, |el, mark| el.child(mark)),
         )
         .child(
             h_flex()
@@ -2445,8 +2471,21 @@ fn render_properties_sidebar(
     palette: &CadetPalette,
     weak: &WeakEntity<CadetWindow>,
 ) -> AnyElement {
-    let task = &editor.detail.task;
-    let cfg = &editor.detail.config;
+    let task = crate::task_changes::detail_task(model, &editor.detail);
+    let detail = &editor.detail;
+    let projected_detail =
+        crate::task_changes::has_projected_links(model, detail, &task).then(|| {
+            let (dependencies, hierarchy) = crate::task_changes::detail_links(model, detail, &task);
+            TaskDetailData {
+                task: task.as_ref().clone(),
+                dependencies,
+                hierarchy,
+                ..detail.clone()
+            }
+        });
+    let detail = projected_detail.as_ref().unwrap_or(detail);
+    let task = &task;
+    let cfg = &detail.config;
 
     let state_cat = state_status_category(&task.state, false, Some(cfg));
     let due_color = match task.due.as_deref() {
@@ -2707,9 +2746,7 @@ fn render_properties_sidebar(
                                                 .font_family(palette.mono_font)
                                                 .text_size(px(10.))
                                                 .text_color(palette.text_muted)
-                                                .child(
-                                                    editor.detail.dependencies.len().to_string(),
-                                                ),
+                                                .child(detail.dependencies.len().to_string()),
                                         ),
                                 )
                                 .child(
@@ -2740,7 +2777,7 @@ fn render_properties_sidebar(
                                     ),
                                 ),
                         )
-                        .child(if editor.detail.dependencies.is_empty() {
+                        .child(if detail.dependencies.is_empty() {
                             div()
                                 .text_size(px(11.))
                                 .text_color(palette.text_muted)
@@ -2749,7 +2786,7 @@ fn render_properties_sidebar(
                         } else {
                             v_flex()
                                 .gap(px(5.))
-                                .children(editor.detail.dependencies.iter().enumerate().map(
+                                .children(detail.dependencies.iter().enumerate().map(
                                     |(idx, dep)| {
                                         render_prerequisite_row(
                                             idx,
@@ -2766,7 +2803,12 @@ fn render_properties_sidebar(
                         }),
                 )
                 .child(super::subtasks::section(
-                    editor, model, blocked, palette, weak,
+                    detail,
+                    model,
+                    editor.show_finished,
+                    blocked,
+                    palette,
+                    weak,
                 ))
                 .when(!editor.custom_fields.is_empty(), |el| {
                     el.child(
@@ -2860,13 +2902,22 @@ fn render_prerequisite_row(
             .map(|s| state_status_category(s, false, Some(&editor.detail.config)))
             .unwrap_or(StatusCategory::Blocked),
     };
-    let raw_key = dep.key.clone().unwrap_or_else(|| {
-        if dep.uid.len() > 10 {
-            format!("{}…", &dep.uid[..10])
-        } else {
-            dep.uid.clone()
-        }
-    });
+    let raw_key = dep
+        .key
+        .as_deref()
+        .and_then(cadet_core::TaskKey::parse)
+        .map_or_else(
+            || {
+                dep.key.clone().unwrap_or_else(|| {
+                    if dep.uid.len() > 10 {
+                        format!("{}…", &dep.uid[..10])
+                    } else {
+                        dep.uid.clone()
+                    }
+                })
+            },
+            |key| crate::task_changes::task_number_label(&key),
+        );
     let key_text = match &dep.project {
         Some(proj) => format!("{proj}/{raw_key}"),
         None => raw_key,
@@ -3637,9 +3688,14 @@ impl Render for PrerequisitePickerView {
                             }
                             PickerOption::Local(row) => {
                                 let target_uid = row.summary.uid.clone();
-                                let key_str = row.summary.key.to_string();
+                                let key_str =
+                                    crate::task_changes::task_number_label(&row.summary.key);
                                 h_flex()
-                                    .id(format!("prereq-opt-{key_str}"))
+                                    .id(if row.summary.key.number == 0 {
+                                        format!("prereq-opt-{}", row.summary.uid)
+                                    } else {
+                                        format!("prereq-opt-{key_str}")
+                                    })
                                     .h(px(32.))
                                     .w_full()
                                     .px(px(8.))

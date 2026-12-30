@@ -21,6 +21,30 @@ pub struct TaskDraft {
     pub body: String,
 }
 
+impl TaskDraft {
+    pub fn preview(self, cfg: &ProjectConfig, uid: TaskUid, now: jiff::Timestamp) -> Task {
+        Task {
+            uid,
+            key: TaskKey::new(cfg.prefix.clone(), 0),
+            title: self.title,
+            state: self.state.unwrap_or_else(|| cfg.workflow.initial.clone()),
+            created: now,
+            updated: now,
+            due: self.due,
+            priority: self
+                .priority
+                .unwrap_or_else(|| cfg.priorities.default_priority()),
+            tags: self.tags,
+            renumbered_from: None,
+            possible_duplicate_of: None,
+            depends_on: Vec::new(),
+            parent: self.parent,
+            fields: self.fields,
+            body: self.body,
+        }
+    }
+}
+
 /// Everything `update` can change on an existing task. Every field is a
 /// no-op when left at its default: `None` means "leave alone" everywhere,
 /// including `due`, where the outer `Option` distinguishes that from `Some(None)`
@@ -38,6 +62,40 @@ pub struct TaskChanges {
 }
 
 impl TaskChanges {
+    pub fn validate_fields(&self, cfg: &ProjectConfig) -> Result<(), CoreError> {
+        self.fields
+            .iter()
+            .try_for_each(|(name, value)| validate_field(name, value.as_ref(), cfg))
+    }
+
+    pub fn apply_to(self, task: &mut Task) {
+        if let Some(title) = self.title {
+            task.title = title;
+        }
+        if let Some(state) = self.state {
+            task.state = state;
+        }
+        if let Some(due) = self.due {
+            task.due = due;
+        }
+        if let Some(priority) = self.priority {
+            task.priority = priority;
+        }
+        if let Some(tags) = self.tags {
+            task.tags = tags;
+        }
+        if let Some(body) = self.body {
+            task.body = body;
+        }
+        for (name, value) in self.fields {
+            if let Some(value) = value {
+                task.fields.insert(name, value);
+            } else {
+                task.fields.remove(&name);
+            }
+        }
+    }
+
     fn named(&self) -> BTreeSet<String> {
         [
             ("title", self.title.is_some()),
@@ -600,37 +658,22 @@ impl App {
         &self,
         draft: TaskDraft,
     ) -> Result<crate::ParentChangeOutcome, AppError> {
+        self.add_with_uid(draft, TaskUid::generate())
+    }
+
+    pub fn add_with_uid(
+        &self,
+        draft: TaskDraft,
+        uid: TaskUid,
+    ) -> Result<crate::ParentChangeOutcome, AppError> {
         let cfg = self.backend.load_project()?;
-        let priority = draft
-            .priority
-            .unwrap_or_else(|| cfg.priorities.default_priority());
-        if !priority.is_legacy() && !self.backend.supports_custom_priorities()? {
+        let preview = draft.preview(&cfg, uid.clone(), Self::now());
+        if !preview.priority.is_legacy() && !self.backend.supports_custom_priorities()? {
             return Err(BackendError::Refused(UNSUPPORTED_CUSTOM_PRIORITIES_MESSAGE.into()).into());
         }
-        if draft.parent.is_some() && !self.backend.supports_parent()? {
+        if preview.parent.is_some() && !self.backend.supports_parent()? {
             return Err(BackendError::Refused(UNSUPPORTED_PARENT_MESSAGE.into()).into());
         }
-        let uid = TaskUid::generate();
-        let placeholder_key = TaskKey::new(cfg.prefix.clone(), 0);
-        let state = draft.state.unwrap_or_else(|| cfg.workflow.initial.clone());
-        let now = Self::now();
-        let preview = Task {
-            uid: uid.clone(),
-            key: placeholder_key.clone(),
-            title: draft.title,
-            state,
-            created: now,
-            updated: now,
-            due: draft.due,
-            priority,
-            tags: draft.tags,
-            renumbered_from: None,
-            possible_duplicate_of: None,
-            depends_on: Vec::new(),
-            parent: draft.parent,
-            fields: draft.fields,
-            body: draft.body,
-        };
         validate_due(&preview.due)?;
         validate_task(&preview, &cfg)?;
         validate_blocked_entry(&cfg, None, &preview.state, &preview.fields)?;
@@ -641,7 +684,7 @@ impl App {
         };
         let parent_terminal = match &preview.parent {
             Some(parent_uid) => {
-                self.validate_parent_assignment(&uid, &placeholder_key, parent_uid, &cfg, false)?
+                self.validate_parent_assignment(&uid, &preview.key, parent_uid, &cfg, false)?
             }
             None => None,
         };
@@ -984,9 +1027,7 @@ impl App {
         // the backend layer — it was never Cadet's to delete), so silently
         // succeeding here reports success for a request that changed
         // nothing.
-        for (name, value) in &changes.fields {
-            validate_field(name, value.as_ref(), cfg)?;
-        }
+        changes.validate_fields(cfg)?;
         if let Some(priority) = &changes.priority
             && !priority.is_legacy()
             && !self.backend.supports_custom_priorities()?
@@ -1004,34 +1045,7 @@ impl App {
         let normalize_due_spelling = changes.due.is_some();
         let set = changes.named();
 
-        if let Some(title) = changes.title {
-            task.title = title;
-        }
-        if let Some(state) = changes.state {
-            task.state = state;
-        }
-        if let Some(due) = changes.due {
-            task.due = due;
-        }
-        if let Some(priority) = changes.priority {
-            task.priority = priority;
-        }
-        if let Some(tags) = changes.tags {
-            task.tags = tags;
-        }
-        if let Some(body) = changes.body {
-            task.body = body;
-        }
-        for (name, value) in changes.fields {
-            match value {
-                Some(v) => {
-                    task.fields.insert(name, v);
-                }
-                None => {
-                    task.fields.remove(&name);
-                }
-            }
-        }
+        changes.apply_to(&mut task);
         task.updated = Self::now();
 
         validate_task_edit(&previous, &task, cfg)?;

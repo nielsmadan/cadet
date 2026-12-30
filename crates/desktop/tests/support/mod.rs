@@ -11,7 +11,7 @@ use cadet_server::http::{AppState, build_router};
 use cadet_server::storage::configured::ConfiguredStorage;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -29,6 +29,9 @@ pub enum Mode {
     Reject,
     // Answers 503 for the project `work` alone.
     WorkBusy,
+    WorkPutHeld,
+    Delayed,
+    LoseWriteAnswer,
     // Stores a new task and never says so.
     CreateUnanswered,
     // Stores a new task, fails the PUT answer, and withholds the read-back GET.
@@ -54,9 +57,19 @@ pub struct Machines {
     server: Option<Server>,
     addr: SocketAddr,
     mode: Arc<Mutex<Mode>>,
+    legacy_workflow: Arc<AtomicBool>,
     pub creates: Arc<AtomicUsize>,
     pub requests: Arc<AtomicUsize>,
+    pub faults: Arc<Faults>,
     before_put: BeforePut,
+}
+
+#[derive(Default)]
+pub struct Faults {
+    pub busy: AtomicUsize,
+    pub silent: AtomicUsize,
+    pub lost: AtomicUsize,
+    pub task_puts_arrived: AtomicUsize,
 }
 
 type BeforePut = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
@@ -123,8 +136,10 @@ impl Machines {
             root,
             server: None,
             mode: Arc::new(Mutex::new(Mode::Serve)),
+            legacy_workflow: Arc::default(),
             creates: Arc::default(),
             requests: Arc::default(),
+            faults: Arc::default(),
             before_put: Arc::default(),
         };
         machines.serve(listener, None);
@@ -137,6 +152,8 @@ impl Machines {
         let (mode, creates) = (Arc::clone(&self.mode), Arc::clone(&self.creates));
         let before_put = Arc::clone(&self.before_put);
         let requests = Arc::clone(&self.requests);
+        let faults = Arc::clone(&self.faults);
+        let legacy_workflow = Arc::clone(&self.legacy_workflow);
         let (shutdown, stopped) = oneshot::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
@@ -150,10 +167,25 @@ impl Machines {
                     from_fn(move |request: Request, next: Next| {
                         requests.fetch_add(1, Ordering::SeqCst);
                         let mode = Arc::clone(&mode);
+                        let faults = Arc::clone(&faults);
                         let creates = Arc::clone(&creates);
                         let before_put = Arc::clone(&before_put);
+                        let legacy_workflow = Arc::clone(&legacy_workflow);
                         async move {
-                            while *mode.lock().unwrap() == Mode::Held {
+                            if request.method() == axum::http::Method::PUT
+                                && request.uri().path().contains("/tasks/")
+                            {
+                                faults.task_puts_arrived.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let held_work_put = request.method() == axum::http::Method::PUT
+                                && request.uri().path().starts_with("/v1/projects/work/tasks/");
+                            if held_work_put && *mode.lock().unwrap() == Mode::WorkPutHeld {
+                                faults.silent.fetch_add(1, Ordering::SeqCst);
+                            }
+                            while {
+                                let mode = *mode.lock().unwrap();
+                                mode == Mode::Held || (held_work_put && mode == Mode::WorkPutHeld)
+                            } {
                                 tokio::time::sleep(Duration::from_millis(5)).await;
                             }
                             if request.method() == axum::http::Method::PUT {
@@ -163,7 +195,19 @@ impl Machines {
                                 }
                             }
                             let mode = *mode.lock().unwrap();
-                            answer(mode, &creates, request, next).await
+                            let legacy_config = legacy_workflow.load(Ordering::SeqCst)
+                                && request.uri().path().ends_with("/config");
+                            let response = answer(mode, &creates, &faults, request, next).await;
+                            if legacy_config && response.status().is_success() {
+                                rewrite_config(
+                                    response,
+                                    "\"checks_operations\":true",
+                                    "\"checks_operations\":false",
+                                )
+                                .await
+                            } else {
+                                response
+                            }
                         }
                     }),
                 );
@@ -185,6 +229,12 @@ impl Machines {
 
     pub fn set_mode(&self, mode: Mode) {
         *self.mode.lock().unwrap() = mode;
+    }
+
+    pub fn legacy() -> Self {
+        let machines = Self::new();
+        machines.legacy_workflow.store(true, Ordering::SeqCst);
+        machines
     }
 
     // Runs `act` when the next change to a task arrives, before the server makes it.
@@ -250,7 +300,13 @@ impl Machines {
     }
 }
 
-async fn answer(mode: Mode, creates: &AtomicUsize, request: Request, next: Next) -> Response {
+async fn answer(
+    mode: Mode,
+    creates: &AtomicUsize,
+    faults: &Faults,
+    request: Request,
+    next: Next,
+) -> Response {
     let path = request.uri().path().to_string();
     let is_put = request.method() == axum::http::Method::PUT;
     if is_put && path.contains("/tasks/") {
@@ -258,29 +314,40 @@ async fn answer(mode: Mode, creates: &AtomicUsize, request: Request, next: Next)
     }
     match mode {
         Mode::Legacy if path.ends_with("/config") => {
-            let response = next.run(request).await;
-            let (mut parts, body) = response.into_parts();
-            let bytes = axum::body::to_bytes(body, 2 << 20).await.unwrap();
-            let json = String::from_utf8(bytes.to_vec()).unwrap();
-            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-            Response::from_parts(
-                parts,
-                axum::body::Body::from(
-                    json.replace("\"supports_parent\":true", "\"supports_parent\":false"),
-                ),
+            rewrite_config(
+                next.run(request).await,
+                "\"supports_parent\":true",
+                "\"supports_parent\":false",
             )
+            .await
         }
         Mode::Silent => std::future::pending().await,
+        Mode::Delayed => {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            next.run(request).await
+        }
+        Mode::LoseWriteAnswer if is_put || request.method() == axum::http::Method::DELETE => {
+            let response = next.run(request).await;
+            if response.status().is_success() {
+                faults.lost.fetch_add(1, Ordering::SeqCst);
+                StatusCode::BAD_GATEWAY.into_response()
+            } else {
+                response
+            }
+        }
         Mode::Reject => StatusCode::UNAUTHORIZED.into_response(),
-        Mode::WorkBusy if path.starts_with("/v1/projects/work") => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(
-                axum::http::header::CONTENT_TYPE,
-                axum::http::HeaderValue::from_static("application/json"),
-            )],
-            r#"{"code":"internal","message":"project is busy"}"#,
-        )
-            .into_response(),
+        Mode::WorkBusy if path.starts_with("/v1/projects/work") => {
+            faults.busy.fetch_add(1, Ordering::SeqCst);
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/json"),
+                )],
+                r#"{"code":"internal","message":"project is busy"}"#,
+            )
+                .into_response()
+        }
         Mode::CreateUnanswered if is_put => {
             next.run(request).await;
             std::future::pending().await
@@ -296,4 +363,12 @@ async fn answer(mode: Mode, creates: &AtomicUsize, request: Request, next: Next)
         }
         _ => next.run(request).await,
     }
+}
+
+async fn rewrite_config(response: Response, from: &str, to: &str) -> Response {
+    let (mut parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 2 << 20).await.unwrap();
+    let json = String::from_utf8(bytes.to_vec()).unwrap();
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    Response::from_parts(parts, axum::body::Body::from(json.replace(from, to)))
 }
