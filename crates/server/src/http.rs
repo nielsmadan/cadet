@@ -13,7 +13,7 @@ use cadet_remote_protocol::{
     COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
     HealthResponse, NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto,
     PutTaskRequest, PutTaskResponse, ScanResponse, TaskDto, TransferLookupResponse,
-    UNRECORDED_HEADER, UnownedResponse, UpdateProjectConfigRequest,
+    UNRECORDED_HEADER, UnownedResponse, UpdateProjectConfigRequest, VERSION_HEADER,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -247,6 +247,7 @@ pub fn build_router(state: AppState) -> Router {
                 "route not found",
             )
         })
+        .layer(middleware::from_fn(add_server_version_header))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_bearer,
@@ -330,6 +331,7 @@ async fn get_project_config(
         Some(ProjectConfigResponse {
             config_toml: record.config_toml,
             version: record.config_version,
+            storage: record.storage,
             checks_operations: state.storage.checks_operations(),
             supports_transfer: state.storage.supports_transfer(),
             supports_custom_priorities: state.storage.supports_custom_priorities(),
@@ -354,6 +356,7 @@ async fn update_project_config(
         Some(ProjectConfigResponse {
             config_toml: record.config_toml,
             version: record.config_version,
+            storage: record.storage,
             checks_operations: state.storage.checks_operations(),
             supports_transfer: state.storage.supports_transfer(),
             supports_custom_priorities: state.storage.supports_custom_priorities(),
@@ -606,7 +609,17 @@ fn project_summary(p: ProjectRecord) -> ProjectSummaryDto {
         config_version: p.config_version,
         change_seq: p.change_seq,
         not_shared_reason: p.not_shared_reason,
+        storage: p.storage,
     }
+}
+
+async fn add_server_version_header(req: Request, next: middleware::Next) -> Response {
+    let mut resp = next.run(req).await;
+    resp.headers_mut().insert(
+        HeaderName::from_static(VERSION_HEADER),
+        HeaderValue::from_static(env!("CADET_VERSION")),
+    );
+    resp
 }
 
 fn headers_for(written: Written) -> HeaderMap {

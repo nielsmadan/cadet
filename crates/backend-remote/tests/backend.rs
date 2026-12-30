@@ -1,4 +1,6 @@
-use cadet_backend_remote::{RemoteBackend, RemoteServer};
+use cadet_backend_remote::{
+    ListedProject, RemoteBackend, RemoteServer, ServerListing, StorageKind,
+};
 use cadet_core::conformance;
 use cadet_core::{
     Backend, BackendError, ChangeSet, Cursor, FieldValue, Priority, ProjectConfig, PutOptions,
@@ -733,4 +735,148 @@ fn load_project_config_fresh_bypasses_etag_cache_and_sees_flipped_supports_trans
         "fresh transfer config check must omit If-None-Match: {:?}",
         requests[1]
     );
+}
+
+#[test]
+fn list_projects_handles_version_storage_absent_fields_and_unfamiliar_types() {
+    let server = LiveServer::start();
+    let _ = setup_project(&server, "alpha", "");
+    let remote = RemoteServer::new(&server.base_url, TEST_TOKEN).unwrap();
+    let listing = remote.list_projects().unwrap();
+    assert!(
+        listing
+            .server_version
+            .as_deref()
+            .is_some_and(|v| !v.is_empty()),
+        "{listing:?}"
+    );
+    assert_eq!(
+        listing.projects,
+        vec![ListedProject {
+            id: "alpha".into(),
+            storage: Some(StorageKind::Sqlite),
+        }]
+    );
+
+    let backend = remote.project("alpha").unwrap();
+    let _ = backend.load_project().unwrap();
+    assert_eq!(backend.server_storage(), Some(StorageKind::Sqlite));
+    assert_eq!(backend.server_version(), listing.server_version);
+
+    let (legacy_url, legacy_handle) = spawn_one_shot_http(
+        "200 OK",
+        &[("Content-Type", "application/json")],
+        r#"[{"id":"old","config_toml":"","config_version":1,"change_seq":0}]"#,
+    );
+    let legacy = RemoteServer::new(legacy_url, TEST_TOKEN)
+        .unwrap()
+        .list_projects()
+        .unwrap();
+    assert_eq!(
+        legacy,
+        ServerListing {
+            server_version: None,
+            projects: vec![ListedProject {
+                id: "old".into(),
+                storage: None,
+            }],
+        }
+    );
+    legacy_handle.join().unwrap();
+
+    let (future_url, future_handle) = spawn_one_shot_http(
+        "200 OK",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Cadet-Version", "2.3.4+feedface"),
+        ],
+        r#"[{"id":"pg","config_toml":"","config_version":1,"change_seq":0,"storage":"postgres"},{"id":"md","config_toml":"","config_version":1,"change_seq":0,"storage":"markdown"}]"#,
+    );
+    let future = RemoteServer::new(future_url, TEST_TOKEN)
+        .unwrap()
+        .list_projects()
+        .unwrap();
+    assert_eq!(
+        future,
+        ServerListing {
+            server_version: Some("2.3.4+feedface".into()),
+            projects: vec![
+                ListedProject {
+                    id: "pg".into(),
+                    storage: Some(StorageKind::Unknown),
+                },
+                ListedProject {
+                    id: "md".into(),
+                    storage: Some(StorageKind::Markdown),
+                },
+            ],
+        }
+    );
+    future_handle.join().unwrap();
+
+    let (blank_url, blank_handle) = spawn_one_shot_http(
+        "200 OK",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Cadet-Version", "   "),
+        ],
+        "[]",
+    );
+    let blank = RemoteServer::new(blank_url, TEST_TOKEN)
+        .unwrap()
+        .list_projects()
+        .unwrap();
+    assert_eq!(blank.server_version, None);
+    blank_handle.join().unwrap();
+}
+
+#[test]
+fn config_304_preserves_storage_and_updates_or_clears_server_version() {
+    let body = serde_json::to_string(&cadet_remote_protocol::ProjectConfigResponse {
+        config_toml: project_toml("p", "PRJ", ""),
+        version: 1,
+        storage: Some(StorageKind::Markdown),
+        checks_operations: false,
+        supports_transfer: false,
+        supports_custom_priorities: false,
+        supports_parent: false,
+    })
+    .unwrap();
+    let (url, handle) = spawn_scripted_http(vec![
+        ScriptedResponse {
+            status: "200 OK".into(),
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("ETag".into(), "\"1\"".into()),
+                ("X-Cadet-Version".into(), "1.0.0+aaaa".into()),
+            ],
+            body,
+        },
+        ScriptedResponse {
+            status: "304 Not Modified".into(),
+            headers: vec![("X-Cadet-Version".into(), "1.1.0+bbbb".into())],
+            body: String::new(),
+        },
+        ScriptedResponse {
+            status: "304 Not Modified".into(),
+            headers: Vec::new(),
+            body: String::new(),
+        },
+    ]);
+
+    let backend = RemoteBackend::new(url, "p", TEST_TOKEN).unwrap();
+    let _ = backend.load_project().unwrap();
+    assert_eq!(backend.server_storage(), Some(StorageKind::Markdown));
+    assert_eq!(backend.server_version().as_deref(), Some("1.0.0+aaaa"));
+
+    let _ = backend.load_project().unwrap();
+    assert_eq!(backend.server_storage(), Some(StorageKind::Markdown));
+    assert_eq!(backend.server_version().as_deref(), Some("1.1.0+bbbb"));
+
+    let _ = backend.load_project().unwrap();
+    assert_eq!(backend.server_storage(), Some(StorageKind::Markdown));
+    assert_eq!(backend.server_version(), None);
+
+    let requests = handle.join().unwrap();
+    assert_eq!(requests.len(), 3);
 }

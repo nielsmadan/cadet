@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use cadet_sources::StorageKind;
 use cadet_sources::credentials::insecure_url_warning;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
@@ -18,6 +19,7 @@ use crate::remote::{
 use crate::service::today_local;
 use crate::shortcuts::SettingsData;
 use crate::state::SourceState;
+use crate::views::glyphs::remote_storage_label;
 
 const PLAIN_HTTP: &str = "This address uses plain HTTP, so anyone on the network in between can read the token. Use HTTPS if the server offers it.";
 
@@ -129,10 +131,18 @@ impl SourceEditor {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceProjectInfo {
+    pub name: String,
+    pub storage: Option<StorageKind>,
+    pub listed: bool,
+}
+
 pub struct SourceList {
     pub states: Vec<SourceState>,
     pub error: Option<String>,
     pub project_counts: HashMap<String, usize>,
+    pub source_projects: HashMap<String, Vec<SourceProjectInfo>>,
 }
 
 pub type SaveSourceFn = Rc<dyn Fn(SourceForm, &mut App) -> Option<SaveClaim>>;
@@ -143,6 +153,7 @@ impl PartialEq for SourceList {
     fn eq(&self, other: &Self) -> bool {
         self.error == other.error
             && self.project_counts == other.project_counts
+            && self.source_projects == other.source_projects
             && self.states.len() == other.states.len()
             && self.states.iter().zip(&other.states).all(|(a, b)| {
                 a.source == b.source
@@ -199,6 +210,10 @@ impl SourcesView {
 
     pub fn editor(&self) -> Option<&SourceEditor> {
         self.editor.as_ref()
+    }
+
+    pub fn data(&self) -> &Entity<SettingsData> {
+        &self.data
     }
 
     // Whether leaving would lose something the user typed.
@@ -429,7 +444,13 @@ impl SourcesView {
         cx.notify();
     }
 
-    fn render_row(&self, state: &SourceState, projects: usize, cx: &Context<Self>) -> AnyElement {
+    fn render_row(
+        &self,
+        state: &SourceState,
+        projects: usize,
+        source_projects: &[SourceProjectInfo],
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let name = state.source.name.clone();
         let synced = match state.source.synced_ms {
@@ -444,6 +465,13 @@ impl SourcesView {
         let address = match &state.source.config {
             Ok(config) => config.url.clone(),
             Err(_) => "see config.toml".into(),
+        };
+        let summary = match state.source.synced_ms {
+            Some(_) => {
+                let version = state.source.server_version.as_deref().unwrap_or("unknown");
+                format!("{address} · version {version} · {projects} project{plural} · {synced}")
+            }
+            None => format!("{address} · {projects} project{plural} · {synced}"),
         };
         let hidden = (!state.source.hidden.is_empty()).then(|| {
             format!(
@@ -549,13 +577,32 @@ impl SourcesView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(name.clone()),
                             )
-                            .child(line(
-                                format!("{address} · {projects} project{plural} · {synced}"),
-                                theme.muted_foreground,
-                            )),
+                            .child(line(summary, theme.muted_foreground)),
                     )
                     .child(actions),
             )
+            .when(!source_projects.is_empty(), |el| {
+                el.child(h_flex().w_full().flex_wrap().pt_1().gap_1p5().children(
+                    source_projects.iter().map(|project| {
+                        let storage = remote_storage_label(project.storage);
+                        let label = if project.listed {
+                            format!("{} · {storage}", project.name)
+                        } else {
+                            format!("{} · {storage} · not listed", project.name)
+                        };
+                        div()
+                            .px_2()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.secondary)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(label)
+                    }),
+                ))
+            })
             .when_some(state.advice(), |el, advice| {
                 el.child(line(advice, problem_color))
             })
@@ -746,7 +793,12 @@ impl Render for SourcesView {
                     .get(&state.source.name)
                     .copied()
                     .unwrap_or(0);
-                self.render_row(state, projects, cx)
+                let items = list
+                    .source_projects
+                    .get(&state.source.name)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                self.render_row(state, projects, items, cx)
             })
             .collect();
 

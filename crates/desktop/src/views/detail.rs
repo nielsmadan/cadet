@@ -25,8 +25,8 @@ use gpui_shortcutkit::GpuiShortcutRegistry;
 use crate::service::{TaskDetailData, TaskRef, TaskRow, project_display_name};
 use crate::theme::CadetPalette;
 use crate::views::glyphs::{
-    StatusCategory, backend_pill, clickable, format_due_label, kbd_hint, priority_icon,
-    priority_label, project_monogram, state_status_category, status_glyph, svg_icon,
+    StatusCategory, clickable, format_due_label, kbd_hint, priority_icon, priority_label,
+    project_backend_pill, project_monogram, state_status_category, status_glyph, svg_icon,
 };
 use crate::views::triage::{CloseSlot, OwnedDialogSpec, TriageContext, open_owned_dialog};
 use crate::window::CadetWindow;
@@ -1705,11 +1705,17 @@ pub fn render_detail_view(props: DetailViewProps<'_>) -> AnyElement {
     let has_markdown_file =
         detail.project.backend == BackendKind::Markdown && detail.file_path.is_some();
 
+    let remote_storage = model
+        .project_snapshot(&detail.project.id)
+        .and_then(|project| project.remote.as_ref())
+        .and_then(|remote| remote.storage);
+
     let breadcrumb = render_breadcrumb(
         task_ref,
         &detail.project.id,
         &project_name,
         detail.project.backend,
+        remote_storage,
         can_undo,
         has_markdown_file,
         is_blocked,
@@ -1852,6 +1858,7 @@ fn render_breadcrumb(
     project_id: &str,
     project_name: &str,
     backend: BackendKind,
+    remote_storage: Option<cadet_sources::StorageKind>,
     can_undo: bool,
     has_markdown_file: bool,
     blocked: bool,
@@ -1954,7 +1961,7 @@ fn render_breadcrumb(
                             item.child(svg_icon("icons/copy.svg", 11., palette.text_muted))
                         }),
                 )
-                .child(backend_pill(backend, palette, true))
+                .child(project_backend_pill(backend, remote_storage, palette, true))
                 .when_some(waiting, |el, mark| el.child(mark)),
         )
         .child(

@@ -1350,3 +1350,344 @@ fn local_and_remote_same_uid_isolation_window_edit_add_remove_and_server_loss(
             && w.active_requests() == 0
     });
 }
+
+#[gpui::test]
+fn sources_show_storage_type_and_server_version_including_offline_and_unknown(
+    cx: &mut TestAppContext,
+) {
+    let mut machines = Machines::new();
+    let mut desk = Desk::with_source(&machines, cx);
+
+    let version = desk
+        .read(|w| w.model().sources[0].source.server_version.clone())
+        .expect("server version should be captured from source");
+    assert!(!version.is_empty());
+    assert_eq!(
+        desk.read(|w| {
+            w.model()
+                .project_snapshot(WORK)
+                .and_then(|p| p.remote.as_ref())
+                .and_then(|r| r.storage)
+        }),
+        Some(cadet_sources::StorageKind::Markdown)
+    );
+    assert_eq!(
+        desk.read(|w| {
+            w.model()
+                .project_snapshot(BASE)
+                .and_then(|p| p.remote.as_ref())
+                .and_then(|r| r.storage)
+        }),
+        Some(cadet_sources::StorageKind::Sqlite)
+    );
+
+    let _prefs = Preferences::open(&mut desk, cx, WindowCommand::AddSource);
+    let settings = desk.read(|w| w.settings_view()).unwrap();
+    let read_sources = |desk: &mut Desk| {
+        desk.cx.read(|cx| {
+            let data = settings.read(cx).sources_view().read(cx).data().read(cx);
+            let list = data.sources.as_ref().expect("settings sources list");
+            let versions: Vec<(String, Option<String>)> = list
+                .states
+                .iter()
+                .map(|s| (s.source.name.clone(), s.source.server_version.clone()))
+                .collect();
+            (versions, list.source_projects.clone())
+        })
+    };
+
+    let (versions, source_projects) = read_sources(&mut desk);
+    assert_eq!(versions, vec![("studio".into(), Some(version.clone()))]);
+    assert_eq!(
+        source_projects.get("studio").cloned().unwrap(),
+        vec![
+            cadet_desktop::views::sources::SourceProjectInfo {
+                name: "base".into(),
+                storage: Some(cadet_sources::StorageKind::Sqlite),
+                listed: true,
+            },
+            cadet_desktop::views::sources::SourceProjectInfo {
+                name: "work".into(),
+                storage: Some(cadet_sources::StorageKind::Markdown),
+                listed: true,
+            },
+        ]
+    );
+
+    machines.stop();
+    desk.act(|w, _, cx| w.request_refresh_source("studio", cx));
+    desk.wait("offline problem", |w| {
+        w.model().sources[0]
+            .problem
+            .as_ref()
+            .is_some_and(|p| p.kind == ProblemKind::Unreachable)
+    });
+    assert_eq!(
+        desk.read(|w| w.model().sources[0].source.server_version.clone()),
+        Some(version.clone())
+    );
+    assert_eq!(
+        desk.read(|w| {
+            w.model()
+                .project_snapshot(WORK)
+                .and_then(|p| p.remote.as_ref())
+                .and_then(|r| r.storage)
+        }),
+        Some(cadet_sources::StorageKind::Markdown)
+    );
+    assert_eq!(
+        desk.read(|w| {
+            w.model()
+                .project_snapshot(BASE)
+                .and_then(|p| p.remote.as_ref())
+                .and_then(|r| r.storage)
+        }),
+        Some(cadet_sources::StorageKind::Sqlite)
+    );
+    let (offline_versions, offline_projects) = read_sources(&mut desk);
+    assert_eq!(
+        offline_versions,
+        vec![("studio".into(), Some(version.clone()))]
+    );
+    assert_eq!(offline_projects, source_projects);
+
+    assert_eq!(
+        cadet_desktop::views::glyphs::remote_storage_label(Some(
+            cadet_sources::StorageKind::Markdown
+        )),
+        "Markdown"
+    );
+    assert_eq!(
+        cadet_desktop::views::glyphs::remote_storage_label(Some(
+            cadet_sources::StorageKind::Sqlite
+        )),
+        "SQLite"
+    );
+    assert_eq!(
+        cadet_desktop::views::glyphs::remote_storage_label(Some(
+            cadet_sources::StorageKind::Unknown
+        )),
+        "unknown"
+    );
+    assert_eq!(
+        cadet_desktop::views::glyphs::remote_storage_label(None),
+        "unknown"
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    let stop_mock = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = std::sync::Arc::clone(&stop_mock);
+    listener.set_nonblocking(true).unwrap();
+    let mock_thread = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let list_body = r#"[{"id":"old","config_toml":"","config_version":1,"change_seq":0},{"id":"pg","config_toml":"","config_version":1,"change_seq":0,"storage":"postgres"}]"#;
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status, body) = if req.starts_with("GET /v1/projects ") {
+                        ("200 OK", list_body)
+                    } else {
+                        ("404 Not Found", r#"{"code":"not_found","message":"nope"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let service = CadetService::new(machines.mac());
+    service
+        .save_source(
+            cadet_desktop::remote::SourceForm {
+                name: "legacy".into(),
+                url: mock_url,
+                token: Some(cadet_desktop::remote::Secret::new(TOKEN)),
+                token_env: None,
+                projects: None,
+                exclude: Vec::new(),
+                replace: false,
+            },
+            &|_| {},
+        )
+        .unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("legacy source loaded", |w| {
+        w.model()
+            .source_state("legacy")
+            .is_some_and(|s| s.source.synced_ms.is_some())
+            && w.model().project_snapshot("legacy/old").is_some()
+            && w.model().project_snapshot("legacy/pg").is_some()
+    });
+    assert_eq!(
+        desk.read(|w| {
+            w.model()
+                .source_state("legacy")
+                .unwrap()
+                .source
+                .server_version
+                .clone()
+        }),
+        None
+    );
+    assert_eq!(
+        desk.read(|w| {
+            w.model()
+                .project_snapshot("legacy/old")
+                .unwrap()
+                .remote
+                .as_ref()
+                .unwrap()
+                .storage
+        }),
+        None
+    );
+    assert_eq!(
+        desk.read(|w| {
+            w.model()
+                .project_snapshot("legacy/pg")
+                .unwrap()
+                .remote
+                .as_ref()
+                .unwrap()
+                .storage
+        }),
+        Some(cadet_sources::StorageKind::Unknown)
+    );
+    let (all_versions, all_projects) = read_sources(&mut desk);
+    assert_eq!(
+        all_versions,
+        vec![("studio".into(), Some(version)), ("legacy".into(), None),]
+    );
+    assert_eq!(
+        all_projects.get("legacy").cloned().unwrap(),
+        vec![
+            cadet_desktop::views::sources::SourceProjectInfo {
+                name: "old".into(),
+                storage: None,
+                listed: true,
+            },
+            cadet_desktop::views::sources::SourceProjectInfo {
+                name: "pg".into(),
+                storage: Some(cadet_sources::StorageKind::Unknown),
+                listed: true,
+            },
+        ]
+    );
+    stop_mock.store(true, std::sync::atomic::Ordering::Relaxed);
+    mock_thread.join().unwrap();
+}
+
+#[gpui::test]
+fn direct_remote_project_caches_storage_and_clears_on_repoint(cx: &mut TestAppContext) {
+    let mut machines = Machines::new();
+    let config = machines.mac().join("config.toml");
+    let base_text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{base_text}\n[projects.direct]\nbackend = \"remote\"\nurl = \"{}\"\nremote_project = \"work\"\n",
+            machines.url()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        machines.mac().join("credentials.toml"),
+        format!("[projects.direct]\ntoken = \"{TOKEN}\"\n"),
+    )
+    .unwrap();
+
+    let mut desk = Desk::open(&machines, cx);
+    desk.wait("direct remote project synced with storage", |w| {
+        w.model().project_snapshot("direct").is_some_and(|p| {
+            p.remote
+                .as_ref()
+                .is_some_and(|r| r.synced_ms.is_some() && r.storage.is_some())
+        })
+    });
+    assert_eq!(
+        desk.read(|w| {
+            w.model()
+                .project_snapshot("direct")
+                .unwrap()
+                .remote
+                .as_ref()
+                .unwrap()
+                .storage
+        }),
+        Some(cadet_sources::StorageKind::Markdown)
+    );
+
+    machines.stop();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("offline direct remote project problem", |w| {
+        w.model()
+            .remote_problem("direct")
+            .is_some_and(|p| p.kind == ProblemKind::Unreachable)
+    });
+    assert_eq!(
+        desk.read(|w| {
+            w.model()
+                .project_snapshot("direct")
+                .unwrap()
+                .remote
+                .as_ref()
+                .unwrap()
+                .storage
+        }),
+        Some(cadet_sources::StorageKind::Markdown)
+    );
+
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}", unused.local_addr().unwrap());
+    drop(unused);
+    std::fs::write(
+        &config,
+        format!(
+            "{base_text}\n[projects.direct]\nbackend = \"remote\"\nurl = \"{dead_url}\"\nremote_project = \"work\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        machines.mac().join("credentials.toml"),
+        format!("[projects.direct]\ntoken = \"{TOKEN}\"\nurl = \"{dead_url}\"\n"),
+    )
+    .unwrap();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait(
+        "repointed direct remote project clears cached storage",
+        |w| {
+            w.model()
+                .project_snapshot("direct")
+                .is_some_and(|p| p.project.url.as_deref() == Some(dead_url.as_str()))
+                && w.model()
+                    .remote_problem("direct")
+                    .is_some_and(|p| p.kind == ProblemKind::Unreachable)
+        },
+    );
+    assert_eq!(
+        desk.read(|w| {
+            w.model()
+                .project_snapshot("direct")
+                .unwrap()
+                .remote
+                .as_ref()
+                .unwrap()
+                .storage
+        }),
+        None
+    );
+}

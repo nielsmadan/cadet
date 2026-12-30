@@ -3438,6 +3438,7 @@ fn refresh_renumber_lost_reply_and_earlier_landed_write_never_say_nothing_was_ch
                                 &cadet_remote_protocol::ProjectConfigResponse {
                                     config_toml: config_toml.into(),
                                     version: 1,
+                                    storage: None,
                                     checks_operations: true,
                                     supports_transfer: true,
                                     supports_custom_priorities: true,

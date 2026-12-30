@@ -193,6 +193,8 @@ To keep a standalone deployment, name its database: `cadet-server --db /path/to/
 | Current | Before sub-tasks (`supports_parent = false`) | Works as before for tasks without a parent. Setting a parent or transferring a task with a parent refuses cleanly before allocating a key or changing anything, asking to update `cadet-server` on the server |
 | Before configured project creation | Current (opted in) | Works. `POST /v1/projects` defaults `force` to `false`: names matching the server's filter are created and served immediately without a restart; names outside the filter or colliding with an existing project receive a `409` error |
 | Current | Before configured project creation | Works. Attempting to create a project on an older configured server returns a `409` refusal without creating anything; standalone servers continue to accept `POST /v1/projects` |
+| Before storage/version metadata | Current | Works. Older clients ignore `storage` on `ProjectSummaryDto` / `ProjectConfigResponse` and ignore the `X-Cadet-Version` response header |
+| Current | Before storage/version metadata | Works. Absent `storage` or `X-Cadet-Version`, or an unfamiliar `storage` value from a newer server, displays as `unknown` in `cadet source ls` and the desktop app |
 
 ## Architecture
 
@@ -429,6 +431,12 @@ request is its own undo step. The CLI sends a new value for each command. Librar
 not be recorded, so `cadet undo` on the server's machine cannot take it back
 ([storage.md](storage.md#changes-that-were-not-recorded)). The server logs the reason. The CLI prints a
 warning; clients from before this header ignore it.
+
+Every authenticated `/v1/*` response carries `X-Cadet-Version` with the server's `CADET_VERSION`
+build string (the same string `/healthz` and `cadet-server --version` report). Each
+`ProjectSummaryDto` and `ProjectConfigResponse` carries an optional `storage` field (`markdown` or
+`sqlite`) naming the project's underlying store without exposing file paths or capability lists.
+Clients treat an absent or unfamiliar `storage` value, or an absent version header, as `unknown`.
 
 `POST` and `PUT` routes with JSON bodies can also return `408` (request body timeout) and `413`
 (body exceeds `--max-body-bytes`), and any route can return `500` on an internal storage error.

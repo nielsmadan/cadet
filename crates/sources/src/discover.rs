@@ -1,5 +1,5 @@
 use crate::{SourceError, credentials};
-use cadet_backend_remote::RemoteServer;
+use cadet_backend_remote::{RemoteServer, ServerListing, StorageKind, normalize_server_version};
 use cadet_registry::{CadetSource, Project, Registry};
 use cadet_store_sqlite::SqliteIndex;
 use std::collections::BTreeMap;
@@ -10,6 +10,7 @@ pub struct KnownProject {
     // False once the source has answered without it. It may be unavailable for a while or gone.
     pub listed: bool,
     pub synced_ms: Option<i64>,
+    pub storage: Option<StorageKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -17,6 +18,7 @@ pub struct KnownSource {
     pub name: String,
     pub config: Result<CadetSource, String>,
     pub synced_ms: Option<i64>,
+    pub server_version: Option<String>,
     pub projects: Vec<KnownProject>,
     // Ids that a local project of the same id takes precedence over.
     pub hidden: Vec<String>,
@@ -163,6 +165,7 @@ pub fn known_sources(reg: &Registry) -> Result<Vec<KnownSource>, SourceError> {
                 name: source.name.clone(),
                 config: source.config.clone(),
                 synced_ms: None,
+                server_version: None,
                 projects: Vec::new(),
                 hidden: Vec::new(),
                 unmatched_excludes: Vec::new(),
@@ -174,6 +177,10 @@ pub fn known_sources(reg: &Registry) -> Result<Vec<KnownSource>, SourceError> {
                 return Ok(known);
             };
             known.synced_ms = Some(saved.synced_ms);
+            known.server_version = saved
+                .server_version
+                .as_deref()
+                .and_then(normalize_server_version);
             let filter = config.filter().map_err(SourceError::Config)?;
             known.unmatched_excludes = filter
                 .exclude
@@ -198,6 +205,7 @@ pub fn known_sources(reg: &Registry) -> Result<Vec<KnownSource>, SourceError> {
                     synced_ms: index.last_sync(&project.id)?,
                     project,
                     listed: saved.listed,
+                    storage: saved.storage.as_deref().map(StorageKind::parse),
                 });
             }
             Ok(known)
@@ -218,9 +226,9 @@ pub(crate) fn connect(
     RemoteServer::new(&config.url, token.value).map_err(|err| SourceError::Config(err.to_string()))
 }
 
-pub(crate) fn ask(name: &str, server: &RemoteServer) -> Result<Vec<String>, SourceError> {
+pub(crate) fn ask(name: &str, server: &RemoteServer) -> Result<ServerListing, SourceError> {
     server
-        .project_ids()
+        .list_projects()
         .map_err(|err| SourceError::from_backend(name, &err))
 }
 
@@ -242,11 +250,27 @@ pub(crate) fn connect_configured(
 pub(crate) fn save_answer(
     reg: &Registry,
     name: &str,
-    ids: &[String],
+    listing: &ServerListing,
     now_ms: i64,
 ) -> Result<(), SourceError> {
     let config = reg.source(name).map_err(SourceError::Config)?;
-    SqliteIndex::open(&reg.index_path())?.record_listing(name, &config.url, ids, now_ms)?;
+    let projects: Vec<(&str, Option<&str>)> = listing
+        .projects
+        .iter()
+        .map(|project| {
+            (
+                project.id.as_str(),
+                project.storage.map(StorageKind::as_str),
+            )
+        })
+        .collect();
+    SqliteIndex::open(&reg.index_path())?.record_source_listing(
+        name,
+        &config.url,
+        listing.server_version.as_deref(),
+        &projects,
+        now_ms,
+    )?;
     Ok(())
 }
 
@@ -256,8 +280,8 @@ pub fn refresh_source(
     now_ms: i64,
     warn: &dyn Fn(&str),
 ) -> Result<(), SourceError> {
-    let ids = ask(name, &connect_configured(reg, name, warn)?)?;
-    save_answer(reg, name, &ids, now_ms)
+    let listing = ask(name, &connect_configured(reg, name, warn)?)?;
+    save_answer(reg, name, &listing, now_ms)
 }
 
 // Asks every source at once, so several that do not answer cost no more than one.
@@ -294,7 +318,7 @@ pub fn refresh_sources(
     answers
         .into_iter()
         .map(|(name, answer)| {
-            let saved = answer.and_then(|ids| save_answer(reg, name, &ids, now_ms));
+            let saved = answer.and_then(|listing| save_answer(reg, name, &listing, now_ms));
             (name.to_string(), saved)
         })
         .collect()
@@ -321,16 +345,17 @@ pub fn find_project(
     if saved.is_some_and(|saved| saved.projects.iter().any(|p| p.id == wanted)) {
         return Ok(Some(project));
     }
-    let ids = ask(source, &connect_configured(reg, source, warn)?)?;
-    save_answer(reg, source, &ids, now_ms)?;
-    if ids.iter().any(|served| served == wanted) {
+    let listing = ask(source, &connect_configured(reg, source, warn)?)?;
+    save_answer(reg, source, &listing, now_ms)?;
+    if listing.projects.iter().any(|served| served.id == wanted) {
         return Ok(Some(project));
     }
     let filter = config.filter().map_err(SourceError::Config)?;
-    let served: Vec<String> = ids
+    let served: Vec<String> = listing
+        .projects
         .iter()
-        .filter(|served| filter.matches(served))
-        .map(|served| format!("{source}/{served}"))
+        .filter(|served| filter.matches(&served.id))
+        .map(|served| format!("{source}/{}", served.id))
         .collect();
     Err(SourceError::NotServed(format!(
         "source `{source}` serves no project `{wanted}` — it serves: {}",

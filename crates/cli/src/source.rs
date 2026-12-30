@@ -1,6 +1,6 @@
 use crate::{jiff_now_ms, local_time, print_note, prompt, terminal_safe};
 use cadet_registry::{CadetSource, ProjectRename, Registry};
-use cadet_sources::{SourceError, credentials};
+use cadet_sources::{SourceError, StorageKind, credentials};
 use clap::{Args, Subcommand};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -277,23 +277,29 @@ fn add(
     warn_prefixes(reg);
     let filter = config.filter()?;
     let ids: Vec<String> = checked
-        .projects
+        .listed_projects()
         .iter()
-        .filter(|id| filter.matches(id))
-        .map(|id| {
+        .filter(|project| filter.matches(&project.id))
+        .map(|project| {
+            let storage = project.storage.map_or("unknown", StorageKind::as_str);
             let details = config
                 .renames
-                .get(id)
+                .get(&project.id)
                 .map(rename_details)
                 .unwrap_or_default();
-            format!("{name}/{id}{details}")
+            format!("{name}/{}  {storage}{details}", project.id)
         })
         .collect();
     let action = if existed { "updated" } else { "added" };
+    let version = checked.server_version().unwrap_or("unknown");
     let mut out = String::new();
     crate::output::push_line(
         &mut out,
-        format_args!("{action} source `{name}` at {}", config.url),
+        format_args!(
+            "{action} source `{name}` at {}  version {}",
+            config.url,
+            terminal_safe(version)
+        ),
     );
     if ids.is_empty() {
         let note = if checked.projects.is_empty() {
@@ -348,13 +354,24 @@ fn list(reg: &Registry) -> Result<(), String> {
     let mut out = String::new();
     for source in cadet_sources::known_sources(reg).map_err(|e| e.to_string())? {
         let url = source.config.as_ref().map_or("", |c| c.url.as_str());
+        let version = (source.config.is_ok() && source.synced_ms.is_some()).then(|| {
+            let shown = source.server_version.as_deref().unwrap_or("unknown");
+            format!("  version {}", terminal_safe(shown))
+        });
+        let version = version.as_deref().unwrap_or("");
         let answered = match answers.get(&source.name) {
             Some(Ok(())) => {
-                crate::output::push_line(&mut out, format_args!("{:<12} {url}", source.name));
+                crate::output::push_line(
+                    &mut out,
+                    format_args!("{:<12} {url}{version}", source.name),
+                );
                 true
             }
             Some(Err(err)) => {
-                crate::output::push_line(&mut out, format_args!("{:<12} {url}", source.name));
+                crate::output::push_line(
+                    &mut out,
+                    format_args!("{:<12} {url}{version}", source.name),
+                );
                 crate::output::push_line(
                     &mut out,
                     format_args!("  ✗ {}", terminal_safe(&err.to_string())),
@@ -373,6 +390,7 @@ fn list(reg: &Registry) -> Result<(), String> {
             }
         }
         for known in &source.projects {
+            let storage = known.storage.map_or("unknown", StorageKind::as_str);
             let details = reg
                 .project_rename(&known.project.id)
                 .map(rename_details)
@@ -384,7 +402,7 @@ fn list(reg: &Registry) -> Result<(), String> {
             };
             crate::output::push_line(
                 &mut out,
-                format_args!("  {}{details}{listed}{synced}", known.project.id),
+                format_args!("  {}  {storage}{details}{listed}{synced}", known.project.id),
             );
         }
         for id in &source.hidden {

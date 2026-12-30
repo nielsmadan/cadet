@@ -12,8 +12,8 @@ use crate::service::{ProjectSnapshot, TaskRow};
 use crate::state::{AppModel, NavTarget, SmartView, TaskGroup};
 use crate::theme::CadetPalette;
 use crate::views::glyphs::{
-    backend_pill, clickable, due_color, format_due_label, kbd_hint, priority_label,
-    priority_list_mark, project_monogram, state_status_category, status_glyph, svg_icon,
+    clickable, due_color, format_due_label, kbd_hint, priority_label, priority_list_mark,
+    project_backend_pill, project_monogram, state_status_category, status_glyph, svg_icon,
     task_status_category,
 };
 use crate::window::CadetWindow;
@@ -165,7 +165,12 @@ fn render_header(
             let prefix = proj
                 .and_then(ProjectSnapshot::prefix)
                 .unwrap_or(id.as_str());
-            let backend = proj.map(|p| p.project.backend);
+            let backend = proj.map(|p| {
+                (
+                    p.project.backend,
+                    p.remote.as_ref().and_then(|remote| remote.storage),
+                )
+            });
             let undo_proj = proj.filter(|p| p.can_undo).map(|p| p.project.id.clone());
             (
                 project_monogram(id, prefix, palette.is_dark, 18.),
@@ -217,8 +222,8 @@ fn render_header(
                         .text_color(palette.text_muted)
                         .child(count.to_string()),
                 )
-                .when_some(project_backend, |el, backend| {
-                    el.child(backend_pill(backend, palette, true))
+                .when_some(project_backend, |el, (backend, remote_storage)| {
+                    el.child(project_backend_pill(backend, remote_storage, palette, true))
                 }),
         )
         .child(

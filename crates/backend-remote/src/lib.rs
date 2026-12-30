@@ -7,10 +7,13 @@ use cadet_remote_protocol::{
     COMMAND_HEADER, CreateProjectRequest, ErrorCode, ErrorResponse, GetTaskResponse,
     NextKeyRequest, NextKeyResponse, ProjectConfigResponse, ProjectSummaryDto, PutTaskRequest,
     PutTaskResponse, ScanResponse, TaskDto, TransferLookupResponse, UNRECORDED_HEADER,
-    UnownedResponse, UpdateProjectConfigRequest, WriteOperationDto, is_loopback,
+    UnownedResponse, UpdateProjectConfigRequest, VERSION_HEADER, WriteOperationDto, is_loopback,
     validate_project_id,
 };
-pub use cadet_remote_protocol::{is_non_loopback_http, is_same_address, normalize_base_url};
+pub use cadet_remote_protocol::{
+    StorageKind, is_non_loopback_http, is_same_address, normalize_base_url,
+    normalize_server_version,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
@@ -31,10 +34,24 @@ const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
 const MAX_ERROR_SNIPPET_CHARS: usize = 200;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedProject {
+    pub id: String,
+    pub storage: Option<StorageKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerListing {
+    pub server_version: Option<String>,
+    pub projects: Vec<ListedProject>,
+}
+
 struct CachedConfig {
     version: i64,
     toml: String,
     config: ProjectConfig,
+    storage: Option<StorageKind>,
+    server_version: Option<String>,
     supports_custom_priorities: Option<bool>,
     supports_parent: Option<bool>,
 }
@@ -97,6 +114,11 @@ impl fmt::Debug for RemoteBackend {
             .field("token", &"[REDACTED]")
             .finish()
     }
+}
+
+fn read_server_version(resp: &Response<Body>) -> Option<String> {
+    let raw = resp.headers().get(VERSION_HEADER)?.to_str().ok()?;
+    normalize_server_version(raw)
 }
 
 // A proxy cannot reach this machine's own loopback address, and would read the token.
@@ -173,7 +195,7 @@ impl RemoteServer {
         })
     }
 
-    pub fn project_ids(&self) -> Result<Vec<String>, BackendError> {
+    pub fn list_projects(&self) -> Result<ServerListing, BackendError> {
         let mut resp = self
             .agent
             .get(format!("{}/v1/projects", self.base_url))
@@ -188,17 +210,34 @@ impl RemoteServer {
             let bytes = read_error_body(&mut resp);
             return Err(self.error_for_status(status, &bytes));
         }
+        let server_version = read_server_version(&resp);
         let listed: Vec<ProjectSummaryDto> = self.read_json(resp)?;
-        listed
+        let projects = listed
             .into_iter()
             .map(|project| {
                 validate_project_id(&project.id)
-                    .map(|()| project.id)
+                    .map(|()| ListedProject {
+                        id: project.id,
+                        storage: project.storage,
+                    })
                     .map_err(|_| {
                         BackendError::Io("the server listed a project with an invalid id".into())
                     })
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ServerListing {
+            server_version,
+            projects,
+        })
+    }
+
+    pub fn project_ids(&self) -> Result<Vec<String>, BackendError> {
+        Ok(self
+            .list_projects()?
+            .projects
+            .into_iter()
+            .map(|project| project.id)
+            .collect())
     }
 
     pub fn create_project(
@@ -367,6 +406,22 @@ impl RemoteBackend {
         &self.server
     }
 
+    pub fn server_storage(&self) -> Option<StorageKind> {
+        self.config_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|cached| cached.storage)
+    }
+
+    pub fn server_version(&self) -> Option<String> {
+        self.config_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|cached| cached.server_version.clone())
+    }
+
     pub fn with_client_messages(
         mut self,
         display_key: impl Fn(&TaskKey) -> String + Send + Sync + 'static,
@@ -445,6 +500,7 @@ impl RemoteBackend {
         let status = resp.status().as_u16();
         match status {
             200..=299 => {
+                let server_version = read_server_version(&resp);
                 let payload: ProjectConfigResponse = self.server.read_json(resp)?;
                 self.checks_operations
                     .store(payload.checks_operations, Ordering::Relaxed);
@@ -453,6 +509,8 @@ impl RemoteBackend {
                     payload.version,
                     payload.config_toml,
                     cfg,
+                    payload.storage,
+                    server_version,
                     Some(payload.supports_custom_priorities),
                     Some(payload.supports_parent),
                 );
@@ -505,6 +563,7 @@ impl RemoteBackend {
             return Err(self.classify_error_status(status, &bytes, true));
         }
 
+        let server_version = read_server_version(&resp);
         let summary: ProjectSummaryDto = self.server.read_json(resp)?;
         if summary.not_shared_reason.is_none() {
             let cfg = self.parse_config(&summary.config_toml)?;
@@ -512,6 +571,8 @@ impl RemoteBackend {
                 summary.config_version,
                 summary.config_toml.clone(),
                 cfg,
+                summary.storage,
+                server_version,
                 None,
                 None,
             );
@@ -571,6 +632,7 @@ impl RemoteBackend {
             return Err(self.classify_error_status(status, &bytes, true));
         }
 
+        let server_version = read_server_version(&resp);
         let payload: ProjectConfigResponse = self.server.read_json(resp)?;
         self.checks_operations
             .store(payload.checks_operations, Ordering::Relaxed);
@@ -579,6 +641,8 @@ impl RemoteBackend {
             payload.version,
             payload.config_toml,
             cfg,
+            payload.storage,
+            server_version,
             Some(payload.supports_custom_priorities),
             Some(payload.supports_parent),
         );
@@ -628,11 +692,13 @@ impl RemoteBackend {
         let status = resp.status().as_u16();
         match status {
             304 => {
+                let server_version = read_server_version(&resp);
                 if let Some(expected) = if_none_match_version {
-                    let cache = self.config_cache.read().unwrap_or_else(|e| e.into_inner());
-                    if let Some(cached) = cache.as_ref()
+                    let mut cache = self.config_cache.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(cached) = cache.as_mut()
                         && cached.version == expected
                     {
+                        cached.server_version = server_version;
                         return Ok(FetchedConfig {
                             toml: cached.toml.clone(),
                             version: cached.version,
@@ -651,6 +717,7 @@ impl RemoteBackend {
                 ))
             }
             200..=299 => {
+                let server_version = read_server_version(&resp);
                 let payload: ProjectConfigResponse = self.server.read_json(resp)?;
                 self.checks_operations
                     .store(payload.checks_operations, Ordering::Relaxed);
@@ -659,6 +726,8 @@ impl RemoteBackend {
                     payload.version,
                     payload.config_toml.clone(),
                     cfg.clone(),
+                    payload.storage,
+                    server_version,
                     Some(payload.supports_custom_priorities),
                     Some(payload.supports_parent),
                 );
@@ -690,11 +759,14 @@ impl RemoteBackend {
         format!("{}/tasks/{}", self.project_url(), uid.as_str())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn store_cached_config(
         &self,
         version: i64,
         toml: String,
         config: ProjectConfig,
+        storage: Option<StorageKind>,
+        server_version: Option<String>,
         supports_custom_priorities: Option<bool>,
         supports_parent: Option<bool>,
     ) {
@@ -709,6 +781,8 @@ impl RemoteBackend {
             version,
             toml,
             config,
+            storage,
+            server_version,
             supports_custom_priorities,
             supports_parent,
         });
@@ -1674,8 +1748,24 @@ mod tests {
         let cfg_v1 = ProjectConfig::parse(toml_v1).unwrap();
         let cfg_v2 = ProjectConfig::parse(toml_v2).unwrap();
 
-        backend.store_cached_config(2, toml_v2.into(), cfg_v2, Some(true), Some(true));
-        backend.store_cached_config(1, toml_v1.into(), cfg_v1, Some(false), Some(false));
+        backend.store_cached_config(
+            2,
+            toml_v2.into(),
+            cfg_v2,
+            Some(StorageKind::Markdown),
+            Some("0.1.0+2222222".into()),
+            Some(true),
+            Some(true),
+        );
+        backend.store_cached_config(
+            1,
+            toml_v1.into(),
+            cfg_v1,
+            Some(StorageKind::Sqlite),
+            Some("0.1.0+1111111".into()),
+            Some(false),
+            Some(false),
+        );
 
         let guard = backend.config_cache.read().unwrap();
         let cached = guard.as_ref().unwrap();

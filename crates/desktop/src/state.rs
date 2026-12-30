@@ -377,7 +377,7 @@ impl AppModel {
                 .cloned(),
         );
         self.snapshot = snap;
-        self.set_projects(previous, incoming);
+        self.set_projects(previous, incoming, false);
         true
     }
 
@@ -414,7 +414,7 @@ impl AppModel {
             .filter(|project| project.project.source.as_ref() != Some(&name))
             .cloned();
         let incoming = others.chain(projects).collect();
-        self.set_projects(previous, incoming);
+        self.set_projects(previous, incoming, true);
     }
 
     pub fn source_state(&self, name: &str) -> Option<&SourceState> {
@@ -523,7 +523,12 @@ impl AppModel {
         self.remote_advice(project_id)
     }
 
-    fn set_projects(&mut self, previous: Vec<ProjectSnapshot>, incoming: Vec<ProjectSnapshot>) {
+    fn set_projects(
+        &mut self,
+        previous: Vec<ProjectSnapshot>,
+        incoming: Vec<ProjectSnapshot>,
+        authoritative_storage: bool,
+    ) {
         let previous: HashMap<String, ProjectSnapshot> = previous
             .into_iter()
             .map(|p| (p.project.id.clone(), p))
@@ -541,7 +546,9 @@ impl AppModel {
         let mut projects: Vec<ProjectSnapshot> = incoming
             .into_iter()
             .map(|incoming| match previous.get(&incoming.project.id) {
-                Some(prev) if incoming.remote.is_some() => merge_cached(prev, incoming),
+                Some(prev) if incoming.remote.is_some() => {
+                    merge_cached(prev, incoming, authoritative_storage)
+                }
                 Some(prev)
                     if self
                         .applied_project_gens
@@ -656,7 +663,7 @@ impl AppModel {
             return false;
         }
         cached.listed = shown.listed;
-        *previous = merge_cached(previous, snap);
+        *previous = merge_cached(previous, snap, false);
         self.pending_changes
             .refresh(&self.snapshot.projects, &self.sources, Some(&id));
         self.follow_selection();
@@ -1233,19 +1240,29 @@ pub fn allowed_transitions(cfg: &ProjectConfig, current_state: &str) -> Vec<Stri
 }
 
 // Rows read from the cache fill a gap. They never replace rows that are as new.
-fn merge_cached(prev: &ProjectSnapshot, incoming: ProjectSnapshot) -> ProjectSnapshot {
+fn merge_cached(
+    prev: &ProjectSnapshot,
+    incoming: ProjectSnapshot,
+    authoritative_storage: bool,
+) -> ProjectSnapshot {
     let (Some(shown), Some(cached)) = (&prev.remote, &incoming.remote) else {
         return incoming;
     };
     if prev.project.location() != incoming.project.location() {
         return incoming;
     }
+    let storage = if authoritative_storage {
+        cached.storage
+    } else {
+        cached.storage.or(shown.storage)
+    };
     let remote = |synced_ms| {
         Some(crate::remote::RemoteState {
             queue: cached.queue.clone(),
             names: cached.names.clone(),
             synced_ms,
             listed: cached.listed,
+            storage,
             problem: shown.problem.clone(),
         })
     };

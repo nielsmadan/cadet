@@ -59,7 +59,7 @@ use crate::views::list::{
     ListViewProps, banner_box, render_list_view, render_remote_notice, selected_child_index,
 };
 use crate::views::sidebar::render_sidebar;
-use crate::views::sources::{SourceActions, SourceList, SourcesView};
+use crate::views::sources::{SourceActions, SourceList, SourceProjectInfo, SourcesView};
 use crate::views::triage::{
     CloseDialogFn, DeleteConfirmView, TriageContext, open_delete_confirm, open_due_picker,
     open_priority_picker, open_state_picker, open_tag_picker,
@@ -2517,9 +2517,18 @@ impl CadetWindow {
 
     fn settings_data(&self) -> SettingsData {
         let mut project_counts = HashMap::new();
+        let mut source_projects: HashMap<String, Vec<SourceProjectInfo>> = HashMap::new();
         for project in &self.model.snapshot.projects {
             if let Some(source) = &project.project.source {
                 *project_counts.entry(source.clone()).or_default() += 1;
+                source_projects
+                    .entry(source.clone())
+                    .or_default()
+                    .push(SourceProjectInfo {
+                        name: project.short_name(),
+                        storage: project.remote.as_ref().and_then(|remote| remote.storage),
+                        listed: project.remote.as_ref().is_none_or(|remote| remote.listed),
+                    });
             }
         }
         SettingsData {
@@ -2530,6 +2539,7 @@ impl CadetWindow {
                 states: self.model.sources.clone(),
                 error: self.model.snapshot.sources_error.clone(),
                 project_counts,
+                source_projects,
             }),
         }
     }
@@ -13012,6 +13022,7 @@ type = "list<string>"
                 names: Default::default(),
                 synced_ms: Some(1000),
                 listed: true,
+                storage: None,
                 problem,
             }),
         }

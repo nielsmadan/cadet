@@ -3,7 +3,7 @@ pub mod sqlite;
 mod sqlite_schema;
 
 use cadet_core::{Priorities, Revision, Task, TaskKey, TaskUid, WriteOperation};
-use cadet_remote_protocol::TransferLookupResponse;
+use cadet_remote_protocol::{StorageKind, TransferLookupResponse};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -17,6 +17,7 @@ pub struct ProjectRecord {
     pub config_version: i64,
     pub change_seq: i64,
     pub not_shared_reason: Option<String>,
+    pub storage: Option<StorageKind>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

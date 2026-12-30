@@ -1,7 +1,7 @@
 use cadet_app::AppError;
 use cadet_core::BackendError;
 use cadet_registry::{CadetSource, Project};
-use cadet_sources::{OpenError, SourceError};
+use cadet_sources::{OpenError, SourceError, StorageKind};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -200,6 +200,7 @@ pub struct RemoteState {
     pub names: cadet_sources::ProjectNames,
     pub synced_ms: Option<i64>,
     pub listed: bool,
+    pub storage: Option<StorageKind>,
     pub problem: Option<RemoteProblem>,
 }
 
@@ -208,6 +209,7 @@ pub struct SourceSnapshot {
     pub name: String,
     pub config: Result<CadetSource, String>,
     pub synced_ms: Option<i64>,
+    pub server_version: Option<String>,
     pub hidden: Vec<String>,
     pub warnings: Vec<String>,
 }

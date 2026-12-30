@@ -2,6 +2,7 @@ use std::hash::{Hash, Hasher};
 
 use cadet_core::{Priorities, Priority, ProjectConfig, canonical_due_date};
 use cadet_registry::BackendKind;
+use cadet_sources::StorageKind;
 use gpui::{
     AnyElement, App, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
@@ -306,14 +307,34 @@ pub fn kbd_hint(text: &str, palette: &CadetPalette) -> AnyElement {
         .into_any_element()
 }
 
+pub fn remote_storage_label(storage: Option<StorageKind>) -> &'static str {
+    match storage {
+        Some(StorageKind::Markdown) => "Markdown",
+        Some(StorageKind::Sqlite) => "SQLite",
+        Some(StorageKind::Unknown) | None => "unknown",
+    }
+}
+
 pub fn backend_pill(backend: BackendKind, palette: &CadetPalette, long: bool) -> AnyElement {
-    let (icon_path, label) = match (backend, long) {
-        (BackendKind::Markdown, false) => ("icons/file-text.svg", "MD"),
-        (BackendKind::Markdown, true) => ("icons/file-text.svg", "Markdown"),
-        (BackendKind::LocalDb, false) => ("icons/database.svg", "DB"),
-        (BackendKind::LocalDb, true) => ("icons/database.svg", "Local DB"),
-        (BackendKind::Remote, false) => ("icons/globe.svg", "REM"),
-        (BackendKind::Remote, true) => ("icons/globe.svg", "Remote"),
+    project_backend_pill(backend, None, palette, long)
+}
+
+pub fn project_backend_pill(
+    backend: BackendKind,
+    remote_storage: Option<StorageKind>,
+    palette: &CadetPalette,
+    long: bool,
+) -> AnyElement {
+    let (icon_path, label): (&'static str, SharedString) = match (backend, long) {
+        (BackendKind::Markdown, false) => ("icons/file-text.svg", "MD".into()),
+        (BackendKind::Markdown, true) => ("icons/file-text.svg", "Markdown".into()),
+        (BackendKind::LocalDb, false) => ("icons/database.svg", "DB".into()),
+        (BackendKind::LocalDb, true) => ("icons/database.svg", "Local DB".into()),
+        (BackendKind::Remote, false) => ("icons/globe.svg", "REM".into()),
+        (BackendKind::Remote, true) => (
+            "icons/globe.svg",
+            format!("Remote · {}", remote_storage_label(remote_storage)).into(),
+        ),
     };
     h_flex()
         .flex_shrink_0()

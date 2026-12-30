@@ -13,6 +13,48 @@ pub const COMMAND_HEADER: &str = "x-cadet-command";
 // On the answer to a write that is saved but missing from the server's undo history.
 pub const UNRECORDED_HEADER: &str = "x-cadet-unrecorded";
 
+pub const VERSION_HEADER: &str = "x-cadet-version";
+
+const MAX_SERVER_VERSION_BYTES: usize = 128;
+
+pub fn normalize_server_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_SERVER_VERSION_BYTES
+        || !trimmed.chars().all(|c| c.is_ascii_graphic())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageKind {
+    Markdown,
+    Sqlite,
+    #[serde(other)]
+    Unknown,
+}
+
+impl StorageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Markdown => "markdown",
+            Self::Sqlite => "sqlite",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "markdown" => Self::Markdown,
+            "sqlite" => Self::Sqlite,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -48,6 +90,8 @@ pub struct ProjectSummaryDto {
     pub change_seq: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_shared_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +106,8 @@ pub struct CreateProjectRequest {
 pub struct ProjectConfigResponse {
     pub config_toml: String,
     pub version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageKind>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checks_operations: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -727,12 +773,14 @@ mod tests {
             config_version: 1,
             change_seq: 0,
             not_shared_reason: None,
+            storage: None,
         };
         let summary_json = serde_json::to_string(&summary_shared).unwrap();
         assert!(
             !summary_json.contains("not_shared_reason"),
             "{summary_json}"
         );
+        assert!(!summary_json.contains("\"storage\""), "{summary_json}");
         let old_summary: ProjectSummaryDto = serde_json::from_str(
             r#"{"id":"work","config_toml":"[project]","config_version":1,"change_seq":0}"#,
         )
@@ -762,6 +810,7 @@ mod tests {
         let new_cfg = ProjectConfigResponse {
             config_toml: "[project]".into(),
             version: 2,
+            storage: Some(StorageKind::Markdown),
             checks_operations: true,
             supports_transfer: true,
             supports_custom_priorities: true,
@@ -852,5 +901,64 @@ mod tests {
             matches!(err, CoreError::UnknownPriority { ref value, .. } if value == "max"),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn storage_kind_and_summary_preserve_bidirectional_compatibility() {
+        let legacy: ProjectSummaryDto = serde_json::from_str(
+            r#"{"id":"work","config_toml":"[project]","config_version":1,"change_seq":0}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.storage, None);
+
+        let unfamiliar: ProjectSummaryDto = serde_json::from_str(
+            r#"{"id":"work","config_toml":"[project]","config_version":1,"change_seq":0,"storage":"postgres"}"#,
+        )
+        .unwrap();
+        assert_eq!(unfamiliar.storage, Some(StorageKind::Unknown));
+
+        let unfamiliar_cfg: ProjectConfigResponse = serde_json::from_str(
+            r#"{"config_toml":"[project]","version":1,"storage":"future-store"}"#,
+        )
+        .unwrap();
+        assert_eq!(unfamiliar_cfg.storage, Some(StorageKind::Unknown));
+
+        let summary = ProjectSummaryDto {
+            id: "notes".into(),
+            config_toml: "[project]".into(),
+            config_version: 3,
+            change_seq: 1,
+            not_shared_reason: None,
+            storage: Some(StorageKind::Markdown),
+        };
+        let encoded = serde_json::to_string(&summary).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(value["storage"], serde_json::json!("markdown"));
+
+        #[derive(Deserialize)]
+        struct LegacySummary {
+            id: String,
+            config_version: i64,
+        }
+        let decoded_by_legacy: LegacySummary = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded_by_legacy.id, "notes");
+        assert_eq!(decoded_by_legacy.config_version, 3);
+
+        assert_eq!(
+            normalize_server_version(" 0.1.0+913c2f2 \r\n"),
+            Some("0.1.0+913c2f2".into())
+        );
+        assert_eq!(normalize_server_version("   "), None);
+        assert_eq!(normalize_server_version("0.1.0\nspoof"), None);
+        assert_eq!(normalize_server_version("0.1.0 extra"), None);
+        assert_eq!(normalize_server_version("0.1.0\u{202e}spoof"), None);
+        assert_eq!(normalize_server_version("0.1.0\u{2066}iso"), None);
+        assert_eq!(normalize_server_version("0.1.0\u{2028}line"), None);
+        assert_eq!(normalize_server_version("0.1.0\u{2029}para"), None);
+        assert_eq!(
+            normalize_server_version(&"a".repeat(128)),
+            Some("a".repeat(128))
+        );
+        assert_eq!(normalize_server_version(&"a".repeat(129)), None);
     }
 }

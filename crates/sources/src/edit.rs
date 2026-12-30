@@ -1,7 +1,6 @@
 use crate::credentials::{self, Token};
 use crate::discover::{ask, connect, connect_configured, save_answer};
-use crate::{SourceError, known_sources};
-use cadet_backend_remote::CreatedProject;
+use crate::{CreatedProject, ListedProject, ServerListing, SourceError, known_sources};
 use cadet_registry::{CadetSource, Registry};
 use cadet_store_sqlite::SqliteIndex;
 use std::fs::File;
@@ -12,7 +11,18 @@ pub struct CheckedSource {
     config: CadetSource,
     replace: bool,
     new_token: Option<String>,
+    listing: ServerListing,
     pub projects: Vec<String>,
+}
+
+impl CheckedSource {
+    pub fn server_version(&self) -> Option<&str> {
+        self.listing.server_version.as_deref()
+    }
+
+    pub fn listed_projects(&self) -> &[ListedProject] {
+        &self.listing.projects
+    }
 }
 
 // Asks the source and changes nothing. Pass the result to `save_source` to keep it.
@@ -43,12 +53,14 @@ pub fn check_source(
             config.token_env.as_deref(),
         )?,
     };
-    let projects = ask(name, &connect(&config, token, warn)?)?;
+    let listing = ask(name, &connect(&config, token, warn)?)?;
+    let projects = listing.projects.iter().map(|p| p.id.clone()).collect();
     Ok(CheckedSource {
         name: name.to_string(),
         config,
         replace,
         new_token,
+        listing,
         projects,
     })
 }
@@ -63,7 +75,7 @@ pub fn save_source(
         config,
         replace,
         new_token,
-        projects,
+        listing,
         ..
     } = checked;
     reg.update(|reg| {
@@ -79,7 +91,7 @@ pub fn save_source(
         }
     })
     .map_err(SourceError::Config)?;
-    save_answer(reg, name, projects, now_ms)
+    save_answer(reg, name, listing, now_ms)
 }
 
 pub fn replace_source_token(
@@ -94,13 +106,13 @@ pub fn replace_source_token(
     let current = Registry::load_from(reg.root.clone())
         .map_err(|err| SourceError::Config(err.to_string()))?;
     check_unchanged(&current, name, &seen).map_err(SourceError::Config)?;
-    let projects = ask(name, &connect(&seen, given, warn)?)?;
+    let listing = ask(name, &connect(&seen, given, warn)?)?;
     reg.update(|reg| {
         check_unchanged(reg, name, &seen)?;
         credentials::save_source_token(&reg.root, name, &seen.url, &token)
     })
     .map_err(SourceError::Config)?;
-    save_answer(reg, name, &projects, now_ms)
+    save_answer(reg, name, &listing, now_ms)
 }
 
 // A token is typed for the address that was on record when it was asked for.
