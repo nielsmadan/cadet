@@ -70,7 +70,6 @@ pub enum Route {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListFilter {
     pub query: String,
-    pub state: Option<String>,
     pub priority: Option<Priority>,
     pub tag: Option<String>,
     pub eligible_only: bool,
@@ -84,7 +83,6 @@ impl ListFilter {
 
     pub fn is_active_for(&self, is_project_view: bool) -> bool {
         !self.query.trim().is_empty()
-            || self.state.is_some()
             || self.priority.is_some()
             || self.tag.is_some()
             || self.eligible_only
@@ -1350,15 +1348,10 @@ fn matches_filter(
     {
         return false;
     }
-    if is_project_view && !filter.show_terminal && filter.state.is_none() && row.is_terminal {
+    if is_project_view && !filter.show_terminal && row.is_terminal {
         return false;
     }
     if filter.eligible_only && !row.is_eligible {
-        return false;
-    }
-    if let Some(ref state) = filter.state
-        && &row.summary.state != state
-    {
         return false;
     }
     if let Some(ref priority) = filter.priority
@@ -1619,9 +1612,13 @@ mod tests {
         assert_eq!(labels, vec!["todo", "doing", "done", "Other"]);
 
         model.filter.show_terminal = false;
-        model.filter.state = Some("done".into());
-        assert_eq!(model.flat_visible_tasks().len(), 1);
-        assert_eq!(model.flat_visible_tasks()[0].summary.uid, "u3");
+        assert_eq!(model.flat_visible_tasks().len(), 3);
+        assert!(
+            model
+                .flat_visible_tasks()
+                .iter()
+                .all(|row| !row.is_terminal)
+        );
 
         model.filter.clear();
         model.filter.query = "zone-2".into();
@@ -1770,7 +1767,7 @@ mod tests {
         model.filter.show_terminal = true;
         model.nav = NavTarget::Smart(SmartView::Active);
         assert!(!model.is_filter_active());
-        model.filter.state = Some("todo".into());
+        model.filter.priority = Some(Priority::High);
         assert!(model.is_filter_active());
         model.filter.clear();
         model.filter.show_terminal = true;

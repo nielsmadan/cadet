@@ -31,7 +31,7 @@ use gpui_shortcutkit::{
     KeyBindingsLegendView, KeyBindingsPresentation, KeyBindingsStyle, LegendColumns, LegendOptions,
     LegendSize, LegendStyle, RegistryEvent, ShortcutHintPresenter, ShortcutHost,
     ShortcutPreferencesView, SystemGlobalActivator, WindowKeyboardOwnership, context::ContextSpec,
-    init_registry, open_command_palette_sheet,
+    init_registry, is_text_input_focused, open_command_palette_sheet,
 };
 
 use crate::prefs::{DesktopPrefs, ThemeMode};
@@ -905,6 +905,22 @@ pub fn build_core_registry(
     Ok((core, notice))
 }
 
+fn block_delete_in_text_input(
+    registry: &WeakEntity<GpuiShortcutRegistry>,
+    window: Option<&Window>,
+    cx: &App,
+) -> bool {
+    let Some(w) = window else {
+        return false;
+    };
+    let Some(registry) = registry.upgrade() else {
+        return true;
+    };
+    let reg = registry.read(cx);
+    !reg.is_window_owned(w.window_handle().window_id())
+        && is_text_input_focused(w, reg.focus_gate_config())
+}
+
 struct OpenPaletteSheet {
     window: AnyWindowHandle,
     view: WeakEntity<CommandPaletteView>,
@@ -1096,6 +1112,7 @@ impl ShortcutRuntime {
         let handler: CommandHandler = Rc::new(handler);
         self.command_provider.set_handler(Rc::clone(&handler));
 
+        let weak_registry = self.registry.downgrade();
         self.registry.update(cx, |reg, _| {
             for &action in AppAction::all() {
                 let handler = Rc::clone(&handler);
@@ -1105,15 +1122,35 @@ impl ShortcutRuntime {
             }
             for &action in ListAction::all() {
                 let handler = Rc::clone(&handler);
-                reg.register_action_handler(CTX_LIST, action, move |_, window, cx| {
-                    handler(WindowCommand::List(action), window, cx);
-                });
+                if action == ListAction::DeleteTask {
+                    let registry = weak_registry.clone();
+                    reg.register_action_handler(CTX_LIST, action, move |_, window, cx| {
+                        if block_delete_in_text_input(&registry, window.as_deref(), cx) {
+                            return;
+                        }
+                        handler(WindowCommand::List(action), window, cx);
+                    });
+                } else {
+                    reg.register_action_handler(CTX_LIST, action, move |_, window, cx| {
+                        handler(WindowCommand::List(action), window, cx);
+                    });
+                }
             }
             for &action in DetailAction::all() {
                 let handler = Rc::clone(&handler);
-                reg.register_action_handler(CTX_DETAIL, action, move |_, window, cx| {
-                    handler(WindowCommand::Detail(action), window, cx);
-                });
+                if action == DetailAction::DeleteTask {
+                    let registry = weak_registry.clone();
+                    reg.register_action_handler(CTX_DETAIL, action, move |_, window, cx| {
+                        if block_delete_in_text_input(&registry, window.as_deref(), cx) {
+                            return;
+                        }
+                        handler(WindowCommand::Detail(action), window, cx);
+                    });
+                } else {
+                    reg.register_action_handler(CTX_DETAIL, action, move |_, window, cx| {
+                        handler(WindowCommand::Detail(action), window, cx);
+                    });
+                }
             }
             for &action in GlobalAction::all() {
                 let handler = Rc::clone(&handler);
@@ -2146,8 +2183,125 @@ mod tests {
         );
         assert!(fired.borrow().is_empty());
 
-        vcx.update(|_, cx| {
+        vcx.dispatch_keystroke(
+            window_handle,
+            Keystroke::parse("shift-cmd-backspace").unwrap(),
+        );
+        vcx.run_until_parked();
+        assert!(
+            fired.borrow().is_empty(),
+            "shift-cmd-backspace must not trigger DeleteTask while Input is focused: {:?}",
+            *fired.borrow()
+        );
+
+        vcx.update(|window, cx| {
+            let focus = host.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+        });
+        vcx.dispatch_keystroke(
+            window_handle,
+            Keystroke::parse("shift-cmd-backspace").unwrap(),
+        );
+        vcx.run_until_parked();
+        assert_eq!(
+            *fired.borrow(),
+            vec![WindowCommand::List(ListAction::DeleteTask)]
+        );
+        fired.borrow_mut().clear();
+
+        let detail_guard = vcx.update(|_, cx| {
             list_guard.deactivate(cx);
+            runtime.activate_context(window_id, CTX_DETAIL, cx).unwrap()
+        });
+        vcx.update(|window, cx| {
+            let input = host.read(cx).input.clone();
+            input.update(cx, |i, cx| i.focus(window, cx));
+        });
+        vcx.dispatch_keystroke(
+            window_handle,
+            Keystroke::parse("shift-cmd-backspace").unwrap(),
+        );
+        vcx.run_until_parked();
+        assert!(
+            fired.borrow().is_empty(),
+            "shift-cmd-backspace must not trigger detail DeleteTask while Input is focused: {:?}",
+            *fired.borrow()
+        );
+
+        vcx.update(|window, cx| {
+            let focus = host.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+        });
+        vcx.dispatch_keystroke(
+            window_handle,
+            Keystroke::parse("shift-cmd-backspace").unwrap(),
+        );
+        vcx.run_until_parked();
+        assert_eq!(
+            *fired.borrow(),
+            vec![WindowCommand::Detail(DetailAction::DeleteTask)]
+        );
+        fired.borrow_mut().clear();
+
+        let ownership = vcx.update(|window, cx| {
+            let input = host.read(cx).input.clone();
+            input.update(cx, |i, cx| i.focus(window, cx));
+            runtime
+                .registry
+                .update(cx, |reg, cx| reg.acquire_keyboard_ownership(window_id, cx))
+        });
+        vcx.dispatch_keystroke(
+            window_handle,
+            Keystroke::parse("shift-cmd-backspace").unwrap(),
+        );
+        vcx.run_until_parked();
+        assert!(
+            fired.borrow().is_empty(),
+            "shift-cmd-backspace must not fire while a modal dialog owns the window: {:?}",
+            *fired.borrow()
+        );
+        let detail_delete = ActionRef::new(CTX_DETAIL, DetailAction::DeleteTask.id());
+        vcx.update(|window, cx| {
+            GpuiShortcutRegistry::dispatch_action(
+                &runtime.registry,
+                &detail_delete,
+                Some(window),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *fired.borrow(),
+            vec![WindowCommand::Detail(DetailAction::DeleteTask)]
+        );
+        fired.borrow_mut().clear();
+        vcx.update(|_, cx| ownership.release(cx));
+
+        let palette_view = vcx
+            .update(|window, cx| {
+                let input = host.read(cx).input.clone();
+                input.update(cx, |i, cx| i.focus(window, cx));
+                runtime.open_palette_sheet(&palette_theme, window, cx, |_, _| {})
+            })
+            .expect("palette sheet should open");
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(CommandPaletteView::execute_id_on(
+                &palette_view,
+                &CommandId::Action(detail_delete.clone()),
+                window,
+                cx,
+            ));
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *fired.borrow(),
+            vec![WindowCommand::Detail(DetailAction::DeleteTask)]
+        );
+        fired.borrow_mut().clear();
+
+        vcx.update(|_, cx| {
+            detail_guard.deactivate(cx);
             app_guard.deactivate(cx);
         });
     }
@@ -2455,5 +2609,47 @@ mod tests {
                 .map(|t| t.info.task_ref.uid.as_str()),
             Some(target.summary.uid.as_str())
         );
+    }
+
+    #[gpui::test]
+    fn command_handler_does_not_retain_replaced_registry_and_declines_stale_delete_gate(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+
+        let first = cx.update(|cx| build_shortcut_registry(dir1.path(), false, cx));
+        let weak_first = first.registry.downgrade();
+        cx.update(|cx| {
+            first.set_command_handler(|_, _, _| {}, cx);
+        });
+
+        let second = cx.update(|cx| build_shortcut_registry(dir2.path(), false, cx));
+        drop(first);
+        cx.update(|_| {});
+        cx.run_until_parked();
+
+        assert!(
+            weak_first.upgrade().is_none(),
+            "set_command_handler must not keep a replaced registry alive"
+        );
+
+        let window_handle = cx.add_window(|window, cx| {
+            let root = cx.new(|cx| {
+                let focus_handle = cx.focus_handle();
+                let input = cx.new(|cx| InputState::new(window, cx));
+                TestHostView {
+                    registry: second.registry.clone(),
+                    focus_handle,
+                    input,
+                }
+            });
+            Root::new(root, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(window_handle.into(), cx);
+        let blocked =
+            vcx.update(|window, cx| block_delete_in_text_input(&weak_first, Some(window), cx));
+        assert!(blocked);
     }
 }

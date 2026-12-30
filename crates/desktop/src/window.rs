@@ -3522,6 +3522,10 @@ impl CadetWindow {
                 let _ = weak_answer.update(app, |this, cx| {
                     if let Some((_, close)) = this.undo_question.take() {
                         close(window, cx);
+                        if !window.has_active_dialog(cx) {
+                            this.dialog_was_open = false;
+                            this.restore_keyboard_focus(window, cx);
+                        }
                         if take_back {
                             this.send_undo(project_id.clone(), Some(agreed.clone()), cx);
                         }
@@ -4704,6 +4708,10 @@ impl CadetWindow {
                         let _ = dialog_view.update(cx, |view, cx| {
                             view.close_dialog(window, cx);
                         });
+                        if !window.has_active_dialog(cx) {
+                            self.dialog_was_open = false;
+                            self.restore_keyboard_focus(window, cx);
+                        }
                     }
                     self.show_own_change(generation, snapshot, window, cx);
                     self.sync_detail_can_undo_from_snapshot(&project_id);
@@ -4713,7 +4721,9 @@ impl CadetWindow {
                     ) {
                         self.pop_detail_internal(window, cx);
                         self.scroll_selection_into_view();
-                        self.focus_handle.focus(window, cx);
+                        if !window.has_active_dialog(cx) {
+                            self.focus_handle.focus(window, cx);
+                        }
                     }
                 }
                 Err(err) => {
@@ -5039,6 +5049,10 @@ impl CadetWindow {
         if self.model.route == Route::List && self.route_context != CTX_LIST {
             self.page_closed(window, cx);
             self.scroll_selection_into_view();
+            if !window.has_active_dialog(cx) {
+                self.focus_handle.focus(window, cx);
+            }
+        } else if !window.has_active_dialog(cx) && window.focused(cx).is_none() {
             self.focus_handle.focus(window, cx);
         }
         self.forget_settled_departure();
@@ -6189,6 +6203,9 @@ impl Render for CadetWindow {
             } else if self.dialog_was_open {
                 self.dialog_was_open = false;
                 self.restore_keyboard_focus(window, cx);
+            } else if window.focused(cx).is_none() {
+                self.focus_handle.focus(window, cx);
+                self.focus_before_dialog = Some(self.focus_handle.clone());
             } else {
                 self.focus_before_dialog = window.focused(cx);
             }
@@ -12752,5 +12769,407 @@ type = "list<string>"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[gpui::test]
+    fn delete_shortcut_ignored_while_typing_and_works_in_list_and_detail(cx: &mut TestAppContext) {
+        let (_dir, home, md_dir, _db_path) = seed_md_and_db();
+        let cfg_path = md_dir.join("project.toml");
+        let existing_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        std::fs::write(
+            &cfg_path,
+            format!("{existing_cfg}\n[[fields]]\nname = \"note\"\ntype = \"str\"\n"),
+        )
+        .unwrap();
+
+        let svc = CadetService::new(home.clone());
+        let first = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Keep me".into(),
+                    body: "Initial body".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().workspace_loaded && w.model().selected_task().is_some()
+            })
+        });
+
+        vcx.update(|window, cx| {
+            let search = view.read(cx).search_input().clone();
+            search.update(cx, |input, cx| input.focus(window, cx));
+        });
+        vcx.dispatch_keystroke(handle, Keystroke::parse("shift-cmd-backspace").unwrap());
+        vcx.run_until_parked();
+        assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("shift-cmd-backspace").unwrap());
+        vcx.run_until_parked();
+        assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+        vcx.update(|window, cx| window.close_all_dialogs(cx));
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(first.created.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().is_some() && w.active_requests() == 0
+            })
+        });
+
+        vcx.update(|window, cx| {
+            let title = view.read(cx).detail_editor().unwrap().title_input.clone();
+            title.update(cx, |input, cx| input.focus(window, cx));
+        });
+        vcx.dispatch_keystroke(handle, Keystroke::parse("shift-cmd-backspace").unwrap());
+        vcx.run_until_parked();
+        assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.toggle_detail_body_edit(window, cx));
+        });
+        vcx.run_until_parked();
+        vcx.dispatch_keystroke(handle, Keystroke::parse("shift-cmd-backspace").unwrap());
+        vcx.run_until_parked();
+        assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let CustomFieldEditor::Input { input, .. } = w
+                    .detail_editor()
+                    .unwrap()
+                    .custom_fields
+                    .get("note")
+                    .expect("expected note field editor")
+                else {
+                    panic!("expected string input editor for note");
+                };
+                let input = input.clone();
+                input.update(cx, |s, cx| s.focus(window, cx));
+            });
+        });
+        vcx.dispatch_keystroke(handle, Keystroke::parse("shift-cmd-backspace").unwrap());
+        vcx.run_until_parked();
+        assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| w.handle_detail_escape(window, cx));
+        });
+        view.read_with(&vcx, |w, _| {
+            assert_eq!(w.model().route, Route::Detail(first.created.clone()));
+            assert_eq!(w.route_context, CTX_DETAIL);
+        });
+        vcx.dispatch_keystroke(handle, Keystroke::parse("shift-cmd-backspace").unwrap());
+        vcx.run_until_parked();
+        assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+        vcx.update(|window, cx| window.close_all_dialogs(cx));
+        vcx.run_until_parked();
+
+        assert!(svc.load_task_detail("md", &first.created.uid).is_ok());
+    }
+
+    #[gpui::test]
+    fn unregistering_open_tasks_project_restores_list_keys_immediately(cx: &mut TestAppContext) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        let md_task = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "Open in disappearing project".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let db_one = svc
+            .create_task(
+                "db",
+                CreateDraft {
+                    title: "Remaining one".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+        let db_two = svc
+            .create_task(
+                "db",
+                CreateDraft {
+                    title: "Remaining two".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+
+        let (view, _handle, mut vcx) = open_test_window(home.clone(), cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().workspace_loaded && w.model().smart_view_count(SmartView::Active) == 3
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(md_task.created.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().is_some() && w.active_requests() == 0
+            })
+        });
+
+        let mut reg = Registry::load_from(home).unwrap();
+        assert!(reg.remove_project("md"));
+        reg.save().unwrap();
+
+        vcx.update(|_, cx| {
+            view.update(cx, |w, cx| w.request_refresh_workspace(cx));
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0
+                    && w.model().project_snapshot("md").is_none()
+                    && w.model().route == Route::List
+            })
+        });
+
+        view.read_with(&vcx, |w, _| {
+            assert_eq!(w.route_context, CTX_LIST);
+            assert!(w.detail_editor().is_none());
+            assert_eq!(
+                w.model().selected_task().map(|t| t.uid.as_str()),
+                Some(db_one.created.uid.as_str())
+            );
+        });
+
+        vcx.simulate_keystrokes("j");
+        vcx.run_until_parked();
+        view.read_with(&vcx, |w, _| {
+            assert_eq!(
+                w.model().selected_task().map(|t| t.uid.as_str()),
+                Some(db_two.created.uid.as_str())
+            );
+        });
+
+        vcx.dispatch_keystroke(_handle, Keystroke::parse("enter").unwrap());
+        vcx.run_until_parked();
+        view.read_with(&vcx, |w, _| {
+            assert_eq!(w.model().route, Route::Detail(db_two.created.clone()));
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn failed_list_field_save_preserves_typed_input(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestoreMode {
+            path: PathBuf,
+            mode: u32,
+        }
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(
+                    &self.path,
+                    std::fs::Permissions::from_mode(self.mode),
+                );
+            }
+        }
+
+        let (_dir, home, md_dir, _db_path) = seed_md_and_db();
+        let cfg_path = md_dir.join("project.toml");
+        let existing_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        std::fs::write(
+            &cfg_path,
+            format!("{existing_cfg}\n[[fields]]\nname = \"links\"\ntype = \"list<string>\"\n"),
+        )
+        .unwrap();
+
+        let svc = CadetService::new(home.clone());
+        let created = svc
+            .create_task(
+                "md",
+                CreateDraft {
+                    title: "List field rollback".into(),
+                    ..Default::default()
+                },
+                test_today(),
+            )
+            .unwrap();
+
+        let (view, _handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| w.model().workspace_loaded)
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.push_detail(created.created.clone(), window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.detail_editor().is_some() && w.active_requests() == 0
+            })
+        });
+
+        let orig_mode = std::fs::metadata(&md_dir).unwrap().permissions().mode();
+        std::fs::set_permissions(&md_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = RestoreMode {
+            path: md_dir.clone(),
+            mode: orig_mode,
+        };
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                let CustomFieldEditor::List { input, .. } = w
+                    .detail_editor()
+                    .unwrap()
+                    .custom_fields
+                    .get("links")
+                    .expect("expected links list field editor")
+                else {
+                    panic!("expected list editor for links");
+                };
+                let input = input.clone();
+                input.update(cx, |s, cx| {
+                    s.set_value("https://example.org/a-long-link", window, cx)
+                });
+                w.commit_detail_list_field_input("links", window, cx);
+            });
+        });
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0 && w.model().transient_toast.is_some()
+            })
+        });
+
+        view.read_with(&vcx, |w, cx| {
+            let editor = w.detail_editor().unwrap();
+            assert!(editor.is_dirty());
+            match &editor.custom_fields["links"] {
+                CustomFieldEditor::List { input, error, .. } => {
+                    assert_eq!(
+                        input.read(cx).value().as_ref(),
+                        "https://example.org/a-long-link"
+                    );
+                    assert!(error.is_some());
+                }
+                _ => panic!("expected list field editor"),
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn focus_stays_in_host_after_done_undo_and_delete_without_stealing_input_or_modal(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, home, _md_dir, _db_path) = seed_md_and_db();
+        let svc = CadetService::new(home.clone());
+        svc.create_task(
+            "md",
+            CreateDraft {
+                title: "First focus task".into(),
+                ..Default::default()
+            },
+            test_today(),
+        )
+        .unwrap();
+        svc.create_task(
+            "md",
+            CreateDraft {
+                title: "Second focus task".into(),
+                ..Default::default()
+            },
+            test_today(),
+        )
+        .unwrap();
+
+        let (view, handle, mut vcx) = open_test_window(home, cx);
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.model().workspace_loaded && w.model().smart_view_count(SmartView::Active) == 2
+            })
+        });
+
+        vcx.update(|window, cx| {
+            window.blur(cx);
+            window.refresh();
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+
+        vcx.simulate_keystrokes("x");
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0 && w.model().smart_view_count(SmartView::Active) == 1
+            })
+        });
+        assert!(vcx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-z").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0 && w.model().smart_view_count(SmartView::Active) == 2
+            })
+        });
+        assert!(vcx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+
+        vcx.update(|window, cx| {
+            view.update(cx, |w, cx| {
+                w.select_nav(NavTarget::Project("md".into()), window, cx);
+            });
+        });
+        vcx.dispatch_keystroke(handle, Keystroke::parse("cmd-z").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            vcx.update(|window, cx| window.has_active_dialog(cx))
+        });
+        assert!(!vcx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+        vcx.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
+        vcx.run_until_parked();
+        assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(vcx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("shift-cmd-backspace").unwrap());
+        vcx.run_until_parked();
+        assert!(vcx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(!vcx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+
+        vcx.dispatch_keystroke(handle, Keystroke::parse("enter").unwrap());
+        wait_until(&mut vcx, Duration::from_secs(5), |vcx| {
+            view.read_with(vcx, |w, _| {
+                w.active_requests() == 0 && w.model().smart_view_count(SmartView::Active) == 1
+            })
+        });
+        assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(vcx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
+
+        vcx.update(|window, cx| {
+            let search = view.read(cx).search_input().clone();
+            search.update(cx, |input, cx| input.focus(window, cx));
+            window.refresh();
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|window, cx| {
+            view.read(cx)
+                .search_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        }));
     }
 }

@@ -1360,7 +1360,7 @@ impl Render for DeleteConfirmView {
         let weak_confirm = cx.weak_entity();
         let note = match self.backend {
             BackendKind::Markdown => {
-                "The task file will be deleted. You can revert Markdown project changes with Undo (⌘Z)."
+                "The task file will be deleted. Undo can usually revert Markdown changes, though it may be unavailable."
             }
             BackendKind::LocalDb => {
                 "This task will be permanently deleted from the local database."
