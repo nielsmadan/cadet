@@ -171,7 +171,10 @@ goes missing, it compares the server's task with the recorded before and after v
 successful edit can be recognized even if someone else changed other fields meanwhile.
 Tags and prerequisites merge by membership. If a changed field diverges from both values,
 the server's value is shown and the outbox retains the local intention. Use Mine submits
-that intention against a fresh server read. Drop removes the problem.
+that intention against a fresh server read. Drop removes the problem. Both the task detail
+conflict banner and Task sync problem cards share `crates/desktop/src/views/conflict.rs` to
+highlight line and inline differences and offer separate verbatim copy actions for each
+version before choosing what to keep.
 
 A confirmed request and any assigned task number are recorded before refreshing the cache.
 Several confirmations can share a project refresh. If the client stops during that refresh,

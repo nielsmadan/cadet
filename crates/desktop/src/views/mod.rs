@@ -1,3 +1,4 @@
+pub(crate) mod conflict;
 pub mod create;
 pub mod detail;
 pub mod glyphs;

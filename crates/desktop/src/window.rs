@@ -50,8 +50,8 @@ use crate::views::create::{
 };
 use crate::views::detail::{
     CustomFieldEditor, DetailEditorState, DetailInputSnapshot, DetailViewProps, ExternalConflict,
-    PendingDetailSave, detail_prerequisite_candidates, open_enum_picker, open_prerequisite_picker,
-    render_detail_view,
+    PendingDetailSave, PendingKeepMine, detail_prerequisite_candidates, open_enum_picker,
+    open_prerequisite_picker, render_detail_view,
 };
 use crate::views::glyphs::{kbd_hint, svg_icon};
 use crate::views::leave::{Leave, LeaveAnswer, LeaveDialog, LeaveStep, open_leave_dialog};
@@ -1373,7 +1373,9 @@ impl CadetWindow {
         self.detail_force_reload
             .take_if(|pending| pending.min_gen < generation);
         if let Some(editor) = self.detail_editor.as_mut() {
-            editor.keep_mine_after_load.take_if(|g| *g < generation);
+            editor
+                .pending_keep_mine
+                .take_if(|pending| pending.min_gen < generation);
         }
     }
 
@@ -2113,6 +2115,92 @@ impl CadetWindow {
         self.focus_handle.focus(window, cx);
     }
 
+    pub(crate) fn retry_detail_conflict_load(&mut self, cx: &mut Context<Self>) {
+        let Route::Detail(task_ref) = self.model.route.clone() else {
+            return;
+        };
+        let needs_load = self.detail_editor.as_ref().is_some_and(|editor| {
+            editor.matches(&task_ref.project_id, &task_ref.uid)
+                && editor
+                    .conflict
+                    .as_ref()
+                    .is_some_and(|conflict| conflict.latest_detail.is_none())
+        });
+        if !needs_load {
+            return;
+        }
+        self.detail_force_reload = None;
+        if let Some(editor) = self.detail_editor.as_mut() {
+            editor.conflict_load_error = None;
+            editor.conflict_load_gone = false;
+            editor.pending_keep_mine = None;
+        }
+        if self.is_remote(&task_ref.project_id) {
+            if self.queue_enabled(&task_ref.project_id) {
+                self.request_refresh_project(&task_ref.project_id, cx);
+            } else {
+                let generation = self.model.next_detail_gen();
+                let status = self.send_worker(WorkerCommand::LoadDetail {
+                    project_id: task_ref.project_id.clone(),
+                    uid: task_ref.uid.clone(),
+                    generation,
+                    cached: false,
+                });
+                if status == WorkerEnqueue::Enqueued {
+                    self.detail_fetch_requested_gen =
+                        self.detail_fetch_requested_gen.max(generation);
+                    if self.model.remote_problem(&task_ref.project_id).is_some() {
+                        self.request_refresh_project(&task_ref.project_id, cx);
+                    }
+                } else if let Some(editor) = self.detail_editor.as_mut() {
+                    editor.conflict_load_error =
+                        Some("Could not start reloading from the server.".into());
+                }
+            }
+        } else {
+            self.refresh_active_detail(false, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reload_shown_detail_conflict(
+        &mut self,
+        shown_revision: cadet_core::Revision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let matches_shown = self
+            .detail_editor
+            .as_ref()
+            .and_then(|editor| editor.conflict.as_ref())
+            .and_then(|conflict| conflict.latest_detail.as_ref())
+            .is_some_and(|detail| detail.revision == shown_revision);
+        if !matches_shown {
+            cx.notify();
+            return;
+        }
+        self.reload_detail_from_disk(window, cx);
+    }
+
+    pub(crate) fn keep_mine_shown_detail_conflict(
+        &mut self,
+        shown_revision: cadet_core::Revision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let matches_shown = self
+            .detail_editor
+            .as_ref()
+            .and_then(|editor| editor.conflict.as_ref())
+            .and_then(|conflict| conflict.latest_detail.as_ref())
+            .is_some_and(|detail| detail.revision == shown_revision);
+        if !matches_shown {
+            cx.notify();
+            return;
+        }
+        self.keep_mine_detail_edits_for(Some(shown_revision), window, cx);
+    }
+
     pub fn reload_detail_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let latest = self
             .detail_editor
@@ -2135,13 +2223,25 @@ impl CadetWindow {
     }
 
     pub fn keep_mine_detail_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_mine_detail_edits_for(None, window, cx);
+    }
+
+    fn keep_mine_detail_edits_for(
+        &mut self,
+        shown_revision: Option<cadet_core::Revision>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.refuse_detail_change(cx) {
             return;
         }
         self.detail_force_reload = None;
         if self.awaits_change_of_page() {
             if let Some(editor) = self.detail_editor.as_mut() {
-                editor.keep_mine_after_load = Some(0);
+                editor.pending_keep_mine = Some(PendingKeepMine {
+                    min_gen: 0,
+                    shown_revision,
+                });
             }
             return;
         }
@@ -2156,7 +2256,10 @@ impl CadetWindow {
                         if let Some(generation) = self.refresh_active_detail(false, cx)
                             && let Some(editor) = self.detail_editor.as_mut()
                         {
-                            editor.keep_mine_after_load = Some(generation);
+                            editor.pending_keep_mine = Some(PendingKeepMine {
+                                min_gen: generation,
+                                shown_revision,
+                            });
                         }
                         return;
                     }
@@ -2264,12 +2367,21 @@ impl CadetWindow {
             }
             let revision = editor.base_revision.clone();
             self.send_detail_update(changes, pending, revision, cx);
-        } else if let Some(min_gen) = editor.keep_mine_after_load
-            && latest != Some(false)
-            && self.detail_fetched_gen >= min_gen
+        } else if let Some(pending) = editor
+            .pending_keep_mine
+            .take_if(|pending| latest != Some(false) && self.detail_fetched_gen >= pending.min_gen)
         {
-            editor.keep_mine_after_load = None;
-            self.keep_mine_detail_edits(window, cx);
+            let shown_matches = pending.shown_revision.is_none_or(|shown| {
+                editor.conflict.as_ref().is_none_or(|conflict| {
+                    conflict
+                        .latest_detail
+                        .as_ref()
+                        .is_some_and(|detail| detail.revision == shown)
+                })
+            });
+            if shown_matches {
+                self.keep_mine_detail_edits(window, cx);
+            }
         }
         None
     }
@@ -2304,7 +2416,7 @@ impl CadetWindow {
                 snapshot,
             });
             if let Some(editor) = self.detail_editor.as_mut() {
-                editor.keep_mine_after_load = None;
+                editor.pending_keep_mine = None;
             }
         }
         cx.notify();
@@ -4410,19 +4522,58 @@ impl CadetWindow {
                     Ok(snapshot) => {
                         self.note_sync_compatibility(&snapshot, cx);
                         let lock_busy = snapshot.lock_busy;
+                        let project_error = snapshot
+                            .remote
+                            .as_ref()
+                            .and_then(|remote| {
+                                remote
+                                    .problem
+                                    .as_ref()
+                                    .map(|problem| problem.detail.clone())
+                                    .or_else(|| (!remote.listed).then(|| "not listed".into()))
+                            })
+                            .or_else(|| snapshot.error.clone());
                         if self
                             .apply_snapshot_and_refresh_dependents(generation, snapshot, window, cx)
                         {
                             self.sync_detail_can_undo_from_snapshot(&project_id);
-                            if !lock_busy
-                                && self.detail_editor.is_some()
-                                && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
-                            {
-                                self.redraw_active_detail(cx);
+                            if let Some(err_detail) = project_error {
+                                if self.queue_enabled(&project_id)
+                                    && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
+                                    && let Some(editor) = self.detail_editor.as_mut()
+                                    && editor.detail.project.id == project_id
+                                    && let Some(conflict) = editor.conflict.as_mut()
+                                {
+                                    conflict.latest_detail = None;
+                                    editor.pending_keep_mine = None;
+                                    editor.conflict_load_gone = false;
+                                    editor.conflict_load_error = Some(err_detail);
+                                }
+                            } else {
+                                if !lock_busy
+                                    && self.detail_editor.is_some()
+                                    && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
+                                {
+                                    self.redraw_active_detail(cx);
+                                }
+                                if !self.model.sync_status.problems.is_empty() {
+                                    self.task_sync.refresh_comparisons();
+                                }
                             }
                         }
                     }
                     Err(err) => {
+                        if self.queue_enabled(&project_id)
+                            && matches!(&self.model.route, Route::Detail(r) if r.project_id == project_id)
+                            && let Some(editor) = self.detail_editor.as_mut()
+                            && editor.detail.project.id == project_id
+                            && let Some(conflict) = editor.conflict.as_mut()
+                        {
+                            conflict.latest_detail = None;
+                            editor.pending_keep_mine = None;
+                            editor.conflict_load_gone = false;
+                            editor.conflict_load_error = Some(err.to_string());
+                        }
                         if err.is_internal() {
                             let name = self.project_label(&project_id);
                             self.push_persistent_alert(
@@ -4559,12 +4710,20 @@ impl CadetWindow {
                                 }
                                 if authoritative
                                     && !awaits_change
-                                    && editor
-                                        .keep_mine_after_load
-                                        .take_if(|g| generation >= *g)
-                                        .is_some()
+                                    && let Some(pending) = editor
+                                        .pending_keep_mine
+                                        .take_if(|pending| generation >= pending.min_gen)
                                 {
-                                    run_keep_mine = true;
+                                    let shown_matches =
+                                        pending.shown_revision.is_none_or(|shown| {
+                                            editor.conflict.as_ref().is_none_or(|conflict| {
+                                                conflict
+                                                    .latest_detail
+                                                    .as_ref()
+                                                    .is_some_and(|detail| detail.revision == shown)
+                                            })
+                                        });
+                                    run_keep_mine = shown_matches;
                                 }
                             }
                         } else {
@@ -4577,6 +4736,16 @@ impl CadetWindow {
                     Err(err) => {
                         if authoritative {
                             self.clear_pending_detail_actions(generation);
+                        }
+                        if authoritative
+                            && let Some(editor) = self.detail_editor.as_mut()
+                            && editor.matches(&project_id, &uid)
+                            && let Some(conflict) = editor.conflict.as_mut()
+                        {
+                            conflict.latest_detail = None;
+                            editor.pending_keep_mine = None;
+                            editor.conflict_load_gone = matches!(err, ServiceError::TaskGone);
+                            editor.conflict_load_error = Some(err.to_string());
                         }
                         if err.is_internal() {
                             let label = self.task_label(&project_id, &uid);
@@ -4768,7 +4937,9 @@ impl CadetWindow {
                                 editor.conflict = Some(ExternalConflict {
                                     latest_detail: None,
                                 });
-                                editor.keep_mine_after_load = None;
+                                editor.conflict_load_error = None;
+                                editor.conflict_load_gone = false;
+                                editor.pending_keep_mine = None;
                             }
                             self.show_toast(
                                 "Task was modified externally; reload or keep your edits."
@@ -4796,7 +4967,7 @@ impl CadetWindow {
                             if let Some(editor) = self.detail_editor.as_mut()
                                 && editor.matches(&project_id, &uid)
                             {
-                                editor.keep_mine_after_load = None;
+                                editor.pending_keep_mine = None;
                                 if let Some((_, queued_pending)) = queued {
                                     failed.merge(queued_pending);
                                 }
@@ -5649,7 +5820,9 @@ impl CadetWindow {
             self.detail_force_reload
                 .take_if(|pending| generation >= pending.min_gen);
             if let Some(editor) = self.detail_editor.as_mut() {
-                editor.keep_mine_after_load.take_if(|g| generation >= *g);
+                editor
+                    .pending_keep_mine
+                    .take_if(|pending| generation >= pending.min_gen);
             }
         }
     }
@@ -5672,14 +5845,35 @@ impl CadetWindow {
             .detail_editor
             .as_ref()
             .is_some_and(|editor| editor.matches(project_id, uid));
+        let authoritative = !cached || self.queue_enabled(project_id);
         let offline = self.model.remote_problem(project_id).is_some();
+        if authoritative
+            && shown
+            && !matches!(err, ServiceError::TaskGone)
+            && let Some(editor) = self.detail_editor.as_mut()
+            && let Some(conflict) = editor.conflict.as_mut()
+        {
+            conflict.latest_detail = None;
+            editor.pending_keep_mine = None;
+            editor.conflict_load_gone = false;
+            editor.conflict_load_error = Some(err.to_string());
+        }
         match err {
             ServiceError::TaskGone
                 if cached && self.model.pending_changes.contains(project_id, uid) => {}
-            ServiceError::TaskGone if cached && !shown && !offline => {}
+            ServiceError::TaskGone if !authoritative && (!offline || shown) => {}
             ServiceError::TaskGone if shown && self.detail_has_unsaved_edits() => {
+                if let Some(editor) = self.detail_editor.as_mut()
+                    && let Some(conflict) = editor.conflict.as_mut()
+                {
+                    conflict.latest_detail = None;
+                    editor.pending_keep_mine = None;
+                    editor.conflict_load_gone = true;
+                    editor.conflict_load_error =
+                        Some("This task is no longer available on the server.".into());
+                }
                 self.show_toast(
-                    "This task was deleted on its server. Copy any text you want to keep.",
+                    "This task is no longer available on the server. Copy any text you want to keep.",
                     true,
                     cx,
                 );
@@ -6364,7 +6558,20 @@ impl CadetWindow {
         notices
     }
 
-    fn render_detail_pane(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn main_pane_size(&self, window: &Window) -> gpui::Size<gpui::Pixels> {
+        let viewport = window.viewport_size();
+        let sidebar = if self.model.sidebar_collapsed {
+            0.0
+        } else {
+            f32::from(self.prefs.sidebar_width)
+        };
+        size(
+            px((f32::from(viewport.width) - sidebar).max(0.0)),
+            viewport.height,
+        )
+    }
+
+    fn render_detail_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Route::Detail(task_ref) = self.model.route.clone() else {
             return div().into_any_element();
         };
@@ -6379,6 +6586,7 @@ impl CadetWindow {
             today: self.today(),
             blocked: self.render_edit_block(&task_ref.project_id, &weak),
             palette: &self.palette,
+            pane_size: self.main_pane_size(window),
             weak,
             cx,
         })
@@ -6499,7 +6707,12 @@ impl Render for CadetWindow {
         let today = self.today();
 
         let main_pane = if self.sync_page_open {
-            crate::views::sync::page(&self.model, &palette, weak.clone())
+            crate::views::sync::page(
+                &self.model,
+                self.main_pane_size(window),
+                &palette,
+                weak.clone(),
+            )
         } else {
             match self.model.route {
                 Route::List => render_list_view(ListViewProps {
