@@ -951,6 +951,17 @@ impl WorkerQueue {
             .collect()
     }
 
+    fn take_refused(&mut self, lane: &Lane) -> Vec<WorkerCommand> {
+        // A direct project's waiting refresh may ask a new address, and no source shows this error.
+        let kept = match lane {
+            Lane::Project(_) => std::mem::take(&mut self.refresh_projects),
+            _ => VecDeque::new(),
+        };
+        let refused = self.take_all();
+        self.refresh_projects = kept;
+        refused
+    }
+
     fn take_all_ordered(&mut self) -> Vec<(u64, WorkerCommand)> {
         std::iter::from_fn(|| self.pop()).collect()
     }
@@ -1010,6 +1021,12 @@ impl Queue {
         let waiting = self.lock().take_all();
         self.changed.notify_all();
         waiting
+    }
+
+    fn take_refused(&self, lane: &Lane) -> Vec<WorkerCommand> {
+        let refused = self.lock().take_refused(lane);
+        self.changed.notify_all();
+        refused
     }
 
     fn wait_while(&self, limit: Duration, mut busy: impl FnMut(&WorkerQueue) -> bool) {
@@ -1850,7 +1867,7 @@ impl Shared {
             };
             self.send(event);
             if let Some(problem) = failed {
-                self.refuse(queue.take_all(), &problem);
+                self.refuse(queue.take_refused(lane), &problem);
                 if let Lane::Listing(name) = lane {
                     let source = self.lanes().get(&Lane::Source(name.clone())).cloned();
                     if let Some(source) = source {
@@ -2392,6 +2409,55 @@ mod tests {
             Some((_, WorkerCommand::RefreshWorkspace { generation: 3, .. }))
         ));
         assert!(queue.pop().is_none());
+    }
+
+    fn queue_behind_a_failed_read() -> WorkerQueue {
+        let mut queue = WorkerQueue::default();
+        for generation in [1, 2] {
+            queue.push(WorkerCommand::RefreshProject {
+                project_id: "work".into(),
+                generation,
+                today: today(),
+            });
+        }
+        queue.push(WorkerCommand::CreateTask {
+            project_id: "work".into(),
+            draft: CreateDraft::default(),
+            today: today(),
+            generation: 3,
+        });
+        queue
+    }
+
+    #[test]
+    fn a_failed_direct_read_keeps_the_latest_waiting_refresh() {
+        let mut queue = queue_behind_a_failed_read();
+        queue.take_refused(&Lane::Project("work".into()));
+        assert!(matches!(
+            queue.take_all()[..],
+            [WorkerCommand::RefreshProject { generation: 2, .. }]
+        ));
+    }
+
+    #[test]
+    fn a_failed_direct_read_refuses_a_waiting_write() {
+        let refused = queue_behind_a_failed_read().take_refused(&Lane::Project("work".into()));
+        assert!(matches!(
+            refused[..],
+            [WorkerCommand::CreateTask { generation: 3, .. }]
+        ));
+    }
+
+    #[test]
+    fn a_failed_source_read_refuses_every_waiting_command() {
+        let refused = queue_behind_a_failed_read().take_refused(&Lane::Source("studio".into()));
+        assert!(matches!(
+            refused[..],
+            [
+                WorkerCommand::CreateTask { generation: 3, .. },
+                WorkerCommand::RefreshProject { generation: 2, .. }
+            ]
+        ));
     }
 
     #[test]

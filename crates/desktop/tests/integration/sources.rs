@@ -1691,3 +1691,95 @@ fn direct_remote_project_caches_storage_and_clears_on_repoint(cx: &mut TestAppCo
         None
     );
 }
+
+fn write_direct_project(machines: &Machines, base_text: &str, url: &str) {
+    std::fs::write(
+        machines.mac().join("config.toml"),
+        format!(
+            "{base_text}\n[projects.direct]\nbackend = \"remote\"\nurl = \"{url}\"\nremote_project = \"work\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        machines.mac().join("credentials.toml"),
+        format!("[projects.direct]\ntoken = \"{TOKEN}\"\nurl = \"{url}\"\n"),
+    )
+    .unwrap();
+}
+
+fn hold_direct_project_read(machines: &Machines, cx: &mut TestAppContext) -> Desk {
+    let mut desk = Desk::open(machines, cx);
+    desk.wait("the direct project to be read", |w| {
+        w.active_requests() == 0
+            && w.model()
+                .project_snapshot("direct")
+                .and_then(|p| p.remote.as_ref())
+                .is_some_and(|r| r.storage == Some(cadet_sources::StorageKind::Markdown))
+    });
+    machines.set_mode(Mode::Held);
+    let before = machines.requests.load(Ordering::SeqCst);
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the read to reach the server", |_| {
+        machines.requests.load(Ordering::SeqCst) > before
+    });
+    desk
+}
+
+#[gpui::test]
+fn a_direct_project_repointed_during_a_failing_read_reports_its_new_address(
+    cx: &mut TestAppContext,
+) {
+    let machines = Machines::new();
+    let base_text = std::fs::read_to_string(machines.mac().join("config.toml")).unwrap();
+    write_direct_project(&machines, &base_text, &machines.url());
+    let mut desk = hold_direct_project_read(&machines, cx);
+
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}", unused.local_addr().unwrap());
+    drop(unused);
+    write_direct_project(&machines, &base_text, &dead_url);
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the new address", |w| {
+        w.model()
+            .project_snapshot("direct")
+            .is_some_and(|p| p.project.url.as_deref() == Some(dead_url.as_str()))
+    });
+    machines.set_mode(Mode::Reject);
+
+    desk.wait("the new address to be reported unreachable", |w| {
+        w.model()
+            .remote_problem("direct")
+            .is_some_and(|p| p.kind == ProblemKind::Unreachable)
+    });
+    let remote = desk.read(|w| {
+        let project = w.model().project_snapshot("direct").unwrap();
+        project.remote.clone().unwrap()
+    });
+    assert_eq!((remote.storage, remote.synced_ms), (None, None));
+}
+
+#[gpui::test]
+fn a_direct_project_repointed_to_a_healthy_server_during_a_failing_read_is_read_from_it(
+    cx: &mut TestAppContext,
+) {
+    let machines = Machines::new();
+    let replacement = Machines::new();
+    CadetService::new(replacement.studio())
+        .create_task("work", draft("only on the new server"), today())
+        .unwrap();
+    let base_text = std::fs::read_to_string(machines.mac().join("config.toml")).unwrap();
+    write_direct_project(&machines, &base_text, &machines.url());
+    let mut desk = hold_direct_project_read(&machines, cx);
+
+    write_direct_project(&machines, &base_text, &replacement.url());
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("the new address", |w| {
+        w.model()
+            .project_snapshot("direct")
+            .is_some_and(|p| p.project.url.as_deref() == Some(replacement.url().as_str()))
+    });
+    machines.set_mode(Mode::Reject);
+
+    desk.wait_task("direct", "only on the new server");
+    assert_eq!(desk.read(|w| w.model().remote_problem("direct")), None);
+}
