@@ -21,10 +21,15 @@ struct Server {
     addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    hold: Option<std::net::TcpListener>,
 }
 
 impl Server {
     fn start(router: Router) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = listener.try_clone().unwrap();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (shutdown, stopped) = oneshot::channel();
         let thread = std::thread::spawn(move || {
@@ -33,8 +38,8 @@ impl Server {
                 .build()
                 .unwrap();
             rt.block_on(async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                ready_tx.send(listener.local_addr().unwrap()).unwrap();
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                ready_tx.send(()).unwrap();
                 let _ = axum::serve(listener, router)
                     .with_graceful_shutdown(async move {
                         let _ = stopped.await;
@@ -42,11 +47,20 @@ impl Server {
                     .await;
             });
         });
+        ready_rx.recv().unwrap();
         Self {
-            addr: ready_rx.recv().unwrap(),
+            addr,
             shutdown: Some(shutdown),
             thread: Some(thread),
+            hold: Some(hold),
         }
+    }
+
+    // Stopping closes the server's own fd; the dup kept here holds the address bound while nothing accepts.
+    fn into_silent_listener(mut self) -> std::net::TcpListener {
+        let _ = self.shutdown.take().unwrap().send(());
+        let _ = self.thread.take().unwrap().join();
+        self.hold.take().unwrap()
     }
 
     fn listing(ids: &Arc<Mutex<Vec<&'static str>>>) -> Self {
@@ -90,8 +104,12 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.shutdown.take().unwrap().send(());
-        let _ = self.thread.take().unwrap().join();
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -145,9 +163,7 @@ fn what_is_known_is_read_without_asking_the_source() {
     drop((opened, lock));
 
     // A listener that never accepts would hang any request made from here on.
-    let addr = server.addr;
-    drop(server);
-    let silent = std::net::TcpListener::bind(addr).unwrap();
+    let silent = server.into_silent_listener();
     silent.set_nonblocking(true).unwrap();
 
     let reg = registry(home.path());
