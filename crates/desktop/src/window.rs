@@ -65,7 +65,7 @@ use crate::views::leave::{Leave, LeaveAnswer, LeaveDialog, LeaveStep, open_leave
 use crate::views::list::{
     ListViewProps, banner_box, render_list_view, render_remote_notice, selected_child_index,
 };
-use crate::views::sidebar::render_sidebar;
+use crate::views::sidebar::{SidebarProps, render_sidebar};
 use crate::views::sources::{SourceActions, SourceList, SourceProjectInfo, SourcesView};
 use crate::views::triage::{
     CloseDialogFn, DeleteConfirmView, TriageContext, open_delete_confirm, open_due_picker,
@@ -1410,6 +1410,12 @@ impl CadetWindow {
         cx.notify();
     }
 
+    pub fn select_task_for_picker(&mut self, task_ref: TaskRef, cx: &mut Context<Self>) {
+        self.model.select(task_ref);
+        self.scroll_selection_into_view();
+        cx.notify();
+    }
+
     pub fn select_task_row(
         &mut self,
         task_ref: TaskRef,
@@ -1452,6 +1458,8 @@ impl CadetWindow {
         }
         self.model.push_detail(task_ref.clone());
         self.swap_route_context(CTX_DETAIL, window, cx);
+        self.focus_handle.focus(window, cx);
+        self.remember_root_focus();
         self.load_detail(task_ref, generation, true);
         cx.notify();
     }
@@ -1506,6 +1514,7 @@ impl CadetWindow {
         self.pop_detail_internal(window, cx);
         self.scroll_selection_into_view();
         self.focus_handle.focus(window, cx);
+        self.remember_root_focus();
         cx.notify();
     }
 
@@ -2708,6 +2717,7 @@ impl CadetWindow {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.model.restart_selection();
         self.focus_handle.focus(window, cx);
+        self.remember_root_focus();
         cx.notify();
     }
 
@@ -7007,7 +7017,13 @@ impl CadetWindow {
             ));
         }
         let reason = self.model.edit_block(project_id)?;
-        Some(banner_box(reason, true, None, &self.palette))
+        Some(banner_box(
+            &format!("banner-edit-block-{project_id}"),
+            reason,
+            true,
+            None,
+            &self.palette,
+        ))
     }
 
     fn render_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -7139,7 +7155,10 @@ impl Render for CadetWindow {
                     today,
                     active_requests: self.active_requests,
                     notices: &notices,
+                    root_focused: self.focus_handle.is_focused(window),
+                    shortcuts: &self.shortcuts,
                     weak: weak.clone(),
+                    cx,
                 }),
                 Route::Detail(_) => self.render_detail_pane(window, cx),
             }
@@ -7389,14 +7408,16 @@ impl Render for CadetWindow {
             .min_h_0()
             .w_full()
             .when(!self.model.sidebar_collapsed, |el| {
-                el.child(render_sidebar(
-                    &self.model,
-                    &palette,
-                    self.prefs.theme_mode,
-                    sidebar_width,
+                el.child(render_sidebar(SidebarProps {
+                    model: &self.model,
+                    palette: &palette,
+                    theme_mode: self.prefs.theme_mode,
+                    width: sidebar_width,
                     today,
+                    shortcuts: &self.shortcuts,
                     weak,
-                ))
+                    cx,
+                }))
                 .child(resize_handle)
             })
             .child(

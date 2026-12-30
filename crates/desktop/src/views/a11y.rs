@@ -277,7 +277,7 @@ pub fn accessible_label_node(
     div()
         .id(id)
         .role(Role::Label)
-        .aria_label(text.clone())
+        .aria_value(text.clone())
         .child(text)
 }
 
