@@ -331,22 +331,26 @@ impl LocalDbBackend {
     fn max_stored_key_number_in(
         &self,
         conn: &Connection,
-        prefix: &str,
+        cfg: &ProjectConfig,
     ) -> Result<u32, BackendError> {
-        let max_live: Option<i64> = conn
-            .query_row(
-                "SELECT MAX(key_num) FROM tasks WHERE key_prefix = ?1",
-                params![prefix],
-                |row| row.get(0),
-            )
-            .map_err(|error| self.db_error(error))?;
-        let max_live = match max_live {
-            None => 0,
-            Some(n) => u32::try_from(n).map_err(|_| BackendError::Malformed {
-                path: self.db_path_label(),
-                reason: format!("invalid `key_num` in tasks table: {n}"),
-            })?,
-        };
+        let mut max_num = 0u32;
+        for prefix in cfg.all_prefixes() {
+            let max_live: Option<i64> = conn
+                .query_row(
+                    "SELECT MAX(key_num) FROM tasks WHERE key_prefix = ?1",
+                    params![prefix],
+                    |row| row.get(0),
+                )
+                .map_err(|error| self.db_error(error))?;
+            let max_live = match max_live {
+                None => 0,
+                Some(n) => u32::try_from(n).map_err(|_| BackendError::Malformed {
+                    path: self.db_path_label(),
+                    reason: format!("invalid `key_num` in tasks table: {n}"),
+                })?,
+            };
+            max_num = max_num.max(max_live);
+        }
         let has_transfers = self.has_transfers
             || conn
                 .query_row(
@@ -355,20 +359,20 @@ impl LocalDbBackend {
                     |row| row.get(0),
                 )
                 .map_err(|error| self.db_error(error))?;
-        let max_transfer = if has_transfers {
-            let raw: Option<i64> = conn
-                .query_row(
-                    "SELECT MAX(key_num) FROM transfers
-                     WHERE key_prefix = ?1 AND key_num BETWEEN 0 AND ?2",
-                    params![prefix, i64::from(u32::MAX)],
-                    |row| row.get(0),
-                )
-                .map_err(|error| self.db_error(error))?;
-            raw.and_then(|n| u32::try_from(n).ok()).unwrap_or(0)
-        } else {
-            0
-        };
-        Ok(max_live.max(max_transfer))
+        if has_transfers {
+            for prefix in cfg.all_prefixes() {
+                let raw: Option<i64> = conn
+                    .query_row(
+                        "SELECT MAX(key_num) FROM transfers
+                         WHERE key_prefix = ?1 AND key_num BETWEEN 0 AND ?2",
+                        params![prefix, i64::from(u32::MAX)],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| self.db_error(error))?;
+                max_num = max_num.max(raw.and_then(|n| u32::try_from(n).ok()).unwrap_or(0));
+            }
+        }
+        Ok(max_num)
     }
 
     fn malformed_task(&self, uid: &str, reason: impl std::fmt::Display) -> BackendError {
@@ -928,10 +932,10 @@ impl Backend for LocalDbBackend {
         {
             return Err(self.db_error("attempt to write a readonly database"));
         }
-        let prefix = self.config()?.prefix.clone();
+        let cfg = self.load_project()?;
         let tx = self.begin()?;
         let persisted = self.read_high_water_in(&tx)?.unwrap_or(0);
-        let stored = self.max_stored_key_number_in(&tx, &prefix)?;
+        let stored = self.max_stored_key_number_in(&tx, &cfg)?;
         let next = persisted
             .max(floor)
             .max(stored)
@@ -1397,6 +1401,85 @@ impl Backend for LocalDbBackend {
             }
         }
         Ok(extras)
+    }
+
+    fn supports_prefix_rename(&self) -> bool {
+        true
+    }
+
+    fn check_prefix_rename(&self, uids: Vec<TaskUid>) -> Result<(), BackendError> {
+        let tx = self.begin()?;
+        for uid in &uids {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM tasks WHERE uid = ?1)",
+                    params![uid.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(|error| self.db_error(error))?;
+            if !exists {
+                return Err(BackendError::NotFound);
+            }
+        }
+        self.commit(tx)
+    }
+
+    fn rename_key_prefix(
+        &self,
+        uids: Vec<TaskUid>,
+        from_prefix: String,
+        to_prefix: String,
+    ) -> Result<usize, BackendError> {
+        let tx = self.begin()?;
+        let mut to_update: Vec<(String, i64)> = Vec::new();
+        for uid in &uids {
+            let row: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT key_prefix, key_num FROM tasks WHERE uid = ?1",
+                    params![uid.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|error| self.db_error(error))?;
+            let Some((prefix, num)) = row else {
+                return Err(BackendError::NotFound);
+            };
+            if prefix == to_prefix {
+                continue;
+            }
+            if prefix != from_prefix {
+                return Err(BackendError::Refused(format!(
+                    "task {prefix}-{num} has unexpected prefix `{prefix}` (expected `{from_prefix}`)"
+                )));
+            }
+            let collision: Option<String> = tx
+                .query_row(
+                    "SELECT uid FROM tasks WHERE key_prefix = ?1 AND key_num = ?2 AND uid != ?3",
+                    params![to_prefix, num, uid.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|error| self.db_error(error))?;
+            if collision.is_some() {
+                return Err(BackendError::Refused(format!(
+                    "key {to_prefix}-{num} already exists in this project"
+                )));
+            }
+            to_update.push((uid.as_str().to_string(), num));
+        }
+        let migrated = to_update.len();
+        if migrated > 0 {
+            let seq = self.bump_seq(&tx)?;
+            for (uid, _) in &to_update {
+                tx.execute(
+                    "UPDATE tasks SET key_prefix = ?1, seq = ?2 WHERE uid = ?3 AND key_prefix = ?4",
+                    params![to_prefix, seq, uid, from_prefix],
+                )
+                .map_err(|error| self.db_error(error))?;
+            }
+        }
+        self.commit(tx)?;
+        Ok(migrated)
     }
 }
 

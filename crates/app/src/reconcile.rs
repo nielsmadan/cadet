@@ -288,6 +288,11 @@ pub enum AppError {
         priority: String,
     },
     #[error(
+        "undo would give {} the prefix `{prefix}`, which does not match this project — nothing \
+         was changed", keys(.tasks)
+    )]
+    UndeclaredPrefix { tasks: Vec<TaskKey>, prefix: String },
+    #[error(
         "project `{project}` has no task key numbers left: the next key would have to be above {exhausted}, the largest a key number can be"
     )]
     KeySpaceExhausted { project: String, exhausted: u32 },
@@ -360,6 +365,7 @@ impl AppError {
             self,
             Self::UndeclaredState { .. }
                 | Self::UndeclaredPriority { .. }
+                | Self::UndeclaredPrefix { .. }
                 | Self::Git(ChangedSince(_) | Unrecorded { .. })
         )
     }
@@ -403,6 +409,7 @@ pub struct App {
     pub(crate) held_writes: std::sync::Mutex<Vec<HeldWrite>>,
     pub(crate) foreign_reader: Option<std::sync::Arc<dyn crate::ForeignProjectReader>>,
     pub(crate) transfers_dir: Option<std::path::PathBuf>,
+    pub(crate) migrations_dir: Option<std::path::PathBuf>,
 }
 
 impl App {
@@ -428,6 +435,7 @@ impl App {
             held_writes: std::sync::Mutex::default(),
             foreign_reader: None,
             transfers_dir: None,
+            migrations_dir: None,
         }
     }
 
@@ -441,6 +449,11 @@ impl App {
 
     pub fn with_transfers_dir(mut self, dir: std::path::PathBuf) -> Self {
         self.transfers_dir = Some(dir);
+        self
+    }
+
+    pub fn with_migrations_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.migrations_dir = Some(dir);
         self
     }
 
@@ -574,8 +587,8 @@ impl App {
     }
 
     pub(crate) fn persisted_high_water_floor(&self, cfg: &ProjectConfig) -> Result<u32, AppError> {
-        let transferred = self.max_transferred_key_number(&cfg.prefix)?;
-        let reserved = self.max_open_transfer_target_key_number(&cfg.prefix)?;
+        let transferred = self.max_transferred_key_number_for_config(cfg)?;
+        let reserved = self.max_open_transfer_target_key_number_for_config(cfg)?;
         let persisted = self.backend.persisted_high_water()?.unwrap_or(0);
         Ok(self
             .index
@@ -906,6 +919,7 @@ impl App {
         if self.backend.has_authoritative_snapshots()
             || self.backend.snapshots_are_complete_truth()
             || self.backend.is_remote()
+            || !matches!(self.open_prefix_migration(), Ok(None))
         {
             return Ok(false);
         }
@@ -931,7 +945,7 @@ impl App {
         let cfg_toml = cfg.render_toml();
         let persisted_hw = self.backend.persisted_high_water()?;
         let live_max = self
-            .max_snapshot_key_number(&cfg.prefix, &snap, &parsed)?
+            .max_snapshot_key_number(&cfg, &snap, &parsed)?
             .unwrap_or(0);
         let hierarchy = self.hierarchy_for_cache(snap.complete)?;
         let is_current = self.index.read_together(|| -> Result<bool, AppError> {
@@ -972,18 +986,18 @@ impl App {
 
     pub(crate) fn max_snapshot_key_number(
         &self,
-        prefix: &str,
+        cfg: &ProjectConfig,
         snap: &Snapshot,
         parsed: &std::collections::BTreeMap<String, Task>,
     ) -> Result<Option<u32>, AppError> {
         let max_transferred = self
-            .max_transferred_key_number(prefix)?
-            .max(self.max_open_transfer_target_key_number(prefix)?);
+            .max_transferred_key_number_for_config(cfg)?
+            .max(self.max_open_transfer_target_key_number_for_config(cfg)?);
         Ok(parsed
             .values()
             .map(|t| &t.key)
             .chain(snap.unreadable_keys.iter())
-            .filter(|k| k.prefix == prefix)
+            .filter(|k| cfg.has_prefix(&k.prefix))
             .map(|k| k.number)
             .chain((max_transferred > 0).then_some(max_transferred))
             .max())
@@ -1050,6 +1064,7 @@ impl App {
     /// adopt` is exactly the confirmation the grace period exists to wait
     /// for. Deletion grace periods are untouched.
     pub fn adopt_pending(&self, now_ms: i64) -> Result<ReconcileReport, AppError> {
+        self.check_no_open_prefix_migration()?;
         self.reconcile_with(now_ms, true, false)
     }
 
@@ -1139,6 +1154,20 @@ impl App {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = (Vec::new(), Vec::new());
         let Some(scan) = self.backend.scan_for_reconcile(self.reconcile_cursor()?)? else {
+            let owned_cfg;
+            let cfg = match preloaded_cfg {
+                Some(cfg) => cfg,
+                None => {
+                    owned_cfg = self.backend.load_project()?;
+                    &owned_cfg
+                }
+            };
+            let cfg_toml = cfg.render_toml();
+            if self.index.cached_project_config(&self.project)?.as_deref()
+                != Some(cfg_toml.as_str())
+            {
+                self.index.cache_project_config(&self.project, &cfg_toml)?;
+            }
             let persisted_hw = self.backend.persisted_high_water()?;
             let index_hw = self.index.high_water(&self.project)?;
             let effective_hw = index_hw.max(persisted_hw.unwrap_or(0));
@@ -1146,23 +1175,15 @@ impl App {
                 self.index.bump_high_water(&self.project, effective_hw)?;
             }
             if effective_hw > persisted_hw.unwrap_or(0) {
-                let owned_cfg;
-                let cfg = match preloaded_cfg {
-                    Some(cfg) => cfg,
-                    None => {
-                        owned_cfg = self.backend.load_project()?;
-                        &owned_cfg
-                    }
-                };
                 let max_transferred = self
-                    .max_transferred_key_number(&cfg.prefix)?
-                    .max(self.max_open_transfer_target_key_number(&cfg.prefix)?);
+                    .max_transferred_key_number_for_config(cfg)?
+                    .max(self.max_open_transfer_target_key_number_for_config(cfg)?);
                 let cached_max = self
                     .index
                     .list_cached_entries(&self.project)?
                     .into_iter()
                     .map(|entry| entry.task.key)
-                    .filter(|k| k.prefix == cfg.prefix)
+                    .filter(|k| cfg.has_prefix(&k.prefix))
                     .map(|k| k.number)
                     .chain((max_transferred > 0).then_some(max_transferred))
                     .max()
@@ -1252,7 +1273,7 @@ impl App {
             .collect();
         let persisted_hw = self.backend.persisted_high_water()?;
         let live_max = self
-            .max_snapshot_key_number(prefix, &snap, &parsed)?
+            .max_snapshot_key_number(cfg, &snap, &parsed)?
             .unwrap_or(0);
         let index_hw = self.index.high_water(&self.project)?;
         let effective_hw = index_hw.max(live_max).max(persisted_hw.unwrap_or(0));
@@ -1401,24 +1422,29 @@ impl App {
             return Ok(report);
         }
 
+        let prefix_migration_open = !matches!(self.open_prefix_migration(), Ok(None));
         let mut entries: Vec<IndexEntry> = Vec::new();
         let mut filtered_uids: std::collections::BTreeSet<TaskUid> =
             std::collections::BTreeSet::new();
         let observed_by_path = |p: &str| snap.observed.iter().find(|o| o.path == p);
-        let to_adopt: Vec<String> = outcomes
-            .iter()
-            .filter_map(|outcome| match outcome {
-                Outcome::Adopt { path }
-                    if observed_by_path(path)
-                        .and_then(|o| o.uid.as_ref())
-                        .is_none() =>
-                {
-                    Some(path.clone())
-                }
-                Outcome::Copy { path, .. } => Some(path.clone()),
-                _ => None,
-            })
-            .collect();
+        let to_adopt: Vec<String> = if prefix_migration_open {
+            Vec::new()
+        } else {
+            outcomes
+                .iter()
+                .filter_map(|outcome| match outcome {
+                    Outcome::Adopt { path }
+                        if observed_by_path(path)
+                            .and_then(|o| o.uid.as_ref())
+                            .is_none() =>
+                    {
+                        Some(path.clone())
+                    }
+                    Outcome::Copy { path, .. } => Some(path.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
         self.record_before_reconcile(&to_adopt);
 
         // Tasks the scan didn't observe (`PendingDeletion`, or an unreadable or
@@ -1452,6 +1478,10 @@ impl App {
                                 });
                             }
                             true
+                        }
+                        None if prefix_migration_open => {
+                            report.pending_adoption += 1;
+                            false
                         }
                         None => {
                             let outcome = self.adopt(
@@ -1549,6 +1579,12 @@ impl App {
                         self.warn(pending_copy_warning(path, original));
                     }
                 }
+                Outcome::Copy { source, path } if prefix_migration_open => {
+                    adoption_held = true;
+                    report.pending_adoption += 1;
+                    parsed.remove(path);
+                    let _ = source;
+                }
                 Outcome::Copy { source, path } => {
                     // A file that silently lost its identity must say so.
                     // This is the only path that hands a file a uid it did
@@ -1643,15 +1679,19 @@ impl App {
         let shown = self.free_shown_keys(&parsed, prefix)?;
         let resolved = self.resolve_duplicates(&mut parsed, prefix, &shown)?;
         self.report_unsettled(&resolved);
-        let renumbered = self.apply_renumbers(
-            now_ms,
-            &snap,
-            &resolved,
-            &parsed,
-            &mut entries,
-            &mut report,
-            &mut high_water_warned,
-        )?;
+        let renumbered = if prefix_migration_open {
+            Vec::new()
+        } else {
+            self.apply_renumbers(
+                now_ms,
+                &snap,
+                &resolved,
+                &parsed,
+                &mut entries,
+                &mut report,
+                &mut high_water_warned,
+            )?
+        };
         self.keep_shown_keys(&resolved, &renumbered, snap.complete, &filtered_uids)?;
         rewritten.extend(renumbered);
         self.record_rewritten(&rewritten);
@@ -1752,12 +1792,12 @@ impl App {
     ) -> Result<ReconcileReport, AppError> {
         let persisted_hw = self.backend.persisted_high_water()?;
         let max_transferred = self
-            .max_transferred_key_number(&cfg.prefix)?
-            .max(self.max_open_transfer_target_key_number(&cfg.prefix)?);
+            .max_transferred_key_number_for_config(cfg)?
+            .max(self.max_open_transfer_target_key_number_for_config(cfg)?);
         let live_max = parsed
             .values()
             .map(|t| &t.key)
-            .filter(|k| k.prefix == cfg.prefix)
+            .filter(|k| cfg.has_prefix(&k.prefix))
             .map(|k| k.number)
             .chain((max_transferred > 0).then_some(max_transferred))
             .max()
@@ -1943,7 +1983,7 @@ impl App {
         } else {
             cached
                 .iter()
-                .filter(|t| t.key.prefix == cfg.prefix)
+                .filter(|t| cfg.has_prefix(&t.key.prefix))
                 .map(|t| t.key.number)
                 .chain((floor_hw > 0).then_some(floor_hw))
                 .max()
@@ -2014,8 +2054,8 @@ impl App {
         let prefix = cfg.prefix.as_str();
         let persisted_hw = self.backend.persisted_high_water()?;
         let max_transferred = self
-            .max_transferred_key_number(prefix)?
-            .max(self.max_open_transfer_target_key_number(prefix)?);
+            .max_transferred_key_number_for_config(cfg)?
+            .max(self.max_open_transfer_target_key_number_for_config(cfg)?);
         let floor_hw = max_transferred.max(persisted_hw.unwrap_or(0));
         if floor_hw > 0 {
             self.index.bump_high_water(&self.project, floor_hw)?;
@@ -2035,7 +2075,7 @@ impl App {
                     .list_cached_entries(&self.project)?
                     .into_iter()
                     .map(|entry| entry.task.key)
-                    .filter(|k| k.prefix == prefix)
+                    .filter(|k| cfg.has_prefix(&k.prefix))
                     .map(|k| k.number)
                     .chain((max_transferred > 0).then_some(max_transferred))
                     .max()
@@ -2264,7 +2304,7 @@ impl App {
         } else {
             parsed
                 .values()
-                .filter(|t| t.key.prefix == prefix)
+                .filter(|t| cfg.has_prefix(&t.key.prefix))
                 .map(|t| t.key.number)
                 .chain((floor_hw > 0).then_some(floor_hw))
                 .max()
@@ -2367,7 +2407,7 @@ impl App {
         {
             let live_max = swept
                 .iter()
-                .filter(|t| t.key.prefix == prefix)
+                .filter(|t| cfg.has_prefix(&t.key.prefix))
                 .map(|t| t.key.number)
                 .chain((max_transferred > 0).then_some(max_transferred))
                 .max()
@@ -2727,7 +2767,7 @@ impl App {
                     });
                     return Ok(AdoptOutcome::Held);
                 }
-                let next = (task.key.prefix == cfg.prefix && task.key.number > 0)
+                let next = (cfg.has_prefix(&task.key.prefix) && task.key.number > 0)
                     .then_some(task.key.number);
                 (task, next, wrote)
             }
@@ -2970,6 +3010,7 @@ impl App {
         now_ms: i64,
     ) -> Result<Vec<MissingTask>, AppError> {
         self.require_capability(Capability::Delete)?;
+        self.check_no_open_prefix_migration()?;
         let (_, _, missing, _) = self.scan_for_accept_missing()?;
         let current_uids: std::collections::BTreeSet<TaskUid> =
             missing.iter().map(|m| m.uid.clone()).collect();
@@ -2983,7 +3024,7 @@ impl App {
         let cfg = self.backend.load_project()?;
         let missing_max = missing
             .iter()
-            .filter(|m| m.key.prefix == cfg.prefix)
+            .filter(|m| cfg.has_prefix(&m.key.prefix))
             .map(|m| m.key.number)
             .max()
             .unwrap_or(0);

@@ -4,8 +4,8 @@ use cadet_backend_local_db::LocalDbBackend;
 use cadet_backend_markdown::{markdown_files_under, markdown_files_under_filtered};
 use cadet_backend_remote::{RemoteBackend, is_same_address, normalize_base_url};
 use cadet_core::{
-    BackendError, Priorities, Priority, ProjectConfig, TaskFilter, TaskKey, TaskPathFilter,
-    Workflow,
+    Backend, BackendError, Priorities, Priority, ProjectConfig, TaskFilter, TaskKey,
+    TaskPathFilter, Workflow,
 };
 use cadet_registry::{BackendKind, CadetSource, FilterDecision, Place, Project, Registry};
 use cadet_remote_protocol::{validate_new_project_id, validate_project_id};
@@ -134,6 +134,21 @@ pub enum ProjectCmd {
         #[command(subcommand)]
         cmd: PriorityCmd,
     },
+    /// Show, rename, or undo a project's key prefix
+    Prefix {
+        #[command(subcommand)]
+        cmd: PrefixCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PrefixCmd {
+    /// Show the current key prefix and any kept old-prefix aliases
+    Show { id: Option<String> },
+    /// Rename a project's key prefix, keeping the old prefix as a lasting alias
+    Rename { to: String, id: Option<String> },
+    /// Undo the last prefix rename, or roll back an interrupted one
+    Undo { id: Option<String> },
 }
 
 /// The workflow's states are edited here rather than by hand so that removing
@@ -404,6 +419,7 @@ enum WorkflowSource {
 struct WorkflowFile {
     lock: std::fs::File,
     project: Project,
+    migrations_dir: PathBuf,
     source: WorkflowSource,
     doc: toml_edit::DocumentMut,
     workflow: Workflow,
@@ -486,6 +502,7 @@ fn read_workflow(
     Ok(WorkflowFile {
         lock,
         project,
+        migrations_dir: reg.root.join("migrations"),
         source,
         doc,
         workflow,
@@ -513,6 +530,8 @@ fn write_workflow(f: &mut WorkflowFile, wf: &Workflow) -> Result<(), String> {
         .map_err(|e| format!("that edit would make {display} invalid: {e}"))?;
     match &mut f.source {
         WorkflowSource::Local(path) => {
+            cadet_app::check_no_open_prefix_migration_in(&f.migrations_dir, &f.project.id)
+                .map_err(|e| e.to_string())?;
             let place = f.project.place();
             let place = place.ok_or_else(|| format!("{} has no folder", path.display()))?;
             place
@@ -558,6 +577,8 @@ fn write_priorities(f: &mut WorkflowFile, priorities: &Priorities) -> Result<(),
         .map_err(|e| format!("that edit would make {display} invalid: {e}"))?;
     match &mut f.source {
         WorkflowSource::Local(path) => {
+            cadet_app::check_no_open_prefix_migration_in(&f.migrations_dir, &f.project.id)
+                .map_err(|e| e.to_string())?;
             let place = f.project.place();
             let place = place.ok_or_else(|| format!("{} has no folder", path.display()))?;
             place
@@ -1606,6 +1627,7 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
     match cmd {
         ProjectCmd::State { cmd } => state_cmd(&mut reg, cmd),
         ProjectCmd::Priority { cmd } => priority_cmd(&reg, cmd),
+        ProjectCmd::Prefix { cmd } => prefix_cmd(&reg, cmd),
         ProjectCmd::Ls => list(&reg),
         ProjectCmd::Dirs { id, add, rm } => dirs_cmd(&mut reg, &id, &add, &rm),
         ProjectCmd::Which => which(&reg),
@@ -1656,12 +1678,16 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
         }
         ProjectCmd::Rm { id } => {
             check_no_open_transfers_for_project_rm(&reg.root, &id)?;
+            cadet_app::check_no_open_prefix_migration_in(&reg.root.join("migrations"), &id)
+                .map_err(|e| e.to_string())?;
             let lock = reg
                 .find(&id)
                 .map(|project| crate::lock_project(&reg, project))
                 .transpose()
                 .map_err(|e| e.to_string())?;
             check_no_open_transfers_for_project_rm(&reg.root, &id)?;
+            cadet_app::check_no_open_prefix_migration_in(&reg.root.join("migrations"), &id)
+                .map_err(|e| e.to_string())?;
             let removed_backend = reg.find(&id).map(|p| p.backend);
             if removed_backend.is_none() {
                 return Err(unknown_project(&reg, &id));
@@ -1820,6 +1846,250 @@ fn unknown_project(reg: &Registry, id: &str) -> String {
     )
 }
 
+fn prefix_cmd(reg: &Registry, cmd: PrefixCmd) -> Result<(), String> {
+    let cwd = std::env::current_dir().ok();
+    match cmd {
+        PrefixCmd::Show { id } => {
+            let project = crate::dirmatch::resolve(reg, id.as_deref(), cwd.as_deref())?.project;
+            let lock = crate::lock_project(reg, &project).map_err(|e| e.to_string())?;
+            let mut stderr = Vec::new();
+            let (cfg, open_migration) = match project.backend {
+                BackendKind::Remote => {
+                    let opened =
+                        cadet_sources::open_remote(reg, &project).map_err(|e| e.to_string())?;
+                    crate::collect_notes(&opened.warnings, &mut stderr);
+                    let cfg = opened.backend.load_project().map_err(|e| {
+                        crate::collect_remote_warnings(&opened.backend, &mut stderr);
+                        crate::output::write_stderr_lines(&stderr);
+                        crate::project_error(&project, e).to_string()
+                    })?;
+                    crate::collect_remote_warnings(&opened.backend, &mut stderr);
+                    (cfg, None)
+                }
+                BackendKind::Markdown | BackendKind::LocalDb => {
+                    let (cfg, _) =
+                        cadet_registry::load_project_config(&project).map_err(|e| e.to_string())?;
+                    let open =
+                        cadet_app::load_prefix_journal(&reg.root.join("migrations"), &project.id)
+                            .map_err(|e| e.to_string())?
+                            .and_then(|j| j.active);
+                    (cfg, open)
+                }
+            };
+            drop(lock);
+            crate::output::write_stderr_lines(&stderr);
+            let mut out = String::new();
+            crate::output::push_line(
+                &mut out,
+                format_args!("prefix: {}", crate::terminal_safe(&cfg.prefix)),
+            );
+            if !cfg.prefix_aliases.is_empty() {
+                let aliases: Vec<String> = cfg
+                    .prefix_aliases
+                    .iter()
+                    .map(|a| crate::terminal_safe(a))
+                    .collect();
+                crate::output::push_line(&mut out, format_args!("aliases: {}", aliases.join(", ")));
+            }
+            if let Some(display) = reg.client_prefix(&project.id) {
+                crate::output::push_line(
+                    &mut out,
+                    format_args!(
+                        "display prefix (local override): {}",
+                        crate::terminal_safe(display)
+                    ),
+                );
+            }
+            if let Some(active) = open_migration {
+                crate::output::push_line(
+                    &mut out,
+                    format_args!(
+                        "interrupted {}: {} -> {} ({}) — {}",
+                        active.kind_label(),
+                        crate::terminal_safe(&active.from_prefix),
+                        crate::terminal_safe(&active.to_prefix),
+                        active.stage.label(),
+                        crate::terminal_safe(&active.recovery_hint()),
+                    ),
+                );
+            }
+            crate::output::write_stdout(&out)
+                .map_err(|e| crate::output::stdout_write_error(e, None).to_string())
+        }
+        PrefixCmd::Rename { to, id } => {
+            let project = crate::dirmatch::resolve(reg, id.as_deref(), cwd.as_deref())?.project;
+            if project.source.is_some() {
+                return Err(format!(
+                    "cannot rename the prefix of remote source project `{}` — run `cadet project prefix rename` on the machine that hosts it; to change only how keys are shown on this machine, use `cadet source rename {} --prefix <prefix>`",
+                    project.id, project.id
+                ));
+            }
+            if project.backend == BackendKind::Remote {
+                return Err(format!(
+                    "cannot rename the prefix of remote project `{}` — run `cadet project prefix rename` on the machine that stores it",
+                    project.id
+                ));
+            }
+            let target_prefix = to.trim();
+            cadet_core::validate_prefix(target_prefix).map_err(|e| e.to_string())?;
+            let lock = crate::lock_project(reg, &project).map_err(|e| e.to_string())?;
+            let (owner, unreadable) = prefix_owner(reg, &project.id, target_prefix);
+            if let Some(other) = owner {
+                let mut msg =
+                    format!("prefix `{target_prefix}` is already used by project `{other}`");
+                if let Some(hint) = source_rename_hint(reg, &other) {
+                    msg.push_str(&format!(" — {hint}"));
+                }
+                return Err(msg);
+            }
+            let place = project
+                .place()
+                .ok_or_else(|| format!("project `{}` has no local path", project.id))?;
+            place
+                .check_config_writable()
+                .map_err(|e| not_written(&place.config, &e))?;
+            let config_path =
+                (project.backend == BackendKind::Markdown).then(|| place.config.clone());
+            let app = reg
+                .open_local_app(&project, &lock)
+                .map_err(|e| e.to_string())?;
+            let report = app
+                .rename_prefix(
+                    target_prefix,
+                    config_path.as_deref(),
+                    || {
+                        place
+                            .read_config()
+                            .map_err(|e| BackendError::Io(e.to_string()).into())
+                    },
+                    |body| {
+                        place
+                            .write_config(body)
+                            .map_err(|e| BackendError::Io(e.to_string()).into())
+                    },
+                    crate::jiff_now_ms(),
+                )
+                .map_err(|e| e.to_string())?;
+            let mut stderr = Vec::new();
+            crate::collect_warnings(&app, &mut stderr);
+            drop(app);
+            drop(lock);
+            crate::output::write_stderr_lines(&stderr);
+            prefix_check_notes(reg, &unreadable, None, target_prefix, &project.id);
+            let verb = if report.resumed {
+                "resumed prefix rename"
+            } else {
+                "renamed prefix"
+            };
+            let line = format!(
+                "{verb} for `{}`: {} -> {} ({} task(s) updated; old keys with `{}` remain usable as aliases)",
+                crate::terminal_safe(&project.id),
+                crate::terminal_safe(&report.from_prefix),
+                crate::terminal_safe(&report.to_prefix),
+                report.migrated,
+                crate::terminal_safe(&report.from_prefix),
+            );
+            crate::output::write_stdout_line(&line)
+                .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
+        }
+        PrefixCmd::Undo { id } => {
+            let project = crate::dirmatch::resolve(reg, id.as_deref(), cwd.as_deref())?.project;
+            if project.source.is_some() {
+                return Err(format!(
+                    "cannot undo a prefix rename on remote source project `{}` — run `cadet project prefix undo` on the machine that hosts it",
+                    project.id
+                ));
+            }
+            if project.backend == BackendKind::Remote {
+                return Err(format!(
+                    "cannot undo a prefix rename on remote project `{}` — run `cadet project prefix undo` on the machine that stores it",
+                    project.id
+                ));
+            }
+            let lock = crate::lock_project(reg, &project).map_err(|e| e.to_string())?;
+            let place = project
+                .place()
+                .ok_or_else(|| format!("project `{}` has no local path", project.id))?;
+            place
+                .check_config_writable()
+                .map_err(|e| not_written(&place.config, &e))?;
+            let config_path =
+                (project.backend == BackendKind::Markdown).then(|| place.config.clone());
+            let app = reg
+                .open_local_app(&project, &lock)
+                .map_err(|e| e.to_string())?;
+            let restored_prefix =
+                if let Some(active) = app.open_prefix_migration().map_err(|e| e.to_string())? {
+                    Some(if active.is_undo || active.rolling_back {
+                        active.to_prefix
+                    } else {
+                        active.from_prefix
+                    })
+                } else {
+                    app.last_completed_prefix_rename()
+                        .map_err(|e| e.to_string())?
+                        .map(|entry| entry.from_prefix)
+                };
+            let mut unreadable = Vec::new();
+            if let Some(target_prefix) = restored_prefix.as_deref() {
+                let (owner, check_unreadable) = prefix_owner(reg, &project.id, target_prefix);
+                if let Some(other) = owner {
+                    let mut msg = format!(
+                        "cannot restore prefix `{target_prefix}`: it is now used by project `{other}`"
+                    );
+                    if let Some(hint) = source_rename_hint(reg, &other) {
+                        msg.push_str(&format!(" — {hint}"));
+                    }
+                    return Err(msg);
+                }
+                unreadable = check_unreadable;
+            }
+            let report = app
+                .undo_prefix_rename(
+                    config_path.as_deref(),
+                    || {
+                        place
+                            .read_config()
+                            .map_err(|e| BackendError::Io(e.to_string()).into())
+                    },
+                    |body| {
+                        place
+                            .write_config(body)
+                            .map_err(|e| BackendError::Io(e.to_string()).into())
+                    },
+                    crate::jiff_now_ms(),
+                )
+                .map_err(|e| e.to_string())?;
+            let mut stderr = Vec::new();
+            crate::collect_warnings(&app, &mut stderr);
+            drop(app);
+            drop(lock);
+            crate::output::write_stderr_lines(&stderr);
+            if let Some(target_prefix) = restored_prefix.as_deref() {
+                prefix_check_notes(reg, &unreadable, None, target_prefix, &project.id);
+            }
+            let line = if report.rolled_back_interrupted {
+                format!(
+                    "rolled back interrupted prefix rename for `{}`: restored `{}` ({} task(s) restored)",
+                    crate::terminal_safe(&project.id),
+                    crate::terminal_safe(&report.to_prefix),
+                    report.migrated
+                )
+            } else {
+                format!(
+                    "undid prefix rename for `{}`: {} -> {} ({} task(s) restored)",
+                    crate::terminal_safe(&project.id),
+                    crate::terminal_safe(&report.from_prefix),
+                    crate::terminal_safe(&report.to_prefix),
+                    report.migrated
+                )
+            };
+            crate::output::write_stdout_line(&line)
+                .map_err(|e| crate::output::stdout_write_error(e, crate::output::SAVED).to_string())
+        }
+    }
+}
+
 fn prefix_owner(reg: &Registry, id: &str, prefix: &str) -> (Option<String>, Vec<String>) {
     let mut check = reg.find_prefix_owner(prefix, Some(id));
     if check.owner.is_none() {
@@ -1828,8 +2098,18 @@ fn prefix_owner(reg: &Registry, id: &str, prefix: &str) -> (Option<String>, Vec<
                 check.unreadable.extend(prefixes.unchecked);
                 check.owner = prefixes
                     .known
-                    .into_iter()
-                    .find_map(|(id, used)| used.eq_ignore_ascii_case(prefix).then_some(id));
+                    .iter()
+                    .find_map(|(proj_id, used)| {
+                        (proj_id != id && used.eq_ignore_ascii_case(prefix))
+                            .then(|| proj_id.clone())
+                    })
+                    .or_else(|| {
+                        prefixes.aliases.iter().find_map(|(proj_id, aliases)| {
+                            (proj_id != id
+                                && aliases.iter().any(|a| a.eq_ignore_ascii_case(prefix)))
+                            .then(|| proj_id.clone())
+                        })
+                    });
             }
             Err(error) => {
                 let message = error.to_string();

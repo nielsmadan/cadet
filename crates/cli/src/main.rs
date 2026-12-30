@@ -2745,39 +2745,53 @@ fn resolve_dependency_link(
             keys,
         )?);
     }
-    if let Some(target_key) = TaskKey::parse(req)
-        && ((project.backend == BackendKind::Remote && names.has_prefixes())
+    if let Some(target_key) = TaskKey::parse(req) {
+        let cfg = app.load_project()?;
+        let alias = cfg.resolve_alias_key(&target_key);
+        let is_transferred = || -> Result<bool, Box<dyn std::error::Error>> {
+            Ok(app
+                .list_transfers()?
+                .records
+                .iter()
+                .any(|r| r.from_key == target_key || alias.as_ref() == Some(&r.from_key)))
+        };
+        if (project.backend == BackendKind::Remote && names.has_prefixes())
             || (!app.has_key(&target_key)?
-                && (!target_key
-                    .prefix
-                    .eq_ignore_ascii_case(&app.load_project()?.prefix)
+                && (!cfg.has_prefix_ignore_case(&target_key.prefix)
                     || project.backend == BackendKind::Remote
-                    || app
-                        .list_transfers()?
-                        .records
-                        .iter()
-                        .any(|r| r.from_key == target_key))))
-    {
-        let named_project =
-            if explicit_flag && names.is_server_key(app, &target_key, keys.as_ref())? {
-                Some(project.id.as_str())
-            } else {
-                None
-            };
-        return Ok(names.dependency_link_target(app, named_project, &target_key, add, keys)?);
+                    || is_transferred()?))
+        {
+            let named_project =
+                if explicit_flag && names.is_server_key(app, &target_key, keys.as_ref())? {
+                    Some(project.id.as_str())
+                } else {
+                    None
+                };
+            return Ok(names.dependency_link_target(app, named_project, &target_key, add, keys)?);
+        }
     }
     let target = if let Some(num_str) = lookup::parse_number(req)
         && let Ok(num) = num_str.parse::<u32>()
         && let target_key = lookup::key_for_number(app, names, num, keys)?
         && !app.has_key(&target_key)?
-        && (project.backend == BackendKind::Remote
-            || app
-                .list_transfers()?
-                .records
-                .iter()
-                .any(|r| r.from_key == target_key))
     {
-        target_key
+        if project.backend == BackendKind::Remote {
+            target_key
+        } else {
+            let cfg = app.load_project()?;
+            let records = app.list_transfers()?.records;
+            if let Some(matched) = cfg.all_prefixes().find_map(|prefix| {
+                let candidate = TaskKey::new(prefix, num);
+                records
+                    .iter()
+                    .any(|r| r.from_key == candidate)
+                    .then_some(candidate)
+            }) {
+                matched
+            } else {
+                lookup::resolve_key(reg, app, names, raw, Titles::Match, keys)?
+            }
+        }
     } else {
         lookup::resolve_key(reg, app, names, raw, Titles::Match, keys)?
     };
@@ -2805,39 +2819,53 @@ fn resolve_link(
             TaskKey::parse(key_str.trim()).ok_or_else(|| format!("`{req}` is not a task key"))?;
         return Ok(names.dependency_target(app, Some(proj_id.trim()), &target_key, add, keys)?);
     }
-    if let Some(target_key) = TaskKey::parse(req)
-        && ((project.backend == BackendKind::Remote && names.has_prefixes())
+    if let Some(target_key) = TaskKey::parse(req) {
+        let cfg = app.load_project()?;
+        let alias = cfg.resolve_alias_key(&target_key);
+        let is_transferred = || -> Result<bool, Box<dyn std::error::Error>> {
+            Ok(app
+                .list_transfers()?
+                .records
+                .iter()
+                .any(|r| r.from_key == target_key || alias.as_ref() == Some(&r.from_key)))
+        };
+        if (project.backend == BackendKind::Remote && names.has_prefixes())
             || (!app.has_key(&target_key)?
-                && (!target_key
-                    .prefix
-                    .eq_ignore_ascii_case(&app.load_project()?.prefix)
+                && (!cfg.has_prefix_ignore_case(&target_key.prefix)
                     || project.backend == BackendKind::Remote
-                    || app
-                        .list_transfers()?
-                        .records
-                        .iter()
-                        .any(|r| r.from_key == target_key))))
-    {
-        let named_project =
-            if explicit_flag && names.is_server_key(app, &target_key, keys.as_ref())? {
-                Some(project.id.as_str())
-            } else {
-                None
-            };
-        return Ok(names.dependency_target(app, named_project, &target_key, add, keys)?);
+                    || is_transferred()?))
+        {
+            let named_project =
+                if explicit_flag && names.is_server_key(app, &target_key, keys.as_ref())? {
+                    Some(project.id.as_str())
+                } else {
+                    None
+                };
+            return Ok(names.dependency_target(app, named_project, &target_key, add, keys)?);
+        }
     }
     let target = if let Some(num_str) = lookup::parse_number(req)
         && let Ok(num) = num_str.parse::<u32>()
         && let target_key = lookup::key_for_number(app, names, num, keys)?
         && !app.has_key(&target_key)?
-        && (project.backend == BackendKind::Remote
-            || app
-                .list_transfers()?
-                .records
-                .iter()
-                .any(|r| r.from_key == target_key))
     {
-        target_key
+        if project.backend == BackendKind::Remote {
+            target_key
+        } else {
+            let cfg = app.load_project()?;
+            let records = app.list_transfers()?.records;
+            if let Some(matched) = cfg.all_prefixes().find_map(|prefix| {
+                let candidate = TaskKey::new(prefix, num);
+                records
+                    .iter()
+                    .any(|r| r.from_key == candidate)
+                    .then_some(candidate)
+            }) {
+                matched
+            } else {
+                lookup::resolve_key(reg, app, names, raw, Titles::Match, keys)?
+            }
+        }
     } else {
         lookup::resolve_key(reg, app, names, raw, Titles::Match, keys)?
     };
@@ -4000,7 +4028,7 @@ fn check_fresh_remote_prefix(
     let fresh_cfg = app.load_project()?;
     if let Some(key) = prefix_assumed_keys
         .iter()
-        .find(|k| !fresh_cfg.prefix.eq_ignore_ascii_case(&k.prefix))
+        .find(|k| !fresh_cfg.has_prefix_ignore_case(&k.prefix))
     {
         return Err(format!(
             "project `{}` now uses key prefix `{}`, not `{}` — nothing was changed; pass `{}/{key}` to act on `{}` or run `cadet ls --all-projects` to refresh other projects",
@@ -5468,6 +5496,31 @@ fn run_in_project(
                             &mut stdout,
                             format_args!("prefix check failed: {}", terminal_safe(&err)),
                         );
+                    }
+                    match app.open_prefix_migration() {
+                        Ok(Some(active)) => {
+                            output::push_line(
+                                &mut stdout,
+                                format_args!(
+                                    "open {}: {} -> {} ({}) — {}",
+                                    active.kind_label(),
+                                    terminal_safe(&active.from_prefix),
+                                    terminal_safe(&active.to_prefix),
+                                    active.stage.label(),
+                                    terminal_safe(&active.recovery_hint()),
+                                ),
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            output::push_line(
+                                &mut stdout,
+                                format_args!(
+                                    "prefix migration check failed: {}",
+                                    terminal_safe(&e.to_string())
+                                ),
+                            );
+                        }
                     }
                     let mut open_source_keys: std::collections::HashSet<String> =
                         std::collections::HashSet::new();

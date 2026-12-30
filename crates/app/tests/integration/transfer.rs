@@ -341,6 +341,7 @@ impl ForeignProjectReader for RigForeignReader {
             .map(|p| ForeignProjectInfo {
                 id: p.id.clone(),
                 prefix: Some(p.prefix.clone()),
+                prefix_aliases: Vec::new(),
                 is_local: true,
                 is_served: true,
             })
@@ -378,6 +379,8 @@ impl ForeignProjectReader for RigForeignReader {
                     .map(|o| (o.path, o.unidentified_dependencies))
                     .collect();
                 Ok(ForeignProjectSnapshot {
+                    prefix: cfg.prefix,
+                    prefix_aliases: cfg.prefix_aliases,
                     complete: snapshot.complete,
                     incomplete_paths,
                     states: cfg.workflow.states,
@@ -4369,6 +4372,7 @@ fn remote_transfer_allows_prerequisite_already_on_remote_target_or_peer() {
             Ok(vec![ForeignProjectInfo {
                 id: "studio/peer".into(),
                 prefix: Some("PER".into()),
+                prefix_aliases: Vec::new(),
                 is_local: false,
                 is_served: true,
             }])
@@ -4377,6 +4381,8 @@ fn remote_transfer_allows_prerequisite_already_on_remote_target_or_peer() {
             assert_eq!(id, "studio/peer");
             let now = jiff::Timestamp::now();
             Ok(ForeignProjectSnapshot {
+                prefix: "PER".into(),
+                prefix_aliases: Vec::new(),
                 complete: true,
                 incomplete_paths: Vec::new(),
                 states: vec!["todo".into(), "done".into()],
@@ -5594,4 +5600,121 @@ fn cancel_open_transfer_fails_closed_without_transfer_out() {
         .expect("intent should remain after failed cancel");
     assert_eq!(kept.stage, TransferStage::Written);
     assert!(kept.target_committed);
+}
+
+#[test]
+fn transfer_plan_refuses_before_writing_intent_when_prefix_migration_open() {
+    struct MigrationRunner<'a> {
+        rig: &'a TestRig,
+        from: &'a str,
+        to: &'a str,
+        migrations: PathBuf,
+    }
+    impl TransferRunner for MigrationRunner<'_> {
+        fn transfers_dir(&self) -> &Path {
+            &self.rig.transfers_dir
+        }
+        fn with_source<T>(
+            &self,
+            f: impl FnOnce(&App) -> Result<T, AppError>,
+        ) -> Result<T, AppError> {
+            let app = self
+                .rig
+                .open_app(self.from)
+                .with_migrations_dir(self.migrations.clone());
+            f(&app)
+        }
+        fn with_target<T>(
+            &self,
+            f: impl FnOnce(&App) -> Result<T, AppError>,
+        ) -> Result<T, AppError> {
+            let app = self
+                .rig
+                .open_app(self.to)
+                .with_migrations_dir(self.migrations.clone());
+            f(&app)
+        }
+    }
+
+    for blocked_side in ["src", "dst"] {
+        let mut rig = TestRig::new();
+        let src_dir = rig.add_markdown("src", "SRC", "");
+        let dst_dir = rig.add_markdown("dst", "DST", "");
+        let migrations = rig._dir.path().join("migrations");
+
+        let s1 = rig.open_app("src").add("Stay put").unwrap();
+        let _d1 = rig.open_app("dst").add("Target task").unwrap();
+        let plan = rig.plan_for("src", "dst", std::slice::from_ref(&s1.key));
+
+        let blocked_dir = if blocked_side == "src" {
+            src_dir
+        } else {
+            dst_dir
+        };
+        let cfg_path = blocked_dir.join("project.toml");
+        let blocked_app = rig
+            .open_app(blocked_side)
+            .with_migrations_dir(migrations.clone());
+        let interrupted = blocked_app
+            .rename_prefix_with_stop(
+                "REN",
+                Some(&cfg_path),
+                || {
+                    std::fs::read_to_string(&cfg_path)
+                        .map_err(|e| BackendError::Io(e.to_string()).into())
+                },
+                |body| {
+                    std::fs::write(&cfg_path, body)
+                        .map_err(|e| BackendError::Io(e.to_string()).into())
+                },
+                1_000,
+                Some(cadet_app::PrefixRenameStopPoint::AfterJournalStarted),
+            )
+            .unwrap_err();
+        assert!(
+            interrupted.to_string().contains("interrupted"),
+            "{interrupted}"
+        );
+
+        let runner = MigrationRunner {
+            rig: &rig,
+            from: "src",
+            to: "dst",
+            migrations: migrations.clone(),
+        };
+        let report = execute_transfer_plan(&runner, &plan, &TransferOptions::default(), |_| {});
+        assert!(report.moved.is_empty(), "{blocked_side}: {report:?}");
+        let failure = report
+            .failed
+            .as_ref()
+            .expect("must fail when migration open");
+        assert!(
+            failure.error.contains("interrupted prefix rename"),
+            "{blocked_side}: {}",
+            failure.error
+        );
+        let (open, unreadable) = load_all_open_transfers(&rig.transfers_dir).unwrap();
+        assert!(
+            open.is_empty(),
+            "{blocked_side}: open intents leaked: {open:?}"
+        );
+        assert!(unreadable.is_empty());
+
+        let resumed = blocked_app
+            .rename_prefix(
+                "REN",
+                Some(&cfg_path),
+                || {
+                    std::fs::read_to_string(&cfg_path)
+                        .map_err(|e| BackendError::Io(e.to_string()).into())
+                },
+                |body| {
+                    std::fs::write(&cfg_path, body)
+                        .map_err(|e| BackendError::Io(e.to_string()).into())
+                },
+                2_000,
+            )
+            .unwrap();
+        assert!(resumed.resumed, "{blocked_side}");
+    }
 }

@@ -368,3 +368,43 @@ fn observe(b: &dyn Backend, uid: &TaskUid) -> Option<Observed> {
         }
     }
 }
+
+pub fn assert_prefix_rename(b: &dyn Backend, task: Task, to_prefix: &str) {
+    assert!(
+        b.supports_prefix_rename(),
+        "expected backend to support prefix rename"
+    );
+    let from_prefix = task.key.prefix.clone();
+    let number = task.key.number;
+    let uid = task.uid.clone();
+    let updated = task.updated;
+    b.put(task.clone(), None, PutOptions::default()).unwrap();
+
+    b.check_prefix_rename(vec![uid.clone()]).unwrap();
+    let migrated = b
+        .rename_key_prefix(
+            vec![uid.clone()],
+            from_prefix.clone(),
+            to_prefix.to_string(),
+        )
+        .unwrap();
+    assert_eq!(migrated, 1);
+
+    let after = b
+        .get(uid.clone())
+        .unwrap()
+        .expect("task must remain readable");
+    assert_eq!(after.uid, uid);
+    assert_eq!(after.key, TaskKey::new(to_prefix, number));
+    assert_eq!(after.updated, updated);
+    assert_eq!(after.title, task.title);
+    assert_eq!(after.state, task.state);
+    assert_eq!(after.depends_on, task.depends_on);
+    assert_eq!(after.parent, task.parent);
+    assert_eq!(after.body, task.body);
+
+    let rerun = b
+        .rename_key_prefix(vec![uid], from_prefix, to_prefix.to_string())
+        .unwrap();
+    assert_eq!(rerun, 0, "prefix rename must be idempotent");
+}

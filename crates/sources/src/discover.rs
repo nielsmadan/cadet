@@ -84,6 +84,7 @@ fn read_source_projects(
 #[derive(Default)]
 pub struct SourcePrefixes {
     pub known: BTreeMap<String, String>,
+    pub aliases: BTreeMap<String, Vec<String>>,
     pub unchecked: Vec<String>,
     pub diagnostics: Vec<String>,
 }
@@ -103,12 +104,15 @@ pub fn source_prefixes(reg: &Registry) -> Result<SourcePrefixes, SourceError> {
         ..Default::default()
     };
     for project in projects {
-        let prefix = match reg.client_prefix(&project.id) {
-            Some(prefix) => Ok(Some(prefix.to_string())),
-            None => Registry::project_prefix_with_index(&project, index.as_ref()),
+        let entry = match reg.client_prefix(&project.id) {
+            Some(prefix) => Ok(Some((prefix.to_string(), Vec::new()))),
+            None => Registry::project_prefixes_with_index(&project, index.as_ref()),
         };
-        match prefix {
-            Ok(Some(prefix)) => {
+        match entry {
+            Ok(Some((prefix, aliases))) => {
+                if !aliases.is_empty() {
+                    prefixes.aliases.insert(project.id.clone(), aliases);
+                }
                 prefixes.known.insert(project.id, prefix);
             }
             Ok(None) => prefixes.unchecked.push(project.id),
@@ -132,7 +136,17 @@ pub fn prefix_warnings(reg: &Registry) -> Result<Vec<String>, SourceError> {
             .entry(prefix.to_ascii_lowercase())
             .or_insert_with(|| (prefix, Vec::new()))
             .1
-            .push(id);
+            .push(id.clone());
+        if let Some(aliases) = prefixes.aliases.get(&id) {
+            for alias in aliases {
+                let entry = groups
+                    .entry(alias.to_ascii_lowercase())
+                    .or_insert_with(|| (alias.clone(), Vec::new()));
+                if !entry.1.contains(&id) {
+                    entry.1.push(id.clone());
+                }
+            }
+        }
     }
     let mut warnings = prefixes.diagnostics;
     if groups.is_empty() {
@@ -140,10 +154,16 @@ pub fn prefix_warnings(reg: &Registry) -> Result<Vec<String>, SourceError> {
     }
     let index = reg.open_index_if_present().map_err(SourceError::Failed)?;
     for project in &reg.projects {
-        if let Ok(Some(prefix)) = Registry::project_prefix_with_index(project, index.as_ref())
-            && let Some((_, ids)) = groups.get_mut(&prefix.to_ascii_lowercase())
+        if let Ok(Some((prefix, aliases))) =
+            Registry::project_prefixes_with_index(project, index.as_ref())
         {
-            ids.push(project.id.clone());
+            for candidate in std::iter::once(prefix).chain(aliases) {
+                if let Some((_, ids)) = groups.get_mut(&candidate.to_ascii_lowercase())
+                    && !ids.contains(&project.id)
+                {
+                    ids.push(project.id.clone());
+                }
+            }
         }
     }
     warnings.extend(groups.into_values().filter(|(_, ids)| ids.len() > 1).map(|(prefix, ids)| {

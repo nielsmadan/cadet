@@ -133,6 +133,7 @@ impl App {
             }
             .into());
         }
+        self.check_no_open_prefix_migration()?;
         let cfg = self.backend.load_project()?;
         if prefix != cfg.prefix {
             return refused(format!(

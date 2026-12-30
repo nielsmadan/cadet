@@ -16,6 +16,7 @@ mod edit;
 mod files;
 mod key_project_lookup;
 mod pipes;
+mod prefix_rename;
 mod priorities;
 mod rebinding;
 mod remote;

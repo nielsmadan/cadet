@@ -100,6 +100,28 @@ impl Place {
         folder.write(name, text, false)
     }
 
+    pub fn check_config_writable(&self) -> io::Result<()> {
+        let (folder, name) = self.config_folder()?;
+        folder.check_writable(name)?;
+        let target = std::fs::canonicalize(&self.config).unwrap_or_else(|_| self.config.clone());
+        let dir = split(&target)?.0;
+        let probe = dir.join(format!(
+            ".cadet-prefix-probe-{}-{}.tmp",
+            std::process::id(),
+            cadet_core::TaskUid::generate().as_str()
+        ));
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.mode(0o600);
+        }
+        open.open(&probe)?;
+        let _ = std::fs::remove_file(&probe);
+        Ok(())
+    }
+
     pub(crate) fn open(&self) -> io::Result<OpenPlace> {
         let (config, config_name) = self.config_folder()?;
         let expected = self.folders.as_ref().and_then(|f| f.store.as_ref());

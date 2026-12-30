@@ -517,7 +517,7 @@ impl App {
                 == snapshot.path_filter;
             let persisted_hw = self.backend.persisted_high_water()?;
             let live_max = self
-                .max_snapshot_key_number(&cfg.prefix, &snapshot, &tasks)?
+                .max_snapshot_key_number(&cfg, &snapshot, &tasks)?
                 .unwrap_or(0);
             let index_hw = self.index.high_water(&self.project)?;
             let effective_hw = index_hw.max(live_max).max(persisted_hw.unwrap_or(0));
@@ -804,6 +804,7 @@ impl App {
         if draft.parent.is_some() {
             self.require_capability(Capability::ChangeParent)?;
         }
+        self.check_no_open_prefix_migration()?;
         let cfg = self.backend.load_project()?;
         let preview = draft.preview(&cfg, uid.clone(), Self::now());
         if !preview.priority.is_legacy() && !self.backend.supports_custom_priorities()? {
@@ -876,10 +877,22 @@ impl App {
     }
 
     fn uid_of(&self, key: &TaskKey) -> Result<TaskUid, AppError> {
-        self.index
+        if let Some(uid) = self
+            .index
             .find_by_key(&self.project, key)?
             .and_then(|summary| TaskUid::parse(&summary.uid))
-            .ok_or_else(|| AppError::NoSuchKey(key.to_string()))
+        {
+            return Ok(uid);
+        }
+        if let Some(canonical) = self.resolve_key_alias(key)?
+            && let Some(uid) = self
+                .index
+                .find_by_key(&self.project, &canonical)?
+                .and_then(|summary| TaskUid::parse(&summary.uid))
+        {
+            return Ok(uid);
+        }
+        Err(AppError::NoSuchKey(key.to_string()))
     }
 
     pub fn has_key(&self, key: &TaskKey) -> Result<bool, AppError> {
@@ -887,15 +900,32 @@ impl App {
     }
 
     pub fn can_undo(&self) -> bool {
-        if self.check_no_open_transfer_for_project().is_err() {
+        if self.check_no_open_prefix_migration().is_err()
+            || self.check_no_open_transfer_for_project().is_err()
+        {
             return false;
         }
         self.git.as_ref().is_some_and(crate::GitNet::can_undo)
     }
 
     pub fn get_cached_by_key(&self, key: &TaskKey) -> Result<Task, AppError> {
+        let uid = match self
+            .index
+            .find_by_key(&self.project, key)?
+            .and_then(|summary| TaskUid::parse(&summary.uid))
+        {
+            Some(uid) => uid,
+            None => match self.resolve_cached_key_alias(key)? {
+                Some(canonical) => self
+                    .index
+                    .find_by_key(&self.project, &canonical)?
+                    .and_then(|summary| TaskUid::parse(&summary.uid))
+                    .ok_or_else(|| AppError::NoSuchKey(key.to_string()))?,
+                None => return Err(AppError::NoSuchKey(key.to_string())),
+            },
+        };
         self.index
-            .get_cached_task(&self.project, &self.uid_of(key)?)?
+            .get_cached_task(&self.project, &uid)?
             .ok_or_else(|| AppError::NoSuchKey(key.to_string()))
     }
 
@@ -920,11 +950,12 @@ impl App {
         match_bare_uid: bool,
     ) -> Result<Task, AppError> {
         self.require_capability(Capability::ChangeDependencies)?;
-        let mut task = self.get_to_change(key)?;
-        if task.key != *key {
+        let canonical = self.canonicalize_key(key)?;
+        let mut task = self.get_to_change(&canonical)?;
+        if task.key != canonical {
             return Err(AppError::Dependency(format!(
                 "{} is being renumbered; retry after reconciliation",
-                self.display_key(key)
+                self.display_key(&canonical)
             )));
         }
         let expected = revision(&task);
@@ -1159,7 +1190,8 @@ impl App {
         }
 
         let cfg = self.backend.load_project()?;
-        let task = self.get_to_change(key)?;
+        let canonical = self.canonicalize_key(key)?;
+        let task = self.get_to_change(&canonical)?;
         if expected.is_none() && changes_are_noop(&task, &changes) {
             return Ok((task, false));
         }
@@ -1177,7 +1209,7 @@ impl App {
                 None => actual_owner.is_none(),
                 Some(owner) => actual_owner == Some(&FieldValue::Str(owner.to_string())),
             };
-            if &task.uid != uid || &task.key != key || task.state != state || !matches_owner {
+            if &task.uid != uid || task.key != canonical || task.state != state || !matches_owner {
                 return Err(AppError::ClaimConflict);
             }
             let mut next = task.clone();
@@ -1449,15 +1481,17 @@ impl App {
     }
 
     pub fn resolve_task_uids(&self, keys: &[TaskKey]) -> Result<Vec<(TaskKey, TaskUid)>, AppError> {
+        self.check_no_open_prefix_migration()?;
         let mut uids: Vec<(TaskKey, TaskUid)> = Vec::new();
         for key in keys {
-            let uid = self.uid_of(key)?;
+            let canonical = self.canonicalize_key(key)?;
+            let uid = self.uid_of(&canonical)?;
             self.check_no_open_transfer(&uid)?;
             if uids.iter().all(|(_, known)| *known != uid) {
                 if let Some(err) = self.unreadable_task_error(&uid)? {
                     return Err(err);
                 }
-                uids.push((key.clone(), uid));
+                uids.push((canonical, uid));
             }
         }
         Ok(uids)
@@ -1480,31 +1514,33 @@ impl App {
         &self,
         expected: &[(TaskKey, TaskUid)],
     ) -> Result<Vec<Task>, AppError> {
-        let mut checked: Vec<(TaskKey, TaskUid)> = Vec::with_capacity(expected.len());
+        self.check_no_open_prefix_migration()?;
+        let mut checked: Vec<(TaskKey, TaskKey, TaskUid)> = Vec::with_capacity(expected.len());
         for (key, expected_uid) in expected {
+            let canonical = self.canonicalize_key(key)?;
             let current_uid = self
                 .index
-                .find_by_key(&self.project, key)?
+                .find_by_key(&self.project, &canonical)?
                 .and_then(|summary| TaskUid::parse(&summary.uid));
             if current_uid.as_ref() != Some(expected_uid) {
                 return Err(self.key_reassigned_error(key));
             }
             self.check_no_open_transfer(expected_uid)?;
-            if checked.iter().all(|(_, known)| known != expected_uid) {
+            if checked.iter().all(|(_, _, known)| known != expected_uid) {
                 if let Some(err) = self.unreadable_task_error(expected_uid)? {
                     return Err(err);
                 }
-                checked.push((key.clone(), expected_uid.clone()));
+                checked.push((key.clone(), canonical, expected_uid.clone()));
             }
         }
-        let mut stored = self.stored(checked.iter().map(|(_, uid)| uid.clone()).collect())?;
+        let mut stored = self.stored(checked.iter().map(|(_, _, uid)| uid.clone()).collect())?;
         let mut resolved = Vec::with_capacity(checked.len());
-        for (key, expected_uid) in checked {
+        for (key, canonical, expected_uid) in checked {
             let Some(files) = stored.remove(&expected_uid) else {
                 return Err(self.key_reassigned_error(&key));
             };
             let task = self.only_file(files)?;
-            if task.uid != expected_uid || self.listed_key(&task)? != key {
+            if task.uid != expected_uid || self.listed_key(&task)? != canonical {
                 return Err(self.key_reassigned_error(&key));
             }
             resolved.push(task);
@@ -1712,7 +1748,8 @@ impl App {
         } else {
             None
         };
-        let existing = self.get_to_change(key)?;
+        let canonical = self.canonicalize_key(key)?;
+        let existing = self.get_to_change(&canonical)?;
         let was_open = !cfg.workflow.terminal.contains(&existing.state);
         let expected_rev = revision(&existing);
         let mut task = self.apply_changes_to_task_with_force(
@@ -1726,7 +1763,7 @@ impl App {
             },
             force,
         )?;
-        task.key = key.clone();
+        task.key = canonical;
         let became_terminal = terminal && cfg.workflow.terminal.contains(&task.state);
         let tasks = vec![task];
         let unblocked = if became_terminal {
@@ -1768,6 +1805,7 @@ impl App {
         on_server: bool,
     ) -> Result<DeletionReport, AppError> {
         self.require_capability(Capability::Delete)?;
+        self.check_no_open_prefix_migration()?;
         for task in tasks {
             self.check_no_open_transfer(&task.uid)?;
         }
@@ -1856,7 +1894,7 @@ impl App {
             }
         };
         let floor = self.persisted_high_water_floor(cfg)?;
-        let high_water = if task.key.prefix == cfg.prefix {
+        let high_water = if cfg.has_prefix(&task.key.prefix) {
             floor.max(task.key.number)
         } else {
             floor
@@ -1909,6 +1947,7 @@ impl App {
         edited: String,
     ) -> Result<(), AppError> {
         self.require_capability(Capability::EditRawText)?;
+        self.check_no_open_prefix_migration()?;
         self.check_no_open_transfer(&original.uid)?;
         let cfg = self.backend.load_project()?;
         let live_task = self.backend.get(original.uid.clone())?;
@@ -2150,7 +2189,7 @@ impl App {
             let filter = self.backend.load_project()?.task_path_filter()?;
             let excluded: Vec<String> = undo
                 .paths()
-                .filter(|path| !filter.matches(path))
+                .filter(|path| *path != "project.toml" && !filter.matches(path))
                 .map(str::to_owned)
                 .collect();
             if !excluded.is_empty() {
@@ -2216,15 +2255,19 @@ impl App {
             }
         }
         drop(_parent_lock);
+        if undo.restored_file("project.toml").is_some() {
+            self.pop_completed_prefix_rename_for_git_commit(&change.id);
+        }
         self.clear_cached_dependency_snapshot();
         Ok(change)
     }
 
-    fn plan_undo(
+    pub(crate) fn plan_undo(
         &self,
         force: bool,
         check_hierarchy: bool,
     ) -> Result<(&crate::GitNet, Undo), AppError> {
+        self.check_no_open_prefix_migration()?;
         self.check_no_open_transfer_for_project()?;
         let Some(git) = &self.git else {
             return Err(BackendError::Unsupported {
@@ -2232,18 +2275,125 @@ impl App {
             }
             .into());
         };
-        let cfg = self.backend.load_project()?;
-        let filter = cfg.task_path_filter()?;
+        let current_cfg = self.backend.load_project()?;
+        let filter = current_cfg.task_path_filter()?;
         let undo = git.plan_undo_filtered(force, Some(&filter))?;
         if check_hierarchy {
             self.check_undo_hierarchy(&undo)?;
         }
         if !force {
+            let effective_cfg = restored_project_config(&undo)?;
+            let cfg = effective_cfg.as_ref().unwrap_or(&current_cfg);
             check_restored_states(&undo, &cfg.workflow.states)?;
             check_restored_priorities(&undo, &cfg.priorities)?;
+            check_restored_prefixes(&undo, &cfg.prefix)?;
+            if let Some(restored_cfg) = &effective_cfg
+                && restored_cfg.prefix != current_cfg.prefix
+            {
+                self.check_undo_prefix_config_change(&undo, &current_cfg, restored_cfg)?;
+            }
         }
         Ok((git, undo))
     }
+
+    fn check_undo_prefix_config_change(
+        &self,
+        undo: &Undo,
+        current_cfg: &ProjectConfig,
+        restored_cfg: &ProjectConfig,
+    ) -> Result<(), AppError> {
+        let restored_uids: BTreeSet<TaskUid> = undo
+            .files()
+            .filter_map(|(next, _)| front_value(next, "uid").and_then(|s| TaskUid::parse(&s)))
+            .collect();
+        let listed = self.index.list_tasks(&self.project, true, &[])?;
+        let mut stranded: Vec<TaskKey> = listed
+            .into_iter()
+            .filter(|t| {
+                t.key.prefix == current_cfg.prefix
+                    && TaskUid::parse(&t.uid).is_none_or(|uid| !restored_uids.contains(&uid))
+            })
+            .map(|t| t.key)
+            .collect();
+        if !stranded.is_empty() {
+            stranded.sort();
+            return Err(AppError::UndeclaredPrefix {
+                tasks: stranded,
+                prefix: current_cfg.prefix.clone(),
+            });
+        }
+        if !restored_cfg.prefix_aliases.contains(&current_cfg.prefix) {
+            let transfers = self.backend.list_transfers()?;
+            if let Some((path, reason)) = transfers.malformed.first() {
+                return Err(AppError::Refused(format!(
+                    "malformed transfer record `{path}` ({reason}) — repair it before undoing"
+                )));
+            }
+            if let Some(rec) = transfers
+                .records
+                .iter()
+                .find(|r| r.from_key.prefix == current_cfg.prefix)
+            {
+                return Err(AppError::Refused(format!(
+                    "undo would drop prefix `{}` while transfer record `{}` still uses it — run `cadet project prefix rename {} {}` instead",
+                    current_cfg.prefix,
+                    rec.from_key,
+                    crate::shell_quote_arg(&restored_cfg.prefix),
+                    crate::shell_quote_arg(&self.project),
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn restored_project_config(undo: &Undo) -> Result<Option<ProjectConfig>, AppError> {
+    let Some(bytes) = undo.restored_file("project.toml") else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(bytes).map_err(|e| {
+        AppError::Refused(format!(
+            "undo would restore invalid UTF-8 in project.toml ({e}) — nothing was changed"
+        ))
+    })?;
+    let cfg = ProjectConfig::parse(text).map_err(|e| {
+        AppError::Refused(format!(
+            "undo would restore an invalid project.toml ({e}) — nothing was changed"
+        ))
+    })?;
+    Ok(Some(cfg))
+}
+
+fn check_restored_prefixes(undo: &Undo, expected_prefix: &str) -> Result<(), AppError> {
+    check_restored_prefixes_files(undo.files(), expected_prefix)
+}
+
+pub(crate) fn check_restored_prefixes_files<'a>(
+    files: impl Iterator<Item = (Option<&'a [u8]>, Option<&'a [u8]>)>,
+    expected_prefix: &str,
+) -> Result<(), AppError> {
+    let mut stranded = files.filter_map(|(next, now)| {
+        let key = TaskKey::parse(&front_value(next, "key")?)?;
+        if key.prefix == expected_prefix {
+            return None;
+        }
+        if front_value(now, "key")
+            .and_then(|raw| TaskKey::parse(&raw))
+            .is_some_and(|current| current.prefix == key.prefix)
+        {
+            return None;
+        }
+        Some(key)
+    });
+    let Some(first) = stranded.next() else {
+        return Ok(());
+    };
+    let prefix = first.prefix.clone();
+    let mut tasks: Vec<TaskKey> = std::iter::once(first)
+        .chain(stranded.filter(|k| k.prefix == prefix))
+        .collect();
+    tasks.sort();
+    Err(AppError::UndeclaredPrefix { tasks, prefix })
 }
 
 // `project state rename` and `rm` change the workflow, which is not in the history.

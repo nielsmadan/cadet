@@ -512,6 +512,21 @@ pub(crate) fn prepare(
     Ok(Some(TaskChange::edit(base, after, options)))
 }
 
+fn alias_key_for_candidate(candidate: &ProjectSnapshot, key: &TaskKey) -> Option<TaskKey> {
+    candidate
+        .remote
+        .as_ref()
+        .and_then(|r| r.names.prefix())
+        .is_none()
+        .then(|| {
+            candidate
+                .config
+                .as_ref()
+                .and_then(|c| c.resolve_alias_key(key))
+        })
+        .flatten()
+}
+
 fn link_for_candidate(candidate: &ProjectSnapshot, uid: TaskUid) -> DependencyLink {
     match relationships::origin(candidate) {
         relationships::Origin::Local => DependencyLink::local(uid),
@@ -573,14 +588,16 @@ fn resolve_local_dependency_link(
         {
             return None;
         }
+        let alias = alias_key_for_candidate(candidate, &key);
         let matches: Vec<_> = candidate
             .tasks
             .iter()
             .filter(|row| {
                 key == row.summary.key
+                    || alias.as_ref() == Some(&row.summary.key)
                     || TaskUid::parse(&row.summary.uid)
                         .and_then(|uid| candidate.remote.as_ref()?.queue.task(&uid))
-                        .is_some_and(|task| key == task.key)
+                        .is_some_and(|task| key == task.key || alias.as_ref() == Some(&task.key))
             })
             .collect();
         if let [row] = matches.as_slice() {
@@ -596,21 +613,32 @@ fn resolve_local_dependency_link(
     let prefix_owners: Vec<_> = model
         .projects()
         .filter(|candidate| {
-            let effective_prefix = candidate
-                .remote
-                .as_ref()
-                .and_then(|r| r.names.prefix())
-                .or_else(|| candidate.config.as_ref().map(|c| c.prefix.as_str()));
-            effective_prefix.is_some_and(|p| p.eq_ignore_ascii_case(&key.prefix))
+            if let Some(display_prefix) = candidate.remote.as_ref().and_then(|r| r.names.prefix()) {
+                display_prefix.eq_ignore_ascii_case(&key.prefix)
+            } else {
+                candidate
+                    .config
+                    .as_ref()
+                    .is_some_and(|c| c.has_prefix_ignore_case(&key.prefix))
+            }
         })
         .collect();
     if prefix_owners.len() > 1 {
         return None;
     }
+    let key = &key;
     let matches: Vec<_> = model
         .projects()
-        .flat_map(|candidate| candidate.tasks.iter().map(move |row| (candidate, row)))
-        .filter(|(_, row)| row.summary.key == key)
+        .flat_map(|candidate| {
+            let alias = alias_key_for_candidate(candidate, key);
+            candidate
+                .tasks
+                .iter()
+                .filter(move |row| {
+                    &row.summary.key == key || alias.as_ref() == Some(&row.summary.key)
+                })
+                .map(move |row| (candidate, row))
+        })
         .collect();
     let [(candidate, row)] = matches.as_slice() else {
         return None;
@@ -649,11 +677,15 @@ fn resolve_link(
             uid.as_ref()
                 .is_some_and(|uid| uid.as_str() == row.summary.uid)
                 || key.as_ref().is_some_and(|key| {
+                    let alias = alias_key_for_candidate(candidate, key);
                     key.number != 0
                         && (key == &row.summary.key
+                            || alias.as_ref() == Some(&row.summary.key)
                             || TaskUid::parse(&row.summary.uid)
                                 .and_then(|uid| candidate.remote.as_ref()?.queue.task(&uid))
-                                .is_some_and(|task| key == &task.key))
+                                .is_some_and(|task| {
+                                    key == &task.key || alias.as_ref() == Some(&task.key)
+                                }))
                 })
         })
         .collect();
@@ -865,4 +897,374 @@ pub(crate) fn detail_links(
             .cloned(),
     );
     (dependencies, hierarchy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prefs::ThemeMode;
+    use crate::remote::{RemoteState, SourceSnapshot};
+    use crate::service::{CadetService, TaskQueue};
+    use cadet_app::TaskDraft;
+    use cadet_core::{BackendError, ProjectConfig};
+    use cadet_registry::{BackendKind, CadetSource, Project, ProjectRename, Registry};
+    use cadet_sources::ProjectNames;
+    use std::collections::HashSet;
+
+    fn project_toml(id: &str, name: &str, prefix: &str, aliases: &[&str]) -> String {
+        let aliases_line = if aliases.is_empty() {
+            String::new()
+        } else {
+            let quoted: Vec<String> = aliases.iter().map(|a| format!("\"{a}\"")).collect();
+            format!("prefix_aliases = [{}]\n", quoted.join(", "))
+        };
+        format!(
+            "[project]\nid = \"{id}\"\nname = \"{name}\"\nprefix = \"{prefix}\"\n{aliases_line}\n[workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+        )
+    }
+
+    fn remote_snapshot(
+        reg: &Registry,
+        full_id: &str,
+        server_prefix: &str,
+        aliases: &[&str],
+        today: Date,
+    ) -> (ProjectSnapshot, Task) {
+        let remote_id = full_id.split_once('/').unwrap().1;
+        let names = ProjectNames::new(reg, full_id);
+        let mut cfg =
+            ProjectConfig::parse(&project_toml(remote_id, remote_id, server_prefix, aliases))
+                .unwrap();
+        names.display_config(&mut cfg);
+        let project = Project {
+            id: full_id.into(),
+            path: None,
+            place: None,
+            backend: BackendKind::Remote,
+            url: Some("http://127.0.0.1:9999".into()),
+            remote_project: Some(remote_id.into()),
+            token_env: None,
+            source: Some("studio".into()),
+            dirs: Vec::new(),
+        };
+        let uid = TaskUid::generate();
+        let mut task = TaskDraft {
+            title: format!("{remote_id} task"),
+            ..Default::default()
+        }
+        .preview(&cfg, uid, Timestamp::now());
+        task.key = TaskKey::new(server_prefix, 1);
+        let shown_key = names.client_key(&task.key).into_owned();
+        let row = build_task_row(
+            &project,
+            &cfg,
+            remote_id,
+            task_summary(&task, shown_key),
+            &BTreeMap::new(),
+            &today.to_string(),
+        );
+        let snapshot = ProjectSnapshot {
+            project,
+            config: Some(cfg),
+            tasks: vec![row],
+            warnings: Vec::new(),
+            error: None,
+            lock_busy: false,
+            pending_adoption: 0,
+            earliest_pending_since_ms: None,
+            can_undo: false,
+            reconciled_clean: true,
+            known_paths: HashSet::new(),
+            db_stamp: None,
+            md_stamp: None,
+            remote: Some(RemoteState {
+                queue: TaskQueue::Unsupported,
+                names,
+                synced_ms: Some(1_000),
+                listed: true,
+                storage: None,
+                problem: None,
+            }),
+        };
+        (snapshot, task)
+    }
+
+    #[test]
+    fn prepare_dependency_and_parent_resolve_old_prefix_aliases_and_preserve_display_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let alpha_dir = root.join("alpha");
+        let beta_dir = root.join("beta");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::create_dir_all(&beta_dir).unwrap();
+
+        let alpha_cfg_path = alpha_dir.join("project.toml");
+        std::fs::write(&alpha_cfg_path, project_toml("alpha", "Alpha", "OLD", &[])).unwrap();
+        std::fs::write(
+            beta_dir.join("project.toml"),
+            project_toml("beta", "Beta", "BET", &[]),
+        )
+        .unwrap();
+
+        let studio_source = CadetSource {
+            url: "http://127.0.0.1:9999".into(),
+            projects: None,
+            exclude: Vec::new(),
+            token_env: None,
+            renames: BTreeMap::from([(
+                "work".into(),
+                ProjectRename {
+                    prefix: Some("SWORK".into()),
+                    name: None,
+                },
+            )]),
+        };
+        let mut reg = Registry::load_from(home.clone()).unwrap();
+        reg.upsert_project(Project {
+            id: "alpha".into(),
+            path: Some(alpha_dir.clone()),
+            place: None,
+            backend: BackendKind::Markdown,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            source: None,
+            dirs: Vec::new(),
+        });
+        reg.upsert_project(Project {
+            id: "beta".into(),
+            path: Some(beta_dir.clone()),
+            place: None,
+            backend: BackendKind::Markdown,
+            url: None,
+            remote_project: None,
+            token_env: None,
+            source: None,
+            dirs: Vec::new(),
+        });
+        reg.put_source("studio", &studio_source, false).unwrap();
+        reg.put_rename(
+            "studio/work",
+            &ProjectRename {
+                prefix: Some("SWORK".into()),
+                name: None,
+            },
+        )
+        .unwrap();
+        reg.save().unwrap();
+
+        let reg = Registry::load_existing(home.clone()).unwrap();
+        let alpha_uid = {
+            let proj = reg.find("alpha").unwrap();
+            let lock = reg.lock_tasks(proj, |_| {}).unwrap();
+            let app = reg.open_local_app(proj, &lock).unwrap();
+            let t1 = app.add("Alpha task").unwrap();
+            app.rename_prefix(
+                "NEW",
+                Some(&alpha_cfg_path),
+                || {
+                    std::fs::read_to_string(&alpha_cfg_path)
+                        .map_err(|e| BackendError::Io(e.to_string()).into())
+                },
+                |body| {
+                    std::fs::write(&alpha_cfg_path, body)
+                        .map_err(|e| BackendError::Io(e.to_string()).into())
+                },
+                1_000,
+            )
+            .unwrap();
+            t1.uid
+        };
+        let beta_uid = {
+            let proj = reg.find("beta").unwrap();
+            let lock = reg.lock_tasks(proj, |_| {}).unwrap();
+            let app = reg.open_local_app(proj, &lock).unwrap();
+            app.add("Beta task").unwrap().uid
+        };
+
+        let today = Date::constant(2026, 12, 30);
+        let now = Timestamp::now();
+        let (plain_snap, plain_task) =
+            remote_snapshot(&reg, "studio/plain", "SRV", &["SROLD"], today);
+        let (work_snap, work_task) =
+            remote_snapshot(&reg, "studio/work", "SRV2", &["OVOLD"], today);
+
+        let svc = CadetService::new(home.clone());
+        let mut ws = svc.load_workspace(today);
+        ws.sources = vec![SourceSnapshot {
+            name: "studio".into(),
+            config: Ok(studio_source),
+            synced_ms: Some(1_000),
+            server_version: None,
+            hidden: Vec::new(),
+            warnings: Vec::new(),
+        }];
+        ws.projects.push(plain_snap);
+        ws.projects.push(work_snap);
+
+        let mut model = AppModel::new(home, ThemeMode::System);
+        model.apply_workspace_snapshot(1, ws);
+
+        for target in ["OLD-1", "alpha/OLD-1"] {
+            let mut add_cmd = WorkerCommand::AddDependency {
+                project_id: "beta".into(),
+                uid: beta_uid.as_str().into(),
+                target: target.into(),
+                target_project: None,
+                detail_generation: 1,
+                project_generation: 1,
+                today,
+            };
+            let change = prepare(&model, &mut add_cmd, None, today, now)
+                .unwrap()
+                .expect("alias dependency must prepare");
+            assert_eq!(change.task().depends_on, vec![alpha_uid.as_str()]);
+
+            let mut rm_cmd = WorkerCommand::RemoveDependency {
+                project_id: "beta".into(),
+                uid: beta_uid.as_str().into(),
+                target: target.into(),
+                exact_stored: false,
+                target_project: None,
+                detail_generation: 2,
+                project_generation: 2,
+                today,
+            };
+            let removed = prepare(&model, &mut rm_cmd, Some(change.task().clone()), today, now)
+                .unwrap()
+                .expect("alias dependency removal must prepare");
+            assert!(removed.task().depends_on.is_empty());
+        }
+
+        for target in ["OLD-1", "alpha/OLD-1"] {
+            let mut parent_cmd = WorkerCommand::SetParent {
+                project_id: "beta".into(),
+                uid: beta_uid.as_str().into(),
+                expected_parent: None,
+                target: Some(target.into()),
+                target_project: None,
+                detail_generation: 3,
+                project_generation: 3,
+                today,
+            };
+            let change = prepare(&model, &mut parent_cmd, None, today, now)
+                .unwrap()
+                .expect("alias parent must prepare");
+            assert_eq!(change.task().parent, Some(alpha_uid.clone()));
+        }
+
+        let expected_plain_link = format!("source:studio/{}", plain_task.uid.as_str());
+        for target in ["SROLD-1", "studio/plain/SROLD-1"] {
+            let mut add_cmd = WorkerCommand::AddDependency {
+                project_id: "beta".into(),
+                uid: beta_uid.as_str().into(),
+                target: target.into(),
+                target_project: None,
+                detail_generation: 4,
+                project_generation: 4,
+                today,
+            };
+            let change = prepare(&model, &mut add_cmd, None, today, now)
+                .unwrap()
+                .expect("remote alias dependency must prepare");
+            assert_eq!(change.task().depends_on, vec![expected_plain_link.clone()]);
+        }
+
+        let expected_work_link = format!("source:studio/{}", work_task.uid.as_str());
+        for target in ["SWORK-1", "studio/work/SWORK-1"] {
+            let mut add_cmd = WorkerCommand::AddDependency {
+                project_id: "beta".into(),
+                uid: beta_uid.as_str().into(),
+                target: target.into(),
+                target_project: None,
+                detail_generation: 5,
+                project_generation: 5,
+                today,
+            };
+            let change = prepare(&model, &mut add_cmd, None, today, now)
+                .unwrap()
+                .expect("client display override must prepare");
+            assert_eq!(change.task().depends_on, vec![expected_work_link.clone()]);
+        }
+        for target in ["OVOLD-1", "studio/work/OVOLD-1"] {
+            let mut add_cmd = WorkerCommand::AddDependency {
+                project_id: "beta".into(),
+                uid: beta_uid.as_str().into(),
+                target: target.into(),
+                target_project: None,
+                detail_generation: 6,
+                project_generation: 6,
+                today,
+            };
+            assert!(
+                prepare(&model, &mut add_cmd, None, today, now)
+                    .unwrap()
+                    .is_none(),
+                "server alias `{target}` must not bypass client display override"
+            );
+        }
+
+        for target in ["SROLD-1", "studio/plain/SROLD-1"] {
+            let mut parent_cmd = WorkerCommand::SetParent {
+                project_id: "studio/work".into(),
+                uid: work_task.uid.as_str().into(),
+                expected_parent: None,
+                target: Some(target.into()),
+                target_project: None,
+                detail_generation: 7,
+                project_generation: 7,
+                today,
+            };
+            let change = prepare(&model, &mut parent_cmd, Some(work_task.clone()), today, now)
+                .unwrap()
+                .expect("remote sibling alias parent must prepare");
+            assert_eq!(change.task().parent, Some(plain_task.uid.clone()));
+        }
+        let mut override_parent = WorkerCommand::SetParent {
+            project_id: "studio/plain".into(),
+            uid: plain_task.uid.as_str().into(),
+            expected_parent: None,
+            target: Some("SWORK-1".into()),
+            target_project: None,
+            detail_generation: 8,
+            project_generation: 8,
+            today,
+        };
+        let override_change = prepare(
+            &model,
+            &mut override_parent,
+            Some(plain_task.clone()),
+            today,
+            now,
+        )
+        .unwrap()
+        .expect("client display override parent must prepare");
+        assert_eq!(override_change.task().parent, Some(work_task.uid.clone()));
+
+        for target in ["OVOLD-1", "studio/work/OVOLD-1"] {
+            let mut bypassed_parent = WorkerCommand::SetParent {
+                project_id: "studio/plain".into(),
+                uid: plain_task.uid.as_str().into(),
+                expected_parent: None,
+                target: Some(target.into()),
+                target_project: None,
+                detail_generation: 9,
+                project_generation: 9,
+                today,
+            };
+            assert!(
+                prepare(
+                    &model,
+                    &mut bypassed_parent,
+                    Some(plain_task.clone()),
+                    today,
+                    now,
+                )
+                .is_err(),
+                "server alias `{target}` must not bypass client display override in resolve_link"
+            );
+        }
+    }
 }

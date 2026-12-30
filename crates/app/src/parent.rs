@@ -355,8 +355,9 @@ impl App {
         if !self.backend.supports_parent()? {
             return Err(BackendError::Refused(UNSUPPORTED_PARENT_MESSAGE.into()).into());
         }
-        let task = self.get_to_change(key)?;
-        if task.key != *key {
+        let canonical = self.canonicalize_key(key)?;
+        let task = self.get_to_change(&canonical)?;
+        if task.key != canonical {
             return Err(AppError::Refused(format!(
                 "{} is being renumbered; retry after reconciliation",
                 self.display_key(key)

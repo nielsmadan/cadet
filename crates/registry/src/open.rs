@@ -45,13 +45,13 @@ impl Registry {
             .map_err(|e| format!("cannot open {}: {e}", path.display()))
     }
 
-    pub fn project_prefix_with_index(
+    pub fn project_prefixes_with_index(
         project: &Project,
         index: Option<&SqliteIndex>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<(String, Vec<String>)>, String> {
         match project.backend {
             BackendKind::Markdown | BackendKind::LocalDb => load_project_config(project)
-                .map(|(cfg, _)| Some(cfg.prefix))
+                .map(|(cfg, _)| Some((cfg.prefix, cfg.prefix_aliases)))
                 .map_err(|e| format!("project `{}`: {e}", project.id)),
             BackendKind::Remote => {
                 let Some(index) = index else {
@@ -64,10 +64,18 @@ impl Registry {
                     return Ok(None);
                 };
                 ProjectConfig::parse(&raw)
-                    .map(|cfg| Some(cfg.prefix))
+                    .map(|cfg| Some((cfg.prefix, cfg.prefix_aliases)))
                     .map_err(|e| format!("project `{}` cached config: {e}", project.id))
             }
         }
+    }
+
+    pub fn project_prefix_with_index(
+        project: &Project,
+        index: Option<&SqliteIndex>,
+    ) -> Result<Option<String>, String> {
+        Self::project_prefixes_with_index(project, index)
+            .map(|found| found.map(|(prefix, _)| prefix))
     }
 
     pub fn project_prefix(&self, project: &Project) -> Result<Option<String>, String> {
@@ -108,8 +116,11 @@ impl Registry {
             .iter()
             .filter(|p| p.source.is_none() && Some(p.id.as_str()) != exclude_project_id)
         {
-            match Self::project_prefix_with_index(p, index.as_ref()) {
-                Ok(Some(existing)) if existing.eq_ignore_ascii_case(wanted) => {
+            match Self::project_prefixes_with_index(p, index.as_ref()) {
+                Ok(Some((existing, aliases)))
+                    if existing.eq_ignore_ascii_case(wanted)
+                        || aliases.iter().any(|a| a.eq_ignore_ascii_case(wanted)) =>
+                {
                     owner = Some(p.id.clone());
                     break;
                 }
@@ -139,14 +150,17 @@ impl Registry {
             }
         };
         for p in self.projects.iter().filter(|p| p.source.is_none()) {
-            match Self::project_prefix_with_index(p, index.as_ref()) {
-                Ok(Some(prefix)) => {
-                    let key = prefix.to_ascii_lowercase();
-                    by_prefix
-                        .entry(key)
-                        .or_insert_with(|| (prefix, Vec::new()))
-                        .1
-                        .push(p.id.clone());
+            match Self::project_prefixes_with_index(p, index.as_ref()) {
+                Ok(Some((prefix, aliases))) => {
+                    for candidate in std::iter::once(prefix).chain(aliases) {
+                        let key = candidate.to_ascii_lowercase();
+                        let entry = by_prefix
+                            .entry(key)
+                            .or_insert_with(|| (candidate, Vec::new()));
+                        if !entry.1.contains(&p.id) {
+                            entry.1.push(p.id.clone());
+                        }
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => errors.push(e),
@@ -198,7 +212,8 @@ impl Registry {
             None,
             project.id.clone(),
         )
-        .with_transfers_dir(self.root.join("transfers"));
+        .with_transfers_dir(self.root.join("transfers"))
+        .with_migrations_dir(self.root.join("migrations"));
         Ok(Some(self.with_local_peers(app)))
     }
 
@@ -272,7 +287,8 @@ impl Registry {
             backend.store_id()?.as_deref(),
         )?;
         Ok(App::new(backend, index, git, project.id.clone())
-            .with_transfers_dir(self.root.join("transfers")))
+            .with_transfers_dir(self.root.join("transfers"))
+            .with_migrations_dir(self.root.join("migrations")))
     }
 }
 
@@ -330,16 +346,18 @@ impl ForeignProjectReader for RegistryForeignReader {
             .iter()
             .filter(|p| p.source.is_none() && p.backend != BackendKind::Remote)
             .map(|p| {
-                let prefix = match &index {
+                let (prefix, prefix_aliases) = match &index {
                     Some(index) => index
                         .cached_project_config(&p.id)?
                         .and_then(|toml| ProjectConfig::parse(&toml).ok())
-                        .map(|config| config.prefix),
-                    None => None,
+                        .map(|config| (Some(config.prefix), config.prefix_aliases))
+                        .unwrap_or((None, Vec::new())),
+                    None => (None, Vec::new()),
                 };
                 Ok(ForeignProjectInfo {
                     id: p.id.clone(),
                     prefix,
+                    prefix_aliases,
                     is_local: true,
                     is_served: self.is_project_served(&p.id),
                 })
@@ -363,12 +381,16 @@ impl ForeignProjectReader for RegistryForeignReader {
                     .served
                     .as_ref()
                     .is_none_or(|served| served.contains(&p.id));
-                let prefix = Registry::project_prefix_with_index(p, index.as_ref())
-                    .ok()
-                    .flatten();
+                let (prefix, prefix_aliases) =
+                    Registry::project_prefixes_with_index(p, index.as_ref())
+                        .ok()
+                        .flatten()
+                        .map(|(prefix, aliases)| (Some(prefix), aliases))
+                        .unwrap_or((None, Vec::new()));
                 ForeignProjectInfo {
                     id: p.id.clone(),
                     prefix,
+                    prefix_aliases,
                     is_local,
                     is_served,
                 }
@@ -429,6 +451,8 @@ impl ForeignProjectReader for RegistryForeignReader {
             .collect();
         let transfers = backend.list_transfers()?.records;
         Ok(ForeignProjectSnapshot {
+            prefix: cfg.prefix,
+            prefix_aliases: cfg.prefix_aliases,
             complete: snapshot.complete,
             incomplete_paths,
             states: cfg.workflow.states,

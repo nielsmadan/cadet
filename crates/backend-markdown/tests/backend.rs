@@ -1541,6 +1541,7 @@ fn fs_backend_satisfies_the_conformance_suite() {
     assert_delete_removes_the_task(&b, task("Deletable"));
     assert_scan_detects_a_change(&b, task("Changeable"));
     assert_default_put_carries_the_task_forward(&b, task("Carried forward"));
+    assert_prefix_rename(&b, task("Prefix rename"), "REN");
 }
 
 #[cfg(unix)]

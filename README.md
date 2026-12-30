@@ -75,7 +75,9 @@ a title (see [Naming a task](docs/configuration.md#naming-a-task)). The first pr
 the default; `cadet project use <id>` changes it, `--project <id>` pins a single command to one
 project, `CADET_PROJECT` sets the current project, and `cadet project dirs <id> --add <dir>` selects
 a project whenever Cadet runs inside that directory. Each project in a Cadet home uses its own key
-prefix (pass `--prefix` to `cadet project add` if the derived prefix is already taken).
+prefix (pass `--prefix` to `cadet project add` if the derived prefix is already taken, or change a
+local project's prefix later with `cadet project prefix rename <NEW>` and reverse it with
+`cadet project prefix undo` while keeping old keys working as lasting aliases).
 
 Run `cadet --help` or `cadet <command> --help` for every command and flag.
 

@@ -987,6 +987,7 @@ fn read_source_for_transfer(
     let mut stderr = Vec::new();
     let res = (|| -> Result<LockedSourcePreflight, Box<dyn std::error::Error>> {
         let app = open_app_with_remote(reg, source, &lock, None, &mut stderr)?;
+        app.check_no_open_prefix_migration()?;
         let report = app.reconcile(now)?;
         collect_reconcile_warnings(&report, &mut stderr);
         collect_warnings(&app, &mut stderr);
@@ -1024,8 +1025,12 @@ fn read_source_for_transfer(
         let mut parsed_keys: Vec<TaskKey> = Vec::with_capacity(raw_keys.len());
         let mut candidate_live_keys: Vec<TaskKey> = Vec::new();
         for raw in raw_keys {
-            let candidate_key =
-                crate::lookup::parse_key_refusing_titles(raw, &src_cfg.prefix, &summaries)?;
+            let candidate_key = crate::lookup::parse_key_refusing_titles(
+                raw,
+                &src_cfg.prefix,
+                &src_cfg.prefix_aliases,
+                &summaries,
+            )?;
             if summary_by_key.contains_key(&candidate_key) {
                 candidate_live_keys.push(candidate_key.clone());
             }
@@ -1215,7 +1220,12 @@ fn read_source_for_transfer(
                 continue;
             }
 
-            if let Some(&rec) = transfer_by_key.get(&candidate_key) {
+            let transfer_rec = transfer_by_key.get(&candidate_key).copied().or_else(|| {
+                src_cfg
+                    .resolve_alias_key(&candidate_key)
+                    .and_then(|canonical| transfer_by_key.get(&canonical).copied())
+            });
+            if let Some(rec) = transfer_rec {
                 if seen_uids.insert(rec.uid.clone()) {
                     items.push(LockedSourceItem::PendingTransferRecord(rec.clone()));
                 }
@@ -1411,6 +1421,7 @@ fn read_target_config(
     let mut stderr = Vec::new();
     let res = (|| -> Result<TargetPreflight, Box<dyn std::error::Error>> {
         let app = open_app_with_remote(reg, target, &lock, remote, &mut stderr)?;
+        app.check_no_open_prefix_migration()?;
         let report = app.reconcile(now)?;
         collect_reconcile_warnings(&report, &mut stderr);
         collect_warnings(&app, &mut stderr);
@@ -1458,6 +1469,7 @@ fn run_cancel(
 
     struct CancelSourceState {
         prefix: String,
+        prefix_aliases: Vec<String>,
         summaries: Vec<cadet_store_sqlite::TaskSummary>,
         records: Vec<TransferRecord>,
     }
@@ -1472,6 +1484,7 @@ fn run_cancel(
             let records = app.list_transfers()?.records;
             Ok(CancelSourceState {
                 prefix: cfg.prefix,
+                prefix_aliases: cfg.prefix_aliases,
                 summaries,
                 records,
             })
@@ -1482,11 +1495,18 @@ fn run_cancel(
     })();
 
     let source_missing = source.path.as_deref().is_some_and(|p| !p.exists());
-    let (src_prefix, summaries, finished_transfers, source_open_err) = match source_state_res {
-        Ok(state) => (Some(state.prefix), state.summaries, state.records, None),
-        Err(err) if source_missing => (None, Vec::new(), Vec::new(), Some(err)),
-        Err(err) => return Err(err),
-    };
+    let (src_prefix, src_aliases, summaries, finished_transfers, source_open_err) =
+        match source_state_res {
+            Ok(state) => (
+                Some(state.prefix),
+                state.prefix_aliases,
+                state.summaries,
+                state.records,
+                None,
+            ),
+            Err(err) if source_missing => (None, Vec::new(), Vec::new(), Vec::new(), Some(err)),
+            Err(err) => return Err(err),
+        };
 
     let mut matched: Vec<OpenTransfer> = Vec::new();
     let mut matched_batches: Vec<OpenTransferBatch> = Vec::new();
@@ -1495,7 +1515,8 @@ fn run_cancel(
     for raw in raw_keys {
         let key_str = match src_prefix.as_deref() {
             Some(prefix) => {
-                crate::lookup::parse_key_refusing_titles(raw, prefix, &summaries)?.to_string()
+                crate::lookup::parse_key_refusing_titles(raw, prefix, &src_aliases, &summaries)?
+                    .to_string()
             }
             None => TaskKey::parse(raw.trim())
                 .map(|k| k.to_string())
