@@ -18,12 +18,27 @@ pub struct TaskEligibility {
 pub struct ForeignProjectInfo {
     pub id: String,
     pub prefix: Option<String>,
+    pub prefix_aliases: Vec<String>,
     pub is_local: bool,
     pub is_served: bool,
 }
 
+impl ForeignProjectInfo {
+    pub fn has_prefix_ignore_case(&self, prefix: &str) -> bool {
+        self.prefix
+            .as_deref()
+            .is_some_and(|pref| pref.eq_ignore_ascii_case(prefix))
+            || self
+                .prefix_aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(prefix))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ForeignProjectSnapshot {
+    pub prefix: String,
+    pub prefix_aliases: Vec<String>,
     pub complete: bool,
     pub incomplete_paths: Vec<String>,
     pub states: Vec<String>,
@@ -40,6 +55,19 @@ pub struct ForeignProjectSnapshot {
 }
 
 impl ForeignProjectSnapshot {
+    pub fn resolve_alias_key(&self, key: &TaskKey) -> Option<TaskKey> {
+        (!self.prefix.is_empty() && self.prefix_aliases.iter().any(|alias| alias == &key.prefix))
+            .then(|| TaskKey::new(self.prefix.clone(), key.number))
+    }
+
+    pub fn has_prefix_ignore_case(&self, prefix: &str) -> bool {
+        (!self.prefix.is_empty() && self.prefix.eq_ignore_ascii_case(prefix))
+            || self
+                .prefix_aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(prefix))
+    }
+
     pub fn incomplete_suffix(&self) -> String {
         if self.incomplete_paths.is_empty() {
             String::new()
@@ -596,6 +624,8 @@ impl App {
                                 (|| -> Result<ForeignProjectSnapshot, AppError> {
                                     if !self.index.has_synced_project(project_id)? {
                                         return Ok(ForeignProjectSnapshot {
+                                            prefix: String::new(),
+                                            prefix_aliases: Vec::new(),
                                             complete: true,
                                             incomplete_paths: Vec::new(),
                                             states: Vec::new(),
@@ -622,6 +652,8 @@ impl App {
                                     let cfg = ProjectConfig::parse(&toml_src)?;
                                     let tasks = self.index.list_cached_tasks(project_id)?;
                                     Ok(ForeignProjectSnapshot {
+                                        prefix: cfg.prefix,
+                                        prefix_aliases: cfg.prefix_aliases,
                                         complete: true,
                                         incomplete_paths: Vec::new(),
                                         states: cfg.workflow.states,
@@ -1585,8 +1617,11 @@ impl App {
         require_live: bool,
         allow_remote: bool,
     ) -> Result<DependencyLink, AppError> {
-        match self.get_by_key(key) {
-            Ok(task) if task.key == *key => Ok(DependencyLink::local(task.uid)),
+        let cfg = self.backend.load_project()?;
+        let canonical = self.canonicalize_key(key)?;
+        let alias = cfg.resolve_alias_key(key);
+        match self.get_by_key(&canonical) {
+            Ok(task) if task.key == canonical => Ok(DependencyLink::local(task.uid)),
             Ok(_) => Err(AppError::Dependency(format!(
                 "{} is being renumbered; retry after reconciliation",
                 self.display_key(key)
@@ -1609,7 +1644,7 @@ impl App {
                     .list_transfers()?
                     .records
                     .into_iter()
-                    .find(|r| r.from_key == *key)
+                    .find(|r| r.from_key == *key || alias.as_ref() == Some(&r.from_key))
                 {
                     if allow_remote
                         && let Some(reader) = &self.foreign_reader
@@ -1620,10 +1655,7 @@ impl App {
                     }
                     return Ok(DependencyLink::local(rec.uid));
                 }
-                if !key
-                    .prefix
-                    .eq_ignore_ascii_case(&self.backend.load_project()?.prefix)
-                {
+                if !cfg.has_prefix_ignore_case(&key.prefix) {
                     return self.foreign_dependency_link_target_by_key(
                         key,
                         require_live,
@@ -1738,8 +1770,11 @@ impl App {
         allow_remote: bool,
     ) -> Result<DependencyLink, AppError> {
         if project_id == self.project {
-            return match self.get_by_key(key) {
-                Ok(task) if task.key == *key => Ok(DependencyLink::local(task.uid)),
+            let cfg = self.backend.load_project()?;
+            let canonical = self.canonicalize_key(key)?;
+            let alias = cfg.resolve_alias_key(key);
+            return match self.get_by_key(&canonical) {
+                Ok(task) if task.key == canonical => Ok(DependencyLink::local(task.uid)),
                 Ok(_) => Err(AppError::Dependency(format!(
                     "{} is being renumbered; retry after reconciliation",
                     self.display_key(key)
@@ -1762,7 +1797,7 @@ impl App {
                         .list_transfers()?
                         .records
                         .into_iter()
-                        .find(|r| r.from_key == *key)
+                        .find(|r| r.from_key == *key || alias.as_ref() == Some(&r.from_key))
                     {
                         if allow_remote
                             && let Some(reader) = &self.foreign_reader
@@ -1839,19 +1874,38 @@ impl App {
             )));
         }
         let server_key = reader.server_key(&resolved_id, key, &snap.tasks)?;
-        let key = &server_key;
-        let matching: Vec<&Task> = snap.tasks.iter().filter(|t| t.key == *key).collect();
+        let alias = snap.resolve_alias_key(&server_key);
+        let matches_key = |candidate: &TaskKey| {
+            *candidate == server_key
+                || alias
+                    .as_ref()
+                    .is_some_and(|canonical| candidate == canonical)
+        };
+        let matching: Vec<&Task> = snap.tasks.iter().filter(|t| matches_key(&t.key)).collect();
         match matching.as_slice() {
             [task] => Ok(DependencyLink::new(authority, task.uid.clone())),
             [] => {
-                if let Some(rec) = snap.transfers.iter().find(|r| r.from_key == *key).cloned() {
+                if let Some(rec) = snap
+                    .transfers
+                    .iter()
+                    .find(|r| r.from_key == server_key)
+                    .or_else(|| snap.transfers.iter().find(|r| matches_key(&r.from_key)))
+                    .cloned()
+                {
                     if !require_live {
                         return Ok(DependencyLink::new(authority, rec.uid));
                     }
                     let followed = self.follow_transfer_record(rec)?;
                     return self.dependency_link_from_transfer(&followed, &authority, allow_remote);
                 }
-                if let Some(lookup) = reader.lookup_transfer(&resolved_id, key)? {
+                let remote_lookup = match reader.lookup_transfer(&resolved_id, &server_key)? {
+                    Some(found) => Some(found),
+                    None => match &alias {
+                        Some(canonical) => reader.lookup_transfer(&resolved_id, canonical)?,
+                        None => None,
+                    },
+                };
+                if let Some(lookup) = remote_lookup {
                     let resolved = if authority.is_local() {
                         self.resolved_from_remote_lookup(&resolved_id, lookup)
                     } else {
@@ -1866,7 +1920,10 @@ impl App {
                     .tasks
                     .iter()
                     .find(|t| {
-                        t.key.number == key.number && t.key.prefix.eq_ignore_ascii_case(&key.prefix)
+                        t.key.number == server_key.number
+                            && (t.key.prefix.eq_ignore_ascii_case(&server_key.prefix)
+                                || (snap.has_prefix_ignore_case(&server_key.prefix)
+                                    && t.key.prefix == snap.prefix))
                     })
                     .map(|t| {
                         format!(
@@ -1903,9 +1960,7 @@ impl App {
             .filter(|p| {
                 (is_source || p.is_local)
                     && p.id != self.project
-                    && p.prefix
-                        .as_deref()
-                        .is_some_and(|pref| pref.eq_ignore_ascii_case(&key.prefix))
+                    && p.has_prefix_ignore_case(&key.prefix)
             })
             .cloned()
             .collect();
@@ -1926,7 +1981,15 @@ impl App {
                         snap.incomplete_suffix()
                     )));
                 }
-                let exact: Vec<&Task> = snap.tasks.iter().filter(|t| t.key == *key).collect();
+                let server_key = reader.server_key(&only.id, key, &snap.tasks)?;
+                let alias = snap.resolve_alias_key(&server_key);
+                let matches_key = |candidate: &TaskKey| {
+                    *candidate == server_key
+                        || alias
+                            .as_ref()
+                            .is_some_and(|canonical| candidate == canonical)
+                };
+                let exact: Vec<&Task> = snap.tasks.iter().filter(|t| matches_key(&t.key)).collect();
                 if let [task] = exact.as_slice() {
                     return Ok(DependencyLink::local(task.uid.clone()));
                 }
@@ -1936,7 +1999,13 @@ impl App {
                         only.id
                     )));
                 }
-                if let Some(rec) = snap.transfers.iter().find(|r| r.from_key == *key).cloned() {
+                if let Some(rec) = snap
+                    .transfers
+                    .iter()
+                    .find(|r| r.from_key == server_key)
+                    .or_else(|| snap.transfers.iter().find(|r| matches_key(&r.from_key)))
+                    .cloned()
+                {
                     if !require_live {
                         return Ok(DependencyLink::local(rec.uid));
                     }
@@ -1947,7 +2016,14 @@ impl App {
                         allow_remote,
                     );
                 }
-                if let Some(lookup) = reader.lookup_transfer(&only.id, key)? {
+                let remote_lookup = match reader.lookup_transfer(&only.id, &server_key)? {
+                    Some(found) => Some(found),
+                    None => match &alias {
+                        Some(canonical) => reader.lookup_transfer(&only.id, canonical)?,
+                        None => None,
+                    },
+                };
+                if let Some(lookup) = remote_lookup {
                     let resolved = self.resolved_from_remote_lookup(&only.id, lookup);
                     if !require_live {
                         return Ok(DependencyLink::local(resolved.uid));
@@ -1962,9 +2038,12 @@ impl App {
                     .tasks
                     .iter()
                     .find(|t| {
-                        t.key.number == key.number && t.key.prefix.eq_ignore_ascii_case(&key.prefix)
+                        t.key.number == server_key.number
+                            && (t.key.prefix.eq_ignore_ascii_case(&server_key.prefix)
+                                || (snap.has_prefix_ignore_case(&server_key.prefix)
+                                    && t.key.prefix == snap.prefix))
                     })
-                    .map(|t| format!("; did you mean {}?", t.key))
+                    .map(|t| format!("; did you mean {}?", reader.display_key(&only.id, &t.key)))
                     .unwrap_or_default();
                 Err(AppError::Dependency(format!(
                     "no task with key {key} in project `{}`{ci}",
@@ -1987,12 +2066,9 @@ impl App {
                     )));
                 }
                 if !allow_remote
-                    && let Some(remote) = others.iter().find(|p| {
-                        !p.is_local
-                            && p.prefix
-                                .as_deref()
-                                .is_some_and(|pref| pref.eq_ignore_ascii_case(&key.prefix))
-                    })
+                    && let Some(remote) = others
+                        .iter()
+                        .find(|p| !p.is_local && p.has_prefix_ignore_case(&key.prefix))
                 {
                     return Err(AppError::Dependency(format!(
                         "cannot depend on `{}` ({key}): prerequisites must be in a local project on this machine",
@@ -2442,12 +2518,15 @@ mod source_tests {
             peers: vec![ForeignProjectInfo {
                 id: "studio/bet".into(),
                 prefix: Some("BET".into()),
+                prefix_aliases: Vec::new(),
                 is_local: false,
                 is_served: true,
             }],
             snaps: BTreeMap::from([(
                 "studio/bet".into(),
                 ForeignProjectSnapshot {
+                    prefix: "BET".into(),
+                    prefix_aliases: Vec::new(),
                     complete: true,
                     incomplete_paths: Vec::new(),
                     states: vec!["todo".into(), "done".into()],
@@ -2533,12 +2612,14 @@ mod source_tests {
                 ForeignProjectInfo {
                     id: "studio/bet".into(),
                     prefix: Some("BET".into()),
+                    prefix_aliases: Vec::new(),
                     is_local: false,
                     is_served: true,
                 },
                 ForeignProjectInfo {
                     id: "studio/gam".into(),
                     prefix: Some("GAM".into()),
+                    prefix_aliases: Vec::new(),
                     is_local: false,
                     is_served: true,
                 },
@@ -2647,12 +2728,15 @@ mod source_tests {
             peers: vec![ForeignProjectInfo {
                 id: "studio/alf".into(),
                 prefix: Some("ALF".into()),
+                prefix_aliases: Vec::new(),
                 is_local: false,
                 is_served: true,
             }],
             snaps: BTreeMap::from([(
                 "studio/alf".into(),
                 ForeignProjectSnapshot {
+                    prefix: "ALF".into(),
+                    prefix_aliases: Vec::new(),
                     complete: true,
                     incomplete_paths: Vec::new(),
                     states: vec!["todo".into(), "done".into()],
@@ -2686,12 +2770,15 @@ mod source_tests {
             peers: vec![ForeignProjectInfo {
                 id: "studio/alf".into(),
                 prefix: Some("ALF".into()),
+                prefix_aliases: Vec::new(),
                 is_local: false,
                 is_served: true,
             }],
             snaps: BTreeMap::from([(
                 "studio/alf".into(),
                 ForeignProjectSnapshot {
+                    prefix: "ALF".into(),
+                    prefix_aliases: Vec::new(),
                     complete: true,
                     incomplete_paths: Vec::new(),
                     states: vec!["todo".into(), "done".into()],
@@ -2787,12 +2874,15 @@ mod source_tests {
             peers: vec![ForeignProjectInfo {
                 id: "studio/bet2".into(),
                 prefix: Some("BET".into()),
+                prefix_aliases: Vec::new(),
                 is_local: false,
                 is_served: true,
             }],
             snaps: BTreeMap::from([(
                 "studio/bet2".into(),
                 ForeignProjectSnapshot {
+                    prefix: "BET".into(),
+                    prefix_aliases: Vec::new(),
                     complete: true,
                     incomplete_paths: Vec::new(),
                     states: vec!["todo".into(), "done".into()],
@@ -2850,12 +2940,15 @@ mod source_tests {
             peers: vec![ForeignProjectInfo {
                 id: "studio/bet".into(),
                 prefix: Some("BET".into()),
+                prefix_aliases: Vec::new(),
                 is_local: false,
                 is_served: true,
             }],
             snaps: BTreeMap::from([(
                 "studio/bet".into(),
                 ForeignProjectSnapshot {
+                    prefix: "BET".into(),
+                    prefix_aliases: Vec::new(),
                     complete: false,
                     incomplete_paths: Vec::new(),
                     states: vec!["todo".into(), "done".into()],
@@ -3025,6 +3118,7 @@ mod source_tests {
                 Ok(vec![ForeignProjectInfo {
                     id: "studio/work".into(),
                     prefix: Some("WRK".into()),
+                    prefix_aliases: Vec::new(),
                     is_local: false,
                     is_served: true,
                 }]),
@@ -3032,6 +3126,8 @@ mod source_tests {
             snaps: BTreeMap::from([(
                 "studio/work".into(),
                 Ok(ForeignProjectSnapshot {
+                    prefix: "WRK".into(),
+                    prefix_aliases: Vec::new(),
                     complete: true,
                     incomplete_paths: Vec::new(),
                     states: vec!["todo".into(), "done".into()],
@@ -3138,6 +3234,8 @@ mod source_tests {
 
     fn empty_peer_snapshot() -> ForeignProjectSnapshot {
         ForeignProjectSnapshot {
+            prefix: String::new(),
+            prefix_aliases: Vec::new(),
             complete: true,
             incomplete_paths: Vec::new(),
             states: vec!["todo".into(), "done".into()],
@@ -3227,6 +3325,7 @@ mod source_tests {
         ForeignProjectInfo {
             id: id.into(),
             prefix: Some(prefix.into()),
+            prefix_aliases: Vec::new(),
             is_local: true,
             is_served: true,
         }
@@ -3236,6 +3335,7 @@ mod source_tests {
         ForeignProjectInfo {
             id: id.into(),
             prefix: Some(prefix.into()),
+            prefix_aliases: Vec::new(),
             is_local: true,
             is_served: false,
         }

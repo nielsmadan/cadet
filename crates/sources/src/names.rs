@@ -307,7 +307,7 @@ impl ProjectNames {
         }
         match keys {
             Some(keys) => Ok(keys.is_original(key)),
-            None => Ok(key.prefix == app.load_cached_project()?.prefix || app.has_key(key)?),
+            None => Ok(app.load_cached_project()?.has_prefix(&key.prefix) || app.has_key(key)?),
         }
     }
 
@@ -376,8 +376,7 @@ impl ProjectNames {
             Some(prefix) => prefix.eq_ignore_ascii_case(&key.prefix),
             None => {
                 app.load_cached_project()?
-                    .prefix
-                    .eq_ignore_ascii_case(&key.prefix)
+                    .has_prefix_ignore_case(&key.prefix)
                     || app.has_key(key)?
             }
         };
@@ -390,10 +389,10 @@ impl ProjectNames {
             .into_iter()
             .filter(|project| {
                 project.id != self.id
-                    && self
-                        .prefix_for(&project.id)
-                        .or(project.prefix.as_deref())
-                        .is_some_and(|p| p.eq_ignore_ascii_case(&key.prefix))
+                    && match self.prefix_for(&project.id) {
+                        Some(prefix) => prefix.eq_ignore_ascii_case(&key.prefix),
+                        None => project.has_prefix_ignore_case(&key.prefix),
+                    }
             })
             .map(|project| project.id)
             .collect();

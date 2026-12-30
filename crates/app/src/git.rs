@@ -268,6 +268,10 @@ impl Undo {
     pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
         self.restore.keys().map(String::as_str)
     }
+
+    pub(crate) fn restored_file(&self, path: &str) -> Option<&[u8]> {
+        bytes_of(self.restore.get(path))
+    }
 }
 
 pub(crate) fn bytes_of(content: Option<&Option<Content>>) -> Option<&[u8]> {
@@ -1345,7 +1349,7 @@ impl GitNet {
         if let Some(filter) = filter {
             let excluded: Vec<String> = before
                 .keys()
-                .filter(|path| !filter.matches(path))
+                .filter(|path| path.as_str() != "project.toml" && !filter.matches(path))
                 .cloned()
                 .collect();
             if !excluded.is_empty() {

@@ -263,6 +263,8 @@ fn empty_peer_snapshot() -> ForeignProjectSnapshot {
     ForeignProjectSnapshot {
         complete: true,
         incomplete_paths: Vec::new(),
+        prefix: String::new(),
+        prefix_aliases: Vec::new(),
         states: vec!["todo".into(), "done".into()],
         terminal: vec!["done".into()],
         priorities: cadet_core::Priorities::default(),
@@ -971,6 +973,7 @@ fn plain_note_converted_to_task_enforces_dependency_and_peer_subtask_checks() {
         peers: vec![ForeignProjectInfo {
             id: "secret-peer".into(),
             prefix: Some("SEC".into()),
+            prefix_aliases: Vec::new(),
             is_local: true,
             is_served: false,
         }],
@@ -1025,6 +1028,7 @@ fn redacts_unadopted_notes_and_unserved_or_errored_peers() {
         peers: vec![ForeignProjectInfo {
             id: "secret-internal-project".into(),
             prefix: Some("SEC".into()),
+            prefix_aliases: Vec::new(),
             is_local: true,
             is_served: false,
         }],
@@ -1060,6 +1064,7 @@ fn redacts_unadopted_notes_and_unserved_or_errored_peers() {
         peers: vec![ForeignProjectInfo {
             id: "served-broken".into(),
             prefix: Some("SRV".into()),
+            prefix_aliases: Vec::new(),
             is_local: true,
             is_served: true,
         }],
@@ -1084,6 +1089,7 @@ fn redacts_unadopted_notes_and_unserved_or_errored_peers() {
         peers: vec![ForeignProjectInfo {
             id: "hidden-incomplete".into(),
             prefix: Some("HID".into()),
+            prefix_aliases: Vec::new(),
             is_local: true,
             is_served: false,
         }],
@@ -1107,6 +1113,7 @@ fn redacts_unadopted_notes_and_unserved_or_errored_peers() {
         peers: vec![ForeignProjectInfo {
             id: "served-incomplete".into(),
             prefix: Some("SRV".into()),
+            prefix_aliases: Vec::new(),
             is_local: true,
             is_served: true,
         }],
@@ -1155,6 +1162,7 @@ fn refuses_parent_cycle_peer_errors_without_leaking_paths_or_unserved_names() {
         peers: vec![ForeignProjectInfo {
             id: "hidden-cycle-peer".into(),
             prefix: Some("HID".into()),
+            prefix_aliases: Vec::new(),
             is_local: true,
             is_served: false,
         }],
@@ -1172,6 +1180,7 @@ fn refuses_parent_cycle_peer_errors_without_leaking_paths_or_unserved_names() {
         peers: vec![ForeignProjectInfo {
             id: "served-cycle-peer".into(),
             prefix: Some("SRV".into()),
+            prefix_aliases: Vec::new(),
             is_local: true,
             is_served: true,
         }],
@@ -1548,6 +1557,7 @@ fn preview_remote_undo_marks_transient_peer_unavailable_as_unavailable_without_t
         peers: vec![ForeignProjectInfo {
             id: "base".into(),
             prefix: Some("BAS".into()),
+            prefix_aliases: Vec::new(),
             is_local: true,
             is_served: true,
         }],
@@ -1597,6 +1607,7 @@ fn preview_remote_undo_refuses_real_peer_dependency_after_transient_unavailable(
         peers: vec![ForeignProjectInfo {
             id: "base".into(),
             prefix: Some("BAS".into()),
+            prefix_aliases: Vec::new(),
             is_local: true,
             is_served: true,
         }],

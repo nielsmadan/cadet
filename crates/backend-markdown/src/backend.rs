@@ -1463,7 +1463,7 @@ impl Backend for MarkdownBackend {
                 return Err(BackendError::RevisionMismatch);
             };
             let current = self.read_high_water_file()?.unwrap_or(0);
-            if existing.key.prefix == prefix
+            if cfg.has_prefix(&existing.key.prefix)
                 && existing.key.number > current
                 && self
                     .write_high_water_file_locked(existing.key.number)
@@ -2291,6 +2291,103 @@ impl Backend for MarkdownBackend {
             }
         }
         Ok(revision(&task))
+    }
+
+    fn supports_prefix_rename(&self) -> bool {
+        true
+    }
+
+    fn check_prefix_rename(&self, uids: Vec<TaskUid>) -> Result<(), BackendError> {
+        let (cfg, filter) = self.load_project_with_filter()?;
+        let mut probe_dirs = BTreeSet::new();
+        probe_dirs.insert(self.root.clone());
+        let project_toml = self.root.join("project.toml");
+        if let Ok(target) = std::fs::canonicalize(&project_toml)
+            && let Some(parent) = target.parent()
+        {
+            probe_dirs.insert(parent.to_path_buf());
+        }
+        for uid in uids {
+            let path = self
+                .path_for_with(&uid, &cfg, &filter)?
+                .ok_or(BackendError::NotFound)?;
+            let (target, raw) = Self::read_existing(&path)?;
+            if has_ambiguous_keys(&raw, &["uid", "key"]) {
+                return Err(BackendError::Malformed {
+                    path: path.display().to_string(),
+                    reason: "duplicate or quoted `uid` or `key` in frontmatter".into(),
+                });
+            }
+            if let Some(parent) = target.parent() {
+                probe_dirs.insert(parent.to_path_buf());
+            }
+        }
+        for dir in probe_dirs {
+            let probe = dir.join(format!(
+                ".cadet-prefix-probe-{}-{}.tmp",
+                std::process::id(),
+                TaskUid::generate().as_str()
+            ));
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+            open.open(&probe)
+                .map_err(|e| Self::io_write_path(&dir, e))?;
+            let _ = std::fs::remove_file(&probe);
+        }
+        Ok(())
+    }
+
+    fn rename_key_prefix(
+        &self,
+        uids: Vec<TaskUid>,
+        from_prefix: String,
+        to_prefix: String,
+    ) -> Result<usize, BackendError> {
+        let (cfg, filter) = self.load_project_with_filter()?;
+        let mut migrated = 0usize;
+        for uid in uids {
+            let path = self
+                .path_for_with(&uid, &cfg, &filter)?
+                .ok_or(BackendError::NotFound)?;
+            let (target, raw) = Self::read_existing(&path)?;
+            let (task, _) = self
+                .parse_task_with_config(&path, &raw, &cfg)?
+                .ok_or(BackendError::NotFound)?;
+            if task.uid != uid {
+                return Err(BackendError::RevisionMismatch);
+            }
+            if task.key.prefix == to_prefix {
+                continue;
+            }
+            if task.key.prefix != from_prefix {
+                return Err(BackendError::Refused(format!(
+                    "task {} has unexpected prefix `{}` (expected `{from_prefix}`)",
+                    task.key, task.key.prefix
+                )));
+            }
+            if has_ambiguous_keys(&raw, &["uid", "key"]) {
+                return Err(BackendError::Malformed {
+                    path: path.display().to_string(),
+                    reason: "duplicate or quoted `uid` or `key` in frontmatter".into(),
+                });
+            }
+            let new_key = TaskKey::new(to_prefix.clone(), task.key.number);
+            let spliced = splice(&raw, &[("key", Some(new_key.to_string()))]);
+            match self.parse_task_with_config(&path, &spliced, &cfg)? {
+                Some((parsed, _)) if parsed.uid == uid && parsed.key == new_key => {}
+                _ => {
+                    return Err(BackendError::Malformed {
+                        path: path.display().to_string(),
+                        reason: format!("could not update key to {new_key}"),
+                    });
+                }
+            }
+            self.write_atomic_checked(&path, &target, raw.as_bytes(), &spliced)?;
+            migrated += 1;
+        }
+        Ok(migrated)
     }
 }
 

@@ -619,6 +619,27 @@ pub trait Backend {
     fn capabilities(&self) -> SourceCapabilities {
         SourceCapabilities::read_only()
     }
+
+    fn supports_prefix_rename(&self) -> bool {
+        false
+    }
+
+    fn check_prefix_rename(&self, _uids: Vec<TaskUid>) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported {
+            capability: "renaming a project's prefix".into(),
+        })
+    }
+
+    fn rename_key_prefix(
+        &self,
+        _uids: Vec<TaskUid>,
+        _from_prefix: String,
+        _to_prefix: String,
+    ) -> Result<usize, BackendError> {
+        Err(BackendError::Unsupported {
+            capability: "renaming a project's prefix".into(),
+        })
+    }
 }
 
 #[cfg(test)]

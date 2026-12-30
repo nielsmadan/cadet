@@ -7,6 +7,7 @@ pub mod git;
 pub mod outbox;
 mod parent;
 mod pending;
+pub mod prefix;
 pub mod reconcile;
 mod remote_undo;
 pub mod serve;
@@ -21,6 +22,7 @@ pub use dependency::{
 pub use draft::Draft;
 pub use git::*;
 pub use parent::*;
+pub use prefix::*;
 pub use reconcile::*;
 pub use remote_undo::{RemoteUndoPreview, RemoteUndoRefusal};
 pub use serve::ClientWrite;

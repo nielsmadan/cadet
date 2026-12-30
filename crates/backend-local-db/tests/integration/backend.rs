@@ -78,6 +78,7 @@ fn local_db_satisfies_the_conformance_suite() {
     conformance::assert_delete_removes_the_task(&b, task(3, "delete me"));
     conformance::assert_scan_detects_a_change(&b, task(4, "watch me"));
     conformance::assert_default_put_carries_the_task_forward(&b, task(5, "carried forward"));
+    conformance::assert_prefix_rename(&b, task(6, "prefix rename"), "REN");
 }
 
 #[test]

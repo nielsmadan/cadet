@@ -4,7 +4,8 @@ use crate::git::{
 };
 use crate::reconcile::{App, AppError};
 use crate::write::{
-    UndoneTask, check_restored_priorities_files, check_restored_states_files, key_in, undone_task,
+    UndoneTask, check_restored_prefixes_files, check_restored_priorities_files,
+    check_restored_states_files, key_in, undone_task,
 };
 use cadet_backend_markdown::parse_frontmatter;
 use cadet_core::{BackendError, ChangeSet, Priority, Task, TaskKey, TaskPathFilter, TaskUid};
@@ -48,6 +49,8 @@ pub enum RemoteUndoRefusal {
     IncompleteScan,
     #[error("cannot undo while a task transfer is in progress for this project")]
     OpenTransfer,
+    #[error("cannot undo while a prefix rename is in progress for this project")]
+    OpenPrefixMigration,
     #[error("{0}")]
     InterveningEdit(String),
     #[error("{0}")]
@@ -60,6 +63,8 @@ pub enum RemoteUndoRefusal {
     UndeclaredState(String),
     #[error("{0}")]
     UndeclaredPriority(String),
+    #[error("{0}")]
+    UndeclaredPrefix(String),
     #[error("{0}")]
     Hierarchy(String),
     #[error("{0}")]
@@ -617,6 +622,14 @@ impl App {
                 ),
             });
         }
+        if let Err(err) = self.check_no_open_prefix_migration() {
+            return Err(match err {
+                AppError::Refused(_) => RemoteUndoRefusal::OpenPrefixMigration,
+                _ => RemoteUndoRefusal::Unavailable(
+                    "prefix migration state could not be verified for undo".into(),
+                ),
+            });
+        }
         if self.scan_incomplete() {
             return Err(RemoteUndoRefusal::IncompleteScan);
         }
@@ -766,7 +779,7 @@ impl App {
                 }
             }
             for restored_key in restored_keys {
-                let reserved = restored_key.prefix == cfg.prefix
+                let reserved = cfg.has_prefix(&restored_key.prefix)
                     && self
                         .index
                         .is_key_reserved(&self.project, restored_key.number)
@@ -783,6 +796,8 @@ impl App {
             }
         }
 
+        check_restored_prefixes_files(inspection.files(), &cfg.prefix)
+            .map_err(|err| RemoteUndoRefusal::UndeclaredPrefix(err.to_string()))?;
         check_restored_states_files(inspection.files(), &cfg.workflow.states)
             .map_err(|err| RemoteUndoRefusal::UndeclaredState(err.to_string()))?;
         check_restored_priorities_files(inspection.files(), &cfg.priorities)

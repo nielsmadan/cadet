@@ -161,9 +161,10 @@ The high-water mark is stored per project in the index and only ever rises. Mark
 persist it beside `project.toml` in `high-water.toml` ([storage.md](storage.md#high-water-mark)),
 and `local-db` projects persist it in `meta.high_water` inside the project database
 ([storage.md](storage.md#local-db-backend)). Each snapshot raises it to the highest live key with
-the project's prefix, the backend's persisted high-water mark, and the highest key recorded in the
-project's transfer log (`transferred/<KEY>.toml` or local-db `transfers`), so an index rebuild
-never mints a key that is live, was transferred out, or was previously issued and deleted.
+the project's prefix or any kept `prefix_aliases`, the backend's persisted high-water mark, and
+the highest key recorded under those prefixes in the project's transfer log
+(`transferred/<KEY>.toml` or local-db `transfers`), so an index rebuild never mints a key that is
+live, was transferred out, or was previously issued and deleted.
 
 ## Running out of key numbers
 

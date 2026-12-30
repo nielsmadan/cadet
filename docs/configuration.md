@@ -15,6 +15,8 @@ declares.
 - [Project config: `project.toml`](#project-config-projecttoml)
 - [Due dates and defaults](#due-dates-and-defaults)
 - [Changing a workflow](#changing-a-workflow)
+- [Changing priorities](#changing-priorities)
+- [Renaming a project prefix](#renaming-a-project-prefix)
 
 ## Cadet home
 
@@ -39,6 +41,7 @@ command-line tools such as `git` and `gh` keep files a user edits by hand.
 | `index.db` | The index and offline read cache for all projects ([storage.md](storage.md#index)) | Yes — rebuilt from the backends (keep it when restoring an older backup so newer issued key numbers stay reserved) |
 | `locks/` | Per-project and `parent-links` lock files and wait queues ([storage.md](storage.md#git-safety-net)) | No while Cadet is running: deleting it lets a second command in |
 | `unrecorded/` | Notes about changes the git safety net could not record, while its repository cannot be written to ([storage.md](storage.md#changes-that-were-not-recorded)) | Yes, but `undo` may then take back an older change |
+| `migrations/` | Durable prefix-rename journals and undo history per local project ([Renaming a project prefix](#renaming-a-project-prefix)) | No, while a rename is open or undoable |
 | `repos/<id>.git`, `repos/by-source/` | Git safety net per Markdown project folder ([storage.md](storage.md#git-safety-net)) | Yes, but `undo` history goes with it |
 | `projects/<id>.db`, `projects/<id>.toml` | Default location of a local-db project | No: this is the project's data |
 | `desktop.toml` | Desktop UI preferences (optional) | No, if you want to keep UI settings |
@@ -424,7 +427,7 @@ A command that takes a task acts on the one you named, or fails and changes noth
 
 | You type | Meaning |
 |---|---|
-| `DEMO-12` | The task with exactly this key. Without `--project`, resolves in the current project if `DEMO` is its own prefix or it holds a transfer record for `DEMO-12`; otherwise selects the single other local or cached remote/source project with prefix `DEMO` (even from a folder with no project). `demo-12` is refused, and the error names `DEMO-12`. |
+| `DEMO-12` | The task with exactly this key, or a kept old-prefix alias in `[project] prefix_aliases`. Without `--project`, resolves in the current project if `DEMO` is its own prefix, one of its aliases, or it holds a transfer record for `DEMO-12`; otherwise selects the single other local or cached remote/source project with prefix or alias `DEMO` (even from a folder with no project). `demo-12` is refused, and the error names `DEMO-12`. |
 | `work/DEMO-12` or `studio/work/DEMO-12` | Explicitly selects `work` (or `studio/work`) and resolves `DEMO-12` there. Refused if `--project` names another project. |
 | `12` | The key number 12 under the current project's own prefix, never a title. |
 | `DEMO-`, `DEMO-12:`, `OTHER-3 x` | Refused: text that starts like a key is never matched against titles. |
@@ -484,14 +487,17 @@ values = ["s", "m", "l"]
 required = false
 ```
 
-- **`[project] prefix`** forms the keys (`WORK-12`). It is trimmed and must not be empty.
+- **`[project] prefix`** and **`[project] prefix_aliases`** form the keys (`WORK-12`). `prefix` is trimmed and must not be empty.
   `cadet project add` derives it from the first four ASCII letters and digits of the id,
-  uppercased, unless `--prefix` is given. Creating a new project or changing an existing
-  project's prefix refuses a prefix already used (case-insensitively) by another project of this
+  uppercased, unless `--prefix` is given. Creating a new project or renaming an existing
+  project's prefix refuses any prefix already used (case-insensitively) as an active prefix or alias by another project of this
   Cadet home, including the known prefixes of visible source projects on this client.
-  `cadet doctor` reports shared prefixes. Changing it later leaves existing tasks on the old
-  prefix, which `validate_task` / `validate_task_edit` then rejects on write
-  ([limitations.md](limitations.md#configuration-and-commands)).
+  `cadet doctor` reports shared prefixes. Use `cadet project prefix rename` to change a project's
+  prefix without stranding existing tasks ([Renaming a project prefix](#renaming-a-project-prefix));
+  editing `prefix` by hand still leaves existing tasks on the old prefix
+  ([limitations.md](limitations.md#configuration-and-commands)). `prefix_aliases` lists previous
+  prefixes kept by `cadet project prefix rename` so old keys continue to resolve across commands,
+  transfers, and index rebuilds.
 - **`[tasks]`** *(optional, Markdown backend)*: `include` and `exclude` lists of `/`‑separated glob patterns relative to the project folder ([storage.md](storage.md#which-files-are-tasks)). Omitting `include` (or setting `include = []`) includes all `.md` files; exclusions always win over inclusions. Malformed patterns (empty, absolute, `..`, trailing `/`, backslashes, or invalid glob syntax) fail to load and name `project.toml`. The legacy `match` key is accepted and ignored for compatibility with existing configurations. Filtered files stay untouched on disk and disappear from task lists; removing the filter brings them back with their original `uid` and `key`. Creating a new task refuses if the top-level `<slug>.md` filename is filtered out by `[tasks]`.
 - **`[workflow]`**: `states` in display order (`cadet ls` groups by it); `initial` for new
   tasks; `terminal` states are hidden from `cadet ls` unless `--all` or `--state` is given.
@@ -613,3 +619,39 @@ standalone servers; configured servers refuse remote config edits). `cadet undo`
 changes to `project.toml`, so after `rename` or `rm --move-to` it refuses to put tasks on a priority
 the project no longer has; declare the priority again first (or pass `--force` as the message says)
 to undo the move.
+
+## Renaming a project prefix
+
+Use `cadet project prefix show|rename|undo` to change a local project's actual key prefix without
+stranding existing tasks:
+
+```bash
+cadet project prefix show [id]
+cadet project prefix rename <NEW_PREFIX> [id]
+cadet project prefix undo [id]
+```
+
+- **Local stores only**: works on `markdown` and `local-db` projects. Remote and source projects
+  refuse prefix rename and undo — run the command on the machine that stores the project. Client
+  display overrides (`cadet source rename <source>/<project> --prefix <prefix>`) are separate and
+  only change how keys are shown on that client without changing the project's stored prefix or
+  tasks.
+- **Stable identity and lasting aliases**: every existing task keeps its `uid`, numeric key
+  number, relationships (`depends_on`, `parent`), filename, and `updated` timestamp; only its key
+  prefix changes, and the old prefix is appended to `[project] prefix_aliases` in `project.toml`.
+  Old keys keep working in `show`, `set`, `mv`, `done`, `rm`, `claim`, `release`, `edit`,
+  `depends`, `parent`, `tree`, and `transfer` (bare, `<project>/<key>`, and `--project`), and
+  survive deleting and rebuilding `index.db`. Future task numbering continues above all live and
+  transferred numbers across both the active prefix and its aliases.
+- **Avoiding partial migrations**: Cadet checks for prefix collisions (against other projects'
+  active prefixes and aliases as well as intra-project live keys and transfer records), open
+  transfers, unreadable or incomplete files, duplicate task copies, and writability before writing
+  any task or config change.
+- **Recovery and undo**: a durable journal under `<cadet home>/migrations/` tracks an in-flight
+  rename so normal writes, transfers, `project rm`, and workflow/priority config edits stop cleanly
+  if a rename is interrupted. `cadet doctor` reports an open rename with commands to either finish
+  it (`cadet project prefix rename <NEW> <id>`) or roll it back (`cadet project prefix undo <id>`).
+  After completion, `cadet project prefix undo` reverses the last rename (on both `markdown` and
+  `local-db`, preserving later edits to existing tasks, and refusing if new tasks or transfers were
+  created under the new prefix). On `markdown`, a freshly completed prefix rename is also recorded
+  in one Git safety-net commit (including `project.toml`), so plain `cadet undo` reverts it too.

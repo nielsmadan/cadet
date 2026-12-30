@@ -230,6 +230,10 @@ rewrites it when the stored value is already at least the current mark.
   inline, and `state` quoted when its spelling would otherwise be changed by reading it back.
 - Adoption and renumbering follow the same rules: they change the identity keys they are about and
   leave every other value as it is.
+- `cadet project prefix rename` splices only the `key:` line of each migrated Markdown task file
+  (keeping `updated`, comments, unknown keys, body, and filename intact) and updates `[project]
+  prefix` and `prefix_aliases` in `project.toml`. On `local-db`, all matching task keys update in
+  a single SQLite transaction before `project.toml` is replaced.
 - Prerequisites are stored by stable identity: bare ULIDs for tasks on the same machine or server,
   `source:<source>/<uid>` for a local task depending on a configured source, and
   `remote:<project>/<uid>` for a local task depending on a standalone remote project. A relation
@@ -375,7 +379,8 @@ do not conflict and stay untouched.
   and `*~` when it is created. Its `info/attributes` turns off line-ending and other conversions.
 - After a command writes, Cadet commits exactly the files it wrote (author `cadet`), never
   `add --all`, so the user's other notes never enter the history. `cadet edit` commits the file
-  after the editor exits.
+  after the editor exits. `cadet project prefix rename` records `project.toml` alongside the
+  migrated task files in one commit so `cadet undo` can revert both together.
 - A command on several tasks that fails partway commits what it did, so `cadet undo` reverts exactly
   that. Its error names the tasks it changed and those it did not.
 - `cadet rm` deletes a file only while it holds the index for writing, and `cadet add` records the

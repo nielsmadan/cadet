@@ -743,7 +743,7 @@ impl ConfiguredStorage {
                 {
                     match cadet_registry::load_project_config(project) {
                         Ok((other_cfg, _)) => {
-                            if other_cfg.prefix.trim().eq_ignore_ascii_case(prefix) {
+                            if other_cfg.has_prefix_ignore_case(prefix) {
                                 known_owner = Some(project.id.clone());
                                 break;
                             }
@@ -3922,5 +3922,50 @@ mod tests {
             .with_reconciled(None, |app| app.reserve_key("ONE"))
             .unwrap();
         assert_eq!(reserved, 3);
+    }
+
+    #[tokio::test]
+    async fn create_project_refuses_prefix_matching_existing_project_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let existing_dir = dir.path().join("alpha");
+        let new_root = dir.path().join("new-projects");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        std::fs::create_dir_all(&new_root).unwrap();
+        std::fs::write(
+            existing_dir.join("project.toml"),
+            "[project]\nid = \"alpha\"\nname = \"Alpha\"\nprefix = \"NEW\"\nprefix_aliases = [\"OLD\"]\n\
+             [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[projects.alpha]\nbackend = \"markdown\"\npath = '{}'\n",
+                existing_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let storage = ConfiguredStorage::open_with_options(
+            home,
+            ProjectFilter::parse(None, None).unwrap(),
+            Some(ProjectCreation { root: new_root }),
+        )
+        .unwrap();
+        let err = storage
+            .create_project(
+                "beta".into(),
+                "[project]\nid = \"beta\"\nname = \"Beta\"\nprefix = \"OLD\"\n\
+                 [workflow]\nstates = [\"todo\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n"
+                    .into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("already used by project `alpha`"),
+            "{err}"
+        );
     }
 }

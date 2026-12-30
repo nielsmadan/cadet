@@ -110,6 +110,7 @@ enum RemoteProbeState {
     Ready {
         backend: Box<RemoteBackend>,
         fresh_prefix: String,
+        fresh_aliases: Vec<String>,
         live_keys: Option<CurrentLiveKeys>,
     },
     Unavailable {
@@ -125,11 +126,18 @@ enum RemoteCurrentCheck {
     NotPresent,
 }
 
+type ProjectPrefixes = (String, Vec<String>);
+
+fn prefixes_match_ignore_case(prefixes: &ProjectPrefixes, wanted: &str) -> bool {
+    prefixes.0.eq_ignore_ascii_case(wanted)
+        || prefixes.1.iter().any(|a| a.eq_ignore_ascii_case(wanted))
+}
+
 struct LookupCache<'a> {
     reg: &'a Registry,
     index: Option<Option<SqliteIndex>>,
     source_projects: Option<(Vec<Project>, Vec<String>)>,
-    current_prefix: Option<Result<Option<String>, String>>,
+    current_prefixes: Option<Result<Option<ProjectPrefixes>, String>>,
     current_transfers: Option<Result<TransferRecords, String>>,
     current_live_keys: Option<Result<CurrentLiveKeys, String>>,
     remote_current_probe: Option<RemoteProbeState>,
@@ -144,7 +152,7 @@ impl<'a> LookupCache<'a> {
             reg,
             index: None,
             source_projects: None,
-            current_prefix: None,
+            current_prefixes: None,
             current_transfers: None,
             current_live_keys: None,
             remote_current_probe: None,
@@ -168,26 +176,29 @@ impl<'a> LookupCache<'a> {
         Ok(self.index.as_ref().and_then(|opt| opt.as_ref()))
     }
 
-    fn current_prefix(&mut self, cur: &Project) -> Result<&Result<Option<String>, String>, Error> {
-        if self.current_prefix.is_none() {
-            self.current_prefix = Some(self.project_prefix(cur)?);
+    fn current_prefixes(
+        &mut self,
+        cur: &Project,
+    ) -> Result<&Result<Option<ProjectPrefixes>, String>, Error> {
+        if self.current_prefixes.is_none() {
+            self.current_prefixes = Some(self.project_prefixes(cur)?);
         }
-        Ok(self.current_prefix.as_ref().expect("populated above"))
+        Ok(self.current_prefixes.as_ref().expect("populated above"))
     }
 
-    fn project_prefix(
+    fn project_prefixes(
         &mut self,
         project: &Project,
-    ) -> Result<Result<Option<String>, String>, Error> {
+    ) -> Result<Result<Option<ProjectPrefixes>, String>, Error> {
         if let Some(prefix) = self.reg.client_prefix(&project.id) {
-            return Ok(Ok(Some(prefix.to_string())));
+            return Ok(Ok(Some((prefix.to_string(), Vec::new()))));
         }
         let index = if project.backend == BackendKind::Remote {
             self.index()?
         } else {
             None
         };
-        Ok(Registry::project_prefix_with_index(project, index))
+        Ok(Registry::project_prefixes_with_index(project, index))
     }
 
     fn current_has_transfer_record(
@@ -295,6 +306,7 @@ impl<'a> LookupCache<'a> {
                         Ok(cfg) => RemoteProbeState::Ready {
                             backend: Box::new(backend),
                             fresh_prefix: cfg.prefix,
+                            fresh_aliases: cfg.prefix_aliases,
                             live_keys: None,
                         },
                         Err(err) => classify_remote_backend_err(cur, err),
@@ -309,9 +321,14 @@ impl<'a> LookupCache<'a> {
             RemoteProbeState::Ready {
                 backend,
                 fresh_prefix,
+                fresh_aliases,
                 live_keys,
             } => {
-                if fresh_prefix.eq_ignore_ascii_case(&key.prefix) {
+                if fresh_prefix.eq_ignore_ascii_case(&key.prefix)
+                    || fresh_aliases
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&key.prefix))
+                {
                     return Ok(RemoteCurrentCheck::Stay);
                 }
                 match backend.lookup_remote_transfer(key) {
@@ -448,8 +465,8 @@ impl<'a> LookupCache<'a> {
             .collect();
 
         for project in candidates {
-            match self.project_prefix(&project)? {
-                Ok(Some(p)) if p.eq_ignore_ascii_case(prefix) => {
+            match self.project_prefixes(&project)? {
+                Ok(Some(ref p)) if prefixes_match_ignore_case(p, prefix) => {
                     matches.push(project);
                 }
                 Ok(Some(_)) => {}
@@ -668,7 +685,7 @@ fn cached_prefix_matches(
     if let Some(raw) = index.cached_project_config(project_id)?
         && let Ok(cfg) = ProjectConfig::parse(&raw)
     {
-        return Ok(cfg.prefix.eq_ignore_ascii_case(prefix));
+        return Ok(cfg.has_prefix_ignore_case(prefix));
     }
     Ok(index.has_key_prefix(project_id, prefix)?)
 }
@@ -722,8 +739,8 @@ pub(crate) fn annotate_explicit_project_missing_key(
         return err;
     };
     let mut cache = LookupCache::new(reg);
-    if let Ok(Ok(Some(cur_prefix))) = cache.current_prefix(cur)
-        && cur_prefix.eq_ignore_ascii_case(&key.prefix)
+    if let Ok(Ok(Some(cur_prefixes))) = cache.current_prefixes(cur)
+        && prefixes_match_ignore_case(cur_prefixes, &key.prefix)
     {
         return err;
     }
@@ -936,8 +953,8 @@ fn resolve_implicit_project(
     cur: &Project,
     command: CommandSpec,
 ) -> Result<ResolvedProjectKey, Error> {
-    let has_cached_config = match cache.current_prefix(cur)?.clone() {
-        Ok(Some(prefix)) if prefix.eq_ignore_ascii_case(&key.prefix) => {
+    let has_cached_config = match cache.current_prefixes(cur)?.clone() {
+        Ok(Some(prefixes)) if prefixes_match_ignore_case(&prefixes, &key.prefix) => {
             if cache
                 .reg
                 .sources
@@ -1180,12 +1197,17 @@ fn resolve_with_keys(
     if let Some(key) = exact(app, &input)? {
         return Ok(KeyMatch::Found(key));
     }
+    if let Some(key) = exact_alias(app, &input)? {
+        return Ok(KeyMatch::Found(key));
+    }
     if let Some(moved) = lookup_transferred(app, &input)? {
         return Ok(KeyMatch::Moved(Box::new(moved)));
     }
+    let cfg = app.load_project()?;
     Ok(KeyMatch::Found(find(
         &input,
-        &app.load_project()?.prefix,
+        &cfg.prefix,
+        &cfg.prefix_aliases,
         &app.list(true)?,
         titles,
         names,
@@ -1232,6 +1254,7 @@ pub(crate) fn key_for_number(
 pub(crate) fn parse_key_refusing_titles(
     raw: &str,
     prefix: &str,
+    aliases: &[String],
     tasks: &[TaskSummary],
 ) -> Result<TaskKey, String> {
     check_not_blank(raw)?;
@@ -1252,7 +1275,23 @@ pub(crate) fn parse_key_refusing_titles(
         }
         return Err(format!("no task with key {prefix}-{num_str}"));
     }
-    find(raw, prefix, tasks, Titles::Refuse, &ProjectNames::default())
+    if let Some(key) = TaskKey::parse(named)
+        && !tasks.iter().any(|t| t.key == key)
+        && aliases.iter().any(|a| a == &key.prefix)
+    {
+        let canonical = TaskKey::new(prefix, key.number);
+        if tasks.iter().any(|t| t.key == canonical) {
+            return Ok(canonical);
+        }
+    }
+    find(
+        raw,
+        prefix,
+        aliases,
+        tasks,
+        Titles::Refuse,
+        &ProjectNames::default(),
+    )
 }
 
 fn server_input<'a>(
@@ -1291,13 +1330,26 @@ pub(crate) fn parse_key_cached(
     prefix: &str,
 ) -> Result<TaskKey, Error> {
     let input = server_input(app, names, raw, Some(prefix), &mut None)?;
-    match exact(app, &input)? {
-        Some(key) => Ok(key),
-        None => {
-            let tasks = app.list_cached_filtered(true, &TaskFilter::default())?;
-            Ok(find(&input, prefix, &tasks, Titles::Match, names)?)
-        }
+    if let Some(key) = exact(app, &input)? {
+        return Ok(key);
     }
+    if let Some(key) = exact_cached_alias(app, &input)? {
+        return Ok(key);
+    }
+    let aliases = app
+        .load_cached_project()
+        .ok()
+        .map(|cfg| cfg.prefix_aliases)
+        .unwrap_or_default();
+    let tasks = app.list_cached_filtered(true, &TaskFilter::default())?;
+    Ok(find(
+        &input,
+        prefix,
+        &aliases,
+        &tasks,
+        Titles::Match,
+        names,
+    )?)
 }
 
 fn exact(app: &App, raw: &str) -> Result<Option<TaskKey>, Error> {
@@ -1306,6 +1358,26 @@ fn exact(app: &App, raw: &str) -> Result<Option<TaskKey>, Error> {
         Some(key) if app.has_key(&key)? => Some(key),
         _ => None,
     })
+}
+
+fn exact_alias(app: &App, raw: &str) -> Result<Option<TaskKey>, Error> {
+    let Some(key) = TaskKey::parse(raw.trim()) else {
+        return Ok(None);
+    };
+    let Some(canonical) = app.resolve_key_alias(&key)? else {
+        return Ok(None);
+    };
+    Ok(app.has_key(&canonical)?.then_some(canonical))
+}
+
+fn exact_cached_alias(app: &App, raw: &str) -> Result<Option<TaskKey>, Error> {
+    let Some(key) = TaskKey::parse(raw.trim()) else {
+        return Ok(None);
+    };
+    let Some(canonical) = app.resolve_cached_key_alias(&key)? else {
+        return Ok(None);
+    };
+    Ok(app.has_key(&canonical)?.then_some(canonical))
 }
 
 pub(crate) fn check_not_blank(raw: &str) -> Result<(), String> {
@@ -1318,6 +1390,7 @@ pub(crate) fn check_not_blank(raw: &str) -> Result<(), String> {
 fn find(
     raw: &str,
     prefix: &str,
+    aliases: &[String],
     tasks: &[TaskSummary],
     titles: Titles,
     names: &ProjectNames,
@@ -1339,8 +1412,13 @@ fn find(
     }
 
     if let Some(key) = TaskKey::parse(named) {
+        let alias_ci = aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(&key.prefix));
         let same = |t: &&TaskSummary| {
-            t.key.number == key.number && t.key.prefix.to_lowercase() == key.prefix.to_lowercase()
+            t.key.number == key.number
+                && (t.key.prefix.to_lowercase() == key.prefix.to_lowercase()
+                    || (alias_ci && t.key.prefix == prefix))
         };
         // Without a hint the command itself reports the missing key.
         return match tasks.iter().find(same) {
@@ -1358,7 +1436,13 @@ fn find(
         .filter(|t| t.title.to_lowercase().starts_with(&start))
         .collect();
     let prefixes = tasks.iter().map(|t| t.key.prefix.as_str());
-    let refused = if starts_like_a_key(named, prefixes.chain([prefix]).chain(names.prefix())) {
+    let refused = if starts_like_a_key(
+        named,
+        prefixes
+            .chain([prefix])
+            .chain(aliases.iter().map(String::as_str))
+            .chain(names.prefix()),
+    ) {
         format!("`{raw}` starts like a key but is not one")
     } else if titles == Titles::Refuse {
         format!("`{raw}` is not a key or a key number, and this command does not take titles")
@@ -1425,7 +1509,14 @@ mod tests {
     }
 
     fn look(raw: &str, prefix: &str, rows: &[(&str, &str)], titles: Titles) -> String {
-        match find(raw, prefix, &tasks(rows), titles, &ProjectNames::default()) {
+        match find(
+            raw,
+            prefix,
+            &[],
+            &tasks(rows),
+            titles,
+            &ProjectNames::default(),
+        ) {
             Ok(key) => key.to_string(),
             Err(error) => error,
         }

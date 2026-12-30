@@ -1487,8 +1487,14 @@ pub fn execute_transfer_plan(
     };
     let active_batch_id: Option<String> = if options.with_sub_tasks && !plan.items.is_empty() {
         let save_res = (|| -> Result<String, AppError> {
-            runner.with_source(|app| app.require_capability(Capability::TransferOut))?;
-            runner.with_target(|app| app.require_capability(Capability::TransferIn))?;
+            runner.with_source(|app| {
+                app.require_capability(Capability::TransferOut)?;
+                app.check_no_open_prefix_migration()
+            })?;
+            runner.with_target(|app| {
+                app.require_capability(Capability::TransferIn)?;
+                app.check_no_open_prefix_migration()
+            })?;
             let _lock = runner.lock_transfer()?;
             let existing = load_all_open_transfer_batches(transfers_dir)?;
             let plan_uid_set: BTreeSet<&str> = plan.items.iter().map(|i| i.uid.as_str()).collect();
@@ -1773,6 +1779,7 @@ fn run_local_chunk(
     if !fresh_items.is_empty() {
         let missing = runner.with_source(|source_app| {
             source_app.require_capability(Capability::TransferOut)?;
+            source_app.check_no_open_prefix_migration()?;
             for item in &fresh_items {
                 source_app.seed_path_hint(&item.uid);
                 match source_app.backend.get(item.uid.clone())? {
@@ -1810,9 +1817,10 @@ fn run_local_chunk(
                 return false;
             }
         }
-    } else if let Err(err) =
-        runner.with_source(|source_app| source_app.require_capability(Capability::TransferOut))
-    {
+    } else if let Err(err) = runner.with_source(|source_app| {
+        source_app.require_capability(Capability::TransferOut)?;
+        source_app.check_no_open_prefix_migration()
+    }) {
         *failed = Some(TransferFailure {
             from_key: chunk[0].from_key.clone(),
             uid: chunk[0].uid.clone(),
@@ -2119,8 +2127,10 @@ fn execute_one_local_locked(
                 existing.batch_uids = batch_uids.to_vec();
                 changed = true;
             }
-            runner
-                .with_source(|source_app| source_app.require_capability(Capability::TransferOut))?;
+            runner.with_source(|source_app| {
+                source_app.require_capability(Capability::TransferOut)?;
+                source_app.check_no_open_prefix_migration()
+            })?;
             if changed {
                 if matches!(
                     existing.stage,
@@ -2128,7 +2138,8 @@ fn execute_one_local_locked(
                 ) || (existing.stage == TransferStage::Written && !plan.target_is_remote)
                 {
                     runner.with_target(|target_app| {
-                        target_app.require_capability(Capability::TransferIn)
+                        target_app.require_capability(Capability::TransferIn)?;
+                        target_app.check_no_open_prefix_migration()
                     })?;
                 }
                 save_open_transfer(transfers_dir, &existing)?;
@@ -2144,6 +2155,7 @@ fn execute_one_local_locked(
             }
             let still_in_source = runner.with_source(|source_app| {
                 source_app.require_capability(Capability::TransferOut)?;
+                source_app.check_no_open_prefix_migration()?;
                 source_app.seed_path_hint(&item.uid);
                 match source_app.backend.get(item.uid.clone())? {
                     Some(current) if current.key == item.from_key => Ok(true),
@@ -2162,6 +2174,7 @@ fn execute_one_local_locked(
             }
             runner.with_target(|target_app| {
                 target_app.require_capability(Capability::TransferIn)?;
+                target_app.check_no_open_prefix_migration()?;
                 if !item.target_priority.is_legacy()
                     && !target_app.backend.supports_custom_priorities()?
                 {
@@ -3044,11 +3057,25 @@ impl App {
     }
 
     pub fn max_transferred_key_number(&self, prefix: &str) -> Result<u32, AppError> {
+        self.max_transferred_key_number_matching(|p| p == prefix)
+    }
+
+    pub(crate) fn max_transferred_key_number_for_config(
+        &self,
+        cfg: &ProjectConfig,
+    ) -> Result<u32, AppError> {
+        self.max_transferred_key_number_matching(|p| cfg.has_prefix(p))
+    }
+
+    fn max_transferred_key_number_matching(
+        &self,
+        matches_prefix: impl Fn(&str) -> bool,
+    ) -> Result<u32, AppError> {
         let transfers = self.backend.list_transfers()?;
         let valid_max = transfers
             .records
             .into_iter()
-            .filter(|r| r.from_key.prefix == prefix)
+            .filter(|r| matches_prefix(&r.from_key.prefix))
             .map(|r| r.from_key.number)
             .max()
             .unwrap_or(0);
@@ -3061,16 +3088,16 @@ impl App {
                     .and_then(|s| s.to_str())
                     .and_then(TaskKey::parse)
             })
-            .filter(|k| k.prefix == prefix)
+            .filter(|k| matches_prefix(&k.prefix))
             .map(|k| k.number)
             .max()
             .unwrap_or(0);
         Ok(valid_max.max(damaged_max))
     }
 
-    pub(crate) fn max_open_transfer_target_key_number(
+    pub(crate) fn max_open_transfer_target_key_number_for_config(
         &self,
-        prefix: &str,
+        cfg: &ProjectConfig,
     ) -> Result<u32, AppError> {
         let Some(dir) = &self.transfers_dir else {
             return Ok(0);
@@ -3080,7 +3107,7 @@ impl App {
             .into_iter()
             .filter(|t| t.target_project == self.project)
             .filter_map(|t| t.target_key.as_deref().and_then(TaskKey::parse))
-            .filter(|k| k.prefix == prefix)
+            .filter(|k| cfg.has_prefix(&k.prefix))
             .map(|k| k.number)
             .max()
             .unwrap_or(0))
@@ -3238,6 +3265,7 @@ impl App {
 
     pub fn reserve_transfer_key_with_cfg(&self, cfg: &ProjectConfig) -> Result<TaskKey, AppError> {
         self.require_capability(Capability::TransferIn)?;
+        self.check_no_open_prefix_migration()?;
         let next = if self.backend.is_remote() {
             self.mint_next(&cfg.prefix, 0)?
         } else {
@@ -3377,6 +3405,7 @@ impl App {
         transfer_notice: &str,
     ) -> Result<(Task, Option<Revision>, Option<String>), AppError> {
         self.require_capability(Capability::TransferIn)?;
+        self.check_no_open_prefix_migration()?;
         let cfg = self.backend.load_project()?;
         let cfg_toml = cfg.render_toml();
         let planned_rev = revision(task);
@@ -3499,6 +3528,7 @@ impl App {
         transfer_notice: &str,
     ) -> Result<(), AppError> {
         self.require_capability(Capability::TransferIn)?;
+        self.check_no_open_prefix_migration()?;
         let cfg = self.backend.load_project()?;
         let cfg_toml = cfg.render_toml();
         self.seed_path_hint(&task.uid);
@@ -3534,6 +3564,7 @@ impl App {
         transfer_notice: &str,
     ) -> Result<(Task, Option<String>), AppError> {
         self.require_capability(Capability::TransferIn)?;
+        self.check_no_open_prefix_migration()?;
         let cfg = self.backend.load_project()?;
         let cfg_toml = cfg.render_toml();
         self.seed_path_hint(&task.uid);
@@ -3597,9 +3628,10 @@ impl App {
         transfer_notice: &str,
     ) -> Result<(), AppError> {
         self.require_capability(Capability::TransferOut)?;
+        self.check_no_open_prefix_migration()?;
         let cfg = self.backend.load_project()?;
         self.backend.record_transfer(record.clone())?;
-        if record.from_key.prefix == cfg.prefix {
+        if cfg.has_prefix(&record.from_key.prefix) {
             self.record_high_water(record.from_key.number)?;
         }
         let _ = self.index.forget(&self.project, &record.uid);
@@ -3636,6 +3668,7 @@ impl App {
         stop_after_forwarding: bool,
     ) -> Result<SourceRemovalOutcome, AppError> {
         self.require_capability(Capability::TransferOut)?;
+        self.check_no_open_prefix_migration()?;
         self.seed_path_hint(&record.uid);
         let current = self.backend.get(record.uid.clone())?;
         let Some(current) = current else {
@@ -3691,7 +3724,7 @@ impl App {
         let cfg = self.backend.load_project()?;
         let write = self.begin_write(&message, begin_paths);
         self.backend.record_transfer(record.clone())?;
-        if record.from_key.prefix == cfg.prefix {
+        if cfg.has_prefix(&record.from_key.prefix) {
             self.record_high_water(record.from_key.number)?;
         }
         if stop_after_forwarding {
@@ -3736,6 +3769,7 @@ impl App {
         now: jiff::Timestamp,
     ) -> Result<TargetBatchResult, AppError> {
         self.require_capability(Capability::TransferIn)?;
+        self.check_no_open_prefix_migration()?;
         let cfg = self.backend.load_project()?;
         let cfg_toml = cfg.render_toml();
         let mut last_num = self.last_key_number_with_cfg(&cfg)?;
@@ -4242,6 +4276,7 @@ impl App {
         now: jiff::Timestamp,
     ) -> Result<SourceBatchResult, AppError> {
         self.require_capability(Capability::TransferOut)?;
+        self.check_no_open_prefix_migration()?;
         let cfg = self.backend.load_project()?;
         let mut outcomes: Vec<Option<SourceRemovalOutcome>> = vec![None; chunk.len()];
         struct ReadyRemoval {
@@ -4271,7 +4306,7 @@ impl App {
             };
             if intent.stage == TransferStage::SourceRemoved {
                 self.backend.record_transfer(record.clone())?;
-                if record.from_key.prefix == cfg.prefix {
+                if cfg.has_prefix(&record.from_key.prefix) {
                     self.record_high_water(record.from_key.number)?;
                 }
                 let _ = self.index.forget(&self.project, &record.uid);
@@ -4311,7 +4346,7 @@ impl App {
                         break;
                     }
                     self.backend.record_transfer(record.clone())?;
-                    if record.from_key.prefix == cfg.prefix {
+                    if cfg.has_prefix(&record.from_key.prefix) {
                         self.record_high_water(record.from_key.number)?;
                     }
                     let _ = self.index.forget(&self.project, &record.uid);
@@ -4387,7 +4422,7 @@ impl App {
                 .map(|lists| lists.concat());
             let max_from_num = ready
                 .iter()
-                .filter(|r| r.record.from_key.prefix == cfg.prefix)
+                .filter(|r| cfg.has_prefix(&r.record.from_key.prefix))
                 .map(|r| r.record.from_key.number)
                 .max()
                 .unwrap_or(0);
@@ -4545,6 +4580,7 @@ impl App {
         transfer_notice: &str,
     ) -> Result<bool, AppError> {
         self.require_capability(Capability::Delete)?;
+        self.check_no_open_prefix_migration()?;
         if self.backend.is_remote() {
             let Some(expected) = expected_rev else {
                 return Err(AppError::Refused(format!(
@@ -4632,14 +4668,36 @@ impl App {
         &self,
         key: &TaskKey,
     ) -> Result<Option<ResolvedTransfer>, AppError> {
+        let alias = self.resolve_key_alias(key)?;
         if self.backend.is_remote() {
-            return Ok(self
-                .backend
-                .lookup_remote_transfer(key)?
-                .map(|lookup| self.resolved_from_remote_lookup(&self.project, lookup)));
+            if let Some(lookup) = self.backend.lookup_remote_transfer(key)? {
+                return Ok(Some(
+                    self.resolved_from_remote_lookup(&self.project, lookup),
+                ));
+            }
+            if let Some(canonical) = &alias
+                && let Some(lookup) = self.backend.lookup_remote_transfer(canonical)?
+            {
+                return Ok(Some(
+                    self.resolved_from_remote_lookup(&self.project, lookup),
+                ));
+            }
+            return Ok(None);
         }
         let transfers = self.backend.list_transfers()?;
-        if let Some(first) = transfers.records.into_iter().find(|r| r.from_key == *key) {
+        let matches_key = |candidate: &TaskKey| {
+            candidate == key
+                || alias
+                    .as_ref()
+                    .is_some_and(|canonical| candidate == canonical)
+        };
+        if let Some(first) = transfers
+            .records
+            .iter()
+            .find(|r| r.from_key == *key)
+            .or_else(|| transfers.records.iter().find(|r| matches_key(&r.from_key)))
+            .cloned()
+        {
             return Ok(Some(self.follow_transfer_record(first)?));
         }
         if let Some((path, reason)) = transfers.malformed.into_iter().find(|(path, _)| {
@@ -4647,8 +4705,7 @@ impl App {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .and_then(TaskKey::parse)
-                .as_ref()
-                == Some(key)
+                .is_some_and(|parsed| matches_key(&parsed))
         }) {
             return Err(AppError::Refused(format!(
                 "forwarding record for {key} ({path}) is damaged or unreadable: {reason}"
@@ -4841,9 +4898,14 @@ impl App {
         &self,
         number: u32,
     ) -> Result<Option<ResolvedTransfer>, AppError> {
-        let prefix = self.backend.load_project()?.prefix;
-        let key = TaskKey::new(prefix, number);
-        self.resolve_transferred_key(&key)
+        let cfg = self.backend.load_project()?;
+        for prefix in cfg.all_prefixes() {
+            let key = TaskKey::new(prefix.to_string(), number);
+            if let Some(resolved) = self.resolve_transferred_key(&key)? {
+                return Ok(Some(resolved));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn follow_transfer_record(

@@ -1,5 +1,5 @@
 use crate::error::CoreError;
-use crate::model::Priority;
+use crate::model::{Priority, TaskKey};
 use crate::pathfilter::TaskPathFilter;
 
 pub const RESERVED_FIELDS: &[&str] = &[
@@ -411,11 +411,33 @@ impl Priorities {
     }
 }
 
+pub fn validate_prefix(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::EmptyPrefix);
+    }
+    if trimmed != raw
+        || trimmed
+            .chars()
+            .any(|c| c == '/' || c.is_whitespace() || c.is_control())
+    {
+        return Err(CoreError::ConfigParse(format!(
+            "invalid prefix `{raw}`: use a prefix without `/`, whitespace or control characters"
+        )));
+    }
+    let sample = format!("{trimmed}-1");
+    if TaskKey::parse(&sample).is_none_or(|k| k.prefix != trimmed || k.number != 1) {
+        return Err(CoreError::ConfigParse(format!("invalid prefix `{raw}`")));
+    }
+    Ok(trimmed.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectConfig {
     pub id: String,
     pub name: String,
     pub prefix: String,
+    pub prefix_aliases: Vec<String>,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub workflow: Workflow,
@@ -460,6 +482,37 @@ impl ProjectConfig {
         if prefix.is_empty() {
             return Err(CoreError::EmptyPrefix);
         }
+        let prefix_aliases = match project.get("prefix_aliases") {
+            None => Vec::new(),
+            Some(item) => {
+                let arr = item.as_array().ok_or_else(|| {
+                    CoreError::ConfigParse(
+                        "project.prefix_aliases must be an array of strings".into(),
+                    )
+                })?;
+                let mut aliases = Vec::with_capacity(arr.len());
+                for entry in arr {
+                    let raw = entry.as_str().ok_or_else(|| {
+                        CoreError::ConfigParse(
+                            "project.prefix_aliases must contain only strings".into(),
+                        )
+                    })?;
+                    let alias = validate_prefix(raw)?;
+                    if alias == prefix {
+                        return Err(CoreError::ConfigParse(format!(
+                            "project.prefix_aliases must not repeat active prefix `{prefix}`"
+                        )));
+                    }
+                    if aliases.contains(&alias) {
+                        return Err(CoreError::ConfigParse(format!(
+                            "duplicate prefix alias `{alias}` in project.prefix_aliases"
+                        )));
+                    }
+                    aliases.push(alias);
+                }
+                aliases
+            }
+        };
 
         let mut fields = Vec::new();
         let mut seen_field_names = std::collections::HashSet::new();
@@ -566,6 +619,7 @@ impl ProjectConfig {
             id: get(project, "id"),
             name: get(project, "name"),
             prefix,
+            prefix_aliases,
             include,
             exclude,
             workflow,
@@ -576,6 +630,25 @@ impl ProjectConfig {
         })
     }
 
+    pub fn all_prefixes(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.prefix.as_str()).chain(self.prefix_aliases.iter().map(String::as_str))
+    }
+
+    pub fn has_prefix(&self, prefix: &str) -> bool {
+        self.all_prefixes().any(|p| p == prefix)
+    }
+
+    pub fn has_prefix_ignore_case(&self, prefix: &str) -> bool {
+        self.all_prefixes().any(|p| p.eq_ignore_ascii_case(prefix))
+    }
+
+    pub fn resolve_alias_key(&self, key: &TaskKey) -> Option<TaskKey> {
+        self.prefix_aliases
+            .iter()
+            .any(|alias| alias == &key.prefix)
+            .then(|| TaskKey::new(self.prefix.clone(), key.number))
+    }
+
     pub fn render_toml(&self) -> String {
         let mut doc = toml_edit::DocumentMut::new();
 
@@ -583,6 +656,9 @@ impl ProjectConfig {
         project["id"] = toml_edit::value(self.id.as_str());
         project["name"] = toml_edit::value(self.name.as_str());
         project["prefix"] = toml_edit::value(self.prefix.as_str());
+        if !self.prefix_aliases.is_empty() {
+            project["prefix_aliases"] = toml_edit::value(to_array(&self.prefix_aliases));
+        }
         doc["project"] = toml_edit::Item::Table(project);
 
         if !self.include.is_empty() || !self.exclude.is_empty() {
@@ -944,6 +1020,7 @@ doing = ["done"]
             id: "work".into(),
             name: "Work".into(),
             prefix: "WRK".into(),
+            prefix_aliases: vec![],
             include: vec!["tasks/**/*.md".into()],
             exclude: vec!["archive/**".into()],
             workflow: Workflow {
@@ -1021,6 +1098,7 @@ doing = ["done"]
             id: "minimal".into(),
             name: "Minimal".into(),
             prefix: "MIN".into(),
+            prefix_aliases: vec![],
             include: vec![],
             exclude: vec![],
             workflow: Workflow {
@@ -1115,5 +1193,43 @@ default = "normal"
         assert_eq!(unicode.resolve("HÖCHSTE"), Some(Priority::from("Höchste")));
         assert_eq!(unicode.position_ignore_case("höchste"), Some(0));
         assert!(Priorities::eq_name("Höchste", "HÖCHSTE"));
+    }
+
+    #[test]
+    fn prefix_aliases_parse_validate_and_resolve() {
+        let src = SAMPLE.replace(
+            "prefix = \"PERS\"",
+            "prefix = \"PERS\"\nprefix_aliases = [\"OLD\", \"LEGACY\"]",
+        );
+        let cfg = ProjectConfig::parse(&src).unwrap();
+        assert_eq!(cfg.prefix_aliases, vec!["OLD", "LEGACY"]);
+        assert!(cfg.has_prefix("PERS"));
+        assert!(cfg.has_prefix("OLD"));
+        assert!(!cfg.has_prefix("old"));
+        assert!(cfg.has_prefix_ignore_case("old"));
+        assert_eq!(
+            cfg.resolve_alias_key(&TaskKey::new("OLD", 7)),
+            Some(TaskKey::new("PERS", 7))
+        );
+        assert_eq!(cfg.resolve_alias_key(&TaskKey::new("PERS", 7)), None);
+        let rendered = cfg.render_toml();
+        assert!(rendered.contains("prefix_aliases"), "{rendered}");
+        assert_eq!(ProjectConfig::parse(&rendered).unwrap(), cfg);
+
+        let no_aliases = ProjectConfig::parse(SAMPLE).unwrap().render_toml();
+        assert!(!no_aliases.contains("prefix_aliases"), "{no_aliases}");
+
+        for bad in [
+            "prefix_aliases = [\"\"]",
+            "prefix_aliases = [\"BAD/KEY\"]",
+            "prefix_aliases = [\"OLD\", \"OLD\"]",
+            "prefix_aliases = [\"PERS\"]",
+        ] {
+            let src = SAMPLE.replace("prefix = \"PERS\"", &format!("prefix = \"PERS\"\n{bad}"));
+            assert!(
+                ProjectConfig::parse(&src).is_err(),
+                "expected invalid aliases to fail: {bad}"
+            );
+        }
     }
 }

@@ -236,11 +236,14 @@ impl SourceForeignReader {
         Ok(cfg)
     }
 
-    fn cached_prefix(index: Option<&SqliteIndex>, full_id: &str) -> Option<String> {
+    fn cached_prefixes(
+        index: Option<&SqliteIndex>,
+        full_id: &str,
+    ) -> Option<(String, Vec<String>)> {
         let toml_src = index?.cached_project_config(full_id).ok().flatten()?;
         parse_project_config(&toml_src, Path::new("project.toml"))
             .ok()
-            .map(|c| c.prefix)
+            .map(|c| (c.prefix, c.prefix_aliases))
     }
 }
 
@@ -355,11 +358,17 @@ impl ForeignProjectReader for SourceForeignReader {
         }
         Ok(ids
             .into_iter()
-            .map(|id| ForeignProjectInfo {
-                prefix: Self::cached_prefix(index.as_ref(), &id),
-                id,
-                is_local: false,
-                is_served: true,
+            .map(|id| {
+                let (prefix, prefix_aliases) = Self::cached_prefixes(index.as_ref(), &id)
+                    .map(|(p, a)| (Some(p), a))
+                    .unwrap_or((None, Vec::new()));
+                ForeignProjectInfo {
+                    prefix,
+                    prefix_aliases,
+                    id,
+                    is_local: false,
+                    is_served: true,
+                }
             })
             .collect())
     }
@@ -375,6 +384,7 @@ impl ForeignProjectReader for SourceForeignReader {
             .map(|remote_id| ForeignProjectInfo {
                 id: format!("{}/{remote_id}", self.source_name),
                 prefix: None,
+                prefix_aliases: Vec::new(),
                 is_local: false,
                 is_served: true,
             })
@@ -397,16 +407,18 @@ impl ForeignProjectReader for SourceForeignReader {
                 continue;
             }
             let full_id = format!("{}/{remote_id}", self.source_name);
-            let prefix = match Self::cached_prefix(index.as_ref(), &full_id) {
-                Some(p) => Some(p),
+            let (prefix, prefix_aliases) = match Self::cached_prefixes(index.as_ref(), &full_id) {
+                Some((p, a)) => (Some(p), a),
                 None => self
                     .load_config_cached(server, &remote_id)
                     .ok()
-                    .map(|c| c.prefix),
+                    .map(|c| (Some(c.prefix), c.prefix_aliases))
+                    .unwrap_or((None, Vec::new())),
             };
             out.push(ForeignProjectInfo {
                 id: full_id,
                 prefix,
+                prefix_aliases,
                 is_local: false,
                 is_served: true,
             });
@@ -474,6 +486,8 @@ impl ForeignProjectReader for SourceForeignReader {
             .map(|o| (o.path, o.unidentified_dependencies))
             .collect();
         let out = ForeignProjectSnapshot {
+            prefix: cfg.prefix,
+            prefix_aliases: cfg.prefix_aliases,
             complete,
             incomplete_paths,
             states: cfg.workflow.states,
@@ -544,10 +558,10 @@ impl ClientLocalForeignReader {
         }
     }
 
-    fn cached_prefix(
+    fn cached_prefixes(
         index: Option<&SqliteIndex>,
         full_id: &str,
-    ) -> Result<Option<String>, AppError> {
+    ) -> Result<Option<(String, Vec<String>)>, AppError> {
         let Some(index) = index else {
             return Ok(None);
         };
@@ -556,7 +570,7 @@ impl ClientLocalForeignReader {
         };
         let cfg = parse_project_config(&toml_src, Path::new("project.toml"))
             .map_err(|err| BackendError::Io(format!("cached config for `{full_id}`: {err}")))?;
-        Ok(Some(cfg.prefix))
+        Ok(Some((cfg.prefix, cfg.prefix_aliases)))
     }
 
     fn source_server(&self, source_name: &str) -> Result<RemoteServer, AppError> {
@@ -830,6 +844,7 @@ impl ForeignProjectReader for ClientLocalForeignReader {
                     .map(|remote_id| ForeignProjectInfo {
                         id: format!("{src}/{remote_id}"),
                         prefix: None,
+                        prefix_aliases: Vec::new(),
                         is_local: false,
                         is_served: true,
                     })
@@ -850,6 +865,7 @@ impl ForeignProjectReader for ClientLocalForeignReader {
                 Ok(vec![ForeignProjectInfo {
                     id: project.id.clone(),
                     prefix: None,
+                    prefix_aliases: Vec::new(),
                     is_local: false,
                     is_served: true,
                 }])
@@ -866,6 +882,7 @@ impl ForeignProjectReader for ClientLocalForeignReader {
                 return Ok(Some(ForeignProjectInfo {
                     id: project.id.clone(),
                     prefix: None,
+                    prefix_aliases: Vec::new(),
                     is_local: false,
                     is_served: true,
                 }));
@@ -883,6 +900,7 @@ impl ForeignProjectReader for ClientLocalForeignReader {
             Ok(Some(ForeignProjectInfo {
                 id: project_id.to_string(),
                 prefix: None,
+                prefix_aliases: Vec::new(),
                 is_local: false,
                 is_served: true,
             }))
@@ -912,14 +930,16 @@ impl ForeignProjectReader for ClientLocalForeignReader {
             .iter()
             .filter(|p| p.source.is_none() && p.backend == BackendKind::Remote)
         {
-            if let Some(cached) = Self::cached_prefix(index.as_ref(), &project.id)?
-                && cached.eq_ignore_ascii_case(prefix)
+            if let Some((cached, aliases)) = Self::cached_prefixes(index.as_ref(), &project.id)?
+                && (cached.eq_ignore_ascii_case(prefix)
+                    || aliases.iter().any(|a| a.eq_ignore_ascii_case(prefix)))
             {
                 matches.insert(
                     project.id.clone(),
                     ForeignProjectInfo {
                         id: project.id.clone(),
                         prefix: Some(cached),
+                        prefix_aliases: aliases,
                         is_local: false,
                         is_served: true,
                     },
@@ -951,6 +971,7 @@ impl ForeignProjectReader for ClientLocalForeignReader {
                     ForeignProjectInfo {
                         id: full_id,
                         prefix: Some(renamed_prefix.to_string()),
+                        prefix_aliases: Vec::new(),
                         is_local: false,
                         is_served: true,
                     },
@@ -972,14 +993,17 @@ impl ForeignProjectReader for ClientLocalForeignReader {
                     {
                         continue;
                     }
-                    if let Some(cached) = Self::cached_prefix(index.as_ref(), &full_id)?
-                        && cached.eq_ignore_ascii_case(prefix)
+                    if let Some((cached, aliases)) =
+                        Self::cached_prefixes(index.as_ref(), &full_id)?
+                        && (cached.eq_ignore_ascii_case(prefix)
+                            || aliases.iter().any(|a| a.eq_ignore_ascii_case(prefix)))
                     {
                         matches.insert(
                             full_id.clone(),
                             ForeignProjectInfo {
                                 id: full_id,
                                 prefix: Some(cached),
+                                prefix_aliases: aliases,
                                 is_local: false,
                                 is_served: true,
                             },
@@ -996,19 +1020,20 @@ impl ForeignProjectReader for ClientLocalForeignReader {
                 .iter()
                 .filter(|p| p.source.is_none() && p.backend == BackendKind::Remote)
             {
-                if Self::cached_prefix(index.as_ref(), &project.id)?.is_some() {
+                if Self::cached_prefixes(index.as_ref(), &project.id)?.is_some() {
                     continue;
                 }
                 match self
                     .standalone_remote(&project.id)
                     .and_then(|backend| self.load_remote_config_cached(&project.id, &backend, None))
                 {
-                    Ok(cfg) if cfg.prefix.eq_ignore_ascii_case(prefix) => {
+                    Ok(cfg) if cfg.has_prefix_ignore_case(prefix) => {
                         matches.insert(
                             project.id.clone(),
                             ForeignProjectInfo {
                                 id: project.id.clone(),
                                 prefix: Some(cfg.prefix),
+                                prefix_aliases: cfg.prefix_aliases,
                                 is_local: false,
                                 is_served: true,
                             },
@@ -1046,12 +1071,13 @@ impl ForeignProjectReader for ClientLocalForeignReader {
                         .and_then(|(backend, src)| {
                             self.load_remote_config_cached(&full_id, &backend, src.as_deref())
                         }) {
-                        Ok(cfg) if cfg.prefix.eq_ignore_ascii_case(prefix) => {
+                        Ok(cfg) if cfg.has_prefix_ignore_case(prefix) => {
                             matches.insert(
                                 full_id.clone(),
                                 ForeignProjectInfo {
                                     id: full_id,
                                     prefix: Some(cfg.prefix),
+                                    prefix_aliases: cfg.prefix_aliases,
                                     is_local: false,
                                     is_served: true,
                                 },
@@ -1127,6 +1153,8 @@ impl ForeignProjectReader for ClientLocalForeignReader {
             .map(|o| (o.path, o.unidentified_dependencies))
             .collect();
         let out = ForeignProjectSnapshot {
+            prefix: cfg.prefix,
+            prefix_aliases: cfg.prefix_aliases,
             complete,
             incomplete_paths,
             states: cfg.workflow.states,

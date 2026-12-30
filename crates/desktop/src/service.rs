@@ -2047,6 +2047,7 @@ impl CadetService {
         opened.refresh_md_stamp_before_reconcile();
         let reconciled = opened.app().reconcile_after_undo(now_ms());
         opened.keep_warnings();
+        let cfg = opened.config().unwrap_or(cfg);
         let (snapshot, not_refreshed) = match reconciled {
             Ok(report) => (opened.snapshot(cfg, &report, today), None),
             Err(err) => {
@@ -5585,5 +5586,83 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("may or may not have been saved"), "{text}");
         assert!(!text.starts_with("Not saved,"), "{text}");
+    }
+
+    #[test]
+    fn queued_create_with_uid_refuses_during_interrupted_rename_and_succeeds_after_recovery() {
+        let (_dir, home, md_dir, _db_path) = seed_workspace(std_workflow(), "", None);
+        let cfg_path = md_dir.join("project.toml");
+        let reg = cadet_registry::Registry::load_existing(home.clone()).unwrap();
+        let proj = reg.find("md").unwrap();
+        let existing_uid = {
+            let lock = reg.lock_tasks(proj, |_| {}).unwrap();
+            let app = reg.open_local_app(proj, &lock).unwrap();
+            let t1 = app.add("Before rename").unwrap();
+            let err = app
+                .rename_prefix_with_stop(
+                    "NEW",
+                    Some(&cfg_path),
+                    || {
+                        std::fs::read_to_string(&cfg_path)
+                            .map_err(|e| BackendError::Io(e.to_string()).into())
+                    },
+                    |body| {
+                        std::fs::write(&cfg_path, body)
+                            .map_err(|e| BackendError::Io(e.to_string()).into())
+                    },
+                    1000,
+                    Some(cadet_app::PrefixRenameStopPoint::AfterTasksPartial(1)),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("interrupted"), "{err}");
+            t1.uid
+        };
+
+        let queued_uid = TaskUid::generate();
+        let draft = CreateDraft {
+            uid: Some(queued_uid.clone()),
+            title: "Queued desktop task".into(),
+            ..Default::default()
+        };
+        let svc = CadetService::new(home.clone());
+        let create_err = svc
+            .create_task("md", draft.clone(), today())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            create_err.contains("interrupted prefix rename"),
+            "{create_err}"
+        );
+        {
+            let lock = reg.lock_tasks(proj, |_| {}).unwrap();
+            let app = reg.open_local_app(proj, &lock).unwrap();
+            assert!(app.get_by_uid(&queued_uid).unwrap().is_none());
+            let rep = app
+                .rename_prefix(
+                    "NEW",
+                    Some(&cfg_path),
+                    || {
+                        std::fs::read_to_string(&cfg_path)
+                            .map_err(|e| BackendError::Io(e.to_string()).into())
+                    },
+                    |body| {
+                        std::fs::write(&cfg_path, body)
+                            .map_err(|e| BackendError::Io(e.to_string()).into())
+                    },
+                    2000,
+                )
+                .unwrap();
+            assert!(rep.resumed);
+        }
+
+        let created = svc.create_task("md", draft, today()).unwrap();
+        assert_eq!(created.created.uid, queued_uid.as_str());
+        assert_eq!(created.created.key, TaskKey::new("NEW", 2));
+        assert!(created.snapshot.tasks.iter().any(|row| {
+            row.summary.uid == existing_uid.as_str() && row.summary.key == TaskKey::new("NEW", 1)
+        }));
+        assert!(created.snapshot.tasks.iter().any(|row| {
+            row.summary.uid == queued_uid.as_str() && row.summary.key == TaskKey::new("NEW", 2)
+        }));
     }
 }
