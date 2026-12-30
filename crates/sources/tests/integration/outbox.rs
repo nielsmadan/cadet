@@ -103,6 +103,7 @@ struct GatewayState {
     requests: usize,
     lose: Option<&'static str>,
     busy: bool,
+    busy_delete: bool,
     fail_reply: bool,
     reset_put: Option<TaskUid>,
     resets: usize,
@@ -132,6 +133,7 @@ impl Gateway {
             requests: 0,
             lose: None,
             busy: false,
+            busy_delete: false,
             fail_reply: false,
             reset_put: None,
             resets: 0,
@@ -281,7 +283,8 @@ fn relay(
         if lose {
             state.lose = None;
         }
-        let busy = method == "PUT" && std::mem::take(&mut state.busy);
+        let busy = (method == "PUT" && std::mem::take(&mut state.busy))
+            || (method == "DELETE" && std::mem::take(&mut state.busy_delete));
         let fail_reply = method == "PUT" && std::mem::take(&mut state.fail_reply);
         let reset = method == "PUT"
             && state
@@ -448,10 +451,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(backend: BackendKind) -> Self {
+        Self::with_backends(backend, backend)
+    }
+
+    fn with_backends(work: BackendKind, other: BackendKind) -> Self {
         let storage = tempfile::tempdir().unwrap();
         let client = tempfile::tempdir().unwrap();
         let mut config = String::new();
-        for id in ["work", "other"] {
+        for (id, backend) in [("work", work), ("other", other)] {
             let toml = format!(
                 r#"[project]
 id = "{id}"
@@ -2200,4 +2207,77 @@ fn measure_projection(queue: &Outbox, project: &Project, changed: usize) -> Dura
         .collect();
     samples.sort_unstable();
     samples[samples.len() / 2]
+}
+
+#[test]
+fn queued_delete_retries_after_busy_server_response() {
+    let fixture = Fixture::new(BackendKind::Markdown);
+    fixture.gateway.route(&fixture.server);
+    let saved = fixture.create("work", draft("delete after busy"));
+    let change = fixture.enqueue("work", TaskChange::delete(saved.clone()));
+
+    fixture.gateway.state.lock().unwrap().busy_delete = true;
+    assert_eq!(
+        fixture.step("work", later(10)),
+        SyncStep::RetryAt(later(11).as_millisecond())
+    );
+    let queue = fixture.queue();
+    assert!(queue.problems().unwrap().is_empty());
+    let waiting = queue.waiting_changes().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].id, change);
+    assert!(waiting[0].can_take_back);
+    assert_eq!(fixture.task(&saved.uid).uid, saved.uid);
+
+    assert_eq!(fixture.step("work", later(11)), SyncStep::Progress);
+    assert_eq!(fixture.step("work", later(11)), SyncStep::Idle);
+    assert!(queue.problems().unwrap().is_empty());
+    assert!(queue.waiting_changes().unwrap().is_empty());
+    assert_eq!(fixture.server.project("work").get(saved.uid).unwrap(), None);
+}
+
+#[test]
+fn queued_markdown_delete_refuses_when_local_db_peer_depends_on_it() {
+    let fixture = Fixture::with_backends(BackendKind::Markdown, BackendKind::LocalDb);
+    fixture.gateway.route(&fixture.server);
+    let target = fixture.create("work", draft("referenced by local-db peer"));
+    let mut dependent = draft("depends on work");
+    dependent.depends_on = vec![target.uid.as_str().into()];
+    let dependent = fixture.create("other", dependent);
+
+    let delete_id = fixture.enqueue("work", TaskChange::delete(target.clone()));
+    assert_eq!(fixture.step("work", later(10)), SyncStep::Progress);
+    let queue = fixture.queue();
+    let problems = queue.problems().unwrap();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].id, delete_id);
+    assert_eq!(problems[0].retry_action, Some(ProblemResolution::Retry));
+    assert!(
+        problems[0].reason.contains("other") && problems[0].reason.contains("depends on it"),
+        "unexpected refusal: {}",
+        problems[0].reason
+    );
+    assert_eq!(fixture.task(&target.uid).uid, target.uid);
+
+    let mut unlinked = dependent.clone();
+    unlinked.updated = later(11);
+    unlinked.depends_on.clear();
+    fixture
+        .server
+        .project("other")
+        .put(unlinked, Some(revision(&dependent)), PutOptions::default())
+        .unwrap();
+    assert!(
+        queue
+            .resolve(&delete_id, ProblemResolution::Retry)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(fixture.step("work", later(11)), SyncStep::Progress);
+    assert_eq!(fixture.step("work", later(11)), SyncStep::Idle);
+    assert!(queue.problems().unwrap().is_empty());
+    assert_eq!(
+        fixture.server.project("work").get(target.uid).unwrap(),
+        None
+    );
 }
