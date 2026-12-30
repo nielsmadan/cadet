@@ -21,7 +21,9 @@ pub fn today() -> jiff::civil::Date {
 pub fn form(machines: &Machines) -> SourceForm {
     SourceForm {
         name: "studio".into(),
+        kind: "cadet".into(),
         url: machines.url(),
+        account: None,
         token: Some(Secret::new(TOKEN)),
         token_env: None,
         projects: None,

@@ -3,6 +3,7 @@ use cadet_app::outbox::{
     WaitingChange,
 };
 use cadet_core::Task;
+use cadet_sources::AdapterRegistry;
 use jiff::Timestamp;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,11 +61,15 @@ pub(crate) struct TaskSync {
 }
 
 impl TaskSync {
-    pub fn start(home: PathBuf) -> (Self, async_channel::Receiver<SyncEvent>) {
+    pub fn start(
+        home: PathBuf,
+        adapters: AdapterRegistry,
+    ) -> (Self, async_channel::Receiver<SyncEvent>) {
         let (tx, rx) = mpsc::channel();
         let (events, receiver) = async_channel::unbounded();
         let scheduler = Scheduler {
             home,
+            adapters,
             tx: tx.clone(),
             events,
             status: SyncStatus::default(),
@@ -121,6 +126,7 @@ struct ProjectRun {
 
 struct Scheduler {
     home: PathBuf,
+    adapters: AdapterRegistry,
     tx: Sender<Request>,
     events: async_channel::Sender<SyncEvent>,
     status: SyncStatus,
@@ -327,7 +333,10 @@ impl Scheduler {
             self.status.server_values = Arc::default();
             return;
         }
-        let tasks = cadet_sources::outbox::ServerTasks::open(&self.home);
+        let tasks = cadet_sources::outbox::ServerTasks::open_with_adapters(
+            &self.home,
+            self.adapters.clone(),
+        );
         self.status.server_values = Arc::new(
             issues
                 .map(|issue| {
@@ -368,7 +377,12 @@ impl Scheduler {
             }
             run.due = None;
             run.running = true;
-            let (home, tx, target) = (self.home.clone(), self.tx.clone(), project.clone());
+            let (home, adapters, tx, target) = (
+                self.home.clone(),
+                self.adapters.clone(),
+                self.tx.clone(),
+                project.clone(),
+            );
             let spawn = thread::Builder::new()
                 .name("cadet-sync-project".into())
                 .spawn(move || {
@@ -377,10 +391,11 @@ impl Scheduler {
                         let Some(queue) = open_existing(&home)? else {
                             return Ok(SyncStep::Idle);
                         };
-                        cadet_sources::outbox::sync_project(
+                        cadet_sources::outbox::sync_project_with_adapters(
                             &queue,
                             &target,
                             Timestamp::now(),
+                            &adapters,
                             &|warning| warnings.borrow_mut().push(warning.to_owned()),
                         )
                     }))
@@ -477,6 +492,7 @@ mod tests {
         let (events, _receiver) = async_channel::unbounded();
         let mut scheduler = Scheduler {
             home: home.clone(),
+            adapters: AdapterRegistry::default(),
             tx,
             events,
             status: SyncStatus::default(),

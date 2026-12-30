@@ -122,7 +122,7 @@ pub(crate) fn project_waiting_summary(
     model: &AppModel,
     project: &ProjectSnapshot,
 ) -> Option<String> {
-    let target = cadet_sources::outbox::target(&project.project).ok()?;
+    let target = project.outbox_target()?;
     let count = model
         .sync_status
         .waiting
@@ -144,7 +144,7 @@ pub(crate) fn project_waiting(
     project: &ProjectSnapshot,
     palette: &CadetPalette,
 ) -> Option<AnyElement> {
-    let target = cadet_sources::outbox::target(&project.project).ok()?;
+    let target = project.outbox_target()?;
     let count = model
         .sync_status
         .waiting
@@ -419,9 +419,7 @@ pub(crate) fn page(
 fn target_project<'a>(model: &'a AppModel, project: &OutboxProject) -> Option<&'a ProjectSnapshot> {
     model
         .project_snapshot(&client_project_id(project))
-        .filter(|snapshot| {
-            cadet_sources::outbox::target(&snapshot.project).is_ok_and(|bound| &bound == project)
-        })
+        .filter(|snapshot| snapshot.outbox_target().as_ref() == Some(project))
 }
 
 fn blocked_reason(model: &AppModel, project: &OutboxProject) -> Option<String> {

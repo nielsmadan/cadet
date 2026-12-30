@@ -2,6 +2,7 @@
 mod support;
 
 mod accessibility;
+mod adapters;
 mod completion;
 mod conflict_comparison;
 mod e2e;

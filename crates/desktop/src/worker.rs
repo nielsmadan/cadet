@@ -1975,6 +1975,18 @@ impl CadetWorker {
         )
     }
 
+    pub fn with_adapters(cadet_home: PathBuf, adapters: cadet_sources::AdapterRegistry) -> Self {
+        Self::build(
+            CadetService::with_adapters(cadet_home, adapters),
+            MAX_LOCAL_WORKERS,
+            WORKSPACE_LOCK_WAIT,
+        )
+    }
+
+    pub fn adapters(&self) -> cadet_sources::AdapterRegistry {
+        self.shared.service.adapters().clone()
+    }
+
     pub fn with_lock_wait_limit(cadet_home: PathBuf, limit: Duration) -> Self {
         Self::build(
             CadetService::new(cadet_home).with_lock_wait_limit(limit),
@@ -2314,6 +2326,10 @@ mod tests {
         let source = |name: &str| SourceSnapshot {
             name: name.into(),
             config: Err(String::new()),
+            provider_label: None,
+            account_id: None,
+            completeness: cadet_sources::ListingCompleteness::Complete,
+            capabilities: cadet_core::SourceCapabilities::read_only(),
             synced_ms: None,
             server_version: None,
             hidden: vec![],
@@ -3213,10 +3229,14 @@ mod tests {
             md_stamp: None,
             remote: Some(crate::remote::RemoteState {
                 queue: Default::default(),
+                outbox_target: None,
                 names: Default::default(),
                 synced_ms: None,
                 listed: true,
                 storage: None,
+                access: cadet_sources::ProjectAccess::Listed,
+                capabilities: cadet_core::SourceCapabilities::full(),
+                binding: None,
                 problem: None,
             }),
         }]);

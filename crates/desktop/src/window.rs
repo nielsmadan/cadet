@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use cadet_app::{Draft, GRACE_MS, TaskChanges};
 #[cfg(test)]
 use cadet_core::Priority;
-use cadet_core::{FieldValue, TaskText};
+use cadet_core::{Capability, FieldValue, TaskText};
 use cadet_registry::BackendKind;
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncWindowContext, Bounds, Context,
@@ -944,7 +944,8 @@ impl CadetWindow {
         }
 
         let worker = worker_override.unwrap_or_else(|| CadetWorker::new(config.cadet_home.clone()));
-        let (task_sync, sync_events) = TaskSync::start(config.cadet_home.clone());
+        let (task_sync, sync_events) =
+            TaskSync::start(config.cadet_home.clone(), worker.adapters());
         let (watcher, watcher_notice) = match watcher_override {
             Some(w) => (Some(w), None),
             None if config.enable_watcher => {
@@ -2133,7 +2134,7 @@ impl CadetWindow {
         target: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.refuse_change(&task.project_id, cx) {
+        if self.refuse_capability(&task.project_id, Capability::ChangeParent, cx) {
             return;
         }
         let target_project = target
@@ -2175,12 +2176,12 @@ impl CadetWindow {
     }
 
     pub fn request_add_prerequisite(&mut self, target_uid: String, cx: &mut Context<Self>) {
-        if self.refuse_detail_change(cx) {
-            return;
-        }
         let Route::Detail(task_ref) = self.model.route.clone() else {
             return;
         };
+        if self.refuse_capability(&task_ref.project_id, Capability::ChangeDependencies, cx) {
+            return;
+        }
         let detail_generation = self.model.next_detail_gen();
         self.bump_detail_min_gen(detail_generation);
         let project_generation = self.model.next_project_gen(&task_ref.project_id);
@@ -2219,12 +2220,12 @@ impl CadetWindow {
         exact_stored: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.refuse_detail_change(cx) {
-            return;
-        }
         let Route::Detail(task_ref) = self.model.route.clone() else {
             return;
         };
+        if self.refuse_capability(&task_ref.project_id, Capability::ChangeDependencies, cx) {
+            return;
+        }
         let detail_generation = self.model.next_detail_gen();
         self.bump_detail_min_gen(detail_generation);
         let project_generation = self.model.next_project_gen(&task_ref.project_id);
@@ -2465,6 +2466,22 @@ impl CadetWindow {
         let Route::Detail(task_ref) = self.model.route.clone() else {
             return;
         };
+        if changes.state.is_some()
+            && self.refuse_capability(&task_ref.project_id, Capability::ChangeState, cx)
+        {
+            return;
+        }
+        let has_non_state = changes.title.is_some()
+            || changes.due.is_some()
+            || changes.priority.is_some()
+            || changes.tags.is_some()
+            || changes.body.is_some()
+            || !changes.fields.is_empty();
+        if (has_non_state || changes.state.is_none())
+            && self.refuse_capability(&task_ref.project_id, Capability::Edit, cx)
+        {
+            return;
+        }
         if !self.queue_enabled(&task_ref.project_id) && self.awaits_change_of_page() {
             match self.queued_detail_save.as_mut() {
                 Some((queued_changes, queued_pending)) => {
@@ -2829,7 +2846,10 @@ impl CadetWindow {
                     .push(SourceProjectInfo {
                         name: project.short_name(),
                         storage: project.remote.as_ref().and_then(|remote| remote.storage),
-                        listed: project.remote.as_ref().is_none_or(|remote| remote.listed),
+                        access: project
+                            .remote
+                            .as_ref()
+                            .map_or(cadet_sources::ProjectAccess::Listed, |remote| remote.access),
                     });
             }
         }
@@ -2902,10 +2922,10 @@ impl CadetWindow {
                     .unwrap_or_else(|| proj.project.id.clone()),
                 backend: proj.project.backend,
                 config: proj.config.clone(),
-                error: proj
-                    .error
-                    .clone()
-                    .or_else(|| self.model.edit_block(&proj.project.id)),
+                error: proj.error.clone().or_else(|| {
+                    self.model
+                        .capability_block(&proj.project.id, Capability::Create)
+                }),
                 existing_tags: self.model.project_tags(&proj.project.id),
             })
             .collect()
@@ -2924,6 +2944,15 @@ impl CadetWindow {
 
     pub fn open_sub_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.refuse_detail_change(cx) {
+            return;
+        }
+        let Some(editor) = &self.detail_editor else {
+            return;
+        };
+        let proj_id = editor.detail.project.id.clone();
+        if self.refuse_capability(&proj_id, Capability::Create, cx)
+            || self.refuse_capability(&proj_id, Capability::ChangeParent, cx)
+        {
             return;
         }
         let Some(editor) = &self.detail_editor else {
@@ -2980,8 +3009,22 @@ impl CadetWindow {
                     .snapshot
                     .default_project
                     .as_ref()
-                    .filter(|id| projects.iter().any(|p| p.id == **id))
+                    .filter(|id| projects.iter().any(|p| p.id == **id && p.error.is_none()))
                     .cloned()
+                    .or_else(|| {
+                        projects
+                            .iter()
+                            .find(|p| p.error.is_none())
+                            .map(|p| p.id.clone())
+                    })
+                    .or_else(|| {
+                        self.model
+                            .snapshot
+                            .default_project
+                            .as_ref()
+                            .filter(|id| projects.iter().any(|p| p.id == **id))
+                            .cloned()
+                    })
                     .unwrap_or_else(|| projects[0].id.clone()),
             }
         };
@@ -3002,7 +3045,16 @@ impl CadetWindow {
             },
             move |project_id, draft, create_more, _, app| {
                 let _ = weak_submit.update(app, |this, cx| {
-                    if let Some(reason) = this.model.edit_block(&project_id) {
+                    if let Some(reason) = this
+                        .model
+                        .capability_block(&project_id, Capability::Create)
+                        .or_else(|| {
+                            draft.parent.as_ref().and_then(|_| {
+                                this.model
+                                    .capability_block(&project_id, Capability::ChangeParent)
+                            })
+                        })
+                    {
                         this.fail_quick_create(reason, cx);
                         return;
                     }
@@ -3207,6 +3259,13 @@ impl CadetWindow {
         draft: CreateDraft,
         cx: &mut Context<Self>,
     ) -> u64 {
+        if self.model.project_snapshot(&project_id).is_some()
+            && (self.refuse_capability(&project_id, Capability::Create, cx)
+                || (draft.parent.is_some()
+                    && self.refuse_capability(&project_id, Capability::ChangeParent, cx)))
+        {
+            return 0;
+        }
         let generation = self.model.next_project_gen(&project_id);
         let today = self.today();
         let title = draft.title.trim().to_string();
@@ -3422,6 +3481,19 @@ impl CadetWindow {
     // Tells the user why a change cannot be made, and says whether it was refused.
     fn refuse_change(&mut self, project_id: &str, cx: &mut Context<Self>) -> bool {
         let block = self.model.edit_block(project_id);
+        if let Some(reason) = &block {
+            self.show_toast(reason.clone(), true, cx);
+        }
+        block.is_some()
+    }
+
+    fn refuse_capability(
+        &mut self,
+        project_id: &str,
+        capability: Capability,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let block = self.model.capability_block(project_id, capability);
         if let Some(reason) = &block {
             self.show_toast(reason.clone(), true, cx);
         }
@@ -3735,7 +3807,10 @@ impl CadetWindow {
         let Some(editor) = self.detail_editor.as_mut().filter(|e| e.is_dirty()) else {
             return Ok(());
         };
-        if let Some(reason) = self.model.edit_block(&editor.detail.project.id) {
+        if let Some(reason) = self
+            .model
+            .capability_block(&editor.detail.project.id, Capability::Edit)
+        {
             return Err(reason);
         }
         if editor.conflict.is_some() {
@@ -3778,7 +3853,7 @@ impl CadetWindow {
         require_terminal: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.refuse_change(&task_ref.project_id, cx) {
+        if self.refuse_capability(&task_ref.project_id, Capability::ChangeState, cx) {
             return;
         }
         if self.ask_for_hold_reason(&task_ref, &target_state, cx) {
@@ -3802,7 +3877,7 @@ impl CadetWindow {
     }
 
     pub fn request_complete_task(&mut self, task_ref: TaskRef, cx: &mut Context<Self>) {
-        if self.refuse_change(&task_ref.project_id, cx) {
+        if self.refuse_capability(&task_ref.project_id, Capability::ChangeState, cx) {
             return;
         }
         let generation = self.model.next_project_gen(&task_ref.project_id);
@@ -3820,6 +3895,11 @@ impl CadetWindow {
     }
 
     pub fn request_delete_task(&mut self, task_ref: TaskRef, cx: &mut Context<Self>) -> u64 {
+        if self.model.project_snapshot(&task_ref.project_id).is_some()
+            && self.refuse_capability(&task_ref.project_id, Capability::Delete, cx)
+        {
+            return 0;
+        }
         let generation = self.model.next_project_gen(&task_ref.project_id);
         let today = self.today();
         self.send_task_change(
@@ -3862,7 +3942,22 @@ impl CadetWindow {
         tags: TagChange,
         cx: &mut Context<Self>,
     ) {
-        if self.refuse_change(&task_ref.project_id, cx) {
+        if changes.state.is_some()
+            && self.refuse_capability(&task_ref.project_id, Capability::ChangeState, cx)
+        {
+            return;
+        }
+        let has_non_state = changes.title.is_some()
+            || changes.due.is_some()
+            || changes.priority.is_some()
+            || changes.tags.is_some()
+            || changes.body.is_some()
+            || !changes.fields.is_empty()
+            || !tags.add.is_empty()
+            || !tags.remove.is_empty();
+        if (has_non_state || changes.state.is_none())
+            && self.refuse_capability(&task_ref.project_id, Capability::Edit, cx)
+        {
             return;
         }
         let project_generation = self.model.next_project_gen(&task_ref.project_id);
@@ -4054,7 +4149,7 @@ impl CadetWindow {
         let Some(row) = self.model.target_row(self.today()) else {
             return;
         };
-        if self.refuse_change(&row.project_id, cx) {
+        if self.refuse_capability(&row.project_id, Capability::ChangeState, cx) {
             return;
         }
         let cfg = self
@@ -4090,7 +4185,7 @@ impl CadetWindow {
         let Some(row) = self.model.target_row(self.today()) else {
             return;
         };
-        if self.refuse_change(&row.project_id, cx) {
+        if self.refuse_capability(&row.project_id, Capability::Edit, cx) {
             return;
         }
         let task_ref = AppModel::task_ref(&row);
@@ -4125,7 +4220,7 @@ impl CadetWindow {
         let Some(row) = self.model.target_row(self.today()) else {
             return;
         };
-        if self.refuse_change(&row.project_id, cx) {
+        if self.refuse_capability(&row.project_id, Capability::Edit, cx) {
             return;
         }
         let task_ref = AppModel::task_ref(&row);
@@ -4160,7 +4255,7 @@ impl CadetWindow {
         let Some(row) = self.model.target_row(self.today()) else {
             return;
         };
-        if self.refuse_change(&row.project_id, cx) {
+        if self.refuse_capability(&row.project_id, Capability::Edit, cx) {
             return;
         }
         let tags = self.model.project_tags(&row.project_id);
@@ -4197,7 +4292,7 @@ impl CadetWindow {
         let Some(row) = row else {
             return;
         };
-        if self.refuse_change(&row.project_id, cx) {
+        if self.refuse_capability(&row.project_id, Capability::Delete, cx) {
             return;
         }
         let target = AppModel::task_ref(&row);
@@ -7075,10 +7170,11 @@ impl CadetWindow {
             ));
         }
         let reason = self.model.edit_block(project_id)?;
+        let is_error = self.model.removed_project.as_deref() == Some(project_id);
         Some(banner_box(
             &format!("banner-edit-block-{project_id}"),
             reason,
-            true,
+            is_error,
             None,
             &self.palette,
         ))
@@ -13882,10 +13978,14 @@ type = "list<string>"
             md_stamp: None,
             remote: Some(crate::remote::RemoteState {
                 queue: Default::default(),
+                outbox_target: None,
                 names: Default::default(),
                 synced_ms: Some(1000),
                 listed: true,
                 storage: None,
+                access: cadet_sources::ProjectAccess::Listed,
+                capabilities: cadet_core::SourceCapabilities::full(),
+                binding: None,
                 problem,
             }),
         }
@@ -16345,6 +16445,10 @@ type = "list<string>"
                         config: Ok(cadet_registry::CadetSource::cadet(
                             "https://studio.example:7485",
                         )),
+                        provider_label: Some("Cadet server".into()),
+                        account_id: None,
+                        completeness: cadet_sources::ListingCompleteness::Complete,
+                        capabilities: cadet_core::SourceCapabilities::full(),
                         synced_ms: Some(1000),
                         server_version: None,
                         hidden: Vec::new(),
@@ -16372,11 +16476,15 @@ type = "list<string>"
                     md_stamp: None,
                     remote: Some(crate::remote::RemoteState {
                         queue: Default::default(),
+                        outbox_target: None,
                         names: Default::default(),
                         problem: None,
                         synced_ms: Some(1000),
                         listed: true,
                         storage: None,
+                        access: cadet_sources::ProjectAccess::Listed,
+                        capabilities: cadet_core::SourceCapabilities::full(),
+                        binding: None,
                     }),
                 });
                 w.model

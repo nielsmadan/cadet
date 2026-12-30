@@ -1,7 +1,7 @@
 use cadet_app::AppError;
-use cadet_core::BackendError;
-use cadet_registry::{CadetSource, Project};
-use cadet_sources::{OpenError, SourceError, StorageKind};
+use cadet_core::{BackendError, SourceCapabilities};
+use cadet_registry::{Project, SourceConfig};
+use cadet_sources::{ListingCompleteness, OpenError, ProjectAccess, SourceError, StorageKind};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -12,6 +12,11 @@ pub enum ProblemKind {
     // The source answers, but not for this one project.
     ProjectUnavailable,
     NotServed,
+    AccessLost,
+    ProjectDeleted,
+    RateLimited,
+    AccountMismatch,
+    Unsupported,
     TokenRejected,
     NoToken,
     Config,
@@ -43,14 +48,21 @@ impl RemoteProblem {
     pub fn concerns_source(&self) -> bool {
         !matches!(
             self.kind,
-            ProblemKind::ProjectUnavailable | ProblemKind::NotServed
+            ProblemKind::ProjectUnavailable
+                | ProblemKind::NotServed
+                | ProblemKind::AccessLost
+                | ProblemKind::ProjectDeleted
+                | ProblemKind::Unsupported
         )
     }
 
     pub fn needs_settings(&self) -> bool {
         matches!(
             self.kind,
-            ProblemKind::TokenRejected | ProblemKind::NoToken | ProblemKind::Config
+            ProblemKind::TokenRejected
+                | ProblemKind::NoToken
+                | ProblemKind::Config
+                | ProblemKind::AccountMismatch
         )
     }
 
@@ -59,6 +71,11 @@ impl RemoteProblem {
             ProblemKind::Unreachable => "unreachable",
             ProblemKind::ProjectUnavailable => "not available",
             ProblemKind::NotServed => "not served",
+            ProblemKind::AccessLost => "access lost",
+            ProblemKind::ProjectDeleted => "deleted on source",
+            ProblemKind::RateLimited => "rate limited",
+            ProblemKind::AccountMismatch => "account mismatch",
+            ProblemKind::Unsupported => "unsupported",
             ProblemKind::TokenRejected => "token rejected",
             ProblemKind::NoToken => "no token",
             ProblemKind::Config => "config error",
@@ -77,6 +94,10 @@ impl RemoteProblem {
             }
             BackendError::ProjectUnavailable(_) => ProblemKind::ProjectUnavailable,
             BackendError::TokenRejected => ProblemKind::TokenRejected,
+            BackendError::AccessLost(_) => ProblemKind::AccessLost,
+            BackendError::ProjectDeleted(_) => ProblemKind::ProjectDeleted,
+            BackendError::RateLimited { .. } => ProblemKind::RateLimited,
+            BackendError::Unsupported { .. } => ProblemKind::Unsupported,
             BackendError::NotFound if about_project => ProblemKind::NotServed,
             _ if about_project => ProblemKind::Failed,
             _ => return None,
@@ -87,7 +108,10 @@ impl RemoteProblem {
                 match err {
                     BackendError::Unavailable(reason)
                     | BackendError::WriteUncertain(reason)
-                    | BackendError::ProjectUnavailable(reason) => reason.clone(),
+                    | BackendError::ProjectUnavailable(reason)
+                    | BackendError::AccessLost(reason)
+                    | BackendError::ProjectDeleted(reason) => reason.clone(),
+                    BackendError::RateLimited { reason, .. } => reason.clone(),
                     BackendError::NotFound => {
                         format!("the server has no project `{}`", project.remote_id())
                     }
@@ -109,17 +133,17 @@ impl RemoteProblem {
 
 impl From<SourceError> for RemoteProblem {
     fn from(err: SourceError) -> Self {
-        let kind = match err {
-            SourceError::Config(_)
-            | SourceError::AccountMismatch(_)
-            | SourceError::Unsupported(_) => ProblemKind::Config,
+        let kind = match &err {
+            SourceError::Config(_) => ProblemKind::Config,
             SourceError::NoToken(_) => ProblemKind::NoToken,
             SourceError::TokenRejected(_) => ProblemKind::TokenRejected,
-            SourceError::Unreachable(_) | SourceError::RateLimited { .. } => {
-                ProblemKind::Unreachable
-            }
+            SourceError::AccessLost(_) => ProblemKind::AccessLost,
+            SourceError::ProjectDeleted(_) => ProblemKind::ProjectDeleted,
+            SourceError::RateLimited { .. } => ProblemKind::RateLimited,
+            SourceError::AccountMismatch(_) => ProblemKind::AccountMismatch,
+            SourceError::Unsupported(_) => ProblemKind::Unsupported,
+            SourceError::Unreachable(_) => ProblemKind::Unreachable,
             SourceError::ProjectUnavailable(_) => ProblemKind::ProjectUnavailable,
-            SourceError::AccessLost(_) | SourceError::ProjectDeleted(_) => ProblemKind::NotServed,
             SourceError::NotServed(_) => ProblemKind::NotServed,
             SourceError::Failed(_) => ProblemKind::Failed,
         };
@@ -147,6 +171,22 @@ impl RemoteProblem {
             (ProblemKind::NotServed, _) => {
                 format!("{name} does not serve this project right now. Editing it is off.")
             }
+            (ProblemKind::AccessLost, _) => format!(
+                "{name} no longer grants access to this project. Editing it is off; cached tasks stay visible."
+            ),
+            (ProblemKind::ProjectDeleted, _) => format!(
+                "{name} deleted this project. Editing it is off; cached tasks stay visible."
+            ),
+            (ProblemKind::RateLimited, _) => {
+                format!(
+                    "{name} is rate limiting requests right now. Editing is off until it answers."
+                )
+            }
+            (ProblemKind::AccountMismatch, _) => format!(
+                "{name} matched a different account: {}. Check its settings or credentials.",
+                self.detail
+            ),
+            (ProblemKind::Unsupported, _) => format!("{name}: {}", self.detail),
             (ProblemKind::TokenRejected, Some(var)) => {
                 format!(
                     "{name} rejected the token in ${var}. Set a new one, or store a token instead."
@@ -202,17 +242,25 @@ pub struct RemoteNotice {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteState {
     pub queue: crate::service::TaskQueue,
+    pub outbox_target: Option<cadet_app::outbox::OutboxProject>,
     pub names: cadet_sources::ProjectNames,
     pub synced_ms: Option<i64>,
     pub listed: bool,
     pub storage: Option<StorageKind>,
+    pub access: ProjectAccess,
+    pub capabilities: SourceCapabilities,
+    pub binding: Option<String>,
     pub problem: Option<RemoteProblem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceSnapshot {
     pub name: String,
-    pub config: Result<CadetSource, String>,
+    pub config: Result<SourceConfig, String>,
+    pub provider_label: Option<String>,
+    pub account_id: Option<String>,
+    pub completeness: ListingCompleteness,
+    pub capabilities: SourceCapabilities,
     pub synced_ms: Option<i64>,
     pub server_version: Option<String>,
     pub hidden: Vec<String>,
@@ -241,7 +289,9 @@ impl fmt::Debug for Secret {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceForm {
     pub name: String,
+    pub kind: String,
     pub url: String,
+    pub account: Option<String>,
     pub token: Option<Secret>,
     pub token_env: Option<String>,
     pub projects: Option<Vec<String>>,

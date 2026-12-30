@@ -4,14 +4,16 @@ use cadet_app::{
     resolve_completion_target,
 };
 use cadet_core::{
-    BackendError, Dependency, FieldValue, Priority, ProjectConfig, Revision, Task, TaskKey,
-    TaskPathFilter, TaskText, TaskUid, canonical_due_date, resolve_due, resolve_due_for_new_task,
-    revision,
+    BackendError, Capability, Dependency, FieldValue, Priority, ProjectConfig, Revision,
+    SourceCapabilities, Task, TaskKey, TaskPathFilter, TaskText, TaskUid, canonical_due_date,
+    resolve_due, resolve_due_for_new_task, revision,
 };
-use cadet_registry::{BackendKind, CadetSource, Project, Registry, load_project_config};
+use cadet_registry::{BackendKind, Project, Registry, SourceConfig, load_project_config};
 use cadet_sources::{
-    ProjectNames, RemoteMetadata, SourceError, StorageKind, credentials, known_sources,
-    open_cached, open_project,
+    AdapterRegistry, ProjectAccess, ProjectNames, RemoteMetadata, SourceError, StorageKind,
+    credentials, known_sources_with_adapters, open_cached_with_adapters,
+    open_project_with_adapters, project_capabilities_with_adapters,
+    require_project_capability_with_adapters,
 };
 use cadet_store_sqlite::{SqliteIndex, TaskSummary};
 use std::cell::Cell;
@@ -244,6 +246,22 @@ impl ProjectSnapshot {
             .as_ref()
             .and_then(|state| state.names.prefix())
             .or_else(|| self.config.as_ref().map(|cfg| cfg.prefix.as_str()))
+    }
+
+    pub fn outbox_target(&self) -> Option<cadet_app::outbox::OutboxProject> {
+        let state = self.remote.as_ref()?;
+        if !state.capabilities.supports(Capability::Outbox)
+            || matches!(
+                state.queue,
+                TaskQueue::Unsupported | TaskQueue::Unavailable(_)
+            )
+        {
+            return None;
+        }
+        state
+            .outbox_target
+            .clone()
+            .or_else(|| cadet_sources::outbox::target(&self.project).ok())
     }
 }
 
@@ -705,9 +723,21 @@ impl fmt::Debug for AfterReconcileHook {
     }
 }
 
+pub fn default_adapters() -> AdapterRegistry {
+    #[cfg(feature = "fixture-adapter")]
+    {
+        AdapterRegistry::with_fixture()
+    }
+    #[cfg(not(feature = "fixture-adapter"))]
+    {
+        AdapterRegistry::default()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CadetService {
     cadet_home: PathBuf,
+    adapters: AdapterRegistry,
     own_writes: OwnWrites,
     lock_wait_limit: Option<Duration>,
     index_init: Arc<Mutex<bool>>,
@@ -736,6 +766,8 @@ struct Opened {
     remote: Option<RemoteMetadata>,
     names: ProjectNames,
     project: Project,
+    capabilities: SourceCapabilities,
+    binding: Option<String>,
     reg: Registry,
     local_config: Option<ProjectConfig>,
     md_filter: TaskPathFilter,
@@ -853,11 +885,13 @@ impl Opened {
     }
 
     // A write that saved but could not refresh the cache would show the old task until the next
-    // refresh.
+    // refresh. When an authoritative post-write refresh succeeded, keep the provider's result.
     fn remember_written(&mut self, task: &Task) {
+        if !self.is_remote() || self.app().cache_refreshed() {
+            return;
+        }
         let cached = self.app().cached_detail(&task.uid);
-        if self.is_remote()
-            && !cached.is_ok_and(|cached| revision(&cached.task) == revision(task))
+        if !cached.is_ok_and(|cached| revision(&cached.task) == revision(task))
             && let Err(err) = self.app().cache_written(task)
         {
             self.warnings
@@ -934,7 +968,16 @@ impl Opened {
         self.keep_warnings();
         self.warnings.extend(reconcile_warnings(report));
         let mut snapshot = match self.app().cached_list() {
-            Ok(list) => cached_rows(self.app(), &self.project, &self.names, list, today),
+            Ok(list) => cached_rows(
+                self.app(),
+                &self.project,
+                &self.names,
+                list,
+                ProjectAccess::Listed,
+                self.capabilities,
+                self.binding.clone(),
+                today,
+            ),
             Err(err) => error_snapshot(&self.project, Some(config), err.to_string()),
         };
         let storage = self
@@ -1012,7 +1055,10 @@ pub(crate) fn lock_busy_snapshot(project: &Project, detail: impl Into<String>) -
 }
 
 fn is_clean(report: &ReconcileReport) -> bool {
-    report.scan_rejected.is_none() && report.held_from_list == 0
+    report.scan_rejected.is_none()
+        && report.held_from_list == 0
+        && !report.incomplete_scan
+        && report.partial_reason.is_none()
 }
 
 fn service_error(project: &Project, step: Step, err: AppError) -> ServiceError {
@@ -1036,8 +1082,13 @@ fn service_error(project: &Project, step: Step, err: AppError) -> ServiceError {
 
 impl CadetService {
     pub fn new(cadet_home: PathBuf) -> Self {
+        Self::with_adapters(cadet_home, default_adapters())
+    }
+
+    pub fn with_adapters(cadet_home: PathBuf, adapters: AdapterRegistry) -> Self {
         Self {
             cadet_home,
+            adapters,
             own_writes: OwnWrites::default(),
             lock_wait_limit: None,
             index_init: Arc::default(),
@@ -1056,6 +1107,20 @@ impl CadetService {
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    pub fn adapters(&self) -> &AdapterRegistry {
+        &self.adapters
+    }
+
+    fn require_capability(
+        &self,
+        reg: &Registry,
+        project: &Project,
+        capability: Capability,
+    ) -> Result<(), ServiceError> {
+        require_project_capability_with_adapters(reg, project, capability, &self.adapters)
+            .map_err(|err| ServiceError::remote(RemoteProblem::from(err)))
     }
 
     // Concurrent opens of a brand-new index.db can race on initial WAL mode setup.
@@ -1143,7 +1208,20 @@ impl CadetService {
         for (idx, project) in reg.projects.iter().enumerate() {
             match project.backend {
                 BackendKind::Remote => {
-                    projects.push(cached_snapshot(&reg, project, true, None, today));
+                    let capabilities =
+                        project_capabilities_with_adapters(&reg, project, &self.adapters)
+                            .unwrap_or_else(|_| SourceCapabilities::read_only());
+                    projects.push(cached_snapshot(
+                        &reg,
+                        project,
+                        true,
+                        None,
+                        ProjectAccess::Listed,
+                        capabilities,
+                        Some(reg.project_location(project)),
+                        &self.adapters,
+                        today,
+                    ));
                 }
                 _ => {
                     local_slots.push((idx, project.clone()));
@@ -1154,13 +1232,13 @@ impl CadetService {
                 }
             }
         }
-        let (known, known_error) = match known_sources(&reg) {
+        let (known, known_error) = match known_sources_with_adapters(&reg, &self.adapters) {
             Ok(known) => (known, None),
             Err(err) => (Vec::new(), Some(err.to_string())),
         };
         let mut sources = Vec::new();
         for known in known {
-            let load = source_load(&reg, known, today);
+            let load = source_load(&reg, known, &self.adapters, today);
             sources.push(load.source);
             projects.extend(load.projects);
         }
@@ -1204,7 +1282,7 @@ impl CadetService {
         project_id: &str,
     ) -> Result<BTreeMap<String, CachedTaskEligibility>, ServiceError> {
         let (reg, project) = self.find_project(project_id)?;
-        let Some(app) = cadet_sources::open_cached(&reg, &project)
+        let Some(app) = open_cached_with_adapters(&reg, &project, &self.adapters)
             .map_err(|err| ServiceError::Message(err.to_string()))?
         else {
             return Ok(BTreeMap::new());
@@ -1279,6 +1357,8 @@ impl CadetService {
             let config = opened.config()?;
             let supported = if report.scan_rejected.is_some() {
                 None
+            } else if !opened.capabilities.supports(Capability::Outbox) {
+                Some(false)
             } else if opened.app().supports_queued_writes() {
                 Some(true)
             } else {
@@ -1289,16 +1369,23 @@ impl CadetService {
             };
             let snapshot = opened.snapshot(config, &report, today);
             Ok(match supported {
-                Some(supported) => task_queue::observe(reg, snapshot, supported, today),
-                None => task_queue::decorate(reg, snapshot, today),
+                Some(supported) => {
+                    task_queue::observe(reg, snapshot, supported, &self.adapters, today)
+                }
+                None => task_queue::decorate(reg, snapshot, &self.adapters, today),
             })
         });
         refreshed.unwrap_or_else(|err| {
+            let (listed, access, capabilities) = self.cached_remote_meta(reg, project);
             let mut snapshot = cached_snapshot(
                 reg,
                 project,
-                true,
+                listed,
                 cached_project_storage(reg, project),
+                access,
+                capabilities,
+                Some(reg.project_location(project)),
+                &self.adapters,
                 today,
             );
             match (err, snapshot.remote.as_mut()) {
@@ -1311,6 +1398,29 @@ impl CadetService {
         })
     }
 
+    pub(super) fn cached_remote_meta(
+        &self,
+        reg: &Registry,
+        project: &Project,
+    ) -> (bool, ProjectAccess, SourceCapabilities) {
+        if let Some(source_name) = project.source.as_deref()
+            && let Ok(known) = known_sources_with_adapters(reg, &self.adapters)
+            && let Some(known_proj) = known
+                .into_iter()
+                .find(|s| s.name == source_name)
+                .and_then(|s| s.projects.into_iter().find(|p| p.project.id == project.id))
+        {
+            return (
+                known_proj.listed,
+                known_proj.access,
+                known_proj.capabilities,
+            );
+        }
+        let capabilities = project_capabilities_with_adapters(reg, project, &self.adapters)
+            .unwrap_or_else(|_| SourceCapabilities::read_only());
+        (true, ProjectAccess::Listed, capabilities)
+    }
+
     pub fn refresh_source(
         &self,
         name: &str,
@@ -1320,12 +1430,12 @@ impl CadetService {
         #[cfg(test)]
         self.maybe_crash(CrashMoment::Before, name);
         let reg = self.registry()?;
-        cadet_sources::refresh_source(&reg, name, now_ms(), warn)?;
-        let known = known_sources(&reg)?
+        cadet_sources::refresh_source_with_adapters(&reg, name, now_ms(), &self.adapters, warn)?;
+        let known = known_sources_with_adapters(&reg, &self.adapters)?
             .into_iter()
             .find(|known| known.name == name)
             .ok_or_else(|| SourceError::Config(format!("unknown source `{name}`")))?;
-        Ok(source_load(&reg, known, today))
+        Ok(source_load(&reg, known, &self.adapters, today))
     }
 
     pub fn save_source(&self, form: SourceForm, warn: &dyn Fn(&str)) -> Result<(), RemoteProblem> {
@@ -1340,21 +1450,27 @@ impl CadetService {
         warn: &dyn Fn(&str),
     ) -> Result<bool, RemoteProblem> {
         let mut reg = self.registry()?;
-        let config = CadetSource {
-            kind: cadet_registry::CADET_SOURCE.to_string(),
+        let kind = if form.kind.trim().is_empty() {
+            "cadet".to_string()
+        } else {
+            form.kind
+        };
+        let config = SourceConfig {
+            kind,
             url: Some(form.url),
-            account: None,
+            account: form.account,
             projects: form.projects,
             exclude: form.exclude,
             token_env: form.token_env,
             renames: Default::default(),
         };
-        let checked = cadet_sources::check_source(
+        let checked = cadet_sources::check_source_with_adapters(
             &reg,
             &form.name,
             config,
             form.token.map(|token| token.reveal()),
             form.replace,
+            &self.adapters,
             warn,
         )?;
         if !may_save() {
@@ -1403,10 +1519,10 @@ impl CadetService {
     ) -> Result<TaskDetailData, ServiceError> {
         let task_uid = parse_uid(uid)?;
         let (reg, project) = self.find_project(project_id)?;
-        let app = open_cached(&reg, &project)
+        let app = open_cached_with_adapters(&reg, &project, &self.adapters)
             .map_err(|err| ServiceError::Message(err.to_string()))?
             .ok_or(ServiceError::TaskGone)?;
-        if let Some(result) = task_queue::detail(&reg, &project, &app, &task_uid) {
+        if let Some(result) = task_queue::detail(&reg, &project, &app, &task_uid, &self.adapters) {
             return result;
         }
         let cached = app
@@ -1439,7 +1555,12 @@ impl CadetService {
         today: jiff::civil::Date,
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<CreateOutcome, ServiceError> {
-        let mut opened = self.open(project_id, on_lock_wait)?;
+        let (reg, project) = self.find_project(project_id)?;
+        self.require_capability(&reg, &project, Capability::Create)?;
+        if draft.parent.is_some() {
+            self.require_capability(&reg, &project, Capability::ChangeParent)?;
+        }
+        let mut opened = self.open_in(&reg, &project, on_lock_wait)?;
         let report = opened.reconcile()?;
         let cfg = opened.config()?;
         let uid = draft.uid.clone();
@@ -1497,7 +1618,20 @@ impl CadetService {
     ) -> Result<UpdateOutcome, ServiceError> {
         let task_uid = parse_uid(uid)?;
         let changes = checked_changes(changes, today)?;
-        let opened = self.open(project_id, on_lock_wait)?;
+        let (reg, project) = self.find_project(project_id)?;
+        if changes.state.is_some() {
+            self.require_capability(&reg, &project, Capability::ChangeState)?;
+        }
+        let has_non_state = changes.title.is_some()
+            || changes.due.is_some()
+            || changes.priority.is_some()
+            || changes.tags.is_some()
+            || changes.body.is_some()
+            || !changes.fields.is_empty();
+        if has_non_state || changes.state.is_none() {
+            self.require_capability(&reg, &project, Capability::Edit)?;
+        }
+        let opened = self.open_in(&reg, &project, on_lock_wait)?;
         let cfg = opened.config()?;
         #[cfg(test)]
         self.maybe_crash(CrashMoment::Before, project_id);
@@ -1534,7 +1668,22 @@ impl CadetService {
     ) -> Result<UpdateOutcome, ServiceError> {
         let task_uid = parse_uid(uid)?;
         let changes = checked_changes(changes, today)?;
-        let opened = self.open(project_id, on_lock_wait)?;
+        let (reg, project) = self.find_project(project_id)?;
+        if changes.state.is_some() {
+            self.require_capability(&reg, &project, Capability::ChangeState)?;
+        }
+        let has_non_state = changes.title.is_some()
+            || changes.due.is_some()
+            || changes.priority.is_some()
+            || changes.tags.is_some()
+            || changes.body.is_some()
+            || !changes.fields.is_empty()
+            || !tags.add.is_empty()
+            || !tags.remove.is_empty();
+        if has_non_state || changes.state.is_none() {
+            self.require_capability(&reg, &project, Capability::Edit)?;
+        }
+        let opened = self.open_in(&reg, &project, on_lock_wait)?;
         let cfg = opened.config()?;
         let mut tries = CHANGE_TRIES;
         loop {
@@ -1658,7 +1807,9 @@ impl CadetService {
         target_state: impl FnOnce(&ProjectConfig, &Opened, &TaskKey) -> Result<String, ServiceError>,
     ) -> Result<MoveOutcome, ServiceError> {
         let task_uid = parse_uid(uid)?;
-        let mut opened = self.open(project_id, on_lock_wait)?;
+        let (reg, project) = self.find_project(project_id)?;
+        self.require_capability(&reg, &project, Capability::ChangeState)?;
+        let mut opened = self.open_in(&reg, &project, on_lock_wait)?;
         let report = opened.reconcile()?;
         let cfg = if require_terminal {
             opened
@@ -1753,7 +1904,9 @@ impl CadetService {
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<ProjectSnapshot, ServiceError> {
         let task_uid = parse_uid(uid)?;
-        let mut opened = self.open(project_id, on_lock_wait)?;
+        let (reg, project) = self.find_project(project_id)?;
+        self.require_capability(&reg, &project, Capability::Delete)?;
+        let mut opened = self.open_in(&reg, &project, on_lock_wait)?;
         let report = opened.reconcile()?;
         if report.scan_rejected.is_some() {
             return Err(ServiceError::Message(
@@ -1838,7 +1991,9 @@ impl CadetService {
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<UpdateOutcome, ServiceError> {
         let task_uid = parse_uid(uid)?;
-        let mut opened = self.open(project_id, on_lock_wait)?;
+        let (reg, project) = self.find_project(project_id)?;
+        self.require_capability(&reg, &project, Capability::ChangeParent)?;
+        let mut opened = self.open_in(&reg, &project, on_lock_wait)?;
         let report = opened.reconcile()?;
         if !is_clean(&report) {
             return Err(ServiceError::Message(
@@ -1907,7 +2062,9 @@ impl CadetService {
         on_lock_wait: &dyn Fn(&str),
     ) -> Result<UpdateOutcome, ServiceError> {
         let task_uid = parse_uid(uid)?;
-        let mut opened = self.open(project_id, on_lock_wait)?;
+        let (reg, project) = self.find_project(project_id)?;
+        self.require_capability(&reg, &project, Capability::ChangeDependencies)?;
+        let mut opened = self.open_in(&reg, &project, on_lock_wait)?;
         let report = opened.reconcile()?;
         if !is_clean(&report) {
             return Err(ServiceError::Message(
@@ -2184,11 +2341,6 @@ impl CadetService {
         Ok((reg, project))
     }
 
-    fn open(&self, project_id: &str, on_lock_wait: &dyn Fn(&str)) -> Result<Opened, ServiceError> {
-        let (reg, project) = self.find_project(project_id)?;
-        self.open_in(&reg, &project, on_lock_wait)
-    }
-
     fn open_for_read(
         &self,
         project_id: &str,
@@ -2244,20 +2396,20 @@ impl CadetService {
             .then(|| md_stamp_with_config(project, md_filter.clone(), md_config_before))
             .flatten();
         self.ensure_index_ready(reg)?;
-        let opened =
-            open_project(reg, project, &lock, None).map_err(
-                |err| match RemoteProblem::from_open(project, &err) {
-                    Some(problem) if project.backend == BackendKind::Remote => {
-                        ServiceError::remote(problem)
-                    }
-                    _ => ServiceError::Message(err.to_string()),
-                },
-            )?;
+        let opened = open_project_with_adapters(reg, project, &lock, None, &self.adapters)
+            .map_err(|err| match RemoteProblem::from_open(project, &err) {
+                Some(problem) if project.backend == BackendKind::Remote => {
+                    ServiceError::remote(problem)
+                }
+                _ => ServiceError::Message(err.to_string()),
+            })?;
         Ok(Opened {
             app: Some(opened.app),
             remote: opened.remote,
             names: ProjectNames::new(reg, &project.id),
             project: project.clone(),
+            capabilities: opened.capabilities,
+            binding: Some(reg.project_location(project)),
             reg: reg.clone(),
             local_config,
             md_filter,
@@ -2529,41 +2681,44 @@ impl CadetService {
                 md_stamp_before = md_stamp_with_config(project, md_filter, md_config_before);
                 match self.ensure_index_ready(reg) {
                     Err(err) => error_snapshot(project, Some(cfg), err.to_string()),
-                    Ok(()) => match open_project(reg, project, &lock, None) {
-                        Err(err) => error_snapshot(project, Some(cfg), err.to_string()),
-                        Ok(opened) => {
-                            let names = ProjectNames::new(reg, &project.id);
-                            let app = opened.app;
-                            let snap = match app.reconcile(ts_ms) {
-                                Ok(report) => snapshot_from_app(
-                                    project,
-                                    &names,
-                                    cfg,
-                                    &app,
-                                    &report,
-                                    today,
-                                    opened.warnings,
-                                ),
-                                Err(err) => ProjectSnapshot {
-                                    warnings: dedup_warnings(app.drain_warnings()),
-                                    can_undo: app.can_undo(),
-                                    ..error_snapshot(project, Some(cfg), err.to_string())
-                                },
-                            };
-                            drop(app);
-                            #[cfg(test)]
-                            if let Some(hook) = self
-                                .after_reconcile_hook
-                                .0
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .as_mut()
-                            {
-                                hook(&project.id);
+                    Ok(()) => {
+                        match open_project_with_adapters(reg, project, &lock, None, &self.adapters)
+                        {
+                            Err(err) => error_snapshot(project, Some(cfg), err.to_string()),
+                            Ok(opened) => {
+                                let names = ProjectNames::new(reg, &project.id);
+                                let app = opened.app;
+                                let snap = match app.reconcile(ts_ms) {
+                                    Ok(report) => snapshot_from_app(
+                                        project,
+                                        &names,
+                                        cfg,
+                                        &app,
+                                        &report,
+                                        today,
+                                        opened.warnings,
+                                    ),
+                                    Err(err) => ProjectSnapshot {
+                                        warnings: dedup_warnings(app.drain_warnings()),
+                                        can_undo: app.can_undo(),
+                                        ..error_snapshot(project, Some(cfg), err.to_string())
+                                    },
+                                };
+                                drop(app);
+                                #[cfg(test)]
+                                if let Some(hook) = self
+                                    .after_reconcile_hook
+                                    .0
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .as_mut()
+                                {
+                                    hook(&project.id);
+                                }
+                                snap
                             }
-                            snap
                         }
-                    },
+                    }
                 }
             }
         };
@@ -2678,12 +2833,25 @@ impl Opened {
 fn source_load(
     reg: &Registry,
     known: cadet_sources::KnownSource,
+    adapters: &AdapterRegistry,
     today: jiff::civil::Date,
 ) -> SourceLoad {
     let projects = known
         .projects
         .iter()
-        .map(|known| cached_snapshot(reg, &known.project, known.listed, known.storage, today))
+        .map(|known| {
+            cached_snapshot(
+                reg,
+                &known.project,
+                known.listed,
+                known.storage,
+                known.access,
+                known.capabilities,
+                Some(reg.project_location(&known.project)),
+                adapters,
+                today,
+            )
+        })
         .collect();
     let warnings = known
         .config
@@ -2694,6 +2862,10 @@ fn source_load(
         source: SourceSnapshot {
             name: known.name,
             config: known.config,
+            provider_label: known.provider_label,
+            account_id: known.account_id,
+            completeness: known.completeness,
+            capabilities: known.capabilities,
             synced_ms: known.synced_ms,
             server_version: known.server_version,
             hidden: known.hidden,
@@ -2728,7 +2900,10 @@ fn cached_project_storage(reg: &Registry, project: &Project) -> Option<StorageKi
             .ok()?
             .map(|raw| StorageKind::parse(&raw));
     }
-    if !index.is_bound_to(&project.id, &project.location()).ok()? {
+    if !index
+        .is_bound_to(&project.id, &reg.project_location(project))
+        .ok()?
+    {
         return None;
     }
     index
@@ -2737,11 +2912,16 @@ fn cached_project_storage(reg: &Registry, project: &Project) -> Option<StorageKi
         .map(|raw| StorageKind::parse(&raw))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cached_snapshot(
     reg: &Registry,
     project: &Project,
     listed: bool,
     storage: Option<StorageKind>,
+    access: ProjectAccess,
+    capabilities: SourceCapabilities,
+    binding: Option<String>,
+    adapters: &AdapterRegistry,
     today: jiff::civil::Date,
 ) -> ProjectSnapshot {
     let storage = storage.or_else(|| {
@@ -2750,7 +2930,7 @@ fn cached_snapshot(
             .flatten()
     });
     let names = ProjectNames::new(reg, &project.id);
-    let cached = open_cached(reg, project)
+    let cached = open_cached_with_adapters(reg, project, adapters)
         .map_err(|err| err.to_string())
         .and_then(|app| {
             let Some(app) = app else {
@@ -2758,7 +2938,16 @@ fn cached_snapshot(
             };
             match app.cached_list() {
                 Err(AppError::NoCachedProject(_)) => Ok(None),
-                Ok(list) => Ok(Some(cached_rows(&app, project, &names, list, today))),
+                Ok(list) => Ok(Some(cached_rows(
+                    &app,
+                    project,
+                    &names,
+                    list,
+                    access,
+                    capabilities,
+                    binding.clone(),
+                    today,
+                ))),
                 Err(err) => Err(err.to_string()),
             }
         });
@@ -2773,6 +2962,9 @@ fn cached_snapshot(
     if let Some(remote) = snapshot.remote.as_mut() {
         remote.listed = listed;
         remote.storage = storage;
+        remote.access = access;
+        remote.capabilities = capabilities;
+        remote.binding = binding;
         remote.names = names;
     }
     if project.source.is_none() {
@@ -2783,14 +2975,18 @@ fn cached_snapshot(
                 .and_then(credentials::insecure_url_warning),
         );
     }
-    task_queue::decorate(reg, snapshot, today)
+    task_queue::decorate(reg, snapshot, adapters, today)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cached_rows(
     app: &App,
     project: &Project,
     names: &ProjectNames,
     list: CachedList,
+    access: ProjectAccess,
+    capabilities: SourceCapabilities,
+    binding: Option<String>,
     today: jiff::civil::Date,
 ) -> ProjectSnapshot {
     let CachedList {
@@ -2825,10 +3021,14 @@ fn cached_rows(
         reconciled_clean: true,
         remote: Some(RemoteState {
             queue: TaskQueue::default(),
+            outbox_target: None,
             names: names.clone(),
             synced_ms,
-            listed: true,
+            listed: access == ProjectAccess::Listed,
             storage: None,
+            access,
+            capabilities,
+            binding,
             problem: None,
         }),
         ..error_snapshot(project, Some(config), String::new())
@@ -3054,10 +3254,14 @@ pub(crate) fn error_snapshot(
         md_stamp: None,
         remote: (project.backend == BackendKind::Remote).then_some(RemoteState {
             queue: TaskQueue::default(),
+            outbox_target: None,
             names: ProjectNames::default(),
             synced_ms: None,
             listed: true,
             storage: None,
+            access: ProjectAccess::Listed,
+            capabilities: SourceCapabilities::read_only(),
+            binding: None,
             problem: None,
         }),
     }
@@ -3222,6 +3426,11 @@ pub(crate) fn build_task_row(
 
 fn reconcile_warnings(report: &ReconcileReport) -> Vec<String> {
     let mut warnings = cadet_app::format_incomplete_warnings(report);
+    if let Some(reason) = &report.partial_reason {
+        warnings.push(format!(
+            "Partial refresh ({reason}); cached tasks and checkpoint preserved"
+        ));
+    }
     if report.pending_adoption > 0 {
         warnings.push(format!(
             "{} note(s) ready to adopt",
@@ -3519,11 +3728,16 @@ pub(crate) fn execute_command_with_wait(
         }
         WorkerCommand::ReadQueuedProject { project_id, today } => WorkerEvent::QueuedProjectRead {
             result: service.find_project(&project_id).map(|(reg, project)| {
+                let (listed, access, capabilities) = service.cached_remote_meta(&reg, &project);
                 cached_snapshot(
                     &reg,
                     &project,
-                    true,
+                    listed,
                     cached_project_storage(&reg, &project),
+                    access,
+                    capabilities,
+                    Some(reg.project_location(&project)),
+                    service.adapters(),
                     today,
                 )
             }),
@@ -5131,7 +5345,17 @@ mod tests {
             .unwrap();
 
         let project = reg.find("rem").unwrap();
-        let snap = cached_snapshot(&reg, project, false, None, today());
+        let snap = cached_snapshot(
+            &reg,
+            project,
+            false,
+            None,
+            ProjectAccess::Unlisted,
+            SourceCapabilities::full(),
+            None,
+            &AdapterRegistry::default(),
+            today(),
+        );
         assert_eq!(snap.error, None);
         assert!(snap.tasks.is_empty());
         assert!(snap.config.is_none());

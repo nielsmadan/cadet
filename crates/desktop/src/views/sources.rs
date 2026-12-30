@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use cadet_sources::StorageKind;
 use cadet_sources::credentials::insecure_url_warning;
+use cadet_sources::{ProjectAccess, StorageKind};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
@@ -26,6 +26,8 @@ const PLAIN_HTTP: &str = "This address uses plain HTTP, so anyone on the network
 
 pub struct SourceEditor {
     editing: Option<String>,
+    kind: String,
+    account: Option<String>,
     pub name: Entity<InputState>,
     pub url: Entity<InputState>,
     pub token: Entity<InputState>,
@@ -99,7 +101,9 @@ impl SourceEditor {
         let exclude = split_patterns(&self.exclude);
         Ok(SourceForm {
             name,
+            kind: self.kind.clone(),
             url,
+            account: self.account.clone(),
             token,
             token_env,
             projects: Some(projects).filter(|ids| !ids.is_empty()),
@@ -136,7 +140,7 @@ impl SourceEditor {
 pub struct SourceProjectInfo {
     pub name: String,
     pub storage: Option<StorageKind>,
-    pub listed: bool,
+    pub access: ProjectAccess,
 }
 
 pub struct SourceList {
@@ -265,10 +269,14 @@ impl SourcesView {
                     .masked(masked)
             })
         };
+        let kind = config
+            .map(|c| c.kind.clone())
+            .unwrap_or_else(|| "cadet".to_string());
+        let account = config.and_then(|c| c.account.clone());
         let name = input("studio", editing.clone().unwrap_or_default(), false);
         let url = input(
             "https://studio.example:7485",
-            config.and_then(|c| c.url.clone()).unwrap_or_default(),
+            config.map(|c| c.endpoint().to_string()).unwrap_or_default(),
             false,
         );
         let token = input(
@@ -323,6 +331,8 @@ impl SourcesView {
         self.error = None;
         self.editor = Some(SourceEditor {
             editing,
+            kind,
+            account,
             name,
             url,
             token,
@@ -485,13 +495,39 @@ impl SourcesView {
             Ok(config) => config.endpoint().to_string(),
             Err(_) => "see config.toml".into(),
         };
-        let summary = match state.source.synced_ms {
-            Some(_) => {
+        let is_cadet = state
+            .source
+            .config
+            .as_ref()
+            .is_ok_and(|config| config.kind == cadet_registry::CADET_SOURCE);
+        let mut meta_parts = Vec::new();
+        if let Some(label) = &state.source.provider_label {
+            meta_parts.push(label.clone());
+        }
+        if state.source.config.is_ok() && state.source.capabilities.is_read_only() {
+            meta_parts.push("read-only".into());
+        }
+        meta_parts.push(address);
+        if state.source.synced_ms.is_some() {
+            if is_cadet {
                 let version = state.source.server_version.as_deref().unwrap_or("unknown");
-                format!("{address} · version {version} · {projects} project{plural} · {synced}")
+                meta_parts.push(format!("version {version}"));
+            } else if let Some(version) = state.source.server_version.as_deref() {
+                meta_parts.push(format!("version {version}"));
             }
-            None => format!("{address} · {projects} project{plural} · {synced}"),
-        };
+        }
+        meta_parts.push(format!("{projects} project{plural}"));
+        meta_parts.push(synced);
+        let subtitle = meta_parts.join(" · ");
+        let partial_warning = state.source.completeness.is_partial().then(|| {
+            let detail = state
+                .source
+                .completeness
+                .reason()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            format!("Partial project listing{detail} — cached projects kept.")
+        });
         let hidden = (!state.source.hidden.is_empty()).then(|| {
             format!(
                 "Not shown, because a local project has the same id: {}",
@@ -499,11 +535,13 @@ impl SourcesView {
             )
         });
         let is_ok = state.source.config.is_ok();
-        let is_unreachable = state
-            .problem
-            .as_ref()
-            .is_some_and(|problem| problem.kind == ProblemKind::Unreachable);
-        let problem_color = if is_unreachable {
+        let is_transient = state.problem.as_ref().is_some_and(|problem| {
+            matches!(
+                problem.kind,
+                ProblemKind::Unreachable | ProblemKind::RateLimited
+            )
+        });
+        let problem_color = if is_transient {
             theme.warning
         } else {
             theme.danger
@@ -617,7 +655,7 @@ impl SourcesView {
                             )
                             .child(label_line(
                                 format!("source-meta-{idx}-{name}"),
-                                summary,
+                                subtitle,
                                 theme.muted_foreground,
                             )),
                     )
@@ -626,11 +664,24 @@ impl SourcesView {
             .when(!source_projects.is_empty(), |el| {
                 el.child(h_flex().w_full().flex_wrap().pt_1().gap_1p5().children(
                     source_projects.iter().enumerate().map(|(p_idx, project)| {
-                        let storage = remote_storage_label(project.storage);
-                        let label = if project.listed {
-                            format!("{} · {storage}", project.name)
+                        let storage = if is_cadet || project.storage.is_some() {
+                            Some(remote_storage_label(project.storage))
                         } else {
-                            format!("{} · {storage} · not listed", project.name)
+                            None
+                        };
+                        let access_note = match project.access {
+                            ProjectAccess::Listed => None,
+                            ProjectAccess::Unlisted => Some("not listed"),
+                            ProjectAccess::LostAccess => Some("access lost"),
+                            ProjectAccess::Deleted => Some("deleted on source"),
+                        };
+                        let label = match (storage, access_note) {
+                            (Some(storage), None) => format!("{} · {storage}", project.name),
+                            (Some(storage), Some(note)) => {
+                                format!("{} · {storage} · {note}", project.name)
+                            }
+                            (None, None) => project.name.clone(),
+                            (None, Some(note)) => format!("{} · {note}", project.name),
                         };
                         accessible_label_node(format!("source-project-{idx}-{p_idx}-{name}"), label)
                             .px_2()
@@ -645,7 +696,7 @@ impl SourcesView {
                 ))
             })
             .when_some(state.advice(), |el, advice| {
-                let advice_el = if is_unreachable {
+                let advice_el = if is_transient {
                     live_status(format!("source-advice-{idx}-{name}"), advice)
                         .text_xs()
                         .text_color(problem_color)
@@ -657,6 +708,13 @@ impl SourcesView {
                         .into_any_element()
                 };
                 el.child(advice_el)
+            })
+            .when_some(partial_warning, |el, warning| {
+                el.child(label_line(
+                    format!("source-partial-{idx}-{name}"),
+                    warning,
+                    theme.warning,
+                ))
             })
             .children(state.warnings.iter().enumerate().map(|(w_idx, warning)| {
                 label_line(

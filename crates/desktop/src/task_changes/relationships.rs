@@ -52,6 +52,7 @@ pub(super) fn is_remote_project_verified(
         };
         if state.asking
             || state.source.config.is_err()
+            || state.source.completeness.is_partial()
             || state.problem.is_some()
             || state.source.synced_ms.is_none()
         {
@@ -152,6 +153,7 @@ fn is_authority_verified(
             };
             if state.asking
                 || state.source.config.is_err()
+                || state.source.completeness.is_partial()
                 || state.problem.is_some()
                 || state.source.synced_ms.is_none()
             {

@@ -44,8 +44,8 @@ fn a_source_is_added_repaired_and_removed_in_preferences(cx: &mut TestAppContext
     assert_eq!(
         desk.read(|w| w.model().sources[0].source.config.clone())
             .unwrap()
-            .url,
-        Some(machines.url())
+            .endpoint(),
+        machines.url()
     );
     let kept: Vec<String> = ["config.toml", "desktop.toml"]
         .iter()
@@ -1404,12 +1404,12 @@ fn sources_show_storage_type_and_server_version_including_offline_and_unknown(
             cadet_desktop::views::sources::SourceProjectInfo {
                 name: "base".into(),
                 storage: Some(cadet_sources::StorageKind::Sqlite),
-                listed: true,
+                access: cadet_sources::ProjectAccess::Listed,
             },
             cadet_desktop::views::sources::SourceProjectInfo {
                 name: "work".into(),
                 storage: Some(cadet_sources::StorageKind::Markdown),
-                listed: true,
+                access: cadet_sources::ProjectAccess::Listed,
             },
         ]
     );
@@ -1514,7 +1514,9 @@ fn sources_show_storage_type_and_server_version_including_offline_and_unknown(
         .save_source(
             cadet_desktop::remote::SourceForm {
                 name: "legacy".into(),
+                kind: cadet_registry::CADET_SOURCE.into(),
                 url: mock_url,
+                account: None,
                 token: Some(cadet_desktop::remote::Secret::new(TOKEN)),
                 token_env: None,
                 projects: None,
@@ -1578,12 +1580,12 @@ fn sources_show_storage_type_and_server_version_including_offline_and_unknown(
             cadet_desktop::views::sources::SourceProjectInfo {
                 name: "old".into(),
                 storage: None,
-                listed: true,
+                access: cadet_sources::ProjectAccess::Listed,
             },
             cadet_desktop::views::sources::SourceProjectInfo {
                 name: "pg".into(),
                 storage: Some(cadet_sources::StorageKind::Unknown),
-                listed: true,
+                access: cadet_sources::ProjectAccess::Listed,
             },
         ]
     );

@@ -3268,6 +3268,10 @@ fn sources_view_row_labels_and_confirmation_accessibility(cx: &mut TestAppContex
                     config: Ok(cadet_registry::CadetSource::cadet(
                         "https://studio.example:7485",
                     )),
+                    provider_label: None,
+                    account_id: None,
+                    completeness: cadet_sources::ListingCompleteness::Complete,
+                    capabilities: cadet_core::SourceCapabilities::full(),
                     synced_ms: Some(1_700_000_000_000),
                     server_version: Some("0.9.1".into()),
                     hidden: vec!["local-dup".into()],
@@ -3287,12 +3291,12 @@ fn sources_view_row_labels_and_confirmation_accessibility(cx: &mut TestAppContex
                     cadet_desktop::views::sources::SourceProjectInfo {
                         name: "work".into(),
                         storage: Some(cadet_sources::StorageKind::Markdown),
-                        listed: true,
+                        access: cadet_sources::ProjectAccess::Listed,
                     },
                     cadet_desktop::views::sources::SourceProjectInfo {
                         name: "archive".into(),
                         storage: Some(cadet_sources::StorageKind::Sqlite),
-                        listed: false,
+                        access: cadet_sources::ProjectAccess::Unlisted,
                     },
                 ],
             )]
