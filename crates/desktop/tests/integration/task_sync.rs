@@ -1052,3 +1052,1117 @@ fn a_deleted_task_surfaces_a_problem_and_drop_requires_confirmation(cx: &mut Tes
             .is_empty()
     });
 }
+
+struct IdentityServer {
+    _dir: tempfile::TempDir,
+    server_home: PathBuf,
+    client_home: PathBuf,
+    addr: std::net::SocketAddr,
+    requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    revoked_tokens: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    legacy_404_identity: bool,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+const ID_ALICE_TOK_1: &str = "desktop-sync-alice-tok-1";
+const ID_ALICE_TOK_2: &str = "desktop-sync-alice-tok-2";
+const ID_BOB_TOK: &str = "desktop-sync-bob-tok-3";
+const ID_BOT_TOK: &str = "desktop-sync-bot-tok-4";
+
+impl IdentityServer {
+    fn start() -> Self {
+        Self::start_with_mode(false)
+    }
+
+    fn start_legacy_404() -> Self {
+        Self::start_with_mode(true)
+    }
+
+    fn start_with_mode(legacy_404_identity: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let server_home = root.join("server-home");
+        let work_dir = root.join("work");
+        let client_home = root.join("client-home");
+        std::fs::create_dir_all(&server_home).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&client_home).unwrap();
+
+        std::fs::write(
+            work_dir.join("project.toml"),
+            "[project]\nid = \"work\"\nname = \"Work\"\nprefix = \"WRK\"\n\n\
+             [workflow]\nstates = [\"todo\", \"doing\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            server_home.join("config.toml"),
+            format!(
+                "default = \"work\"\n\n[projects.work]\npath = \"{}\"\nbackend = \"markdown\"\n",
+                work_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let revoked_tokens =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let mut srv = Self {
+            _dir: dir,
+            server_home,
+            client_home,
+            addr,
+            requests,
+            revoked_tokens,
+            legacy_404_identity,
+            shutdown: None,
+            thread: None,
+        };
+        srv.restart();
+        srv
+    }
+
+    fn revoke_token(&self, token: &str) {
+        self.revoked_tokens
+            .lock()
+            .unwrap()
+            .insert(token.to_string());
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn stop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn restart(&mut self) {
+        self.stop();
+        let addr = self.addr;
+        let server_home = self.server_home.clone();
+        let requests = std::sync::Arc::clone(&self.requests);
+        let revoked_tokens = std::sync::Arc::clone(&self.revoked_tokens);
+        let legacy_404_identity = self.legacy_404_identity;
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let policy = cadet_server::auth::IdentitiesPolicy {
+                    retired: vec![],
+                    identities: vec![
+                        cadet_server::auth::IdentityRule {
+                            id: "alice".into(),
+                            kind: cadet_server::auth::ActorKind::Individual,
+                            token_envs: vec!["TOK_A1".into(), "TOK_A2".into()],
+                        },
+                        cadet_server::auth::IdentityRule {
+                            id: "bob".into(),
+                            kind: cadet_server::auth::ActorKind::Individual,
+                            token_envs: vec!["TOK_B".into()],
+                        },
+                        cadet_server::auth::IdentityRule {
+                            id: "ci-bot".into(),
+                            kind: cadet_server::auth::ActorKind::Automated,
+                            token_envs: vec!["TOK_BOT".into()],
+                        },
+                    ],
+                };
+                let auth = cadet_server::auth::AuthRegistry::from_policy(
+                    Some(TOKEN),
+                    &policy,
+                    |k| match k {
+                        "TOK_A1" => Some(ID_ALICE_TOK_1.into()),
+                        "TOK_A2" => Some(ID_ALICE_TOK_2.into()),
+                        "TOK_B" => Some(ID_BOB_TOK.into()),
+                        "TOK_BOT" => Some(ID_BOT_TOK.into()),
+                        _ => None,
+                    },
+                )
+                .unwrap();
+                let storage = std::sync::Arc::new(
+                    cadet_server::storage::configured::ConfiguredStorage::open(server_home, None)
+                        .unwrap(),
+                );
+                let router = cadet_server::http::build_router(
+                    cadet_server::http::AppState::with_auth(storage, auth, 2 << 20),
+                )
+                .layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let requests = std::sync::Arc::clone(&requests);
+                        let revoked_tokens = std::sync::Arc::clone(&revoked_tokens);
+                        async move {
+                            use axum::response::IntoResponse as _;
+                            requests.fetch_add(1, Ordering::SeqCst);
+                            let revoked = req
+                                .headers()
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|v| v.strip_prefix("Bearer "))
+                                .is_some_and(|tok| revoked_tokens.lock().unwrap().contains(tok));
+                            if revoked {
+                                return (
+                                    axum::http::StatusCode::UNAUTHORIZED,
+                                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                    r#"{"code":"unauthorized","message":"token revoked"}"#,
+                                )
+                                    .into_response();
+                            }
+                            if legacy_404_identity && req.uri().path() == "/v1/identity" {
+                                return (
+                                    axum::http::StatusCode::NOT_FOUND,
+                                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                    r#"{"code":"not_found","message":"route not found"}"#,
+                                )
+                                    .into_response();
+                            }
+                            next.run(req).await
+                        }
+                    },
+                ));
+                let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+                ready_tx.send(()).unwrap();
+                tokio::select! {
+                    _ = async { axum::serve(listener, router).await } => {}
+                    _ = shutdown_rx => {}
+                }
+            });
+            rt.shutdown_background();
+        });
+        ready_rx.recv().unwrap();
+        self.shutdown = Some(shutdown_tx);
+        self.thread = Some(thread);
+    }
+
+    fn open_desk(&self, cx: &mut TestAppContext) -> Desk {
+        use gpui::{AppContext as _, VisualTestContext};
+        cx.executor().allow_parking();
+        cx.update(gpui_component::init);
+        let config = cadet_desktop::DesktopConfig {
+            cadet_home: self.client_home.clone(),
+            enable_global_hotkeys: false,
+            enable_watcher: false,
+            watcher_poll_interval: None,
+        };
+        let mut slot = None;
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut win = cadet_desktop::window::CadetWindow::new(config, window, cx);
+                win.set_today_override(Some(today()));
+                win
+            });
+            slot = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        Desk {
+            view: slot.unwrap(),
+            cx: VisualTestContext::from_window(window.into(), cx),
+        }
+    }
+}
+
+impl Drop for IdentityServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[gpui::test]
+fn named_source_individual_identity_edits_restart_deliver_and_refuse_identity_change(
+    cx: &mut TestAppContext,
+) {
+    use cadet_desktop::remote::{Secret, SourceForm};
+
+    let mut srv = IdentityServer::start();
+    let server_svc = CadetService::new(srv.server_home.clone());
+    let created = server_svc
+        .create_task("work", draft("Initial named task"), today())
+        .unwrap()
+        .created;
+
+    let client_svc = CadetService::new(srv.client_home.clone());
+    client_svc
+        .save_source(
+            SourceForm {
+                name: "team".into(),
+                kind: cadet_registry::CADET_SOURCE.into(),
+                url: srv.url(),
+                account: None,
+                token: Some(Secret::new(ID_ALICE_TOK_1)),
+                token_env: None,
+                projects: None,
+                exclude: Vec::new(),
+                replace: false,
+            },
+            &|_| {},
+        )
+        .unwrap();
+
+    let mut desk = srv.open_desk(cx);
+    desk.wait("named source ready as alice", |w| {
+        w.model()
+            .project_snapshot("team/work")
+            .and_then(|p| p.remote.as_ref())
+            .is_some_and(|r| r.queue.enabled())
+            && find(w, "team/work", "Initial named task").is_some()
+            && w.active_requests() == 0
+    });
+
+    let project = Registry::load_from(srv.client_home.clone())
+        .unwrap()
+        .source_project("team", "work")
+        .unwrap();
+    let alice_target = cadet_sources::outbox::target_for_identity(&project, Some("alice")).unwrap();
+    let bob_target = cadet_sources::outbox::target_for_identity(&project, Some("bob")).unwrap();
+    assert_eq!(
+        desk.read(|w| {
+            w.model()
+                .project_snapshot("team/work")
+                .unwrap()
+                .remote
+                .as_ref()
+                .unwrap()
+                .queue
+                .target()
+                .cloned()
+        }),
+        Some(alice_target.clone())
+    );
+
+    let task = desk.task("team/work", "Initial named task");
+    desk.open_task(&task);
+    srv.stop();
+
+    let requests_while_stopped = srv.requests.load(Ordering::SeqCst);
+    desk.act(|view, window, cx| {
+        let title = view.detail_editor().unwrap().title_input.clone();
+        title.update(cx, |title, cx| {
+            title.set_value("Alice offline edit", window, cx)
+        });
+        view.commit_detail_title(window, cx);
+    });
+    desk.wait("alice edit saved in alice outbox", |w| {
+        w.active_requests() == 0
+            && find(w, "team/work", "Alice offline edit").is_some()
+            && Outbox::open(&srv.client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .iter()
+                .any(|c| c.project == alice_target)
+    });
+    desk.cx.update(|window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+    });
+    assert_eq!(srv.requests.load(Ordering::SeqCst), requests_while_stopped);
+
+    desk.act(|view, window, cx| view.leave(Leave::CloseWindow, window, cx));
+    drop(desk);
+
+    let mut desk = srv.open_desk(cx);
+    desk.wait("offline restart projects alice edit", |w| {
+        find(w, "team/work", "Alice offline edit").is_some()
+    });
+    desk.open_task(&task);
+    assert_eq!(
+        desk.read(|w| w.detail_editor().unwrap().detail.task.title.clone()),
+        "Alice offline edit"
+    );
+    assert_eq!(srv.requests.load(Ordering::SeqCst), requests_while_stopped);
+
+    cadet_sources::credentials::save_source_token(
+        &srv.client_home,
+        "team",
+        &srv.url(),
+        ID_ALICE_TOK_2,
+    )
+    .unwrap();
+    srv.restart();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("alice rotated token delivers edit", |w| {
+        w.active_requests() == 0
+            && Outbox::open(&srv.client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .is_empty()
+    });
+    assert_eq!(
+        server_svc
+            .load_task_detail("work", &created.uid)
+            .unwrap()
+            .task
+            .title,
+        "Alice offline edit"
+    );
+
+    srv.stop();
+    desk.act(|view, window, cx| {
+        let title = view.detail_editor().unwrap().title_input.clone();
+        title.update(cx, |title, cx| {
+            title.set_value("Alice refused under bob", window, cx)
+        });
+        view.commit_detail_title(window, cx);
+    });
+    desk.wait("second alice edit queued", |w| {
+        w.active_requests() == 0
+            && Outbox::open(&srv.client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .len()
+                == 1
+    });
+    desk.act(|view, window, cx| view.leave(Leave::CloseWindow, window, cx));
+    drop(desk);
+
+    cadet_sources::credentials::save_source_token(&srv.client_home, "team", &srv.url(), ID_BOB_TOK)
+        .unwrap();
+    srv.restart();
+    let mut desk = srv.open_desk(cx);
+    desk.wait("identity switch refuses alice edit and binds bob", |w| {
+        Outbox::open(&srv.client_home)
+            .unwrap()
+            .problems()
+            .unwrap()
+            .iter()
+            .any(|p| {
+                p.project == alice_target
+                    && p.reason
+                        .contains("source `team` now authenticates as identity `bob`")
+            })
+            && w.model()
+                .project_snapshot("team/work")
+                .and_then(|p| p.remote.as_ref())
+                .and_then(|r| r.queue.target())
+                == Some(&bob_target)
+            && find(w, "team/work", "Alice offline edit").is_some()
+            && find(w, "team/work", "Alice refused under bob").is_none()
+            && w.active_requests() == 0
+    });
+    assert_eq!(
+        server_svc
+            .load_task_detail("work", &created.uid)
+            .unwrap()
+            .task
+            .title,
+        "Alice offline edit"
+    );
+    desk.click("titlebar-sync-status");
+    let refused_id = Outbox::open(&srv.client_home)
+        .unwrap()
+        .problems()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.project == alice_target)
+        .unwrap()
+        .id;
+    desk.click(&format!("sync-drop-{}", refused_id.as_str()));
+    desk.click("sync-confirm-drop");
+    desk.wait("refused problem dropped from sync page", |_| {
+        Outbox::open(&srv.client_home)
+            .unwrap()
+            .problems()
+            .unwrap()
+            .is_empty()
+    });
+}
+
+#[gpui::test]
+fn explicit_remote_individual_identity_edits_restart_deliver_and_refuse_identity_change(
+    cx: &mut TestAppContext,
+) {
+    let mut srv = IdentityServer::start();
+    let server_svc = CadetService::new(srv.server_home.clone());
+    let created = server_svc
+        .create_task("work", draft("Initial explicit task"), today())
+        .unwrap()
+        .created;
+
+    let mut reg = Registry::load_from(srv.client_home.clone()).unwrap();
+    let orders = Project {
+        id: "orders".into(),
+        backend: BackendKind::Remote,
+        url: Some(srv.url()),
+        remote_project: Some("work".into()),
+        path: None,
+        place: None,
+        token_env: None,
+        source: None,
+        dirs: Vec::new(),
+    };
+    reg.upsert_project(orders.clone());
+    reg.save().unwrap();
+    cadet_sources::credentials::save_project_token(
+        &srv.client_home,
+        "orders",
+        &srv.url(),
+        ID_ALICE_TOK_1,
+    )
+    .unwrap();
+
+    let alice_target = cadet_sources::outbox::target_for_identity(&orders, Some("alice")).unwrap();
+    let bob_target = cadet_sources::outbox::target_for_identity(&orders, Some("bob")).unwrap();
+
+    let mut desk = srv.open_desk(cx);
+    desk.wait("explicit remote ready as alice", |w| {
+        w.model()
+            .project_snapshot("orders")
+            .and_then(|p| p.remote.as_ref())
+            .and_then(|r| r.queue.target())
+            == Some(&alice_target)
+            && find(w, "orders", "Initial explicit task").is_some()
+            && w.active_requests() == 0
+    });
+
+    let task = desk.task("orders", "Initial explicit task");
+    desk.open_task(&task);
+    srv.stop();
+
+    desk.act(|view, window, cx| {
+        let title = view.detail_editor().unwrap().title_input.clone();
+        title.update(cx, |title, cx| {
+            title.set_value("Explicit alice offline", window, cx)
+        });
+        view.commit_detail_title(window, cx);
+    });
+    desk.wait("explicit edit queued under alice", |w| {
+        w.active_requests() == 0
+            && Outbox::open(&srv.client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .iter()
+                .any(|c| c.project == alice_target)
+    });
+    desk.act(|view, window, cx| view.leave(Leave::CloseWindow, window, cx));
+    drop(desk);
+
+    let mut desk = srv.open_desk(cx);
+    desk.wait("offline restart projects explicit alice edit", |w| {
+        find(w, "orders", "Explicit alice offline").is_some()
+    });
+    desk.open_task(&task);
+    assert_eq!(
+        desk.read(|w| w.detail_editor().unwrap().detail.task.title.clone()),
+        "Explicit alice offline"
+    );
+
+    cadet_sources::credentials::save_project_token(
+        &srv.client_home,
+        "orders",
+        &srv.url(),
+        ID_ALICE_TOK_2,
+    )
+    .unwrap();
+    srv.restart();
+    desk.act(|w, _, cx| w.request_refresh_workspace(cx));
+    desk.wait("explicit rotated alice token delivers", |w| {
+        w.active_requests() == 0
+            && Outbox::open(&srv.client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .is_empty()
+    });
+    assert_eq!(
+        server_svc
+            .load_task_detail("work", &created.uid)
+            .unwrap()
+            .task
+            .title,
+        "Explicit alice offline"
+    );
+
+    srv.stop();
+    desk.act(|view, window, cx| {
+        let title = view.detail_editor().unwrap().title_input.clone();
+        title.update(cx, |title, cx| {
+            title.set_value("Explicit refused under bob", window, cx)
+        });
+        view.commit_detail_title(window, cx);
+    });
+    desk.wait("second explicit edit queued", |w| {
+        w.active_requests() == 0
+            && Outbox::open(&srv.client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .len()
+                == 1
+    });
+    desk.act(|view, window, cx| view.leave(Leave::CloseWindow, window, cx));
+    drop(desk);
+
+    cadet_sources::credentials::save_project_token(
+        &srv.client_home,
+        "orders",
+        &srv.url(),
+        ID_BOB_TOK,
+    )
+    .unwrap();
+    srv.restart();
+    let mut desk = srv.open_desk(cx);
+    desk.wait(
+        "explicit identity change refuses alice and binds bob",
+        |w| {
+            Outbox::open(&srv.client_home)
+                .unwrap()
+                .problems()
+                .unwrap()
+                .iter()
+                .any(|p| {
+                    p.project == alice_target
+                        && p.reason
+                            .contains("remote project `orders` now authenticates as identity `bob`")
+                })
+                && w.model()
+                    .project_snapshot("orders")
+                    .and_then(|p| p.remote.as_ref())
+                    .and_then(|r| r.queue.target())
+                    == Some(&bob_target)
+                && find(w, "orders", "Explicit alice offline").is_some()
+                && find(w, "orders", "Explicit refused under bob").is_none()
+                && w.active_requests() == 0
+        },
+    );
+    assert_eq!(
+        server_svc
+            .load_task_detail("work", &created.uid)
+            .unwrap()
+            .task
+            .title,
+        "Explicit alice offline"
+    );
+}
+
+#[gpui::test]
+fn live_source_save_switches_identity_and_shared_token_without_restart(cx: &mut TestAppContext) {
+    use cadet_desktop::remote::{Secret, SourceForm};
+
+    let mut srv = IdentityServer::start();
+    let server_svc = CadetService::new(srv.server_home.clone());
+    let created = server_svc
+        .create_task("work", draft("Live switch base"), today())
+        .unwrap()
+        .created;
+
+    let url = srv.url();
+    let form_with = |token: &str, replace: bool| SourceForm {
+        name: "team".into(),
+        kind: cadet_registry::CADET_SOURCE.into(),
+        url: url.clone(),
+        account: None,
+        token: Some(Secret::new(token)),
+        token_env: None,
+        projects: None,
+        exclude: Vec::new(),
+        replace,
+    };
+
+    let client_svc = CadetService::new(srv.client_home.clone());
+    client_svc
+        .save_source(form_with(ID_ALICE_TOK_1, false), &|_| {})
+        .unwrap();
+
+    let project = Registry::load_from(srv.client_home.clone())
+        .unwrap()
+        .source_project("team", "work")
+        .unwrap();
+    let alice_target = cadet_sources::outbox::target_for_identity(&project, Some("alice")).unwrap();
+    let bob_target = cadet_sources::outbox::target_for_identity(&project, Some("bob")).unwrap();
+    let shared_target = cadet_sources::outbox::target(&project).unwrap();
+
+    let mut desk = srv.open_desk(cx);
+    desk.wait("live desk bound to alice", |w| {
+        w.model()
+            .project_snapshot("team/work")
+            .and_then(|p| p.remote.as_ref())
+            .and_then(|r| r.queue.target())
+            == Some(&alice_target)
+            && find(w, "team/work", "Live switch base").is_some()
+            && w.active_requests() == 0
+    });
+
+    let task = desk.task("team/work", "Live switch base");
+    desk.open_task(&task);
+    srv.stop();
+    desk.act(|view, window, cx| {
+        let title = view.detail_editor().unwrap().title_input.clone();
+        title.update(cx, |title, cx| {
+            title.set_value("Alice live queued", window, cx)
+        });
+        view.commit_detail_title(window, cx);
+    });
+    desk.wait("alice edit waiting", |w| {
+        w.active_requests() == 0
+            && Outbox::open(&srv.client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .iter()
+                .any(|c| c.project == alice_target)
+    });
+
+    srv.revoke_token(ID_ALICE_TOK_1);
+    srv.restart();
+    let bob_form = form_with(ID_BOB_TOK, true);
+    desk.act(|w, _, cx| {
+        let _ = w.request_save_source(bob_form, cx);
+    });
+    desk.wait(
+        "live switch from alice to bob refuses alice and binds bob",
+        |w| {
+            w.model()
+                .project_snapshot("team/work")
+                .and_then(|p| p.remote.as_ref())
+                .and_then(|r| r.queue.target())
+                == Some(&bob_target)
+                && Outbox::open(&srv.client_home)
+                    .unwrap()
+                    .problems()
+                    .unwrap()
+                    .iter()
+                    .any(|p| {
+                        p.project == alice_target
+                            && p.reason
+                                .contains("source `team` now authenticates as identity `bob`")
+                    })
+                && w.active_requests() == 0
+        },
+    );
+    assert_eq!(
+        server_svc
+            .load_task_detail("work", &created.uid)
+            .unwrap()
+            .task
+            .title,
+        "Live switch base"
+    );
+    let alice_problem = Outbox::open(&srv.client_home)
+        .unwrap()
+        .problems()
+        .unwrap()
+        .pop()
+        .unwrap();
+    Outbox::open(&srv.client_home)
+        .unwrap()
+        .resolve(
+            &alice_problem.id,
+            cadet_app::outbox::ProblemResolution::Drop,
+        )
+        .unwrap();
+
+    desk.open_task(&task);
+    srv.stop();
+    desk.act(|view, window, cx| {
+        let title = view.detail_editor().unwrap().title_input.clone();
+        title.update(cx, |title, cx| {
+            title.set_value("Bob live queued", window, cx)
+        });
+        view.commit_detail_title(window, cx);
+    });
+    desk.wait("bob edit waiting", |w| {
+        w.active_requests() == 0
+            && Outbox::open(&srv.client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .iter()
+                .any(|c| c.project == bob_target)
+    });
+
+    srv.revoke_token(ID_BOB_TOK);
+    srv.restart();
+    let shared_form = form_with(TOKEN, true);
+    desk.act(|w, _, cx| {
+        let _ = w.request_save_source(shared_form, cx);
+    });
+    desk.wait(
+        "live switch from bob to shared refuses bob and binds shared",
+        |w| {
+            w.model()
+                .project_snapshot("team/work")
+                .and_then(|p| p.remote.as_ref())
+                .and_then(|r| r.queue.target())
+                == Some(&shared_target)
+                && Outbox::open(&srv.client_home)
+                    .unwrap()
+                    .problems()
+                    .unwrap()
+                    .iter()
+                    .any(|p| {
+                        p.project == bob_target
+                            && p.reason
+                                .contains("now authenticates with a shared or unidentified login")
+                    })
+                && w.active_requests() == 0
+        },
+    );
+    let bob_problem = Outbox::open(&srv.client_home)
+        .unwrap()
+        .problems()
+        .unwrap()
+        .pop()
+        .unwrap();
+    Outbox::open(&srv.client_home)
+        .unwrap()
+        .resolve(&bob_problem.id, cadet_app::outbox::ProblemResolution::Drop)
+        .unwrap();
+
+    desk.open_task(&task);
+    srv.stop();
+    desk.act(|view, window, cx| {
+        let title = view.detail_editor().unwrap().title_input.clone();
+        title.update(cx, |title, cx| {
+            title.set_value("Shared live queued", window, cx)
+        });
+        view.commit_detail_title(window, cx);
+    });
+    desk.wait("shared edit waiting", |w| {
+        w.active_requests() == 0
+            && Outbox::open(&srv.client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .iter()
+                .any(|c| c.project == shared_target)
+    });
+
+    srv.revoke_token(TOKEN);
+    srv.restart();
+    let alice_form = form_with(ID_ALICE_TOK_2, true);
+    desk.act(|w, _, cx| {
+        let _ = w.request_save_source(alice_form, cx);
+    });
+    desk.wait(
+        "live switch from shared to alice refuses shared and binds alice",
+        |w| {
+            w.model()
+                .project_snapshot("team/work")
+                .and_then(|p| p.remote.as_ref())
+                .and_then(|r| r.queue.target())
+                == Some(&alice_target)
+                && Outbox::open(&srv.client_home)
+                    .unwrap()
+                    .problems()
+                    .unwrap()
+                    .iter()
+                    .any(|p| {
+                        p.project == shared_target
+                            && p.reason.contains("does not match the earlier shared login")
+                    })
+                && w.active_requests() == 0
+        },
+    );
+    assert_eq!(
+        server_svc
+            .load_task_detail("work", &created.uid)
+            .unwrap()
+            .task
+            .title,
+        "Live switch base"
+    );
+}
+
+#[gpui::test]
+fn automated_identity_and_older_server_without_identity_endpoint_bind_and_sync(
+    cx: &mut TestAppContext,
+) {
+    use cadet_desktop::remote::{Secret, SourceForm};
+
+    let mut bot_srv = IdentityServer::start();
+    let bot_server_svc = CadetService::new(bot_srv.server_home.clone());
+    let bot_created = bot_server_svc
+        .create_task("work", draft("Bot initial"), today())
+        .unwrap()
+        .created;
+    CadetService::new(bot_srv.client_home.clone())
+        .save_source(
+            SourceForm {
+                name: "team".into(),
+                kind: cadet_registry::CADET_SOURCE.into(),
+                url: bot_srv.url(),
+                account: None,
+                token: Some(Secret::new(ID_BOT_TOK)),
+                token_env: None,
+                projects: None,
+                exclude: Vec::new(),
+                replace: false,
+            },
+            &|_| {},
+        )
+        .unwrap();
+    let bot_project = Registry::load_from(bot_srv.client_home.clone())
+        .unwrap()
+        .source_project("team", "work")
+        .unwrap();
+    let bot_target =
+        cadet_sources::outbox::target_for_identity(&bot_project, Some("ci-bot")).unwrap();
+
+    let mut desk = bot_srv.open_desk(cx);
+    desk.wait("automated identity bound", |w| {
+        w.model()
+            .project_snapshot("team/work")
+            .and_then(|p| p.remote.as_ref())
+            .and_then(|r| r.queue.target())
+            == Some(&bot_target)
+            && w.active_requests() == 0
+    });
+    let bot_task = desk.task("team/work", "Bot initial");
+    desk.open_task(&bot_task);
+    bot_srv.stop();
+    desk.act(|view, window, cx| {
+        let title = view.detail_editor().unwrap().title_input.clone();
+        title.update(cx, |title, cx| {
+            title.set_value("Bot offline edit", window, cx)
+        });
+        view.commit_detail_title(window, cx);
+    });
+    desk.wait("bot offline edit queued", |w| {
+        w.active_requests() == 0
+            && Outbox::open(&bot_srv.client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .iter()
+                .any(|c| c.project == bot_target)
+    });
+    desk.act(|view, window, cx| view.leave(Leave::CloseWindow, window, cx));
+    drop(desk);
+
+    bot_srv.restart();
+    let mut desk = bot_srv.open_desk(cx);
+    desk.wait("bot edit delivered after restart", |w| {
+        w.active_requests() == 0
+            && Outbox::open(&bot_srv.client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .is_empty()
+    });
+    assert_eq!(
+        bot_server_svc
+            .load_task_detail("work", &bot_created.uid)
+            .unwrap()
+            .task
+            .title,
+        "Bot offline edit"
+    );
+    desk.act(|view, window, cx| view.leave(Leave::CloseWindow, window, cx));
+    drop(desk);
+
+    let mut legacy_srv = IdentityServer::start_legacy_404();
+    let legacy_server_svc = CadetService::new(legacy_srv.server_home.clone());
+    let legacy_created = legacy_server_svc
+        .create_task("work", draft("Legacy initial"), today())
+        .unwrap()
+        .created;
+    CadetService::new(legacy_srv.client_home.clone())
+        .save_source(
+            SourceForm {
+                name: "team".into(),
+                kind: cadet_registry::CADET_SOURCE.into(),
+                url: legacy_srv.url(),
+                account: None,
+                token: Some(Secret::new(TOKEN)),
+                token_env: None,
+                projects: None,
+                exclude: Vec::new(),
+                replace: false,
+            },
+            &|_| {},
+        )
+        .unwrap();
+    let legacy_project = Registry::load_from(legacy_srv.client_home.clone())
+        .unwrap()
+        .source_project("team", "work")
+        .unwrap();
+    let legacy_target = cadet_sources::outbox::target(&legacy_project).unwrap();
+
+    let mut desk = legacy_srv.open_desk(cx);
+    desk.wait("older 404 identity server binds shared target", |w| {
+        w.model()
+            .project_snapshot("team/work")
+            .and_then(|p| p.remote.as_ref())
+            .and_then(|r| r.queue.target())
+            == Some(&legacy_target)
+            && w.active_requests() == 0
+    });
+    let legacy_task = desk.task("team/work", "Legacy initial");
+    desk.open_task(&legacy_task);
+    legacy_srv.stop();
+    desk.act(|view, window, cx| {
+        let title = view.detail_editor().unwrap().title_input.clone();
+        title.update(cx, |title, cx| {
+            title.set_value("Legacy offline edit", window, cx)
+        });
+        view.commit_detail_title(window, cx);
+    });
+    desk.wait("legacy offline edit queued", |w| {
+        w.active_requests() == 0
+            && Outbox::open(&legacy_srv.client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .iter()
+                .any(|c| c.project == legacy_target)
+    });
+    desk.act(|view, window, cx| view.leave(Leave::CloseWindow, window, cx));
+    drop(desk);
+
+    legacy_srv.restart();
+    let mut desk = legacy_srv.open_desk(cx);
+    desk.wait("legacy edit delivered after restart", |w| {
+        w.active_requests() == 0
+            && Outbox::open(&legacy_srv.client_home)
+                .unwrap()
+                .waiting_changes()
+                .unwrap()
+                .is_empty()
+    });
+    assert_eq!(
+        legacy_server_svc
+            .load_task_detail("work", &legacy_created.uid)
+            .unwrap()
+            .task
+            .title,
+        "Legacy offline edit"
+    );
+}
+
+#[gpui::test]
+fn cli_credential_changes_clear_active_target_before_offline_desktop_startup(
+    cx: &mut TestAppContext,
+) {
+    use cadet_desktop::remote::{Secret, SourceForm};
+
+    let mut srv = IdentityServer::start();
+    let server_svc = CadetService::new(srv.server_home.clone());
+    server_svc
+        .create_task("work", draft("Credential clear check"), today())
+        .unwrap();
+
+    CadetService::new(srv.client_home.clone())
+        .save_source(
+            SourceForm {
+                name: "team".into(),
+                kind: cadet_registry::CADET_SOURCE.into(),
+                url: srv.url(),
+                account: None,
+                token: Some(Secret::new(ID_ALICE_TOK_1)),
+                token_env: None,
+                projects: None,
+                exclude: Vec::new(),
+                replace: false,
+            },
+            &|_| {},
+        )
+        .unwrap();
+    let mut reg = Registry::load_from(srv.client_home.clone()).unwrap();
+    let orders = Project {
+        id: "orders".into(),
+        backend: BackendKind::Remote,
+        url: Some(srv.url()),
+        remote_project: Some("work".into()),
+        path: None,
+        place: None,
+        token_env: None,
+        source: None,
+        dirs: Vec::new(),
+    };
+    reg.upsert_project(orders.clone());
+    reg.save().unwrap();
+    cadet_sources::credentials::save_project_token(
+        &srv.client_home,
+        "orders",
+        &srv.url(),
+        ID_ALICE_TOK_1,
+    )
+    .unwrap();
+
+    let team_project = reg.source_project("team", "work").unwrap();
+    let team_alice =
+        cadet_sources::outbox::target_for_identity(&team_project, Some("alice")).unwrap();
+    let orders_alice = cadet_sources::outbox::target_for_identity(&orders, Some("alice")).unwrap();
+
+    let mut desk = srv.open_desk(cx);
+    desk.wait("both named and explicit bound to alice", |w| {
+        w.model()
+            .project_snapshot("team/work")
+            .and_then(|p| p.remote.as_ref())
+            .and_then(|r| r.queue.target())
+            == Some(&team_alice)
+            && w.model()
+                .project_snapshot("orders")
+                .and_then(|p| p.remote.as_ref())
+                .and_then(|r| r.queue.target())
+                == Some(&orders_alice)
+            && w.active_requests() == 0
+    });
+    desk.act(|view, window, cx| view.leave(Leave::CloseWindow, window, cx));
+    drop(desk);
+
+    let mut reg = Registry::load_from(srv.client_home.clone()).unwrap();
+    cadet_sources::replace_source_token(&mut reg, "team", ID_BOB_TOK.into(), 50, &|_| {}).unwrap();
+    cadet_sources::outbox::clear_explicit_project_active_target(&srv.client_home, "orders")
+        .unwrap();
+    cadet_sources::credentials::save_project_token(
+        &srv.client_home,
+        "orders",
+        &srv.url(),
+        ID_BOB_TOK,
+    )
+    .unwrap();
+    srv.stop();
+
+    let mut desk = srv.open_desk(cx);
+    desk.wait(
+        "offline restart stays unbound after token replacement",
+        |w| {
+            w.model().project_snapshot("team/work").is_some()
+                && w.model().project_snapshot("orders").is_some()
+                && w.active_requests() == 0
+        },
+    );
+    assert_eq!(
+        desk.read(|w| {
+            w.model()
+                .project_snapshot("team/work")
+                .unwrap()
+                .remote
+                .as_ref()
+                .unwrap()
+                .queue
+                .clone()
+        }),
+        cadet_desktop::service::TaskQueue::Unknown
+    );
+    assert_eq!(
+        desk.read(|w| {
+            w.model()
+                .project_snapshot("orders")
+                .unwrap()
+                .remote
+                .as_ref()
+                .unwrap()
+                .queue
+                .clone()
+        }),
+        cadet_desktop::service::TaskQueue::Unknown
+    );
+}

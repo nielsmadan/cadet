@@ -1720,8 +1720,15 @@ pub fn run(cmd: ProjectCmd, mut reg: Registry) -> Result<(), String> {
             }
             let was_default = reg.update(|reg| {
                 let was_default = reg.default.as_deref() == Some(id.as_str());
+                let was_remote = reg
+                    .find(&id)
+                    .is_some_and(|p| p.backend == BackendKind::Remote);
                 if !reg.remove_project(&id) {
                     return Err(unknown_project(reg, &id));
+                }
+                if was_remote {
+                    cadet_sources::outbox::clear_explicit_project_active_target(&reg.root, &id)
+                        .map_err(|e| e.to_string())?;
                 }
                 credentials::remove_project_token(&reg.root, &id)?;
                 Ok(was_default)
@@ -2781,6 +2788,8 @@ fn add(reg: &mut Registry, new: NewProject) -> Result<(), String> {
             .find(&project.id)
             .is_some_and(|old| old.backend == BackendKind::Remote);
         if was_remote {
+            cadet_sources::outbox::clear_explicit_project_active_target(&reg.root, &project.id)
+                .map_err(|e| e.to_string())?;
             credentials::remove_project_token(&reg.root, &project.id)?;
         }
         put_project(
@@ -3043,6 +3052,8 @@ fn add_remote(reg: &mut Registry, args: RemoteProjectArgs) -> Result<(), String>
         let index = SqliteIndex::open(&reg.index_path()).map_err(|e| e.to_string())?;
         index
             .cache_project_config(&id, &attached_config_toml)
+            .map_err(|e| e.to_string())?;
+        cadet_sources::outbox::clear_explicit_project_active_target(&reg.root, &id)
             .map_err(|e| e.to_string())?;
         match (&new_token, &given_env) {
             (Some(token), _) => credentials::save_project_token(&reg.root, &id, &url, token),

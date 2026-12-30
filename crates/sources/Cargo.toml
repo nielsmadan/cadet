@@ -8,6 +8,7 @@ default = []
 fixture-adapter = ["dep:serde", "dep:serde_json", "dep:ureq"]
 
 [dependencies]
+blake3.workspace = true
 cadet-app = { path = "../app" }
 cadet-backend-remote = { path = "../backend-remote" }
 cadet-core = { path = "../core" }

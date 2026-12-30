@@ -142,6 +142,8 @@ pub fn save_source(
     }
     reg.update(|reg| {
         reg.put_source(name, &persisted_config, *replace)?;
+        crate::outbox::clear_source_active_targets(&reg.root, name)
+            .map_err(|err| err.to_string())?;
         match new_token {
             Some(token) => credentials::save_source_token_for_binding(
                 &reg.root,
@@ -215,6 +217,8 @@ pub fn replace_source_token_with_adapters(
         if persisted_config.account != seen.account {
             reg.put_source(name, &persisted_config, true)?;
         }
+        crate::outbox::clear_source_active_targets(&reg.root, name)
+            .map_err(|err| err.to_string())?;
         credentials::save_source_token_for_binding(
             &reg.root,
             name,
@@ -353,6 +357,8 @@ pub fn remove_source(
         index.forget_listing(name)?;
     }
     reg.update(|reg| {
+        crate::outbox::clear_source_active_targets(&reg.root, name)
+            .map_err(|err| err.to_string())?;
         reg.remove_source(name);
         credentials::remove_source_token(&reg.root, name)
     })
@@ -506,6 +512,11 @@ pub fn forget_project_with_adapters(
         index.forget_source_project_task_keys(&binding_key, project)?;
     }
     index.forget_listed(source, project)?;
+    reg.with_current(|current| {
+        crate::outbox::clear_source_project_active_target(&current.root, source, project)
+            .map_err(|err| err.to_string())
+    })
+    .map_err(SourceError::Failed)?;
     if reg.default.as_deref() == Some(id) {
         reg.update(|reg| {
             if reg.default.as_deref() == Some(id) {

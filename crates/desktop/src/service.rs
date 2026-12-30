@@ -11,7 +11,7 @@ use cadet_core::{
 use cadet_registry::{BackendKind, Project, Registry, SourceConfig, load_project_config};
 use cadet_sources::{
     AdapterRegistry, ProjectAccess, ProjectNames, RemoteMetadata, SourceError, StorageKind,
-    credentials, known_sources_with_adapters, open_cached_with_adapters,
+    TokenFingerprint, credentials, known_sources_with_adapters, open_cached_with_adapters,
     open_project_with_adapters, project_capabilities_with_adapters,
     require_project_capability_with_adapters,
 };
@@ -250,18 +250,10 @@ impl ProjectSnapshot {
 
     pub fn outbox_target(&self) -> Option<cadet_app::outbox::OutboxProject> {
         let state = self.remote.as_ref()?;
-        if !state.capabilities.supports(Capability::Outbox)
-            || matches!(
-                state.queue,
-                TaskQueue::Unsupported | TaskQueue::Unavailable(_)
-            )
-        {
+        if !state.capabilities.supports(Capability::Outbox) {
             return None;
         }
-        state
-            .outbox_target
-            .clone()
-            .or_else(|| cadet_sources::outbox::target(&self.project).ok())
+        state.queue.target().cloned()
     }
 }
 
@@ -764,9 +756,10 @@ enum Step {
 struct Opened {
     app: Option<App>,
     remote: Option<RemoteMetadata>,
+    capabilities: SourceCapabilities,
+    token_fingerprint: Option<TokenFingerprint>,
     names: ProjectNames,
     project: Project,
-    capabilities: SourceCapabilities,
     binding: Option<String>,
     reg: Registry,
     local_config: Option<ProjectConfig>,
@@ -826,6 +819,15 @@ impl Opened {
 
     fn is_remote(&self) -> bool {
         self.project.backend == BackendKind::Remote
+    }
+
+    fn remote_identity(&self) -> Result<Option<String>, ServiceError> {
+        let Some(remote) = &self.remote else {
+            return Ok(None);
+        };
+        remote
+            .server_identity()
+            .map_err(|err| self.error(Step::Project, err.into()))
     }
 
     fn display_error(&self, err: AppError) -> AppError {
@@ -1355,24 +1357,37 @@ impl CadetService {
         let refreshed = self.open_in(reg, project, &|_| {}).and_then(|mut opened| {
             let report = opened.reconcile()?;
             let config = opened.config()?;
-            let supported = if report.scan_rejected.is_some() {
+            let observed = if report.scan_rejected.is_some() {
                 None
             } else if !opened.capabilities.supports(Capability::Outbox) {
-                Some(false)
-            } else if opened.app().supports_queued_writes() {
-                Some(true)
+                Some((None, false))
             } else {
-                match opened.app().load_project() {
-                    Ok(_) => Some(opened.app().supports_queued_writes()),
-                    Err(_) => None,
+                let supported = if opened.app().supports_queued_writes() {
+                    Some(true)
+                } else {
+                    match opened.app().load_project() {
+                        Ok(_) => Some(opened.app().supports_queued_writes()),
+                        Err(_) => None,
+                    }
+                };
+                match supported {
+                    Some(supported) => Some((opened.remote_identity()?, supported)),
+                    None => None,
                 }
             };
+            let auth_fingerprint = opened.token_fingerprint;
             let snapshot = opened.snapshot(config, &report, today);
-            Ok(match supported {
-                Some(supported) => {
-                    task_queue::observe(reg, snapshot, supported, &self.adapters, today)
-                }
-                None => task_queue::decorate(reg, snapshot, &self.adapters, today),
+            Ok(match (observed, auth_fingerprint) {
+                (Some((identity, supported)), Some(fingerprint)) => task_queue::observe(
+                    reg,
+                    snapshot,
+                    identity.as_deref(),
+                    supported,
+                    fingerprint,
+                    &self.adapters,
+                    today,
+                ),
+                _ => task_queue::decorate(reg, snapshot, &self.adapters, today),
             })
         });
         refreshed.unwrap_or_else(|err| {
@@ -2406,9 +2421,10 @@ impl CadetService {
         Ok(Opened {
             app: Some(opened.app),
             remote: opened.remote,
+            capabilities: opened.capabilities,
+            token_fingerprint: opened.token_fingerprint,
             names: ProjectNames::new(reg, &project.id),
             project: project.clone(),
-            capabilities: opened.capabilities,
             binding: Some(reg.project_location(project)),
             reg: reg.clone(),
             local_config,

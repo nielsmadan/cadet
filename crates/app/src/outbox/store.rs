@@ -44,6 +44,20 @@ const SCHEMA: &str = "
         retry_ms INTEGER NOT NULL,
         PRIMARY KEY (source, endpoint, project)
     ) STRICT;
+    CREATE TABLE project_capabilities (
+        source TEXT NOT NULL,
+        endpoint TEXT NOT NULL,
+        project TEXT NOT NULL,
+        queued_writes INTEGER NOT NULL CHECK (queued_writes IN (0, 1)),
+        PRIMARY KEY (source, endpoint, project)
+    ) STRICT;
+    CREATE TABLE active_targets (
+        source TEXT NOT NULL,
+        address_endpoint TEXT NOT NULL,
+        project TEXT NOT NULL,
+        endpoint TEXT NOT NULL,
+        PRIMARY KEY (source, address_endpoint, project)
+    ) STRICT;
     PRAGMA user_version = 1;
     COMMIT;";
 
@@ -55,6 +69,17 @@ const PROJECT_CAPABILITIES: &str = "CREATE TABLE IF NOT EXISTS project_capabilit
     queued_writes INTEGER NOT NULL CHECK (queued_writes IN (0, 1)),
     PRIMARY KEY (source, endpoint, project)
 ) STRICT";
+const ACTIVE_TARGETS: &str = "CREATE TABLE IF NOT EXISTS active_targets (
+        source TEXT NOT NULL,
+        address_endpoint TEXT NOT NULL,
+        project TEXT NOT NULL,
+        endpoint TEXT NOT NULL,
+        PRIMARY KEY (source, address_endpoint, project)
+    ) STRICT;
+    INSERT OR IGNORE INTO active_targets (source, address_endpoint, project, endpoint)
+    SELECT source, endpoint, project, endpoint
+    FROM project_capabilities
+    WHERE instr(endpoint, ':') = 0;";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Phase {
@@ -229,12 +254,33 @@ impl Outbox {
         db.execute_batch(
             "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;",
         )?;
-        if !db.query_row(
+        let has_capabilities: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'project_capabilities')",
             [],
-            |row| row.get::<_, bool>(0),
-        )? {
-            db.execute_batch(PROJECT_CAPABILITIES)?;
+            |row| row.get(0),
+        )?;
+        let has_active_targets: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'active_targets')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_capabilities || !has_active_targets {
+            let tx = transaction(&db)?;
+            if !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'project_capabilities')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+                tx.execute_batch(PROJECT_CAPABILITIES)?;
+            }
+            if !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'active_targets')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+                tx.execute_batch(ACTIVE_TARGETS)?;
+            }
+            tx.commit()?;
         }
         Ok(Self { directory, db })
     }
@@ -275,6 +321,62 @@ impl Outbox {
         Ok(())
     }
 
+    pub fn record_project_target(
+        &self,
+        project: &OutboxProject,
+        supported: bool,
+    ) -> Result<(), OutboxError> {
+        let tx = transaction(&self.db)?;
+        tx.execute(
+            "INSERT INTO project_capabilities (source, endpoint, project, queued_writes)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (source, endpoint, project) DO UPDATE SET queued_writes = excluded.queued_writes
+             WHERE queued_writes != excluded.queued_writes",
+            params![project.source, project.endpoint, project.project, supported],
+        )?;
+        tx.execute(
+            "INSERT INTO active_targets (source, address_endpoint, project, endpoint)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (source, address_endpoint, project) DO UPDATE SET endpoint = excluded.endpoint
+             WHERE endpoint != excluded.endpoint",
+            params![
+                project.source,
+                project.address_endpoint(),
+                project.project,
+                project.endpoint
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn project_target_state(
+        &self,
+        base: &OutboxProject,
+    ) -> Result<Option<(OutboxProject, bool)>, OutboxError> {
+        active_target_state(&self.db, base)
+    }
+
+    pub fn clear_active_targets_for_source(&self, source: &str) -> Result<(), OutboxError> {
+        self.db.execute(
+            "DELETE FROM active_targets WHERE source = ?1",
+            params![source],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_active_target_for_project(
+        &self,
+        source: &str,
+        project: &str,
+    ) -> Result<(), OutboxError> {
+        self.db.execute(
+            "DELETE FROM active_targets WHERE source = ?1 AND project = ?2",
+            params![source, project],
+        )?;
+        Ok(())
+    }
+
     pub fn enqueue(
         &self,
         project: &OutboxProject,
@@ -283,25 +385,28 @@ impl Outbox {
         change.validate()?;
         change.normalize_due();
         let tx = transaction(&self.db)?;
-        let earlier = task_entries(&tx, project, &change.task().uid)?;
-        if change.is_create()
-            && (!earlier.is_empty()
-                || creation(&tx, project, change.task().uid.as_str())?.is_some())
-        {
-            return Err(OutboxError::Change(
-                "this task UID is already in the outbox".into(),
-            ));
-        }
-        for entry in earlier {
-            if let Phase::Problem(problem) = entry.phase
-                && problem.kind == ProblemKind::FieldConflict
-            {
-                retain_problem(&tx, &entry.id, *problem, [&change])?;
-            }
-        }
-        let id = insert(&tx, project, &change, false)?;
+        let id = enqueue_in_tx(&tx, project, &change)?;
         tx.commit()?;
         Ok(id)
+    }
+
+    pub fn enqueue_for_active_target(
+        &self,
+        base: &OutboxProject,
+        expected: &OutboxProject,
+        mut change: TaskChange,
+    ) -> Result<Option<ChangeId>, OutboxError> {
+        change.validate()?;
+        change.normalize_due();
+        let tx = transaction(&self.db)?;
+        let active = active_target_state(&tx, base)?
+            .and_then(|(target, supported)| supported.then_some(target));
+        if active.as_ref() != Some(expected) {
+            return Ok(None);
+        }
+        let id = enqueue_in_tx(&tx, expected, &change)?;
+        tx.commit()?;
+        Ok(Some(id))
     }
 
     pub fn projects(&self) -> Result<Vec<OutboxProject>, OutboxError> {
@@ -779,6 +884,68 @@ fn initialize(directory: &Path, path: &Path) -> Result<(), OutboxError> {
         Err(err) => return Err(err.error.into()),
     }
     Ok(())
+}
+
+fn active_target_state(
+    db: &Connection,
+    base: &OutboxProject,
+) -> Result<Option<(OutboxProject, bool)>, OutboxError> {
+    let address = base.address_endpoint();
+    let Some((endpoint, supported)): Option<(String, Option<bool>)> = db
+        .query_row(
+            "SELECT a.endpoint, c.queued_writes
+             FROM active_targets a
+             LEFT JOIN project_capabilities c
+               ON c.source = a.source AND c.endpoint = a.endpoint AND c.project = a.project
+             WHERE a.source = ?1 AND a.address_endpoint = ?2 AND a.project = ?3",
+            params![base.source, address, base.project],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let valid = endpoint == address
+        || (!address.contains(':')
+            && endpoint
+                .strip_prefix("v1:")
+                .and_then(|rest| rest.strip_prefix(address))
+                .and_then(|rest| rest.strip_prefix(':'))
+                .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(':')));
+    if !valid {
+        return Err(OutboxError::Change(
+            "stored active target does not match project address".into(),
+        ));
+    }
+    let active = OutboxProject {
+        source: base.source.clone(),
+        endpoint,
+        project: base.project.clone(),
+    };
+    Ok(supported.map(|supported| (active, supported)))
+}
+
+fn enqueue_in_tx(
+    tx: &Transaction<'_>,
+    project: &OutboxProject,
+    change: &TaskChange,
+) -> Result<ChangeId, OutboxError> {
+    let earlier = task_entries(tx, project, &change.task().uid)?;
+    if change.is_create()
+        && (!earlier.is_empty() || creation(tx, project, change.task().uid.as_str())?.is_some())
+    {
+        return Err(OutboxError::Change(
+            "this task UID is already in the outbox".into(),
+        ));
+    }
+    for entry in earlier {
+        if let Phase::Problem(problem) = entry.phase
+            && problem.kind == ProblemKind::FieldConflict
+        {
+            retain_problem(tx, &entry.id, *problem, [change])?;
+        }
+    }
+    insert(tx, project, change, false)
 }
 
 fn transaction(db: &Connection) -> Result<Transaction<'_>, OutboxError> {

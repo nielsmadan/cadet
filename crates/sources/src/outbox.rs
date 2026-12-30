@@ -60,6 +60,40 @@ pub fn client_project_id(project: &OutboxProject) -> String {
         )
 }
 
+fn clear_active_targets(
+    home: &Path,
+    clear: impl FnOnce(&Outbox) -> Result<(), OutboxError>,
+) -> Result<(), OutboxError> {
+    let path = home.join("outbox/changes.sqlite3");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let queue = Outbox::open(home)?;
+    clear(&queue)
+}
+
+pub fn clear_source_active_targets(home: &Path, source: &str) -> Result<(), OutboxError> {
+    clear_active_targets(home, |queue| queue.clear_active_targets_for_source(source))
+}
+
+pub fn clear_source_project_active_target(
+    home: &Path,
+    source: &str,
+    remote_project: &str,
+) -> Result<(), OutboxError> {
+    clear_active_targets(home, |queue| {
+        queue.clear_active_target_for_project(source, remote_project)
+    })
+}
+
+pub fn clear_explicit_project_active_target(
+    home: &Path,
+    project_id: &str,
+) -> Result<(), OutboxError> {
+    let source = format!("{EXPLICIT_PROJECT_PREFIX}{project_id}");
+    clear_active_targets(home, |queue| queue.clear_active_targets_for_source(&source))
+}
+
 pub fn target_for_registry(
     reg: &Registry,
     project: &Project,

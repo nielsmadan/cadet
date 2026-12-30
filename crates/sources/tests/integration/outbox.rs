@@ -2503,3 +2503,250 @@ fn identity_bound_outbox_blocks_credential_switch_and_allows_same_identity_rotat
     );
     assert_eq!(new_gateway.state.lock().unwrap().requests, 0);
 }
+
+#[test]
+fn explicit_remote_outbox_enforces_identity_binding_rotation_and_target_changes() {
+    let client = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let work_dir = storage.path().join("work");
+    fs::create_dir(&work_dir).unwrap();
+    fs::write(
+        work_dir.join("project.toml"),
+        "[project]\nid = \"work\"\nname = \"work\"\nprefix = \"WRK\"\n\n[workflow]\nstates = [\"todo\", \"working\", \"blocked\", \"done\"]\ninitial = \"todo\"\nterminal = [\"done\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        storage.path().join("config.toml"),
+        format!(
+            "[projects.work]\nbackend = \"markdown\"\npath = {:?}\n",
+            work_dir.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let policy = IdentitiesPolicy {
+        retired: vec![],
+        identities: vec![
+            IdentityRule {
+                id: "alice".into(),
+                kind: ActorKind::Individual,
+                token_envs: vec!["TOK_ALICE_1".into(), "TOK_ALICE_2".into()],
+            },
+            IdentityRule {
+                id: "bob".into(),
+                kind: ActorKind::Individual,
+                token_envs: vec!["TOK_BOB".into()],
+            },
+        ],
+    };
+    let auth = AuthRegistry::from_policy(Some(TOKEN), &policy, |k| match k {
+        "TOK_ALICE_1" => Some("explicit-alice-tok-1".into()),
+        "TOK_ALICE_2" => Some("explicit-alice-tok-2".into()),
+        "TOK_BOB" => Some("explicit-bob-tok-3".into()),
+        _ => None,
+    })
+    .unwrap();
+    let server = Server::start_with_auth(storage.path(), auth);
+    let gateway = Gateway::new();
+    gateway.route(&server);
+
+    let mut reg = Registry::load_from(client.path().to_path_buf()).unwrap();
+    let orders = Project {
+        id: "orders".into(),
+        backend: BackendKind::Remote,
+        url: Some(gateway.url()),
+        remote_project: Some("work".into()),
+        path: None,
+        place: None,
+        token_env: None,
+        source: None,
+        dirs: Vec::new(),
+    };
+    reg.upsert_project(orders.clone());
+    reg.save().unwrap();
+    let queue = Outbox::open(client.path()).unwrap();
+
+    let alice_target = outbox::target_for_identity(&orders, Some("alice")).unwrap();
+    let bob_target = outbox::target_for_identity(&orders, Some("bob")).unwrap();
+    assert_eq!(outbox::client_project_id(&alice_target), "orders");
+    assert_ne!(alice_target, bob_target);
+    assert_ne!(alice_target, outbox::target(&orders).unwrap());
+
+    let task = draft("explicit alice task");
+    let uid = task.uid.clone();
+    let change_id = queue
+        .enqueue(&alice_target, TaskChange::create(task))
+        .unwrap();
+    assert_eq!(
+        outbox::read_project_for_target(&queue, &orders, &alice_target)
+            .unwrap()
+            .tasks
+            .len(),
+        1
+    );
+    assert!(
+        outbox::read_project_for_target(&queue, &orders, &bob_target)
+            .unwrap()
+            .tasks
+            .is_empty()
+    );
+    assert!(
+        outbox::read_task_for_target(&queue, &orders, &alice_target, &uid)
+            .unwrap()
+            .0
+            .is_some()
+    );
+
+    credentials::save_project_token(
+        client.path(),
+        "orders",
+        &gateway.url(),
+        "explicit-bob-tok-3",
+    )
+    .unwrap();
+    assert_eq!(
+        outbox::sync_project(&queue, &alice_target, later(10), &|_| {}).unwrap(),
+        SyncStep::Progress
+    );
+    let bob_problem = queue
+        .problems()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == change_id)
+        .unwrap();
+    assert!(
+        bob_problem
+            .reason
+            .contains("remote project `orders` now authenticates as identity `bob`"),
+        "{}",
+        bob_problem.reason
+    );
+    assert!(server.project("work").get(uid.clone()).unwrap().is_none());
+
+    credentials::save_project_token(
+        client.path(),
+        "orders",
+        &gateway.url(),
+        "explicit-alice-tok-2",
+    )
+    .unwrap();
+    let rotated_task = draft("explicit alice rotated");
+    let rotated_uid = rotated_task.uid.clone();
+    queue
+        .enqueue(&alice_target, TaskChange::create(rotated_task))
+        .unwrap();
+    assert_eq!(
+        outbox::sync_project(&queue, &alice_target, later(20), &|_| {}).unwrap(),
+        SyncStep::Progress
+    );
+    assert_eq!(
+        server
+            .project("work")
+            .get(rotated_uid)
+            .unwrap()
+            .unwrap()
+            .title,
+        "explicit alice rotated"
+    );
+
+    let other_gateway = Gateway::new();
+    let moved_id = queue
+        .enqueue(&alice_target, TaskChange::create(draft("moved explicit")))
+        .unwrap();
+    let mut repointed = orders;
+    repointed.url = Some(other_gateway.url());
+    reg.upsert_project(repointed);
+    reg.save().unwrap();
+    assert_eq!(
+        outbox::sync_project(&queue, &alice_target, later(30), &|_| {}).unwrap(),
+        SyncStep::Progress
+    );
+    let target_problem = queue
+        .problems()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == moved_id)
+        .unwrap();
+    assert!(
+        target_problem
+            .reason
+            .contains("remote project `orders` has changed its target"),
+        "{}",
+        target_problem.reason
+    );
+    assert_eq!(other_gateway.state.lock().unwrap().requests, 0);
+}
+
+#[test]
+fn source_and_explicit_remote_edits_clear_active_targets() {
+    let fixture = Fixture::new(BackendKind::Markdown);
+    fixture.gateway.route(&fixture.server);
+    let queue = fixture.queue();
+    let work = fixture.project("work");
+    let other = fixture.project("other");
+    let work_base = outbox::target(&work).unwrap();
+    let other_base = outbox::target(&other).unwrap();
+    let work_alice = outbox::target_for_identity(&work, Some("alice")).unwrap();
+    let other_alice = outbox::target_for_identity(&other, Some("alice")).unwrap();
+
+    let mut reg = Registry::load_from(fixture.client.path().to_path_buf()).unwrap();
+    cadet_sources::refresh_source(&reg, SOURCE, 10, &|_| {}).unwrap();
+    let seed = || {
+        queue.record_project_target(&work_alice, true).unwrap();
+        queue.record_project_target(&other_alice, true).unwrap();
+    };
+
+    seed();
+    cadet_sources::replace_source_token(&mut reg, SOURCE, TOKEN.into(), 20, &|_| {}).unwrap();
+    assert_eq!(queue.project_target_state(&work_base).unwrap(), None);
+    assert_eq!(queue.project_target_state(&other_base).unwrap(), None);
+
+    seed();
+    let checked = cadet_sources::check_source(
+        &reg,
+        SOURCE,
+        source(&fixture.gateway.url()),
+        Some(TOKEN.into()),
+        true,
+        &|_| {},
+    )
+    .unwrap();
+    cadet_sources::save_source(&mut reg, &checked, 30).unwrap();
+    assert_eq!(queue.project_target_state(&work_base).unwrap(), None);
+    assert_eq!(queue.project_target_state(&other_base).unwrap(), None);
+
+    seed();
+    let _restore = fixture.hide_work();
+    cadet_sources::refresh_source(&reg, SOURCE, 40, &|_| {}).unwrap();
+    cadet_sources::forget_project(&mut reg, &format!("{SOURCE}/work"), |_, _| {}).unwrap();
+    assert_eq!(queue.project_target_state(&work_base).unwrap(), None);
+    assert_eq!(
+        queue.project_target_state(&other_base).unwrap(),
+        Some((other_alice.clone(), true))
+    );
+
+    cadet_sources::remove_source(&mut reg, SOURCE, |_, _| {}).unwrap();
+    assert_eq!(queue.project_target_state(&other_base).unwrap(), None);
+
+    let explicit = Project {
+        id: "orders".into(),
+        backend: BackendKind::Remote,
+        url: Some(fixture.gateway.url()),
+        remote_project: Some("work".into()),
+        path: None,
+        place: None,
+        token_env: None,
+        source: None,
+        dirs: Vec::new(),
+    };
+    let explicit_base = outbox::target(&explicit).unwrap();
+    let explicit_alice = outbox::target_for_identity(&explicit, Some("alice")).unwrap();
+    queue.record_project_target(&explicit_alice, true).unwrap();
+    queue.record_project_target(&other_alice, true).unwrap();
+    outbox::clear_explicit_project_active_target(fixture.client.path(), "orders").unwrap();
+    assert_eq!(queue.project_target_state(&explicit_base).unwrap(), None);
+    assert_eq!(
+        queue.project_target_state(&other_base).unwrap(),
+        Some((other_alice, true))
+    );
+}

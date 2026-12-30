@@ -38,6 +38,7 @@ pub(crate) enum SyncEvent {
 pub(crate) enum RetryTargets {
     All,
     Source(String),
+    ClientProject(String),
     Project(OutboxProject),
 }
 
@@ -224,6 +225,9 @@ impl Scheduler {
             .filter(|project| match &targets {
                 RetryTargets::All => true,
                 RetryTargets::Source(source) => project.source() == source,
+                RetryTargets::ClientProject(id) => {
+                    cadet_sources::outbox::client_project_id(project) == *id
+                }
                 RetryTargets::Project(target) => project == target,
             })
         {

@@ -208,8 +208,20 @@ impl OutboxProject {
                 .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(':')))
     }
 
+    pub(super) fn address_endpoint(&self) -> &str {
+        self.endpoint
+            .strip_prefix("v1:")
+            .and_then(|rest| rest.split_once(':'))
+            .filter(|(_, suffix)| !suffix.is_empty() && !suffix.contains(':'))
+            .map_or(self.endpoint.as_str(), |(base, _)| base)
+    }
+
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 
     pub fn project(&self) -> &str {
@@ -663,6 +675,23 @@ mod binding_tests {
         assert_ne!(alice, legacy);
         assert_ne!(alice, bob);
         assert_ne!(bob, legacy);
+        assert!(legacy.is_legacy_endpoint());
+        assert!(!alice.is_legacy_endpoint());
+        assert_eq!(alice.address_endpoint(), legacy.address_endpoint());
+        assert_eq!(bob.address_endpoint(), legacy.address_endpoint());
+
+        let external = OutboxProject::for_binding(
+            "studio",
+            "fixture",
+            "https://example.test",
+            Some("alice"),
+            "work",
+        )
+        .unwrap();
+        assert!(!external.is_legacy_endpoint());
+        assert_ne!(external, alice);
+        assert_eq!(external.address_endpoint(), external.endpoint());
+        assert!(!external.matches_address("https://example.test").unwrap());
 
         assert!(legacy.matches_address("https://example.test").unwrap());
         assert!(alice.matches_address("HTTPS://EXAMPLE.TEST:443/").unwrap());
@@ -682,6 +711,11 @@ mod binding_tests {
             assert!(
                 !malformed.matches_address("https://example.test").unwrap(),
                 "{case} should not match address"
+            );
+            assert_eq!(
+                malformed.address_endpoint(),
+                malformed.endpoint(),
+                "{case} should not collapse onto address endpoint"
             );
         }
 

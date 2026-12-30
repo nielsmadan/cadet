@@ -7,8 +7,11 @@ use crate::worker::CommandReply;
 use cadet_app::App;
 use cadet_app::outbox::{Outbox, OutboxError, OutboxProject, ProjectedTask, TaskChange};
 use cadet_core::{Capability, ProjectConfig, Task, TaskUid, revision};
-use cadet_registry::{BackendKind, Project, Registry};
-use cadet_sources::{AdapterRegistry, ProjectNames, outbox, project_capabilities_with_adapters};
+use cadet_registry::{BackendKind, CADET_SOURCE, Project, Registry};
+use cadet_sources::{
+    AdapterRegistry, ProjectNames, TokenFingerprint, outbox, project_capabilities_with_adapters,
+    token_fingerprint,
+};
 use cadet_store_sqlite::TaskSummary;
 use jiff::civil::Date;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -25,6 +28,7 @@ pub enum TaskQueue {
 
 #[derive(Debug, PartialEq)]
 pub struct QueuedTasks {
+    target: OutboxProject,
     tasks: HashMap<TaskUid, Task>,
     waiting: HashSet<String>,
     projected: bool,
@@ -38,25 +42,74 @@ pub struct QueuedMutation {
     pub(crate) today: Date,
 }
 
+fn resolve_base_target(
+    reg: &Registry,
+    project: &Project,
+    adapters: &AdapterRegistry,
+) -> Result<Option<OutboxProject>, OutboxError> {
+    let caps = project_capabilities_with_adapters(reg, project, adapters)
+        .map_err(|err| OutboxError::Change(err.to_string()))?;
+    if !caps.supports(Capability::Outbox) {
+        return Ok(None);
+    }
+    outbox::target_for_registry(reg, project, adapters).map(Some)
+}
+
+fn resolve_observed_target(
+    reg: &Registry,
+    project: &Project,
+    identity: Option<&str>,
+    adapters: &AdapterRegistry,
+) -> Result<Option<OutboxProject>, OutboxError> {
+    let caps = project_capabilities_with_adapters(reg, project, adapters)
+        .map_err(|err| OutboxError::Change(err.to_string()))?;
+    if !caps.supports(Capability::Outbox) {
+        return Ok(None);
+    }
+    let is_cadet_source = project
+        .source
+        .as_deref()
+        .and_then(|name| reg.source(name).ok())
+        .is_none_or(|cfg| cfg.kind == CADET_SOURCE);
+    if is_cadet_source {
+        outbox::target_for_identity(project, identity).map(Some)
+    } else {
+        outbox::target_for_registry(reg, project, adapters).map(Some)
+    }
+}
+
 pub(super) fn store(service: &CadetService, mutation: QueuedMutation) -> WorkerEvent {
     let reply = CommandReply::from_command(&mutation.command);
     let project_id = mutation.preview.project.id.clone();
     let saved = (|| {
         let (reg, project) = service.find_project(&project_id)?;
-        let target =
-            outbox::target_for_registry(&reg, &project, service.adapters()).map_err(queue_error)?;
-        if target != mutation.target {
+        let caps = project_capabilities_with_adapters(&reg, &project, service.adapters())
+            .map_err(|err| ServiceError::Message(err.to_string()))?;
+        for required in mutation.change.required_capabilities() {
+            if !caps.supports(required) {
+                return Err(ServiceError::Message(format!(
+                    "project `{}` does not support {}",
+                    project.id,
+                    required.label()
+                )));
+            }
+        }
+        let Some(base) =
+            resolve_base_target(&reg, &project, service.adapters()).map_err(queue_error)?
+        else {
+            return Err(ServiceError::Message(format!(
+                "project `{}` does not support {}",
+                project.id,
+                Capability::Outbox.label()
+            )));
+        };
+        let queue = Outbox::open(&reg.root).map_err(queue_error)?;
+        let enqueued = queue
+            .enqueue_for_active_target(&base, &mutation.target, mutation.change.clone())
+            .map_err(queue_error)?;
+        if enqueued.is_none() {
             return Err(ServiceError::TaskTargetChanged);
         }
-        let queue = Outbox::open(&reg.root).map_err(queue_error)?;
-        outbox::enqueue_with_adapters(
-            &queue,
-            &reg,
-            &project,
-            mutation.change.clone(),
-            service.adapters(),
-        )
-        .map_err(queue_error)?;
         super::mark_write_started();
         let (listed, access, capabilities) = service.cached_remote_meta(&reg, &project);
         Ok(cached_snapshot(
@@ -218,6 +271,13 @@ impl TaskQueue {
         matches!(self, Self::Ready(_))
     }
 
+    pub fn target(&self) -> Option<&OutboxProject> {
+        match self {
+            Self::Ready(queued) => Some(&queued.target),
+            _ => None,
+        }
+    }
+
     pub fn task(&self, uid: &TaskUid) -> Option<&Task> {
         match self {
             Self::Ready(queued) => queued.tasks.get(uid),
@@ -232,12 +292,24 @@ impl TaskQueue {
     pub fn has_waiting(&self) -> bool {
         matches!(self, Self::Ready(queued) if queued.projected)
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_ready(target: OutboxProject) -> Self {
+        Self::Ready(Arc::new(QueuedTasks {
+            target,
+            tasks: HashMap::new(),
+            waiting: HashSet::new(),
+            projected: false,
+        }))
+    }
 }
 
 pub(super) fn observe(
     reg: &Registry,
     mut snapshot: ProjectSnapshot,
+    identity: Option<&str>,
     supported: bool,
+    auth_fingerprint: TokenFingerprint,
     adapters: &AdapterRegistry,
     today: Date,
 ) -> ProjectSnapshot {
@@ -252,19 +324,78 @@ pub(super) fn observe(
         }
         return snapshot;
     }
-    let result = outbox::target_for_registry(reg, &snapshot.project, adapters).and_then(|target| {
-        Outbox::open(&reg.root)?.record_queued_write_support(&target, supported)
-    });
-    if let Err(error) = result {
-        unavailable(&mut snapshot, error);
+    let Some(target) = (match resolve_observed_target(reg, &snapshot.project, identity, adapters) {
+        Ok(target) => target,
+        Err(error) => {
+            unavailable(&mut snapshot, error);
+            return snapshot;
+        }
+    }) else {
+        if let Some(remote) = snapshot.remote.as_mut() {
+            remote.queue = TaskQueue::Unsupported;
+            remote.outbox_target = None;
+        }
         return snapshot;
+    };
+    let recorded = reg.with_current(|current| {
+        if !project_auth_unchanged(reg, current, &snapshot.project, auth_fingerprint) {
+            return Ok(false);
+        }
+        Outbox::open(&current.root)
+            .and_then(|queue| queue.record_project_target(&target, supported))
+            .map(|()| true)
+            .map_err(|err| err.to_string())
+    });
+    match recorded {
+        Ok(true) => decorate(reg, snapshot, adapters, today),
+        Ok(false) => {
+            if let Some(remote) = snapshot.remote.as_mut() {
+                remote.outbox_target = None;
+            }
+            snapshot
+        }
+        Err(message) => {
+            if let Some(remote) = snapshot.remote.as_mut() {
+                remote.queue = TaskQueue::Unavailable(message);
+                remote.outbox_target = None;
+            }
+            snapshot
+        }
     }
-    decorate(reg, snapshot, adapters, today)
+}
+
+fn project_auth_unchanged(
+    seen_reg: &Registry,
+    current: &Registry,
+    seen: &Project,
+    auth_fingerprint: TokenFingerprint,
+) -> bool {
+    let now = match seen.source.as_deref() {
+        Some(source) => {
+            if current.find(&seen.id).is_some() {
+                return false;
+            }
+            match current.source_project(source, seen.remote_id()) {
+                Ok(project) => project,
+                Err(_) => return false,
+            }
+        }
+        None => match current.find(&seen.id) {
+            Some(project) => project.clone(),
+            None => return false,
+        },
+    };
+    now.backend == BackendKind::Remote
+        && now.source == seen.source
+        && current.project_location(&now) == seen_reg.project_location(seen)
+        && now.token_env == seen.token_env
+        && token_fingerprint(current, &now).ok() == Some(auth_fingerprint)
 }
 
 fn unavailable(snapshot: &mut ProjectSnapshot, error: OutboxError) {
     if let Some(remote) = snapshot.remote.as_mut() {
         remote.queue = TaskQueue::Unavailable(error.to_string());
+        remote.outbox_target = None;
     }
 }
 
@@ -289,34 +420,43 @@ pub(super) fn decorate(
         }
         return snapshot;
     }
-    let target = match outbox::target_for_registry(reg, project, adapters) {
+    let Some(base) = (match resolve_base_target(reg, project, adapters) {
         Ok(target) => target,
         Err(error) => {
             unavailable(&mut snapshot, error);
             return snapshot;
         }
+    }) else {
+        if let Some(remote) = snapshot.remote.as_mut() {
+            remote.queue = TaskQueue::Unsupported;
+            remote.outbox_target = None;
+        }
+        return snapshot;
     };
-    if let Some(remote) = snapshot.remote.as_mut() {
-        remote.outbox_target = Some(target.clone());
-    }
     let result = Outbox::open(&reg.root).and_then(|queue| {
-        Ok(match queue.queued_writes_supported(&target)? {
-            Some(true) => Some(Ok(outbox::read_project_with_adapters(
-                &queue, project, adapters,
-            )?)),
-            Some(false) => Some(Err(TaskQueue::Unsupported)),
+        Ok(match queue.project_target_state(&base)? {
+            Some((target, true)) => {
+                let queued = outbox::read_project_for_target(&queue, project, &target)?;
+                Some(Ok((target, queued)))
+            }
+            Some((_, false)) => Some(Err(TaskQueue::Unsupported)),
             None => None,
         })
     });
     match result {
         Err(error) => unavailable(&mut snapshot, error),
-        Ok(None) => {}
+        Ok(None) => {
+            if let Some(remote) = snapshot.remote.as_mut() {
+                remote.outbox_target = None;
+            }
+        }
         Ok(Some(Err(unsupported))) => {
             if let Some(remote) = snapshot.remote.as_mut() {
                 remote.queue = unsupported;
+                remote.outbox_target = None;
             }
         }
-        Ok(Some(Ok(queued))) => {
+        Ok(Some(Ok((target, queued)))) => {
             let Some(remote) = snapshot.remote.as_mut() else {
                 return snapshot;
             };
@@ -347,7 +487,9 @@ pub(super) fn decorate(
                 .into_iter()
                 .map(|row| (row.task.uid.clone(), row.task))
                 .collect();
+            remote.outbox_target = Some(target.clone());
             remote.queue = TaskQueue::Ready(Arc::new(QueuedTasks {
+                target,
                 tasks,
                 waiting,
                 projected,
@@ -436,13 +578,15 @@ pub(super) fn detail(
         return None;
     }
     let result = (|| -> Result<_, OutboxError> {
-        let target = outbox::target_for_registry(reg, project, adapters)?;
-        let queue = Outbox::open(&reg.root)?;
-        if queue.queued_writes_supported(&target)? != Some(true) {
+        let Some(base) = resolve_base_target(reg, project, adapters)? else {
             return Ok(None);
-        }
-        Ok(Some(outbox::read_task_with_adapters(
-            &queue, project, uid, adapters,
+        };
+        let queue = Outbox::open(&reg.root)?;
+        let Some((target, true)) = queue.project_target_state(&base)? else {
+            return Ok(None);
+        };
+        Ok(Some(outbox::read_task_for_target(
+            &queue, project, &target, uid,
         )?))
     })();
     match result {
@@ -463,5 +607,186 @@ pub(super) fn detail(
                 false,
             ))
         })()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::RemoteState;
+    use cadet_registry::CadetSource;
+    use cadet_sources::credentials;
+
+    fn remote_snapshot(reg: &Registry, project: &Project) -> ProjectSnapshot {
+        ProjectSnapshot {
+            project: project.clone(),
+            config: None,
+            tasks: Vec::new(),
+            warnings: Vec::new(),
+            error: None,
+            lock_busy: false,
+            pending_adoption: 0,
+            earliest_pending_since_ms: None,
+            can_undo: false,
+            reconciled_clean: true,
+            known_paths: Default::default(),
+            db_stamp: None,
+            md_stamp: None,
+            remote: Some(RemoteState {
+                queue: TaskQueue::Unknown,
+                outbox_target: None,
+                names: ProjectNames::new(reg, &project.id),
+                synced_ms: Some(100),
+                listed: true,
+                storage: None,
+                access: cadet_sources::ProjectAccess::Listed,
+                capabilities: cadet_core::SourceCapabilities::full(),
+                binding: None,
+                problem: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn observe_skips_stale_refresh_when_credentials_or_target_changed_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:18080";
+        let today = jiff::civil::date(2026, 8, 1);
+
+        let mut reg = Registry::load_from(dir.path().to_path_buf()).unwrap();
+        reg.update(|reg| {
+            reg.put_source("team", &CadetSource::cadet(url), false)?;
+            credentials::save_source_token(&reg.root, "team", url, "tok-alice")?;
+            reg.upsert_project(Project {
+                id: "orders".into(),
+                backend: BackendKind::Remote,
+                url: Some(url.into()),
+                remote_project: Some("work".into()),
+                path: None,
+                place: None,
+                token_env: None,
+                source: None,
+                dirs: Vec::new(),
+            });
+            credentials::save_project_token(&reg.root, "orders", url, "tok-alice")
+        })
+        .unwrap();
+
+        let source_project = reg.source_project("team", "work").unwrap();
+        let explicit_project = reg.find("orders").unwrap().clone();
+        let source_fp = token_fingerprint(&reg, &source_project).unwrap();
+        let explicit_fp = token_fingerprint(&reg, &explicit_project).unwrap();
+
+        let source_base = outbox::target(&source_project).unwrap();
+        let source_alice = outbox::target_for_identity(&source_project, Some("alice")).unwrap();
+        let source_bob = outbox::target_for_identity(&source_project, Some("bob")).unwrap();
+        let explicit_base = outbox::target(&explicit_project).unwrap();
+        let explicit_alice = outbox::target_for_identity(&explicit_project, Some("alice")).unwrap();
+        let explicit_bob = outbox::target_for_identity(&explicit_project, Some("bob")).unwrap();
+
+        let adapters = AdapterRegistry::default();
+        let fresh = observe(
+            &reg,
+            remote_snapshot(&reg, &source_project),
+            Some("alice"),
+            true,
+            source_fp,
+            &adapters,
+            today,
+        );
+        assert_eq!(
+            fresh.remote.as_ref().and_then(|r| r.queue.target()),
+            Some(&source_alice)
+        );
+        let queue = Outbox::open(dir.path()).unwrap();
+        assert_eq!(
+            queue.project_target_state(&source_base).unwrap(),
+            Some((source_alice.clone(), true))
+        );
+
+        let fresh_explicit = observe(
+            &reg,
+            remote_snapshot(&reg, &explicit_project),
+            Some("alice"),
+            true,
+            explicit_fp,
+            &adapters,
+            today,
+        );
+        assert_eq!(
+            fresh_explicit
+                .remote
+                .as_ref()
+                .and_then(|r| r.queue.target()),
+            Some(&explicit_alice)
+        );
+
+        reg.update(|reg| {
+            outbox::clear_source_active_targets(&reg.root, "team").map_err(|e| e.to_string())?;
+            outbox::clear_explicit_project_active_target(&reg.root, "orders")
+                .map_err(|e| e.to_string())?;
+            credentials::save_source_token(&reg.root, "team", url, "tok-bob")?;
+            credentials::save_project_token(&reg.root, "orders", url, "tok-bob")
+        })
+        .unwrap();
+
+        let stale_source = observe(
+            &reg,
+            remote_snapshot(&reg, &source_project),
+            Some("alice"),
+            true,
+            source_fp,
+            &adapters,
+            today,
+        );
+        assert_eq!(stale_source.remote.unwrap().queue, TaskQueue::Unknown);
+        assert_eq!(queue.project_target_state(&source_base).unwrap(), None);
+
+        let stale_explicit = observe(
+            &reg,
+            remote_snapshot(&reg, &explicit_project),
+            Some("alice"),
+            true,
+            explicit_fp,
+            &adapters,
+            today,
+        );
+        assert_eq!(stale_explicit.remote.unwrap().queue, TaskQueue::Unknown);
+        assert_eq!(queue.project_target_state(&explicit_base).unwrap(), None);
+
+        queue.record_project_target(&source_bob, true).unwrap();
+        queue.record_project_target(&explicit_bob, true).unwrap();
+        let very_stale_source = observe(
+            &reg,
+            remote_snapshot(&reg, &source_project),
+            Some("alice"),
+            true,
+            source_fp,
+            &adapters,
+            today,
+        );
+        assert_eq!(very_stale_source.remote.unwrap().queue, TaskQueue::Unknown);
+        assert_eq!(
+            queue.project_target_state(&source_base).unwrap(),
+            Some((source_bob, true))
+        );
+
+        let very_stale_explicit = observe(
+            &reg,
+            remote_snapshot(&reg, &explicit_project),
+            Some("alice"),
+            true,
+            explicit_fp,
+            &adapters,
+            today,
+        );
+        assert_eq!(
+            very_stale_explicit.remote.unwrap().queue,
+            TaskQueue::Unknown
+        );
+        assert_eq!(
+            queue.project_target_state(&explicit_base).unwrap(),
+            Some((explicit_bob, true))
+        );
     }
 }
